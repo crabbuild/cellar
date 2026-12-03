@@ -4,12 +4,14 @@
 use super::*;
 
 pub(super) async fn qualify(cluster: &mut ManagedCluster, group: GroupHistory) -> Result<()> {
+    public_ok(cluster, 2, "SeedListPages").await?;
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
     let handle = cluster.hosts[leader].group(group)?;
     let before = handle.replication_status(TIMEOUT).await?;
     let committed = handle.status().await?.committed;
     for node in 0..3 {
         public_ok(cluster, node, "Read").await?;
+        public_ok(cluster, node, "ListPages").await?;
     }
     let after_reads = handle.status().await?.committed;
     let after = handle.replication_status(TIMEOUT).await?;
@@ -35,11 +37,13 @@ pub(super) async fn qualify(cluster: &mut ManagedCluster, group: GroupHistory) -
     let stopped = cluster.nodes.split_off(1);
     managed_fixture::close_group_nodes_with_groups(stopped, &cluster.hosts[1..], 2).await?;
     cluster.hosts.truncate(1);
-    let (status, _) = public(cluster, 0, "Read").await?;
-    ensure!(
-        status == 503,
-        "inline KV read escaped missing fresh quorum: {status}"
-    );
+    for method in ["Read", "ListPages"] {
+        let (status, _) = public(cluster, 0, method).await?;
+        ensure!(
+            status == 503,
+            "inline KV {method} escaped missing fresh quorum: {status}"
+        );
+    }
     Ok(())
 }
 
@@ -76,27 +80,33 @@ pub(super) async fn qualify_boundaries(
     let committed = handle.status().await?.committed;
     for node in 0..3 {
         public_ok(cluster, node, "Read").await?;
+        public_ok(cluster, node, "List").await?;
     }
     ensure!(
         handle.status().await?.committed == committed,
         "S3 KV reads appended mutations"
     );
-    let stale = cell
-        .query(
-            ProposalId::new([241; 16])?,
-            &cell.contract("__cellar_kv_inline_read")?,
-            vec![],
-            QueryOptions {
-                consistency: QueryConsistency::Stale,
-                timeout: TIMEOUT,
-                ..Default::default()
-            },
-        )
-        .await;
-    ensure!(
-        stale.is_err_and(|error| error.to_string().contains("KV inline read consistency")),
-        "KV inline query did not refuse stale consistency before decoding"
-    );
+    for (id, operation) in [
+        (241, "__cellar_kv_inline_read"),
+        (244, "__cellar_kv_inline_list"),
+    ] {
+        let stale = cell
+            .query(
+                ProposalId::new([id; 16])?,
+                &cell.contract(operation)?,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::Stale,
+                    timeout: TIMEOUT,
+                    ..Default::default()
+                },
+            )
+            .await;
+        ensure!(
+            stale.is_err_and(|error| error.to_string().contains("KV inline read consistency")),
+            "{operation} did not refuse stale consistency before decoding"
+        );
+    }
     let sequence = cell.contract("__sqlIngressSequence")?;
     let before = cell
         .query(
@@ -146,11 +156,13 @@ pub(super) async fn qualify_boundaries(
     // The independent metadata query above succeeds at Quorum. Business reads
     // of this S3 namespace still require the selected image's archive proof.
     for node in 0..3 {
-        let (status, _) = public(cluster, node, "Read").await?;
-        ensure!(
-            status == 503,
-            "S3 KV read bypassed missing coverage: {status}"
-        );
+        for method in ["Read", "List"] {
+            let (status, _) = public(cluster, node, method).await?;
+            ensure!(
+                status == 503,
+                "S3 KV {method} bypassed missing coverage: {status}"
+            );
+        }
     }
     ensure!(
         handle.status().await?.committed == committed,
@@ -159,16 +171,23 @@ pub(super) async fn qualify_boundaries(
     drop(outage);
     for node in 0..3 {
         public_ok(cluster, node, "Read").await?;
+        public_ok(cluster, node, "List").await?;
     }
     named_service::restart(cluster).await?;
     managed_fixture::leader(&cluster.hosts, group).await?;
     for node in 0..3 {
         public_ok(cluster, node, "Read").await?;
+        public_ok(cluster, node, "List").await?;
     }
     let stopped = cluster.nodes.split_off(1);
     managed_fixture::close_group_nodes_with_groups(stopped, &cluster.hosts[1..], 2).await?;
     cluster.hosts.truncate(1);
-    let (status, _) = public(cluster, 0, "Read").await?;
-    ensure!(status == 503, "S3 KV read escaped missing quorum: {status}");
+    for method in ["Read", "List"] {
+        let (status, _) = public(cluster, 0, method).await?;
+        ensure!(
+            status == 503,
+            "S3 KV {method} escaped missing quorum: {status}"
+        );
+    }
     Ok(())
 }

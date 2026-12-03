@@ -829,6 +829,16 @@ returned an ambiguous deadline refusal before the second clock step. The
 partial report cites the three passing materialized cells. The wider clock
 matrix remains due.
 
+The retained extent S3 logs show a nearby immutable KV read finishing in
+39 ms and the failing request carrying a command sequence. They lack a
+method identifier for the failed request. The driver now identifies get and
+list failures separately. A bounded stateless list can use the same
+linearizable read path as get. It uses the current leader's list limits and
+clock, the retained expiry cutoff, and the same prefix and cursor rules as
+the command. It requires archive coverage at S3. The command path still
+serves cold schema and pages that exceed the read result reservation. The
+extent S3 clock rerun remains due.
+
 The positive TTL drill runs the three setup writes, absent readbacks and
 rearm writes concurrently within their respective phases. The original
 owner's post-commit clock and the public list's rounded expiration both bound

@@ -1394,10 +1394,26 @@ impl RaftClass {
             .flatten()
     }
 
-    pub(crate) fn kv_inline_read_contract(&self) -> Option<OperationContract> {
-        (self.name == crate::deploy::KV_CLASS)
-            .then(|| self.contract(crate::application::kv::read::OPERATION))
-            .flatten()
+    pub(crate) fn kv_inline_read_contract(&self, method: &str) -> Option<OperationContract> {
+        use crate::application::kv::read;
+        if self.name != crate::deploy::KV_CLASS {
+            return None;
+        }
+        self.contract(match method {
+            "__kvGet" => read::OPERATION,
+            "__kvList" => read::LIST_OPERATION,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_kv_inline_read_contract(&self, candidate: &OperationContract) -> bool {
+        use crate::application::kv::read;
+        self.name == crate::deploy::KV_CLASS
+            && matches!(
+                candidate.operation.as_str(),
+                read::OPERATION | read::LIST_OPERATION
+            )
+            && self.contract(&candidate.operation).as_ref() == Some(candidate)
     }
 
     pub(crate) fn workflow_operator_contract(&self) -> Option<OperationContract> {

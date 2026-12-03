@@ -37,10 +37,20 @@ pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationErro
         Sha256::digest(b"cellar-kv-ingress-sequence-1").into(),
         |query, input| query.sql_ingress_sequence(input),
     )?;
-    class = class.query(
-        crate::application::kv::read::OPERATION,
-        Sha256::digest(b"cellar-kv-inline-pinned-read-1").into(),
-        |query, input| {
+    use crate::application::kv::read::{self, InlineQuery};
+    for (name, digest, operation) in [
+        (
+            read::OPERATION,
+            b"cellar-kv-inline-pinned-read-1",
+            InlineQuery::Get,
+        ),
+        (
+            read::LIST_OPERATION,
+            b"cellar-kv-inline-pinned-list-1",
+            InlineQuery::List,
+        ),
+    ] {
+        class = class.query(name, Sha256::digest(digest).into(), move |query, input| {
             let request = super::native_rpc::decode_request(input)?;
             super::native_rpc::validate_identity(
                 "cellar-kv-service",
@@ -48,14 +58,15 @@ pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationErro
                 query.identity().cell.as_str(),
                 request.name.as_deref(),
             )?;
-            crate::application::kv::read::query(
+            read::query(
                 &query.storage(),
                 query.identity(),
                 request.args,
                 query.result_limit(),
+                operation,
             )
-        },
-    )?;
+        })?;
+    }
     class = class.with_kv_factory()?;
     let options = NativeCellConfiguration {
         do_classes: vec![crate::deploy::KV_CLASS.into()],
