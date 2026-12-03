@@ -100,6 +100,12 @@ the destination serves. Restore the object before running subsequent controls.
    in shared RF3 commands under both minima, then reconciles the I/O receipt
    and reads its files and business rows through another voter after retained
    restart. Runtime qualification of the new suite remains open.
+   The S3 profiles also hold real archive writes until the file checkpoint
+   applies, require file `fsync` to wait for proof, and let the unchanged
+   invocation deadline cut its final response. The test requires an ambiguous
+   initial outcome followed by a proved interruption for the original command
+   and one checkpoint. A follower reads the exact file and business row before
+   and after retained restart.
 2. Exercise the same public surfaces after losing a successful reply, after
    losing the leader and current quorum, and through retained restart,
    movement, park/wake and archive recovery. The successor must observe the
