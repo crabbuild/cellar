@@ -9,10 +9,10 @@ Purpose: Current implementation checkpoint, evidence transfer and next executor 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
-Main now includes #275 and #276 at `9c3fa7a43`. The
-[current priorities](remaining-work.md#priorities-after-276) incorporate that
-revision and the private binding reservation follow-up in #278. The scoped
-records below retain each run's original source.
+Main includes #275 and #276 plus the private binding reservation follow-up
+in #278 at `6cf5dbcba`. The
+[current priorities](remaining-work.md#priorities-after-276) incorporate those
+changes. The scoped records below retain each run's original source.
 
 - The invocation-port campaign stopped its lab VM and released its lock. The
   VM's disk and Docker build cache were kept.
@@ -304,8 +304,7 @@ The sealed target receipt now retains the exact source claim digest. The
 target writer and its quorum read refuse a different claim while the seal
 is retained. The source only advances a destination sequence from its exact
 predecessor and verifies that the selected intent still owns the busy lane.
-The current source still publishes that sequence during preparation. Named
-binding commands use private host and peer purposes at target admission.
+Named binding commands use private host and peer purposes at target admission.
 Ordinary command and Event entry refuse a binding client identity, and the
 authorized immutable receipt path is still available. A private target command
 can now allocate a tentative child receipt and any new client row in the same
@@ -321,9 +320,12 @@ receiver runs that query under a bounded turn tied to the target term. It
 retains the turn after command admission and can read an existing reservation
 without spending another receipt. The private sender also routes and retries
 the original reservation, with a distinct authenticated reply for its proof.
-The ordinary source callback still needs to invoke that sender from its
-prepared checkpoint, publish the arm and use the dedicated target terminal
-proposal.
+The ordinary source callback now publishes its destination sequence with an
+explicit dispatch checkpoint. Expiry before that checkpoint closes the
+intent using its proven source claim without touching the target. The source
+prepare reader distinguishes this ordinary preparation from an open
+reservation attempt. Connecting the sender, durable reservation arm and
+abort, and the dedicated target terminal proposal are still due.
 
 ### Language adapter bindings and services checkpoint
 

@@ -18,7 +18,7 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
           parent_client BLOB NOT NULL,parent_sequence BLOB NOT NULL,ordinal BLOB NOT NULL,
           format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
-          phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 5),selected BLOB,result_digest BLOB,
+          phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 7),selected BLOB,result_digest BLOB,
           next_at INTEGER NOT NULL CHECK(next_at>=0),
           recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,
           CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
@@ -105,7 +105,6 @@ pub(crate) fn prepare<T>(
         let mut intent = Intent::prepare(source, route, input, ordinal, lane, sequence)?;
         let destination = DestinationSequence::tentative(connection, epoch, lane, &intent.candidate)?;
         intent.child = CommandId::new(intent.child.client, destination.next)?;
-        destination.advance(connection)?;
         let claimed = connection.execute(
             "INSERT INTO __sys_raft_binding_lanes VALUES(?1,?2,?3,1) ON CONFLICT(epoch,lane) DO UPDATE SET sequence=excluded.sequence,busy=1 WHERE busy=0",
             rusqlite::params![epoch.as_slice(), lane, sequence.to_be_bytes().as_slice()],
@@ -145,7 +144,6 @@ pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
         let result = (|| {
             let destination = DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
             intent.child = CommandId::new(intent.child.client, destination.next)?;
-            destination.advance(connection)?;
             let changed = connection.execute(
                 "UPDATE __sys_raft_binding_intents SET selected=?5,phase=2,body=?6
                  WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=0
@@ -155,15 +153,6 @@ pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
                     wire(intent)?, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
             )?;
             ensure!(changed == 1, CommandFailure::CommandConflict);
-            // The original candidate never received a business command. Its
-            // provisional counter must not accumulate one row per failed creator.
-            if intent.enroll && intent.candidate != *history && prior.sequence() == 1 {
-                connection.execute(
-                    "DELETE FROM __sys_raft_binding_sequences WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=?7",
-                    rusqlite::params![intent.epoch.as_slice(), intent.lane, intent.route.cluster.bytes().as_slice(), intent.route.namespace.bytes().as_slice(),
-                        intent.route.cell.as_str(), intent.candidate.incarnation.bytes().as_slice(), prior.sequence().to_be_bytes().as_slice()],
-                )?;
-            }
             Ok(())
         })();
         if result.is_ok() {
@@ -183,15 +172,77 @@ pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
     result
 }
 
+/// Authorize the exact child of a live writer before entering the existing
+/// dispatch path. Its destination floor is published with this transition.
+pub(crate) fn authorize_dispatch(intent: &Intent, history: &CellHistory) -> Result<()> {
+    let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
+    command::with(|connection| {
+        as_framework_sql(|| authorize_dispatch_in(connection, intent, history, now))
+    })
+    .ok_or_else(|| anyhow::anyhow!("cell binding has no active command"))?
+}
+
+fn authorize_dispatch_in(
+    connection: &Connection,
+    intent: &Intent,
+    history: &CellHistory,
+    now: u64,
+) -> Result<()> {
+    ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+    ensure!(
+        now < intent.deadline_unix_ms.min(intent.retry_until_ms),
+        CommandFailure::CommandExpired
+    );
+    ensure!(
+        history.cluster == intent.route.cluster
+            && history.namespace == intent.route.namespace
+            && history.cell == intent.route.cell,
+        CommandFailure::WrongIncarnation
+    );
+    control(connection, "SAVEPOINT __sys_raft_binding_dispatch")?;
+    let result = (|| {
+        let destination =
+            DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
+        ensure!(
+            destination.next == intent.child.sequence(),
+            CommandFailure::CommandConflict
+        );
+        let changed = connection.execute(
+                "UPDATE __sys_raft_binding_intents SET phase=6,selected=?5
+                 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?6
+                 AND ((phase=2 AND selected=?5) OR (phase=0 AND selected IS NULL AND ?7))
+                 AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
+                rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
+                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(),
+                    wire(intent)?, history == &intent.candidate, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
+            )?;
+        ensure!(changed == 1, CommandFailure::CommandConflict);
+        destination.advance(connection)
+    })();
+    if result.is_ok() {
+        if let Err(error) = control(connection, "RELEASE __sys_raft_binding_dispatch") {
+            command::poison(format!("binding dispatch release failed: {error}"));
+            return Err(error.into());
+        }
+    } else if let Err(error) = control(
+        connection,
+        "ROLLBACK TO __sys_raft_binding_dispatch; RELEASE __sys_raft_binding_dispatch",
+    ) {
+        command::poison(format!("binding dispatch rollback failed: {error}"));
+        return Err(error.into());
+    }
+    result
+}
+
 /// The target did not admit the sequence. It cannot be reused for different
 /// input or skipped by the next request, so retain both intent and busy lane.
 /// Reconciliation must seal that target sequence before physical retirement.
 pub(crate) fn refuse(intent: &Intent, history: &CellHistory) -> Result<()> {
     command::with(|connection| as_framework_sql(|| {
         let changed = connection.execute(
-            "UPDATE __sys_raft_binding_intents SET phase=1,selected=?5 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND ((phase=2 AND selected=?5) OR (phase=0 AND selected IS NULL AND ?6))",
+            "UPDATE __sys_raft_binding_intents SET phase=1 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=6 AND selected=?5",
             rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(), history == &intent.candidate],
+                intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice()],
         )?;
         ensure!(changed == 1, "cell binding refusal is stale");
         Ok(())
@@ -205,9 +256,9 @@ pub(crate) fn complete(intent: &Intent, history: &CellHistory, result: &[u8]) ->
         control(connection, "SAVEPOINT __sys_raft_binding_complete")?;
         let result = (|| {
         let changed = connection.execute(
-            "UPDATE __sys_raft_binding_intents SET phase=3,result_digest=?6,selected=?5 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND ((phase=2 AND selected=?5) OR (phase=0 AND selected IS NULL AND ?7))",
+            "UPDATE __sys_raft_binding_intents SET phase=3,result_digest=?6 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=6 AND selected=?5",
             rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(), digest.as_slice(), history == &intent.candidate],
+                intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(), digest.as_slice()],
         )?;
         ensure!(changed == 1, "cell binding completion is stale");
         let released = connection.execute(

@@ -663,9 +663,9 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
     require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
     parent = interrupted[0]
     require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
-            and parent["expected"]["checkpoints"] == 1
+            and parent["expected"]["checkpoints"] == 2
             and parent["expected"]["state_sha256"] == sha(b"1"),
-            "Interrupted parent must retain its checkpoint and one dependent SQL commit")
+            "Interrupted parent must retain both binding checkpoints and one dependent SQL commit")
     required = ["dependent-commit-observed", "leader-killed", "parent-interrupted"]
     events = [event for event in observations["events"] if event["kind"] in required]
     require([event["kind"] for event in events] == required

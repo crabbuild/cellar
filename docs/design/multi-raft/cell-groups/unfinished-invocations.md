@@ -421,6 +421,17 @@ that digest. Retirement receipts and expired-through floors have a separate
 reply format. Silence or exhausted routing leaves the original reservation
 outcome unresolved.
 
+The source now publishes the destination sequence immediately before entering
+the existing named-command path. Preparation and selection leave the counter
+untouched. An expired intent claimed before dispatch records that decision in
+its durable claim receipt. Its successor can release the lane without target
+admission. A claim after dispatch still needs the exact target retirement.
+The authenticated prepare reader requires an explicit reservation-open state.
+Ordinary preparation cannot grant a reservation that before-dispatch recovery
+would miss. The reserved-command cutover still has to open this state, require
+the verified reservation to arm, and reconcile any tentative row before an
+abort releases its lane.
+
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until
 the writer publishes a seal. This format-1 cutover changes the shared class

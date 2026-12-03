@@ -335,15 +335,21 @@ pub(super) async fn run(
         .ok_or(Error::Invalid("local effect receipt"))?;
     match due {
         DueEffect::Binding(pending) => {
-            check_result(receipt.result())?;
-            if receipt.result() == [0] {
+            use crate::storage::raft_binding_recovery::ClaimOutcome;
+            let outcome = ClaimOutcome::from_result(receipt.result())
+                .ok_or(Error::Invalid("binding claim receipt output"))?;
+            if outcome == ClaimOutcome::Gone {
                 return Ok(false);
             }
             let route = execution.route().clone();
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
                 .map_err(Error::Runtime)?;
-            let reference = super::binding_receipts::receipt_reference(local, false);
+            let reference = super::binding_receipts::receipt_reference(
+                local,
+                false,
+                outcome == ClaimOutcome::BeforeDispatch,
+            );
             // Release the source proof's SQL/archive response slot before a
             // loopback target needs the same admission bank.
             drop(receipt);

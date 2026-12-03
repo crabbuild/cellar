@@ -10,8 +10,8 @@ use crate::raft::cell_groups::{
 use crate::raft::completion::RuntimeError;
 use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::storage::raft_binding_recovery::{
-    self as recovery, Confirmation, Pending, ReceiptReference, RecoveryReceipt, Settlement,
-    SourceDecision,
+    self as recovery, ClaimOutcome, Confirmation, Pending, ReceiptReference, RecoveryReceipt,
+    Settlement, SourceDecision,
 };
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
@@ -25,6 +25,7 @@ struct Proven(Confirmation);
 pub(super) fn receipt_reference(
     committed: &crate::raft::execution::CellCommittedReceipt,
     candidate_lost: bool,
+    before_dispatch: bool,
 ) -> ReceiptReference {
     let receipt = &committed.receipt;
     ReceiptReference {
@@ -37,6 +38,7 @@ pub(super) fn receipt_reference(
             1
         },
         candidate_lost,
+        before_dispatch,
     }
 }
 
@@ -47,7 +49,7 @@ async fn settled(
     options: CellSqlOptions,
     owner: (GroupRoute, CellEffectAuthority),
     pending: Pending,
-    (response, candidate_lost): (CellCommandResponse, bool),
+    (response, candidate_lost, before_dispatch): (CellCommandResponse, bool, bool),
 ) -> Result<(), turn::Error> {
     turn::check_result(response.result())?;
     let local = response
@@ -61,7 +63,7 @@ async fn settled(
     {
         return Err(turn::Error::Invalid("settlement response proof"));
     }
-    let receipt = receipt_reference(local, candidate_lost);
+    let receipt = receipt_reference(local, candidate_lost, before_dispatch);
     let proven = Proven(Confirmation {
         key: pending.key,
         digest: pending.digest,
@@ -161,7 +163,12 @@ pub(super) async fn resume(
         ));
     }
     if operation == recovery::CLAIM {
-        if stored.result() != [1] {
+        let expected = if receipt.before_dispatch {
+            ClaimOutcome::BeforeDispatch
+        } else {
+            ClaimOutcome::RetireChild
+        };
+        if ClaimOutcome::from_result(stored.result()) != Some(expected) {
             return Err(turn::Error::Invalid("binding claim receipt output"));
         }
         // Receipt lookup verified the original key and digest in the command
@@ -231,6 +238,7 @@ pub(super) async fn retire_claim(
         .ok_or(turn::Error::Runtime(RuntimeError::Closed))?;
     let minimum = recovery::durability(proven_claim.durability)
         .map_err(|_| turn::Error::Invalid("binding source decision policy"))?;
+    let before_dispatch = proven_claim.before_dispatch;
     let selected = sql
         .observe_binding_source(
             options.clone(),
@@ -252,19 +260,22 @@ pub(super) async fn retire_claim(
     // Release the source response credit before a same-group target uses it.
     drop(selected);
     authority.check().map_err(turn::Error::Runtime)?;
-    let remaining = deadline
-        .checked_sub(turn::clock(shared)?)
-        .filter(|ms| *ms != 0)
-        .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
-    let host = registration
-        .dispatcher
-        .bindings
-        .get()
-        .ok_or(turn::Error::Invalid("binding recovery host"))?;
-    let candidate_lost = host
-        .retire(pending.clone(), Duration::from_millis(remaining))
-        .await
-        .map_err(turn::Error::BindingRetirement)?;
+    let candidate_lost = if before_dispatch {
+        false
+    } else {
+        let remaining = deadline
+            .checked_sub(turn::clock(shared)?)
+            .filter(|ms| *ms != 0)
+            .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
+        let host = registration
+            .dispatcher
+            .bindings
+            .get()
+            .ok_or(turn::Error::Invalid("binding recovery host"))?;
+        host.retire(pending.clone(), Duration::from_millis(remaining))
+            .await
+            .map_err(turn::Error::BindingRetirement)?
+    };
     authority.check().map_err(turn::Error::Runtime)?;
     // Self-calls and concurrent target maintenance share this allocator.
     let deadline = turn::clock(shared)?
@@ -315,7 +326,7 @@ pub(super) async fn retire_claim(
         options,
         (route, authority),
         pending,
-        (receipt, candidate_lost),
+        (receipt, candidate_lost, before_dispatch),
     )
     .await
 }

@@ -1106,15 +1106,17 @@ async fn run(
         }
     };
     log_phase("target-resolved", &intent);
+    io.resume_writer().await?;
     if history != intent.candidate {
-        // A different existing creator needs its own durable selection before
-        // any business callback. Never retarget an unknown dispatched command.
-        io.resume_writer().await?;
+        // A different existing creator needs to be recorded in the same
+        // proved checkpoint as its dispatch authorization.
         crate::storage::raft_bindings::select(&mut intent, &history)?;
         *command.lock().unwrap() = Some(intent.child);
-        storage.sync().await?;
-        log_phase("selection-proven", &intent);
     }
+    dispatch.remaining_timeout()?;
+    crate::storage::raft_bindings::authorize_dispatch(&intent, &history)?;
+    storage.sync().await?;
+    log_phase("dispatch-proven", &intent);
     io.begin_io()?;
     *selected.lock().unwrap() = Some(history.clone());
     log_phase("target-submitting", &intent);
