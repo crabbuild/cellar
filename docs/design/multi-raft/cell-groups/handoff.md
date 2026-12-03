@@ -339,8 +339,9 @@ original deadline before the test could enter recovery. Retained images
 showed the second source checkpoint, the target seal and source recovery
 confirmation. The parent remained unfinished. The binding task now returns
 an explicit capability refusal without retrying business entry. It retains
-any ambiguity and leaves the original intent for recovery. The revised
-unused-sequence case requires one refusing callback and still needs its rerun.
+any ambiguity and leaves the original intent for recovery. Both cases then
+passed on the rebuilt in-process RF3 executable. The revised unused-sequence
+case observed one refusing callback before autonomous retirement.
 
 ### Language adapter bindings and services checkpoint
 
