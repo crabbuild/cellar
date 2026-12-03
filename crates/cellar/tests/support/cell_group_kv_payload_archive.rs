@@ -70,18 +70,15 @@ fn read_reference(
     pin: CellImagePin,
     scratch: std::path::PathBuf,
 ) -> Result<CellGroupPayloadReference> {
-    let options = cellar::storage::ImmutableQueryOptions {
-        sqlite_vec: false,
-        services: ReadServices {
-            now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
-            fill_random: Arc::new(|bytes| bytes.fill(17)),
-        },
+    let services = ReadServices {
+        now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+        fill_random: Arc::new(|bytes| bytes.fill(17)),
     };
+    // Inspect the archive as a storage verifier. Application SQL intentionally
+    // cannot read the private KV table through its immutable query facade.
     let db = match pin {
-        CellImagePin::Materialized(pin) => {
-            cellar::storage::open_immutable_generation(pin, options)?
-        }
-        CellImagePin::Extents(pin) => cellar::storage::open_immutable_extent_image(
+        CellImagePin::Materialized(pin) => cellar_ltx::generation::open_immutable(pin, services)?,
+        CellImagePin::Extents(pin) => cellar_ltx::internal::open_extent_image(
             pin.view().image(
                 scratch,
                 ScratchPool::new(ScratchLimits {
@@ -93,11 +90,11 @@ fn read_reference(
                     max_cached_extents: 1,
                 },
             )?,
-            options,
+            services,
         )?,
         CellImagePin::Empty => anyhow::bail!("archived KV image is empty"),
     };
-    let encoded: String = db.query_row(
+    let encoded: String = db.connection().query_row(
         "SELECT blob_id FROM __sys_kv WHERE name='large'",
         [],
         |row| row.get(0),
