@@ -3881,6 +3881,17 @@ async fn rustfs_axum_queue_transfer_receipts_bind_payload_after_purge_and_restar
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_redrive_splits_batches_at_the_named_binding_limit() -> Result<()> {
+    Box::pin(queues::qualify_bounded_redrive(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_queue_redrive_splits_batches_at_the_named_binding_limit() -> Result<()> {
+    Box::pin(queues::qualify_bounded_redrive(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_transfer_receipt_expires_after_purge_without_traffic() -> Result<()> {
     Box::pin(queues::qualify_receipt_expiry(false, false)).await
 }

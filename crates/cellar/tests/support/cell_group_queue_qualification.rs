@@ -24,7 +24,9 @@ const FAST: &str = "quorum-fast";
 
 #[path = "cell_group_queue_transfers.rs"]
 mod transfers;
-pub use transfers::{qualify as qualify_transfer_identity, qualify_receipt_expiry};
+pub use transfers::{
+    qualify as qualify_transfer_identity, qualify_bounded_redrive, qualify_receipt_expiry,
+};
 
 /// Timed healthy traffic, separate from the unchanged fault/load qualification.
 pub async fn qualify_perf() -> Result<()> {

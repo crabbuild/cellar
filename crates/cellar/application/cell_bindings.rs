@@ -754,6 +754,17 @@ pub(crate) fn fetch(
     })
 }
 
+/// Use the admitted route and ordinary RPC framing before staging a batch.
+pub(super) fn rpc_argument_limit(scope: &str, name: Option<&str>, method: &str) -> Result<usize> {
+    let dispatch =
+        crate::storage::capture_raft_dispatch()?.ok_or(CommandFailure::UnsupportedCapability)?;
+    let source = dispatch.binding_source()?;
+    let route = source
+        .host
+        .route(&source.history, source.configuration, scope, method)?;
+    super::consensus::native_rpc::request_argument_limit(name, route.max_input_bytes)
+}
+
 fn rpc_admitted(
     context: &Context,
     scope: String,

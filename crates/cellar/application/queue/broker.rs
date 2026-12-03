@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::sql::*;
 use super::*;
+use super::{sql::*, transfer};
 use crate::application::storage::{SqlRow, SqlValue};
 use crate::application::{decode_rpc, Cell, Invocation, Storage};
 use crate::engine_api::{HttpResponse, RpcData};
@@ -619,6 +619,7 @@ impl Broker {
     async fn drive_dlq(&self, context: &Context, limit: usize) -> Result<usize> {
         self.open()?;
         let at = now();
+        let limit = limit.min(usize::from(self.config.limits.max_batch_messages));
         let pending =
             super::transfers::pending(&self.storage, self.retention_cutoff(at), at, limit)?;
         let mut groups = IndexMap::<String, Vec<&SqlRow>>::new();
@@ -630,43 +631,73 @@ impl Broker {
         }
         let mut delivered = 0;
         for (target, rows) in groups {
-            let rows = if self.storage.is_raft() {
-                let dispatch = crate::storage::capture_raft_dispatch()?
-                    .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
-                let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
-                let at = now();
-                let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
-                let rows = super::transfers::claim(&self.storage, &rows, at, until)?;
-                if rows.is_empty() {
+            let scope = crate::engine_api::queue_cell_scope(&target);
+            let input_limit = self
+                .storage
+                .is_raft()
+                .then(|| {
+                    super::super::cell_bindings::rpc_argument_limit(
+                        &scope,
+                        Some(&target),
+                        transfer::ACCEPT,
+                    )
+                })
+                .transpose()?;
+            let mut remaining = rows.as_slice();
+            while !remaining.is_empty() {
+                let (count, args) = if let Some(limit) = input_limit {
+                    match transfer::fit_batch(remaining, &self.queue, limit)? {
+                        Some((count, args)) => (count, Some(args)),
+                        // Keep an unsendable row eligible at the next retry
+                        // window so it does not block other pending transfers.
+                        None => (1, None),
+                    }
+                } else {
+                    (
+                        remaining.len(),
+                        Some(transfer::encode_batch(remaining, &self.queue)?),
+                    )
+                };
+                let (selected, rest) = remaining.split_at(count);
+                remaining = rest;
+                let claimed = if input_limit.is_some() {
+                    let dispatch = crate::storage::capture_raft_dispatch()?.ok_or(
+                        crate::application::consensus::CommandFailure::UnsupportedCapability,
+                    )?;
+                    let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
+                    let at = now();
+                    let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
+                    let claimed = super::transfers::claim(&self.storage, selected, at, until)?;
+                    if claimed.is_empty() {
+                        continue;
+                    }
+                    // The source checkpoint retains both the claim and wake.
+                    self.rearm(context, at, false).await?;
+                    claimed
+                } else {
+                    selected.to_vec()
+                };
+                let Some(mut args) = args else {
+                    tracing::warn!(queue = %self.queue, %target, "Queue transfer does not fit its target wire limit");
                     continue;
+                };
+                if claimed.len() != selected.len() {
+                    // A competing writer can take ownership while an earlier
+                    // batch is dispatched. Send just the rows still claimed.
+                    args = transfer::encode_batch(&claimed, &self.queue)?;
                 }
-                // Persist both the claim and its retry wake in the binding's
-                // source checkpoint. A crash/lost reply can then retry the same
-                // transfer after this original deadline; no live flag owns it.
-                self.rearm(context, at, false).await?;
-                rows
-            } else {
-                rows
-            };
-            let transfers=rows.iter().map(|row|Ok(json!({"transferId":text(row,"dlq_transfer_id")?,"deadLetterSource":if text(row,"transfer_kind")?=="dead-letter"{Some(self.queue.clone())}else{None},"entry":{"id":text(row,"id")?,"body":null,"contentType":text(row,"content_type")?,"size":number(row,"size")?}}))).collect::<Result<Vec<_>>>()?;
-            let mut graph = StructuredValue::from_json(json!([{ "transfers":transfers }]))?;
-            let body = wire::array(&graph, &graph.root)?[0].clone();
-            let objects = wire::array(&graph, wire::field(&graph, &body, "transfers"))?;
-            for (object, row) in objects.iter().zip(&rows) {
-                let entry = wire::field(&graph, object, "entry").clone();
-                wire::set_buffer(&mut graph, &entry, "body", blob(row, "body")?)?;
+                let result = context
+                    .rpc_cell(
+                        scope.clone(),
+                        Some(target.clone()),
+                        transfer::ACCEPT.into(),
+                        args,
+                    )
+                    .await?;
+                decode_rpc_result(&result)?;
+                super::transfers::delivered(&self.storage, &claimed)?;
+                delivered += claimed.len();
             }
-            let result = context
-                .rpc_cell(
-                    crate::engine_api::queue_cell_scope(&target),
-                    Some(target.clone()),
-                    "__queueDlqAcceptBatch".into(),
-                    encode_rpc(&graph)?,
-                )
-                .await?;
-            decode_rpc_result(&result)?;
-            super::transfers::delivered(&self.storage, &rows)?;
-            delivered += rows.len();
         }
         Ok(delivered)
     }
@@ -924,7 +955,7 @@ impl Broker {
                 }
                 result
             }
-            "__queueDlqAcceptBatch" => self.accept(context, &graph, body).await?,
+            transfer::ACCEPT => self.accept(context, &graph, body).await?,
             super::OPERATOR => {
                 let input = graph.to_json()?;
                 self.control(
