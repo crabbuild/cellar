@@ -770,10 +770,16 @@ family fault drills.
    `6ad3b5f0ae73b21222697a3d92522a2632e127bb43b51a7e50971d600407035f`.
    Pair that fault with broker-owned DLQ reply loss and compare identities,
    generations and DLQ contents before and after receipt expiry. The
-   constrained `queue-clock-mmq1` run on the same image stopped before the
-   clock fault. A Native HTTP baseline metrics read returned
-   `Query(VersionUnavailable)` after the send batch. Reproduce that read
-   within the existing budget before drawing conclusions about clocks.
+   first constrained `queue-clock-mmq1` run stopped before the fault when a
+   Native HTTP metrics read returned `Query(VersionUnavailable)`. A repeat on
+   the same image at `9aea7d4ad` with read tracing passed SDK, Native HTTP
+   and Axum. The independent verifier accepted all three cells and their
+   Docker journal, with 91 ledger records across three groups. The profile
+   covered the offset changes, process suspension, leadership transfer,
+   delayed delivery and expired lease recovery. The attempt manifest has
+   SHA-256 `29053bd843920840bd35553b17079c8d58fdc16e318bc54418853950fac80cfc`.
+   Other clock profiles still need runs. The first metrics refusal remains
+   recorded at its original deadline.
    Paused queues now keep the cleanup wake for a purged delivery whose callback
    loses ownership before settlement. The focused successor test checks that
    the row is reclaimed after the original lease expiry with the queue still
@@ -793,8 +799,11 @@ family fault drills.
    replay, slow-consumer retention and the subscription generation fence.
    The expanded retention drill also checks coordinated retirement refusal and
    force retirement of the whole resource across broker and catalog leader
-   changes. The catalog admits a fresh ID after terminal retirement and
-   retains the old receipt. Compiled provisioning currently binds the full
+   changes. The catalog verifies the old ID's terminal receipt before
+   admitting a new ID under that name. A deleted row with no matching
+   receipt refuses the name handoff. Isolated SQLite checks reproduced early
+   admission under the old rule and verified the corrected refusal, reopen
+   and exact old receipt. Compiled provisioning still binds the full
    definition list into the Raft namespace schema, and a registry refuses
    two definitions for the same name. A replacement deployment needs a
    compatible provisioning transition over the retained catalog contract.

@@ -3,11 +3,58 @@
 //! Exact-resource terminal catalog evidence for platform source destruction.
 
 use super::{error::error, store, ErrorCode, Resource};
-use crate::application::{Context, Result};
+use crate::application::{Context, Result, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const METHOD: &str = "__catalogRetirementProof";
+
+// The same scalar check gates name reuse and platform retirement proof. The
+// operation primary key bounds each lookup and the receipt body stays in SQL.
+const TERMINAL_RECEIPT: &str = "
+    c.accepted_revision > 0
+    AND c.desired_revision IS NULL
+    AND c.pending_definition IS NULL
+    AND c.pending_retirement IS NULL
+    AND length(c.operation) = 32 AND length(CAST(c.operation AS BLOB)) = 32
+    AND c.operation NOT GLOB '*[^0-9a-f]*'
+    AND length(c.digest) = 64 AND length(CAST(c.digest AS BLOB)) = 64
+    AND c.digest NOT GLOB '*[^0-9a-f]*'
+    AND EXISTS (
+        SELECT 1 FROM __sys_event_catalog_receipts AS r
+        WHERE r.operation=c.operation
+          AND r.resource=c.id AND r.kind='retire' AND r.digest=c.digest
+          AND CASE WHEN json_valid(r.result) THEN
+                  json_extract(r.result,'$.state')='deleted'
+              AND json_extract(r.result,'$.resource')=c.id
+              AND json_extract(r.result,'$.operation')=c.operation
+          ELSE 0 END
+    )";
+
+/// A deleted row releases its live-name index entry. Its retained receipt
+/// establishes that the predecessor can no longer own the name.
+pub(super) fn require_reusable_name(db: &Storage, resource: &Resource) -> Result<()> {
+    let conflicts = db.system_sql_read(
+        &format!(
+            "SELECT 1 AS invalid FROM __sys_event_catalog AS c
+             WHERE c.name=?1 AND c.lifecycle='deleted'
+               AND NOT COALESCE((c.tenant=?2 AND c.application=?3 AND {TERMINAL_RECEIPT}),0)
+             LIMIT 1"
+        ),
+        &[
+            resource.name.clone().into(),
+            resource.tenant.clone().into(),
+            resource.application.clone().into(),
+        ],
+    )?;
+    if !conflicts.is_empty() {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "retired catalog name has no matching terminal receipt",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,8 +123,14 @@ pub(crate) fn inspect(context: &Context, body: &Value) -> Result<Value> {
         ));
     }
     let db = context.storage()?;
-    // Scalar primary-key lookup; no grant/configuration/payload bodies are read.
-    let rows=db.system_sql("SELECT id,name,tenant,application,family,lifecycle,accepted_revision,desired_revision,operation,digest,(pending_retirement IS NOT NULL) AS pending_retirement,(pending_definition IS NOT NULL) AS pending_definition FROM __sys_event_catalog WHERE id=?",&[resource.id.clone().into()])?;
+    let rows = db.system_sql_read(
+        &format!(
+            "SELECT c.id,c.name,c.tenant,c.application,c.family,c.lifecycle,c.accepted_revision,
+                    c.operation,c.digest,COALESCE(({TERMINAL_RECEIPT}),0) AS terminal
+             FROM __sys_event_catalog AS c WHERE c.id=?"
+        ),
+        &[resource.id.clone().into()],
+    )?;
     let row = rows.first().ok_or_else(|| {
         error(
             ErrorCode::NotInitialized,
@@ -103,44 +156,17 @@ pub(crate) fn inspect(context: &Context, body: &Value) -> Result<Value> {
             "destination retirement is not terminal",
         ));
     }
-    use crate::application::storage::SqlValue;
-    if !matches!(row.get("desired_revision"), Some(SqlValue::Null))
-        || store::number(row, "pending_retirement")? != 0
-        || store::number(row, "pending_definition")? != 0
-    {
+    if store::number(row, "terminal")? != 1 {
         return Err(error(
             ErrorCode::UnsupportedProtocol,
-            "terminal catalog identity retains unfinished configuration",
-        ));
-    }
-    let operation = store::text(row, "operation")?;
-    let digest = store::text(row, "digest")?;
-    // Existence of a deleted row alone is insufficient: terminal closure must
-    // retain its matching committed retirement receipt. Do not copy its body.
-    let receipts=db.system_sql("SELECT resource,kind,digest,json_extract(result,'$.state') AS state,json_extract(result,'$.resource') AS result_resource,json_extract(result,'$.operation') AS result_operation FROM __sys_event_catalog_receipts WHERE operation=?",&[operation.clone().into()])?;
-    let receipt = receipts.first().ok_or_else(|| {
-        error(
-            ErrorCode::UnsupportedProtocol,
-            "terminal retirement receipt missing",
-        )
-    })?;
-    if store::text(receipt, "resource")? != resource.id
-        || store::text(receipt, "kind")? != "retire"
-        || store::text(receipt, "digest")? != digest
-        || store::text(receipt, "state")? != "deleted"
-        || store::text(receipt, "result_resource")? != resource.id
-        || store::text(receipt, "result_operation")? != operation
-    {
-        return Err(error(
-            ErrorCode::UnsupportedProtocol,
-            "terminal retirement receipt conflicts with catalog identity",
+            "terminal retirement receipt is missing or conflicts with catalog identity",
         ));
     }
     let proof = RetirementProof {
         resource: actual,
         state: "deleted".into(),
-        operation,
-        digest,
+        operation: store::text(row, "operation")?,
+        digest: store::text(row, "digest")?,
         revision: store::number(row, "accepted_revision")?,
     };
     proof.validate(resource)?;

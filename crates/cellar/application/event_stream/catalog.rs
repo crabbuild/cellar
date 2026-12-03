@@ -608,6 +608,7 @@ fn create_configuration(
             "catalog creation requires revision one",
         ));
     }
+    super::retirement_proof::require_reusable_name(db, &definition.resource)?;
     let counts = db.system_sql("SELECT count(*) AS n FROM __sys_event_catalog", &[])?;
     if store::number(&counts[0], "n")? >= 100_000 {
         return Err(error(

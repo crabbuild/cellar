@@ -162,6 +162,7 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
             let first_operation = super::super::raft::operation("app", &first)?;
             let create = super::super::raft::operation("app", &replacement)?;
             let retire = "a".repeat(32);
+            let retirement_digest = "b".repeat(64);
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("catalog.sqlite");
             let inputs = crate::storage::CommandInputs {
@@ -178,10 +179,10 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                 )?;
                 finish_receipt(&db, &first.resource.id, &first_operation, None)?;
                 db.system_sql(
-                    "UPDATE __sys_event_catalog SET lifecycle='retiring',operation=? WHERE id=?",
-                    &[retire.clone().into(), first.resource.id.clone().into()],
+                    "UPDATE __sys_event_catalog SET lifecycle='retiring',operation=?,digest=? WHERE id=?",
+                    &[retire.clone().into(), retirement_digest.clone().into(), first.resource.id.clone().into()],
                 )?;
-                insert_receipt(&db, &first_caller, &retire, "retire", "retirement-digest")?;
+                insert_receipt(&db, &first_caller, &retire, "retire", &retirement_digest)?;
                 let before = db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?;
                 let refused = provision_storage(&db, &caller, &replacement, &create, 1234)
                     .expect_err("retiring incarnation must hold its name");
@@ -197,13 +198,38 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     "UPDATE __sys_event_catalog SET lifecycle='deleted' WHERE id=?",
                     &[first.resource.id.clone().into()],
                 )?;
+                let refused = provision_storage(&db, &caller, &replacement, &create, 1234)
+                    .expect_err("a deleted marker without a terminal result cannot release its name");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::UnsupportedProtocol
+                );
                 finish_receipt(
                     &db,
                     &first.resource.id,
                     &retire,
                     Some(&json!({"operator":null,"affected":null,"records":"0","bytes":"0"})),
                 )?;
-                operation_result(&db, &first.resource.id, &retire)
+                let terminal = operation_result(&db, &first.resource.id, &retire)?;
+                db.system_sql(
+                    "UPDATE __sys_event_catalog_receipts SET result=json_set(result,'$.resource',?) WHERE operation=?",
+                    &["2".repeat(32).into(), retire.clone().into()],
+                )?;
+                let refused = provision_storage(&db, &caller, &replacement, &create, 1234)
+                    .expect_err("another incarnation's terminal receipt cannot release its name");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::UnsupportedProtocol
+                );
+                db.system_sql(
+                    "UPDATE __sys_event_catalog_receipts SET result=? WHERE operation=?",
+                    &[serde_json::to_string(&terminal)?.into(), retire.clone().into()],
+                )?;
+                assert_eq!(
+                    db.system_sql_read("SELECT count(*) AS n FROM __sys_event_catalog WHERE id=?", &[replacement.resource.id.clone().into()])?[0]["n"],
+                    SqlValue::Integer(0)
+                );
+                Ok::<_, anyhow::Error>(terminal)
             })?;
             assert_eq!(terminal["state"], "deleted");
             drop(database);
