@@ -2165,6 +2165,9 @@ impl CellGroupOwner {
             &cache.conf_state,
             &cache.membership,
         )?;
+        if next.unmanaged_repair != change.unmanaged.is_some() {
+            return Err(RuntimeError::Invalid("unmanaged repair admission".into()));
+        }
         if crate::raft::member_state::members(&next.conf).len() > self.options.max_members_per_group
         {
             return Err(RuntimeError::Overloaded);
@@ -2182,6 +2185,7 @@ impl CellGroupOwner {
                 return Err(RuntimeError::NotReady);
             }
         }
+        let revision = cache.membership.revision();
         drop(cache);
         let expected = entry.data.clone();
         let admission =
@@ -2192,7 +2196,16 @@ impl CellGroupOwner {
             admission,
             change.change.enter_joint() == Some(true),
         )?;
-        let result = self.node.propose_conf_change(Vec::new(), change.change);
+        let result = if let Some(unmanaged) = change.unmanaged {
+            unmanaged.append(
+                Term::new(self.node.raft.term),
+                revision,
+                &self.log.domain(),
+                || self.node.propose_conf_change(Vec::new(), change.change),
+            )?
+        } else {
+            self.node.propose_conf_change(Vec::new(), change.change)
+        };
         self.finish_log_admission(admission)?;
         if let Err(error) = result {
             let error = RuntimeError::from(error);
