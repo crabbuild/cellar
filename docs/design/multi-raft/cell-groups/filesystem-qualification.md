@@ -121,7 +121,12 @@ the destination serves. Restore the object before running subsequent controls.
    voters from the older cut and checks the exact images and receipts. The
    restored registered operation reads file bytes and business state through
    the SDK before reclaiming the archived chunk debt. The fixture covers
-   materialized and extent images. Runtime qualification is pending.
+   materialized and extent images. The first native run stopped before the
+   overwrite when both source receipt slots remained occupied. The native run
+   at `0dbd70d78` passed both modes after advancing the captured source
+   clock past the oldest live receipt's horizon. The older cut still contains
+   both original receipts for exact replay. The combined-source and real
+   RustFS runs remain open.
 4. Emit case 8, 25 and 27 driver ledgers from the exact primitive runner
    commands. Include the operation identity, typed outcome, configured proof,
    observed state and restored bytes. Retain the Docker journal for each
