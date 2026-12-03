@@ -98,11 +98,12 @@ by the respective original operation ID.
    retains its upload root and remains unselectable.
 4. Publish a cell checkpoint that references the manifest, proving the exact
    binding, committed cell version and image identity. The archive verifier
-   resolves and hashes the complete manifest and chunks, then pins the exact
-   cell image under an immutable group archive cut. A durable catalog CAS
-   selects that verified cut under the checkpoint operation ID before releasing
-   the cell barrier. A capture with no committed reference remains a pending
-   upload until both admission and publication under its original ID are sealed.
+   resolves and hashes the complete manifest and chunks. Retain the exact
+   verified group archive cut with a hold owned by the checkpoint operation.
+   A durable catalog CAS selects the cut and hold under the checkpoint operation
+   ID before releasing the cell barrier. A capture with no committed reference
+   remains a pending upload until both admission and publication under its
+   original ID are sealed.
 5. Release admission after the owned physical and cell transitions settle.
    Only the fixed provider scaffold may restart automatically. A term change
    cannot extend a deadline or implicitly replace a checkpoint identity.
@@ -190,6 +191,22 @@ to represent the manifest and its chunks as scoped allocations. Record their
 upload holds in that catalog before accepting any bytes. The provider's local
 journal records checkpoint identity and progress. The archive and collector
 can discover the durable upload holds with the provider offline.
+
+Give the checkpoint operation an explicit remote
+[`CellGroupArchiveHold`](../../../../crates/cellar/durability/raft/cell_groups/archive/ownership/mod.rs)
+before the winner CAS. Acquire it while that cut is the selected archive
+head, or allocate the checkpoint's own hold in the CAS that publishes the
+cut. Persist the hold allocation intent under the checkpoint operation so
+a lost response reconciles the same hold. If the archive head advanced before
+the hold could commit, reconcile the original intent before selecting a
+candidate. A replacement candidate must prove the exact committed cell leaf
+under the existing barrier and obtain its own hold before the winner CAS.
+Collection reads the registry's root set after the ordinary archive publisher
+advances its head and releases its own hold. Keep the checkpoint hold while
+winner selection is unknown. Release a losing candidate only after a durable
+decision excludes its selection. The winning hold stays with the checkpoint
+receipt until retirement closes admission to new restores and every entered
+restore has settled.
 
 The [archive owner](../../../../crates/cellar/durability/raft/cell_groups/archive/payloads.rs)
 installs its scoped pins before making the cut selectable. Its pins cover the
@@ -300,9 +317,11 @@ affected binding unavailable.
   Verify the successor only reconciles the original operation and the provider
   cannot reopen writes until it verifies the published cut and current binding.
 - Interrupt the transfer of the retention hold after each owner records its
-  proof. Run collection before retrying and verify that the selected cut still
-  restores every chunk. Collect an abandoned upload after proving its reference
-  cannot commit.
+  proof. Advance the ordinary archive head and release its predecessor hold
+  while the checkpoint winner CAS response is lost. Run archive and payload
+  collection before retrying. Verify that lookup returns the original cut and
+  the cut restores every chunk. Collect an abandoned upload after proving its
+  reference cannot commit.
 - Race a delayed cell reference publication against abandonment under the
   original operation ID. The winning cell decision controls publication and
   provider hold release, including when its reply is lost.
