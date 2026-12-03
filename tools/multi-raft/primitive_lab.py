@@ -114,6 +114,8 @@ def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, vot
               "minimum": deployment["minimum"], "token": paths["token"], "version_key": paths["version_key"],
               "tls": {"ca": paths["ca"], "certificate": paths["certificate"], "key": paths["key"]},
               "store": store, "ingress": ingress, "voters": voters}
+    if deployment.get("binding") == "kv":
+        config["binding"] = "kv"
     if admin is not None:
         config["admin"] = admin
     return config

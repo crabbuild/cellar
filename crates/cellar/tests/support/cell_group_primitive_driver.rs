@@ -189,7 +189,7 @@ pub struct ObservedGroup {
 }
 
 impl Deployment {
-    fn open(execution: &evidence::Execution) -> Result<Self> {
+    pub(super) fn open(execution: &evidence::Execution) -> Result<Self> {
         let plan = execution.plan();
         let secrets =
             std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;

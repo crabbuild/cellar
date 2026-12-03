@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Managed voter replacement controls for the primitive fixture's operator.
-use crate::configuration::{Config, Namespace, INITIAL_VOTERS};
+use crate::configuration::{Config, INITIAL_VOTERS};
 use anyhow::{ensure, Context as _, Result};
 use axum::{
     extract::{Path, State},
@@ -102,7 +102,9 @@ impl Operator {
     }
 
     fn movement(&self, name: &str, request: Reserve) -> Result<FleetMovementRequest> {
-        let namespace = Namespace::ALL
+        let namespace = self
+            .config
+            .namespaces()
             .into_iter()
             .find(|namespace| namespace.name() == name)
             .context("unknown primitive namespace")?;
@@ -161,7 +163,9 @@ async fn membership(
     if !operator.authorized(&headers) {
         return refusal(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(namespace) = Namespace::ALL
+    let Some(namespace) = operator
+        .config
+        .namespaces()
         .into_iter()
         .find(|namespace| namespace.name() == name)
     else {

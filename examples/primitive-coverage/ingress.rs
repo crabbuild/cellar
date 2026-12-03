@@ -34,6 +34,7 @@ pub struct Ingress {
     token: Arc<str>,
     durability: Durability,
     slot: usize,
+    namespaces: [Namespace; 2],
     deployment: Value,
 }
 
@@ -48,6 +49,7 @@ impl Ingress {
             token,
             durability: config.durability()?,
             slot: config.slot,
+            namespaces: config.namespaces(),
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -249,7 +251,7 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
         Err(reply) => return reply,
     };
     let mut groups = Vec::new();
-    for namespace in Namespace::ALL {
+    for namespace in ingress.namespaces {
         let observed = async {
             let history = namespace.group()?;
             let observed = service.group(history)?.observe(TIMEOUT).await?;
@@ -309,7 +311,8 @@ async fn transfer_leadership(
         Ok(service) => service,
         Err(reply) => return reply,
     };
-    let Some(namespace) = Namespace::ALL
+    let Some(namespace) = ingress
+        .namespaces
         .into_iter()
         .find(|namespace| namespace.name() == name)
     else {

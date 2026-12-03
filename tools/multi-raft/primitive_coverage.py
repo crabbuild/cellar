@@ -379,8 +379,11 @@ def exact_test(output, case, expected):
             and len(re.findall(r"^test result:", output, re.M)) == 1
             and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", output, re.M),
             "Primitive command did not pass its exact required case")
-    require(markers.get(expected["cell"]) == expected,
-            "Primitive test output lacks matching configuration and artifact provenance")
+    if expected is None:
+        require(not markers, "A diagnostic must not emit evidence markers")
+    else:
+        require(markers.get(expected["cell"]) == expected,
+                "Primitive test output lacks matching configuration and artifact provenance")
 
 
 def check_observations(observation, config, binaries, revision, case, faults, development=False):

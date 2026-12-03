@@ -5,9 +5,7 @@
 //! compiled CLI admits each node's capacity and creates each namespace's first
 //! group. Every voter then starts both first groups and grants its peers their
 //! namespace origins.
-use crate::configuration::{
-    id, limits, Admin, Config, Namespace, FLEET, PROVISIONING, STARTUP, TIMEOUT,
-};
+use crate::configuration::{id, limits, Admin, Config, FLEET, PROVISIONING, STARTUP, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
@@ -34,7 +32,8 @@ fn namespaces(
     fleet: &FleetCatalog,
     application: &dyn Application,
 ) -> Result<Vec<RaftNamespaceRegistration>> {
-    Namespace::ALL
+    config
+        .namespaces()
         .into_iter()
         .map(|namespace| {
             let class = application.resolve_raft_class(namespace.class())?;
@@ -65,7 +64,7 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                 .await?;
             let adapter = Catalog::new(config.store()?, config.catalog())?;
             let mut declarations = Vec::new();
-            for (index, namespace) in (0u8..).zip(Namespace::ALL) {
+            for (index, namespace) in (0u8..).zip(config.namespaces()) {
                 let class = application.resolve_raft_class(namespace.class())?;
                 let revision = fleet.read(TIMEOUT).await?.revision();
                 declarations.push(
@@ -129,7 +128,7 @@ pub async fn prepare(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits();
+    let shared = limits(config.binding);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,
@@ -330,7 +329,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
     }
     let cluster = crate::configuration::cluster()?;
     let deadline = Instant::now() + PROVISIONING;
-    for namespace in Namespace::ALL {
+    for namespace in config.namespaces() {
         // One startup call waits at most a minute for the operator's first
         // group; until it exists the call refuses at its deadline.
         let started = loop {
@@ -357,7 +356,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
     for peer in (0..crate::configuration::INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
         let node = config.node(peer)?;
         inspect(service, node, revision).await?;
-        for namespace in Namespace::ALL {
+        for namespace in config.namespaces() {
             service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
             service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
         }

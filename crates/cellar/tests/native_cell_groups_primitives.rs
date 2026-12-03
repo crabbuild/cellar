@@ -30,6 +30,8 @@ mod acceptance;
 mod evidence;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_kv.rs"]
+mod primitive_kv;
 #[path = "support/cell_group_primitive_lab.rs"]
 mod primitive_lab;
 #[path = "support/cell_group_primitive_relay.rs"]
@@ -347,6 +349,12 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
     .await
 }
 
+/// Check the KV binding and provider on the selected deployment without emitting evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_kv_public_binding_probe() -> Result<()> {
+    primitive_kv::probe("primitive_kv_public_binding_probe").await
+}
+
 /// Develop the leader slice through minority refusal and follower catch-up.
 /// This probe emits no acceptance evidence. Voter replacement has its own gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -459,6 +467,36 @@ fn sql_binding_model_predicts_results_states_and_duplicates() -> Result<()> {
         reads.result["first"] == "one" && reads.result["raw"][0] == json!(["id", "v", "n"]),
         "unexpected read prediction {}",
         reads.result
+    );
+    let resumed = model.expect(
+        "session_resume",
+        &json!({"bookmark": "cellar:primary"}),
+        "key-resume",
+    )?;
+    ensure!(
+        resumed.kind == OutcomeKind::Observed
+            && resumed.result["before"] == "cellar:primary"
+            && resumed.result["bookmark"] == "cellar:primary"
+            && resumed.result["rows"] == reads.result["all"]["results"],
+        "unexpected resumed session prediction {}",
+        resumed.result
+    );
+    ensure!(
+        model
+            .expect(
+                "session_resume",
+                &json!({"bookmark": "foreign"}),
+                "key-foreign"
+            )
+            .is_err(),
+        "the driver must only resume the observed primary bookmark"
+    );
+    let isolation = model.expect("database_isolation", &json!(null), "key-isolation")?;
+    ensure!(
+        isolation.kind == OutcomeKind::Observed
+            && isolation.result == json!({"matching_tables": 0})
+            && model.state() == state,
+        "database isolation must leave the primary state unchanged"
     );
     // The same key twice, or an increment applied twice, is a duplicate commit.
     let mut doubled = state.clone();

@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import primitive_coverage as coverage
 import primitive_docker as docker
@@ -96,6 +97,32 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         for name in names:
             self.assertTrue(coverage.matches(f"{name}-99", coverage.ID) and len(f"{name}-99") <= 64, name)
+
+    def test_kv_uses_its_service_without_mutating_evidence_axes(self):
+        paths = dict.fromkeys(("token", "version_key", "ca", "certificate", "key"), "/fixture/key")
+        for entry in ("sql-binding", "kv-binding"):
+            execution = runner.plan(self.inventory, [entry], ["retry"])[0]
+            deployment = runner.voter_deployment(execution)
+            config = lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, [])
+            self.assertNotIn("binding", execution["deployment"])
+            self.assertEqual(config.get("binding"), "kv" if entry == "kv-binding" else None)
+
+    def test_kv_probe_reuses_one_deployment_without_claiming_evidence(self):
+        execution = runner.plan(self.inventory, ["kv-binding"], ["retry"])[0]
+        probe = runner.kv_probe(execution)
+        self.assertTrue(probe["diagnostic"])
+        self.assertEqual(probe["case"], runner.KV_PUBLIC_PROBE)
+        self.assertEqual(probe["deployment"], execution["deployment"])
+        self.assertEqual(probe["cells"], execution["cells"])
+        with self.assertRaisesRegex(lab.RunnerError, "needs a KV retry deployment"):
+            runner.kv_probe(runner.plan(self.inventory, ["sql-binding"], ["retry"])[0])
+
+        output = (f"running 1 test\ntest {probe['case']} ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out;\n")
+        coverage.exact_test(output, probe["case"], None)
+        marker = dict.fromkeys(("cell", "source_revision", "configuration", "observations_sha256", "ledger_sha256"), "test")
+        with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
+            coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
 
     def test_a_rerun_gets_a_new_execution_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -413,13 +440,16 @@ class AssemblyTests(unittest.TestCase):
                                 "--nocapture"], "checks": {path: {"passed": True} for path in contexts}}
             failed = {**attempt, "execution": "y-1", "cells": ["sql-binding/never-passed"], "passed": False,
                       "evidence": False}
-            (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed]))
-            with unittest.mock.patch.object(runner, "source_manifest", return_value={"Cargo.toml": "a" * 64}):
+            probe = {**attempt, "execution": "probe-1", "cells": ["kv-binding/probe"], "diagnostic": True,
+                     "source_revision": "b" * 40}
+            (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed, probe]))
+            with mock.patch.object(runner, "source_manifest", return_value={"Cargo.toml": "a" * 64}):
                 summary = runner.assemble(report)
             value = json.loads((report / "report.json").read_text())
         self.assertEqual(set(value), set("format status source_revision source_inputs_sha256 contracts binaries "
                                          "runs".split()))
         self.assertEqual((summary["status"], summary["cited_cells"]), ("failed", 3))
+        self.assertEqual(summary["attempted_cells"], 4)
         self.assertEqual(sorted(run["cell"] for run in value["runs"]), sorted(attempt["cells"]))
         for run in value["runs"]:
             self.assertEqual(set(run), set("cell case configuration binaries command journal observations ledger".split()))

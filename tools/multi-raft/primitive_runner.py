@@ -38,6 +38,8 @@ from primitive_lab import Development, RunnerError, redact, require, write_json
 ROOT = coverage.ROOT
 
 TEST = "native_cell_groups_primitives"
+KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
+KV_PROBE_COMPLETE = "KV public binding probe checked SDK, native and Axum"
 # Process slots and initial voters per scenario. A standby has an observed
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
@@ -139,6 +141,20 @@ def execution_id(report, name, private=None):
     return ident
 
 
+def voter_deployment(execution):
+    """Select the representative service without changing the evidence axes."""
+    deployment = execution["deployment"]
+    if execution["entry"] == "kv-binding":
+        return {**deployment, "binding": "kv"}
+    return deployment
+
+
+def kv_probe(execution):
+    require(execution["entry"] == "kv-binding" and execution["scenario"] == "retry",
+            "The KV public probe needs a KV retry deployment")
+    return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
+
+
 def stage_binaries(report, voter, cli, test):
     """Copy the executables under the report and hash each role.
 
@@ -227,9 +243,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     slots, initial = SLOTS[planned["scenario"]]
     require(slots == initial, f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     ident = platform.ident
+    diagnostic = planned.get("diagnostic", False)
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
-               "dirty_source": dirty, "evidence": False, "passed": False}
+               "dirty_source": dirty, "evidence": False, "passed": False, "diagnostic": diagnostic}
     directory = report / "executions" / ident
     started = time.monotonic()
     contexts = []
@@ -254,9 +271,18 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     if getattr(platform, "journal_path", None) is not None and directory.exists():
         shutil.copy2(platform.journal_path, directory / "journal.jsonl")
     if contexts and attempt.get("exit_code") == 0:
-        attempt["checks"] = check_cells(report, directory, contexts, platform.name)
-        attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
-    attempt["evidence"] = attempt["passed"] and platform.name == "docker" and not dirty
+        if diagnostic:
+            try:
+                coverage.exact_test((directory / "output.log").read_text(), planned["case"], None)
+                require(KV_PROBE_COMPLETE in (directory / "stderr.log").read_text().splitlines(),
+                        "The KV probe did not exercise its deployment")
+                attempt["passed"] = True
+            except (OSError, ValueError, RunnerError) as error:
+                attempt["error"] = str(error)
+        else:
+            attempt["checks"] = check_cells(report, directory, contexts, platform.name)
+            attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
+    attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
     record_attempt(report, attempt)
@@ -276,7 +302,8 @@ def assemble(report, repository=ROOT):
     otherwise. Development runs are never cited.
     """
     attempts = json.loads((report / "attempts.json").read_text())
-    passing = [attempt for attempt in attempts if attempt["passed"] and attempt["evidence"]]
+    passing = [attempt for attempt in attempts
+               if attempt["passed"] and attempt["evidence"] and not attempt.get("diagnostic")]
     revisions = {attempt["source_revision"] for attempt in passing}
     require(len(revisions) <= 1, "Passing runs come from more than one source revision")
     inventory = load_inventory(repository)
@@ -302,7 +329,7 @@ def assemble(report, repository=ROOT):
                          "journal": journal,
                          "observations": artifact(report, artifacts / "observations.json"),
                          "ledger": artifact(report, artifacts / "ledger.json")})
-    attempted = {cell for attempt in attempts for cell in attempt["cells"]}
+    attempted = {cell for attempt in attempts if not attempt.get("diagnostic") for cell in attempt["cells"]}
     if inventory["status"] == "reviewed" and cited == set(expected):
         status = "acceptance"
     elif attempted - cited:
@@ -340,6 +367,8 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
+    parser.add_argument("--probe", choices=("kv-public-binding",),
+                        help="run: check one selected execution's public KV paths without recording evidence")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -356,6 +385,7 @@ def main():
     docker.add_argument("--colima-home", type=Path, help="the Colima home that holds the profile")
     args = parser.parse_args()
     try:
+        require(args.probe is None or args.command == "run", "--probe requires run")
         if args.command == "assemble":
             require(args.report is not None, "assemble needs --report")
             print(json.dumps(assemble(args.report.resolve()), indent=2))
@@ -375,6 +405,9 @@ def main():
             executions = [execution for execution in executions if execution["name"] in args.only]
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
+        if args.probe is not None:
+            require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
+            executions = [kv_probe(executions[0])]
         unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {"native"})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
@@ -391,7 +424,7 @@ def main():
 
             def platform(planned, ident):
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              planned["deployment"], ident, args.voter_log)
+                              voter_deployment(planned), ident, args.voter_log)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -400,7 +433,7 @@ def main():
 
             def platform(planned, ident):
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
-                                   planned["deployment"], args.voter_log)
+                                   voter_deployment(planned), args.voter_log)
         failed = 0
         for planned in executions:
             ident = execution_id(report, planned["name"], private)

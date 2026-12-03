@@ -27,7 +27,7 @@ fn namespace(
                 Ok(RaftNamespaceInitialization {
                     operation: ProposalId::new(match namespace {
                         Namespace::Probe => [10; 16],
-                        Namespace::Sql => [11; 16],
+                        Namespace::Sql | Namespace::Kv => [11; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -50,13 +50,13 @@ pub async fn provision(
     std::fs::create_dir_all(directory)?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = async {
-        for selected in Namespace::ALL {
+        for selected in config.namespaces() {
             let setup = RaftNamespaceProvisioning::open(
                 &domain,
                 config.store()?,
                 config.catalog(),
                 namespace(config, application.as_ref(), selected, true)?,
-                limits().directory,
+                limits(config.binding).directory,
                 CellGroupArchiveLimits::default(),
             )
             .await?;
@@ -90,7 +90,7 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
         data: tokio::net::TcpListener::bind(local.data_address).await?,
         query: tokio::net::TcpListener::bind(local.query_address).await?,
     };
-    let shared = limits();
+    let shared = limits(config.binding);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         local.node,
@@ -117,7 +117,7 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
     let mut groups = Vec::new();
     let mut query_origins = Vec::new();
     let mut command_origins = Vec::new();
-    for selected in Namespace::ALL {
+    for selected in config.namespaces() {
         namespaces.push(namespace(
             &config,
             native.application.as_ref(),

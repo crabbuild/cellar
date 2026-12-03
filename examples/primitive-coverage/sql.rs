@@ -198,6 +198,24 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .await?;
             Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
         }
+        "session_resume" => {
+            let bookmark = request.text("bookmark")?;
+            let session = database.with_session(Some(&bookmark))?;
+            let before = session.get_bookmark();
+            let rows = session
+                .prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"))
+                .all(context)
+                .await?;
+            Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
+        }
+        "database_isolation" => database
+            .prepare_read_only(
+                "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2)",
+            )
+            .bind([BindValue::from(items), BindValue::from(ops)])
+            .first(context, Some("n"))
+            .await
+            .map(|count| json!({"matching_tables": count})),
         "reads" => {
             let statement = database.prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"));
             let all = statement.all(context).await?;
@@ -340,7 +358,7 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
 }
 
 /// Every operation the probe class registers for the `sdk` path.
-pub const OPERATIONS: [&str; 14] = [
+pub const OPERATIONS: [&str; 16] = [
     "migrate",
     "migrations",
     "write",
@@ -348,6 +366,8 @@ pub const OPERATIONS: [&str; 14] = [
     "exec",
     "batch_refused",
     "session",
+    "session_resume",
+    "database_isolation",
     "reads",
     "read_only",
     "dump",
