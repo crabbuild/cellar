@@ -7,6 +7,51 @@ use super::*;
 const OTHER: &str = "shared/other-cache";
 const KEY: &str = "revision-scope";
 
+pub(super) async fn seed(
+    context: &Context,
+    namespace: &cellar::sdk::kv::Namespace,
+    value: u8,
+) -> Result<()> {
+    namespace
+        .put_bytes(context, KEY, vec![value], PutOptions::default())
+        .await
+}
+
+pub(super) async fn read(
+    context: &Context,
+    namespace: &cellar::sdk::kv::Namespace,
+) -> Result<serde_json::Value> {
+    let Some(ReadValue::Bytes(value)) = namespace.get(context, KEY, ReadType::Bytes).await? else {
+        anyhow::bail!("absent revision test value");
+    };
+    Ok(json!(value))
+}
+
+async fn assert_public_bytes(
+    cluster: &ManagedCluster,
+    first_voter: usize,
+    primary: &[u8],
+    other: &[u8],
+) -> Result<()> {
+    let (primary_reply, other_reply) = tokio::join!(
+        public(cluster, first_voter, "RevisionReadPrimary"),
+        public(cluster, (first_voter + 1) % 3, "RevisionReadOther"),
+    );
+    for (namespace, reply, bytes) in [
+        (NAMESPACE, primary_reply, primary),
+        (OTHER, other_reply, other),
+    ] {
+        let (status, body) =
+            reply.with_context(|| format!("read {namespace} from public ingress"))?;
+        let expected = json!(bytes);
+        ensure!(
+            status == 200 && serde_json::from_str::<serde_json::Value>(&body)? == expected,
+            "public KV {namespace}: {status} {body}, expected {expected}"
+        );
+    }
+    Ok(())
+}
+
 fn edit(revision: serde_json::Value, value: &str) -> serde_json::Value {
     json!({"op":"edit","key":KEY,"condition":{"revision":revision},
         "value":value,"tag":"bytes","metadata":"null",
@@ -154,13 +199,14 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                     .with_context(|| format!("enroll KV revision {namespace}"))?;
                 ensure!(enrolled.durability() >= minimum);
             }
-            ensure!(request(&cluster, NAMESPACE, edit(json!(null), "QQ==")).await?["ok"] == true);
-            ensure!(request(&cluster, OTHER, edit(json!(null), "Qg==")).await?["ok"] == true);
+            let ingress = (leader + 1) % 3;
+            public_ok(&cluster, ingress, "RevisionSeedPrimary").await?;
+            public_ok(&cluster, ingress, "RevisionSeedOther").await?;
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
             ensure!(
-                a["value"] != b["value"],
-                "independent KV cells must retain different values"
+                a["value"] == "QQ==" && b["value"] == "Qg==",
+                "operator inspection did not observe the two public writes: {a}, {b}"
             );
             for value in [&a, &b] {
                 ensure!(
@@ -174,12 +220,17 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                 );
             }
             foreign_refuses(&cluster, &a, &b).await?;
-            for (namespace, original) in [(NAMESPACE, &a), (OTHER, &b)] {
+            assert_public_bytes(&cluster, ingress, b"A", b"B")
+                .await
+                .context("public KV after the foreign condition")?;
+            for (namespace, original, updated) in
+                [(NAMESPACE, &a, "cHJpbWFyeQ=="), (OTHER, &b, "c2Vjb25kYXJ5")]
+            {
                 ensure!(
                     request(
                         &cluster,
                         namespace,
-                        edit(original["revision"].clone(), "b3du")
+                        edit(original["revision"].clone(), updated)
                     )
                     .await?["ok"]
                         == true
@@ -194,6 +245,9 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                         == true
                 );
             }
+            assert_public_bytes(&cluster, ingress, b"primary", b"secondary")
+                .await
+                .context("public KV after valid and stale conditions")?;
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
             let current = cluster.hosts[leader]
@@ -226,10 +280,16 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                 get(&cluster, NAMESPACE).await? == a && get(&cluster, OTHER).await? == b,
                 "leadership change invalidated logical KV revisions"
             );
+            assert_public_bytes(&cluster, (next + 1) % 3, b"primary", b"secondary")
+                .await
+                .context("public KV after leadership transfer")?;
             named_service::restart(&mut cluster)
                 .await
                 .context("KV revision retained restart")?;
-            managed_fixture::leader(&cluster.hosts, group).await?;
+            let resumed = managed_fixture::leader(&cluster.hosts, group).await?;
+            assert_public_bytes(&cluster, (resumed + 1) % 3, b"primary", b"secondary")
+                .await
+                .context("both public KV namespaces after retained restart")?;
             ensure!(
                 get(&cluster, NAMESPACE).await? == a && get(&cluster, OTHER).await? == b,
                 "retained restart changed logical KV revisions"
@@ -239,6 +299,9 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                 request(&cluster, OTHER, edit(b["revision"].clone(), "cmVzdGFydGVk")).await?["ok"]
                     == true
             );
+            assert_public_bytes(&cluster, (resumed + 1) % 3, b"primary", b"restarted")
+                .await
+                .context("public KV after retained restart and conditional edit")?;
             Ok::<_, anyhow::Error>(())
         })
         .await

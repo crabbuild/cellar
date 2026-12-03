@@ -220,6 +220,10 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
                 matches!(namespace.get(context, "warm", ReadType::Text).await?, Some(ReadValue::Text(value)) if value == "quorum")
             );
         }
+        "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
+        "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,
+        "RevisionReadPrimary" => return revisions::read(context, &namespace).await,
+        "RevisionReadOther" => return revisions::read(context, &context.kv("SIDE")?).await,
         "Delete" => {
             namespace
                 .delete_many(context, &["A/one".into(), "missing".into()])
