@@ -153,7 +153,11 @@ impl Cell for Workspace {
                         (Errno::ESTALE, Outcome::NotApplied)
                     );
                     let directory = self.signals.retained_dir.lock().unwrap();
-                    contracts::foreign_directory(&context, directory.as_ref().unwrap())?;
+                    contracts::foreign_directory(
+                        &context,
+                        directory.as_ref().unwrap(),
+                        Errno::ESTALE,
+                    )?;
                     Ok(response("foreign handles refused"))
                 }
                 "/background-expired" => {

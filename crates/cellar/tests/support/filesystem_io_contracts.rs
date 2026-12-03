@@ -133,7 +133,7 @@ pub(crate) async fn permissions_and_sync_affinity(
     drop(handles);
     let storage = context.storage()?;
     storage
-        .transaction(&context, |tx| async move {
+        .transaction(context, |tx| async move {
             let fs = tx.fs()?;
             let file = fs.open("/permissions/file", OpenOptions::read_write())?;
             let dir = fs.opendir("/permissions")?;

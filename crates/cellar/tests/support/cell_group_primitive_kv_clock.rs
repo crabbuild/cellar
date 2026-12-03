@@ -18,6 +18,7 @@ const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
 const REWIND_WINDOW_MS: i64 = 30_000;
+const REARMED: &str = "rearmed";
 
 async fn send(
     deployment: &Deployment,
@@ -52,18 +53,23 @@ struct ExpiringKey {
 }
 
 impl ExpiringKey {
-    async fn create(deployment: &Deployment, path: Path) -> Result<Self> {
-        let leader = &deployment.slots[0];
+    async fn create(
+        deployment: &Deployment,
+        leader: &Slot,
+        path: Path,
+        text: &str,
+    ) -> Result<Self> {
         let key = format!("case30/clock/{}", path.name());
         let command = Command::new(client_id()?, 1)?;
-        let metadata = json!({"path":path.name()});
-        let put = json!({"name":"put-text","key":key,"text":TEXT,
+        let metadata = json!({"path":path.name(),"value":text});
+        let put = json!({"name":"put-text","key":key,"text":text,
             "options":{"expiration_ttl":TTL_SECONDS,"metadata":metadata}});
         let before = observe_clock(deployment, leader).await?.wall_ms;
         let (reply, receipt) = send(deployment, leader, path, &command, &put).await?;
         let after = observe_clock(deployment, leader).await?.wall_ms;
         ensure!(reply.is_null(), "{key} put: {reply}");
-        let state = observe(deployment, &deployment.slots[2].public, &key).await?;
+        let peer = &deployment.slots[(leader.index + 2) % 3].public;
+        let state = observe(deployment, peer, &key).await?;
         // The public list reports expiration rounded down to whole seconds.
         let expiry = state["list"]["keys"][0]["expiration"]
             .as_i64()
@@ -73,7 +79,7 @@ impl ExpiringKey {
         ensure!(
             (before + ttl_ms - 999..=after + ttl_ms).contains(&expiry_floor_ms)
                 && state
-                    == json!({"value":{"text":TEXT},"list":listing(&[
+                    == json!({"value":{"text":text},"list":listing(&[
                         json!({"name":key,"metadata":metadata,"expiration":expiry})
                     ])}),
             "{key} TTL or committed state differs: {state}"
@@ -129,7 +135,7 @@ pub(super) async fn exercise(
 
     let mut keys = Vec::new();
     for path in Path::APPLICATION {
-        keys.push(ExpiringKey::create(deployment, path).await?);
+        keys.push(ExpiringKey::create(deployment, old, path, TEXT).await?);
     }
     let first_expiry = keys
         .iter()
@@ -197,7 +203,7 @@ pub(super) async fn exercise(
     for (slot, previous) in [(successor, 200), (old, 120), (follower, 0)] {
         shift_clock(deployment, &mut lab, faults, slot, previous, rewind_ms).await?;
     }
-    for key in keys {
+    for key in &keys {
         let (reply, _) = send(
             deployment,
             successor,
@@ -216,6 +222,7 @@ pub(super) async fn exercise(
             "{} resurrected after the wall-clock rewind: {reply}",
             key.key
         );
+        faults.push(key.path, "kv-ttl-absent", &key.key);
         let absent = outcome(OutcomeKind::Observed, &Value::Null, &Value::Null)?;
         records
             .get_mut(&key.path)
@@ -225,6 +232,61 @@ pub(super) async fn exercise(
                 &key.key,
                 absent,
                 outcome(OutcomeKind::Observed, &reply, &reply)?,
+                "none",
+            ));
+    }
+
+    // A later value at the same key has its own expiry. Move past every old
+    // expiry again while the new values are still inside their own lifetimes.
+    let mut rearmed = Vec::new();
+    for key in keys {
+        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED).await?;
+        ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
+        faults.push(key.path, "kv-ttl-rearmed", &fresh.key);
+        rearmed.push(fresh);
+    }
+    let now = observe_clock(deployment, successor).await?.wall_ms;
+    let forward_ms = rewind_ms + (last_expiry + 1_000 - now).max(1_000);
+    for slot in [old, successor, follower] {
+        shift_clock(deployment, &mut lab, faults, slot, rewind_ms, forward_ms).await?;
+    }
+    let crossed = view(deployment, successor.index, GROUP).await?;
+    ensure!(
+        crossed.member == elected.member
+            && crossed.term == elected.term
+            && crossed.history() == elected.history(),
+        "KV group changed owners during the second crossing"
+    );
+    for key in rearmed {
+        let (reply, _) = send(
+            deployment,
+            successor,
+            key.path,
+            &Command::new(client_id()?, 1)?,
+            &json!({"name":"get","key":key.key}),
+        )
+        .await?;
+        let current = observe(deployment, &old.public, &key.key).await?;
+        let now = observe_clock(deployment, successor).await?.wall_ms;
+        ensure!(
+            (last_expiry..key.expiry_floor_ms).contains(&now),
+            "{} readback missed the interval between the old and new expiries",
+            key.key
+        );
+        ensure!(
+            reply == key.state["value"] && current == key.state,
+            "old expiry changed the newer value, metadata or TTL for {}: {current}",
+            key.key
+        );
+        faults.push(key.path, "kv-ttl-survived", &key.key);
+        records
+            .get_mut(&key.path)
+            .context("missing KV baseline")?
+            .push(record(
+                "cellar::sdk::kv::Namespace::get",
+                &format!("rearmed/{}", key.key),
+                outcome(OutcomeKind::Observed, &key.state["value"], &key.state)?,
+                outcome(OutcomeKind::Observed, &reply, &current)?,
                 "none",
             ));
     }

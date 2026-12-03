@@ -10,14 +10,23 @@ const FILE: &str = "/sync-cut";
 const BYTES: &[u8] = b"file and business state at the same checkpoint";
 const INPUT: &[u8] = b"null";
 
-#[derive(Default)]
 pub(super) struct Signals {
+    store: Arc<catalog_fault::Store>,
     started: Notify,
     synced: Notify,
     returned: AtomicUsize,
 }
 
 impl Signals {
+    pub(super) fn new(store: Arc<catalog_fault::Store>) -> Self {
+        Self {
+            store,
+            started: Notify::new(),
+            synced: Notify::new(),
+            returned: AtomicUsize::new(0),
+        }
+    }
+
     pub(super) async fn invoke(&self, context: &Context) -> Result<Output> {
         let storage = context.storage()?;
         storage.tx(|tx| {
@@ -25,6 +34,9 @@ impl Signals {
             tx.put_json("sync-cut", &json!(BYTES))
         })?;
         let file = context.fs()?.open(FILE, OpenOptions::read_only())?;
+        // Admission can require an earlier S3 proof. Intercept the file
+        // checkpoint only after the original invocation owns its turn.
+        self.store.group_archive_writes.arm();
         self.started.notify_one();
         file.fsync().await?;
         self.returned.fetch_add(1, Ordering::AcqRel);
@@ -153,7 +165,6 @@ impl Receipt {
 pub(super) async fn lose_response(
     cluster: &ManagedCluster,
     history: &CellHistory,
-    store: &catalog_fault::Store,
     signals: &Signals,
     horizon: u64,
 ) -> Result<Receipt> {
@@ -165,8 +176,7 @@ pub(super) async fn lose_response(
         durability: Durability::S3,
         ..CommandOptions::new(CommandId::new(ClientId::new([204; 16])?, 1)?, horizon)
     };
-    let gate = &store.group_archive_writes;
-    gate.arm();
+    let gate = &signals.store.group_archive_writes;
     let hold = HeldArchive(gate);
     let mut pending =
         Box::pin(cell.command(&cell.contract(METHOD)?, INPUT.to_vec(), options.clone()));

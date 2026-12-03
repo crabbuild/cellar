@@ -8,6 +8,7 @@ producer's symbol list.
 """
 
 import argparse
+from collections import Counter
 import hashlib
 import heapq
 import io
@@ -689,6 +690,78 @@ def check_kv_operator_replacement(ledger, observations, entry, scenario, config)
             "Retained KV revision lacks a committed edit in its original ledger")
 
 
+def check_kv_retained_readback(ledger, observations, entry, scenario):
+    if (entry["id"], scenario) != ("kv-binding", "leader"):
+        return
+    events = [event for event in observations["events"]
+              if event["kind"] in {"retained-restart", "kv-retained-readback"}]
+    require([event["kind"] for event in events] == ["retained-restart", "kv-retained-readback"]
+            and len(events[0]["subjects"]) == 1 and events[0]["subjects"] == events[1]["subjects"],
+            "KV readback must use the retained replacement process after restart")
+
+    namespace = "cellar::sdk::kv::Namespace::"
+    counts = {namespace + name: count for name, count in (
+        ("get", 3), ("get_with_metadata", 1), ("get_many", 1),
+        ("get_many_with_metadata", 1), ("list", 1),
+    )}
+    before, after = Counter(), Counter()
+    for row in ledger["records"]:
+        result = row["observed"]
+        if row["symbol"] in counts and result["outcome"] == "observed":
+            key = row["symbol"], result["result_sha256"], result["state_sha256"]
+            target = after if row["identity"].startswith("retained/") else before
+            target[key] += 1
+    observed = Counter()
+    for (symbol, _, _), count in after.items():
+        observed[symbol] += count
+    require(observed == counts and not (after - before),
+            "KV retained reads must match the original values, metadata and continued page")
+    streamed = bytes([165]) * (1024 * 1024 + 37)
+    stream_sha = sha(json.dumps({"bytes": len(streamed), "sha256": sha(streamed)},
+                                separators=(",", ":")).encode())
+    require(after[(namespace + "get", stream_sha, stream_sha)] == 1,
+            "KV retained readback is missing the original external stream bytes")
+
+
+def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("kv-binding", "clock", "cell-group-raft"):
+        return
+    schedule = ("clock-leader-changed", "timer-recovered", "kv-ttl-absent",
+                "kv-ttl-rearmed", "kv-ttl-survived")
+    events = observations["events"]
+    phases = [event for event in events if event["kind"] in schedule]
+    require(tuple(event["kind"] for event in phases) == schedule,
+            "Missing or unordered KV TTL recovery evidence")
+    groups = [group for group in observations["groups"] if group["history"].startswith("kv/")]
+    require(len(groups) == 1, "KV clock recovery must identify its source history")
+    voters = set(groups[0]["voters"])
+    leaders = phases[0]["subjects"]
+    require(len(leaders) == len(set(leaders)) == 2 and set(leaders) <= voters
+            and phases[1]["subjects"] == leaders[1:],
+            "KV timer must recover on the successor of its original group")
+    key = f"case30/clock/{config['path']}"
+    require(all(event["subjects"] == [key] for event in phases[2:]),
+            "KV clock recovery changed the original key")
+    for kind, start, end in (("clock-backward", phases[1], phases[2]),
+                             ("clock-forward", phases[3], phases[4])):
+        changed = [event["subjects"][0] for event in events
+                   if event["kind"] == kind and start["sequence"] < event["sequence"] < end["sequence"]]
+        require(len(changed) == len(voters) and set(changed) == voters,
+                "KV TTL recovery requires measured clock changes on all voters")
+
+    symbol = "cellar::sdk::kv::Namespace::get"
+    rows = {row["identity"]: row["observed"] for row in ledger["records"] if row["symbol"] == symbol}
+    expired = rows.get(f"{key}/{symbol}", {})
+    fresh = rows.get(f"rearmed/{key}/{symbol}", {})
+    require(expired.get("outcome") == "observed"
+            and expired["result_sha256"] == expired["state_sha256"] == sha(b"null"),
+            "KV expiry lacks its absent readback during the rewind")
+    require(fresh.get("outcome") == "observed"
+            and fresh["result_sha256"] == sha(b'{"text":"rearmed"}')
+            and fresh["state_sha256"] != expired["state_sha256"],
+            "KV timer recovery lacks the newer value after crossing the old expiry")
+
+
 def check_queue_groups(observations, entry, scenario, config):
     if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
         return
@@ -838,6 +911,8 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+        check_kv_retained_readback(ledger, observations, entry, scenario)
+        check_kv_clock_recovery(ledger, observations, entry, scenario, config)
         check_queue_groups(observations, entry, scenario, config)
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
@@ -1007,6 +1082,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+    check_kv_retained_readback(ledger, observations, entry, scenario)
+    check_kv_clock_recovery(ledger, observations, entry, scenario, config)
     check_queue_groups(observations, entry, scenario, config)
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)

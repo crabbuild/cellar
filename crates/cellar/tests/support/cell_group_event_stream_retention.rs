@@ -65,31 +65,56 @@ async fn configure(
     definition: &events::Definition,
     operation: &str,
 ) -> Result<()> {
-    let mut status = invoke(
+    let submitted = invoke(
         cluster,
         consumer,
         sequence,
         "RetentionConfigure",
         json!({"definition":definition,"operation":operation}),
     )
-    .await?;
+    .await;
+    let (mut status, ambiguous) = match submitted {
+        Ok(status) => (status, None),
+        Err(error)
+            if error
+                .downcast_ref::<Arc<CellCommandError>>()
+                .is_some_and(|error| error.ambiguous) =>
+        {
+            (Value::Null, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
+    let mut observed_intent = ambiguous.is_none();
     let reconciled = cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        if status.is_null() {
+            // The catalog may already own the original operation even when the
+            // parent receipt cannot supply a result. Use observations only.
+            status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
+        }
         loop {
             ensure!(
-                status["resource"] == definition.resource.id && status["operation"] == operation,
-                "configuration changed its original identity: {status}"
+                status["resource"] == definition.resource.id,
+                "configuration status belongs to a different resource: {status}"
             );
-            if status["state"] == "active" {
+            if status["operation"] == operation {
+                observed_intent = true;
+                if status["state"] == "active" {
+                    ensure!(
+                        status["last_error"].is_null(),
+                        "active configuration reports failure: {status}"
+                    );
+                    return Ok::<_, anyhow::Error>(());
+                }
                 ensure!(
-                    status["last_error"].is_null(),
-                    "active configuration reports failure: {status}"
+                    status["state"] == "updating",
+                    "unexpected configuration state: {status}"
                 );
-                return Ok::<_, anyhow::Error>(());
+            } else {
+                ensure!(
+                    !observed_intent,
+                    "configuration changed its original operation: {status}"
+                );
             }
-            ensure!(
-                status["state"] == "updating",
-                "unexpected configuration state: {status}"
-            );
             // The catalog records failed attempts on the pending intent while
             // maintenance retains responsibility for the same operation.
             cellar::asyncrt::sleep(Duration::from_millis(50)).await;
@@ -97,8 +122,13 @@ async fn configure(
         }
     })
     .await;
-    reconciled
-        .with_context(|| format!("catalog and broker configuration did not agree: {status}"))?
+    reconciled.with_context(|| {
+        if let Some(error) = ambiguous {
+            format!("original configuration operation was not confirmed: {status}; {error:#}")
+        } else {
+            format!("catalog and broker configuration did not agree: {status}")
+        }
+    })?
 }
 
 async fn recreate_subscription(
@@ -275,8 +305,98 @@ async fn recreate_subscription(
     Ok(())
 }
 
-async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
-    named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
+async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
+    let old = managed_fixture::leader(&cluster.hosts, group).await?;
+    let successor = (old + 1) % cluster.hosts.len();
+    let member = MemberId::new(u64::try_from(successor)? + 1)?;
+    let source = cluster.hosts[old].group(group)?;
+    let target = cluster.hosts[successor].group(group)?;
+    let previous = source.replication_status(TIMEOUT).await?;
+    source
+        .transfer_leadership(
+            LeadershipTransfer {
+                target: member,
+                expected_term: previous.term,
+                expected_revision: previous.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await
+        .context("transfer the broker with a retained subscription lease")?;
+    let membership = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let current = target.status().await?;
+            if current.ready
+                && current.leader == Some(member.get())
+                && source.status().await?.leader == current.leader
+            {
+                return target
+                    .quorum_membership(TIMEOUT)
+                    .await
+                    .map_err(anyhow::Error::from);
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the successor broker must serve the same RF3 group")??;
+    ensure!(
+        membership.configuration().voters == [1, 2, 3]
+            && target.replication_status(TIMEOUT).await?.term > previous.term,
+        "broker transfer lost RF3 membership or kept the previous term"
+    );
+    Ok(())
+}
+
+async fn restart_after_committed_ack(
+    cluster: &mut ManagedCluster,
+    consumer: &CellHistory,
+    cut: &ack_recovery::AckCut,
+    fetch: &str,
+    receipt: &Value,
+) -> Result<()> {
+    let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    let cell = cluster.hosts[leader].cell(consumer.clone())?;
+    let contract = cell.contract("HoldAck")?;
+    let input = serde_json::to_vec(&json!({"fetch":fetch,"ack":true,"max_records":1}))?;
+    let original = ack_recovery::options(1, Durability::Quorum)?;
+    let initial = cluster
+        .hosts
+        .iter()
+        .map(RaftCells::performance)
+        .collect::<Vec<_>>();
+    let parent = cut
+        .hold(
+            cell.command(&contract, input.clone(), original.clone())
+                .boxed(),
+        )
+        .await?;
+    ensure!(
+        cut.receipt.lock().unwrap().as_deref() == receipt.as_str(),
+        "committed Ack changed the original leased receipt"
+    );
+    let (joined, result) =
+        futures_util::future::join(Box::pin(named_service::restart(cluster)), parent).await;
+    joined.context("restart after the committed retention Ack")?;
+    let error = result
+        .err()
+        .context("held Ack parent returned business output")?;
+    ensure!(error.command == original.id && error.ambiguous);
+    ack_recovery::wait_for_settlement(cluster, &initial, true).await?;
+    let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    let recovered = cluster.hosts[leader].cell(consumer.clone())?;
+    binding_recovery::interrupted(&recovered, &recovered.contract("HoldAck")?, input, original)
+        .await?;
+    ensure!(
+        cut.calls.load(Ordering::Acquire) == 1,
+        "recovery replayed the consumer callback"
+    );
+    Ok(())
+}
+
+async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> Result<()> {
+    let broker = named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
+    ensure!(broker != cluster.history);
     named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
     activate(cluster).await?;
     let source = CellHistory {
@@ -373,6 +493,13 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
         protected == snapshot,
         "retention collected an unacknowledged record: {protected}"
     );
+    move_broker(cluster, broker).await?;
+    let protected_after_transfer =
+        invoke(cluster, &consumer, &mut sequence, PAGE, stale.clone()).await?;
+    ensure!(
+        protected_after_transfer == snapshot,
+        "the new broker lost the protected, unacknowledged prefix"
+    );
     let held = invoke(cluster, &consumer, &mut sequence, "Consume", first_fetch).await?;
     ensure!(
         held == first,
@@ -422,28 +549,18 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
             == "AlreadyAcknowledged"
     );
 
+    let second_fetch = "22222222222222222222222222222222";
     let second = invoke(
         cluster,
         &consumer,
         &mut sequence,
         "Consume",
-        json!({"fetch":"22222222222222222222222222222222","ack":false,"max_records":1}),
+        json!({"fetch":second_fetch,"ack":false,"max_records":1}),
     )
     .await?;
     ensure!(second["encoded"] == json!([second_record["bytes"]]) && second["effects"] == 2);
     let second_receipt = second["receipt"].clone();
-    ensure!(
-        invoke(
-            cluster,
-            &consumer,
-            &mut sequence,
-            "Ack",
-            second_receipt.clone()
-        )
-        .await?
-            == "Acknowledged"
-    );
-    named_service::restart(cluster).await?;
+    restart_after_committed_ack(cluster, &consumer, cut, second_fetch, &second_receipt).await?;
     activate(cluster).await?;
 
     let empty = invoke(cluster, &consumer, &mut sequence, PAGE, Value::Null).await?;
@@ -518,7 +635,9 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
     } else {
         catalog_fault::Store::default()
     });
-    let (app, configuration) = application_for_selector(false, None, Some(retention_definition()))?;
+    let cut = Arc::new(ack_recovery::AckCut::default());
+    let (app, configuration) =
+        application_for_selector(false, Some(cut.clone()), Some(retention_definition()))?;
     app.validate_configuration(&configuration)?;
     let definitions = [
         ("Counter", Durability::Quorum),
@@ -547,7 +666,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
     ))
     .await?;
     let checked = domain
-        .run(Box::pin(exercise(&mut cluster)))
+        .run(Box::pin(exercise(&mut cluster, &cut)))
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity);

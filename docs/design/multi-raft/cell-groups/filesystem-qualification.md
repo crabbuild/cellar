@@ -99,13 +99,19 @@ the destination serves. Restore the object before running subsequent controls.
    The `filesystem-conformance` RustFS suite now invokes the same assertions
    in shared RF3 commands under both minima, then reconciles the I/O receipt
    and reads its files and business rows through another voter after retained
-   restart. Runtime qualification of the new suite remains open.
-   The S3 profiles also hold real archive writes until the file checkpoint
-   applies, require file `fsync` to wait for proof, and let the unchanged
-   invocation deadline cut its final response. The test requires an ambiguous
-   initial outcome followed by a proved interruption for the original command
-   and one checkpoint. A follower reads the exact file and business row before
-   and after retained restart.
+   restart. The authority check now holds the opening invocation across the
+   foreign call and requires `ESTALE`. After that invocation joins, the same
+   descriptor must refuse with `EBADF`. Both cuts exercise relative and
+   absolute paths, transaction rollback, and unchanged data in both cells.
+   All four native RF3 profiles and the Fleet control passed at `c19b2e74c`.
+   The combined-source and RustFS conformance runs remain open.
+   The S3 profiles arm the archive-write hold after the invocation opens the
+   staged file. Earlier admission proofs can complete before the fixture holds
+   the file checkpoint publication. The fixture requires `fsync` to wait for
+   proof and lets the unchanged invocation deadline cut the final response.
+   It checks the original command's ambiguous response, then its proved
+   interruption with one checkpoint. A follower reads the exact file and
+   business row before and after retained restart.
 2. Exercise the same public surfaces after losing a successful reply, after
    losing the leader and current quorum, and through retained restart,
    movement, park/wake and archive recovery. The successor must observe the
@@ -121,7 +127,12 @@ the destination serves. Restore the object before running subsequent controls.
    voters from the older cut and checks the exact images and receipts. The
    restored registered operation reads file bytes and business state through
    the SDK before reclaiming the archived chunk debt. The fixture covers
-   materialized and extent images. Runtime qualification is pending.
+   materialized and extent images. The first native run stopped before the
+   overwrite when both source receipt slots remained occupied. The native run
+   at `0dbd70d78` passed both modes after advancing the captured source
+   clock past the oldest live receipt's horizon. The older cut still contains
+   both original receipts for exact replay. The combined-source and real
+   RustFS runs remain open.
 4. Emit case 8, 25 and 27 driver ledgers from the exact primitive runner
    commands. Include the operation identity, typed outcome, configured proof,
    observed state and restored bytes. Retain the Docker journal for each
