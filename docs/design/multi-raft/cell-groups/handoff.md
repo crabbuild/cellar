@@ -355,9 +355,12 @@ JavaScript and 592 Python cells.
    first public write finished at 4,942 ms. Its separate state read then
    timed out after submitting the final KV get. The second run expired
    before the parent fetch returned. Both runs used owned RustFS with the
-   original five-second deadline. The experimental change stays outside
-   the branch while the byte-bounded variant is being checked. The full
-   compound binding scenario remains open.
+   original five-second deadline. The byte-bounded variant was tested on
+   host source `279f9eaae`. One run expired during the first combined
+   write and the repeat expired during initial SQL setup after its child
+   returned. Both used owned RustFS. These runs used different host
+   source from the first experiment. The variant stays outside the
+   branch, and the full compound binding scenario remains open.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
