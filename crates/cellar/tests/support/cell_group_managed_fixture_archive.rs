@@ -3,6 +3,17 @@
 //! Explicit archive initialization for the managed fixture.
 
 use super::*;
+use cellar::application::consensus::verification::cell_groups::{
+    CellGroupApplyImages, CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
+    CellGroupArchiveStore, CellGroupTransferTarget, GroupRoute, ManifestPageStore,
+};
+use cellar_ltx::{
+    generation::{GenerationStore, ReadServices},
+    internal::{CacheLimits, NodeExtentStore, EXTENT_BYTES},
+    stream_snapshot::{ScratchLimits, ScratchPool},
+    DirectFileSystem,
+};
+use rand::RngCore as _;
 
 pub fn configure(config: &mut RaftCellsConfig) {
     config.shared.checkpoints = Some(checkpoint_limits());
@@ -52,4 +63,98 @@ pub async fn initialize(
         .verify_archive(history, &std::fs::read(intent)?, TIMEOUT)
         .await?;
     Ok(())
+}
+
+pub fn store(
+    base: std::path::PathBuf,
+    route: GroupRoute,
+    rooted: bool,
+) -> Result<CellGroupTransferTarget> {
+    store_with_filesystem(base, route, rooted, Arc::new(DirectFileSystem))
+}
+
+pub fn store_with_filesystem(
+    base: std::path::PathBuf,
+    route: GroupRoute,
+    rooted: bool,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+) -> Result<CellGroupTransferTarget> {
+    let scratch = ScratchPool::new(ScratchLimits {
+        max_bytes: 32 * 1024 * 1024,
+        max_files: 1,
+    })?;
+    let services = ReadServices {
+        now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+        fill_random: Arc::new(|bytes| cellar::asyncrt::rng("transition-precopy").fill_bytes(bytes)),
+    };
+    let images = if rooted {
+        CellGroupApplyImages::Extents {
+            images: NodeExtentStore::open(
+                base.join("extents"),
+                filesystem.clone(),
+                Default::default(),
+            )?,
+            services,
+            limits: Default::default(),
+            cache_directory: base.join("cache"),
+            cache_pool: scratch.clone(),
+            cache: CacheLimits {
+                max_cached_bytes: EXTENT_BYTES,
+                max_cached_extents: 1,
+            },
+        }
+    } else {
+        CellGroupApplyImages::Materialized {
+            images: GenerationStore::open(
+                base.join("images"),
+                filesystem.clone(),
+                Default::default(),
+            )?,
+            services,
+        }
+    };
+    let limits = limits();
+    Ok(CellGroupTransferTarget {
+        store: CellGroupArchiveStore::new(
+            route,
+            ManifestPageStore::open(
+                &base.join("pages"),
+                filesystem,
+                limits.manifest_pages,
+                limits.manifest_bytes,
+                limits.retained_roots,
+            )?,
+            images,
+            limits.manifest,
+            limits.entries,
+            limits.max_effect_rows,
+        )?,
+        scratch,
+        directory: base,
+    })
+}
+
+pub async fn acquire_hold(
+    domain: &ExecutionDomain,
+    registry: &CellGroupArchiveRegistry,
+) -> Result<CellGroupArchiveHold> {
+    Ok(cellar::asyncrt::timeout(TIMEOUT, async {
+        let mut intent = registry.prepare_acquire(domain).await?;
+        loop {
+            match registry.acquire(domain, &intent).await {
+                Ok(hold) => return Ok(hold),
+                // A newer registry revision has fenced this exact intent.
+                Err(CellGroupArchiveError::Expired) => {
+                    intent = registry.prepare_acquire(domain).await?;
+                }
+                // Reconcile the same allocation until a hold or definite
+                // expiry is observed. The archive publisher is still live.
+                Err(CellGroupArchiveError::Conflict | CellGroupArchiveError::Unconfirmed) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??)
 }

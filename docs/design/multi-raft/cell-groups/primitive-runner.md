@@ -779,6 +779,21 @@ old deadline while the newer value's TTL is still live. The verifier checks
 the original key, both sets of voter clock readings and the two readbacks.
 This expanded clock run still needs constrained Docker and RustFS results.
 
+The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
+completed the three voter clock rewinds to -31,807 ms. The SDK readback
+timed out, all three voters reported `NodeLeaseExpired`, and the report
+contains no cell results. The runner interposes process-wide `CLOCK_REALTIME`,
+which the node lease and primitive timers both sample. In a focused decision
+core reproduction, a renewal kept the original authority during the write,
+then fenced on CAS completion because the candidate expiry computed from the
+rewound wall clock was below the previously observed wall time. The physical
+logs did not record which renewal path each voter took. Capture the exact
+renewal attempts and wall/monotonic observations alongside the runner clock
+actions. New clock journal entries record the host time of the confirmed
+offset readback for correlation with voter logs. The case still needs the
+ordinary readbacks within their original deadlines and proof that expired
+node authority cannot serve.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
@@ -822,10 +837,12 @@ This expanded clock run still needs constrained Docker and RustFS results.
    enrolled KV cell with the same counter. It loses a successful conditional
    edit reply and checks the exact revision, value, metadata and absolute
    expiry before the kill and after the replacement's retained restart.
-   Repeating the old condition must conflict, and a fresh condition must
-   advance the revision once. This lane needs a constrained result.
-   The admin `retry` lane still needs a caller-owned identity for original
-   receipt replay. The verifier rejects
+   The leader driver uses the opt-in signed edit identity for the large value.
+   The original request must return the retained receipt, and changed input
+   under that identity must conflict. The old condition on the ordinary edit
+   route must also conflict, and a fresh condition must advance the revision
+   once. The constrained leader result and the separate admin `retry` driver
+   remain open. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.

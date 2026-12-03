@@ -6,6 +6,9 @@ use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[path = "cell_group_event_stream_retirement.rs"]
+mod retirement;
+
 const AGE_MS: i64 = 500;
 const PAGE: &str = "RetentionPage";
 
@@ -32,6 +35,9 @@ pub(super) async fn read_page(
         Err(error) => match error.downcast_ref::<events::DeliveryError>() {
             Some(failure) if failure.code == events::ErrorCode::CursorExpired => {
                 Ok(json!({"error":failure.code.as_str(),"data":failure.data}))
+            }
+            Some(failure) if failure.code == events::ErrorCode::DestinationDeleted => {
+                Ok(json!({"error":failure.code.as_str()}))
             }
             _ => Err(error),
         },
@@ -139,7 +145,7 @@ async fn recreate_subscription(
     original: events::SubscriptionStatus,
     receipt: Value,
     cursors: (&str, Value),
-) -> Result<()> {
+) -> Result<(i64, Value)> {
     let (continuation, stale) = cursors;
     let mut replacement = retention_definition();
     replacement.revision += 1;
@@ -302,10 +308,10 @@ async fn recreate_subscription(
             && settled.lease.is_none()
             && invoke(cluster, consumer, sequence, "Effects", Value::Null).await? == 3
     );
-    Ok(())
+    Ok((replacement.revision, delivery["receipt"].clone()))
 }
 
-async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
+async fn move_service(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
     let old = managed_fixture::leader(&cluster.hosts, group).await?;
     let successor = (old + 1) % cluster.hosts.len();
     let member = MemberId::new(u64::try_from(successor)? + 1)?;
@@ -322,7 +328,7 @@ async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()
             TIMEOUT,
         )
         .await
-        .context("transfer the broker with a retained subscription lease")?;
+        .context("transfer the EventStream service leader")?;
     let membership = cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
             let current = target.status().await?;
@@ -339,11 +345,11 @@ async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()
         }
     })
     .await
-    .context("the successor broker must serve the same RF3 group")??;
+    .context("the successor must serve the same EventStream RF3 group")??;
     ensure!(
         membership.configuration().voters == [1, 2, 3]
             && target.replication_status(TIMEOUT).await?.term > previous.term,
-        "broker transfer lost RF3 membership or kept the previous term"
+        "service leader transfer lost RF3 membership or kept the previous term"
     );
     Ok(())
 }
@@ -397,7 +403,7 @@ async fn restart_after_committed_ack(
 async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> Result<()> {
     let broker = named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
     ensure!(broker != cluster.history);
-    named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
+    let catalog = named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
     activate(cluster).await?;
     let source = CellHistory {
         cluster: cluster.history.cluster,
@@ -493,7 +499,7 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> R
         protected == snapshot,
         "retention collected an unacknowledged record: {protected}"
     );
-    move_broker(cluster, broker).await?;
+    move_service(cluster, broker).await?;
     let protected_after_transfer =
         invoke(cluster, &consumer, &mut sequence, PAGE, stale.clone()).await?;
     ensure!(
@@ -608,17 +614,31 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> R
         pending["pending_rows"] == "0",
         "replayed source receipt opened another delivery"
     );
-    recreate_subscription(
+    let continuation = snapshot["next"].as_str().context("retained tail cursor")?;
+    let (revision, last_ack) = recreate_subscription(
         cluster,
         source.history(),
         &consumer,
         &mut sequence,
         status,
         second_receipt,
-        (
-            snapshot["next"].as_str().context("retained tail cursor")?,
-            stale,
-        ),
+        (continuation, stale),
+    )
+    .await?;
+    seal_source(
+        cluster,
+        source.history(),
+        &mut sequence,
+        "99999999999999999999999999999999",
+    )
+    .await?;
+    retirement::qualify(
+        cluster,
+        (broker, catalog),
+        &consumer,
+        &mut sequence,
+        revision,
+        (continuation, last_ack),
     )
     .await
 }
@@ -689,6 +709,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
 }
 
 pub async fn qualify(real: bool) -> Result<()> {
+    ack_recovery::install_trace();
     for rooted in [false, true] {
         Box::pin(run(real, rooted))
             .await

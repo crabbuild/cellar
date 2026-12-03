@@ -2,7 +2,7 @@
 
 //! Shared Workflow behavior and assertions for Fleet and shared-group execution.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use cellar::application::workflow::{
     Backoff, BatchCreateOptions, CreateOptions, Delay, Duration as WfDuration, Event,
     InstanceEventType, RestartFrom, RestartOptions, Retention, Retries, RollbackOptions, SendEvent,
@@ -20,6 +20,8 @@ use std::sync::{
 use tokio::sync::Notify;
 
 pub(crate) const SCRIPT: &str = "native-workflow-cell";
+pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
+pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
 
 pub(crate) fn sink_scope() -> String {
     cellar_native::cell_id::Namespace::new(
@@ -49,6 +51,9 @@ pub(crate) struct Signals {
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
     pub(crate) v2_rollback: Mutex<Vec<(String, u64)>>,
+    pub(crate) compensation_provider: bool,
+    pub(crate) reserve_activity_key: Mutex<Option<String>>,
+    pub(crate) provider_receipts: Mutex<Vec<(String, bool)>>,
     pub(crate) compensation_overlap: AtomicBool,
     pub(crate) stream_runs: AtomicUsize,
     pub(crate) extra_cells: Mutex<Vec<String>>,
@@ -58,6 +63,43 @@ pub(crate) struct Signals {
     pub(crate) stream_retries: AtomicUsize,
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
+}
+
+async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {
+    use cellar::sdk::blob::{Conditional, GetOptions, GetResult, WriteOptions};
+
+    let bucket = context.blob(COMPENSATION_BINDING)?;
+    let expected = b"undo-reserve";
+    match bucket.get(context, key, GetOptions::default()).await? {
+        GetResult::Body(mut body) => {
+            ensure!(body.bytes(context).await? == expected);
+            return Ok(false);
+        }
+        GetResult::Missing => (),
+        GetResult::Unmet(_) => anyhow::bail!("unconditional compensation lookup was refused"),
+    }
+    let created = bucket
+        .put(
+            context,
+            key,
+            expected.to_vec(),
+            WriteOptions {
+                only_if: Some(Conditional {
+                    etag_does_not_match: Some("*".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    if created.is_some() {
+        return Ok(true);
+    }
+    let GetResult::Body(mut body) = bucket.get(context, key, GetOptions::default()).await? else {
+        anyhow::bail!("provider refused creation without a retained compensation receipt");
+    };
+    ensure!(body.bytes(context).await? == expected);
+    Ok(false)
 }
 
 struct Dropped(Arc<Signals>);
@@ -246,19 +288,27 @@ pub(crate) async fn workflow(
                 let forward = signals.clone();
                 let reverse = signals.clone();
                 let ctx = context.clone();
+                let forward_step = steps.clone();
                 steps
                     .run_with_rollback(
                         name,
                         StepConfig::default(),
-                        move |_| async move {
+                        move |attempt| async move {
                             forward.v2_forward.fetch_add(1, Ordering::SeqCst);
+                            if forward.compensation_provider && name == "reserve" {
+                                *forward.reserve_activity_key.lock().unwrap() =
+                                    Some(forward_step.idempotency_key(&attempt));
+                            }
                             StructuredValue::from_json(json!(name))
                         },
                         RollbackOptions::new(move |rollback| {
                             let reverse = reverse.clone();
                             let ctx = ctx.clone();
                             async move {
-                                assert_eq!(rollback.output.unwrap().to_json()?, json!(name));
+                                assert_eq!(
+                                    rollback.output.as_ref().unwrap().to_json()?,
+                                    json!(name)
+                                );
                                 {
                                     let mut observed = reverse.v2_rollback.lock().unwrap();
                                     if restarting
@@ -277,6 +327,15 @@ pub(crate) async fn workflow(
                                 }
                                 if restarting && name == "reserve" {
                                     let _owned = Dropped(reverse.clone());
+                                    if reverse.compensation_provider {
+                                        let key = rollback.idempotency_key();
+                                        let created = reconcile_compensation(&ctx, &key).await?;
+                                        reverse
+                                            .provider_receipts
+                                            .lock()
+                                            .unwrap()
+                                            .push((key, created));
+                                    }
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
                                 } else if held && name == "charge" {

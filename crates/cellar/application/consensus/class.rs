@@ -1986,6 +1986,18 @@ impl RaftClass {
                 super::CommandFailure::UnsupportedCapability
             );
         }
+        if id
+            .client
+            .bytes()
+            .starts_with(super::super::kv::EDIT_IDENTITY_PREFIX)
+        {
+            anyhow::ensure!(
+                self.name == crate::deploy::KV_CLASS
+                    && contract.operation == super::super::kv::OPERATOR
+                    && !nonce,
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         let ingress_class = matches!(
             self.name.as_str(),
             crate::deploy::SQL_CLASS

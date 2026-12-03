@@ -319,6 +319,67 @@ impl RaftCells {
         self.submit_sql(admitted, call_scope, deadline, Origin::KvOperator)
     }
 
+    pub(crate) async fn lookup_kv_edit(
+        &self,
+        name: Option<&str>,
+        identity: &crate::application::kv::PutIdentity,
+        args: &RpcData,
+        deadline: u64,
+    ) -> anyhow::Result<Option<RpcData>> {
+        use crate::application::kv::raft_wire::remaining;
+        let route = self
+            .handle
+            .core
+            .host
+            .kv_operator_route(identity.target.cell.as_str(), &self.handle.core.log)?;
+        anyhow::ensure!(
+            identity.target.cluster == route.cluster
+                && identity.target.namespace == route.namespace
+                && identity.target.cell == route.cell,
+            super::super::CommandFailure::WrongIncarnation
+        );
+        let input = native_rpc::encode_request(name, args, route.max_input_bytes)?;
+        let cell = self.cell(identity.target.clone())?;
+        let response = cell
+            .receipt_direct(
+                CellReceiptRequest {
+                    id: identity.command,
+                    contract: route.contract,
+                    input,
+                    durability: route.durability,
+                },
+                remaining(deadline)?,
+            )
+            .await?;
+        anyhow::ensure!(
+            response.observation().version.history == identity.target
+                && response.command() == identity.command
+                && response.durability() >= route.durability,
+            super::super::CommandFailure::CorruptState
+        );
+        if let Some(receipt) = response.receipt() {
+            anyhow::ensure!(
+                receipt.retry_until_ms() == identity.retry_until_ms,
+                super::super::CommandFailure::CorruptState
+            );
+            if let Some(interrupted) = receipt.interruption() {
+                return Err(interrupted.into());
+            }
+            remaining(deadline)?;
+            return Ok(Some(native_rpc::decode_response(receipt.result())?));
+        }
+        let wall = u64::try_from(crate::asyncrt::wall_ms())?;
+        anyhow::ensure!(
+            identity.retry_until_ms > wall,
+            super::super::CommandFailure::CommandExpired
+        );
+        anyhow::ensure!(
+            identity.retry_until_ms - wall <= route.max_retry_window_ms,
+            RuntimeError::Invalid("KV edit retry horizon exceeds the receipt window".into())
+        );
+        Ok(None)
+    }
+
     pub(crate) fn workflow_operator(
         &self,
         admitted: crate::outbound_rpc::Admitted,
@@ -470,9 +531,15 @@ impl RaftCells {
                 }
             };
             if let Some(identity) = identified {
+                use crate::application::kv;
+                let client = identity.command.client.bytes();
                 anyhow::ensure!(
-                    matches!(&origin, Origin::Binding)
-                        && method == crate::application::kv::PUT_IDENTIFIED
+                    ((matches!(&origin, Origin::Binding)
+                        && method == kv::PUT_IDENTIFIED
+                        && client.starts_with(kv::PUT_IDENTITY_PREFIX))
+                        || (matches!(&origin, Origin::KvOperator)
+                            && method == kv::OPERATOR
+                            && client.starts_with(kv::EDIT_IDENTITY_PREFIX)))
                         && scope
                             .split_once(':')
                             .is_some_and(|(class, _)| class == crate::deploy::KV_CLASS),

@@ -930,8 +930,15 @@ class DockerContractTests(unittest.TestCase):
                 platform.control_voter("clock-offset", 0, container, -2501)
             voter["clock_directory"] = str(clock)
             platform.create(voter)
-            self.assertEqual(platform.control_voter("clock-offset", 0, container, -2501),
-                             {"process": container, "offset_ms": -2501})
+            confirmed_ns = 1_801_023_004_005_006_007
+            with mock.patch.object(docker.time, "time_ns", return_value=confirmed_ns):
+                self.assertEqual(platform.control_voter("clock-offset", 0, container, -2501),
+                                 {"process": container, "offset_ms": -2501})
+            self.assertEqual(platform.clock_events, [{
+                "Type": "runner-clock", "Action": "offset",
+                "Actor": {"ID": container, "Attributes": {"before": "0", "after": "-2501"}},
+                "timeNano": confirmed_ns,
+            }])
             self.assertEqual((clock / "offset-ms").read_text(), "-2501\n")
             self.assertEqual((peer / "offset-ms").read_text(), "0\n")
             self.assertEqual((clock / "offset-ms").stat().st_mode & 0o777, 0o444)

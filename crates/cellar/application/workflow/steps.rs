@@ -3,6 +3,7 @@
 //! Workflow invocation values, retry configuration and typed step failures.
 use super::{CronSchedule, Duration, ErrorRecord};
 use cellar_native::clone::StructuredValue;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -145,6 +146,27 @@ pub struct Attempt {
     pub timeout: Duration,
 }
 
+pub(super) enum EffectPhase {
+    Forward,
+    Rollback,
+}
+
+pub(super) fn idempotency_key(generation: &str, attempt: &Attempt, phase: EffectPhase) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"cellar-workflow-effect-1\0");
+    digest.update(match phase {
+        EffectPhase::Forward => [0],
+        EffectPhase::Rollback => [1],
+    });
+    digest.update((generation.len() as u64).to_be_bytes());
+    digest.update(generation.as_bytes());
+    digest.update(attempt.count.to_be_bytes());
+    for unit in &attempt.name {
+        digest.update(unit.to_be_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
 #[derive(Clone, Debug)]
 pub struct StepFailure {
     pub record: ErrorRecord,
@@ -170,3 +192,51 @@ impl std::fmt::Display for StepFailure {
 }
 
 impl std::error::Error for StepFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_key_survives_retries_and_separates_operations() {
+        let generation = "bf60cb11-fa80-4c26-b019-2fac7719b2a4";
+        let mut attempt = Attempt {
+            name: vec![u16::from(b'x'), 0xd800],
+            count: 3,
+            attempt: 1,
+            retry_limit: 5.0,
+            retry_delay: None,
+            backoff: None,
+            timeout: Duration::Milliseconds(1.0),
+        };
+        let key = idempotency_key(generation, &attempt, EffectPhase::Forward);
+        assert_eq!(
+            key,
+            "074957f6e13920cbcf4b2cf8dbc3a404e82b4afa95c135abeda34b6c726a6c9a"
+        );
+        attempt.attempt = 2;
+        assert_eq!(
+            idempotency_key(generation, &attempt, EffectPhase::Forward),
+            key
+        );
+        assert_ne!(
+            idempotency_key(generation, &attempt, EffectPhase::Rollback),
+            key
+        );
+        assert_ne!(
+            idempotency_key("new-generation", &attempt, EffectPhase::Forward),
+            key
+        );
+        attempt.name[1] = 0xd801;
+        assert_ne!(
+            idempotency_key(generation, &attempt, EffectPhase::Forward),
+            key
+        );
+        attempt.name[1] = 0xd800;
+        attempt.count = 4;
+        assert_ne!(
+            idempotency_key(generation, &attempt, EffectPhase::Forward),
+            key
+        );
+    }
+}

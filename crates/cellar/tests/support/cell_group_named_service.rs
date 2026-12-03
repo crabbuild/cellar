@@ -166,7 +166,7 @@ pub async fn restart_after_close(
 pub async fn restart_with_probe(
     cluster: &mut ManagedCluster,
     probe: impl for<'a> FnOnce(
-        &'a ManagedCluster,
+        &'a mut ManagedCluster,
         u8,
     ) -> futures_util::future::BoxFuture<'a, Result<()>>,
 ) -> Result<()> {

@@ -10,6 +10,10 @@ mod cli;
 mod identified_put;
 #[path = "cell_group_operator_ingress.rs"]
 mod ingress;
+#[path = "cell_group_kv_payload_archive.rs"]
+mod payload_archive;
+#[path = "cell_group_kv_payload_fault.rs"]
+mod payload_fault;
 #[path = "cell_group_kv_revisions.rs"]
 mod revisions;
 #[path = "cell_group_kv_stream.rs"]
@@ -124,13 +128,34 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
         "Contract" => kv_contract::basic(context, &namespace).await?,
         "Large" => kv_contract::large(context, &namespace).await?,
         "PublicLarge" => kv_contract::large(context, &context.kv("SIDE")?).await?,
+        "ReplaceLarge" => {
+            namespace
+                .put_text(
+                    context,
+                    "large",
+                    payload_archive::REPLACEMENT,
+                    Default::default(),
+                )
+                .await?;
+        }
+        "ReadReplacement" => {
+            let current = namespace.get(context, "large", ReadType::Text).await?;
+            ensure!(
+                matches!(current, Some(ReadValue::Text(value)) if value == payload_archive::REPLACEMENT)
+            );
+        }
         "StreamDeadline" => {
             streams::deadline(context).await?;
             streams::publication_deadline(context).await?;
         }
-        "ReadLarge" => {
+        "ReadLarge" | "ReadSideLarge" => {
+            let binding = if method == "ReadLarge" {
+                namespace
+            } else {
+                context.kv("SIDE")?
+            };
             let Some(ReadValue::Bytes(value)) =
-                namespace.get(context, "large", ReadType::Bytes).await?
+                binding.get(context, "large", ReadType::Bytes).await?
             else {
                 anyhow::bail!("large KV value absent")
             };
@@ -539,6 +564,12 @@ pub async fn qualify_inline_read_boundaries() -> Result<()> {
 }
 
 pub async fn qualify_payload_recovery(real_rustfs: bool, external: bool) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     qualify_case(real_rustfs, external, Coverage::PayloadRecovery).await
 }
 
@@ -857,6 +888,11 @@ async fn run(
                 }
                 sequence += 1;
             }
+            let original_payload = if coverage == Coverage::PayloadRecovery {
+                Some(payload_fault::locate(&cluster).await?)
+            } else {
+                None
+            };
             if let Some(backend) = backend.filter(|_| coverage != Coverage::PayloadRecovery) {
                 let before = local_preparations(&cluster)?;
                 let _observation = StoreFault::enable(&cluster.fixtures[0].store.observe_cell_payloads);
@@ -948,7 +984,9 @@ async fn run(
                 payload_recovery_usage(&cluster, "after-denial")?;
             }
             public_ok(&cluster, 2, "ReadLarge").await?;
-            if coverage == Coverage::PayloadRecovery {
+            if let Some(original_payload) = original_payload {
+                payload_fault::qualify(&cluster, &original_payload).await?;
+                Box::pin(payload_archive::qualify(&cluster, kv_group, &original_payload)).await?;
                 payload_recovery_usage(&cluster, "restored")?;
                 return Ok(());
             }

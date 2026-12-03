@@ -246,18 +246,28 @@ async fn deliveries_on(deployment: &Deployment, slot: usize) -> Result<Vec<Deliv
 }
 
 async fn drain(deployment: &Deployment, observer: usize, dead_count: f64) -> Result<()> {
+    let mut source = None;
+    let mut dead = None;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if count(&backlog(deployment, observer, "Q0").await?)? == 0.0
-                && count(&backlog(deployment, observer, "D0").await?)? == dead_count
-            {
-                return Ok::<_, anyhow::Error>(());
+            let source_count = count(&backlog(deployment, observer, "Q0").await?)?;
+            source = Some(source_count);
+            if source_count == 0.0 {
+                let observed = count(&backlog(deployment, observer, "D0").await?)?;
+                dead = Some(observed);
+                if observed == dead_count {
+                    return Ok::<_, anyhow::Error>(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .context("Queue delivery and settlement did not finish")?
+    .with_context(|| {
+        format!(
+            "Queue drain on voter {observer} timed out. Last observed Q0={source:?} and D0={dead:?}, expected Q0=0 and D0={dead_count}"
+        )
+    })?
 }
 
 fn check_deliveries(batches: &[DeliveredBatch], path: Path) -> Result<()> {
@@ -393,7 +403,9 @@ impl Queue {
                 &deployment.configuration.minimum,
             )?;
             let expected_dead = (slot + usize::from(name == "send-batch")) as f64;
-            drain(deployment, observer, expected_dead).await?;
+            drain(deployment, observer, expected_dead)
+                .await
+                .with_context(|| format!("{tag} Queue baseline {name} on voter {slot}"))?;
         }
         check_deliveries(&deliveries(deployment).await?, path)?;
         let operation = Operation::new(path, "metrics", "Q0", Value::Null, None)?;

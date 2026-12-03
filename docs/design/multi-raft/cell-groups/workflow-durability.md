@@ -37,6 +37,13 @@ callback entry. Completed results are checkpointed before returning to dependent
 steps; compensation follows the same ordering. A storage/proof failure escapes
 the replay engine rather than becoming a successful business result.
 
+Use `Step::idempotency_key` with the attempt received by a forward callback,
+or `RollbackContext::idempotency_key` inside a compensation callback. The key
+binds the Workflow generation, step name, occurrence and direction. Retries
+and owner changes preserve it. Provider-side idempotency, lookup, retention
+and execution fencing remain separate requirements. A step with more than one
+external operation can give each operation its own stable suffix.
+
 Sleep, event and retry deadlines become new committed alarm generations. They
 release the physical callback instead of retaining a per-instance idle task.
 Late completion cannot clear a replacement installation or write another
@@ -220,6 +227,19 @@ The fixture follows the bounded operator history pages during the hold,
 after the refused startup and retained restart, and after completion. These
 checks bind the resumed attempt to the original definition, generation and
 event prefix, and require the rejected deployment to enter zero callbacks.
+The extended retained restart drill attempts three changes on the retained
+voter roots. It changes only the handler digest, changes only the definition,
+and removes the Workflow binding and handler. Each candidate must refuse
+with a contract mismatch. A newly constructed registry with the original
+deployment contract then resumes the pending compensation. The previously
+reported passes predate these additional cuts.
+The live-transfer and retained-restart drills also hold compensation after a
+configured Blob provider commits an object for the original idempotency key.
+The successor must read the exact retained bytes under that key before
+settling the original attempt. The fixture compares the provider's receipt
+independently and checks that only the first owner created it. These follow-up
+checks use a local SQLite Blob provider alongside either Raft archive backend.
+Their runtime results and the independent voter-process gate remain open.
 The live-election variant transfers the Workflow group while a compensation
 callback waits. It requires fresh quorum membership in the next term and
 unchanged voter boots. The old callback must drop before the successor enters

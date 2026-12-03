@@ -14,6 +14,18 @@ pub struct RollbackContext {
 }
 
 impl RollbackContext {
+    /// Derive the provider idempotency key for this compensation.
+    ///
+    /// It stays stable across compensation retries and owner changes and has
+    /// its own namespace apart from the forward activity.
+    pub fn idempotency_key(&self) -> String {
+        super::steps::idempotency_key(
+            &self.origin.generation,
+            &self.ctx,
+            super::steps::EffectPhase::Rollback,
+        )
+    }
+
     pub fn stream_output(&self, context: &Context) -> Result<Option<StreamOutput>> {
         context.check_binding_turn()?;
         ensure!(

@@ -16,6 +16,10 @@ pub use operator_read::qualify as qualify_operator_read_boundaries;
 mod idle_hint;
 pub use idle_hint::qualify as qualify_idle_successor;
 
+#[path = "cell_group_queue_paused_purge.rs"]
+mod paused_purge;
+pub use paused_purge::qualify as qualify_paused_purge;
+
 const FAST: &str = "quorum-fast";
 
 #[path = "cell_group_queue_transfers.rs"]

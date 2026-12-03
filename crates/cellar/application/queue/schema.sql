@@ -45,6 +45,10 @@ CREATE INDEX IF NOT EXISTS __sys_queue_messages_lease
          ON __sys_queue_messages (leased_until, seq)
          WHERE lease_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS __sys_queue_messages_purge_due
+         ON __sys_queue_messages (leased_until, seq)
+         WHERE purge_on_settle = 1 AND lease_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS __sys_queue_messages_moving
          ON __sys_queue_messages (seq)
          WHERE dlq_target IS NOT NULL;
