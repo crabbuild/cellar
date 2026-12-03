@@ -734,7 +734,11 @@ reproduced a deadline before the business checkpoint in both minima on its
 diagnostic source. Quorum retained the source arm and target reservation.
 S3 retained the reservation and had yet to prove the arm. The follow-up's
 main-based build also hit Rust E0275 in the archive settlement client
-`Send` bound.
+`Send` bound. The capacity fixture now traces the source decision at
+the target, including the source durability minimum, and keeps typed query
+refusals, deadlines and archive failures visible to the controller. Compare
+reservation-open, target reservation, arm and callback checkpoint in a single
+run before choosing a settlement fix.
 
 Restore the native build, then verify durable arm, exact child settlement and
 parent output proof with independent source and target process loss. Managed

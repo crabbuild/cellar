@@ -101,6 +101,15 @@ async fn run_case(
     store: Arc<catalog_fault::Store>,
     capacity: Option<bindings::RecoveryCapacity>,
 ) -> Result<()> {
+    if capacity.is_some() {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("warn,cellar::raft::binding=debug")
+        });
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     let checkpoint = Arc::new(Notify::new());
     let mut cluster = Box::pin(bindings::start_with_recovery_observer(
         rooted,
