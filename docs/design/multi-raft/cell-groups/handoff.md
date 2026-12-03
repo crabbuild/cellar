@@ -177,7 +177,11 @@ The Docker operation journal now records whether an outbound `Configure` can
 have reached the helper. Reopen durably refuses the original operation if its
 entry marker is still present. An operation whose entry was admitted retains
 its pending outcome until authority can reconcile it. The focused journal
-test exercises both durable cuts. Physical owner-kill evidence remains due.
+test covers both durable cuts. The standalone Docker owner-kill case kills a
+separate process that holds the controller and backend journals. It checks
+that the exact Engine process survives the owner kill, that reopen joins it,
+and that replay returns the original receipt without a second file mutation.
+The physical case still needs its isolated Docker run.
 
 The [volume recovery design](provider-volume-recovery.md#transferring-the-retention-hold)
 now specifies when the provider can release an upload hold to the archive

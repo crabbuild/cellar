@@ -190,6 +190,7 @@ SUITES = {
         "native_cell_groups_docker",
         (
             "docker_backend_joins_processes_and_retains_original_receipts",
+            "docker_backend_reopens_exact_receipt_after_owner_kill",
             "docker_backend_shutdown_fences_processes_when_journal_fails",
             "docker_backend_seals_expired_unsubmitted_deletes_without_replay",
             "rustfs_native_docker_executes_and_recovers_shared_quorum",
@@ -201,7 +202,7 @@ SUITES = {
             "rustfs_native_sandbox_start_shares_parent_output_proof",
         ),
         "Bounded normal native Container/Sandbox execution against an explicitly selected Linux Engine and real RustFS, including physical fencing, original receipts and source Quorum/S3 admission.",
-        "The three standalone backend cases use trusted metadata, including failed-journal shutdown and durable expiry seals for controller submissions that never reach physical admission; four public cases each cover both images and minima; three more cover explicit S3 retirement, Delete input proof in a Quorum namespace, and S3 Start output proof in both images. Delete must coalesce its parent input, refuse actual physical entry during a source archive cut, and recover after retained restart without business construction. Start must share its parent output proof while explicit confirm_ready remains independently durable, then recover the original receipt without callback or provider replay. Sandbox additionally checks authenticated parent/child dispatch, generation replacement, retained restart and terminal confirmation without business construction. RF3 shares one native process. The fixed read-only idle scaffold is not an application entrypoint. Interactive/port APIs, physical namespace erasure, independent voters, sustained load and provider-volume/fresh-history disaster recovery remain unqualified.",
+        "The standalone backend cases use trusted metadata. They cover recovery after owner SIGKILL, failed-journal shutdown, and durable expiry seals for controller submissions that never reach physical admission. Four public cases each cover both images and minima. Three more cover explicit S3 retirement, Delete input proof in a Quorum namespace, and S3 Start output proof in both images. Delete must coalesce its parent input, refuse actual physical entry during a source archive cut, and recover after retained restart without business construction. Start must share its parent output proof while explicit confirm_ready remains independently durable, then recover the original receipt without callback or provider replay. Sandbox additionally checks authenticated parent/child dispatch, generation replacement, retained restart and terminal confirmation without business construction. RF3 shares one native process. The fixed read-only idle scaffold is not an application entrypoint. Interactive/port APIs, physical namespace erasure, independent voters, sustained load and provider-volume/fresh-history disaster recovery remain unqualified.",
     ),
     "native-docker-sessions": (
         "native_cell_groups_docker",
@@ -1484,8 +1485,8 @@ def main():
         if docker_suite:
             record["docker_backend"] = docker_configuration(remote["profile"], os.environ)
         if args.suite == "native-docker":
-            record["planned_configurations"] = dict(zip(cases, (1, 1, 1, 4, 4, 4, 4, 2, 2, 2), strict=True))
-            record["limitations"] = ("Three standalone physical-backend cases and seven host-native RF3 suites. "
+            record["planned_configurations"] = dict(zip(cases, (1, 1, 1, 1, 4, 4, 4, 4, 2, 2, 2), strict=True))
+            record["limitations"] = ("Four standalone physical-backend cases and seven host-native RF3 suites. "
                                      + limitations)
         elif docker_suite:
             record["planned_configurations"] = dict.fromkeys(cases, 4)
