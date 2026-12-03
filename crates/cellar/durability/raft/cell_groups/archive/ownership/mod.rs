@@ -11,6 +11,7 @@ use cellar_logic::cell_group::GroupRoute;
 use object_store::{PutMode, PutOptions, UpdateVersion};
 use rand::RngCore;
 use state::State;
+use tracing::Instrument as _;
 
 const IDENTITY_DOMAIN: &str = "cellar-cell-group-archive-identity-1";
 const STATE_DOMAIN: &str = "cellar-cell-group-archive-ownership-1";
@@ -458,6 +459,13 @@ impl CellGroupArchiveRegistry {
     }
 
     async fn write(&self, name: &str, bytes: Vec<u8>, mode: PutMode) -> Result<()> {
+        let span = tracing::trace_span!(
+            target: "cellar::raft::archive_store", "control_put",
+            group = ?self.archive.history.group,
+            kind = name,
+            bytes = bytes.len(),
+            conditional_update = matches!(&mode, PutMode::Update(_)),
+        );
         self.archive
             .io(async {
                 self.archive
@@ -467,6 +475,7 @@ impl CellGroupArchiveRegistry {
                     .map_err(CellGroupArchiveError::Storage)?;
                 Ok(())
             })
+            .instrument(span)
             .await
     }
 

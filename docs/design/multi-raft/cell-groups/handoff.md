@@ -1870,7 +1870,14 @@ and repeat both RustFS startup paths within their original deadlines.
    readback interval still apply. The test refuses an elapsed window before
    sending its absent reads. KV read tracing records routing, ReadIndex,
    SQL selection and archive authority under each original query deadline.
-   Repeat both profiles to measure the first stalled phase.
+   The rebuilt managed extent/S3 run at `647a36fae` reached autonomous
+   expiry on the successor and sampled its rewound clock before the
+   earliest original TTL. The concurrent absence batch stopped when the
+   native get through voter 1 returned HTTP 503 with
+   `Raft runtime: DeadlineExceeded`. Voter traces passed ReadIndex and
+   SQL within 5 ms in both the original and routed attempts, then
+   expired waiting for S3 archive authority. That failure left the clock
+   bracket and durable absence unverified. All three voters joined.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. At `28848bdfc`, both constrained signed

@@ -847,7 +847,11 @@ returned `Ambiguous/unknown` from a dependent increment. The traced
 repeat returned `DeadlineExceeded/unknown` on the initial provider read
 before dependent dispatch. Both runs kept the original deadlines. The
 trace recorded archive cuts taking more than five seconds from capture
-to publication.
+to publication. The provider's foreground archive took 9.23 seconds
+from launch to publication. Set
+`RUST_LOG=cellar::raft::archive_store=trace,cellar::raft::group_archive=debug`
+when rerunning the focused test to record object create, confirmation
+read and registry operation durations alongside each archive cut.
 
 ### Increment 5 development fixtures
 
