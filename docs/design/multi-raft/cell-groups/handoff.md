@@ -94,6 +94,11 @@ JavaScript and 592 Python cells.
    The exact parent and one-checkpoint child settled as `Interrupted`
    after the old host stopped. This case and the mixed-minimum control
    both passed against owned local RustFS. The fixture shares one host process.
+   The extent-backed S3/S3 case and its materialized control passed a
+   second local RustFS run. Both selected receipts carried extent image
+   commitments in the new term for the extent case. The target preserved the
+   full 128 KiB image and protected receipt bytes, refused a fresh client,
+   reused one released settlement slot and refused the next ordinary receipt.
    Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
@@ -126,6 +131,9 @@ JavaScript and 592 Python cells.
    original receipt replay and request deadlines still apply. Retained
    timing shows serial peer confirmations consumed 2,051 ms. The corrected
    Quorum and S3 reruns are pinned to `3fbadecee` behind the port campaign.
+   A separate Linux run on `33531a087` missed the native absent read on
+   extent S3 and completed a materialized Quorum read after the original
+   expiry. The corrected fixture's source is still queued.
    Bookmarks, sessions, TTL and large values still need physical coverage.
    A retained real RustFS EventStream activation trace reached native work
    and captured the exact active catalog at index 5 before the caller
@@ -179,6 +187,16 @@ JavaScript and 592 Python cells.
    It accepted the original voter certificate with the original server pin,
    preserved its private manifests, and refused a changed Engine identity
    before binding. The real Engine run remains due.
+   The shared `Port::upgrade_websocket_with_tags` SDK method validates tags
+   before provider submission and stores them with the leased session. The
+   independent leased driver checks the original tag and attachment across
+   leadership and has the container verify an automatic reply before it
+   echoes the next application frame. A separate clean-close driver checks
+   exact peer- and cell-initiated 1000 close callbacks and their Engine-side
+   frame witnesses. The pinned Cellar, downstream adapters, native voter and
+   hosted port target passed Rust metadata checks. Five bounded wire controls
+   passed against the fixture script. Both updated drivers need a real
+   Engine run.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
    HTTP and HTTPS through the public SDK before and
@@ -197,6 +215,13 @@ JavaScript and 592 Python cells.
    original readback. Its physical run remains due. The hosted V8 fixture
    passed the same-cell writer check and retired the parked context after a
    higher-term election.
+   The packaged runtime driver now stages and verifies Node and V8 as well
+   as CPython. Node and V8 both passed the parked-callback owner-loss cut
+   with three independent local voter processes and owned RustFS. Each run
+   killed the exact owner while its response was pending, then verified
+   both writes and the untouched peer group through a higher-term successor.
+   Both survivors shut down cleanly. The local RustFS runs used unmanaged,
+   materialized Quorum. Docker journal and cgroup evidence remain due.
    The hosted V8 shared-group overload test passed with the original
    follower-ingress deadline and joined shutdown. It observed the typed
    nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
@@ -292,6 +317,14 @@ JavaScript and 592 Python cells.
    two-history, original-receipt and typed-conflict checks against owned
    local RustFS at materialized Quorum. The
    `javascript-dependent-typed-rpc` suite selects both cases.
+   The `python-named-service-cancellation` suite exercises a native cell
+   calling an ordinary packaged CPython provider through named
+   `Context::service` and `Fetcher::fetch_with_signal` on Axum ingress.
+   An independent read observed the committed source checkpoint while the
+   provider waited. The caller received the original abort reason, the guest
+   observed one cancellation and joined its callback, and a fresh call
+   returned the expected bytes. The hosted materialized Quorum case passed
+   with the development store and independently with local RustFS.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
