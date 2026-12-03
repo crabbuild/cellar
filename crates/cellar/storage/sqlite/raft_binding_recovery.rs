@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const CLAIM: &str = "__sys_raft_binding_claim";
-pub(crate) const CLAIM_CONTRACT_DOMAIN: &[u8] = b"cellar-binding-claim-dispatch-state-1";
+pub(crate) const CLAIM_CONTRACT_DOMAIN: &[u8] = b"cellar-binding-claim-reservation-state-1";
 pub(crate) const SETTLE: &str = "__sys_raft_binding_settle";
 pub(crate) const CONFIRM: &str = "__sys_raft_binding_confirm";
 pub(crate) const MAX_METADATA: usize = 16 * 1024;
@@ -58,12 +58,11 @@ pub(crate) struct ReceiptReference {
     pub retry_until_ms: u64,
     pub durability: u8,
     pub candidate_lost: bool,
-    /// No authority to reserve or dispatch this child's identity was published.
-    pub before_dispatch: bool,
+    pub outcome: ClaimOutcome,
 }
 
 impl ReceiptReference {
-    fn new(request: &CommandRequest, candidate_lost: bool, before_dispatch: bool) -> Self {
+    fn new(request: &CommandRequest, candidate_lost: bool, outcome: ClaimOutcome) -> Self {
         Self {
             client: request.id.client.bytes(),
             sequence: request.id.sequence(),
@@ -73,7 +72,7 @@ impl ReceiptReference {
                 Durability::S3 => 2,
             },
             candidate_lost,
-            before_dispatch,
+            outcome,
         }
     }
 }
@@ -122,11 +121,14 @@ pub(crate) enum SourceDecision {
     Claimed(ReceiptReference),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ClaimOutcome {
     Gone = 0,
     RetireChild = 1,
+    /// No authority to reserve or dispatch this child's identity was published.
     BeforeDispatch = 2,
+    /// A reservation may exist, but the source claim excluded an arm.
+    AbortReservation = 3,
 }
 
 impl ClaimOutcome {
@@ -135,6 +137,7 @@ impl ClaimOutcome {
             [0] => Some(Self::Gone),
             [1] => Some(Self::RetireChild),
             [2] => Some(Self::BeforeDispatch),
+            [3] => Some(Self::AbortReservation),
             _ => None,
         }
     }
@@ -243,7 +246,9 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
             ensure!(
                 reference.sequence != 0
                     && reference.retry_until_ms != 0
-                    && !(reference.before_dispatch && reference.candidate_lost)
+                    && reference.outcome != ClaimOutcome::Gone
+                    && (!reference.candidate_lost
+                        || reference.outcome == ClaimOutcome::RetireChild)
                     && client.as_slice() == reference.client
                     && sequence.as_slice() == reference.sequence.to_be_bytes(),
                 CommandFailure::CorruptState
@@ -463,22 +468,22 @@ pub(crate) fn claim(
             CommandFailure::Unavailable
         );
         ensure!(
-            matches!(phase, 0 | 1 | 2 | 6)
+            matches!(phase, 0 | 1 | 2 | 6 | 7)
                 && request.operation == CLAIM
                 && pending.digest == claim.digest,
             CommandFailure::CommandConflict
         );
-        let before_dispatch = matches!(phase, 0 | 2);
-        let reference = ReceiptReference::new(request, false, before_dispatch);
+        let outcome = match phase {
+            0 | 2 => ClaimOutcome::BeforeDispatch,
+            7 => ClaimOutcome::AbortReservation,
+            _ => ClaimOutcome::RetireChild,
+        };
+        let reference = ReceiptReference::new(request, false, outcome);
         let encoded = serde_json::to_vec(&reference)?;
         ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
         let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=?8",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice(),phase])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
-        Ok(if before_dispatch {
-            ClaimOutcome::BeforeDispatch
-        } else {
-            ClaimOutcome::RetireChild
-        })
+        Ok(outcome)
     })
 }
 
@@ -504,17 +509,18 @@ pub(crate) fn settle(
             request.operation == SETTLE && request.durability >= policy,
             CommandFailure::CommandConflict
         );
-        let before_dispatch = match &pending.recovery {
+        let outcome = match &pending.recovery {
             Some(RecoveryReceipt::Claim(reference) | RecoveryReceipt::Settlement(reference)) => {
-                reference.before_dispatch
+                reference.outcome
             }
             None => anyhow::bail!(CommandFailure::CorruptState),
         };
         ensure!(
-            !before_dispatch || !settlement.candidate_lost,
+            outcome != ClaimOutcome::AbortReservation
+                && (!settlement.candidate_lost || outcome == ClaimOutcome::RetireChild),
             CommandFailure::CommandConflict
         );
-        let reference = ReceiptReference::new(request, settlement.candidate_lost, before_dispatch);
+        let reference = ReceiptReference::new(request, settlement.candidate_lost, outcome);
         if phase == 5 {
             ensure!(
                 pending.recovery == Some(RecoveryReceipt::Settlement(reference)),

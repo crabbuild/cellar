@@ -345,11 +345,7 @@ pub(super) async fn run(
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
                 .map_err(Error::Runtime)?;
-            let reference = super::binding_receipts::receipt_reference(
-                local,
-                false,
-                outcome == ClaimOutcome::BeforeDispatch,
-            );
+            let reference = super::binding_receipts::receipt_reference(local, false, outcome);
             // Release the source proof's SQL/archive response slot before a
             // loopback target needs the same admission bank.
             drop(receipt);
