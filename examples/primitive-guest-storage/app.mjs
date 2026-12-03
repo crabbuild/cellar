@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, request, response } from "@cellar/sdk";
+import { jsonResponse, request, response, streamResponse } from "@cellar/sdk";
 
 const CHECKPOINT = "lifecycle-checkpoint";
 const NEIGHBOR = "lifecycle-neighbor";
@@ -132,6 +132,57 @@ async function writeCount(ctx) {
   return count;
 }
 
+/** @param {import("@cellar/sdk").Request} req */
+function counterOperation(req) {
+  let value;
+  try {
+    value = req.json();
+  } catch {
+    return undefined;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { id, delta } = value;
+  if (typeof id !== "string" || !/^[a-z0-9-]{1,64}$/.test(id) ||
+      typeof delta !== "number" || !Number.isSafeInteger(delta) || delta < 1 || delta > 100)
+    return undefined;
+  return { id, delta };
+}
+
+/**
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ * @param {boolean} streamed
+ */
+async function callPeer(req, ctx, streamed) {
+  const operation = counterOperation(req);
+  if (!operation) return jsonResponse({ error: "invalid operation" }, { status: 400 });
+  const peer = ctx.cell("PEERS", "one");
+  const child = request(`http://storage-peer/named-child/${streamed ? "stream" : "buffered"}`, {
+    method: "POST",
+    headers: [["content-type", "application/json"]],
+    body: JSON.stringify(operation),
+  });
+  if (!streamed) {
+    const result = await peer.fetch(child);
+    return response(result.body, { status: result.status, headers: result.headers });
+  }
+  const result = await peer.fetchStream(child);
+  const bytes = [];
+  for await (const chunk of result.chunks()) {
+    for (const byte of chunk) bytes.push(byte);
+  }
+  return response(new Uint8Array(bytes), { status: result.status, headers: result.headers });
+}
+
+/** @param {import("@cellar/sdk").Json} value @param {boolean} streamed */
+function counterReply(value, streamed) {
+  if (!streamed) return jsonResponse(value);
+  const body = JSON.stringify(value);
+  return streamResponse([body.slice(0, 1), body.slice(1)], {
+    headers: [["content-type", "application/json"]],
+  });
+}
+
 class StorageProbe {
   /**
    * @param {import("@cellar/sdk").Request} req
@@ -141,6 +192,8 @@ class StorageProbe {
     const path = pathOf(req.url);
     if (path.startsWith("/sql-retry/")) return sqlBinding(path, req, ctx);
     if (path.startsWith("/lifecycle/")) return lifecycleCell(`${req.method} ${path}`, ctx);
+    if (path === "/named-retry/buffered" || path === "/named-retry/stream")
+      return callPeer(req, ctx, path === "/named-retry/stream");
     if (req.method === "GET") {
       const snapshot = await ctx.storage.read("count");
       return jsonResponse({ count: counterValue(snapshot), writes: await writeCount(ctx) });
@@ -148,24 +201,10 @@ class StorageProbe {
     if (req.method !== "POST")
       return jsonResponse({ error: "method not allowed" }, { status: 405 });
 
-    let value;
-    try {
-      value = req.json();
-    } catch {
-      return jsonResponse({ error: "invalid operation" }, { status: 400 });
-    }
-    if (value === null || typeof value !== "object" || Array.isArray(value))
-      return jsonResponse({ error: "invalid operation" }, { status: 400 });
-    const { id, delta } = value;
-    if (
-      typeof id !== "string" ||
-      !/^[a-z0-9-]{1,64}$/.test(id) ||
-      typeof delta !== "number" ||
-      !Number.isSafeInteger(delta) ||
-      delta < 1 ||
-      delta > 100
-    )
-      return jsonResponse({ error: "invalid operation" }, { status: 400 });
+    const operation = counterOperation(req);
+    if (!operation) return jsonResponse({ error: "invalid operation" }, { status: 400 });
+    const { id, delta } = operation;
+    const streamed = path === "/named-child/stream";
 
     const key = `operation/${id}`;
     const recorded = await ctx.storage.read(key);
@@ -175,7 +214,7 @@ class StorageProbe {
         throw new TypeError("invalid stored operation");
       if (original.delta !== delta)
         return jsonResponse({ error: "operation identity conflict" }, { status: 409 });
-      return jsonResponse(original.result);
+      return counterReply(original.result, streamed);
     }
 
     const snapshot = await ctx.storage.read("count");
@@ -189,7 +228,7 @@ class StorageProbe {
     });
     await ctx.storage.sql("INSERT INTO updates (id, delta) VALUES (?, ?)", [id, delta]);
     await ctx.storage.sync();
-    return jsonResponse(result);
+    return counterReply(result, streamed);
   }
 }
 
@@ -225,6 +264,10 @@ export async function fetch(req, ctx) {
   }
   if (path === "/sql-retry/setup" || path === "/sql-retry/state")
     return sqlBinding(path, req, ctx);
+  if (path === "/named-retry/buffered" || path === "/named-retry/stream") {
+    if (req.method !== "POST") return jsonResponse({ error: "method not allowed" }, { status: 405 });
+    return fetchCell(req, ctx, "PROBES", "one", path);
+  }
   if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
     return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);

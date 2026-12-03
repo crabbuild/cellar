@@ -2,11 +2,11 @@
 
 //! Authenticated physical group observation for the guest storage voter.
 use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
-use crate::guest_sql_receipt as sql_receipt;
 #[cfg(feature = "qualification-sql-reply-loss")]
 use crate::guest_sql_reply_loss as sql_fault;
 use crate::guest_storage_archive as archive;
 use crate::managed;
+use crate::{guest_named_receipt as named_receipt, guest_sql_receipt as sql_receipt};
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -47,6 +47,7 @@ struct Observer {
     service: RaftCells,
     authorization: String,
     sql_source: Option<CellId>,
+    named_cells: Option<named_receipt::Cells>,
     #[cfg(feature = "qualification-sql-reply-loss")]
     sql_fault: sql_fault::Fault,
     archive: Option<ArchiveLocation>,
@@ -232,6 +233,27 @@ async fn observe_sql_receipt(
         })
 }
 
+async fn observe_named_receipt(
+    State(observer): State<Arc<Observer>>,
+    Path(stage): Path<named_receipt::Stage>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    observer.authorize(&headers)?;
+    observer.local_identity()?;
+    let cells = observer.named_cells.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let minimum = observer
+        .config
+        .durability()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    named_receipt::observe(&observer.service, cells, stage, minimum)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "guest named child receipt observation unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
+}
+
 #[cfg(feature = "qualification-sql-reply-loss")]
 impl Observer {
     fn authorize_sql_fault(&self, headers: &HeaderMap) -> Result<CellId, StatusCode> {
@@ -371,16 +393,43 @@ pub struct Server {
     task: JoinHandle<std::io::Result<()>>,
 }
 
+/// Select the fixed package fixture whose original child receipts can be read.
+pub enum BindingObservation<'a> {
+    Sql {
+        script: &'a str,
+        source: &'a str,
+    },
+    Named {
+        script: &'a str,
+        source: &'a str,
+        peer: &'a str,
+    },
+}
+
 impl Server {
     /// Reserve the listener before starting the host. The host supplies the
     /// service when its Raft startup hook runs.
     pub fn prepare(
         config: Arc<Config>,
-        sql_binding: Option<(&str, &str)>,
+        binding: Option<BindingObservation<'_>>,
     ) -> Result<(Self, oneshot::Sender<Ready>)> {
-        let sql_source = sql_binding
-            .map(|(script, class)| archive::probe_cell(script, class))
-            .transpose()?;
+        let (sql_source, named_cells) = match binding {
+            Some(BindingObservation::Sql { script, source }) => {
+                (Some(archive::probe_cell(script, source)?), None)
+            }
+            Some(BindingObservation::Named {
+                script,
+                source,
+                peer,
+            }) => (
+                None,
+                Some(named_receipt::Cells {
+                    source: archive::probe_cell(script, source)?,
+                    target: archive::probe_cell(script, peer)?,
+                }),
+            ),
+            None => (None, None),
+        };
         let ingress = listener(config.ingress)?;
         let admin = config
             .admin
@@ -414,6 +463,7 @@ impl Server {
                 service,
                 authorization,
                 sql_source,
+                named_cells,
                 #[cfg(feature = "qualification-sql-reply-loss")]
                 sql_fault: sql_fault::Fault::default(),
                 archive,
@@ -425,6 +475,7 @@ impl Server {
                 .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
                 .route("/observe/sql-retry/{stage}", get(observe_sql_receipt))
+                .route("/observe/named-retry/{stage}", get(observe_named_receipt))
                 .route("/capacity", post(capacity));
             #[cfg(feature = "qualification-sql-reply-loss")]
             let router = router.merge(

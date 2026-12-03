@@ -54,6 +54,10 @@ GUEST_SQL_CHILD_REPLY_PROBE = "primitive_guest_sql_child_reply_probe"
 GUEST_SQL_PROBES = (GUEST_SQL_PROBE, GUEST_SQL_CHILD_REPLY_PROBE)
 GUEST_SQL_CHILD_REPLY_OPTION = "guest-sql-child-reply"
 GUEST_SQL_OPTIONS = {"node-sql-binding": "Node", "v8-sql-binding": "V8", "python-sql-binding": "CPython"}
+GUEST_NAMED_PROBE = "primitive_guest_named_retry_probe"
+GUEST_NAMED_OPTION = "guest-named-retry"
+GUEST_RUNTIME_OPTIONS = (GUEST_SQL_CHILD_REPLY_OPTION, GUEST_NAMED_OPTION)
+BINDING_PROBES = (*GUEST_SQL_PROBES, GUEST_NAMED_PROBE)
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
@@ -62,6 +66,7 @@ PROBE_COMPLETION = {
        for runtime, case in STORAGE_PROBES.items()},
     GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups",
     GUEST_SQL_CHILD_REPLY_PROBE: "guest SQL child reply probe recovered the exact committed result",
+    GUEST_NAMED_PROBE: "guest named retry probe checked exact buffered and streamed child receipts",
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
 }
@@ -179,6 +184,8 @@ def voter_deployment(planned):
         deployment["guest_storage_retry"] = True
     if planned.get("case") in GUEST_SQL_PROBES:
         deployment["guest_sql_binding"] = True
+    if planned.get("case") == GUEST_NAMED_PROBE:
+        deployment["guest_named_binding"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     if queue_retry:
         deployment["physical_controls"] = True
@@ -239,6 +246,21 @@ def guest_sql_probe(execution, runtime, *, child_reply=False):
             f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell")
     case = GUEST_SQL_CHILD_REPLY_PROBE if child_reply else GUEST_SQL_PROBE
     return {**execution, "case": case, "diagnostic": True}
+
+
+def guest_named_probe(execution, runtime):
+    feature = GUEST_FEATURES[runtime]
+    deployment = execution["deployment"]
+    require(execution["entry"] == f"{feature}-named-cell-bindings" and execution["scenario"] == "retry"
+            and execution["case"] == "primitives_http_rpc_and_cross_cell_effects"
+            and deployment["backend"] == "cell-group-raft" and deployment["feature"] == feature
+            and deployment["namespace"] in {"managed", "unmanaged"}
+            and deployment["image"] in {"materialized", "extents"}
+            and deployment["minimum"] in {"quorum", "s3"} and deployment["occupancy"] in {1, 2}
+            and deployment["provider"] == "none" and len(execution["cells"]) == 1
+            and coverage.same_config(execution["cells"][0]["configuration"], {**deployment, "path": "sdk"}),
+            f"The {runtime} named retry probe needs the exact SDK named-cell retry cell")
+    return {**execution, "case": GUEST_NAMED_PROBE, "diagnostic": True}
 
 
 def sql_probe(execution, replace):
@@ -492,7 +514,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                     require(output.splitlines() == [planned["case"]], "The storage driver did not complete its exact probe")
                 else:
                     coverage.exact_test(output, planned["case"], None)
-                if planned["case"] in (*STORAGE_PROBES.values(), *GUEST_SQL_PROBES):
+                if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES):
                     require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
                             "The guest probe's voters did not exit cleanly")
                 require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
@@ -619,10 +641,10 @@ def main():
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
     parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
-                                          GUEST_SQL_CHILD_REPLY_OPTION, "sql-minority", "sql-managed-replacement"),
+                                          *GUEST_RUNTIME_OPTIONS, "sql-minority", "sql-managed-replacement"),
                         help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--runtime", choices=GUEST_FEATURES,
-                        help="guest SQL child reply probe: select the packaged language runtime")
+                        help="select the packaged runtime for the SQL child reply or named retry probe")
     retry = parser.add_mutually_exclusive_group()
     retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
                        help="run: use the compiled driver for one supported Node storage retry cell")
@@ -648,10 +670,11 @@ def main():
     try:
         require(args.probe is None or args.command == "run", "--probe requires run")
         sql_child_reply = args.probe == GUEST_SQL_CHILD_REPLY_OPTION
-        require(not sql_child_reply or args.runtime is not None,
-                f"--probe {GUEST_SQL_CHILD_REPLY_OPTION} requires --runtime")
-        require(args.runtime is None or sql_child_reply,
-                f"--runtime requires --probe {GUEST_SQL_CHILD_REPLY_OPTION}")
+        guest_named = args.probe == GUEST_NAMED_OPTION
+        runtime_probe = args.probe in GUEST_RUNTIME_OPTIONS
+        require(not runtime_probe or args.runtime is not None, f"--probe {args.probe} requires --runtime")
+        require(args.runtime is None or runtime_probe,
+                f"--runtime requires --probe {GUEST_SQL_CHILD_REPLY_OPTION} or {GUEST_NAMED_OPTION}")
         require(args.guest_retry_runtime is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
                 "The compiled storage retry driver requires a Docker run without --probe")
         if args.command == "stage-guest":
@@ -680,7 +703,7 @@ def main():
         require(executions, "No planned execution selected")
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
-        compiled_guest = args.guest_retry_runtime is not None or guest_sql
+        compiled_guest = args.guest_retry_runtime is not None or guest_sql or guest_named
         if args.guest_retry_runtime is not None:
             require(len(executions) == 1, "The compiled storage retry driver requires one execution selected by --only")
             runtime = args.guest_retry_runtime
@@ -692,6 +715,9 @@ def main():
             elif guest_sql:
                 require(args.platform == "docker", f"The {runtime} SQL probe requires Docker")
                 executions = [guest_sql_probe(executions[0], runtime, child_reply=sql_child_reply)]
+            elif guest_named:
+                require(args.platform == "docker", f"The {runtime} named retry probe requires Docker")
+                executions = [guest_named_probe(executions[0], runtime)]
             elif runtime is not None:
                 require(args.platform == "docker", f"The {runtime} storage probe requires Docker")
                 executions = [storage_probe(executions[0], runtime)]

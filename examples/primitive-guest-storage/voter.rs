@@ -11,7 +11,8 @@ use cellar::{
 };
 use cellar_primitive_coverage::{
     configuration::{Config, Mode, Namespace, Target, INITIAL_VOTERS},
-    guest_storage_observe, managed, unmanaged,
+    guest_storage_observe::{self, BindingObservation},
+    managed, unmanaged,
 };
 use std::{
     path::PathBuf,
@@ -94,21 +95,31 @@ struct Prepared {
     declarations: Option<Vec<RaftNamespaceRegistration>>,
 }
 
+fn probe_enabled(name: &str) -> Result<bool> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => Ok(true),
+        _ => anyhow::bail!("{name} must be 1"),
+    }
+}
+
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
     sql_binding: bool,
+    named_binding: bool,
 }
 
 impl Voter {
     pub fn from_env(backend: &str) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
-        let sql_binding = match std::env::var("CELLAR_PRIMITIVE_GUEST_SQL_BINDING") {
-            Err(std::env::VarError::NotPresent) => false,
-            Ok(value) if value == "1" => true,
-            _ => anyhow::bail!("CELLAR_PRIMITIVE_GUEST_SQL_BINDING must be 1"),
-        };
+        let sql_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_SQL_BINDING")?;
+        let named_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING")?;
+        ensure!(
+            !(sql_binding && named_binding),
+            "select one guest binding diagnostic"
+        );
         if sql_binding {
             ensure!(
                 config.mode == Mode::Unmanaged
@@ -132,6 +143,7 @@ impl Voter {
             config,
             provision_directory,
             sql_binding,
+            named_binding,
         })
     }
 
@@ -171,10 +183,21 @@ impl Voter {
                     }
                 });
         }
-        let (server, bind) = guest_storage_observe::Server::prepare(
-            config.clone(),
-            self.sql_binding.then_some((SCRIPT, CLASS)),
-        )?;
+        let binding = if self.sql_binding {
+            Some(BindingObservation::Sql {
+                script: SCRIPT,
+                source: CLASS,
+            })
+        } else if self.named_binding {
+            Some(BindingObservation::Named {
+                script: SCRIPT,
+                source: CLASS,
+                peer: PEER_CLASS,
+            })
+        } else {
+            None
+        };
+        let (server, bind) = guest_storage_observe::Server::prepare(config.clone(), binding)?;
         let domain = server.domain();
         let prepared = Arc::new(OnceLock::new());
         let result = (|| {

@@ -354,9 +354,9 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | API | Guest operation | Shared-group behavior |
 | --- | --- | --- |
 | A buffered fetch handler | `cell_fetch` command | The response is part of the receipt. The result limit bounds its size, 64 KiB by default (`crates/cellar/durability/raft/execution/mod.rs:81`), rather than the bridge's 1 MiB `max_body_bytes`. A larger body fails with `Overloaded`. |
-| `sseResponse`, `streamResponse`; `StreamingResponse` | `response.start`, `response.write` | Refuses today: receipts carry buffered bodies only (`native_fetch.rs:182-189`; `crates/cellar/application/http/mod.rs:209-218`). By user decision on 2026-12-01, auxiliary increment 2 drains a streamed response before the receipt, within the result bound and original deadline; SSE stays a follow-up ([audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)). The bridges benefit only if a shared cell's producer stays inside the invocation. Today the guest transport publishes the head early and hands the producer to `wait_until_byte_stream` (`transport.rs:147-156`, `445-464`). |
+| `streamResponse`; `StreamingResponse` | `response.start`, `response.write`, `response.finish` | The producer stays inside the shared invocation. The host drains the finite body into the command receipt within the result bound and original deadline. Public response bytes wait for the selected durability proof. Continuous SSE stays a follow-up. |
 | `ctx.fetchStream(req)`; `fetch_stream` | `http.fetch_stream` | Outbound I/O after the invocation's source checkpoint ([shared execution facts](auxiliary-apis.md#shared-execution-facts)). Read the body inside the invocation; returning it is a streamed response. |
-| `ctx.cell(b, n).fetch(req)` | `cell.fetch` | A shared binding call (`crates/cellar/application/cells.rs:108-131`) |
+| `ctx.cell(b, n).fetch(req)`; `fetchStream(req)`; Python `get_by_name(n).fetch(req)` and `fetch_stream(req)` | `cell.fetch`, `cell.fetch_stream` | Both forms use the shared binding identity and receive the proof-backed child response. The streamed reader consumes the finite response inside the parent invocation. |
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
 | Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
 
@@ -658,6 +658,24 @@ bindings, and forwarded Queue and cron handlers. The guest, SQL, KV, Queue and
 cron namespaces each have their own RF3 group. One voter reads the completed
 cron history entry and another serves the guest-written value for that exact
 occurrence through native ingress.
+
+The packaged named-cell probe uses the guest `StorageProbe` and `StoragePeer`
+classes in separate groups. It loses both successful public replies, reads the
+original child receipts at the namespace minimum and verifies their results
+again after a later peer write. Changed input under either child ID must
+return `CommandConflict`. The public replay also returns the original values
+and keeps the peer's write count unchanged. The diagnostic selects any of the
+16 named retry deployment shapes with `--probe guest-named-retry` and
+`--runtime Node`, `V8` or `CPython`. Independent RustFS runs remain due.
+
+Hosted Node reproduced the finite stream refusal at `response.start`. The
+shared guest bridge now admits the producer's start, write and finish calls.
+The finite two-chunk response passed with a dropped public HTTP reply, a
+higher-term target leader, and one committed write for each original input.
+On the same hosted setup, the exact receipt observer found lane zero
+sequences one and two. Both result hashes survived the leadership transfer
+and a later write, and both changed-input lookups returned `CommandConflict`.
+These runs used materialized Quorum and the development store.
 
 The `python-cron-leader` RustFS suite stops the hosted cron group's leader
 before the due minute at materialized Quorum. The successor carries the

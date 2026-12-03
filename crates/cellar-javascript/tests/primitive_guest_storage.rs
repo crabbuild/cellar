@@ -11,6 +11,8 @@ use std::{sync::Arc, time::Duration};
 
 #[path = "support/primitive_guest_deadline.rs"]
 mod deadline;
+#[path = "support/primitive_guest_named_fetch.rs"]
+mod named_fetch;
 #[path = "support/native.rs"]
 mod native;
 #[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
@@ -51,6 +53,12 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
 }
 
 #[cfg(feature = "node")]
+#[test]
+fn node_packaged_named_fetch_survives_peer_leader_transfer() -> Result<()> {
+    run_node(|app| named_fetch::run(app))
+}
+
+#[cfg(feature = "node")]
 fn run_node<T>(host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>) -> Result<T> {
     let directory = tempfile::tempdir()?;
     let sdk = directory.path().join("node_modules/@cellar/sdk");
@@ -87,6 +95,13 @@ fn run_node<T>(host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>) -> Re
 #[ignore = "requires built guest application bundle"]
 fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
     run_v8(|app| storage_fixture::run(app, false))
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires built guest application bundle"]
+fn v8_bundled_named_fetch_survives_peer_leader_transfer() -> Result<()> {
+    run_v8(|app| named_fetch::run(app))
 }
 
 #[cfg(feature = "embed")]

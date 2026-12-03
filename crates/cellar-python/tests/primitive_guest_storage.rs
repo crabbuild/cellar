@@ -8,6 +8,8 @@ use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, Shared
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+#[path = "../../cellar-javascript/tests/support/primitive_guest_named_fetch.rs"]
+mod named_fetch;
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 #[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
@@ -25,10 +27,12 @@ mod storage_fixture;
 const STORAGE: &str = "python_packaged_storage_survives_leader_transfer";
 const LIFECYCLE: &str = "python_packaged_storage_retires_cancelled_context";
 const DEADLINE: &str = "rustfs_python_packaged_storage_retires_expired_context";
+const NAMED_FETCH: &str = "python_packaged_named_fetch_survives_peer_leader_transfer";
 
 fn qualify(case: &str) -> Result<()> {
     let lifecycle = matches!(case, LIFECYCLE | DEADLINE);
     let deadline = case == DEADLINE;
+    let named = case == NAMED_FETCH;
     let mut source = Source::new(
         include_str!("../../../examples/primitive-guest-storage/app.py"),
         "primitive_guest_storage.py",
@@ -52,6 +56,8 @@ fn qualify(case: &str) -> Result<()> {
         PythonRuntime::run(Options::default(), source, move |application, _| {
             if lifecycle {
                 run_lifecycle(application, deadline)
+            } else if named {
+                named_fetch::run(application)
             } else {
                 storage_fixture::run(application, true)
             }
@@ -112,7 +118,12 @@ fn run_lifecycle(application: Arc<PythonApplication>, deadline: bool) -> Result<
 fn main() -> Result<()> {
     // Each case needs a fresh interpreter.
     shared_cases::run_named(
-        &[(STORAGE, false), (LIFECYCLE, true), (DEADLINE, true)],
+        &[
+            (STORAGE, false),
+            (LIFECYCLE, true),
+            (DEADLINE, true),
+            (NAMED_FETCH, true),
+        ],
         qualify,
     )
 }

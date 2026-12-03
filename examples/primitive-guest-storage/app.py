@@ -2,8 +2,9 @@
 
 import asyncio
 import re
+from json import dumps
 
-from cellar import Request, Response, SDKError
+from cellar import Request, Response, SDKError, StreamingResponse
 
 
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -155,12 +156,66 @@ async def readback(ctx):
     })
 
 
+async def counter_operation(request):
+    try:
+        value = await request.json()
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    operation, delta = value.get("id"), value.get("delta")
+    if (
+        not isinstance(operation, str)
+        or not re.fullmatch(r"[a-z0-9-]{1,64}", operation)
+        or type(delta) not in (int, float)
+        or not 1 <= delta <= 100
+        or int(delta) != delta
+    ):
+        return None
+    return {"id": operation, "delta": int(delta)}
+
+
+async def call_peer(request, ctx, streamed):
+    operation = await counter_operation(request)
+    if operation is None:
+        return Response.json({"error": "invalid operation"}, status=400)
+    peer = ctx.namespace("PEERS").get_by_name("one")
+    mode = "stream" if streamed else "buffered"
+    child = Request(
+        "http://storage-peer/named-child/" + mode,
+        method="POST",
+        body=dumps(operation, separators=(",", ":")),
+        headers=[("content-type", "application/json")],
+    )
+    if not streamed:
+        return await peer.fetch(child)
+    result = await peer.fetch_stream(child)
+    body = bytearray()
+    async for chunk in result.chunks():
+        body.extend(chunk)
+    return Response(body, status=result.status, headers=result.headers)
+
+
+def counter_reply(value, streamed):
+    if not streamed:
+        return Response.json(value)
+    body = dumps(value, separators=(",", ":"))
+
+    async def chunks():
+        yield body[:1]
+        yield body[1:]
+
+    return StreamingResponse(chunks(), headers=[("content-type", "application/json")])
+
+
 class StorageProbe:
     async def fetch(self, request, ctx):
         if request.path.startswith("/sql-retry/"):
             return await sql_binding(request, ctx)
         if request.path.startswith("/lifecycle/"):
             return await lifecycle_cell(request, ctx)
+        if request.path in ("/named-retry/buffered", "/named-retry/stream"):
+            return await call_peer(request, ctx, request.path == "/named-retry/stream")
         if request.path == "/storage":
             if request.method == "GET":
                 return await readback(ctx)
@@ -175,22 +230,11 @@ class StorageProbe:
         if request.method != "POST":
             return Response.json({"error": "method not allowed"}, status=405)
 
-        try:
-            value = await request.json()
-        except ValueError:
+        value = await counter_operation(request)
+        if value is None:
             return Response.json({"error": "invalid operation"}, status=400)
-        if not isinstance(value, dict):
-            return Response.json({"error": "invalid operation"}, status=400)
-        operation, delta = value.get("id"), value.get("delta")
-        if (
-            not isinstance(operation, str)
-            or not re.fullmatch(r"[a-z0-9-]{1,64}", operation)
-            or type(delta) not in (int, float)
-            or not 1 <= delta <= 100
-            or int(delta) != delta
-        ):
-            return Response.json({"error": "invalid operation"}, status=400)
-        delta = int(delta)
+        operation, delta = value["id"], value["delta"]
+        streamed = request.path == "/named-child/stream"
 
         key = f"operation/{operation}"
         recorded = await storage.read_json(key)
@@ -200,7 +244,7 @@ class StorageProbe:
                 raise ValueError("invalid stored operation")
             if original.get("delta") != delta:
                 return Response.json({"error": "operation identity conflict"}, status=409)
-            return Response.json(original["result"])
+            return counter_reply(original["result"], streamed)
 
         snapshot = await storage.read_json("count")
         count = counter_value(snapshot) + delta
@@ -223,7 +267,7 @@ class StorageProbe:
         else:
             await storage.put_json(MARKER, {"id": operation, "count": count})
         await storage.sync()
-        return Response.json(result)
+        return counter_reply(result, streamed)
 
 
 StoragePeer = StorageProbe
@@ -239,6 +283,13 @@ async def fetch(request, ctx):
         )
     if request.path.startswith("/lifecycle/"):
         return await lifecycle(request, ctx)
+    if request.path in ("/named-retry/buffered", "/named-retry/stream"):
+        if request.method != "POST":
+            return Response.json({"error": "method not allowed"}, status=405)
+        return await ctx.namespace("PROBES").get_by_name("one").fetch(
+            Request("http://storage-probe" + request.path, method=request.method,
+                    body=request.body, headers=request.headers)
+        )
     route = re.fullmatch(r"https?://[^/]+/(cells|peer-cells)/([a-z0-9-]{1,32})(/storage)?", request.url)
     if route is None:
         return Response.json({"error": "unknown cell route"}, status=404)

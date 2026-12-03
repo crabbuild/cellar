@@ -569,13 +569,46 @@ class PlanningTests(unittest.TestCase):
                             with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
                                 runner.guest_sql_probe(plan, runtime, child_reply=child_reply)
 
-    def test_guest_sql_child_reply_requires_its_own_marker_and_joined_voters(self):
+    def test_guest_named_probe_selects_all_exact_retry_profiles_without_acceptance(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            entry = f"{feature}-named-cell-bindings"
+            plans = runner.plan(self.inventory, [entry], ["retry"])
+            expected = set(product(("managed", "unmanaged"), ("materialized", "extents"), ("quorum", "s3"), (1, 2)))
+            selected = set()
+            for plan in plans:
+                with self.subTest(runtime=runtime, name=plan["name"]):
+                    probe = runner.guest_named_probe(plan, runtime)
+                    self.assertTrue(probe["diagnostic"])
+                    self.assertEqual(probe["case"], runner.GUEST_NAMED_PROBE)
+                    self.assertEqual(probe["cells"], plan["cells"])
+                    self.assertEqual(runner.execution_slots(probe), (3, 3))
+                    deployment = runner.voter_deployment(probe)
+                    self.assertTrue(deployment["guest_named_binding"])
+                    self.assertNotIn("guest_named_binding", runner.voter_deployment(plan))
+                    self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
+                    selected.add(tuple(deployment[key] for key in ("namespace", "image", "minimum", "occupancy")))
+            self.assertEqual(len(plans), len(expected))
+            self.assertEqual(selected, expected)
+            plan = plans[0]
+            cell, = plan["cells"]
+            wrong_path = {**cell, "configuration": {**cell["configuration"], "path": "axum"}}
+            wrong_minimum = "quorum" if plan["deployment"]["minimum"] == "s3" else "s3"
+            wrong_profile = {**cell, "configuration": {**cell["configuration"], "minimum": wrong_minimum}}
+            for invalid in ({**plan, "scenario": "shutdown"}, {**plan, "entry": f"{feature}-sql-binding"},
+                            {**plan, "cells": [cell, cell]}, {**plan, "cells": [wrong_path]},
+                            {**plan, "cells": [wrong_profile]}):
+                with self.assertRaisesRegex(lab.RunnerError, "exact SDK named-cell retry cell"):
+                    runner.guest_named_probe(invalid, runtime)
+            wrong_runtime = "Node" if runtime == "CPython" else "CPython"
+            with self.assertRaisesRegex(lab.RunnerError, "exact SDK named-cell retry cell"):
+                runner.guest_named_probe(plan, wrong_runtime)
+
+    def test_guest_binding_diagnostics_require_their_own_marker_and_joined_voters(self):
         plans = runner.plan(self.inventory, ["javascript-sql-binding"], ["retry"])
         plan = next(plan for plan in plans if plan["name"].endswith("-umq1"))
-        probe = runner.guest_sql_probe(plan, "Node", child_reply=True)
-        case = probe["case"]
-        output = (f"running 1 test\ntest {case} ... ok\n"
-                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        sql = runner.guest_sql_probe(plan, "Node", child_reply=True)
+        plans = runner.plan(self.inventory, ["javascript-named-cell-bindings"], ["retry"])
+        named = runner.guest_named_probe(plans[0], "Node")
         digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
         processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
         slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]
@@ -584,18 +617,22 @@ class PlanningTests(unittest.TestCase):
         platform.deploy.return_value = (processes, slots, {})
         platform.secret_values.return_value = []
         joined = {slot: 0 for slot in range(3)}
-        marker = runner.PROBE_COMPLETION[case]
         outer_reply_marker = runner.PROBE_COMPLETION[runner.GUEST_SQL_PROBE]
-        for observed, exits, passed in ((marker, joined, True), (outer_reply_marker, joined, False),
-                                        (marker, {**joined, 1: 137}, False)):
-            with self.subTest(observed=observed, exits=exits), tempfile.TemporaryDirectory() as directory:
-                platform.run_test.return_value = (output.encode(), observed.encode(), 0)
-                platform.stop.return_value = exits
-                attempt = runner.run_execution(platform, Path(directory), probe, digests, "a" * 40, False, 30)
-                self.assertEqual(attempt["passed"], passed)
-                self.assertFalse(attempt["evidence"])
-                self.assertEqual(attempt["argv"],
-                                 ["binaries/javascript/test", case, "--exact", "--test-threads=1", "--nocapture"])
+        for probe in (sql, named):
+            case = probe["case"]
+            output = (f"running 1 test\ntest {case} ... ok\n"
+                      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+            marker = runner.PROBE_COMPLETION[case]
+            for observed, exits, passed in ((marker, joined, True), (outer_reply_marker, joined, False),
+                                            (marker, {**joined, 1: 137}, False)):
+                with self.subTest(case=case, observed=observed, exits=exits), tempfile.TemporaryDirectory() as directory:
+                    platform.run_test.return_value = (output.encode(), observed.encode(), 0)
+                    platform.stop.return_value = exits
+                    attempt = runner.run_execution(platform, Path(directory), probe, digests, "a" * 40, False, 30)
+                    self.assertEqual(attempt["passed"], passed)
+                    self.assertFalse(attempt["evidence"])
+                    self.assertEqual(attempt["argv"],
+                                     ["binaries/javascript/test", case, "--exact", "--test-threads=1", "--nocapture"])
 
     def test_guest_storage_retry_selects_compiled_test_binaries(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
@@ -1064,21 +1101,27 @@ class DockerContractTests(unittest.TestCase):
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
 
-    def test_guest_sql_readiness_preserves_the_unenrolled_source(self):
+    def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
+        flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                 "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
         for runtime, feature in docker.GUEST_FEATURES.items():
-            for sql_probe in (False, True):
-                with self.subTest(runtime=runtime, sql_probe=sql_probe), tempfile.TemporaryDirectory() as temporary:
+            for probe in (None, *flags):
+                with self.subTest(runtime=runtime, probe=probe), tempfile.TemporaryDirectory() as temporary:
                     instance = mock.Mock()
                     instance.run.return_value = "200"
-                    deployment = {"feature": feature, "guest_sql_binding": sql_probe}
+                    deployment = {"feature": feature, **{profile: profile == probe for profile in flags}}
                     package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                     platform = docker.Docker(instance, "image", "/guest", Path(temporary) / "private",
                                              "unmanaged", deployment, "guest", package_files=package, runtime=runtime)
                     platform.prefix = "10.231.12"
                     platform.secrets["token"] = "readiness-test-token"
+                    environment = {}
+                    platform.guest_application(environment)
+                    self.assertEqual({variable: environment[variable] for variable in flags.values()
+                                      if variable in environment}, {flags[probe]: "1"} if probe else {})
                     platform.wait({"slot": 0, "container": self.CONTAINER}, 30, ready=True)
                     script = instance.run.call_args.args[0]
-                    if sql_probe:
+                    if probe:
                         self.assertIn("http://10.231.12.10:8090/observe", script)
                         self.assertIn('authorization: Bearer $TOKEN', script)
                         self.assertNotIn("/cells/one", script)
@@ -1086,13 +1129,14 @@ class DockerContractTests(unittest.TestCase):
                         self.assertIn("http://10.231.12.10:8080/cells/one", script)
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
-        profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2))
-        for (runtime, feature), image, minimum, occupancy in profiles:
+        profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2),
+                           ("guest_storage_retry", "guest_named_binding"))
+        for (runtime, feature), image, minimum, occupancy, probe in profiles:
             with (
-                self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy),
+                self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy, probe=probe),
                 tempfile.TemporaryDirectory() as temporary,
             ):
-                deployment = {"feature": feature, "target": "sql", "guest_storage_retry": True,
+                deployment = {"feature": feature, "target": "sql", probe: True,
                               "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",

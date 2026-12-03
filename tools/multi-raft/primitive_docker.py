@@ -54,6 +54,8 @@ GUEST_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES, "CPython": PYTHON_BI
 GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
 GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
+GUEST_BINDING_ENV = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                     "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
 SQL_REPLY_LOSS_LABEL = "io.cellar.primitive.qualification-sql-reply-loss"
@@ -207,7 +209,9 @@ class Docker:
         self.feature = deployment.get("feature", "native")
         self.runtime = runtime
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
-        managed_retry = (mode == "managed" and deployment.get("guest_storage_retry")
+        self.guest_binding_probe = any(deployment.get(profile) for profile in GUEST_BINDING_ENV)
+        managed_retry = (mode == "managed"
+                         and (deployment.get("guest_storage_retry") or deployment.get("guest_named_binding"))
                          and deployment.get("target") == "sql" and deployment.get("minimum") in {"quorum", "s3"}
                          and deployment.get("image") in {"materialized", "extents"}
                          and deployment.get("occupancy") in {1, 2})
@@ -340,8 +344,9 @@ class Docker:
         require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
 
     def guest_application(self, environment):
-        if self.deployment.get("guest_sql_binding"):
-            environment["CELLAR_PRIMITIVE_GUEST_SQL_BINDING"] = "1"
+        for profile, variable in GUEST_BINDING_ENV.items():
+            if self.deployment.get(profile):
+                environment[variable] = "1"
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":
@@ -420,9 +425,9 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        # The SQL diagnostic derives its exact first child from a fresh source.
+        # The binding diagnostics derive their exact first child from a fresh source.
         # Reading the public counter here would enroll that same named cell.
-        if (self.feature != "native" and not self.deployment.get("guest_sql_binding")
+        if (self.feature != "native" and not self.guest_binding_probe
                 and (ready or self.mode == "unmanaged")):
             url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
             curl_limit = "--noproxy '*' --max-time 2 "
@@ -559,7 +564,7 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        compiled_guest = self.deployment.get("guest_storage_retry") or self.deployment.get("guest_sql_binding")
+        compiled_guest = self.deployment.get("guest_storage_retry") or self.guest_binding_probe
         if self.feature == "native" or self.runtime != "Node" or compiled_guest:
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)

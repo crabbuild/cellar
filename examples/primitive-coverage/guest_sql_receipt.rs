@@ -1,16 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Read the original SQL child receipt without submitting another command.
-use crate::configuration::{cluster, Namespace, TIMEOUT};
+use crate::{
+    configuration::{cluster, Namespace, TIMEOUT},
+    guest_binding_receipt,
+};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
-    application::{
-        consensus::verification::cell_groups::cell_image_history_digest, decode_rpc_result,
-        encode_rpc,
-    },
+    application::{decode_rpc_result, encode_rpc},
     engine_api::{sql_cell_scope, RpcData},
     sdk::consensus::{
-        CellHistory, CellId, CellReceiptRequest, ClientId, CommandFailure, CommandId, Durability,
+        CellHistory, CellId, CellReceiptRequest, CommandFailure, CommandId, Durability,
         QueryOptions, RaftCells,
     },
 };
@@ -120,13 +120,7 @@ pub(super) async fn target_history(service: &RaftCells) -> Result<CellHistory> {
 pub(super) fn child_id(source: &CellHistory) -> Result<CommandId> {
     // Setup and state reads are stateless. The first write in the fresh
     // source owns its first binding lane and destination sequence.
-    let mut identity = Sha256::new();
-    identity.update(b"cellar-native-binding-client-1");
-    identity.update(cell_image_history_digest(source));
-    identity.update(0_u64.to_be_bytes());
-    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
-    client[..4].copy_from_slice(b"RCB1");
-    Ok(CommandId::new(ClientId::new(client)?, 1)?)
+    guest_binding_receipt::first_lane(source, 1)
 }
 
 pub(super) fn insert_request(delta: u8) -> Result<Vec<u8>> {

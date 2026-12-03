@@ -627,6 +627,19 @@ JavaScript and 592 Python cells.
    source's recovered receipt before a third voter reads the exact child.
    This driver records diagnostic results. Independent RustFS runs remain
    due before adding this fault to the acceptance matrix.
+   The named-cell package now exercises buffered `fetch` and finite
+   `fetchStream` against a separate guest group. Hosted Node reproduced
+   `UnsupportedCapability` at the guest's `response.start` before the
+   native receipt path could drain its body. The guest bridge now admits
+   start, write and finish while the native result bound and original
+   deadline govern the producer. A hosted rerun at materialized Quorum
+   dropped the successful streamed public reply and moved only the
+   target leader. Both original results survived. The independent
+   receipt observer in that hosted cluster matched the first lane's
+   sequences one and two, verified unchanged hashes after the target
+   moved and a later write committed, and proved changed input conflicted
+   under both child IDs. The packaged Docker diagnostic plans all sixteen
+   named retry shapes for each runtime. Its physical runs remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

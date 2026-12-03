@@ -32,6 +32,8 @@ mod evidence;
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_guest_named.rs"]
+mod primitive_guest_named;
 #[path = "support/cell_group_primitive_guest_sql.rs"]
 mod primitive_guest_sql;
 #[path = "support/cell_group_primitive_guest_sql_child.rs"]
@@ -429,6 +431,11 @@ async fn primitive_guest_sql_binding_probe() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primitive_guest_sql_child_reply_probe() -> Result<()> {
     primitive_guest_sql::run_child_reply().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitive_guest_named_retry_probe() -> Result<()> {
+    primitive_guest_named::run().await
 }
 
 /// CG-17 case 4's Queue retry execution through all three public producer paths.
