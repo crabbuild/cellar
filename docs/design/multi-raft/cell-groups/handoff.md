@@ -138,7 +138,11 @@ JavaScript and 592 Python cells.
    their independent image identities, committed source manifests and
    executable checksums. The first pinned Linux port build at `86fc7ebed`
    failed at `cellar-container` with Rust `E0275` before any voter could
-   start. The sixteen physical diagnostics start with materialized Quorum.
+   start. The queued unmanaged repair now holds a transport guard interface.
+   The original routing mutex still covers standby validation, the deadline
+   check and the append. On macOS, the failing downstream Axum mount and
+   `cellar-container` passed at their existing recursion limits. The sixteen
+   physical diagnostics start with materialized Quorum.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The outbound probe has dedicated image targets for the Linux egress helper

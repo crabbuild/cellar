@@ -8,7 +8,7 @@ use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime};
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey};
 use crate::raft::member_state::{members, JoiningMember};
 use cellar_logic::consensus::{DiskLineage, EngineInstanceId, MemberId, NodeIdentity};
-use std::sync::Weak;
+use std::sync::{MutexGuard, Weak};
 
 type PhysicalRoute = GroupRoute<GroupHistory>;
 type PhysicalPeer = RaftPeer<GroupHistory>;
@@ -114,6 +114,32 @@ pub(crate) struct UnmanagedStandby {
     route: Weak<PhysicalRoute>,
     local_engine: EngineInstanceId,
     pub(crate) learner: Option<MemberId>,
+}
+
+/// The queued repair retains the registry lock capability of its exact
+/// transport. Its mailbox need not carry the transport's runtime types.
+pub(crate) trait UnmanagedRepairTransport: Send + Sync {
+    fn lock_unmanaged_repair(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+    ) -> Result<UnmanagedRepairGuard<'_>, RuntimeError>;
+}
+
+/// Holds the accepted routing view until a synchronous append returns.
+pub(crate) struct UnmanagedRepairGuard<'a> {
+    _registry: MutexGuard<'a, Registry>,
+}
+
+impl UnmanagedRepairTransport for RaftTransport {
+    fn lock_unmanaged_repair(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+    ) -> Result<UnmanagedRepairGuard<'_>, RuntimeError> {
+        let registry = self.unmanaged_repair_registry(expected)?;
+        Ok(UnmanagedRepairGuard {
+            _registry: registry,
+        })
+    }
 }
 
 fn unmanaged_replacement_view<'a>(
@@ -222,69 +248,57 @@ impl RaftTransport {
         replacement: &JoiningMember,
         learner: Option<MemberId>,
     ) -> Result<(Arc<PhysicalRoute>, UnmanagedStandby), RuntimeError> {
-        self.with_unmanaged_repair(None, |registry| {
-            let route = registry
-                .physical_groups
-                .get(&observed.replica().scope)
-                .ok_or(RuntimeError::NotReady)?;
-            let roster = members(observed.configuration());
-            if route.schema_digest != observed.root().route().schema_digest
-                || route.peers.len() != roster.len()
-                || route.peers.iter().any(|peer| {
-                    !roster.contains(&peer.replica.member.get())
-                        || !observed.membership().permits_group(&peer.replica)
-                })
-                || !route
-                    .peers
-                    .iter()
-                    .any(|peer| &peer.replica == observed.replica())
-            {
-                return Err(RuntimeError::StaleCompletion);
-            }
-            let local_engine = observed.engine();
-            let standby = unmanaged_replacement_view(
-                registry,
-                route,
-                local_engine,
-                replacement.node,
-                replacement.disk,
-                learner,
-            )?;
-            Ok((
-                route.clone(),
-                UnmanagedStandby {
-                    history: route.scope,
-                    identity: NodeIdentity {
-                        node: standby.peer().node,
-                        disk: standby.peer().disk,
-                        process: standby.peer().process,
-                    },
-                    engine: standby.storage_instance(),
-                    revision: standby.revision(),
-                    // A queued change must not retain a superseded peer roster.
-                    route: Arc::downgrade(route),
-                    local_engine,
-                    learner,
+        let registry = self.unmanaged_repair_registry(None)?;
+        let route = registry
+            .physical_groups
+            .get(&observed.replica().scope)
+            .ok_or(RuntimeError::NotReady)?;
+        let roster = members(observed.configuration());
+        if route.schema_digest != observed.root().route().schema_digest
+            || route.peers.len() != roster.len()
+            || route.peers.iter().any(|peer| {
+                !roster.contains(&peer.replica.member.get())
+                    || !observed.membership().permits_group(&peer.replica)
+            })
+            || !route
+                .peers
+                .iter()
+                .any(|peer| &peer.replica == observed.replica())
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        let local_engine = observed.engine();
+        let standby = unmanaged_replacement_view(
+            &registry,
+            route,
+            local_engine,
+            replacement.node,
+            replacement.disk,
+            learner,
+        )?;
+        Ok((
+            route.clone(),
+            UnmanagedStandby {
+                history: route.scope,
+                identity: NodeIdentity {
+                    node: standby.peer().node,
+                    disk: standby.peer().disk,
+                    process: standby.peer().process,
                 },
-            ))
-        })
+                engine: standby.storage_instance(),
+                revision: standby.revision(),
+                // A queued change must not retain a superseded peer roster.
+                route: Arc::downgrade(route),
+                local_engine,
+                learner,
+            },
+        ))
     }
 
-    /// Keep a checked standby view from changing until the owner appends. The
-    /// callback must stay synchronous and must not call back into transport.
-    pub(crate) fn with_unmanaged_repair_append<T>(
+    fn unmanaged_repair_registry(
         &self,
         expected: Option<&UnmanagedStandby>,
-        append: impl FnOnce() -> Result<T, RuntimeError>,
-    ) -> Result<T, RuntimeError> {
-        self.with_unmanaged_repair(expected, |_| append())
-    }
-
-    fn with_unmanaged_repair<T>(
-        &self,
-        expected: Option<&UnmanagedStandby>,
-        operation: impl FnOnce(&Registry) -> Result<T, RuntimeError>,
-    ) -> Result<T, RuntimeError> {
+    ) -> Result<MutexGuard<'_, Registry>, RuntimeError> {
         let state = &self.handle.0;
         let registry = state.registry.lock().map_err(|_| RuntimeError::Closed)?;
         state.admit(&registry).map_err(|_| RuntimeError::Closed)?;
@@ -314,7 +328,7 @@ impl RaftTransport {
                 return Err(RuntimeError::StaleCompletion);
             }
         }
-        operation(&registry)
+        Ok(registry)
     }
 
     pub(crate) fn uses_shared_runtime(&self, runtime: &CellGroupRuntime) -> bool {

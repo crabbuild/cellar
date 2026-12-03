@@ -7,7 +7,7 @@ use crate::raft::{
     completion::RuntimeError,
     member_state::{GroupMembership, JoiningMember, RepairPlan, RepairStep},
     storage::LogError,
-    transport::{RaftTransport, UnmanagedStandby},
+    transport::{RaftTransport, UnmanagedRepairTransport, UnmanagedStandby},
 };
 use cellar_logic::{
     cell_group::GroupRoute,
@@ -20,6 +20,7 @@ use raft::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub(crate) const MAX_CHANGE_BYTES: usize = 40 * 1024;
 const MAX_CONTEXT_BYTES: usize = 36 * 1024;
@@ -59,7 +60,7 @@ pub(super) struct UnmanagedRepairAppend {
     term: Term,
     revision: LogIndex,
     deadline: u64,
-    transport: RaftTransport,
+    transport: Arc<dyn UnmanagedRepairTransport>,
     standby: Option<UnmanagedStandby>,
 }
 
@@ -88,7 +89,7 @@ impl UnmanagedRepairAppend {
             term: observed.barrier().term,
             revision: observed.membership().revision(),
             deadline,
-            transport,
+            transport: Arc::new(transport),
             standby,
         })
     }
@@ -103,14 +104,16 @@ impl UnmanagedRepairAppend {
         if term != self.term || revision != self.revision {
             return Err(RuntimeError::StaleCompletion);
         }
-        self.transport
-            .with_unmanaged_repair_append(self.standby.as_ref(), || {
-                let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-                if now >= self.deadline {
-                    return Err(RuntimeError::DeadlineExceeded);
-                }
-                Ok(append())
-            })
+        // The synchronous append owns this guard through the deadline check.
+        // The append must not call back into transport while it holds the lock.
+        let _routing = self
+            .transport
+            .lock_unmanaged_repair(self.standby.as_ref())?;
+        let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+        if now >= self.deadline {
+            return Err(RuntimeError::DeadlineExceeded);
+        }
+        Ok(append())
     }
 }
 
