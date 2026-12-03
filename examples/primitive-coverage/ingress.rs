@@ -12,6 +12,7 @@
 //! the runner verified. `POST /transfer/{namespace}` requests leadership
 //! transfer in the observed term. The caller confirms the election separately.
 use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, PROBE, TIMEOUT};
+use anyhow::Context as _;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -297,6 +298,47 @@ async fn command(
                 error.ambiguous,
             ),
         },
+    }
+}
+
+async fn container_socket_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let prepared = (|| -> anyhow::Result<_> {
+        let cell = service.cell(probe(&name)?)?;
+        let contract = cell.contract(crate::container_port::SOCKET_STATE)?;
+        let id = header(&headers, "x-query-id").context("x-query-id")?;
+        let invocation = ProposalId::new(crate::configuration::id(id)?)?;
+        Ok((cell, contract, invocation))
+    })();
+    let (cell, contract, invocation) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
+    };
+    match cell
+        .query(
+            invocation,
+            &contract,
+            Vec::new(),
+            QueryOptions {
+                consistency: QueryConsistency::Linearizable,
+                timeout: TIMEOUT,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(response) => match serde_json::from_slice(&response.result) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
+        },
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
     }
 }
 
@@ -608,6 +650,10 @@ async fn grant_standby_origin(State(ingress): State<Arc<Ingress>>, headers: Head
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
+        .route(
+            "/sdk/{cell}/container-port-socket-state",
+            get(container_socket_state),
+        )
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
         .route("/observe-clock", get(observe_clock))

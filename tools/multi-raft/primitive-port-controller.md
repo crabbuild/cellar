@@ -84,3 +84,13 @@ Engine and guest process table. The Docker event journal must contain one
 SIGKILL and exit status 137 for the observed leader. The other voters and
 controller keep their original processes. A passing report is scoped to this
 materialized, Quorum diagnostic. Keep it in the diagnostic evidence directory.
+
+Add `--leased-websocket` to exercise the leased SDK upgrade. The first leader
+owns the socket. The driver transfers leadership, sends an ordered frame,
+and kills the new leader so the socket owner survives. The next leader must
+deliver a frame through the same Engine listener and relay. The driver
+restarts the first killed voter and establishes RF3 before killing the
+socket owner. Both remaining voters must still agree on a ready leader.
+The public state read must show one abnormal close with code 1006 and the
+original ordered frames. The original relay must disappear within 90 seconds
+while the listener and the single upgrade count remain stable.

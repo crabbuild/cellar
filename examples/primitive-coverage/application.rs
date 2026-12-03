@@ -98,7 +98,19 @@ fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result
     if let Some(adapter) = adapter {
         class = class
             .container_adapter(adapter)?
-            .json_cell_rpc(container_port::OPERATION, digest(container_port::OPERATION))?;
+            .json_cell_rpc(container_port::OPERATION, digest(container_port::OPERATION))?
+            .cell_fetch(digest("container-cell-fetch"))?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .query(
+                container_port::SOCKET_STATE,
+                digest(container_port::SOCKET_STATE),
+                |query, _| {
+                    Ok(serde_json::to_vec(
+                        &query.storage().get_json(container_port::SOCKET_STATE)?,
+                    )?)
+                },
+            )?;
     }
     Ok(class)
 }
@@ -109,12 +121,17 @@ struct Probe(Target);
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
-            let Invocation::CellRpc {
-                method,
-                args: RpcData::Json(input),
-            } = invocation
-            else {
-                anyhow::bail!("probe cells accept JSON cell RPC only")
+            let (method, input) = match invocation {
+                Invocation::CellRpc {
+                    method,
+                    args: RpcData::Json(input),
+                } => (method, input),
+                event @ (Invocation::WebSocketOpen { .. }
+                | Invocation::WebSocketMessage { .. }
+                | Invocation::WebSocketClose { .. }) => {
+                    return container_port::websocket_event(&context, event);
+                }
+                _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
             if method == container_port::OPERATION {
                 let result = container_port::execute(&context, &input).await?;

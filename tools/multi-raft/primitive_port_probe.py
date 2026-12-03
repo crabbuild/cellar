@@ -30,6 +30,9 @@ CONTROLLER_MANIFEST = "/usr/local/bin/port-controller-source.sha256"
 ENGINE_SOCKET = "/var/run/docker.sock"
 OWNER_LABEL = "cellar.execution.owner"
 LISTENER = ("nc", "-lk", "-p", "8080", "-e", "/bin/sh", "/workspace/container-port-http")
+RELAY = ("/bin/busybox", "nc", "127.0.0.1", "8080")
+SOCKET_STATE = "/sdk/p0/container-port-socket-state"
+PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
 SDK_TIMEOUT_MS = 5000
 OBSERVE_SECONDS = 90
@@ -155,6 +158,17 @@ class PortLab(Docker):
         stat = self.lab.run(f"cat /proc/{pid}/stat", timeout=10).strip()
         return {"resource": resource, "pid": pid, "start_ticks": listener_start(stat, pid)}
 
+    def relay(self, resource, timeout=15):
+        require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+        output = self.lab.docker("top", resource, "-eo", "pid,args", timeout=timeout)
+        pids = matching_pids(output, RELAY)
+        require(len(pids) <= 1, "More than one physical port relay is running")
+        if not pids:
+            return None
+        pid, = pids
+        stat = self.lab.run(f"cat /proc/{pid}/stat", timeout=timeout).strip()
+        return {"pid": pid, "start_ticks": listener_start(stat, pid)}
+
     def clean_provider(self):
         owned = self.lab.docker("ps", "--all", "--quiet", "--filter",
                                 f"label={OWNER_LABEL}={self.provider_owner}", timeout=15)
@@ -177,12 +191,17 @@ class PortLab(Docker):
         return report
 
 
-def listener_pid(output):
+def matching_pids(output, command):
     pids = []
     for row in output.splitlines()[1:]:
         fields = row.split()
-        if fields and tuple(fields[1:]) == LISTENER and fields[0].isdecimal() and int(fields[0]) > 0:
+        if fields and tuple(fields[1:]) == command and fields[0].isdecimal() and int(fields[0]) > 0:
             pids.append(int(fields[0]))
+    return pids
+
+
+def listener_pid(output):
+    pids = matching_pids(output, LISTENER)
     require(len(pids) == 1, "Docker must report exactly one owned HTTP listener")
     return pids[0]
 
@@ -196,6 +215,10 @@ def listener_start(stat, pid):
     return int(fields[19])
 
 
+def group_identity(view):
+    return tuple(view.get(name) for name in ("namespace", "group", "incarnation", "membership_revision"))
+
+
 def agreed_leader(views, *, previous=None):
     """Return the slot of the leader only if every observed voter agrees."""
     if not views:
@@ -204,26 +227,26 @@ def agreed_leader(views, *, previous=None):
     term, member = group.get("term"), group.get("leader")
     if type(term) is not int or term <= 0 or type(member) is not int or member - 1 not in views:
         return None
-    key = ("namespace", "group", "incarnation", "membership_revision")
-    history = tuple(group.get(name) for name in key)
+    history = group_identity(group)
     if history[0] != "probe" or not all(history):
         return None
     for slot, replica in views.items():
         if (replica.get("member") != slot + 1 or replica.get("term") != term
-                or replica.get("leader") != member or tuple(replica.get(name) for name in key) != history):
+                or replica.get("leader") != member or group_identity(replica) != history):
             return None
     leader = views[member - 1]
     if not leader.get("ready"):
         return None
     if previous is not None and (term <= previous["term"]
-                                 or tuple(previous[name] for name in key) != history
+                                 or group_identity(previous) != history
                                  or leader["committed"] <= previous["committed"]):
         return None
     return member - 1
 
 
-def settled(lab, slots, *, previous=None):
-    deadline = time.monotonic() + OBSERVE_SECONDS
+def settled(lab, slots, *, previous=None, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + OBSERVE_SECONDS
     while time.monotonic() < deadline:
         views = {}
         for slot in slots:
@@ -255,7 +278,7 @@ def verify_fetches(before, after, before_listener, after_listener):
             "The successor fetch changed the Docker resource, generation, or listener PID")
 
 
-def exercise(lab, processes, record):
+def start_fixture(lab, processes, record):
     slots = list(range(INITIAL_VOTERS))
     controller = lab.containers["port-controller"]
     controller_state = lab.process_state(controller)
@@ -272,6 +295,13 @@ def exercise(lab, processes, record):
     })
     require(status == 200 and enrolled == {"enrolled": "p0"}, "The public probe cell did not enroll")
     require(lab.action(leader, "start").get("started") is True, "The public port listener did not start")
+    return controller_state, voters
+
+
+def exercise(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller = lab.containers["port-controller"]
+    controller_state, voters = start_fixture(lab, processes, record)
     leader, initial = settled(lab, slots)
 
     original = lab.action(leader, "fetch")
@@ -284,14 +314,7 @@ def exercise(lab, processes, record):
             "The original term changed during the first public fetch")
     record["before"] = {"voters": immediately_before, "fetch": original, "listener": first}
 
-    process = processes[leader]["id"]
-    alive = lab.process_state(process)
-    require(alive == voters[leader], "The observed leader process was replaced before SIGKILL")
-    cut = lab.control_voter("kill", leader, process)
-    require(cut == {"process": process, "exit_code": 137}
-            and lab.process_state(process) == {"pid": 0, "running": False, "exit_code": 137},
-            "The observed leader did not stay stopped after SIGKILL")
-    record["kill"] = {"slot": leader, "term": previous["term"], "pid": alive["pid"], **cut}
+    record["kill"] = kill_voter(lab, processes, voters, leader, previous["term"])
 
     survivors = [slot for slot in slots if slot != leader]
     successor, elected = settled(lab, survivors, previous=previous)
@@ -311,15 +334,188 @@ def exercise(lab, processes, record):
     record["destroyed"] = True
 
 
-def verify_journal(data, process):
+def kill_voter(lab, processes, voters, slot, term):
+    process = processes[slot]["id"]
+    alive = lab.process_state(process)
+    require(alive == voters[slot], "The observed voter process was replaced before SIGKILL")
+    cut = lab.control_voter("kill", slot, process)
+    require(cut == {"process": process, "exit_code": 137}
+            and lab.process_state(process) == {"pid": 0, "running": False, "exit_code": 137},
+            "The observed voter did not stay stopped after SIGKILL")
+    return {"slot": slot, "term": term, "pid": alive["pid"], **cut}
+
+
+def transfer(lab, slots, leader, views, target):
+    if leader == target:
+        return leader, views
+    previous = views[leader]
+    status, result = lab.request(leader, "/transfer/probe", 10, body={
+        "member": target + 1, "term": previous["term"], "revision": previous["membership_revision"],
+    })
+    require(status == 202 and result == {"member": target + 1, "term": previous["term"]},
+            "Probe leadership transfer did not accept the observed term")
+    successor, voters = settled(lab, slots, previous=previous)
+    require(successor == target, "The intended transfer target did not become leader")
+    return successor, voters
+
+
+def socket_state(lab, slot, timeout, *, allow_unavailable=False):
+    status, state = lab.request(slot, SOCKET_STATE, timeout, headers={"x-query-id": secrets.token_hex(16)})
+    if allow_unavailable and status == 503:
+        return None
+    require(status == 200, f"The public port socket state query returned {status}")
+    return state
+
+
+def wait_frames(lab, leader, socket, frames):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = socket_state(lab, leader, min(5, deadline - time.monotonic()))
+        if state is not None:
+            require(state["id"] == socket and not state["closes"], "The leased socket changed or closed")
+            require(state["frames"] == frames[:len(state["frames"])],
+                    f"The socket frames were duplicated or reordered: {state['frames']}")
+            if state["opened"] is True and state["frames"] == frames:
+                return state
+        time.sleep(0.1)
+    raise RunnerError(f"The public leased socket did not commit frames {frames}")
+
+
+def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_relay, deadline):
+    closed = gone = None
+    while time.monotonic() < deadline:
+        left = deadline - time.monotonic()
+        if gone is None:
+            relay = lab.relay(endpoint["resource"], min(5, left))
+            require(relay is None or relay == expected_relay, "Socket-owner loss replaced the provider relay")
+            if relay is None:
+                gone = time.monotonic()
+        left = deadline - time.monotonic()
+        if closed is None and left > 0:
+            state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
+            if state is not None:
+                require(state["id"] == socket and state["frames"] == expected_frames,
+                        "The leased socket changed while awaiting owner loss")
+                if state["closes"]:
+                    require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
+                            "Socket-owner loss must commit exactly one abnormal close")
+                    closed = time.monotonic()
+        if closed is not None and gone is not None:
+            require(max(closed, gone) <= deadline, "Socket or relay loss was observed past the lease")
+            return {"state": state, "close_ms": int((closed - deadline + PROVIDER_LEASE_SECONDS) * 1000),
+                    "relay_gone_ms": int((gone - deadline + PROVIDER_LEASE_SECONDS) * 1000)}
+        time.sleep(0.1)
+    raise RunnerError("The socket did not close and remove its relay within the 90-second owner lease")
+
+
+def exercise_leased(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller_state, voters = start_fixture(lab, processes, record)
+    owner, initial = settled(lab, slots)
+    require(lab.action(owner, "decline")["status"] == 302, "The declined port upgrade was not preserved")
+    socket = lab.action(owner, "upgrade")["id"]
+    require(type(socket) is int and socket > 0, "The public WebSocket upgrade returned no identity")
+    opened = time.monotonic()
+    expired_open = opened + SDK_TIMEOUT_MS / 1000
+    frames = ["0"]
+    wait_frames(lab, owner, socket, frames)
+    owner_after, views = settled(lab, slots)
+    require(owner_after == owner and views[owner]["term"] == initial[owner]["term"],
+            "The opening term changed before socket ownership was recorded")
+
+    endpoint = lab.action(owner, "socket-endpoint")
+    require(endpoint["generation"] > 0 and endpoint["hits"] == 1, "Expected one leased port upgrade")
+    resource = endpoint["resource"]
+    listener = lab.listener(resource)
+    relay = lab.relay(resource)
+    require(relay is not None, "The leased provider relay did not start")
+    record["opening"] = {"owner": owner, "socket": socket, "endpoint": endpoint,
+                         "listener": listener, "relay": relay, "voters": views}
+
+    frames.append("1")
+    require(lab.action(owner, {"send": "1"})["id"] == socket, "The original send used another socket")
+    record["opening"]["state"] = wait_frames(lab, owner, socket, frames)
+
+    leader, moved = transfer(lab, slots, owner, views, (owner + 1) % INITIAL_VOTERS)
+    time.sleep(max(0, expired_open - time.monotonic()))
+    frames.append("2")
+    require(lab.action(leader, {"send": "2"})["id"] == socket, "Transfer changed the leased socket")
+    record["transfer"] = {"voters": moved, "state": wait_frames(lab, leader, socket, frames),
+                          "open_age_ms": int((time.monotonic() - opened) * 1000)}
+    target, current = settled(lab, slots)
+    require(target == leader and current[leader]["term"] == moved[leader]["term"],
+            "The leader changed before its scheduled SIGKILL")
+    record["kill"] = kill_voter(lab, processes, voters, leader, current[leader]["term"])
+
+    survivors = [slot for slot in slots if slot != leader]
+    successor, successful = settled(lab, survivors, previous=current[leader])
+    frames.append("3")
+    require(lab.action(successor, {"send": "3"})["id"] == socket, "Leader loss changed the leased socket")
+    proof = wait_frames(lab, successor, socket, frames)
+    serving, after_send = settled(lab, survivors, previous=current[leader])
+    require(serving == successor and after_send[successor]["term"] == successful[successor]["term"],
+            "The successor term changed during the post-SIGKILL frame")
+    require(lab.listener(resource) == listener and lab.relay(resource) == relay,
+            "Leader loss changed the physical listener or relay identity")
+    require(lab.process_state(processes[owner]["id"]) == voters[owner],
+            "The socket owner did not survive the leader's SIGKILL")
+    record["survived"] = {"voters": after_send, "state": proof, "listener": listener, "relay": relay}
+
+    restarted = processes[leader]["id"]
+    require(lab.control_voter("start", leader, restarted) == {"process": restarted},
+            "The first killed voter did not restart on its retained disk")
+    voters[leader] = lab.process_state(restarted)
+    require(voters[leader]["running"] and voters[leader]["pid"] > 0
+            and voters[leader]["pid"] != record["kill"]["pid"],
+            "The retained restart did not start a distinct process")
+    record["restored"] = {"process": restarted, "pid": voters[leader]["pid"]}
+    final_leader, joined = settled(lab, slots)
+    if final_leader == owner:
+        final_leader, joined = transfer(lab, slots, owner, joined, successor if successor != owner else leader)
+    require(final_leader != owner and joined[final_leader]["leader"] == final_leader + 1
+            and group_identity(joined[final_leader]) == group_identity(initial[owner])
+            and joined[final_leader]["term"] >= successful[successor]["term"],
+            "Independent socket-owner loss requires a serving leader in the original group")
+    record["restored"]["voters"] = joined
+    require(lab.listener(resource) == listener and lab.relay(resource) == relay,
+            "The original relay did not survive long enough to test socket-owner loss")
+
+    deadline = time.monotonic() + PROVIDER_LEASE_SECONDS
+    record["socket_owner_kill"] = kill_voter(lab, processes, voters, owner, joined[owner]["term"])
+    survivors = [slot for slot in slots if slot != owner]
+    final_leader, final = settled(lab, survivors, deadline=deadline)
+    require(group_identity(final[final_leader]) == group_identity(joined[owner])
+            and final[final_leader]["term"] >= joined[owner]["term"],
+            "The socket-owner loss changed the Probe group or regressed its term")
+    record["owner_loss"] = {"voters": final, **await_owner_close(
+        lab, final_leader, socket, frames, endpoint, relay, deadline)}
+    require(socket_state(lab, final_leader, 5) == record["owner_loss"]["state"],
+            "The committed close or ordered frame history changed")
+    final_endpoint = lab.action(final_leader, "socket-endpoint")
+    require(all(final_endpoint[key] == endpoint[key] for key in ("generation", "resource", "hits"))
+            and lab.listener(resource) == listener and lab.relay(resource) is None,
+            "Owner loss changed the server or re-opened the leased port")
+    record["owner_loss"]["endpoint"] = final_endpoint
+    require(lab.process_state(lab.containers["port-controller"]) == controller_state,
+            "The port controller process changed")
+    require(all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors),
+            "A voter surviving socket-owner loss was replaced")
+    require(lab.action(final_leader, "destroy").get("destroyed") is True, "The public container did not destroy")
+    lab.clean_provider()
+    record["destroyed"] = True
+
+
+def verify_journal(data, process, *, restarted=False):
     entries = read_journal(data)
     cut = journal_match(entries, 0, JOURNAL_RULES["leader-killed"][0], subject=process)
     require(cut is not None, "Docker did not record the exact leader's SIGKILL and exit 137")
     kills = [i for i, entry in enumerate(entries) if entry[:3] == ("container", "kill", process)
              and entry[3].get("signal") in SIGKILL]
     require(len(kills) == 1, "Docker must record one SIGKILL of the exact observed leader")
-    require(not any(entry[:3] == ("container", "start", process) for entry in entries[kills[0]:]),
-            "The killed leader restarted during the diagnostic")
+    starts = [i for i in range(kills[0], len(entries)) if entries[i][:3] == ("container", "start", process)]
+    require(len(starts) == int(restarted) and all(i >= cut for i in starts),
+            "The Docker journal reports an unexpected voter restart")
+    return starts[0] if restarted else kills[0]
 
 
 def main():
@@ -328,11 +524,14 @@ def main():
         parser.add_argument(f"--{name}", required=True)
     for name in ("colima-home", "report", "private"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--leased-websocket", action="store_true",
+                        help="exercise public leased WebSocket leadership and socket-owner loss")
     args = parser.parse_args()
     report, private = args.report.resolve(), args.private.resolve()
     platform = None
     created_report = False
-    record = {"format": 1, "scope": "diagnostic", "configuration": DEPLOYMENT, "status": "failed"}
+    record = {"format": 1, "scope": "diagnostic", "configuration": DEPLOYMENT, "status": "failed",
+              "case": "leased-websocket" if args.leased_websocket else "fetch"}
     try:
         require(not private.is_relative_to(report) and not report.is_relative_to(private),
                 "Keep private state and the report in separate roots")
@@ -363,7 +562,7 @@ def main():
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
-        exercise(platform, processes, record)
+        (exercise_leased if args.leased_websocket else exercise)(platform, processes, record)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         record["failure"] = redact(str(error), platform.secret_values() if platform else ())
@@ -375,7 +574,7 @@ def main():
                 record["teardown"] = teardown
                 require("teardown" not in teardown, "The Docker diagnostic teardown failed")
                 if record["status"] == "passed":
-                    killed = record["kill"]["slot"]
+                    killed = record.get("socket_owner_kill", record["kill"])["slot"]
                     require(all(teardown.get(slot) == (137 if slot == killed else 0)
                                 for slot in range(INITIAL_VOTERS)),
                             "The physical voter shutdown statuses changed")
@@ -388,7 +587,11 @@ def main():
                     (report / "journal.jsonl").write_bytes(data)
                     record["journal_sha256"] = hashlib.sha256(data).hexdigest()
                 if "kill" in record:
-                    verify_journal(data, record["kill"]["process"])
+                    restarted = "restored" in record
+                    first = verify_journal(data, record["kill"]["process"], restarted=restarted)
+                    if "socket_owner_kill" in record:
+                        second = verify_journal(data, record["socket_owner_kill"]["process"])
+                        require(restarted and first < second, "Socket owner died before RF3 was restored")
             except (RunnerError, OSError, ValueError) as error:
                 errors.append(platform.control_error(error))
             if errors:

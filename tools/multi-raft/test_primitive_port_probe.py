@@ -244,3 +244,135 @@ class ManifestStagingTests(unittest.TestCase):
             self.assertEqual(json.loads(data)["container_controller"], f"{disk}/container-controller.json")
             self.assertEqual(mode, 0o600)
             self.assertEqual(set(lab.lab.files[disk]), {"config.json"})
+
+
+class FakeLeasedLab(FakeLab):
+    def __init__(self):
+        super().__init__()
+        self.leader, self.term = 0, 3
+        self.first_dead, self.owner_dead, self.restarted = False, False, False
+        self.frames = []
+        self.close_code = 1006
+
+    def request(self, slot, path, timeout, **kwargs):
+        if path == probe.SOCKET_STATE:
+            return 200, {
+                "id": 77, "opened": True, "frames": list(self.frames),
+                "closes": [{"code": self.close_code, "reason": "", "was_clean": False}]
+                if self.owner_dead else [],
+            }
+        if path == "/transfer/probe":
+            requested = kwargs["body"]
+            assert slot == self.leader and requested["term"] == self.term
+            self.leader = requested["member"] - 1
+            self.term += 1
+            self.calls.append(("transfer", self.leader))
+            return 202, {"term": requested["term"], "member": requested["member"]}
+        if path == "/enroll/p0":
+            return 200, {"enrolled": "p0"}
+        return 200, observation(slot, self.term, self.leader, 30 + self.term)
+
+    def action(self, slot, operation):
+        assert slot == self.leader, (slot, self.leader)
+        self.calls.append((operation, slot))
+        if operation == "start":
+            return {"started": True}
+        if operation == "decline":
+            return {"status": 302}
+        if operation == "upgrade":
+            self.frames.append("0")
+            return {"id": 77}
+        if operation == "socket-endpoint":
+            return {"generation": 1, "hits": 1, "resource": "a" * 64}
+        if operation == "destroy":
+            return {"destroyed": True}
+        self.frames.append(operation["send"])
+        return {"id": 77}
+
+    def process_state(self, process):
+        if ((process == "slot-1" and self.first_dead and not self.restarted)
+                or (process == "slot-0" and self.owner_dead)):
+            return {"running": False, "exit_code": 137, "pid": 0}
+        if process == "slot-1" and self.restarted:
+            return {"running": True, "exit_code": 0, "pid": 55}
+        return super().process_state(process)
+
+    def control_voter(self, action, slot, process):
+        self.calls.append((action, slot))
+        if action == "start":
+            assert slot == 1 and process == "slot-1" and self.first_dead
+            self.restarted = True
+            return {"process": process}
+        assert action == "kill"
+        if slot == 1:
+            assert self.leader == 1 and not self.first_dead
+            self.first_dead = True
+            self.leader = 2
+            self.term += 1
+        else:
+            assert slot == 0 and self.restarted and self.leader == 2
+            self.owner_dead = True
+        return {"process": process, "exit_code": 137}
+
+    def relay(self, resource, timeout=15):
+        return None if self.owner_dead else {"pid": 60, "start_ticks": 300}
+
+
+class LeasedWebSocketTests(unittest.TestCase):
+    @patch.object(probe.time, "sleep")
+    def test_transfer_leader_sigkill_and_then_the_original_owner(self, _sleep):
+        lab, record = FakeLeasedLab(), {}
+        probe.exercise_leased(lab, lab.processes, record)
+        self.assertEqual(record["kill"]["slot"], 1)
+        self.assertEqual(record["opening"]["owner"], 0)
+        self.assertEqual(record["socket_owner_kill"]["slot"], 0)
+        self.assertEqual(record["owner_loss"]["state"]["closes"], [
+            {"code": 1006, "reason": "", "was_clean": False},
+        ])
+        self.assertEqual(record["owner_loss"]["state"]["frames"], ["0", "1", "2", "3"])
+        self.assertEqual(record["opening"]["listener"], record["survived"]["listener"])
+        self.assertEqual(record["opening"]["relay"], record["survived"]["relay"])
+        self.assertEqual(record["restored"]["pid"], 55)
+
+    @patch.object(probe.time, "sleep")
+    def test_owner_loss_requires_abnormal_close(self, _sleep):
+        lab, record = FakeLeasedLab(), {}
+        lab.close_code = 1000
+        with self.assertRaises(RunnerError):
+            probe.exercise_leased(lab, lab.processes, record)
+        self.assertNotIn("destroyed", record)
+
+    @patch.object(probe.time, "sleep")
+    def test_first_kill_cannot_pass_after_the_physical_relay_changes(self, _sleep):
+        lab, record = FakeLeasedLab(), {}
+        with patch.object(lab, "relay", side_effect=[
+            {"pid": 60, "start_ticks": 300}, {"pid": 60, "start_ticks": 301},
+        ]), self.assertRaises(RunnerError):
+            probe.exercise_leased(lab, lab.processes, record)
+        self.assertNotIn("socket_owner_kill", record)
+
+    def test_journal_requires_one_retained_restart_for_the_first_leader(self):
+        process = "f" * 64
+        start = event("start", process)
+        kill = event("kill", process, signal="9")
+        die = event("die", process, exitCode="137")
+        self.assertEqual(probe.verify_journal("\n".join((start, kill, die, start)).encode(),
+                                              process, restarted=True), 3)
+        with self.assertRaises(RunnerError):
+            probe.verify_journal("\n".join((start, kill, die)).encode(), process, restarted=True)
+
+    def test_owner_loss_refuses_relay_removal_observed_after_deadline(self):
+        lab = FakeLeasedLab()
+        lab.owner_dead = True
+        lab.frames = ["0", "1", "2", "3"]
+        endpoint = {"resource": "a" * 64}
+        relay = {"pid": 60, "start_ticks": 300}
+        with patch.object(probe.time, "monotonic", side_effect=[89, 89, 91, 91, 91]),                 self.assertRaises(RunnerError):
+            probe.await_owner_close(lab, 2, 77, lab.frames, endpoint, relay, 90)
+
+    def test_frame_observation_refuses_reordered_or_repeated_callbacks(self):
+        lab = FakeLeasedLab()
+        for frames in (["0", "2"], ["0", "1", "1"]):
+            lab.frames = frames
+            with self.assertRaises(RunnerError):
+                probe.wait_frames(lab, 0, 77, ["0", "1", "2"])
