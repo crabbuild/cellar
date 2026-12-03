@@ -297,12 +297,34 @@ impl Host for BindingHost {
         })
     }
 
+    fn binding_target(
+        &self,
+        history: CellHistory,
+        schema: [u8; 32],
+        operation: binding_seal::TargetOperation,
+        timeout: Duration,
+    ) -> HandlerFuture<binding_seal::TargetReceipt> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            owner
+                .handle
+                .core
+                .host
+                .cell(history)?
+                .binding_target(&owner.handle.core.transport, schema, operation, timeout)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    }
+
     fn retire(
         &self,
         pending: crate::storage::raft_binding_recovery::Pending,
         timeout: Duration,
     ) -> HandlerFuture<bool> {
         let owner = self.owner();
+        let host = Self(self.0.clone());
         Box::pin(async move {
             let owner = owner?;
             anyhow::ensure!(
@@ -375,14 +397,13 @@ impl Host for BindingHost {
                     return Err(error.into());
                 }
             }
-            target
-                .retire_binding(
-                    &owner.handle.core.transport,
-                    body.schema,
-                    retirement,
-                    remaining()?,
-                )
-                .await?;
+            host.binding_target(
+                history,
+                body.schema,
+                binding_seal::TargetOperation::Retire(retirement),
+                remaining()?,
+            )
+            .await?;
             Ok(false)
         })
     }

@@ -4,15 +4,15 @@ use super::*;
 use crate::raft::execution::binding_seal;
 
 impl RaftTransport {
-    pub(crate) async fn retire_cell_binding(
+    pub(crate) async fn send_binding_target(
         &self,
         route: &cellar_logic::cell_group::GroupRoute,
         cell: &CellHistory,
         member: MemberId,
-        request: binding_seal::Request,
+        operation: binding_seal::TargetOperation,
         keys: VersionKeys,
         deadline: u64,
-    ) -> Result<(), TransportError> {
+    ) -> Result<binding_seal::TargetReceipt, TransportError> {
         let remaining = deadline
             .checked_sub(
                 self.handle
@@ -30,8 +30,8 @@ impl RaftTransport {
                 route,
                 cell,
                 member,
-                WriteCall::Binding(wire::binding::Call {
-                    request,
+                WriteCall::Binding(wire::binding::TargetCall {
+                    operation,
                     timeout_ms: remaining,
                     route_epoch: route.epoch.get(),
                     birth_digest: route.birth_digest,
@@ -40,10 +40,10 @@ impl RaftTransport {
                 deadline,
             )
             .await?;
-        if !matches!(response.value, WriteValue::Binding) {
-            return Err(TransportError::Protocol);
+        match response.value {
+            WriteValue::Binding(receipt) => Ok(receipt),
+            _ => Err(TransportError::Protocol),
         }
-        Ok(())
     }
 }
 
@@ -66,8 +66,8 @@ impl State {
         if !gateway.accepting.load(Ordering::Acquire) {
             return Err(TransportError::Refused);
         }
-        let (route_epoch, birth_digest) = call.route();
-        let request = call.request().clone();
+        let request = call.operation.request().clone();
+        let kind = call.operation.kind();
         let result = async {
             let cut = self
                 .runtime
@@ -78,16 +78,16 @@ impl State {
                 .map_err(|_| CommandFailure::Unavailable)?;
             let selected = cut.root().route().clone();
             if selected.schema_digest != route.schema()
-                || selected.epoch.get() != route_epoch
-                || selected.birth_digest != birth_digest
+                || selected.epoch.get() != call.route_epoch
+                || selected.birth_digest != call.birth_digest
             {
                 return Err(CommandFailure::Unavailable);
             }
             self.authorize_cell_command(route)
                 .map_err(|_| CommandFailure::Unavailable)?;
             let options = gateway.storage.for_cell(&cell);
-            match call {
-                wire::binding::TargetCall::Retirement(call) => {
+            match call.operation {
+                binding_seal::TargetOperation::Retire(request) => {
                     gateway
                         .controller
                         .binding_retire_local(
@@ -95,11 +95,11 @@ impl State {
                             options,
                             cell,
                             (selected, deadline),
-                            call.request,
+                            request,
                         )
                         .await
                 }
-                wire::binding::TargetCall::Reservation(call) => {
+                binding_seal::TargetOperation::Reserve(source) => {
                     gateway
                         .controller
                         .binding_reserve_local(
@@ -107,7 +107,7 @@ impl State {
                             options,
                             cell,
                             (selected, deadline),
-                            call.source,
+                            *source,
                         )
                         .await
                 }
@@ -118,6 +118,7 @@ impl State {
         super::super::query_replies::Reply::binding_target(
             result,
             &request,
+            kind,
             self.options.max_query_response_bytes,
         )
     }

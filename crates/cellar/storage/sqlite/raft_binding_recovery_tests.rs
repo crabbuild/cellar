@@ -199,12 +199,7 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
 
     let (db, scope, origin, key) = fixture(0)?;
     let pending = read(&db, &key)?.unwrap().0;
-    let request = PrepareRead {
-        intent: pending.claim_request(),
-        target: Request::for_claim(&pending, &pending.target_history()?)?,
-        target_schema: pending.body.schema,
-        deadline_unix_ms: pending.body.deadline_unix_ms,
-    };
+    let request = PrepareRead::from_pending(&pending)?;
     let observe = |request: &PrepareRead, now, policy| {
         observe_target_prepare(&db, &scope, origin, now, policy, request)
     };
@@ -246,12 +241,7 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     )?;
     assert!(!observe(&request, 999, Durability::S3)?);
     let replaced = read(&db, &key)?.unwrap().0;
-    let mut reselected = PrepareRead {
-        intent: replaced.claim_request(),
-        target: Request::for_claim(&replaced, &replaced.target_history()?)?,
-        target_schema: replaced.body.schema,
-        deadline_unix_ms: replaced.body.deadline_unix_ms,
-    };
+    let mut reselected = PrepareRead::from_pending(&replaced)?;
     assert!(observe(&reselected, 999, Durability::S3)?);
     reselected.target = request.target;
     assert!(!observe(&reselected, 999, Durability::S3)?);

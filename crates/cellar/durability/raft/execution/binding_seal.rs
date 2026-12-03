@@ -49,6 +49,17 @@ pub(crate) struct PrepareRead {
     pub deadline_unix_ms: u64,
 }
 
+impl PrepareRead {
+    pub(crate) fn from_pending(pending: &Pending) -> anyhow::Result<Self> {
+        Ok(Self {
+            intent: pending.claim_request(),
+            target: Request::for_claim(pending, &pending.target_history()?)?,
+            target_schema: pending.body.schema,
+            deadline_unix_ms: pending.body.deadline_unix_ms,
+        })
+    }
+}
+
 /// The source authority selected by the target while it owns the reservation
 /// turn. The query binds this history and schema to its authenticated route.
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,6 +95,38 @@ pub(crate) enum TargetRead {
     Reservation,
 }
 
+/// One exact target operation retained across routing attempts.
+#[derive(Clone)]
+pub(crate) enum TargetOperation {
+    Retire(Request),
+    Reserve(Box<PrepareSource>),
+}
+
+impl TargetOperation {
+    pub(crate) fn request(&self) -> &Request {
+        match self {
+            Self::Retire(request) => request,
+            Self::Reserve(source) => &source.request.target,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> TargetRead {
+        match self {
+            Self::Retire(_) => TargetRead::Retirement,
+            Self::Reserve(_) => TargetRead::Reservation,
+        }
+    }
+}
+
+/// The proof is returned only after validating the operation, exact target
+/// history, and achieved minimum on the local or authenticated peer path.
+pub(crate) struct TargetReceipt {
+    pub observation: crate::raft::version::CellVersionObservation,
+    pub durability: Durability,
+    pub kind: TargetRead,
+    pub request_digest: [u8; 32],
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReservationRequest {
@@ -111,6 +154,10 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    pub(crate) fn proof_digest(&self) -> anyhow::Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(self)?).into())
+    }
+
     pub(crate) fn for_claim(pending: &Pending, target: &CellHistory) -> anyhow::Result<Self> {
         let body = &pending.body;
         anyhow::ensure!(

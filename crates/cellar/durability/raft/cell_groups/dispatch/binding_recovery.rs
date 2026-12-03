@@ -12,6 +12,32 @@ pub(crate) enum BindingTargetProof {
     },
 }
 
+impl BindingTargetProof {
+    pub(crate) fn into_receipt(
+        self,
+        kind: binding_seal::TargetRead,
+        request_digest: [u8; 32],
+    ) -> binding_seal::TargetReceipt {
+        match self {
+            Self::Command(response) => binding_seal::TargetReceipt {
+                observation: response.observation(),
+                durability: response.durability(),
+                kind,
+                request_digest,
+            },
+            Self::Observation {
+                response,
+                durability,
+            } => binding_seal::TargetReceipt {
+                observation: response.observation().clone(),
+                durability,
+                kind,
+                request_digest,
+            },
+        }
+    }
+}
+
 impl CellGroupDispatcher {
     pub(crate) async fn observe_binding_target(
         &self,
@@ -144,10 +170,10 @@ impl CellGroupDispatcher {
         }))
     }
 
-    pub(crate) fn binding_retirement_session(
+    pub(crate) fn binding_target_session(
         &self,
         cell: CellHistory,
-        request: &binding_seal::Request,
+        operation: &binding_seal::TargetOperation,
         schema: [u8; 32],
         limits: CellRoutingLimits,
     ) -> Result<(CellRoutingSession, Permit, VersionKeys), CellDispatchError> {
@@ -156,6 +182,7 @@ impl CellGroupDispatcher {
                 RegistrationError::ContractMismatch,
             ));
         }
+        let request = operation.request();
         request
             .check_target(&cell)
             .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
@@ -166,10 +193,28 @@ impl CellGroupDispatcher {
             request.sequence,
         )
         .map_err(|_| CellDispatchError::Invalid("binding sequence"))?;
-        let bytes = serde_json::to_vec(request)
-            .map_err(|_| CellDispatchError::Invalid("binding retirement encoding"))?;
-        if bytes.len() > 4096 {
-            return Err(CellDispatchError::Invalid("binding retirement bounds"));
+        let (route_operation, encoded, bound) = match operation {
+            binding_seal::TargetOperation::Retire(request) => (
+                CellRouteOperation::BindingRetirement(id),
+                serde_json::to_vec(request),
+                4096,
+            ),
+            binding_seal::TargetOperation::Reserve(source) => {
+                if source.request.target_schema != schema {
+                    return Err(CellDispatchError::Registration(
+                        RegistrationError::ContractMismatch,
+                    ));
+                }
+                (
+                    CellRouteOperation::BindingReservation(id),
+                    serde_json::to_vec(source),
+                    8192,
+                )
+            }
+        };
+        let bytes = encoded.map_err(|_| CellDispatchError::Invalid("binding target encoding"))?;
+        if bytes.len() > bound {
+            return Err(CellDispatchError::Invalid("binding target bounds"));
         }
         let admission = self
             .budget
@@ -181,7 +226,7 @@ impl CellGroupDispatcher {
                 self.domain.clone(),
                 CellRouteRequest {
                     cell,
-                    operation: CellRouteOperation::BindingRetirement(id),
+                    operation: route_operation,
                     fingerprint: Sha256::digest(&bytes).into(),
                 },
                 limits,

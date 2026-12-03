@@ -127,6 +127,14 @@ pub(crate) trait Host: Send + Sync {
         timeout: Duration,
     ) -> HandlerFuture<bool>;
 
+    fn binding_target(
+        &self,
+        history: CellHistory,
+        schema: [u8; 32],
+        operation: crate::raft::execution::binding_seal::TargetOperation,
+        timeout: Duration,
+    ) -> HandlerFuture<crate::raft::execution::binding_seal::TargetReceipt>;
+
     /// Recovery follows a proven source claim. It may finish the exact durable
     /// enrollment intent, but never dispatches the expired business input.
     fn retire(

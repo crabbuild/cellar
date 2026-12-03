@@ -461,14 +461,18 @@ impl IncomingCall {
         limit: usize,
     ) -> Result<Self, TransportError> {
         if route.is_binding_retirement() {
-            return Ok(Self::Binding(wire::binding::TargetCall::Retirement(
-                wire::binding::Call::decode(bytes, limit)?,
-            )));
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Retirement,
+            )?));
         }
         if route.is_binding_reservation() {
-            return Ok(Self::Binding(wire::binding::TargetCall::Reservation(
-                Box::new(wire::binding::ReservationCall::decode(bytes, limit)?),
-            )));
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Reservation,
+            )?));
         }
         if route.is_name() {
             return Ok(Self::Name(
@@ -519,7 +523,7 @@ impl IncomingCall {
         match self {
             Self::Shared(call) => call.timeout_ms,
             Self::Command(call, _) => call.timeout_ms,
-            Self::Binding(call) => call.timeout_ms(),
+            Self::Binding(call) => call.timeout_ms,
             Self::CommandProbe(call) => call.timeout_ms,
             Self::Enrollment(call) => call.timeout_ms,
             Self::Receipt(call) => call.timeout_ms,

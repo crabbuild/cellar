@@ -351,13 +351,10 @@ pub(crate) fn observe_target_prepare(
     else {
         return Ok(false);
     };
-    let original = crate::raft::execution::binding_seal::Request::for_claim(
-        &pending,
-        &pending.target_history()?,
-    )?;
-    Ok(original == request.target
-        && pending.body.schema == request.target_schema
-        && pending.body.deadline_unix_ms == request.deadline_unix_ms)
+    let original = crate::raft::execution::binding_seal::PrepareRead::from_pending(&pending)?;
+    Ok(original.target == request.target
+        && original.target_schema == request.target_schema
+        && original.deadline_unix_ms == request.deadline_unix_ms)
 }
 
 fn read_source_decision(

@@ -271,6 +271,12 @@ impl QueryRoute {
         self.purpose == Purpose::BindingReservation
     }
 
+    pub fn for_binding_reservation(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::BindingReservation;
+        Ok(self)
+    }
+
     pub fn for_binding_prepare(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::BindingPrepare;

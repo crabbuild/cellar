@@ -411,6 +411,12 @@ reservation retains the turn with its command owner through apply or joined
 rollback, including when the caller stops waiting. An exact retry can observe
 the tentative row at the requested durability without allocating another
 maintenance receipt.
+Reservation routing keeps the complete source and target request and the
+original deadline across a lost reply or a change of placement. The sender
+accepts only a reservation reply for that exact request and target history
+at the required minimum. Retirement receipts and expired-through floors have
+a separate reply format. Silence or exhausted routing leaves the original
+reservation outcome unresolved.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until

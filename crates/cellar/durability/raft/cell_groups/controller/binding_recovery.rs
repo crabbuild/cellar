@@ -15,7 +15,7 @@ use cellar_logic::{
 };
 
 impl CellGroupController {
-    pub(crate) async fn binding_retire_routed(
+    pub(crate) async fn binding_target_routed(
         &self,
         dispatcher: &CellGroupDispatcher,
         transport: &RaftTransport,
@@ -23,14 +23,44 @@ impl CellGroupController {
         request: (
             CellHistory,
             [u8; 32],
-            binding_seal::Request,
+            binding_seal::TargetOperation,
             CellRoutingLimits,
         ),
-    ) -> Result<(), CellDispatchError> {
+    ) -> Result<binding_seal::TargetReceipt, CellDispatchError> {
         let shared = &self.handle.0;
-        let (cell, schema, request, limits) = request;
+        let (cell, schema, operation, mut limits) = request;
+        let kind = operation.kind();
+        if let binding_seal::TargetOperation::Reserve(source) = &operation {
+            let now = shared
+                .domain
+                .run(async { crate::asyncrt::wall_ms() })
+                .await
+                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            let now = u64::try_from(now)
+                .map_err(|_| CellDispatchError::Invalid("binding reservation clock"))?;
+            let remaining = source
+                .request
+                .deadline_unix_ms
+                .min(source.request.target.retry_until_ms)
+                .checked_sub(now)
+                .filter(|ms| *ms != 0)
+                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                    CommandFailure::CommandExpired,
+                )))?;
+            limits.timeout = limits
+                .timeout
+                .min(std::time::Duration::from_millis(remaining));
+        }
+        let request_digest = operation
+            .request()
+            .proof_digest()
+            .map_err(|_| CellDispatchError::Invalid("binding target request digest"))?;
+        let minimum =
+            crate::storage::raft_binding_recovery::durability(operation.request().durability)
+                .map_err(|_| CellDispatchError::Invalid("binding target policy"))?
+                .max(dispatcher.host_binding()?.0.minimum_durability);
         let (mut session, _admission, keys) =
-            dispatcher.binding_retirement_session(cell.clone(), &request, schema, limits)?;
+            dispatcher.binding_target_session(cell.clone(), &operation, schema, limits)?;
         let mut attempt = session.begin().await.map_err(CellDispatchError::Routing)?;
         loop {
             let selected = crate::raft::cell_groups::dispatch::mutation_route::mutation_peer(
@@ -42,28 +72,51 @@ impl CellGroupController {
                 &shared.domain,
             )
             .await;
+            if selected.is_ok() && kind == binding_seal::TargetRead::Reservation {
+                // A transport error after dispatch cannot resolve the effect.
+                // All later attempts use the same source and target identity.
+                session
+                    .mark_submitted(&attempt)
+                    .map_err(CellDispatchError::Routing)?;
+            }
             let result = match selected {
                 Ok(Some(member)) => transport
-                    .retire_cell_binding(
+                    .send_binding_target(
                         attempt.route(),
                         &cell,
                         member,
-                        request.clone(),
+                        operation.clone(),
                         keys.clone(),
                         session.deadline_ms(),
                     )
                     .await
                     .map_err(CellDispatchError::Transport),
-                Ok(None) => self
-                    .binding_retire_local(
-                        dispatcher,
-                        options.clone(),
-                        cell.clone(),
-                        (attempt.route().clone(), session.deadline_ms()),
-                        request.clone(),
-                    )
-                    .await
-                    .map(drop),
+                Ok(None) => {
+                    let destination = (attempt.route().clone(), session.deadline_ms());
+                    match &operation {
+                        binding_seal::TargetOperation::Retire(request) => {
+                            self.binding_retire_local(
+                                dispatcher,
+                                options.clone(),
+                                cell.clone(),
+                                destination,
+                                request.clone(),
+                            )
+                            .await
+                        }
+                        binding_seal::TargetOperation::Reserve(source) => {
+                            self.binding_reserve_local(
+                                dispatcher,
+                                options.clone(),
+                                cell.clone(),
+                                destination,
+                                source.as_ref().clone(),
+                            )
+                            .await
+                        }
+                    }
+                    .map(|proof| proof.into_receipt(kind, request_digest))
+                }
                 Err(MutationSelectionError::StalePlacement)
                     if usize::from(attempt.ordinal()) < session.maximum_attempts() =>
                 {
@@ -77,7 +130,22 @@ impl CellGroupController {
                 Err(error) => Err(error.into_dispatch()),
             };
             match result {
-                Ok(()) => return Ok(()),
+                Ok(receipt) => {
+                    if receipt.observation.version.history != cell
+                        || receipt.durability < minimum
+                        || receipt.kind != kind
+                        || receipt.request_digest != request_digest
+                    {
+                        return Err(CellDispatchError::Invalid("binding target receipt proof"));
+                    }
+                    return Ok(receipt);
+                }
+                Err(error)
+                    if kind == binding_seal::TargetRead::Reservation
+                        && matches!(error.refusal(), Some(CommandFailure::CommandExpired)) =>
+                {
+                    return Err(error)
+                }
                 Err(error)
                     if usize::from(attempt.ordinal()) < session.maximum_attempts()
                         && !matches!(

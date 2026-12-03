@@ -314,9 +314,11 @@ transitions. A private peer query now verifies the exact prepare and target
 request, with a live source recheck after S3 coverage. The private target
 receiver runs that query under a bounded turn tied to the target term. It
 retains the turn after command admission and can read an existing reservation
-without spending another receipt. The ordinary source path still needs to
-send the reservation request, publish the arm and use the dedicated target
-terminal proposal.
+without spending another receipt. The private sender also routes and retries
+the original reservation, with a distinct authenticated reply for its proof.
+The ordinary source callback still needs to invoke that sender from its
+prepared checkpoint, publish the arm and use the dedicated target terminal
+proposal.
 
 ### Language adapter bindings and services checkpoint
 
