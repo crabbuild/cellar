@@ -822,10 +822,12 @@ This expanded clock run still needs constrained Docker and RustFS results.
    enrolled KV cell with the same counter. It loses a successful conditional
    edit reply and checks the exact revision, value, metadata and absolute
    expiry before the kill and after the replacement's retained restart.
-   Repeating the old condition must conflict, and a fresh condition must
-   advance the revision once. This lane needs a constrained result.
-   The admin `retry` lane still needs a caller-owned identity for original
-   receipt replay. The verifier rejects
+   The leader driver uses the opt-in signed edit identity for the large value.
+   The original request must return the retained receipt, and changed input
+   under that identity must conflict. The old condition on the ordinary edit
+   route must also conflict, and a fresh condition must advance the revision
+   once. The constrained leader result and the separate admin `retry` driver
+   remain open. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.

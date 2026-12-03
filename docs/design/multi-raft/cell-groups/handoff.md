@@ -630,6 +630,15 @@ The Queue and EventStream pilots can establish where their deadlines fail
 while that work proceeds.
 See the [vacant target sequence design](unfinished-invocations.md#vacant-target-sequence-admission).
 
+Two gaps should drive the next work. The missing reservation-gated binding
+handoff is the highest-risk production gap. Qualify every durable boundary
+with the original child identity, prove admission of a successor only after
+terminal settlement, and hold the parent output until its exact proof is
+available. Managed RustFS enrollment and activation are the highest-impact
+qualification blocker. Capture catalog, lease and publication progress before
+changing any deadline. Use the same controlled profile for a successful or
+failed baseline so each family drill can establish that it reached its fault.
+
 1. Reproduce Queue delivery with the production callback budget (cases 4, 24,
    28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
    ordinary DLQ transfer and recorded a definite `Routing(InvalidRequest)`
@@ -648,10 +657,12 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    enrollment. The combined retention drill reached committed Ack, restarted
    the extent-image voters and timed out waiting for autonomous settlement.
    The rerun at `9aea7d4ad` passed all four in-memory Quorum Ack profiles and
-   the combined retention drill in both image modes. Repeat against RustFS
-   within the original deadlines. Then join broker reply loss and a leader
-   kill with one destination effect, byte-identical replay, slow-consumer
-   retention and the subscription generation fence.
+   the combined retention drill in both image modes. The three RustFS tests
+   at the same revision stopped at catalog admission, initial resource
+   activation or voter startup. None reached the Ack or retention fault.
+   Isolate initial enrollment before the next replay run. Then join broker
+   reply loss and a leader kill with one destination effect, byte-identical
+   replay, slow-consumer retention and the subscription generation fence.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
@@ -660,19 +671,23 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    [constrained matrices](primitive-runner.md#constrained-kv-retry-and-retained-readback).
    Include cross-voter SQL bookmarks, rollback and history-qualified KV
    revisions. Carry absolute TTL and a rearmed value across clock rollback,
-   replacement and retained restart. The signed operator path has an opt-in
-   edit identity bound to the target history, client, sequence and retry
-   horizon. It reconstructs the original input and checks for a durable
-   receipt before publishing external bytes. Qualify the same-identity
-   response and conflicting-input refusal after a lost reply and voter
-   replacement.
+   replacement and retained restart. The managed materialized/Quorum clock
+   pilot at `c06bd071b` stopped with all three voters self-fenced on node lease
+   expiry and produced no TTL result. Isolate lease renewal and the effect of
+   clock offsets before attributing the failure to KV. The signed operator
+   path has an opt-in edit identity bound to the target history, client,
+   sequence and retry horizon. It reconstructs the original input and checks
+   for a durable receipt before publishing external bytes. Qualify the
+   same-identity response and conflicting-input refusal after a lost reply
+   and voter replacement.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
    changed definition over pending work. Kill an independent process during
    the exact pending step, verify the provider receipt or generation fence,
    and exercise a supported deployment transition with the same durable work
-   and stale-executor checks.
+   and stale-executor checks. Include undeploy/redeploy with pending queue,
+   stream and cleanup obligations when qualifying the deployment contract.
 5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
    The filesystem fixture at `0dbd70d78` restored file and business bytes
    from the older archive in both native image modes under the two-receipt
@@ -680,15 +695,22 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    in-memory storage and RustFS, across both image modes and durability minima,
    including descriptor fencing and the fsync report gate. Repeat older-cut
    recovery on the combined source and pair it with ordinary external KV and
-   Blob reads after replacement or deletion. Prove refusal for missing or
-   corrupt payloads and bounded collection around live readers, pending uploads
-   and other retained archive cuts.
+   Blob reads after replacement or deletion. The public KV missing/corrupt
+   object test passed in memory in both image modes at `f799ca0c1`. Its RustFS
+   repeat stopped at catalog startup or the ordinary large-value write before
+   either fault. The older-cut run at `5792841ab` passed the public refusal
+   and restored live reads in memory. It then timed out awaiting coverage of
+   applied indices 45 and 46. The retained registry selected indices 37 and
+   38 respectively. Capture per-voter publisher status at that boundary before
+   trying the older-cut readback again. The final gate needs fresh voters to
+   serve the old cut and bounded collection around live readers, pending uploads
+   and other retained cuts.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
-case 22 interrupted nested transactions and output gates, and cases 7, 24
-and 30 alarm and cron rediscovery without traffic. Use the same process and
-clock fault schedule where the exact family-specific assertions can all be
-preserved. The scoped passes leave formal acceptance at 0/32.
+cases 3 and 22 interrupted callbacks, nested transactions and output gates,
+and cases 7, 24 and 30 alarm and cron rediscovery without traffic. Reuse the
+process and clock fault schedule where it preserves every family-specific
+assertion. The scoped passes leave formal acceptance at 0/32.
 
 The local follow-up based on `4ce2ba59d` extends the SQL retry driver with
 cross-voter bookmark resumption, failed session rollback and cross-database

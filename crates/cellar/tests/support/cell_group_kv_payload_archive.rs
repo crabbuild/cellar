@@ -24,7 +24,7 @@ async fn wait_for_archive(cluster: &ManagedCluster, group: GroupHistory) -> Resu
         .await?
         .applied
         .index;
-    cellar::asyncrt::timeout(Duration::from_secs(30), async {
+    let result = cellar::asyncrt::timeout(Duration::from_secs(30), async {
         loop {
             for host in &cluster.hosts {
                 let published = host
@@ -40,8 +40,23 @@ async fn wait_for_archive(cluster: &ManagedCluster, group: GroupHistory) -> Resu
             cellar::asyncrt::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .with_context(|| format!("KV archive did not cover applied index {observed:?}"))?
+    .await;
+    if result.is_err() {
+        for (voter, host) in cluster.hosts.iter().enumerate() {
+            match host.group(group).and_then(|handle| handle.archive_status()) {
+                Ok(Some(status)) => eprintln!(
+                    "KV archive voter={voter} published={:?} attempts={} stopped={} error={:?}",
+                    status.published.map(|marker| marker.position()),
+                    status.attempts,
+                    status.stopped,
+                    status.error,
+                ),
+                Ok(None) => eprintln!("KV archive voter={voter} has no registered publisher"),
+                Err(error) => eprintln!("KV archive voter={voter} status refused: {error:?}"),
+            }
+        }
+    }
+    result.with_context(|| format!("KV archive did not cover applied index {observed:?}"))?
 }
 
 fn read_reference(
