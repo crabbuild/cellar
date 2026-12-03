@@ -123,6 +123,22 @@ async fn fire(runtime: &RuntimeManager, id: &str, op: u64) -> Result<()> {
     Ok(())
 }
 
+async fn resume_stream_after_restart(runtime: &RuntimeManager, first_alarm: u64) -> Result<()> {
+    for op in first_alarm..first_alarm + 8 {
+        let observed = call(runtime, "status", "stream").await?;
+        if observed["state"] == serde_json::to_value(State::Waiting)? {
+            return Ok(());
+        }
+        assert_eq!(
+            observed["state"],
+            serde_json::to_value(State::Queued)?,
+            "{observed}"
+        );
+        fire(runtime, "stream", op).await?;
+    }
+    state(runtime, "stream", State::Waiting).await
+}
+
 async fn expiry_refuses_history_streams_and_restart(runtime: &RuntimeManager) -> Result<()> {
     async fn rpc(
         runtime: &RuntimeManager,
@@ -659,6 +675,26 @@ async fn run() -> Result<()> {
     fire(&runtime, "stream", 110).await?;
     state(&runtime, "stream", State::Complete).await?;
     assert_eq!(signals.stream_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        call(&runtime, "read-stream", "stream").await?,
+        2 * 1024 * 1024 + 17
+    );
+    call(&runtime, "select-stream-wait", "stream").await?;
+    resume_stream_after_restart(&runtime, 400).await?;
+    assert_eq!(signals.stream_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        call(&runtime, "read-stream", "stream").await?,
+        2 * 1024 * 1024 + 17
+    );
+
+    call(&runtime, "restart", "stream").await?;
+    fire(&runtime, "stream", 410).await?;
+    state(&runtime, "stream", State::Queued).await?;
+    runtime.swap_out_cell(&scope("stream"), 1).await?;
+    runtime.start_cell(scope("stream"), 1, false).await?;
+    runtime.publish_cell(&scope("stream"), 1)?;
+    resume_stream_after_restart(&runtime, 411).await?;
+    assert_eq!(signals.stream_runs.load(Ordering::SeqCst), 2);
     assert_eq!(
         call(&runtime, "read-stream", "stream").await?,
         2 * 1024 * 1024 + 17

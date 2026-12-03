@@ -67,7 +67,15 @@ up to 256 KiB per proof, reduced by the admitted envelope
 and metadata headroom; every source read is flushed before waiting for more
 producer bytes. The producer still enforces the full encoded command limit and
 retains the same admission. A committed manifest exposes only completed stream
-capture. Readers remain invocation- and Workflow-generation-bound. Competing public commands join a bounded FIFO writer queue before application
+capture. Readers remain invocation- and Workflow-generation-bound.
+
+Restart retains the streams referenced by the steps it copies into the new
+generation. The Workflow alarm reclaims discarded chunks in bounded batches
+before entering the restarted handler. Each batch commits its deletions,
+remaining byte charge and scan cursor together. A replacement owner can resume
+from that cursor, and pausing an instance keeps its cleanup wake installed.
+
+Competing public commands join a bounded FIFO writer queue before application
 entry. A clean, proven callback root yields its writer when that queue is
 contended, even if the callback is immediately ready. Cancelled requests leave
 the queue, preserve their original deadline and refund only their own admission.

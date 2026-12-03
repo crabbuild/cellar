@@ -726,23 +726,21 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
 #### Full family priorities
 
-The shared implementation gap is the ordinary binding handoff. #278 landed
-reservation and recovery infrastructure. #281 landed the source dispatch
-checkpoint and pre-dispatch expiry decision. The next shared implementation
-slice for cases 21, 22 and 24 is to make ordinary calls reserve on the target
-from the source's prepared proof, commit a source arm referencing that
-reservation, and settle through the dedicated target terminal proposal.
-Keep pre-arm abort evidence until the target proves cleanup.
-See the [vacant target sequence design](unfinished-invocations.md#vacant-target-sequence-admission).
+Ordinary bindings now commit source prepare, target reservation and source
+arm before the child can run. The highest-risk shared gap for cases 21, 22 and
+24 is settlement at full receipt and client capacity. The
+[RustFS capacity follow-up](https://github.com/crabbuild/cellar/pull/313)
+reproduced a deadline before the business checkpoint in both minima on its
+diagnostic source. Quorum retained the source arm and target reservation.
+S3 retained the reservation and had yet to prove the arm. The follow-up's
+main-based build also hit Rust E0275 in the archive settlement client
+`Send` bound.
 
-Two gaps should drive the next work. The missing reservation-gated binding
-handoff is the highest-risk production gap. Qualify every durable boundary
-with the original child identity, prove admission of a successor only after
-terminal settlement, and hold the parent output until its exact proof is
-available. Managed RustFS enrollment and activation are the highest-impact
-qualification blocker. Capture catalog, lease and publication progress before
-changing any deadline. Use the same controlled profile for a successful or
-failed baseline so each family drill can establish that it reached its fault.
+Restore the native build, then verify durable arm, exact child settlement and
+parent output proof with independent source and target process loss. Managed
+RustFS enrollment and activation also need a clean baseline. Capture catalog,
+lease and publication progress using the same profile and deadlines as the
+family fault drills.
 
 1. Reproduce Queue delivery with the production callback budget (cases 4, 24,
    28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
@@ -842,6 +840,12 @@ failed baseline so each family drill can establish that it reached its fault.
    code. The corrected gates refuse while the cleanup alarm still owns
    reclamation. The native fixture holds that alarm and checks recreation
    under a fresh generation. RF3 retention and restart remain due.
+   Restart now keeps selected streams and reclaims discarded chunks in
+   bounded alarm turns before re-entering the Workflow. The cursor and byte
+   accounting commit with the deletions. The isolated SQLite checks used
+   the production collector and clone codec to cover rollback, reopen,
+   retained chunks and a second restart that discards previously kept data.
+   Native and RF3 restart checks still need to run.
    Run the two owner
    cuts on both image modes, then kill an independent process during the exact
    pending step and verify the provider receipt or generation fence,

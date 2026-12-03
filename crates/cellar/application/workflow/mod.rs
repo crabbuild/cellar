@@ -37,6 +37,7 @@ mod replay;
 mod rollback;
 mod steps;
 mod stream;
+mod stream_gc;
 mod turn;
 mod types;
 pub(crate) use turn::join_turn;

@@ -755,7 +755,20 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 if matches!(scenario, Scenario::Status) {
                     call(&cluster, "event", "stream").await?;
                     state(&cluster, "stream", "complete").await?;
+                    call(&cluster, "select-stream-wait", "stream").await?;
+                    state(&cluster, "stream", "waiting").await?;
                     ensure!(signals.stream_runs.load(Ordering::SeqCst) == 1);
+                    ensure!(
+                        call(&cluster, "read-stream", "stream").await?
+                            == json!(2 * 1024 * 1024 + 17)
+                    );
+                    call(&cluster, "restart", "stream").await?;
+                    state(&cluster, "stream", "waiting").await?;
+                    ensure!(signals.stream_runs.load(Ordering::SeqCst) == 2);
+                    ensure!(
+                        call(&cluster, "read-stream", "stream").await?
+                            == json!(2 * 1024 * 1024 + 17)
+                    );
                 } else {
                     call(&cluster, "terminate", "stream").await?;
                     state(&cluster, "stream", "terminated").await?;

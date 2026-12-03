@@ -166,7 +166,11 @@ pub(super) fn finish_retention(meta: &mut StructuredValue, storage: &Storage) ->
     put_field(meta, "endedMs", json!(ended))?;
     let expires = ended as f64 + ms;
     put_number(meta, "expiresMs", expires)?;
-    storage.set_alarm(expires as i64)
+    if super::stream_gc::pending(meta)? {
+        storage.set_alarm(ended)
+    } else {
+        storage.set_alarm(expires as i64)
+    }
 }
 
 fn expire(storage: &Storage, meta: &mut StructuredValue) -> Result<bool> {
@@ -375,7 +379,9 @@ impl InstanceCell {
                             } else {
                                 put_field(&mut meta, "status", json!("paused"))?;
                                 put_field(&mut meta, "pausedMs", json!(now()))?;
-                                transaction.delete_alarm()?;
+                                if !super::stream_gc::pending(&meta)? {
+                                    transaction.delete_alarm()?;
+                                }
                             }
                         }
                         "__wfResume" => {
@@ -500,6 +506,7 @@ impl InstanceCell {
                                     &format!("{new}{}", key.strip_prefix(&old).unwrap()),
                                     record,
                                 )?;
+                                super::stream_gc::keep_step(transaction, &generation, record)?;
                             }
                         }
                     }
@@ -508,6 +515,7 @@ impl InstanceCell {
                     }
                     put_field(&mut meta, "generation", json!(generation))?;
                     put_field(&mut meta, "status", json!("queued"))?;
+                    super::stream_gc::begin(&mut meta)?;
                     for key in [
                         "pausedMs",
                         "output",
@@ -590,6 +598,18 @@ impl InstanceCell {
             self.storage.delete_alarm()?;
             return Ok(None);
         };
+        if super::stream_gc::pending(&meta)? {
+            self.storage.transaction_sync(|transaction| {
+                super::stream_gc::collect(transaction, &mut meta)?;
+                transaction.put_clone(META, &meta)?;
+                if text(&meta, "status")? == "paused" && !super::stream_gc::pending(&meta)? {
+                    transaction.delete_alarm()
+                } else {
+                    transaction.set_alarm(now())
+                }
+            })?;
+            return Ok(None);
+        }
         if terminal(&meta)? {
             self.storage.transaction_sync(|transaction| {
                 if !expire(transaction, &mut meta)? {

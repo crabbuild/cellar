@@ -34,7 +34,7 @@ pub(crate) fn read_query(
     }
 }
 
-const CHUNK_BYTES: usize = 64 << 10;
+pub(super) const CHUNK_BYTES: usize = 64 << 10;
 
 // Match the complete private Query/command response codec, including its nested
 // structured-RPC framing. No reply limit is raised to accommodate a chunk.
@@ -177,13 +177,17 @@ fn chunk_key(id: &str, index: u64) -> String {
     format!("__wf.stream.{id}.chunk.{index:020}")
 }
 
-fn bytes(value: &StructuredValue) -> Result<Vec<u8>> {
+pub(super) fn chunk_bytes(value: &StructuredValue) -> Result<&[u8]> {
     if let CloneValue::Reference(index) = value.root {
         if let Some(Object::ArrayBuffer { bytes, .. }) = value.objects.get(index as usize) {
-            return Ok(bytes.clone());
+            return Ok(bytes);
         }
     }
     Err(error("invalid workflow stream chunk"))
+}
+
+fn bytes(value: &StructuredValue) -> Result<Vec<u8>> {
+    Ok(chunk_bytes(value)?.to_vec())
 }
 
 fn value(bytes: Vec<u8>) -> StructuredValue {
@@ -427,7 +431,7 @@ async fn cleanup(shared: &Shared, id: &str) -> Result<()> {
         }
         let mut removed = 0_u64;
         for (_, v) in &entries {
-            removed += bytes(&v.value)?.len() as u64;
+            removed += chunk_bytes(&v.value)?.len() as u64;
         }
         shared.track(shared.storage.transaction_sync(|transaction| {
             let mut meta = required(transaction)?;

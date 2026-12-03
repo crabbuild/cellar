@@ -896,6 +896,21 @@ pub(crate) async fn worker(
                 .await?;
             json!("restarted")
         }
+        "select-stream-wait" => {
+            instance
+                .restart(
+                    &context,
+                    RestartOptions {
+                        from: Some(RestartFrom {
+                            name: "finish".encode_utf16().collect(),
+                            count: 1,
+                            kind: StepKind::WaitForEvent,
+                        }),
+                    },
+                )
+                .await?;
+            json!("restarted")
+        }
         "terminate" => {
             instance.terminate(&context).await?;
             json!("terminated")
