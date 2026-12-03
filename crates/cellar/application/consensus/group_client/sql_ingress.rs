@@ -594,6 +594,11 @@ impl RaftCells {
                 memory,
                 admission_bytes,
             ) = prepared?;
+            let tracing_enrollment = history_hint.is_none();
+            if tracing_enrollment {
+                tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "ingress_polled",
+                    %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+            }
             let memory = match memory {
                 Some(memory) => memory,
                 None => {
@@ -602,6 +607,10 @@ impl RaftCells {
                         .await?
                 }
             };
+            if tracing_enrollment {
+                tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "metadata_admitted",
+                    %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+            }
             // Local contenders must not repeatedly overtake a caller after
             // consuming its observed sequence. The retained metadata admission
             // bounds this waiter; the original deadline includes its FIFO wait.
@@ -665,6 +674,10 @@ impl RaftCells {
                 let mut turn = lane.lock().await;
                 owner.check_open()?;
                 remaining()?;
+                if tracing_enrollment {
+                    tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "lane_acquired",
+                        %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+                }
                 tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "lane_entered");
                 // A local applied history is only a locator. Neither it nor a
                 // handed-off sequence grants execution or durability authority.
@@ -730,6 +743,10 @@ impl RaftCells {
                     }
                 };
                 let newly_enrolled = enrollment.is_some();
+                if tracing_enrollment {
+                    tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "history_returned",
+                        %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+                }
                 // Reuse ordinary discovery/enrollment. This history is only a
                 // locator; the read still needs current quorum authority. A
                 // freshly enrolled cell needs the original schema command.

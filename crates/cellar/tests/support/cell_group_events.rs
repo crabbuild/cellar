@@ -317,8 +317,12 @@ async fn qualify_host(
     target_minimum: Durability,
     enrollment_only: bool,
 ) -> Result<()> {
+    let default_filter = "cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::cell_groups::controller::effects=debug,cellar::raft::read_refusal=debug,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug";
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::cell_groups::controller::effects=debug,cellar::raft::read_refusal=debug,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug")
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
+        )
         .with_test_writer()
         .try_init();
     for rooted in [false, true] {

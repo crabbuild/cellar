@@ -337,12 +337,13 @@ their ledgers remain open.
 Follower-routed adapter admission now preserves a typed overload through
 the command wire. An overloaded command keeps its unknown mutation outcome,
 including after earlier checkpoints. The V8 fixture holds the guest permits
-across the follower route and observes joined close. The new standalone
-[JavaScript storage package](../../../../examples/primitive-guest-storage/README.md)
-uses the same SDK application on Node and V8. It exercises two independently
-named cells, application operation-ID replay, and leader transfer. The
-package type checks and both guest artifact forms pass local behavior smoke
-checks. The RF3 fixture run and physical runner integration are still due.
+across the follower route and observes joined close. The standalone
+[guest storage packages](../../../../examples/primitive-guest-storage/README.md)
+exercise two independently named cells, application operation-ID replay, and
+leader transfer through a shared RF3 fixture. JavaScript type checking and
+local behavior smokes passed for Node and bundled V8. The CPython package
+passed a local SDK smoke using a stubbed host backed by SQLite. The RF3 runs
+and physical runner integration are still due for all three runtimes.
 
 ### Runner verification checkpoint
 
@@ -386,8 +387,8 @@ enrolled neighbor. The runner can also provision a KV namespace and run the
 `kv-public-binding` diagnostic. It checks SDK, native and Axum operations,
 including pagination, metadata, a streamed value over 1 MiB and the declared
 TTL window. The diagnostic checks are excluded from acceptance assembly.
-Focused planning and verifier tests passed. The SQL additions and KV probe
-still need their Rust runtime results.
+The focused planning and verifier tests passed. The native probe target and
+coverage binary type-checked. The SQL and KV runtime results are still due.
 
 ### Remaining work, in the user's order
 
@@ -463,6 +464,12 @@ still need their Rust runtime results.
   On `8f3913515`, the traced EventStream and original Axum SQL tests passed
   again under ambient load and bounded disk-sync contention. All three
   intermittent failures remain open.
+  For EventStream, run `fresh_catalog_activation_joins_enrollment_without_ingress_command`
+  with `RUST_LOG=cellar::raft::enrollment_timing=trace`. The diagnostic joins
+  ingress polling, metadata admission, SQL lane acquisition, controller entry,
+  group and member selection, and the return of history by creation ID.
+  The original catalog and broker enrollment use Quorum. Preserve the
+  three-second deadline while comparing those phases with the failing gate.
 - The managed stop reporter seals its queue and joins admitted work before
   the Node closes Raft. The cancelled join waiter, retained-boot, directory
   shutdown, pending SQL proposal and signed maintenance tests passed.
