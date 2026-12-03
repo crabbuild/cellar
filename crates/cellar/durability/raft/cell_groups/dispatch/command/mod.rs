@@ -743,9 +743,8 @@ impl CellCommandInvocation {
         if authority.route() != attempt.route() {
             return Err(CellDispatchError::Invalid("destination route binding"));
         }
-        if self.binding_reservation_cell().is_some()
-            && self.binding_reservation_term != Some(authority.term())
-        {
+        let binding_reservation = self.binding_reservation_cell().is_some();
+        if binding_reservation && self.binding_reservation_term != Some(authority.term()) {
             return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
         }
         let reserved_binding = self
@@ -757,10 +756,13 @@ impl CellCommandInvocation {
                 .s3
                 .as_ref()
                 .ok_or(CellDispatchError::Invalid("S3 command owner"))?;
-            if self
-                .dispatcher
-                .class
-                .is_cell_rpc(&self.request.contract.operation)
+            // Reserve also needs a foreground receipt proof. Avoid launching
+            // a competing background cut between its apply and proof admission.
+            if binding_reservation
+                || self
+                    .dispatcher
+                    .class
+                    .is_cell_rpc(&self.request.contract.operation)
             {
                 self.archive_invocation = Some(archive.invocation(
                     runtime,

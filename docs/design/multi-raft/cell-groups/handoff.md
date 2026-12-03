@@ -87,7 +87,11 @@ JavaScript and 592 Python cells.
    65 ms left in the same five-second ingress budget. The request expired
    before proving Queue submission. The materialized Quorum
    control reached the forwarded SQL callback and broker settlement, then
-   failed its public state readback.
+   failed its public state readback. An archive timing run showed a
+   background publication racing the foreground proof for the same target
+   reservation cut. S3 reservation dispatch now takes the existing
+   foreground scheduling guard for the original attempt lifetime. The
+   patched deadline and latency still need a runtime check.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and again after changing the
