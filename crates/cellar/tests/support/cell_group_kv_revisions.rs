@@ -348,8 +348,9 @@ async fn run(
                 }
                 return result;
             }
-            ensure!(request(&cluster, NAMESPACE, edit(json!(null), "QQ==")).await?["ok"] == true);
-            ensure!(request(&cluster, OTHER, edit(json!(null), "Qg==")).await?["ok"] == true);
+            let ingress = (leader + 1) % 3;
+            public_ok(&cluster, ingress, "RevisionSeedPrimary").await?;
+            public_ok(&cluster, ingress, "RevisionSeedOther").await?;
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
             ensure!(
