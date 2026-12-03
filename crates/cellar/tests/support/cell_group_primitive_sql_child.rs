@@ -76,7 +76,7 @@ impl HeldChild {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::select! {
+        cellar::asyncrt::select! {
             ended = &mut connection => anyhow::bail!("parent ended before the fault: {ended:?}"),
             result = tokio::time::timeout(COMMAND_BUDGET, committed) => {
                 result.context("dependent SQL mutation did not commit within the original request budget")??;

@@ -350,7 +350,7 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
                     .await
                     .context("live foreign shared-group filesystem capabilities")
             };
-            let foreign = tokio::select! {
+            let foreign = cellar::asyncrt::select! {
                 result = &mut capture => anyhow::bail!("filesystem capture ended before the foreign probe: {result:?}"),
                 result = foreign => result,
             };

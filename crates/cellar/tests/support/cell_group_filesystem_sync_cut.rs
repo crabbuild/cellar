@@ -188,7 +188,7 @@ pub(super) async fn lose_response(
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::select! {
+    cellar::asyncrt::select! {
         result = &mut pending => anyhow::bail!("filesystem invocation returned with its archive proof held: {result:?}"),
         result = cellar::asyncrt::timeout(TIMEOUT, applied) => {
             result.context("filesystem checkpoint did not apply during the held archive write")??;
@@ -199,7 +199,7 @@ pub(super) async fn lose_response(
         "file fsync returned before its S3 archive proof"
     );
     drop(hold);
-    tokio::select! {
+    cellar::asyncrt::select! {
         result = &mut pending => anyhow::bail!("filesystem invocation ended before the proved fsync returned: {result:?}"),
         _ = signals.synced.notified() => {}
     }
