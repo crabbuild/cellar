@@ -207,8 +207,9 @@ class Docker:
         self.runtime = runtime
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
         managed_retry = (mode == "managed" and deployment.get("guest_storage_retry")
-                         and deployment.get("target") == "sql" and deployment.get("image") == "materialized"
-                         and deployment.get("minimum") == "quorum" and deployment.get("occupancy") == 1)
+                         and deployment.get("target") == "sql" and deployment.get("minimum") == "quorum"
+                         and deployment.get("image") in {"materialized", "extents"}
+                         and deployment.get("occupancy") in {1, 2})
         require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]
                                              and (mode == "unmanaged" or managed_retry)
                                              and package_files is not None

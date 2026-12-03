@@ -154,7 +154,7 @@ pub async fn run() -> Result<()> {
             config.minimum.as_str(),
             config.occupancy
         ),
-        ("managed", "materialized", "quorum", 1)
+        ("managed", "materialized" | "extents", "quorum", 1 | 2)
             | (
                 "unmanaged",
                 "materialized" | "extents",

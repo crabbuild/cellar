@@ -251,12 +251,14 @@ observations to the exact SDK results in the report. Each S3 cut must match
 the selected image form and occupancy. The configured profiles still need
 independent Docker/RustFS evidence.
 
-Use `--only javascript-cell-storage-retry-mmq1` for Node or V8 and
-`--only python-cell-storage-retry-mmq1` for CPython to select managed,
-materialized Quorum with one cell per group. The packaged guest voter declares
-its own two storage classes. The runner's compiled fleet CLI admits the three
-measured voters and creates both first groups before public requests.
-The same lost-reply and original-receipt checks apply.
+The managed Quorum profiles accept `mmq1`, `mmq2`, `meq1`, and `meq2` for
+materialized and extent images at both occupancies. For example, use
+`--only javascript-cell-storage-retry-meq2` for Node or V8 and
+`--only python-cell-storage-retry-meq2` for CPython to select managed extents
+with two cells per group. The packaged voter declares its own two storage
+classes. The compiled fleet CLI admits the three measured voters and creates
+both first groups before public requests. The same lost-reply, original-receipt
+and exact occupancy checks apply in every profile.
 
 An unmanaged S3 guest voter has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the

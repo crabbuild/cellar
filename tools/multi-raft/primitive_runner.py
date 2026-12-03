@@ -212,12 +212,11 @@ def guest_storage_retry(execution, runtime="V8"):
     configuration = execution["cells"][0]["configuration"]
     s3 = coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
     unmanaged = deployment["namespace"] == "unmanaged" and (quorum or s3)
-    managed = (deployment["namespace"] == "managed" and deployment["image"] == "materialized"
-               and deployment["minimum"] == "quorum" and deployment["occupancy"] == 1)
+    managed = deployment["namespace"] == "managed" and quorum
     require(is_storage_retry(execution, runtime) and (unmanaged or managed)
             and all(deployment[key] == configuration[key] for key in SHARED),
             f"The {runtime} storage retry driver needs an unmanaged Quorum or S3 deployment "
-            "with one or two cells per group, or managed materialized Quorum with one cell per group")
+            "or a managed Quorum deployment, with one or two cells per group")
     return {**execution, "guest_storage_retry": runtime}
 
 

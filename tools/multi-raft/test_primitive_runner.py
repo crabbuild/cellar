@@ -6,6 +6,7 @@ No process or container starts here."""
 
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 import subprocess
 import tempfile
@@ -523,7 +524,8 @@ class PlanningTests(unittest.TestCase):
             entry = f"{feature}-cell-storage"
             expected = {f"{entry}-retry-u{image}{minimum}{occupancy}"
                         for image in ("m", "e") for minimum in ("q", "s") for occupancy in (1, 2)}
-            expected.add(f"{entry}-retry-mmq1")
+            expected.update(f"{entry}-retry-m{image}q{occupancy}"
+                            for image in ("m", "e") for occupancy in (1, 2))
             plans = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(plans), 16)
             selected = set()
@@ -1012,10 +1014,14 @@ class DockerContractTests(unittest.TestCase):
               "memory.current": "1"}
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
-        for runtime, feature in docker.GUEST_FEATURES.items():
-            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as temporary:
+        profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), (1, 2))
+        for (runtime, feature), image, occupancy in profiles:
+            with (
+                self.subTest(runtime=runtime, image=image, occupancy=occupancy),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
                 deployment = {"feature": feature, "target": "sql", "guest_storage_retry": True,
-                              "image": "materialized", "minimum": "quorum", "occupancy": 1}
+                              "image": image, "minimum": "quorum", "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)

@@ -5,7 +5,7 @@ use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
     sdk::{
-        consensus::{Durability, RaftImageStorage, RaftNamespaceRegistration},
+        consensus::{Durability, RaftNamespaceRegistration},
         Application, DeploymentGraph, Host,
     },
 };
@@ -100,10 +100,9 @@ impl Voter {
             ensure!(
                 config.target == Target::Sql
                     && config.voters.len() == INITIAL_VOTERS
-                    && config.image_storage()? == RaftImageStorage::Materialized
                     && config.durability()? == Durability::Quorum
                     && config.admin.is_some() == (config.slot == 0),
-                "{backend} managed storage voter requires the materialized Quorum retry deployment"
+                "{backend} managed storage voter requires the Quorum retry deployment"
             );
         }
         Ok(Self {
