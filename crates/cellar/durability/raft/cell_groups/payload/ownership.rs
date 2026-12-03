@@ -167,6 +167,8 @@ pub struct CellGroupPayloadCollectionLimits {
     /// Maximum complete ownership inventory. Exceeding this bound refuses the
     /// pass before deleting anything; listing order cannot starve later keys.
     pub max_scan_objects: usize,
+    /// Maximum allocations processed for retirement or deletion, including an
+    /// allocation whose initial reclamation finds no payload bytes.
     pub max_delete_objects: usize,
 }
 
@@ -623,6 +625,14 @@ impl CellGroupPayloadStore {
         .map_err(|_| CellGroupPayloadError::DeadlineExceeded)?
     }
 
+    async fn payload_size(&self, reference: &CellGroupPayloadReference) -> Result<Option<u64>> {
+        match self.store.head(&self.path(reference)).await {
+            Ok(object) => Ok(Some(object.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Bounded collection against persistent upload, root and reader pins.
     /// Mark retirement by CAS before DELETE; no later acquire or publish can
     /// reuse that allocation. Unknown owners never expire by wall-clock time.
@@ -674,12 +684,19 @@ impl CellGroupPayloadStore {
                     report.protected_objects += 1;
                     continue;
                 }
-                candidates.push(candidate.reference);
+                candidates.push((candidate.reference, candidate.collected));
             }
-            for reference in candidates {
-                if report.deleted_objects == limits.max_delete_objects {
+            let mut remaining = limits.max_delete_objects;
+            for (reference, collected) in candidates {
+                if remaining == 0 {
                     break;
                 }
+                // A completed tombstone needs work only if a late PUT appeared
+                // at its allocation. Empty tombstones leave room for new work.
+                if collected && self.payload_size(&reference).await?.is_none() {
+                    continue;
+                }
+                remaining -= 1;
                 let retired = self
                     .change_ownership(&reference, |state| {
                         if state.upload || !state.roots.is_empty() || !state.readers.is_empty() {
@@ -696,11 +713,7 @@ impl CellGroupPayloadStore {
                     report.protected_objects += 1;
                     continue;
                 }
-                let bytes = match self.store.head(&self.path(&reference)).await {
-                    Ok(object) => Some(object.size),
-                    Err(object_store::Error::NotFound { .. }) => None,
-                    Err(error) => return Err(error.into()),
-                };
+                let bytes = self.payload_size(&reference).await?;
                 match self.store.delete(&self.path(&reference)).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => (),
                     Err(error) => return Err(error.into()),

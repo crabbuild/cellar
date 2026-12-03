@@ -867,8 +867,15 @@ failed baseline so each family drill can establish that it reached its fault.
    The older-cut test covers both image modes and both durability minima,
    replaces the live value and verifies the original allocation after
    collection. It hides only that allocation from the restored row's reader
-   and requires a missing-payload refusal before successful readback. The final gate needs fresh voters to serve the old cut and bounded
-   collection around live readers, pending uploads and other retained cuts.
+   and requires a missing-payload refusal before successful readback. The final
+   gate needs fresh voters to serve the old cut and collection around live
+   readers, pending uploads and other retained cuts.
+   The collector now charges an initial retirement against its per-pass
+   limit even when the payload is missing. A completed tombstone with no
+   bytes leaves that slot available, and a late PUT at its exact allocation
+   remains collectible. The isolated collector regression advanced three
+   missing allocations with a limit of one per pass and reclaimed the late
+   PUT. The public native and RustFS protocol runs remain due.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 cases 3 and 22 interrupted callbacks, nested transactions and output gates,

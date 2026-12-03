@@ -168,7 +168,10 @@ bounded ownership inventory and hashes confirmed protected objects before any
 DELETE in that namespace. A namespace exceeding `max_scan_objects` refuses the
 pass before deletion; the caller must provide sufficient inventory admission.
 It never treats an unordered truncated first page as a complete mark. Each pass
-caps actual object deletion with `max_delete_objects`.
+charges `max_delete_objects` for each allocation it processes for retirement
+or deletion. A first retirement consumes a slot even if its bytes are missing.
+A completed tombstone whose payload is still absent leaves its slot available
+for another allocation.
 
 An irreversible CAS tombstone precedes DELETE. Allocation IDs prevent delayed
 DELETEs from touching a later publication of identical content. Tombstones stay
