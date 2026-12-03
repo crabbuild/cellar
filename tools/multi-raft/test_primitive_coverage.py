@@ -155,6 +155,23 @@ def guest_sql_child_witness(voters):
             "plan_sha256": "c" * 64, "result_sha256": "a" * 64}
 
 
+def guest_named_child_rows(entry, voters):
+    events, records = [], []
+    for sequence, symbol in enumerate(coverage.GUEST_NAMED_SYMBOLS[entry], 1):
+        proof = {**guest_sql_child_witness(voters), "sequence": sequence,
+                 "observer": voters[2], "source_term": 2, "target_term": 3,
+                 "plan_sha256": f"{sequence:064x}", "result_sha256": f"{sequence + 2:064x}"}
+        identity = f"named-child/{proof['client']}/{sequence}"
+        for kind in ("commit-reply-lost", "same-id-reconciled"):
+            events.append({"sequence": len(events) + 1, "kind": kind, "subjects": [identity, symbol],
+                           "guest_named_child": dict(proof)})
+        outcome = {"outcome": "committed", "result_sha256": proof["result_sha256"],
+                   "state_sha256": guest_result(9, 3), "error_code": None}
+        records.append({"symbol": symbol, "identity": identity, "proof": "quorum", "duplicate_commits": 0,
+                        "expected": dict(outcome), "observed": dict(outcome)})
+    return events, records
+
+
 class GuestSqlChildRetryTests(unittest.TestCase):
     def setUp(self):
         self.entry = "javascript-sql-binding"
@@ -218,6 +235,75 @@ class GuestSqlChildRetryTests(unittest.TestCase):
         row["proof"] = "none"
         with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
             self.check(self.observation)
+
+
+class GuestNamedChildRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = "javascript-named-cell-bindings"
+        baseline = GuestSqlChildRetryTests()
+        baseline.setUp()
+        self.binaries, self.revision, self.config = baseline.binaries, baseline.revision, baseline.config
+        self.case = "primitives_http_rpc_and_cross_cell_effects"
+        self.observation = {**baseline.observation, "case": self.case}
+        self.processes = [process["id"] for process in self.observation["processes"]]
+        self.events, self.records = guest_named_child_rows(self.entry, self.processes)
+        self.observation["events"] = self.events
+
+    def check(self, observation, records):
+        coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case,
+                                    {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True)
+        coverage.check_guest_named_child_retry({"records": records}, observation,
+                                               {"id": self.entry}, "retry", self.config)
+
+    def test_requires_both_independently_observed_receipts(self):
+        self.check(self.observation, self.records)
+        for change in ("missing", "reordered", "wrong-symbol", "wrong-hash", "wrong-observer", "wrong-term",
+                       "wrong-sequence", "reused-plan", "split-lane"):
+            with self.subTest(change=change):
+                observation = copy.deepcopy(self.observation)
+                events = observation["events"]
+                if change == "missing":
+                    del events[3]["guest_named_child"]
+                elif change == "reordered":
+                    events[1], events[2] = events[2], events[1]
+                    for index, event in enumerate(events, 1):
+                        event["sequence"] = index
+                elif change == "wrong-symbol":
+                    for event in events[2:]:
+                        event["subjects"][1] = events[0]["subjects"][1]
+                elif change == "wrong-hash":
+                    events[3]["guest_named_child"]["result_sha256"] = "d" * 64
+                elif change == "wrong-observer":
+                    events[3]["guest_named_child"]["observer"] = self.processes[1]
+                elif change == "wrong-term":
+                    events[3]["guest_named_child"]["source_term"] = True
+                elif change == "wrong-sequence":
+                    events[3]["guest_named_child"]["sequence"] = 1
+                elif change == "reused-plan":
+                    for event in events[2:]:
+                        event["guest_named_child"]["plan_sha256"] = events[0]["guest_named_child"]["plan_sha256"]
+                else:
+                    for event in events[2:]:
+                        client = "52434231" + "b" * 24
+                        event["guest_named_child"]["client"] = client
+                        event["subjects"][0] = f"named-child/{client}/2"
+                records = copy.deepcopy(self.records)
+                if change == "split-lane":
+                    records[1]["identity"] = events[2]["subjects"][0]
+                with self.assertRaisesRegex(coverage.CoverageError, "named|fault event"):
+                    self.check(observation, records)
+
+    def test_requires_a_single_durable_effect_and_final_state_per_symbol(self):
+        for field, value in (("state_sha256", "e" * 64), ("result_sha256", "d" * 64), ("outcome", "observed")):
+            with self.subTest(field=field):
+                records = copy.deepcopy(self.records)
+                records[1]["expected"][field] = records[1]["observed"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, "durable result and final peer state"):
+                    self.check(self.observation, records)
+        records = copy.deepcopy(self.records)
+        records[0]["duplicate_commits"] = 1
+        with self.assertRaisesRegex(coverage.CoverageError, "durable result and final peer state"):
+            self.check(self.observation, records)
 
 
 class GuestArchiveRetryTests(unittest.TestCase):
@@ -384,6 +470,7 @@ class CoverageTests(unittest.TestCase):
             range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
             guest_archive = coverage.guest_archive_retry_profile(entry["id"], scenario, config)
             guest_sql = coverage.guest_sql_child_retry_profile(entry["id"], scenario, config)
+            guest_named = coverage.guest_named_child_retry_profile(entry["id"], scenario, config)
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
@@ -406,7 +493,7 @@ class CoverageTests(unittest.TestCase):
                     if event["kind"] in coverage.CLOCK_DIRECTIONS:
                         event["subjects"] = process_ids[:1]
                         event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
-            if guest_archive or guest_sql:
+            if guest_archive or guest_sql or guest_named:
                 observations["processes"] = observations["processes"][:3]
                 for group, history in zip(observations["groups"], (GUEST_PRIMARY, GUEST_PEER), strict=True):
                     group["history"] = history
@@ -477,6 +564,8 @@ class CoverageTests(unittest.TestCase):
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered
+            if guest_named:
+                observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3])
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
                 clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]

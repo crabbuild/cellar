@@ -28,9 +28,11 @@ in their existing plans. Keep the closeout changes together in
    existing generation, term transfer, invocation relay, provider restart
    and outbound observations. Keep volume recovery at its design milestone.
 3. **Guest adapters.** Check exact SQL child reply loss on Node, V8 and
-   CPython through their packaged SDKs. Reuse the existing runtime lifecycle
-   evidence and prioritize exact buffered and finite-stream named Fetch
-   recovery next. Track the remaining scenarios in the 1,184-cell inventory.
+   CPython through their packaged SDKs. The case 9 driver now stages the
+   separate exact buffered and finite-stream named Fetch cuts on two inventory
+   rows. Run those cuts with independent Docker voters and RustFS. Reuse the
+   existing runtime lifecycle evidence and track the remaining scenarios in
+   the 1,184-cell inventory.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported
@@ -712,8 +714,12 @@ source revisions.
    sequences one and two, verified unchanged hashes after the target
    moved and a later write committed, and proved changed input conflicted
    under both child IDs. The packaged Docker diagnostic plans all sixteen
-   named retry shapes for each runtime. The first independent RustFS
-   diagnostics are queued on the serial lab after the SQL child reply run.
+   named retry shapes for each runtime. The [exact guest named Fetch driver](language-adapters.md#exact-guest-named-fetch-retry)
+   instead drops the authenticated child replies on distinct group leaders.
+   It binds the recovered buffer and stream to their original identities,
+   observes their exact receipts from a third voter, and checks the final
+   peer write count. Its two unmanaged materialized Quorum cells require
+   independent RustFS runs.
 
 The [packaged guest alarm probe](language-adapters.md#packaged-alarm-owner-loss)
 now has hosted positives for Node, V8 and CPython. Run its independent
@@ -786,8 +792,10 @@ new operations at the earlier of the invocation deadline and the controller
 limit. Reconciliation reads the original operation and its stored deadline.
 A regression gives the public maintenance call 45 seconds while retaining
 the controller's 30-second limit. It requires one Delete receipt for the
-exact staged resource and bounds its deadline. The physical Destroy and
-leased WebSocket reruns remain due.
+exact staged resource and bounds its deadline. The hosted local and
+mutual-TLS controller regressions both passed at `c1088715a`, with each
+running both image forms and minima on the development store. The physical
+Destroy and leased WebSocket reruns remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

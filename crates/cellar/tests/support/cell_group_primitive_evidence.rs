@@ -397,13 +397,22 @@ pub(super) struct GuestArchiveEvidence {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct GuestSqlChildEvidence {
+pub(super) struct GuestBindingChildEvidence {
     pub client: String,
     pub sequence: u64,
     pub source: String,
     pub target: String,
     pub plan_sha256: String,
     pub result_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestNamedChildEvidence {
+    #[serde(flatten)]
+    pub child: GuestBindingChildEvidence,
+    pub observer: String,
+    pub source_term: u64,
+    pub target_term: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -419,7 +428,10 @@ pub(super) enum EventEvidence {
         guest_archive: GuestArchiveEvidence,
     },
     GuestSqlChild {
-        guest_sql_child: GuestSqlChildEvidence,
+        guest_sql_child: GuestBindingChildEvidence,
+    },
+    GuestNamedChild {
+        guest_named_child: GuestNamedChildEvidence,
     },
 }
 

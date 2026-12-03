@@ -12,6 +12,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+#[path = "cell_group_primitive_guest_named_acceptance.rs"]
+mod acceptance;
+
+pub(super) use acceptance::run as run_acceptance;
+
 const CASE: &str = "primitive_guest_named_retry_probe";
 
 #[derive(Debug, Deserialize, PartialEq)]

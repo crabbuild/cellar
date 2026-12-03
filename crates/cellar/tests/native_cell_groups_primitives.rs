@@ -449,6 +449,16 @@ async fn primitive_guest_named_retry_probe() -> Result<()> {
     primitive_guest_named::run().await
 }
 
+/// Named guest fetch retries through the inventory's HTTP and RPC case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitives_http_rpc_and_cross_cell_effects() -> Result<()> {
+    let case = "primitives_http_rpc_and_cross_cell_effects";
+    if let Some(execution) = evidence::Execution::from_env(case)? {
+        primitive_guest_named::run_acceptance(execution).await?;
+    }
+    Ok(())
+}
+
 /// CG-17 case 4's Queue retry execution through all three public producer paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {

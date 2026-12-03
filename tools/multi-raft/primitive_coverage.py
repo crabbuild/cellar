@@ -93,6 +93,11 @@ NODE_STORAGE_ENTRY = "javascript-cell-storage"
 PYTHON_STORAGE_ENTRY = "python-cell-storage"
 GUEST_SQL_SYMBOLS = {"javascript-sql-binding": "@cellar/sdk::Context.sql().query",
                      "python-sql-binding": "cellar.Context.sql().query"}
+GUEST_NAMED_SYMBOLS = {
+    "javascript-named-cell-bindings": ("@cellar/sdk::Context.cell().fetch", "@cellar/sdk::Context.cell().fetchStream"),
+    "python-named-cell-bindings": ("cellar.Context.namespace().get_by_name().fetch",
+                                   "cellar.Context.namespace().get_by_name().fetch_stream"),
+}
 GUEST_SQL_CLIENT = re.compile(r"52434231[0-9a-f]{24}")
 GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
 GROUP_COMPONENT = re.compile(r"[0-9a-f]{32}")
@@ -597,15 +602,23 @@ def guest_archive_retry_profile(entry, scenario, config):
             })
 
 
-def guest_sql_child_retry_profile(entry, scenario, config):
-    return (entry in GUEST_SQL_SYMBOLS and scenario == "retry" and same_config(config, {
+def guest_binding_retry_profile(entry, scenario, config):
+    return scenario == "retry" and same_config(config, {
         "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": "materialized",
         "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1, "path": "sdk", "provider": "none",
-    }))
+    })
+
+
+def guest_sql_child_retry_profile(entry, scenario, config):
+    return entry in GUEST_SQL_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
+
+
+def guest_named_child_retry_profile(entry, scenario, config):
+    return entry in GUEST_NAMED_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
 
 
 def check_observations(observation, config, binaries, revision, case, faults, development=False, *,
-                       guest_archive=False, guest_sql_child=False):
+                       guest_archive=False, guest_sql_child=False, guest_named_child=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
     require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
@@ -656,6 +669,8 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             details = " guest_archive"
         if guest_sql_child and kind in ("commit-reply-lost", "same-id-reconciled"):
             details = " guest_sql_child"
+        if guest_named_child and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_named_child"
         fields(event, "sequence kind subjects" + details, "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
@@ -837,13 +852,18 @@ def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
             check_guest_archive_retry(ledger, observations, events, identity[0], config)
 
 
-def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, config):
+def guest_child_retry_voters(observations, label):
     voters = {process["id"] for process in observations["processes"]}
     groups = observations["groups"]
     require(len(voters) == 3 and len(groups) == 2
             and all(set(group["voters"]) == voters for group in groups)
             and {group["history"].split("/", 1)[0] for group in groups} == {"probe", "sql"},
-            "Guest SQL child retry requires both exact RF3 groups")
+            f"{label} retry requires both exact RF3 groups")
+    return voters
+
+
+def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, config):
+    voters = guest_child_retry_voters(observations, "Guest SQL child")
     proofs = [event.get("guest_sql_child") for event in events]
     for proof in proofs:
         fields(proof, "client sequence source target plan_sha256 result_sha256", "guest SQL child reply witness")
@@ -861,6 +881,52 @@ def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, 
             and records[0]["expected"]["result_sha256"] == dropped["result_sha256"]
             and records[0]["observed"]["result_sha256"] == reconciled["result_sha256"],
             "Guest SQL child recovery lacks the exact durable result in its public-operation ledger")
+
+
+def check_guest_named_child_retry(ledger, observations, entry, scenario, config):
+    if not guest_named_child_retry_profile(entry["id"], scenario, config):
+        return
+    voters = guest_child_retry_voters(observations, "Guest named child")
+    events = observations["events"]
+    require([event["kind"] for event in events] == ["commit-reply-lost", "same-id-reconciled"] * 2,
+            "Guest named child retry requires a separate loss and recovery for each Fetch")
+    records = ledger["records"]
+    final_state = sha(b'{"count":9,"writes":3}')
+    require(len(records) == 2, "Guest named child retry requires two public operation records")
+    accepted = []
+    for index, symbol in enumerate(GUEST_NAMED_SYMBOLS[entry["id"]]):
+        lost, recovered = events[index * 2:index * 2 + 2]
+        for event in (lost, recovered):
+            proof = event.get("guest_named_child")
+            fields(proof, "client sequence source target observer source_term target_term plan_sha256 result_sha256",
+                   "guest named child reply witness")
+            require(matches(proof["client"], GUEST_SQL_CLIENT)
+                    and type(proof["sequence"]) is int and proof["sequence"] == index + 1
+                    and all(matches(proof[role], SHA) for role in ("source", "target", "observer"))
+                    and {proof["source"], proof["target"], proof["observer"]} == voters
+                    and all(type(proof[term]) is int and proof[term] > 0 for term in ("source_term", "target_term"))
+                    and all(matches(proof[digest], SHA) and proof[digest] != "0" * 64
+                            for digest in ("plan_sha256", "result_sha256")),
+                    "Invalid guest named child reply witness")
+            identity = f"named-child/{proof['client']}/{proof['sequence']}"
+            require(event["subjects"] == [identity, symbol],
+                    "Guest named child reply witness must name the original identity and public Fetch symbol")
+        dropped = lost["guest_named_child"]
+        require(dropped == recovered["guest_named_child"],
+                "Original guest named child reply and recovered receipt differ")
+        matches_record = [row for row in records if row["identity"] == identity and row["symbol"] == symbol]
+        result = {"outcome": "committed", "result_sha256": dropped["result_sha256"],
+                  "state_sha256": final_state, "error_code": None}
+        require(len(matches_record) == 1 and matches_record[0]["proof"] == config["minimum"]
+                and type(matches_record[0]["duplicate_commits"]) is int and matches_record[0]["duplicate_commits"] == 0
+                and matches_record[0]["expected"] == result and matches_record[0]["observed"] == result,
+                "Guest named child recovery lacks the exact durable result and final peer state in its ledger")
+        accepted.append(dropped)
+    buffered, streamed = accepted
+    stable = ("client", "source", "target", "observer", "source_term", "target_term")
+    require(all(buffered[key] == streamed[key] for key in stable)
+            and all(buffered[key] != streamed[key] for key in ("plan_sha256", "result_sha256")),
+            "Guest named Fetches must reuse the same lane and voter terms with distinct plans and results")
 
 
 def check_guest_archive_retry(ledger, observations, events, identity, config):
@@ -1238,8 +1304,9 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
                 "Native primitive test executable differs from task evidence")
         guest_sql = guest_sql_child_retry_profile(entry["id"], scenario, config)
+        guest_named = guest_named_child_retry_profile(entry["id"], scenario, config)
         verify_storage = storage_verifiers.get(entry["id"])
-        if guest_sql:
+        if guest_sql or guest_named:
             verify_storage = verify_javascript_storage if config["feature"] == "javascript" else verify_python_storage
         if verify_storage:
             application = selected["application"]
@@ -1258,10 +1325,11 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
         check_observations(observations, config, selected, revision, case, faults,
                            guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
-                           guest_sql_child=guest_sql)
+                           guest_sql_child=guest_sql, guest_named_child=guest_named)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
+        check_guest_named_child_retry(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_recovery(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1470,13 +1538,15 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
     check_observations(observations, config, binaries, revision, case, faults, development,
                        guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
-                       guest_sql_child=guest_sql_child_retry_profile(entry["id"], scenario, config))
+                       guest_sql_child=guest_sql_child_retry_profile(entry["id"], scenario, config),
+                       guest_named_child=guest_named_child_retry_profile(entry["id"], scenario, config))
     require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
+    check_guest_named_child_retry(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_recovery(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)

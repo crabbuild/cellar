@@ -1,9 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Arm and observe one exact SQL reply loss on each of two live voters.
+//! Arm and observe exact guest child reply loss on two live voters.
 use crate::{
     configuration::{Config, Mode, Namespace, Target, INITIAL_VOTERS, TIMEOUT},
-    guest_sql_receipt as sql,
+    guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
@@ -14,11 +14,11 @@ use cellar::{
     sql_reply_loss_probe::{self, Arm},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 
 #[derive(Default)]
 pub(super) struct Fault {
-    armed: Mutex<Option<Armed>>,
+    armed: Mutex<BTreeMap<Probe, Armed>>,
 }
 
 #[derive(Serialize)]
@@ -53,9 +53,43 @@ pub(super) struct Transfer {
     term: u64,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Probe {
+    #[default]
+    #[serde(skip)]
+    Sql,
+    NamedBuffered,
+    NamedStream,
+}
+
+impl Probe {
+    fn transport(self) -> sql_reply_loss_probe::Probe {
+        match self {
+            Self::Sql => sql_reply_loss_probe::Probe::Sql,
+            Self::NamedBuffered => sql_reply_loss_probe::Probe::NamedBuffered,
+            Self::NamedStream => sql_reply_loss_probe::Probe::NamedStream,
+        }
+    }
+}
+
+pub(super) struct Cells<'a> {
+    pub(super) source: &'a CellId,
+    pub(super) named_target: Option<&'a CellId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Witness {
+    #[serde(default)]
+    pub(super) probe: Probe,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
+    #[serde(default)]
+    pub(super) probe: Probe,
     attempt: [u8; 16],
     source_slot: usize,
     target_slot: usize,
@@ -88,10 +122,11 @@ pub(super) fn supported(config: &Config) -> bool {
         && config.image == "materialized"
         && config.minimum == "quorum"
         && config.voters.len() == INITIAL_VOTERS
+        && config.admin.is_none()
 }
 
 fn member(slot: usize) -> Result<MemberId> {
-    ensure!(slot < INITIAL_VOTERS, "invalid SQL probe voter slot");
+    ensure!(slot < INITIAL_VOTERS, "invalid guest probe voter slot");
     Ok(MemberId::new(slot as u64 + 1)?)
 }
 
@@ -115,7 +150,7 @@ async fn observation(
         observation.replica.scope == history
             && observation.replica.member == member(config.slot)?
             && observation.replica.node_identity() == node(config, config.slot)?,
-        "unexpected SQL fault observer identity"
+        "unexpected guest fault observer identity"
     );
     Ok(observation)
 }
@@ -141,15 +176,15 @@ impl Fault {
         let target = member(request.target_slot)?;
         ensure!(request.target_slot != config.slot && request.term != 0);
         ensure!(
-            self.armed.lock().unwrap().is_none(),
-            "SQL fault already armed"
+            self.armed.lock().unwrap().is_empty(),
+            "guest fault already armed"
         );
         let probe = observation(config, service, Namespace::Probe).await?;
         ensure!(
             probe.status.ready
                 && probe.status.leader == Some(probe.replica.member.get())
                 && probe.status.term.get() == request.term,
-            "SQL fault source leader changed before transfer"
+            "guest fault source leader changed before transfer"
         );
         Ok(service
             .group(probe.replica.scope)?
@@ -168,7 +203,7 @@ impl Fault {
         &self,
         config: &Config,
         service: &RaftCells,
-        source_id: CellId,
+        cells: Cells<'_>,
         selection: Selection,
     ) -> Result<Armed> {
         let source_member = member(selection.source_slot)?;
@@ -178,13 +213,19 @@ impl Fault {
             selection.attempt != [0; 16]
                 && selection.source_slot != selection.target_slot
                 && (on_source || config.slot == selection.target_slot),
-            "SQL fault must select distinct owner voters"
+            "guest fault must select distinct owner voters"
         );
+        let target_history = async {
+            match cells.named_target {
+                Some(target) => named::target_history(service, target.clone()).await,
+                None => sql::target_history(service).await,
+            }
+        };
         let (probe, target, source_history, target_history) = tokio::try_join!(
             observation(config, service, Namespace::Probe),
             observation(config, service, Namespace::Sql),
-            sql::source_history(service, source_id),
-            sql::target_history(service),
+            guest_binding_receipt::source_history(service, cells.source.clone()),
+            target_history,
         )?;
         ensure!(
             probe.status.leader == Some(source_member.get())
@@ -196,7 +237,7 @@ impl Fault {
                 } else {
                     target.status.ready
                 },
-            "SQL fault owner term changed before arm"
+            "guest fault owner term changed before arm"
         );
         let destination = node(config, selection.target_slot)?;
         let mut target_replica = target.replica;
@@ -204,38 +245,51 @@ impl Fault {
         target_replica.node = destination.node;
         target_replica.disk = destination.disk;
         target_replica.process = destination.process;
+        let source_history = source_history.context("guest fault source is absent")?;
+        let probe = selection.probe;
+        let (command, input) = match probe {
+            Probe::Sql => (sql::child_id(&source_history)?, sql::insert_request(2)?),
+            Probe::NamedBuffered | Probe::NamedStream => {
+                let streamed = probe == Probe::NamedStream;
+                (
+                    named::child_id(&source_history, streamed)?,
+                    named::request(streamed, false)?,
+                )
+            }
+        };
         let plan = Arm {
-            command: sql::child_id(&source_history.context("SQL fault source is absent")?)?,
+            command,
             source: node(config, selection.source_slot)?,
             target: target_replica,
             history: target_history,
-            input_digest: command_request_digest(&sql::insert_request(2)?),
+            input_digest: command_request_digest(&input),
         };
         let armed = Armed {
             attempt: selection.attempt,
-            plan_sha256: hex::encode(plan.fingerprint()),
+            plan_sha256: hex::encode(plan.fingerprint_for(probe.transport())),
             slot: config.slot,
             client: hex::encode(plan.command.client.bytes()),
             sequence: plan.command.sequence(),
         };
         let mut state = self.armed.lock().unwrap();
         ensure!(
-            state.is_none() && sql_reply_loss_probe::arm(plan),
-            "SQL fault already armed"
+            !state.contains_key(&probe) && sql_reply_loss_probe::arm_for(probe.transport(), plan),
+            "guest fault already armed"
         );
-        *state = Some(armed.clone());
+        state.insert(probe, armed.clone());
         Ok(armed)
     }
 
-    pub(super) fn evidence(&self) -> Result<Evidence> {
+    pub(super) fn evidence(&self, probe: Probe) -> Result<Evidence> {
         let armed = self
             .armed
             .lock()
             .unwrap()
-            .clone()
-            .context("SQL fault is not armed")?;
-        let snapshot =
-            sql_reply_loss_probe::snapshot().context("SQL fault probe state was lost")?;
+            .get(&probe)
+            .cloned()
+            .context("guest fault is not armed")?;
+        let snapshot = sql_reply_loss_probe::snapshot_for(probe.transport())
+            .context("guest fault probe state was lost")?;
         Ok(Evidence {
             armed,
             dropped: snapshot.dropped.map(hex::encode),

@@ -1131,11 +1131,14 @@ impl State {
         }
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let fault_matches = admission == CommandAdmission::Binding
-            && crate::sql_reply_loss_probe::matches_command(
+        let probe = if admission == CommandAdmission::Binding {
+            crate::sql_reply_loss_probe::matches_command(
                 (route_identity.0, &route_identity.1, &route_identity.2),
                 &call.request,
-            );
+            )
+        } else {
+            None
+        };
         let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways
@@ -1242,11 +1245,12 @@ impl State {
             disposition = MutationDisposition::AdmittedOrUnknown;
         }
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let drop_candidate = result
-            .as_ref()
-            .ok()
-            .filter(|_| fault_matches && disposition == MutationDisposition::Applied)
-            .and_then(|result| crate::sql_reply_loss_probe::completed(command, result));
+        let drop_candidate = match (probe, &result, disposition) {
+            (Some(probe), Ok(result), MutationDisposition::Applied) => {
+                crate::sql_reply_loss_probe::completed(probe, command, result)
+            }
+            _ => None,
+        };
         let reply = super::query_replies::Reply::command(
             result,
             disposition,
@@ -1254,7 +1258,7 @@ impl State {
             self.options.max_query_response_bytes,
         );
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let reply = reply.map(|reply| reply.with_sql_reply_loss(drop_candidate));
+        let reply = reply.map(|reply| reply.with_reply_loss(drop_candidate));
         reply
     }
 }

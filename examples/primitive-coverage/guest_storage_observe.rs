@@ -6,7 +6,7 @@ mod alarm;
 
 use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
 #[cfg(feature = "qualification-sql-reply-loss")]
-use crate::guest_sql_reply_loss as sql_fault;
+use crate::guest_sql_reply_loss as reply_loss;
 use crate::guest_storage_archive as archive;
 use crate::managed;
 use crate::{guest_named_receipt as named_receipt, guest_sql_receipt as sql_receipt};
@@ -55,7 +55,7 @@ struct Observer {
     named_cells: Option<named_receipt::Cells>,
     alarm: Option<alarm::Collector>,
     #[cfg(feature = "qualification-sql-reply-loss")]
-    sql_fault: sql_fault::Fault,
+    reply_loss: reply_loss::Fault,
     archive: Option<ArchiveLocation>,
     domain: Arc<ExecutionDomain>,
     archive_admission: Arc<Mutex<()>>,
@@ -262,75 +262,99 @@ async fn observe_named_receipt(
 
 #[cfg(feature = "qualification-sql-reply-loss")]
 impl Observer {
-    fn authorize_sql_fault(&self, headers: &HeaderMap) -> Result<CellId, StatusCode> {
+    fn authorize_reply_loss(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         self.authorize(headers)?;
         self.local_identity()?;
-        if !sql_fault::supported(&self.config) {
+        if !reply_loss::supported(&self.config)
+            || (self.sql_source.is_none() && self.named_cells.is_none())
+        {
             return Err(StatusCode::NOT_FOUND);
         }
-        self.sql_source.clone().ok_or(StatusCode::NOT_FOUND)
+        Ok(())
+    }
+
+    fn reply_loss_cells(
+        &self,
+        probe: reply_loss::Probe,
+    ) -> Result<reply_loss::Cells<'_>, StatusCode> {
+        match probe {
+            reply_loss::Probe::Sql => self.sql_source.as_ref().map(|source| reply_loss::Cells {
+                source,
+                named_target: None,
+            }),
+            reply_loss::Probe::NamedBuffered | reply_loss::Probe::NamedStream => {
+                self.named_cells.as_ref().map(|cells| reply_loss::Cells {
+                    source: &cells.source,
+                    named_target: Some(&cells.target),
+                })
+            }
+        }
+        .ok_or(StatusCode::NOT_FOUND)
     }
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-fn sql_fault_error(error: anyhow::Error) -> StatusCode {
-    tracing::warn!(%error, "guest SQL fault control refused");
+fn reply_loss_error(error: anyhow::Error) -> StatusCode {
+    tracing::warn!(%error, "guest reply-loss control refused");
     StatusCode::CONFLICT
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-async fn observe_sql_topology(
+async fn observe_reply_loss_topology(
     State(observer): State<Arc<Observer>>,
     headers: HeaderMap,
-) -> Result<Json<sql_fault::Topology>, StatusCode> {
-    observer.authorize_sql_fault(&headers)?;
-    sql_fault::topology(&observer.config, &observer.service)
+) -> Result<Json<reply_loss::Topology>, StatusCode> {
+    observer.authorize_reply_loss(&headers)?;
+    reply_loss::topology(&observer.config, &observer.service)
         .await
         .map(Json)
-        .map_err(sql_fault_error)
+        .map_err(reply_loss_error)
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-async fn transfer_sql_source(
+async fn transfer_reply_loss_source(
     State(observer): State<Arc<Observer>>,
     headers: HeaderMap,
-    Json(request): Json<sql_fault::Transfer>,
+    Json(request): Json<reply_loss::Transfer>,
 ) -> Result<StatusCode, StatusCode> {
-    observer.authorize_sql_fault(&headers)?;
+    observer.authorize_reply_loss(&headers)?;
     observer
-        .sql_fault
+        .reply_loss
         .transfer(&observer.config, &observer.service, request)
         .await
-        .map_err(sql_fault_error)?;
+        .map_err(reply_loss_error)?;
     Ok(StatusCode::ACCEPTED)
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-async fn arm_sql_fault(
+async fn arm_reply_loss(
     State(observer): State<Arc<Observer>>,
     headers: HeaderMap,
-    Json(request): Json<sql_fault::Selection>,
-) -> Result<Json<sql_fault::Armed>, StatusCode> {
-    let source = observer.authorize_sql_fault(&headers)?;
+    Json(request): Json<reply_loss::Selection>,
+) -> Result<Json<reply_loss::Armed>, StatusCode> {
+    observer.authorize_reply_loss(&headers)?;
+    let cells = observer.reply_loss_cells(request.probe)?;
     observer
-        .sql_fault
-        .arm(&observer.config, &observer.service, source, request)
+        .reply_loss
+        .arm(&observer.config, &observer.service, cells, request)
         .await
         .map(Json)
-        .map_err(sql_fault_error)
+        .map_err(reply_loss_error)
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-async fn observe_sql_fault(
+async fn observe_reply_loss(
     State(observer): State<Arc<Observer>>,
     headers: HeaderMap,
-) -> Result<Json<sql_fault::Evidence>, StatusCode> {
-    observer.authorize_sql_fault(&headers)?;
+    axum::extract::Query(request): axum::extract::Query<reply_loss::Witness>,
+) -> Result<Json<reply_loss::Evidence>, StatusCode> {
+    observer.authorize_reply_loss(&headers)?;
+    observer.reply_loss_cells(request.probe)?;
     observer
-        .sql_fault
-        .evidence()
+        .reply_loss
+        .evidence(request.probe)
         .map(Json)
-        .map_err(sql_fault_error)
+        .map_err(reply_loss_error)
 }
 
 async fn observe_archive(
@@ -482,7 +506,7 @@ impl Server {
                 named_cells,
                 alarm,
                 #[cfg(feature = "qualification-sql-reply-loss")]
-                sql_fault: sql_fault::Fault::default(),
+                reply_loss: reply_loss::Fault::default(),
                 archive,
                 domain: service_domain,
                 archive_admission: archive_admission.clone(),
@@ -497,11 +521,17 @@ impl Server {
             #[cfg(feature = "qualification-sql-reply-loss")]
             let router = router.merge(
                 Router::new()
-                    .route("/observe/sql-fault/topology", get(observe_sql_topology))
-                    .route("/observe/sql-fault/transfer", post(transfer_sql_source))
+                    .route(
+                        "/observe/sql-fault/topology",
+                        get(observe_reply_loss_topology),
+                    )
+                    .route(
+                        "/observe/sql-fault/transfer",
+                        post(transfer_reply_loss_source),
+                    )
                     .route(
                         "/observe/sql-fault",
-                        get(observe_sql_fault).post(arm_sql_fault),
+                        get(observe_reply_loss).post(arm_reply_loss),
                     )
                     .layer(axum::extract::DefaultBodyLimit::max(1024)),
             );

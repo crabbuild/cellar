@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! A process-local one-shot fault for qualification voters.
+//! Process-local one-shot faults for qualification voters.
 use crate::application::consensus::{command_request_digest, OperationContract, OperationKind};
 use crate::raft::cell_groups::{
     cell_image_history_digest, CellCommandRequest, CellCommandResponse, CellReceiptRequest,
@@ -10,7 +10,42 @@ use cellar_logic::{
     consensus::{CommandId, Durability, NodeIdentity, ReplicaIdentity},
 };
 use sha2::{Digest, Sha256};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+
+/// The fixed qualification paths with an independent one-shot slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Sql,
+    NamedBuffered,
+    NamedStream,
+}
+
+impl Probe {
+    const ALL: [Self; 3] = [Self::Sql, Self::NamedBuffered, Self::NamedStream];
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Sql => 0,
+            Self::NamedBuffered => 1,
+            Self::NamedStream => 2,
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Sql => "__sqlQuery",
+            Self::NamedBuffered | Self::NamedStream => "__cellar_fetch",
+        }
+    }
+
+    fn fingerprint_domain(self) -> &'static [u8] {
+        match self {
+            Self::Sql => b"cellar-qualification-sql-reply-loss-1\0",
+            Self::NamedBuffered => b"cellar-qualification-named-buffered-reply-loss-1\0",
+            Self::NamedStream => b"cellar-qualification-named-stream-reply-loss-1\0",
+        }
+    }
+}
 
 /// The harness installs this exact plan on the destination and origin voters.
 #[derive(Clone, Debug)]
@@ -22,7 +57,7 @@ pub struct Arm {
     pub input_digest: [u8; 32],
 }
 
-/// Raw SQL result hashes and bounded counters from the local process.
+/// Result hashes and bounded counters from one local probe slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub dropped: Option<[u8; 32]>,
@@ -36,27 +71,118 @@ struct State {
     snapshot: Snapshot,
 }
 
-static PROBE: OnceLock<Mutex<State>> = OnceLock::new();
+struct Slots([Option<State>; Probe::ALL.len()]);
 
-/// Each process accepts only one plan, with no reset or network/config entry.
-pub fn arm(plan: Arm) -> bool {
-    if plan.source == plan.target.node_identity()
-        || !plan.target.scope.same_namespace(&plan.history)
-        || plan.input_digest == [0; 32]
-    {
-        return false;
+impl Slots {
+    const fn new() -> Self {
+        Self([None, None, None])
     }
-    PROBE
-        .set(Mutex::new(State {
+
+    fn arm(&mut self, probe: Probe, plan: Arm) -> bool {
+        if plan.source == plan.target.node_identity()
+            || !plan.target.scope.same_namespace(&plan.history)
+            || plan.input_digest == [0; 32]
+            || self.0[probe.slot()].is_some()
+            || Probe::ALL.iter().copied().any(|other| {
+                other.operation() == probe.operation()
+                    && self.0[other.slot()].as_ref().is_some_and(|armed| {
+                        armed.plan.command == plan.command
+                            && armed.plan.source == plan.source
+                            && armed.plan.target == plan.target
+                            && armed.plan.history == plan.history
+                    })
+            })
+        {
+            return false;
+        }
+        self.0[probe.slot()] = Some(State {
             plan,
             snapshot: Snapshot::default(),
-        }))
-        .is_ok()
+        });
+        true
+    }
+
+    fn matching(
+        &self,
+        endpoints: Endpoints<'_>,
+        command: CommandId,
+        contract: &OperationContract,
+        input: &[u8],
+        durability: Durability,
+    ) -> Option<Probe> {
+        if contract.kind != OperationKind::Command || durability != Durability::Quorum {
+            return None;
+        }
+        Probe::ALL.into_iter().find(|probe| {
+            contract.operation == probe.operation()
+                && self.0[probe.slot()]
+                    .as_ref()
+                    .is_some_and(|armed| armed.plan.matches(endpoints, command, input))
+        })
+    }
+
+    fn claim_drop(&mut self, candidate: Candidate) -> bool {
+        let Some(state) = self.0[candidate.probe.slot()].as_mut() else {
+            return false;
+        };
+        state.snapshot.matching_committed_replies =
+            state.snapshot.matching_committed_replies.saturating_add(1);
+        if state.snapshot.dropped.is_some() {
+            return false;
+        }
+        state.snapshot.dropped = Some(candidate.result_hash);
+        true
+    }
+
+    fn observe_receipt(
+        &mut self,
+        endpoints: Endpoints<'_>,
+        request: &CellReceiptRequest,
+        durability: Durability,
+        result: &[u8],
+    ) {
+        if durability != Durability::Quorum {
+            return;
+        }
+        let Some(probe) = self.matching(
+            endpoints,
+            request.id,
+            &request.contract,
+            &request.input,
+            request.durability,
+        ) else {
+            return;
+        };
+        if let Some(state) = self.0[probe.slot()].as_mut() {
+            state.snapshot.matching_positive_receipts =
+                state.snapshot.matching_positive_receipts.saturating_add(1);
+            if state.snapshot.reconciled.is_none() {
+                state.snapshot.reconciled = Some(Sha256::digest(result).into());
+            }
+        }
+    }
+}
+
+static PROBES: Mutex<Slots> = Mutex::new(Slots::new());
+
+/// Arm the SQL qualification slot.
+pub fn arm(plan: Arm) -> bool {
+    arm_for(Probe::Sql, plan)
+}
+
+/// Each process accepts one plan per slot, with no reset.
+pub fn arm_for(probe: Probe, plan: Arm) -> bool {
+    PROBES.lock().is_ok_and(|mut slots| slots.arm(probe, plan))
+}
+
+/// Snapshot the SQL qualification slot.
+pub fn snapshot() -> Option<Snapshot> {
+    snapshot_for(Probe::Sql)
 }
 
 /// Snapshot the local fault or the authenticated origin-side receipt witness.
-pub fn snapshot() -> Option<Snapshot> {
-    Some(PROBE.get()?.lock().ok()?.snapshot)
+pub fn snapshot_for(probe: Probe) -> Option<Snapshot> {
+    Some(PROBES.lock().ok()?.0[probe.slot()].as_ref()?.snapshot)
 }
 
 type Endpoints<'a> = (
@@ -66,10 +192,15 @@ type Endpoints<'a> = (
 );
 
 impl Arm {
-    /// Compare exact arm plans across independent voters without exposing request bytes.
+    /// Compare exact SQL arm plans across independent voters.
     pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint_for(Probe::Sql)
+    }
+
+    /// Compare exact arm plans for the selected slot without exposing request bytes.
+    pub fn fingerprint_for(&self, probe: Probe) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"cellar-qualification-sql-reply-loss-1\0");
+        hash.update(probe.fingerprint_domain());
         hash.update(self.command.client.bytes());
         hash.update(self.command.sequence().to_be_bytes());
         for identity in [self.source, self.target.node_identity()] {
@@ -92,43 +223,43 @@ impl Arm {
         &self,
         (source, target, history): Endpoints<'_>,
         command: CommandId,
-        contract: &OperationContract,
         input: &[u8],
-        durability: Durability,
     ) -> bool {
         source == self.source
             && target == &self.target
             && history == &self.history
             && command == self.command
-            && contract.operation == "__sqlQuery"
-            && contract.kind == OperationKind::Command
-            && durability == Durability::Quorum
             && command_request_digest(input) == self.input_digest
     }
 }
 
-pub(crate) fn matches_command(endpoints: Endpoints<'_>, request: &CellCommandRequest) -> bool {
-    PROBE.get().is_some_and(|probe| {
-        probe.lock().is_ok_and(|state| {
-            state.plan.matches(
-                endpoints,
-                request.id,
-                &request.contract,
-                &request.input,
-                request.durability,
-            )
-        })
-    })
+pub(crate) fn matches_command(
+    endpoints: Endpoints<'_>,
+    request: &CellCommandRequest,
+) -> Option<Probe> {
+    PROBES.lock().ok()?.matching(
+        endpoints,
+        request.id,
+        &request.contract,
+        &request.input,
+        request.durability,
+    )
 }
 
 /// This is kept on the real successful reply until its authenticated writer.
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
+    probe: Probe,
     result_hash: [u8; 32],
 }
 
-pub(crate) fn completed(command: CommandId, reply: &CellCommandResponse) -> Option<Candidate> {
-    let state = PROBE.get()?.lock().ok()?;
+pub(crate) fn completed(
+    probe: Probe,
+    command: CommandId,
+    reply: &CellCommandResponse,
+) -> Option<Candidate> {
+    let slots = PROBES.lock().ok()?;
+    let state = slots.0[probe.slot()].as_ref()?;
     let proof = reply.local_receipt()?;
     if command != state.plan.command
         || reply.durability() != Durability::Quorum
@@ -139,6 +270,7 @@ pub(crate) fn completed(command: CommandId, reply: &CellCommandResponse) -> Opti
         return None;
     }
     Some(Candidate {
+        probe,
         result_hash: Sha256::digest(reply.result()).into(),
     })
 }
@@ -146,16 +278,9 @@ pub(crate) fn completed(command: CommandId, reply: &CellCommandResponse) -> Opti
 /// Called immediately before the first physical write. Only the first match
 /// closes its stream, and receipt traffic never receives this candidate.
 pub(crate) fn claim_drop(candidate: Candidate) -> bool {
-    let Some(mut state) = PROBE.get().and_then(|state| state.lock().ok()) else {
-        return false;
-    };
-    state.snapshot.matching_committed_replies =
-        state.snapshot.matching_committed_replies.saturating_add(1);
-    if state.snapshot.dropped.is_some() {
-        return false;
-    }
-    state.snapshot.dropped = Some(candidate.result_hash);
-    true
+    PROBES
+        .lock()
+        .is_ok_and(|mut slots| slots.claim_drop(candidate))
 }
 
 /// Called only for a retained, authenticated successful receipt at the origin,
@@ -166,22 +291,11 @@ pub(crate) fn observe_receipt(
     durability: Durability,
     result: &[u8],
 ) {
-    let Some(mut state) = PROBE.get().and_then(|state| state.lock().ok()) else {
-        return;
-    };
-    if durability == Durability::Quorum
-        && state.plan.matches(
-            endpoints,
-            request.id,
-            &request.contract,
-            &request.input,
-            request.durability,
-        )
-    {
-        state.snapshot.matching_positive_receipts =
-            state.snapshot.matching_positive_receipts.saturating_add(1);
-        if state.snapshot.reconciled.is_none() {
-            state.snapshot.reconciled = Some(Sha256::digest(result).into());
-        }
+    if let Ok(mut slots) = PROBES.lock() {
+        slots.observe_receipt(endpoints, request, durability, result);
     }
 }
+
+#[cfg(test)]
+#[path = "sql_reply_loss_probe_tests.rs"]
+mod tests;

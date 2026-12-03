@@ -34,7 +34,7 @@ pub(super) enum Stage {
 }
 
 pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -> Result<Value> {
-    let source = source_history(service, source).await?;
+    let source = guest_binding_receipt::source_history(service, source).await?;
     let target = target_history(service).await?;
     let target_incarnation = hex::encode(target.incarnation.bytes());
     if matches!(stage, Stage::BeforeWrite) {
@@ -88,20 +88,6 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
         "result_sha256": hex::encode(Sha256::digest(bytes)),
         "row": row,
     }))
-}
-
-pub(super) async fn source_history(
-    service: &RaftCells,
-    source: CellId,
-) -> Result<Option<CellHistory>> {
-    Ok(service
-        .resolve_cell_history(
-            cluster()?,
-            Namespace::Probe.id()?,
-            source,
-            QueryOptions::default(),
-        )
-        .await?)
 }
 
 pub(super) async fn target_history(service: &RaftCells) -> Result<CellHistory> {

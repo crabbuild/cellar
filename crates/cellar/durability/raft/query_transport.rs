@@ -486,7 +486,7 @@ impl State {
                 reply: body,
             };
             #[cfg(feature = "qualification-sql-reply-loss")]
-            if writing.reply.should_drop_sql_reply() {
+            if writing.reply.should_drop_qualification_reply() {
                 drop(writing);
                 return Err(TransportError::Closed);
             }

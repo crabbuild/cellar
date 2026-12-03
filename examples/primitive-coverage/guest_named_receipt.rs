@@ -7,7 +7,8 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::consensus::{
-    CellId, CellReceiptRequest, CommandFailure, Durability, QueryOptions, RaftCells,
+    CellHistory, CellId, CellReceiptRequest, CommandFailure, CommandId, Durability, QueryOptions,
+    RaftCells,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -34,24 +35,8 @@ pub(super) async fn observe(
     stage: Stage,
     minimum: Durability,
 ) -> Result<Value> {
-    let cluster = cluster()?;
-    let source = service
-        .resolve_cell_history(
-            cluster,
-            Namespace::Probe.id()?,
-            cells.source.clone(),
-            QueryOptions::default(),
-        )
-        .await?;
-    let target = service
-        .resolve_cell_history(
-            cluster,
-            Namespace::Sql.id()?,
-            cells.target.clone(),
-            QueryOptions::default(),
-        )
-        .await?
-        .context("named target must be enrolled before the probe")?;
+    let source = guest_binding_receipt::source_history(service, cells.source.clone()).await?;
+    let target = target_history(service, cells.target.clone()).await?;
     let target_incarnation = hex::encode(target.incarnation.bytes());
     let (streamed, changed) = match stage {
         Stage::BeforeWrite => {
@@ -64,9 +49,7 @@ pub(super) async fn observe(
         Stage::StreamChangedInput => (true, true),
     };
     let source = source.context("named source history")?;
-    // The driver runs one source call at a time against the same pre-enrolled
-    // peer. The first settled call releases lane zero for the second sequence.
-    let id = guest_binding_receipt::first_lane(&source, if streamed { 2 } else { 1 })?;
+    let id = child_id(&source, streamed)?;
     let target = service.cell(target)?;
     let result = target
         .receipt(
@@ -108,7 +91,25 @@ pub(super) async fn observe(
     }))
 }
 
-fn request(streamed: bool, changed: bool) -> Result<Vec<u8>> {
+pub(super) async fn target_history(service: &RaftCells, target: CellId) -> Result<CellHistory> {
+    service
+        .resolve_cell_history(
+            cluster()?,
+            Namespace::Sql.id()?,
+            target,
+            QueryOptions::default(),
+        )
+        .await?
+        .context("named target must be enrolled before the probe")
+}
+
+pub(super) fn child_id(source: &CellHistory, streamed: bool) -> Result<CommandId> {
+    // The driver runs one source call at a time against the same pre-enrolled
+    // peer. The first settled call releases lane zero for the second sequence.
+    guest_binding_receipt::first_lane(source, if streamed { 2 } else { 1 })
+}
+
+pub(super) fn request(streamed: bool, changed: bool) -> Result<Vec<u8>> {
     let (url, id, delta) = if streamed {
         ("http://storage-peer/named-child/stream", "stream", 3)
     } else {

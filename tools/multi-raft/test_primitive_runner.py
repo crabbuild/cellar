@@ -571,25 +571,32 @@ class PlanningTests(unittest.TestCase):
                                 runner.guest_sql_probe(plan, runtime, child_reply=child_reply)
 
     def test_guest_sql_retry_selects_the_inventory_case_with_a_qualification_image(self):
+        self.assert_guest_binding_retry_driver("sql", "sql-binding", runner.guest_sql_retry)
+
+    def test_guest_named_retry_selects_the_inventory_case_with_a_qualification_image(self):
+        self.assert_guest_binding_retry_driver("named", "named-cell-bindings", runner.guest_named_retry)
+
+    def assert_guest_binding_retry_driver(self, binding, entry_suffix, select):
+        plan_key = f"guest_{binding}_retry"
         for runtime, feature in docker.GUEST_FEATURES.items():
-            entry = f"{feature}-sql-binding"
+            entry = f"{feature}-{entry_suffix}"
             plans = runner.plan(self.inventory, [entry], ["retry"])
             allowed = next(plan for plan in plans if plan["name"] == f"{entry}-retry-umq1")
             for plan in plans:
                 with self.subTest(runtime=runtime, plan=plan["name"]):
                     if plan == allowed:
-                        compiled = runner.guest_sql_retry(plan, runtime)
-                        self.assertEqual(compiled, {**allowed, "guest_sql_retry": runtime})
-                        self.assertTrue(runner.voter_deployment(compiled)["guest_sql_binding"])
+                        compiled = select(plan, runtime)
+                        self.assertEqual(compiled, {**allowed, plan_key: runtime})
+                        self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
                         self.assertNotIn("diagnostic", compiled)
                     else:
                         with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
-                            runner.guest_sql_retry(plan, runtime)
+                            select(plan, runtime)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 report = root / "report"
                 argv = ["primitive_runner.py", "run", "--platform", "docker", "--entry", entry,
-                        "--scenario", "retry", "--only", allowed["name"], "--guest-sql-retry", runtime,
+                        "--scenario", "retry", "--only", allowed["name"], f"--guest-{binding}-retry", runtime,
                         "--image", "sha256:" + "1" * 64, "--colima-profile", "lab", "--colima-home", str(root),
                         "--report", str(report), "--private", str(root / "private")]
                 digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
@@ -606,12 +613,18 @@ class PlanningTests(unittest.TestCase):
                                                   voter_slots=3, feature=feature, runtime=runtime,
                                                   guest_storage_retry=True, sql_child_reply=True)
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
-                self.assertEqual(run.call_args.args[2], {**allowed, "guest_sql_retry": runtime})
+                self.assertEqual(run.call_args.args[2], {**allowed, plan_key: runtime})
 
     def test_guest_sql_retry_evidence_requires_independent_verification_and_joined_voters(self):
-        plans = runner.plan(self.inventory, ["javascript-sql-binding"], ["retry"])
+        self.assert_guest_binding_retry_evidence("javascript-sql-binding", runner.guest_sql_retry)
+
+    def test_guest_named_retry_evidence_requires_independent_verification_and_joined_voters(self):
+        self.assert_guest_binding_retry_evidence("javascript-named-cell-bindings", runner.guest_named_retry)
+
+    def assert_guest_binding_retry_evidence(self, entry, select):
+        plans = runner.plan(self.inventory, [entry], ["retry"])
         plan = next(plan for plan in plans if plan["name"].endswith("-umq1"))
-        compiled = runner.guest_sql_retry(plan, "Node")
+        compiled = select(plan, "Node")
         digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
         processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
         slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]

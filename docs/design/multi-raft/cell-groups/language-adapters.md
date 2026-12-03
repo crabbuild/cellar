@@ -695,6 +695,27 @@ read then verifies the callback's completion marker and the other cell's
 deleted alarm. The hosted materialized Quorum test passed with owned RustFS
 and the development store on host `004aacbdc`.
 
+#### Exact guest named Fetch retry
+
+Select `--guest-named-retry Node`, `V8` or `CPython` with
+`--platform docker`. Use `javascript-named-cell-bindings-retry-umq1` for
+Node or V8 and `python-named-cell-bindings-retry-umq1` for CPython. Build
+the pinned runtime image with `QUALIFICATION_SQL_REPLY_LOSS=1`, the same
+compile gate as the SQL child probe. The two case 9 rows use unmanaged
+materialized Quorum and one cell per group. Both use the existing guest
+application and its public named Fetch SDK.
+
+The driver holds the source and target on distinct leaders. It drops one
+committed authenticated child reply for buffered Fetch and one for finite
+streamed Fetch. Each original public request must succeed with the result
+proved by the source's receipt recovery. The third voter compares the
+exact committed result for lane-zero sequences one and two, then checks
+both original receipts after a later write. Changed input under either
+identity must return `CommandConflict`. The independent verifier requires
+one loss and recovery per symbol, three distinct voter roles, the same
+source lane and terms across both calls, and the final peer state. Physical
+Docker and RustFS runs remain due.
+
 #### Exact guest SQL retry
 
 The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
