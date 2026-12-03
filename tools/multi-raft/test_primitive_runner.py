@@ -531,8 +531,24 @@ class PlanningTests(unittest.TestCase):
         for other in (item for item in plans if item["name"] != expected):
             with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
                 runner.guest_storage_retry(other)
-        with self.assertRaisesRegex(lab.RunnerError, "needs the V8 voter"):
+        with self.assertRaisesRegex(lab.RunnerError, "needs V8 or CPython"):
             docker.image_binaries("javascript", "Node", guest_storage_retry=True)
+
+    def test_cpython_storage_retry_selects_only_the_compiled_slice(self):
+        plans = runner.plan(self.inventory, ["python-cell-storage"], ["retry"])
+        expected = "python-cell-storage-retry-umq1"
+        selected = next(item for item in plans if item["name"] == expected)
+        compiled = runner.guest_storage_retry(selected, "CPython")
+        self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
+        self.assertEqual(compiled["guest_storage_retry"], "CPython")
+        self.assertNotIn("diagnostic", compiled)
+        self.assertEqual(runner.execution_slots(compiled), (3, 3))
+        root, binaries = docker.image_binaries("python", "CPython", guest_storage_retry=True)
+        self.assertEqual((root, binaries["test"]), (docker.PYTHON_BIN, runner.TEST))
+        self.assertEqual(docker.image_binaries("python", "CPython")[1]["test"], "primitive_node_storage_test")
+        for other in (item for item in plans if item["name"] != expected):
+            with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
+                runner.guest_storage_retry(other, "CPython")
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
         expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,

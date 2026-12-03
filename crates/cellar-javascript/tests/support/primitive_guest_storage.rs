@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[path = "../../../cellar/tests/support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
+#[path = "../../../cellar/tests/support/cell_group_primitive_python_readback.rs"]
+mod readback;
 
 pub const INITIALIZER: &str =
     include_str!("../../../../examples/primitive-guest-storage/schema.sql");
@@ -30,15 +32,6 @@ async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) ->
         "{url}: expected {expected}, got {actual}"
     );
     Ok(())
-}
-
-fn python_readback(count: Option<u64>, marker: Option<u64>) -> Value {
-    let marker = marker.map(|count| json!({"id": "original", "count": count}));
-    let snapshots = json!({
-        "count": {"present": count.is_some(), "value": count},
-        "storage-marker": {"present": marker.is_some(), "value": marker},
-    });
-    json!({"initial": snapshots, "batch": snapshots, "marker": marker.unwrap_or(json!("absent"))})
 }
 
 async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: bool) -> Result<()> {
@@ -65,7 +58,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
         expect(
             read(observer, "cells/one/storage"),
             StatusCode::OK,
-            python_readback(None, None),
+            readback::expected(None, None),
         )
         .await?;
     }
@@ -98,7 +91,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
         expect(
             read(observer, "cells/one/storage"),
             StatusCode::OK,
-            python_readback(Some(2), Some(2)),
+            readback::expected(Some(2), Some(2)),
         )
         .await?;
     }
@@ -119,7 +112,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
         expect(
             read(observer, "cells/one/storage"),
             StatusCode::OK,
-            python_readback(Some(6), None),
+            readback::expected(Some(6), None),
         )
         .await?;
     }
@@ -141,13 +134,13 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
         expect(
             read(successor, "cells/one/storage"),
             StatusCode::OK,
-            python_readback(Some(6), None),
+            readback::expected(Some(6), None),
         )
         .await?;
         expect(
             read(initial, "peer-cells/one/storage"),
             StatusCode::OK,
-            python_readback(Some(5), Some(5)),
+            readback::expected(Some(5), Some(5)),
         )
         .await?;
     }

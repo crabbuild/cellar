@@ -64,12 +64,13 @@ JavaScript and 592 Python cells.
    hosted CPython 3.14 run passed the lost-reply, cross-voter readback,
    leader transfer and original-result checks. It exercised the declared
    initial snapshots, batch reads, default reads, marker writes and deletion
-   through the packaged facade. The compiled V8 driver for the single
-   `javascript-cell-storage-retry-umq1` execution checks authenticated
-   quorum membership for both groups and records all four storage symbols.
-   Its local verifier run passed, including rejection of a changed replay
-   identity. The constrained Docker execution, other language fault drivers
-   and forwarded Queue at extent/S3 remain due. The hosted Node extent/S3
+   through the packaged facade. The compiled retry driver selects
+   `javascript-cell-storage-retry-umq1` or `python-cell-storage-retry-umq1`.
+   It checks authenticated quorum membership for both groups and records
+   all four JavaScript or nine CPython storage symbols. Local verifier runs
+   passed and rejected changes to the evidence identities. Constrained Docker
+   executions, other language fault drivers and forwarded Queue at extent/S3
+   remain due. The hosted Node extent/S3
    diagnostic at `bf85192ce` stopped during SQL setup before reaching Queue.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate

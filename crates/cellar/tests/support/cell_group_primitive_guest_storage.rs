@@ -1,22 +1,43 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! The V8 storage retry slice on the runner's independent voters.
+//! Guest storage retry on the runner's independent voters.
 use super::{evidence, primitive_relay::Relay};
 use anyhow::{ensure, Context as _, Result};
+use evidence::{Outcome, OutcomeKind, OutcomeKind::*};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const CASE: &str = "primitives_storage_sql_kv_atomicity";
-const ENTRY: &str = "javascript-cell-storage";
+const JAVASCRIPT: &str = "javascript-cell-storage";
+const PYTHON: &str = "python-cell-storage";
 const PRIMARY: &str = "/cells/one";
 const PEER: &str = "/peer-cells/one";
+const PRIMARY_STORAGE: &str = "/cells/one/storage";
+const PEER_STORAGE: &str = "/peer-cells/one/storage";
 const IDENTITY: &str = "cells/one/original";
-const READ: &str = "@cellar/sdk::Context.storage.read";
-const APPLY: &str = "@cellar/sdk::Context.storage.apply";
-const SQL: &str = "@cellar/sdk::Context.storage.sql";
-const SYNC: &str = "@cellar/sdk::Context.storage.sync";
+const NEXT: &str = "cells/one/next";
+const V8_SYMBOLS: [&str; 4] = [
+    "@cellar/sdk::Context.storage.read",
+    "@cellar/sdk::Context.storage.apply",
+    "@cellar/sdk::Context.storage.sql",
+    "@cellar/sdk::Context.storage.sync",
+];
+const PYTHON_SYMBOLS: [&str; 4] = [
+    "cellar.Storage.read_json",
+    "cellar.Storage.apply",
+    "cellar.Storage.sql",
+    "cellar.Storage.sync",
+];
+const INITIAL: &str = "cellar.Context.initial_storage";
+const BATCH: &str = "cellar.Storage.read_json_many";
+const GET: &str = "cellar.Storage.get_json";
+const PUT: &str = "cellar.Storage.put_json";
+const DELETE: &str = "cellar.Storage.delete";
+
+#[path = "cell_group_primitive_python_readback.rs"]
+mod readback;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Group {
@@ -47,34 +68,41 @@ async fn read_reply(response: Response, status: StatusCode, expected: &Value) ->
 
 pub async fn run() -> Result<()> {
     let Some(mut execution) = evidence::Execution::from_env(CASE)? else {
-        // The ordinary native test suite has no packaged V8 voter deployment.
+        // The ordinary native test suite has no packaged guest voters.
         ensure!(
-            evidence::inventory_symbols(ENTRY)?
-                == [READ, APPLY, SQL, SYNC]
-                    .map(str::to_owned)
-                    .into_iter()
-                    .collect(),
-            "V8 storage driver does not cover its inventory"
+            evidence::inventory_symbols(JAVASCRIPT)?
+                == V8_SYMBOLS.into_iter().map(str::to_owned).collect()
+                && evidence::inventory_symbols(PYTHON)?
+                    == PYTHON_SYMBOLS
+                        .into_iter()
+                        .chain([INITIAL, BATCH, GET, PUT, DELETE])
+                        .map(str::to_owned)
+                        .collect(),
+            "guest storage driver does not cover its inventory"
         );
         return Ok(());
     };
     let [cell] = execution.cells() else {
-        anyhow::bail!("V8 storage retry needs one exact cell");
+        anyhow::bail!("guest storage retry needs one exact cell");
     };
     let context = cell.context();
     let config = cell.configuration();
+    let ([read_symbol, apply_symbol, sql_symbol, sync_symbol], python) =
+        match (context.entry.as_str(), config.feature.as_str()) {
+            (JAVASCRIPT, "javascript") => (V8_SYMBOLS, false),
+            (PYTHON, "python") => (PYTHON_SYMBOLS, true),
+            _ => anyhow::bail!("unsupported guest storage feature"),
+        };
     ensure!(
-        context.entry == ENTRY
-            && context.scenario == "retry"
+        context.scenario == "retry"
             && config.backend == "cell-group-raft"
-            && config.feature == "javascript"
             && config.namespace == "unmanaged"
             && config.image == "materialized"
             && config.minimum == "quorum"
             && config.occupancy == 1
             && config.path == "sdk"
             && config.provider == "none",
-        "unsupported V8 guest retry cell"
+        "unsupported guest storage retry cell"
     );
     let mut slots = execution.plan().slots.clone();
     slots.sort_by_key(|slot| slot.slot);
@@ -84,7 +112,7 @@ pub async fn run() -> Result<()> {
                 .iter()
                 .enumerate()
                 .all(|(i, slot)| slot.slot == i as u64 && slot.role == "voter"),
-        "V8 storage needs three independent voters"
+        "guest storage needs three independent voters"
     );
     let client = Client::builder()
         .no_proxy()
@@ -100,6 +128,16 @@ pub async fn run() -> Result<()> {
     let first = json!({"count": 2, "writes": 1});
     let later = json!({"count": 6, "writes": 2});
     let other = json!({"count": 5, "writes": 1});
+    let expected_put = readback::expected(Some(2), Some(2));
+    let expected_delete = readback::expected(Some(6), None);
+    if python {
+        read_reply(
+            read(2, PRIMARY_STORAGE).send().await?,
+            StatusCode::OK,
+            &readback::expected(None, None),
+        )
+        .await?;
+    }
     read_reply(
         write(url(1, PEER), "original", 5).send().await?,
         StatusCode::OK,
@@ -124,14 +162,38 @@ pub async fn run() -> Result<()> {
     ensure!(lost.is_err(), "the original response reached the caller");
     relay.settled(1)?;
     let committed = read_reply(read(2, PRIMARY).send().await?, StatusCode::OK, &first).await?;
+    let put = if python {
+        Some(
+            read_reply(
+                read(2, PRIMARY_STORAGE).send().await?,
+                StatusCode::OK,
+                &expected_put,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     execution.event("commit-reply-lost", &[IDENTITY])?;
 
-    read_reply(
+    let next = read_reply(
         write(url(0, PRIMARY), "next", 4).send().await?,
         StatusCode::OK,
         &later,
     )
     .await?;
+    let deleted = if python {
+        Some(
+            read_reply(
+                read(2, PRIMARY_STORAGE).send().await?,
+                StatusCode::OK,
+                &expected_delete,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let replay = read_reply(
         write(url(1, PRIMARY), "original", 2).send().await?,
         StatusCode::OK,
@@ -146,6 +208,20 @@ pub async fn run() -> Result<()> {
     .await?;
     let current = read_reply(read(2, PRIMARY).send().await?, StatusCode::OK, &later).await?;
     read_reply(read(0, PEER).send().await?, StatusCode::OK, &other).await?;
+    if python {
+        read_reply(
+            read(1, PRIMARY_STORAGE).send().await?,
+            StatusCode::OK,
+            &expected_delete,
+        )
+        .await?;
+        read_reply(
+            read(0, PEER_STORAGE).send().await?,
+            StatusCode::OK,
+            &readback::expected(Some(5), Some(5)),
+        )
+        .await?;
+    }
     execution.event("same-id-reconciled", &[IDENTITY])?;
 
     let secrets =
@@ -189,50 +265,89 @@ pub async fn run() -> Result<()> {
     for group in groups.context("no guest groups observed")? {
         ledger.group(&group.history, &voters, u64::from(group.cells))?;
     }
-    use evidence::{Outcome, OutcomeKind::*};
-    for (symbol, kind, proof, expected, observed, expected_state, state) in [
+    for (symbol, kind, expected, observed, expected_state, state) in [
         (
-            READ,
+            read_symbol,
             Observed,
-            "none",
             &first["count"],
             &committed["count"],
             &later,
             &current,
         ),
+        (apply_symbol, Committed, &first, &replay, &later, &current),
         (
-            APPLY, Committed, "quorum", &first, &replay, &later, &current,
-        ),
-        (
-            SQL,
+            sql_symbol,
             Observed,
-            "none",
             &first["writes"],
             &committed["writes"],
             &later,
             &current,
         ),
-        (
-            SYNC, Committed, "quorum", &first, &replay, &first, &committed,
-        ),
+        (sync_symbol, Committed, &first, &replay, &first, &committed),
     ] {
-        let outcome = |result, state| -> Result<Outcome> {
-            Ok(Outcome::new(
-                kind,
-                &serde_json::to_vec(result)?,
-                &serde_json::to_vec(state)?,
-                None,
-            ))
-        };
-        ledger.record(
+        record(
+            ledger,
+            IDENTITY,
             symbol,
-            &format!("{IDENTITY}/{symbol}"),
-            outcome(expected, expected_state)?,
-            outcome(observed, state)?,
-            proof,
-            0,
+            kind,
+            (expected, expected_state),
+            (observed, state),
+        )?;
+    }
+    if let (Some(put), Some(deleted)) = (put, deleted) {
+        for (symbol, field) in [(INITIAL, "initial"), (BATCH, "batch"), (GET, "marker")] {
+            record(
+                ledger,
+                IDENTITY,
+                symbol,
+                Observed,
+                (&expected_put[field], &expected_delete[field]),
+                (&put[field], &deleted[field]),
+            )?;
+        }
+        record(
+            ledger,
+            IDENTITY,
+            PUT,
+            Committed,
+            (&first, &expected_put),
+            (&replay, &put),
+        )?;
+        record(
+            ledger,
+            NEXT,
+            DELETE,
+            Committed,
+            (&later, &expected_delete),
+            (&next, &deleted),
         )?;
     }
     execution.finish()?;
     Ok(())
+}
+
+fn record(
+    ledger: &mut evidence::Evidence,
+    operation: &str,
+    symbol: &str,
+    kind: OutcomeKind,
+    expected: (&Value, &Value),
+    observed: (&Value, &Value),
+) -> Result<()> {
+    let outcome = |(result, state): (&Value, &Value)| -> Result<Outcome> {
+        Ok(Outcome::new(
+            kind,
+            &serde_json::to_vec(result)?,
+            &serde_json::to_vec(state)?,
+            None,
+        ))
+    };
+    ledger.record(
+        symbol,
+        &format!("{operation}/{symbol}"),
+        outcome(expected)?,
+        outcome(observed)?,
+        if kind == Committed { "quorum" } else { "none" },
+        0,
+    )
 }

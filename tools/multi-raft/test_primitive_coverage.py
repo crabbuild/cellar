@@ -239,6 +239,10 @@ class CoverageTests(unittest.TestCase):
                 if (entry["id"], scenario) == (coverage.NODE_STORAGE_ENTRY, "retry"):
                     sync = "@cellar/sdk::Context.storage.sync"
                     records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
+                if (entry["id"], scenario) == (coverage.PYTHON_STORAGE_ENTRY, "retry"):
+                    for op, name in ((command, "sync"), (command, "put_json"), (f"next-{index}", "delete")):
+                        extra = f"cellar.Storage.{name}"
+                        records.append({**records[-1], "symbol": extra, "identity": f"{op}/{extra}"})
                 ordered = [event for event in observations["events"]
                            if event["kind"] not in ("commit-reply-lost", "same-id-reconciled")]
                 ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})

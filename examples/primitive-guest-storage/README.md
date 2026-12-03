@@ -220,4 +220,7 @@ and fresh report and private directories. The image includes the native test
 driver alongside the shell diagnostic. The driver loses one successful public
 response, checks storage through another voter before replay, and records the
 same-ID result and all four storage symbols under both observed group histories.
-The other guest configurations still use their explicitly supported diagnostics.
+For the corresponding CPython cell, use `--python-storage-retry` in place of
+`--probe python-storage`. The compiled driver records all nine classified
+symbols and checks the independent marker before replay and after deletion.
+Other guest configurations retain their explicitly supported diagnostics.

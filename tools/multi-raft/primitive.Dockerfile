@@ -149,6 +149,7 @@ FROM python-runtime AS primitive-python
 ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 COPY --from=python-build /out/ /opt/cellar/primitive-python/bin/
+COPY --from=build /out/native_cell_groups_primitives /opt/cellar/primitive-python/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-python/app
 WORKDIR /data

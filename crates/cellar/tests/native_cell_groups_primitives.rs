@@ -411,7 +411,7 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
     .await
 }
 
-/// The V8 guest storage slice of CG-17's storage atomicity case.
+/// Guest storage retry through packaged V8 and CPython voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
     primitive_guest_storage::run().await

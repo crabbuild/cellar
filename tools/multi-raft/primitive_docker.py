@@ -806,7 +806,7 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False):
     require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
     binaries = GUEST_BINARIES[runtime]
     if guest_storage_retry:
-        require(runtime == "V8", "The storage retry driver needs the V8 voter")
+        require(runtime in {"V8", "CPython"}, "The storage retry driver needs V8 or CPython")
         binaries = {**binaries, "test": BINARIES["test"]}
     return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), binaries
 

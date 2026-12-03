@@ -200,12 +200,13 @@ def storage_probe(execution, runtime="Node"):
     return {**execution, "case": STORAGE_PROBES[runtime], "diagnostic": True}
 
 
-def guest_storage_retry(execution):
-    require_storage_layout(execution, "V8")
+def guest_storage_retry(execution, runtime="V8"):
+    require(runtime in {"V8", "CPython"}, "The compiled storage retry driver requires V8 or CPython")
+    require_storage_layout(execution, runtime)
     require(execution["case"] == "primitives_storage_sql_kv_atomicity"
             and len(execution["cells"]) == 1 and execution["cells"][0]["configuration"]["path"] == "sdk",
-            "The V8 storage retry driver requires the exact SDK storage cell")
-    return {**execution, "guest_storage_retry": True}
+            f"The {runtime} storage retry driver requires the exact SDK storage cell")
+    return {**execution, "guest_storage_retry": runtime}
 
 
 def sql_probe(execution, replace):
@@ -397,10 +398,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     retry = scenario == "retry" and entry in {"sql-binding", "kv-binding", "kv-stateless-identity", "queue"}
     leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
-    guest_retry = planned.get("guest_storage_retry", False)
+    guest_retry = planned.get("guest_storage_retry")
     if guest_retry:
-        require(platform.name == "docker", "The V8 storage retry driver requires Docker")
-        guest_storage_retry(planned)
+        require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
+        guest_storage_retry(planned, guest_retry)
     require(diagnostic or retry or leader or clock or guest_retry, f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
@@ -453,7 +454,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
             attempt["checks"] = check_cells(report, directory, contexts, platform.name)
             attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
             if guest_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
-                attempt.update(passed=False, error="The V8 storage retry voters did not exit cleanly")
+                attempt.update(passed=False, error=f"The {guest_retry} storage retry voters did not exit cleanly")
     attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
@@ -569,8 +570,11 @@ def main():
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
     parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, "sql-minority", "sql-managed-replacement"),
                         help="run: diagnose one selected execution without recording acceptance evidence")
-    parser.add_argument("--v8-storage-retry", action="store_true",
-                        help="run: use the compiled driver for one unmanaged materialized Quorum V8 storage retry cell")
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for one unmanaged materialized Quorum V8 storage retry cell")
+    retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for one unmanaged materialized Quorum CPython storage retry cell")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -588,8 +592,8 @@ def main():
     args = parser.parse_args()
     try:
         require(args.probe is None or args.command == "run", "--probe requires run")
-        require(not args.v8_storage_retry or (args.command == "run" and args.probe is None and args.platform == "docker"),
-                "--v8-storage-retry requires a Docker run without --probe")
+        require(args.guest_retry_runtime is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled storage retry driver requires a Docker run without --probe")
         if args.command == "stage-guest":
             require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
                     f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
@@ -615,10 +619,10 @@ def main():
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
         runtime = STORAGE_OPTIONS.get(args.probe)
-        if args.v8_storage_retry:
-            require(len(executions) == 1, "--v8-storage-retry requires one exact execution selected by --only")
-            executions = [guest_storage_retry(executions[0])]
-            runtime = "V8"
+        if args.guest_retry_runtime is not None:
+            require(len(executions) == 1, "The compiled storage retry driver requires one execution selected by --only")
+            runtime = args.guest_retry_runtime
+            executions = [guest_storage_retry(executions[0], runtime)]
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
@@ -644,7 +648,7 @@ def main():
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
-                                runtime=runtime, guest_storage_retry=args.v8_storage_retry)
+                                runtime=runtime, guest_storage_retry=args.guest_retry_runtime is not None)
             package_files, application = None, None
             if feature != "native":
                 if runtime == "V8":
@@ -662,7 +666,7 @@ def main():
                 package_files = verify(data, manifest)
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
                                    feature=feature, application=application, runtime=runtime,
-                                   guest_storage_retry=args.v8_storage_retry)
+                                   guest_storage_retry=args.guest_retry_runtime is not None)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
