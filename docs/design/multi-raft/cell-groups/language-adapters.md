@@ -841,7 +841,8 @@ check against isolated RustFS. Both opt-in tests exercise two independent
 Raft histories through Axum.
 They verify the wide integer result through a higher-term provider, reply
 replay after a later mutation, and conflict for changed input under the
-original operation ID.
+original operation ID. The hosted Node 24.13.1 test passed in 14.782 seconds
+with the development store. The RustFS run remains due.
 
 ### Increment 5 development fixtures
 

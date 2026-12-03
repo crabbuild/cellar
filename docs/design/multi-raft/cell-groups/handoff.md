@@ -54,8 +54,9 @@ in their existing plans. Keep the closeout changes together in
    The packaged named shutdown diagnostic parks a child after its first
    checkpoint. It records the child identity before stopping the target,
    checks a clean stop and retained restart, then reads the original
-   interruption and proves fresh target admission. Physical verification
-   is due. Canonical guest leader needs the five-fault schedule and a
+   interruption and proves fresh target admission. The Node/RustFS
+   materialized Quorum run is queued at `eedd634d5`. Canonical guest
+   leader needs the five-fault schedule and a
    measured guest standby. Canonical shutdown also needs ingress
    cancellation and saturation of the declared budgets.
 
@@ -607,7 +608,10 @@ source revisions.
    V8 through native ingress and Node through Axum passed the same
    two-history, original-receipt and typed-conflict checks against owned
    local RustFS at materialized Quorum. The
-   `javascript-dependent-typed-rpc` suite selects both cases.
+   `javascript-dependent-typed-rpc` suite selects both cases. Node/Axum
+   also passed the hosted dependent RPC check at extent-backed S3 in
+   14.782 seconds with the development store. The isolated RustFS
+   extent/S3 run remains due.
    The `python-named-service-cancellation` suite exercises a native cell
    calling an ordinary packaged CPython provider through named
    `Context::service` and `Fetcher::fetch_with_signal` on Axum ingress.
