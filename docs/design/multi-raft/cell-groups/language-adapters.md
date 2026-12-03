@@ -848,10 +848,14 @@ repeat returned `DeadlineExceeded/unknown` on the initial provider read
 before dependent dispatch. Both runs kept the original deadlines. The
 trace recorded archive cuts taking more than five seconds from capture
 to publication. The provider's foreground archive took 9.23 seconds
-from launch to publication. Set
+from launch to publication. The instrumented repeat passed the full
+Node 24.13.1 case in 34.506 seconds on isolated RustFS with the same
+request limits. Its 14 provider foreground publications took
+440–1,091 ms each, with a 532 ms median. These runs show intermittent
+latency. Set
 `RUST_LOG=cellar::raft::archive_store=trace,cellar::raft::group_archive=debug`
-when rerunning the focused test to record object create, confirmation
-read and registry operation durations alongside each archive cut.
+when rerunning the focused test to record immutable creates and reads
+and registry operations alongside each archive cut.
 
 ### Increment 5 development fixtures
 

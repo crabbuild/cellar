@@ -615,8 +615,10 @@ source revisions.
    RustFS, a dependent increment returned `Ambiguous/unknown`. The
    traced rerun returned `DeadlineExceeded/unknown` on the initial
    provider read before dependent dispatch. Group archive cuts exceeded
-   the five-second public request deadline. The extent/S3 path still
-   needs archive proof latency within that deadline.
+   the five-second public request deadline. The instrumented repeat
+   passed in 34.506 seconds with the same limits, including the higher-term
+   write, exact original receipt replay and changed-input conflict.
+   Repeatability under the public deadline remains open.
    The `python-named-service-cancellation` suite exercises a native cell
    calling an ordinary packaged CPython provider through named
    `Context::service` and `Fetcher::fetch_with_signal` on Axum ingress.
@@ -1870,14 +1872,23 @@ and repeat both RustFS startup paths within their original deadlines.
    readback interval still apply. The test refuses an elapsed window before
    sending its absent reads. KV read tracing records routing, ReadIndex,
    SQL selection and archive authority under each original query deadline.
-   The rebuilt managed extent/S3 run at `647a36fae` reached autonomous
-   expiry on the successor and sampled its rewound clock before the
-   earliest original TTL. The concurrent absence batch stopped when the
-   native get through voter 1 returned HTTP 503 with
+   The rebuilt managed extent/S3 run at `647a36fae` observed the successor
+   advance its applied index after all TTLs and sampled its rewound clock
+   before the earliest original TTL. The concurrent absence batch stopped
+   when the native get through voter 1 returned HTTP 503 with
    `Raft runtime: DeadlineExceeded`. Voter traces passed ReadIndex and
    SQL within 5 ms in both the original and routed attempts, then
    expired waiting for S3 archive authority. That failure left the clock
    bracket and durable absence unverified. All three voters joined.
+   A trace rerun at the same revision obtained S3 coverage at index 88 and
+   returned the original Axum value after the rewind. The idle check only
+   observed an advance in the applied index. The trace leaves the committed
+   expiry cutoff for that key unverified. Enable
+   `cellar::raft::kv_expiry=trace` for the sampled wall time, selected
+   cutoff and staged sweep counts. The fixture now joins all three
+   readbacks and samples the end of the rewind window even when a public
+   read fails. The next physical check needs a committed expiry witness
+   covering all three keys before the rewind.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. At `28848bdfc`, both constrained signed

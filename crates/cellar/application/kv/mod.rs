@@ -1167,6 +1167,14 @@ impl NamespaceCell {
             if !rows.is_empty() {
                 raft_expiry::record(&self.storage, cutoff)?;
             }
+            if self.storage.is_raft() {
+                tracing::trace!(
+                    target: "cellar::raft::kv_expiry",
+                    stage = "sweep-staged",
+                    cutoff_ms = cutoff,
+                    removed = rows.len(),
+                );
+            }
             Ok(rows.len())
         })
     }

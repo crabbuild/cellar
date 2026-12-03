@@ -11,7 +11,7 @@ use crate::{
     primitive_leader::{select_leader, settled, view},
 };
 use anyhow::{ensure, Context as _, Result};
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
@@ -189,7 +189,7 @@ impl ExpiringKey {
         })?;
         ensure!(
             reply.is_null(),
-            "{} resurrected after the wall-clock rewind: {reply}",
+            "{} returned a value after the wall-clock rewind: {reply}",
             self.key
         );
         Ok(reply)
@@ -323,12 +323,27 @@ pub(super) async fn exercise(
     let before_read = observe_clock(deployment, successor).await?;
     before_expiry(before_read.wall_ms, first_expiry)
         .context("clock installation missed the rewind window")?;
-    let absent = try_join_all(
+    // Join every public read even if one path fails. A fast value or refusal
+    // must not cancel a sibling's independent observation of the same rewind.
+    let absent = join_all(
         keys.iter()
             .map(|key| key.read_expired(deployment, successor)),
     )
-    .await?;
+    .await;
     let after_read = observe_clock(deployment, successor).await?;
+    let failures: Vec<_> = absent
+        .iter()
+        .filter_map(|reply| reply.as_ref().err())
+        .map(|error| format!("{error:#}"))
+        .collect();
+    ensure!(
+        failures.is_empty(),
+        "KV absence readbacks in wall interval [{}, {}] before expiry {} failed:\n{}",
+        before_read.wall_ms,
+        after_read.wall_ms,
+        first_expiry,
+        failures.join("\n"),
+    );
     before_expiry(after_read.wall_ms, first_expiry).with_context(|| {
         format!(
             "absent readbacks missed the rewind window starting at {}",
@@ -336,6 +351,7 @@ pub(super) async fn exercise(
         )
     })?;
     for (key, reply) in keys.iter().zip(absent) {
+        let reply = reply?;
         faults.kv_ttl(
             key.path,
             "kv-ttl-absent",
