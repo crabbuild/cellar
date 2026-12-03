@@ -140,6 +140,14 @@ async fn run_case(
             })
             .await
             .context("original five-second checkpoint deadline")??;
+            if capacity.is_some() {
+                let admission = cluster.hosts[leader].resource_usage().host.controller;
+                ensure!(
+                    admission.ordinary.items == 2 && admission.ordinary.max_items == 2,
+                    "the parent and held child must fill ordinary admission: {:?}",
+                    admission.ordinary,
+                );
+            }
             let source_history = source.history().clone();
             // Stop immediately after the durable target checkpoint, while the
             // original RPC is still awaiting its response and before due recovery.

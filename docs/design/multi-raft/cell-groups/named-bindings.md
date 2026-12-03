@@ -324,6 +324,12 @@ ambiguous result or a transient leadership or availability refusal. The task
 keeps its target history, input and minimum durability. It stops retrying at the
 parent's original deadline, on fence loss or on abort. An earlier ambiguous
 attempt keeps the outcome ambiguous until the original receipt proves it.
+
+The child's fresh source proof can run on a node where the parent and child
+already hold ordinary controller slots. Authenticated binding source reads
+use their own controller bank, bounded by the same configured item and byte
+ceilings as ordinary calls. Each proof retains its original deadline and
+still passes namespace, quorum and SQL admission.
 Initializer and application failures retain their existing settlement rules.
 See [unfinished invocations](unfinished-invocations.md#dependent-call-retry-by-identity).
 

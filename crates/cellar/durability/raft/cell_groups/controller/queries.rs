@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Read callbacks share the node queue and SQL owner, independently of waiters.
+//! Reads share the node queue and SQL owner, independently of waiters.
 use super::admission::Retention;
 use super::calls::Delivery;
 use super::*;
@@ -46,8 +46,14 @@ impl CellGroupController {
         let bytes = bytes
             .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?)
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let permit = shared
-            .commands
+        // Source and child can both retain ordinary admission on this node.
+        // The child's exact source proof must enter before it can release either.
+        let budget = if invocation.is_binding_source_read() {
+            &shared.binding_source_reads
+        } else {
+            &shared.commands
+        };
+        let permit = budget
             .acquire(bytes)
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
         let (reply, receiver) = oneshot::channel();

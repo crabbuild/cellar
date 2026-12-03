@@ -75,9 +75,9 @@ pub struct CellGroupControllerLimits {
     /// Shared by commands, queries, enrollments and registrations, including queued work, resolution
     /// and unconsumed responses.
     pub max_commands: usize,
-    /// Invocation/input/options retention. S3 settlement and the single native
-    /// callback lane each have this byte ceiling: reserve three times this
-    /// value. SQL capture/apply/results retain separate SQL pool admission.
+    /// Invocation/input/options retention. Archive settlement, native callbacks
+    /// and authenticated binding source reads each have this byte ceiling, for
+    /// four controller banks in total. SQL work has separate pool admission.
     pub max_command_bytes: usize,
     /// Native callbacks (Queue deliveries, alarms, outbox and other leader-side
     /// work) admitted concurrently on this node, each on a distinct cell, within
@@ -123,6 +123,8 @@ impl From<RuntimeError> for CellGroupControllerError {
 pub struct CellGroupControllerUsage {
     pub ordinary: super::CellGroupAdmissionUsage,
     pub archive_settlement: super::CellGroupAdmissionUsage,
+    /// Authenticated source proofs needed while a dependent call owns a command slot.
+    pub binding_source_reads: super::CellGroupAdmissionUsage,
     /// `max_callbacks` bounded internal callbacks can wait for ordinary child commands independently.
     pub callbacks: super::CellGroupAdmissionUsage,
     pub groups: usize,
@@ -177,6 +179,7 @@ struct Shared {
     limits: CellGroupControllerLimits,
     domain: crate::asyncrt::DomainToken,
     commands: Arc<crate::raft::budget::Budget>,
+    binding_source_reads: Arc<crate::raft::budget::Budget>,
     callbacks: Arc<crate::raft::budget::Budget>,
     callback_cells: Arc<admission::CallbackCells>,
     binding_turns: Arc<admission::CallbackCells>,
@@ -350,7 +353,7 @@ impl CellGroupController {
         runtime.admit()?;
         let domain = runtime.log().domain();
         let (requests, receiver) =
-            tokio::sync::mpsc::channel(limits.max_commands + limits.max_callbacks);
+            tokio::sync::mpsc::channel(2 * limits.max_commands + limits.max_callbacks);
         let shared = Arc::new(Shared {
             admission_configuration: Mutex::new(()),
             public: OnceLock::new(),
@@ -361,6 +364,7 @@ impl CellGroupController {
             limits,
             domain: domain.clone(),
             commands: commands::budget(limits),
+            binding_source_reads: commands::budget(limits),
             callbacks: crate::raft::budget::Budget::new(
                 limits.max_command_bytes,
                 limits.max_callbacks,
@@ -496,6 +500,9 @@ impl CellGroupController {
         CellGroupControllerUsage {
             ordinary: super::CellGroupAdmissionUsage::read(&shared.commands),
             archive_settlement: super::CellGroupAdmissionUsage::read(&shared.s3),
+            binding_source_reads: super::CellGroupAdmissionUsage::read(
+                &shared.binding_source_reads,
+            ),
             callbacks: super::CellGroupAdmissionUsage::read(&shared.callbacks),
             active_effects: shared.active_effects.load(Ordering::Acquire),
             effect_turns: shared.effect_turns.load(Ordering::Relaxed),

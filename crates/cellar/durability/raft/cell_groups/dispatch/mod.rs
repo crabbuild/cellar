@@ -524,6 +524,10 @@ pub struct CellQueryInvocation {
 }
 
 impl CellQueryInvocation {
+    pub(in crate::raft::cell_groups) fn is_binding_source_read(&self) -> bool {
+        matches!(self.admission, QueryAdmission::BindingPrepare(_))
+    }
+
     pub(crate) fn controller_admission(
         &self,
         domain: &DomainToken,

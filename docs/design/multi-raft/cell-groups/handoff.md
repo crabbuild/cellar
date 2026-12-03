@@ -4,7 +4,35 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff through main `ca24c2440`
+## Current CG-17 handoff through main `cea0e0d93`
+
+Formal acceptance remains **0/32**. The runner inventory schedules 592
+JavaScript and 592 Python cells.
+
+1. Finish exact invocation settlement. Main includes the private source read
+   limit, indexed target reservation and in-place expiry. The retained and
+   live native drills on the private-limit revision reached the source arm
+   and committed the target reservation, then expired before callback entry.
+   The controller fixture has two ordinary slots. The parent and child
+   retain both while the child asks for its exact source proof. Authenticated
+   source proofs now have a dedicated bounded controller budget. Repeat the
+   original deadline checks and exercise independent owner loss with full
+   receipt and client counts and byte pressure on RustFS.
+2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
+   Main can begin, seed and abort unmanaged replacement. The next operator
+   path must promote the exact caught-up learner, finish joint consensus and
+   verify the stable roster after retained restart. Qualify leader loss,
+   minority refusal, bookmarks, sessions, TTL and large values.
+3. Use the Docker bridge and independent voter kill driver from #306 to
+   exercise container port replacement and owner loss. Check the provider
+   volume contract against restore and retention evidence. The V8 and
+   CPython storage probes are in the runner. Forwarded Queue at extent/S3,
+   guest lifecycle and the full language schedule remain due.
+
+CG-15 owns combined fault and load qualification. CG-16 owns the public
+default switch after CG-17 qualification.
+
+## Prior CG-17 handoff through main `ca24c2440`
 
 Main includes the forwarded SQL refusal fix (#287), V8 and CPython storage
 voter candidates (#288), target receipt and client reservation (#290), and

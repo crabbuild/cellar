@@ -231,6 +231,7 @@ impl CellGroupResourceUsage {
         for (lane, usage) in [
             ("ordinary", c.ordinary),
             ("archive_settlement", c.archive_settlement),
+            ("binding_source_read", c.binding_source_reads),
             ("callback", c.callbacks),
         ] {
             let labels = format!("{{lane=\"{lane}\"}}");
