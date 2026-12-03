@@ -57,9 +57,12 @@ in their existing plans. Keep the closeout changes together in
    It also parks a named child after its first checkpoint, records its
    identity, stops and restarts the retained target, then reads the original
    interruption and proves fresh target admission. The Node/RustFS
-   materialized Quorum run is queued. Canonical guest leader still needs the
-   five-fault schedule and a measured guest standby. Canonical shutdown
-   still needs coverage of the remaining declared budgets.
+   materialized Quorum run is queued. The managed standby diagnostic now
+   measures, starts and admits a fourth packaged guest host, checks the
+   two original RF3 groups and joins all four processes. Physical standby
+   evidence remains due. Canonical guest leader still needs the five-fault
+   replacement and restart schedule. Canonical shutdown still needs
+   coverage of the remaining declared budgets.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Packaged guest checkpoints, alarms and named child shutdown recovery."""
+"""Packaged guest checkpoints, alarms, shutdown recovery and standby admission."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +15,7 @@ import subprocess
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight
+from primitive_docker import GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight, stage_image
 from primitive_lab import INITIAL_VOTERS, RunnerError, redact, require
 from primitive_port_probe import verify_journal
 from primitive_runner import source_manifest, source_revision, stage_verified_guest
@@ -25,6 +25,7 @@ DEPLOYMENT = {"target": "sql", "image": "materialized", "minimum": "quorum",
               "namespace": "unmanaged", "occupancy": 1, "guest_storage_retry": True}
 ALARM_DEPLOYMENT = {**DEPLOYMENT, "occupancy": 2, "guest_alarm_probe": True}
 NAMED_SHUTDOWN_DEPLOYMENT = {**DEPLOYMENT, "guest_named_binding": True, "guest_admission_probe": True}
+STANDBY_DEPLOYMENT = {**DEPLOYMENT, "namespace": "managed"}
 NAMED_SHUTDOWN_DIGEST = "2cbc4b52aef1c75a9945cdc7bc914d1a80183038628c44f86b5a3548dd3ba76b"
 EMPTY = {"checkpoint": None, "neighbor": None, "forbidden_present": False}
 PARKED = {"checkpoint": "held", "neighbor": "published", "forbidden_present": False}
@@ -488,6 +489,85 @@ def verify_named_shutdown_journal(journal, record):
                 "The Docker journal reordered the retained restart")
 
 
+def exercise_standby_admission(platform, processes, record, deployment):
+    # Enroll through the ordinary guest handlers before the fourth daemon
+    # starts. Its capacity admission must leave both RF3 groups untouched.
+    slots = tuple(range(INITIAL_VOTERS))
+    expected = {}
+    for prefix, delta in (("/cells", 5), ("/peer-cells", 9)):
+        for offset, name in enumerate(("one", "two")[:deployment["occupancy"]]):
+            path = f"{prefix}/{name}"
+            state = {"count": delta + offset, "writes": 1}
+            require(request(platform, offset, path, method="POST",
+                            payload={"id": "standby-baseline", "delta": state["count"]}) == (0, 200, state),
+                    "The standby diagnostic did not commit its public guest baseline")
+            expected[path] = state
+    groups = observe_profiles(platform, slots, deployment)
+
+    slot = INITIAL_VOTERS
+    process = processes[slot]["id"]
+    before_start_ms = vm_wall_ms(platform)
+    admitted = platform.control_voter("start", slot, process)
+    require(admitted["process"] == process, "Capacity admission used a different measured standby process")
+    code, status, view = request(platform, slot, "/observe", observer=True)
+    reserved = platform.voters[slot]["identity"]
+    require(code == 0 and status == 200 and isinstance(view, dict) and view["standby"] is True
+            and view["slot"] == slot and view["node"] == reserved["node"] and view["groups"] == []
+            and coverage.matches(view["process"], coverage.GROUP_COMPONENT)
+            and (view["image"], view["minimum"], view["mode"]) ==
+            (deployment["image"], deployment["minimum"], "managed"),
+            "The admitted standalone guest host is not the reserved empty standby")
+    capacity = admitted["capacity"]
+    boot = capacity["boot"]
+    require(boot["node"] == list(bytes.fromhex(reserved["node"]))
+            and boot["disk"] == list(bytes.fromhex(reserved["disk"]))
+            and boot["process"] == list(bytes.fromhex(view["process"]))
+            and capacity["evidence_reference"] == f"docker:{process}"
+            and capacity["used_durable_bytes"] == platform.voters[slot]["used_durable_bytes"],
+            "The admission attestation does not bind the measured empty guest boot and disk")
+
+    for path, state in expected.items():
+        require(request(platform, slots[-1], path) == (0, 200, state),
+                "Standby admission changed committed guest state")
+    observe_profiles(platform, slots, deployment, expected=groups)
+    record.update(groups=groups, guest_state=expected, standby_admission={
+        "process": process, "view": view, "capacity": capacity,
+        "before_start_ms": before_start_ms, "witness_ms": vm_wall_ms(platform),
+    })
+
+
+def verify_standby_journal(journal, record):
+    events = coverage.read_journal(journal)
+    admitted = record["standby_admission"]
+    voters = record["voters"]
+    require(len(voters) == INITIAL_VOTERS + 1 and admitted["process"] == voters[-1]["id"]
+            and len({voter["id"] for voter in voters}) == len(voters),
+            "The standby admission journal needs four distinct planned processes")
+    lifecycles = []
+    for slot, voter in enumerate(voters):
+        standby = slot == INITIAL_VOTERS
+        role = "standby" if standby else "voter"
+        lifecycle = [(action, attributes, timestamp)
+                     for kind, action, subject, attributes, timestamp in events
+                     if kind == "container" and subject == voter["id"] and action in {"start", "die"}]
+        expected = [("start", None), ("die", "0")] * (2 if standby else 1)
+        require([(action, attrs.get("exitCode")) for action, attrs, _ in lifecycle] == expected
+                and all(attrs.get(coverage.SLOT_ROLE_LABEL) == role for _, attrs, _ in lifecycle),
+                "The Docker journal lacks the exact standby measurement, start or four joined exits")
+        times = [timestamp for _, _, timestamp in lifecycle]
+        require(all(type(value) is int and value > 0 for value in times)
+                and all(left < right for left, right in zip(times, times[1:])),
+                "The Docker journal reordered standby lifecycle events")
+        lifecycles.append(times)
+    _, measured_exit, admitted_start, _ = lifecycles[-1]
+    before = admitted["before_start_ms"] * 1_000_000
+    witness = admitted["witness_ms"] * 1_000_000
+    require(all(measured_exit < times[0] < before for times in lifecycles[:-1])
+            and before <= admitted_start < witness + 1_000_000
+            and all(times[-1] >= witness for times in lifecycles),
+            "The Docker journal does not bracket the admitted start and joined shutdown")
+
+
 def vm_wall_ms(platform):
     value = platform.lab.run("date +%s%3N", timeout=OWNER_SAMPLE_SECONDS).strip()
     require(re.fullmatch(r"[1-9][0-9]{12}", value) is not None, "Could not read the Docker guest wall clock")
@@ -657,28 +737,38 @@ def main():
     parser.add_argument("--runtime", choices=GUEST_FEATURES, default="CPython")
     parser.add_argument("--image-storage", choices=("materialized", "extents"), default=DEPLOYMENT["image"])
     parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
-    parser.add_argument("--namespace", choices=("managed", "unmanaged"), default=DEPLOYMENT["namespace"])
+    parser.add_argument("--namespace", choices=("managed", "unmanaged"))
     parser.add_argument("--occupancy", type=int, choices=(1, 2))
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--alarm-leader", action="store_true",
                        help="prove the packaged alarm occurrence after independent leader loss")
     cases.add_argument("--named-shutdown", action="store_true",
                        help="prove a parked named Fetch interruption across joined stop and retained restart")
+    cases.add_argument("--standby-admission", action="store_true",
+                       help="prove admission and joined shutdown of a fourth managed guest host")
     for flag in ("image", "colima-profile"):
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("colima-home", "report", "private"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     args = parser.parse_args()
-    scenario = "alarm-leader" if args.alarm_leader else "named-shutdown" if args.named_shutdown else "owner"
+    scenario = next((case for enabled, case in (
+        (args.alarm_leader, "alarm-leader"), (args.named_shutdown, "named-shutdown"),
+        (args.standby_admission, "standby-admission"),
+    ) if enabled), "owner")
     base, execute = {
         "alarm-leader": (ALARM_DEPLOYMENT, exercise_alarm),
         "named-shutdown": (NAMED_SHUTDOWN_DEPLOYMENT, exercise_named_shutdown),
+        "standby-admission": (STANDBY_DEPLOYMENT, exercise_standby_admission),
         "owner": (DEPLOYMENT, exercise),
     }[scenario]
     occupancy = args.occupancy if args.occupancy is not None else base["occupancy"]
-    if args.alarm_leader and (args.namespace, args.image_storage, args.minimum, occupancy) != (
+    namespace = args.namespace or base["namespace"]
+    if args.alarm_leader and (namespace, args.image_storage, args.minimum, occupancy) != (
             "unmanaged", "materialized", "quorum", 2):
         parser.error("--alarm-leader requires unmanaged materialized Quorum with two cells per group")
+    if args.standby_admission and namespace != "managed":
+        parser.error("--standby-admission requires a managed namespace")
+    slots = INITIAL_VOTERS + (1 if args.standby_admission else 0)
     runtime = args.runtime
     feature = GUEST_FEATURES[runtime]
     report, private = args.report.resolve(), args.private.resolve()
@@ -691,22 +781,26 @@ def main():
     require(manifest.get(driver) == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "The diagnostic is outside the image's committed source inventory")
     lab = Colima(args.colima_profile, args.colima_home)
-    binaries = preflight(lab, args.image, revision, manifest, feature=feature,
+    binaries = preflight(lab, args.image, revision, manifest, voter_slots=slots, feature=feature,
                          runtime=runtime, guest_storage_retry=True, sql_child_reply=args.named_shutdown)
     report.mkdir(mode=0o700, parents=True, exist_ok=False)
     package, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
     guest = allocate_guest_run(lab)
+    if args.standby_admission:
+        stage_image(lab, args.image, report, f"{guest}/report", binaries,
+                    feature=feature, application=package["sha256"], runtime=runtime,
+                    guest_storage_retry=True)
     ident = f"{runtime.lower()}-{scenario}-{secrets.token_hex(6)}"
     deployment = {**base, "feature": feature, "image": args.image_storage, "minimum": args.minimum,
-                  "namespace": args.namespace, "occupancy": occupancy}
-    platform = Docker(lab, args.image, guest, private / ident, args.namespace, deployment, ident,
+                  "namespace": namespace, "occupancy": occupancy}
+    platform = Docker(lab, args.image, guest, private / ident, namespace, deployment, ident,
                       package_files=package_files, runtime=runtime)
     record = {"scope": "diagnostic", "source_revision": revision, "image": args.image, "runtime": runtime,
               "binaries": binaries, "application": package, "run": ident, "configuration": deployment, "status": "failed"}
     if scenario != "owner":
         record["case"] = scenario
     try:
-        processes, _, rustfs = platform.deploy(INITIAL_VOTERS, binaries["voter"], ident)
+        processes, _, rustfs = platform.deploy(slots, binaries["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
         execute(platform, processes, record, deployment)
         record["status"] = "passed"
@@ -725,12 +819,15 @@ def main():
                         verify_alarm_journal(journal, record, cut)
                 if args.named_shutdown and record["status"] == "passed":
                     verify_named_shutdown_journal(journal, record)
+                if args.standby_admission and record["status"] == "passed":
+                    verify_standby_journal(journal, record)
             else:
-                require("kill" not in record and "joined_stop" not in record, "The voter fault journal is missing")
+                require(not {"kill", "joined_stop", "standby_admission"} & record.keys(),
+                        "The voter fault journal is missing")
             if record["status"] == "passed":
                 killed = record.get("kill", {}).get("slot")
                 require(record["voter_exits"] == {slot: 137 if slot == killed else 0
-                                                 for slot in range(INITIAL_VOTERS)},
+                                                 for slot in range(slots)},
                         "The live voters did not shut down cleanly")
         except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             record["status"] = "failed"
@@ -738,6 +835,7 @@ def main():
         record_name = {
             "alarm-leader": "guest-alarm-leader-probe.json",
             "named-shutdown": "guest-named-shutdown-probe.json",
+            "standby-admission": "guest-standby-admission-probe.json",
             "owner": "guest-lifecycle-probe.json",
         }[scenario]
         (report / record_name).write_text(json.dumps(record, indent=2) + "\n")

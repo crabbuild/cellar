@@ -14,4 +14,5 @@ mod guest_storage_archive;
 pub mod guest_storage_observe;
 pub mod managed;
 pub mod queue;
+pub mod replacement;
 pub mod unmanaged;

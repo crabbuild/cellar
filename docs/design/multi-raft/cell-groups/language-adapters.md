@@ -926,6 +926,17 @@ with the runtime and an image built with `QUALIFICATION_SQL_REPLY_LOSS=1`.
 Physical runs remain due. Canonical shutdown still needs coverage of the
 remaining declared budgets.
 
+The packaged `--standby-admission` diagnostic measures a fourth managed
+voter with the same read-only guest package as the initial voters. It starts
+that exact container, verifies the running executable and empty boot, and
+qualifies and activates the host through the fleet CLI with measured disk
+and cgroup usage. It reads back the original guest state in both groups
+and checks that all four voter processes join shutdown. Use
+`tools/multi-raft/primitive_guest_lifecycle_probe.py --standby-admission`
+with a packaged storage voter image. This diagnostic covers host admission.
+The canonical leader scenario still needs the replacement and retained
+restart cuts in the five-fault schedule.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per

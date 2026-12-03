@@ -1422,10 +1422,11 @@ class DockerContractTests(unittest.TestCase):
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
         profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2),
-                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding"))
-        for (runtime, feature), image, minimum, occupancy, probe in profiles:
+                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding"), (3, 4))
+        for (runtime, feature), image, minimum, occupancy, probe, slots in profiles:
             with (
-                self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy, probe=probe),
+                self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy,
+                             probe=probe, slots=slots),
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 deployment = {"feature": feature, "target": "sql", probe: True,
@@ -1435,7 +1436,7 @@ class DockerContractTests(unittest.TestCase):
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)
                 platform.prefix = "10.231.12"
                 platform.voters = [{"slot": slot, "container": str(slot), "identity": {"node": str(slot)}}
-                                   for slot in range(3)]
+                                   for slot in range(slots)]
                 platform.containers["rustfs"] = "storage"
                 calls = []
 
@@ -1448,23 +1449,36 @@ class DockerContractTests(unittest.TestCase):
 
                 def operator(nodes, capacity, target):
                     self.assertEqual((nodes, capacity, target), (["0", "1", "2"], platform.capacity, "sql"))
-                    self.assertEqual([voter["process"]["id"] for voter in platform.voters], nodes)
+                    self.assertEqual([voter["process"]["id"] for voter in platform.voters[:3]], nodes)
                     calls.append(("operator", None))
 
                 with (
                     patch.multiple(platform, journal=MagicMock(), network=MagicMock(),
                                    start_rustfs=MagicMock(return_value={}), configure=MagicMock(),
-                                   provision=MagicMock(), wait=wait, identity=identify),
+                                   provision=MagicMock(), wait=wait, identity=identify, observe_standby=identify),
                     patch.object(platform, "create"),
+                    patch.object(docker, "require_lab_capacity") as lab_capacity,
                     patch.object(docker, "Operator") as cli,
                 ):
                     cli.return_value.provision.side_effect = operator
-                    _, records, _ = platform.deploy(3, self.CONTAINER, "guest")
-                self.assertEqual(calls, [(phase, slot) for phase in ("boot", "identity") for slot in range(3)]
+                    _, records, _ = platform.deploy(slots, self.CONTAINER, "guest")
+                standby = [("identity", 3)] if slots == 4 else []
+                self.assertEqual(calls, standby
+                                 + [(phase, slot) for phase in ("boot", "identity") for slot in range(3)]
                                  + [("operator", None)]
                                  + [(phase, slot) for phase in ("ready", "identity") for slot in range(3)])
                 self.assertTrue(records[0]["endpoints"]["admin"].endswith(":8091"))
                 self.assertTrue(all(record["endpoints"]["observation"].endswith("/observe") for record in records))
+                if slots == 4:
+                    lab_capacity.assert_called_once_with(platform.lab, slots)
+                    self.assertEqual(records[3]["role"], "standby")
+                else:
+                    lab_capacity.assert_not_called()
+                for record in records:
+                    endpoints = record["endpoints"]
+                    self.assertEqual(endpoints["command"],
+                                     endpoints["observation"].removesuffix("/observe")
+                                     if slots == 4 else endpoints["public"])
 
     def test_coordinated_clock_action_checks_all_voters_before_replacing_offsets(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1814,6 +1828,94 @@ class DockerContractTests(unittest.TestCase):
         self.assertIn("{{.State.Running}} {{.State.ExitCode}}", stopped)
         self.assertEqual(arm, "test ! -e /guest/slot-3/start-voter.measuring && umask 077 && touch /guest/slot-3/start-voter")
         self.assertEqual(process["cgroup"], f"/system.slice/docker-{container}.scope")
+
+    def test_packaged_standby_keeps_its_image_and_measures_the_launched_daemon(self):
+        container = self.CONTAINER
+        cgroup = f"/system.slice/docker-{container}.scope"
+        disk = "/guest/guest/slot-3"
+        digest = "1" * 64
+        node = "2" * 32
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as temporary:
+                actions = []
+                package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
+                guest = MagicMock()
+                deployment = {"feature": feature, "target": "sql", "guest_storage_retry": True,
+                              "image": "materialized", "minimum": "quorum", "occupancy": 1}
+                platform = docker.Docker(guest, "image", "/guest", Path(temporary) / "private",
+                                         "managed", deployment, "guest", package_files=package, runtime=runtime)
+                platform.prefix, platform.storage_prefix = "10.231.7", "10.231.8"
+                platform.network_name, platform.storage_network = "peer", "objects"
+                platform.user, platform.bucket = "1000:1000", "isolated"
+                standby = {"slot": 3, "role": "standby", "disk": disk,
+                           "identity": {"label": "primitive-3", "node": node}}
+                platform.voters = [None, None, None, standby]
+                platform.operator = MagicMock(admin="http://operator")
+                binary_root, binaries = docker.image_binaries(feature, runtime)
+                executable = f"{binary_root}/{binaries['voter']}"
+                labels = {docker.LABEL: "guest", docker.ROLE: "voter", docker.SLOT: "3",
+                          docker.SLOT_ROLE: "standby"}
+
+                def docker_action(*args, **_options):
+                    actions.append(args)
+                    if args[0] == "inspect":
+                        template = args[-2]
+                        if template == "{{.State.Pid}}":
+                            return "123"
+                        if template == "{{.State.Running}} {{.State.ExitCode}}":
+                            return "false 0"
+                        return f"{container} exited {json.dumps(labels)}"
+                    if args[0] == "exec":
+                        path = args[-1]
+                        staged = {docker.V8_BUNDLE: "app.bundle.js",
+                                  docker.PYTHON_INVENTORY: "python-inventory.json"}
+                        return f"{coverage.sha(package[staged[path]]) if path in staged else digest}  {path}"
+                    return container
+
+                def shell(script, **_options):
+                    actions.append(script)
+                    if "/proc/123/cgroup" in script:
+                        values = [cgroup, *(f"{name} {value}" for name, value in self.LIMITS.items())]
+                        if "du --summarize" in script:
+                            values.append(f"65536\t{disk}")
+                        return "\n".join(values)
+                    if "while :; do" in script:
+                        return "200"
+                    if "http://10.231.7.13:8090/observe" in script:
+                        return json.dumps({"slot": 3, "standby": True, "node": node, "groups": []})
+                    if script.startswith("cat "):
+                        return "{}"
+                    return ""
+
+                guest.docker.side_effect = docker_action
+                guest.run.side_effect = shell
+                platform.operator.admit.side_effect = lambda index, _node, capacity: capacity(index, 7)
+                platform.create(standby)
+                standby["plan"] = platform.observe_standby(standby, digest)
+                self.assertEqual(platform.control_voter("start", 3, container),
+                                 {"process": container, "capacity": {}, "admin": "http://operator"})
+                platform.operator.admit.assert_called_once_with(3, node, platform.capacity)
+                self.assertTrue(standby["admitted"])
+
+                create = actions[0]
+                entrypoint = create.index("--entrypoint")
+                self.assertEqual(create.count("--entrypoint"), 1)
+                self.assertEqual(create[entrypoint + 1], "/bin/sh")
+                self.assertEqual(create[create.index("-c") + 3], executable)
+                self.assertIn(f"type=bind,src=/guest/guest/application,dst={docker.GUEST_MOUNTS[runtime]},readonly",
+                              create)
+                measured = actions.index(("exec", container, "sha256sum", executable))
+                stopped = actions.index(("stop", "--time", "5", container))
+                ready = next(index for index, item in enumerate(actions)
+                             if isinstance(item, str) and "while :; do" in item)
+                live = actions.index(("exec", container, "sha256sum", "/proc/1/exe"))
+                self.assertLess(measured, stopped)
+                self.assertLess(stopped, ready)
+                self.assertLess(ready, live)
+                self.assertIn("http://10.231.7.13:8090/observe", actions[ready])
+                self.assertNotIn("/cells/one", actions[ready])
+                capacity = next(item for item in actions if isinstance(item, str) and "<<'BODY'" in item)
+                self.assertEqual(json.loads(capacity.splitlines()[-2])["used_durable_bytes"], 65536)
 
     def test_storage_bridge_is_internal_and_owns_the_rustfs_endpoint(self):
         commands = []

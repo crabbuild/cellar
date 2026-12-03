@@ -3,13 +3,15 @@
 //! Authenticated physical group observation for the guest storage voter.
 #[path = "guest_alarm_observe.rs"]
 mod alarm;
+#[path = "guest_standby_observe.rs"]
+mod standby;
 
-use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
+use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, TIMEOUT};
 #[cfg(feature = "qualification-sql-reply-loss")]
 use crate::guest_sql_reply_loss as reply_loss;
 use crate::guest_storage_archive as archive;
-use crate::managed;
 use crate::{guest_named_receipt as named_receipt, guest_sql_receipt as sql_receipt};
+use crate::{managed, replacement};
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -20,6 +22,7 @@ use axum::{
 use cellar::sdk::{
     consensus::{
         CellId, FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration,
+        RuntimeError,
     },
     ExecutionDomain,
 };
@@ -99,6 +102,9 @@ impl Observer {
     }
 
     fn local_identity(&self) -> Result<NodeIdentity, StatusCode> {
+        if self.service.is_closed() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let configured = self
             .config
             .peer(self.config.slot)
@@ -174,6 +180,9 @@ struct Group {
 #[derive(Serialize)]
 struct Observation {
     slot: usize,
+    node: String,
+    process: String,
+    standby: bool,
     mode: &'static str,
     image: String,
     minimum: String,
@@ -188,13 +197,15 @@ async fn observe(
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
     let local = observer.local_identity()?;
     let managed = observer.config.mode == Mode::Managed;
+    let standby = observer.config.is_standby();
     let mut groups = Vec::new();
     for namespace in [Namespace::Probe, Namespace::Sql] {
         let history = namespace.group().map_err(unavailable)?;
-        let handle = observer
-            .service
-            .group(history)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let handle = match observer.service.group(history) {
+            Ok(handle) => handle,
+            Err(RuntimeError::NotFound) if standby => continue,
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        };
         let proof = handle
             .quorum_membership(TIMEOUT)
             .await
@@ -218,6 +229,9 @@ async fn observe(
     }
     Ok(Json(Observation {
         slot: observer.config.slot,
+        node: hex::encode(local.node.bytes()),
+        process: hex::encode(local.process.bytes()),
+        standby,
         mode: if managed { "managed" } else { "unmanaged" },
         image: observer.config.image.clone(),
         minimum: observer.config.minimum.clone(),
@@ -641,6 +655,11 @@ impl Server {
             } else {
                 router
             };
+            let router = if state.config.voters.len() == INITIAL_VOTERS + 1 {
+                router.merge(standby::routes())
+            } else {
+                router
+            };
             let router = if state.admission.is_some() {
                 router.route("/observe/guest-admission", get(observe_guest_admission))
             } else {
@@ -664,6 +683,16 @@ impl Server {
                     )
                     .await
                     .map_err(std::io::Error::other)?;
+                    let movements = replacement::router(
+                        &state.config,
+                        state.config.token().map_err(std::io::Error::other)?,
+                        &state.domain,
+                        &state.service,
+                        declarations,
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                    let operator = operator.merge(movements);
                     serve(admin_listener, operator, stopping.clone()).await
                 };
                 tokio::try_join!(serve(ingress, router, stopping.clone()), operate).map(|_| ())

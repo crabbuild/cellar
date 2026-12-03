@@ -154,12 +154,15 @@ impl Voter {
         );
         if config.mode == Mode::Managed {
             ensure!(
-                config.target == Target::Sql
-                    && config.voters.len() == INITIAL_VOTERS
-                    && config.admin.is_some() == (config.slot == 0),
-                "{backend} managed storage voter requires the RF3 storage retry deployment"
+                config.target == Target::Sql && config.admin.is_some() == (config.slot == 0),
+                "{backend} managed storage voter requires the RF3 storage deployment"
             );
         }
+        ensure!(
+            config.voters.len() == INITIAL_VOTERS
+                || (config.mode == Mode::Managed && !sql_binding && !named_binding && !alarm),
+            "only managed guest storage can configure a standby"
+        );
         Ok(Self {
             config,
             provision_directory,

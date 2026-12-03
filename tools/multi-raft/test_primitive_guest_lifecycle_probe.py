@@ -178,7 +178,8 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                     platform.secret_values.return_value = []
                     self.assertEqual(probe.main(), 1)
                 self.assertEqual(preflight.call_args.kwargs, {"runtime": runtime, "feature": feature,
-                                                             "guest_storage_retry": True, "sql_child_reply": False})
+                                                             "voter_slots": 3, "guest_storage_retry": True,
+                                                             "sql_child_reply": False})
                 manifest.assert_called_once_with(revision=revision)
                 self.assertEqual(stage.call_args.args, (*preflight.call_args.args[:2], report, revision,
                                                        preflight.call_args.args[3], runtime))
@@ -235,6 +236,126 @@ class GuestAdmissionProbeTests(unittest.TestCase):
                 report = self.report()
                 report[index] = changed
                 probe.admission_result("\n".join(report), "a" * 64, 0)
+
+
+class GuestStandbyAdmissionTests(unittest.TestCase):
+    PROCESSES = [{"id": f"{slot + 1}" * 64} for slot in range(4)]
+    RESERVED = {"node": "1a" * 16, "disk": "2b" * 16}
+    GENERATION = "3c" * 16
+    CUT = {"process": PROCESSES[3]["id"], "before_start_ms": 200, "witness_ms": 220}
+
+    def exercise(self, *, wrong_boot=False, groups_after_start=None):
+        platform = MagicMock()
+        platform.voters = [None, None, None, {"identity": self.RESERVED, "used_durable_bytes": 28_672}]
+        groups = [{"history": name + "/" + "a" * 32 + "/" + "b" * 32,
+                   "voters": [1, 2, 3], "cells": 1} for name in ("probe", "sql")]
+        boot = {key: list(bytes.fromhex(value)) for key, value in {
+            **self.RESERVED, "process": "ff" * 16 if wrong_boot else self.GENERATION,
+        }.items()}
+        platform.control_voter.return_value = {"process": self.CUT["process"], "capacity": {
+            "boot": boot, "evidence_reference": f"docker:{self.CUT['process']}", "used_durable_bytes": 28_672,
+        }}
+        view = {"slot": 3, "standby": True, "node": self.RESERVED["node"], "process": self.GENERATION,
+                "mode": "managed", "image": "materialized", "minimum": "quorum",
+                "groups": groups_after_start if groups_after_start is not None else []}
+        state = {"/cells/one": {"count": 5, "writes": 1}, "/peer-cells/one": {"count": 9, "writes": 1}}
+
+        def request(_platform, slot, path, *, method="GET", observer=False, payload=None):
+            if observer:
+                self.assertEqual((slot, path), (3, "/observe"))
+                platform.control_voter.assert_called_once_with("start", 3, self.CUT["process"])
+                return 0, 200, view
+            if method == "POST":
+                platform.control_voter.assert_not_called()
+                self.assertEqual(slot, 0)
+                self.assertEqual(payload, {"id": "standby-baseline", "delta": state[path]["count"]})
+            else:
+                platform.control_voter.assert_called_once()
+                self.assertEqual(slot, 2)
+            return 0, 200, state[path]
+
+        record = {}
+        with (
+            patch.object(probe, "request", side_effect=request) as requests,
+            patch.object(probe, "observe_profiles", return_value=groups) as profiles,
+            patch.object(probe, "vm_wall_ms", side_effect=(200, 220)),
+        ):
+            probe.exercise_standby_admission(platform, self.PROCESSES, record, probe.STANDBY_DEPLOYMENT)
+        self.assertEqual(requests.call_count, 5)
+        self.assertEqual(profiles.call_args.kwargs, {"expected": groups})
+        self.assertEqual(record["guest_state"], state)
+        self.assertEqual({key: record["standby_admission"][key] for key in self.CUT}, self.CUT)
+
+    def test_admission_preserves_public_state_and_proves_an_empty_measured_boot(self):
+        self.exercise()
+        with self.assertRaisesRegex(probe.RunnerError, "does not bind the measured empty guest boot"):
+            self.exercise(wrong_boot=True)
+        with self.assertRaisesRegex(probe.RunnerError, "is not the reserved empty standby"):
+            self.exercise(groups_after_start=[{"voters": [1, 2, 3, 4]}])
+
+    def journal(self):
+        def event(slot, action, time_ms):
+            attrs = {probe.coverage.SLOT_ROLE_LABEL: "standby" if slot == 3 else "voter"}
+            if action == "die":
+                attrs["exitCode"] = "0"
+            return {"Type": "container", "Action": action, "timeNano": time_ms * 1_000_000,
+                    "Actor": {"ID": self.PROCESSES[slot]["id"], "Attributes": attrs}}
+
+        return [event(3, "start", 100), event(3, "die", 120),
+                *(event(slot, "start", 150 + slot) for slot in range(3)),
+                event(3, "start", 205), *(event(slot, "die", 230 + slot) for slot in range(4))]
+
+    def test_docker_journal_binds_measurement_and_four_joins_to_the_admission_cut(self):
+        record = {"voters": self.PROCESSES, "standby_admission": self.CUT}
+        events = self.journal()
+        probe.verify_standby_journal("\n".join(map(json.dumps, events)).encode(), record)
+        with self.assertRaisesRegex(probe.RunnerError, "four joined exits"):
+            probe.verify_standby_journal("\n".join(map(json.dumps, events[:-1])).encode(), record)
+        early_admission = [*events[:5], {**events[5], "timeNano": 190_000_000}, *events[6:]]
+        with self.assertRaisesRegex(probe.RunnerError, "does not bracket"):
+            probe.verify_standby_journal("\n".join(map(json.dumps, early_admission)).encode(), record)
+
+    def test_cli_preflights_four_slots_and_stages_the_verified_guest_operator(self):
+        digest, revision = "a" * 64, "b" * 40
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            report, private = root / "report", root / "private"
+            args = ["probe", "--standby-admission", "--runtime", "V8", "--image", f"sha256:{digest}",
+                    "--colima-profile", "lab", "--colima-home", str(root), "--report", str(report),
+                    "--private", str(private)]
+            manifest = {"tools/multi-raft/primitive_guest_lifecycle_probe.py":
+                        probe.hashlib.sha256(Path(probe.__file__).read_bytes()).hexdigest()}
+            journal = root / "docker.jsonl"
+            journal.write_text("\n".join(map(json.dumps, self.journal())))
+            with (
+                patch("sys.argv", args), patch.object(probe, "source_revision", return_value=(revision, False)),
+                patch.object(probe, "source_manifest", return_value=manifest),
+                patch.object(probe, "Colima") as lab,
+                patch.object(probe, "preflight", return_value={"voter": digest}) as preflight,
+                patch.object(probe, "stage_verified_guest", return_value=({"sha256": digest}, {})),
+                patch.object(probe, "allocate_guest_run", return_value="/guest"),
+                patch.object(probe, "stage_image") as stage,
+                patch.object(probe, "Docker") as docker,
+                patch.object(probe, "exercise_standby_admission",
+                             side_effect=lambda _, __, record, ___: record.update(standby_admission=self.CUT)),
+            ):
+                platform = docker.return_value
+                platform.deploy.return_value = self.PROCESSES, [], {}
+                platform.stop.return_value = {slot: 0 for slot in range(4)}
+                platform.journal_path = journal
+                self.assertEqual(probe.main(), 0)
+            preflight.assert_called_once_with(lab.return_value, f"sha256:{digest}", revision, manifest,
+                                              voter_slots=4, runtime="V8", feature="javascript",
+                                              guest_storage_retry=True, sql_child_reply=False)
+            stage.assert_called_once_with(lab.return_value, f"sha256:{digest}", report, "/guest/report",
+                                          {"voter": digest}, feature="javascript", application=digest, runtime="V8",
+                                          guest_storage_retry=True)
+            self.assertEqual(docker.call_args.args[4], "managed")
+            self.assertEqual(platform.deploy.call_args.args[:2], (4, digest))
+            record = json.loads((report / "guest-standby-admission-probe.json").read_text())
+            self.assertEqual((record["scope"], record["case"], record["status"]),
+                             ("diagnostic", "standby-admission", "passed"))
+            self.assertEqual(record["voter_exits"], {str(slot): 0 for slot in range(4)})
 
 
 class GuestNamedShutdownTests(unittest.TestCase):
@@ -548,7 +669,7 @@ class GuestAlarmProbeTests(unittest.TestCase):
                 self.assertEqual(probe.main(), 1)
             storage.assert_not_called()
             preflight.assert_called_once_with(lab.return_value, f"sha256:{digest}", revision, manifest,
-                                              runtime="Node", feature="javascript",
+                                              voter_slots=3, runtime="Node", feature="javascript",
                                               guest_storage_retry=True, sql_child_reply=False)
             configuration = {**probe.ALARM_DEPLOYMENT, "feature": "javascript"}
             self.assertEqual(docker.call_args.args[4:6], ("unmanaged", configuration))

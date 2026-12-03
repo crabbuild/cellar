@@ -17,7 +17,6 @@ mod container_outbound;
 mod container_port;
 mod ingress;
 mod kv;
-mod replacement;
 mod replacement_diagnostic;
 mod sql;
 
@@ -26,7 +25,7 @@ use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
 };
-use cellar_primitive_coverage::{configuration, managed, queue, unmanaged};
+use cellar_primitive_coverage::{configuration, managed, queue, replacement, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
