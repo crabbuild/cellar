@@ -15,7 +15,10 @@ use super::{calls::Delivery, *};
 use crate::raft::{
     budget::Permit,
     catalog::CatalogError,
-    cell_groups::{PreparedCellGroupTransferChild, PreparedGroupManifest, RangeDirectory},
+    cell_groups::{
+        checkpoint::UnmanagedRepairSeed, PreparedCellGroupTransferChild, PreparedGroupManifest,
+        RangeDirectory,
+    },
 };
 use cellar_logic::cell_group::GroupRoute;
 use tokio::sync::oneshot;
@@ -135,6 +138,7 @@ pub(super) struct Request {
 enum Authority {
     Initial,
     Managed(Box<ManagedAuthority>),
+    UnmanagedLearner(Box<learner::UnmanagedAdmission>),
 }
 
 #[derive(Clone)]
@@ -147,8 +151,34 @@ struct ManagedAuthority {
 impl Authority {
     fn managed(&self) -> Option<&ManagedAuthority> {
         match self {
-            Self::Initial => None,
+            Self::Initial | Self::UnmanagedLearner(_) => None,
             Self::Managed(authority) => Some(authority),
+        }
+    }
+
+    fn learner(&self) -> Option<(learner::Selection<'_>, u64)> {
+        match self {
+            Self::Initial => None,
+            Self::Managed(authority) => authority.learner.as_ref().map(|admission| {
+                (
+                    learner::Selection::Managed {
+                        host: &authority.host,
+                        admission,
+                    },
+                    authority.deadline,
+                )
+            }),
+            Self::UnmanagedLearner(admission) => {
+                Some((learner::Selection::Unmanaged(admission), admission.deadline))
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Initial => None,
+            Self::Managed(authority) => Some(authority.deadline),
+            Self::UnmanagedLearner(admission) => Some(admission.deadline),
         }
     }
 
@@ -159,11 +189,15 @@ impl Authority {
                 a.host.same_boot_owner(&b.host)
                     && learner::same_admission(a.learner.as_ref(), b.learner.as_ref())
             }
+            (Self::UnmanagedLearner(a), Self::UnmanagedLearner(b)) => a.seed == b.seed,
             _ => false,
         }
     }
 
     fn check_live(&self, runtime: &CellGroupRuntime) -> Result<(), CellGroupControllerError> {
+        if let Self::UnmanagedLearner(admission) = self {
+            return admission.check_live(runtime.log());
+        }
         if let Some(ManagedAuthority { host, deadline, .. }) = self.managed() {
             let now = runtime
                 .log()
@@ -306,6 +340,22 @@ impl CellGroupController {
         )
     }
 
+    pub(crate) fn provision_unmanaged_learner(
+        &self,
+        directory: RangeDirectory,
+        route: GroupRoute,
+        seed: UnmanagedRepairSeed,
+        activation: crate::application::consensus::LearnerActivation,
+        deadline: u64,
+    ) -> Result<CellGroupProvisionCall, CellGroupControllerError> {
+        let admission = learner::UnmanagedAdmission::new(seed, activation, deadline)?;
+        self.provision_authorized(
+            directory,
+            route,
+            Authority::UnmanagedLearner(Box::new(admission)),
+        )
+    }
+
     fn provision_authorized(
         &self,
         directory: RangeDirectory,
@@ -330,10 +380,9 @@ impl CellGroupController {
             .acquire(WAITER_BYTES)
             .ok_or(RuntimeError::Overloaded)?;
         let (reply, receiver) = oneshot::channel();
-        let deadline = match &authority {
-            Authority::Initial => None,
-            Authority::Managed(authority) => Some((shared.domain.clone(), authority.deadline)),
-        };
+        let deadline = authority
+            .deadline()
+            .map(|deadline| (shared.domain.clone(), deadline));
         shared
             .requests
             .try_send(requests::Request::Provision(Box::new(Request {

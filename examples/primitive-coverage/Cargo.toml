@@ -16,15 +16,26 @@ path = "lib.rs"
 name = "cellar-primitive-coverage"
 path = "main.rs"
 
+[[bin]]
+name = "cellar-primitive-port-controller"
+path = "port_controller.rs"
+required-features = ["port-controller"]
+
+[features]
+port-controller = ["dep:rand", "dep:rcgen"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
 cellar.workspace = true
 cellar-admin.workspace = true
 cellar-axum.workspace = true
+cellar-container.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 object_store = { workspace = true, features = ["aws"] }
+rand = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

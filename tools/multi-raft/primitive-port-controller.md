@@ -1,0 +1,86 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Independent Docker port controller
+
+The external port diagnostic keeps the controller, Docker Engine socket and
+both journals outside the RF3 voters. Build the controller and voters from the
+same committed source. Keep their immutable image IDs and the controller image's
+embedded `/usr/local/bin/port-controller-source.sha256` with the run evidence.
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker --context "$lab_context" build \
+  --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive-port-controller.Dockerfile \
+  -t "cellar-port-controller:$revision" -
+controller_image=$(docker --context "$lab_context" image inspect \
+  --format '{{.Id}}' "cellar-port-controller:$revision")
+```
+
+Run the controller from the owned Linux guest on an address reserved for it
+on the execution bridge. Give it an owner-only directory containing
+`controller.json`. The example address is a placeholder for that reserved
+address. Supply the immutable local BusyBox scaffold image ID and a unique
+128-bit hex owner ID for the run.
+
+```json
+{
+  "format": 1,
+  "listen": "10.231.1.3:7801",
+  "socket": "/var/run/docker.sock",
+  "image": "sha256:<pinned-scaffold-image-id>",
+  "owner": "<32-hex-digit-run-owner>",
+  "state_dir": "/data/state"
+}
+```
+
+```sh
+controller=$(docker run --detach \
+  --network "name=$execution_bridge,ip=$controller_address" \
+  --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c '%g' /var/run/docker.sock)" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+  --mount "type=bind,src=$controller_directory,dst=/data" \
+  "$controller_image" /data/controller.json)
+```
+
+The controller creates a fresh state directory and binds its mutually
+authenticated listener. It then publishes `state/clients/slot-{0,1,2}.json`
+as one directory. Each manifest has a distinct client key and the same
+controller identity. Copy the matching manifest into each voter's private
+slot directory with mode 0600. Point that slot's `container_controller` field
+at the manifest before provisioning and starting the voter. The voter needs
+access to the execution bridge and its client manifest. Keep the Engine socket,
+controller state and other clients' keys with the controller owner.
+
+The usual SDK ingress accepts JSON strings `"start"`, `"fetch"`, and
+`"destroy"` at `POST /sdk/p0/container-port`. The fetch reports the current
+generation, Engine resource ID and cumulative server hits. The physical run
+must record the original leader and term, kill that exact voter process,
+observe the successor term on both survivors, and compare the generation,
+Engine resource, listener PID and fetch count. Destroy the fixture through the
+SDK, then send SIGTERM to the owned controller and wait for it to close the
+listener and join its provider. Retain the controller and backend journals
+outside the voter disks. Exclude client manifests from exported evidence.
+
+## One physical port diagnostic
+
+On a dedicated available lab, the standalone driver stages both images and
+starts the owned RustFS instance, controller and three unmanaged voters. The
+voter and controller images must come from the committed revision containing
+the driver.
+
+```sh
+python3 tools/multi-raft/primitive_port_probe.py \
+  --colima-profile "$lab_profile" --colima-home "$lab_home" \
+  --voter-image "$voter_image" --controller-image "$controller_image" \
+  --scaffold-image "$scaffold_image" --report "$new_report" --private "$new_private"
+```
+
+The report records the public receipts and Raft observations around exactly
+one SIGKILL. The listener PID and Linux process start time come from the
+Engine and guest process table. The Docker event journal must contain one
+SIGKILL and exit status 137 for the observed leader. The other voters and
+controller keep their original processes. A passing report is scoped to this
+materialized, Quorum diagnostic. Keep it in the diagnostic evidence directory.
