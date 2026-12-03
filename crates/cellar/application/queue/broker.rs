@@ -217,7 +217,19 @@ impl Broker {
             .map(|row| number(row, "leased_until"))
             .transpose()?;
         let sweep = if let Some(retention) = self.config.limits.retention_ms {
-            self.exec("SELECT enqueued_at AS enqueued FROM __sys_queue_messages INDEXED BY __sys_queue_messages_retained WHERE dlq_target IS NULL AND purge_on_settle=0 ORDER BY enqueued_at,seq LIMIT 1", &[])?.first().map(|row| number(row, "enqueued").map(|at| at.saturating_add(retention))).transpose()?
+            let delivery = self
+                .exec(
+                    "SELECT enqueued_at FROM __sys_queue_messages
+                     INDEXED BY __sys_queue_messages_retained
+                     WHERE dlq_target IS NULL AND purge_on_settle=0
+                     ORDER BY enqueued_at,seq LIMIT 1",
+                    &[],
+                )?
+                .first()
+                .map(|row| number(row, "enqueued_at").map(|at| at.saturating_add(retention)))
+                .transpose()?;
+            let transfer = super::transfers::retention_deadline(&self.storage, retention)?;
+            delivery.into_iter().chain(transfer).min()
         } else {
             None
         };
@@ -667,7 +679,13 @@ impl Broker {
                     let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
                     let at = clock::capture(&self.storage, now())?;
                     let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
-                    let claimed = super::transfers::claim(&self.storage, selected, at, until)?;
+                    let claimed = super::transfers::claim(
+                        &self.storage,
+                        selected,
+                        self.retention_cutoff(at),
+                        at,
+                        until,
+                    )?;
                     if claimed.is_empty() {
                         continue;
                     }

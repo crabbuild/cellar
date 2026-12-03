@@ -843,7 +843,11 @@ and repeat both RustFS startup paths within their original deadlines.
    delivery, retry or retention sweep. The retained regression observes
    expiry exactly at the deadline and refuses the same lease after reopen
    with the clock one millisecond earlier. Read-only inspection leaves the
-   floor in the selected image unchanged.
+   floor in the selected image unchanged. Each transfer claim also tests
+   retention at the newly captured Queue time. A previously selected row that
+   expired while another batch was in flight remains available for sweeping.
+   The source includes its retention deadline when scheduling maintenance,
+   even while a later retry is held by an earlier claim.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog
