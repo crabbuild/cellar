@@ -1072,6 +1072,19 @@ def replacement_standby(subjects, source_voters):
     return next(iter(standby))
 
 
+def retained_start_after_kill(entries, killed_at, cursor, subject):
+    """Match the first start of the same container after its verified death."""
+    for index in range(killed_at, len(entries)):
+        kind, action, actor, _ = entries[index]
+        if kind != "container" or actor != subject:
+            continue
+        if action in {"create", "destroy"}:
+            return None
+        if action == "start":
+            return index + 1 if index >= cursor else None
+    return None
+
+
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
@@ -1081,6 +1094,7 @@ def check_journal(entries, observation):
     require(len(executions) <= 1, "Docker journal mixes voter executions")
     network = next((f"cprim-{execution}" for execution in executions), None)
     cursor = clock_cursor = 0
+    leader_deaths = {}
     for event in observation["events"]:
         kind = event["kind"]
         if kind in CLOCK_DIRECTIONS:
@@ -1115,9 +1129,19 @@ def check_journal(entries, observation):
         for subject in (subject for subject in subjects if subject in voters):
             matched = [end for steps in alternatives
                        if (end := journal_match(entries, cursor, steps, subject, network)) is not None]
+            if kind == "retained-restart" and subject in leader_deaths:
+                # A previous leader-killed observation already proved this
+                # container's exit. Only its later start is new evidence.
+                killed_at = leader_deaths.pop(subject)
+                end = retained_start_after_kill(entries, killed_at, cursor, subject)
+                if end is not None:
+                    matched.append(end)
             require(matched,
                     f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
-            ends.append(min(matched))
+            end = min(matched)
+            if kind == "leader-killed":
+                leader_deaths[subject] = end
+            ends.append(end)
         require(ends, f"Docker journal lacks {kind} for any observed voter")
         cursor = max(ends)
 

@@ -707,12 +707,20 @@ failed baseline so each family drill can establish that it reached its fault.
    callback budget. Repeat on the constrained runner, then cut the
    broker-owned destination reply across groups and join the evidence with
    partial batch settlement after SIGKILL and lease expiry.
-   The constrained image from `9aea7d4ad` built successfully. The first run
-   refused its execution selector before deployment. Reuse that image with
-   the verified `queue-retry-mmq1` and `queue-clock-mmq1` plans.
-   Compare exact message IDs, lease generations and DLQ contents through
-   independent reads before and after receipt expiry. Include the constrained
-   clock case under the same lease and delay policy.
+   The constrained Docker/RustFS `queue-retry-mmq1` run at `9aea7d4ad`
+   passed the Queue test on SDK, Native HTTP and Axum across three groups.
+   The original verifier refused the same voter's retained restart because
+   it required a second exit after the verified kill. Rechecking the frozen
+   output and Docker journal with the corrected verifier passed all three
+   cells, with 92 records across the three ledger views. The original attempt
+   manifest has SHA-256
+   `6ad3b5f0ae73b21222697a3d92522a2632e127bb43b51a7e50971d600407035f`.
+   Pair that fault with broker-owned DLQ reply loss and compare identities,
+   generations and DLQ contents before and after receipt expiry. The
+   constrained `queue-clock-mmq1` run on the same image stopped before the
+   clock fault. A Native HTTP baseline metrics read returned
+   `Query(VersionUnavailable)` after the send batch. Reproduce that read
+   within the existing budget before drawing conclusions about clocks.
    Paused queues now keep the cleanup wake for a purged delivery whose callback
    loses ownership before settlement. The focused successor test checks that
    the row is reclaimed after the original lease expiry with the queue still
