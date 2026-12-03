@@ -51,9 +51,12 @@ JavaScript and 592 Python cells.
    capped intent confirmations across supported page sizes and auto-vacuum
    modes. Capped expiry and target entry and seal controls also pass. At
    a full 1 MiB image with 64 KiB pages, claim, settlement and confirmation
-   retained their ordinary receipts. Peak allocation for ordinary recovery
-   receipts and business results, vacant target seals and independent owner
-   loss remain due.
+   retained their ordinary receipts. Effect discovery now rotates its first
+   choice on each pass through a group so a repeated ordinary refusal cannot
+   keep due invocation or binding recovery behind the same last committed
+   operation. Five focused scan tests pass. Peak allocation for ordinary
+   recovery receipts and business results, vacant target seals and independent
+   owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

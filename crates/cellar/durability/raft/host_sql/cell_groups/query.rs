@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellImagePin, CellReadAuthority};
+use crate::raft::effects::scan::RecoveryScanPreference;
 use crate::raft::execution::binding_seal;
 use crate::storage::raft_binding_recovery as binding;
 use cellar_logic::cell_group::CellVersion;
@@ -25,7 +26,7 @@ enum Callback {
     Effects {
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
-        prefer_invocation: bool,
+        recovery_preference: RecoveryScanPreference,
         reservation: crate::raft::budget::Permit,
     },
     Receipt {
@@ -240,7 +241,7 @@ impl CellGroupSqlPool {
         authority: CellReadAuthority,
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
-        prefer_invocation: bool,
+        recovery_preference: RecoveryScanPreference,
         reservation: crate::raft::budget::Permit,
     ) -> Result<CellSqlEffectScan, ExecutionError> {
         if authority.barrier().is_none()
@@ -256,7 +257,7 @@ impl CellGroupSqlPool {
                 Callback::Effects {
                     class,
                     now,
-                    prefer_invocation,
+                    recovery_preference,
                     reservation,
                 },
             )
@@ -740,7 +741,7 @@ pub(super) fn run(
         Callback::Effects {
             class,
             now,
-            prefer_invocation,
+            recovery_preference,
             reservation,
         } => crate::raft::effects::scan::scan_connection_fair(
             database.connection(),
@@ -748,7 +749,7 @@ pub(super) fn run(
             &class,
             now,
             binding_ready,
-            prefer_invocation,
+            recovery_preference,
             reservation,
         )
         .map(Box::new)

@@ -158,7 +158,7 @@ pub(super) async fn run(
     shared: &Arc<Shared>,
     reservation: crate::raft::budget::Permit,
     cursor: &mut Option<CellId>,
-    invocation_first: &mut bool,
+    recovery_preference: &mut RecoveryScanPreference,
 ) -> Result<bool, Error> {
     open(shared)?;
     let Some(execution) = shared
@@ -173,10 +173,10 @@ pub(super) async fn run(
         return Err(Error::Invalid("effect group schema"));
     }
     let cell = execution.cell().version.history.clone();
-    // Toggle only when this group wraps its cell cursor. An invocation that
-    // updates its original receipt leaves the latest system receipt unchanged.
+    // Each pass gives one recovery lane priority regardless of what the
+    // previous pass committed. A full ordinary bank cannot mask due recovery.
     if wraps_effect_cursor(after.as_ref(), &cell) {
-        *invocation_first = !*invocation_first;
+        *recovery_preference = recovery_preference.next();
     }
     *cursor = Some(cell.cell.clone());
     // One physically retained callback already excludes another native work
@@ -261,7 +261,7 @@ pub(super) async fn run(
             authority,
             registration.class.clone(),
             wall()?,
-            *invocation_first,
+            *recovery_preference,
             reservation,
         )
         .await

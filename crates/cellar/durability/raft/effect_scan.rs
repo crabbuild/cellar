@@ -67,6 +67,39 @@ impl DueEffect {
     }
 }
 
+/// First choice for one pass through a group's due cells. Rotate across
+/// attempts, since a refused or receipt-free turn need not update the last
+/// committed private receipt.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum RecoveryScanPreference {
+    #[default]
+    PreviousOperation,
+    Invocation,
+    Binding,
+}
+
+impl RecoveryScanPreference {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::PreviousOperation => Self::Invocation,
+            Self::Invocation => Self::Binding,
+            Self::Binding => Self::PreviousOperation,
+        }
+    }
+
+    fn first_due<T>(
+        self,
+        invocation: impl FnOnce() -> Result<Option<T>>,
+        binding: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        match self {
+            Self::PreviousOperation => Ok(None),
+            Self::Invocation => invocation(),
+            Self::Binding => binding(),
+        }
+    }
+}
+
 pub(crate) struct EffectScan {
     pub next: Option<CommandId>,
     pub due: Option<DueEffect>,
@@ -79,7 +112,7 @@ fn scan_connection(
     class: &RaftClass,
     now: u64,
     previous: Option<&str>,
-    (binding_ready, prefer_invocation): (bool, bool),
+    (binding_ready, preference): (bool, RecoveryScanPreference),
     reservation: Permit,
 ) -> Result<EffectScan> {
     let delivery = || -> Result<Option<DueEffect>> {
@@ -157,11 +190,7 @@ fn scan_connection(
     let previous_binding = previous.is_some_and(|operation| {
         crate::storage::raft_binding_recovery::uses_reserved_receipt(operation)
     });
-    let mut due = if prefer_invocation {
-        invocation()?
-    } else {
-        None
-    };
+    let mut due = preference.first_due(&invocation, &binding)?;
     if due.is_none() {
         let other = if previous.is_some_and(|operation| {
             operation.starts_with("__sys_raft_alarm_")
@@ -171,13 +200,18 @@ fn scan_connection(
         } else {
             alarm()?.or(delivery()?)
         };
-        due = if previous_binding {
-            other.or(binding()?)
+        let due_binding = if preference == RecoveryScanPreference::Binding {
+            None
         } else {
-            binding()?.or(other)
+            binding()?
+        };
+        due = if previous_binding {
+            other.or(due_binding)
+        } else {
+            due_binding.or(other)
         };
     }
-    if due.is_none() && !prefer_invocation {
+    if due.is_none() && preference != RecoveryScanPreference::Invocation {
         due = invocation()?;
     }
     let next = if matches!(&due, Some(DueEffect::Invocation(_))) {
@@ -245,7 +279,7 @@ pub(crate) fn scan_connection_fair(
     class: &RaftClass,
     now: u64,
     binding_ready: bool,
-    prefer_invocation: bool,
+    preference: RecoveryScanPreference,
     reservation: Permit,
 ) -> Result<EffectScan> {
     let client = super::system_client(scope)?;
@@ -259,7 +293,7 @@ pub(crate) fn scan_connection_fair(
         class,
         now,
         previous.as_deref(),
-        (binding_ready, prefer_invocation),
+        (binding_ready, preference),
         reservation,
     )
 }
