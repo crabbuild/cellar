@@ -634,9 +634,11 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
    ordinary DLQ transfer and recorded a definite `Routing(InvalidRequest)`
    before the source drained or the planned fault began. That revision
-   predates the child route timeout cap merged in #275. Rerun on merged main,
-   then cut the broker-owned destination reply across groups and join the
-   evidence with partial batch settlement after SIGKILL and lease expiry.
+   predates the child route timeout cap merged in #275. At `9aea7d4ad`, the
+   native receipt fixture passed both image modes using the production
+   callback budget. Repeat on the constrained runner, then cut the
+   broker-owned destination reply across groups and join the evidence with
+   partial batch settlement after SIGKILL and lease expiry.
    Compare exact message IDs, lease generations and DLQ contents through
    independent reads before and after receipt expiry. Include the constrained
    clock case under the same lease and delay policy.
