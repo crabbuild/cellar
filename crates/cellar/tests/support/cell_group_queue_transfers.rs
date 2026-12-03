@@ -212,7 +212,13 @@ async fn qualify_scenario(real: bool, external: bool, expiry: bool) -> Result<()
             rooted,
             store,
             external,
-            5000,
+            if expiry {
+                5000
+            } else {
+                // The production callback budget exceeds the child route's
+                // limit. Ordinary broker-to-DLQ dispatch must still settle.
+                RaftEffectOptions::default().callback_timeout_ms
+            },
             expiry.then_some(RECEIPT_RETENTION_MS),
             2,
             Durability::Quorum.into(),

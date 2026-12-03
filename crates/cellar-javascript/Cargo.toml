@@ -63,6 +63,11 @@ name = "cellar-primitive-node-storage"
 path = "../../examples/primitive-guest-storage/node_voter.rs"
 required-features = ["node"]
 
+[[example]]
+name = "cellar-primitive-v8-storage"
+path = "../../examples/primitive-guest-storage/v8_voter.rs"
+required-features = ["embed"]
+
 [[bin]]
 name = "cellar-pi-agent-example"
 path = "../../examples/pi-agent/main.rs"

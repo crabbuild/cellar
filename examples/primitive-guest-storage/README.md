@@ -88,6 +88,56 @@ used by the [primitive lab](../primitive-coverage/README.md). Run the voter's
 with its persistent data directory and public and internal listeners. All three
 voters use the same compiled inventory and a fresh, isolated catalog.
 
+### Packaged V8 voter
+
+The [V8 voter example](v8_voter.rs) serves the same unmanaged `StorageProbe`
+namespace using the embedded runtime. Build the bundle as described above and
+pin its SHA-256 when building the voter.
+
+```sh
+bundle="$PWD/examples/primitive-guest-storage/app.bundle.js"
+CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$(shasum -a 256 "$bundle" | cut -d ' ' -f 1)" \
+  cargo build --locked --config build.incremental=true -p cellar-javascript \
+  --features embed --example cellar-primitive-v8-storage
+```
+
+Use the same unmanaged configuration, `provision` command and voter startup
+as the Node example. Point `CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE` at the bundle
+on each voter, including when provisioning. The executable verifies the bytes
+against its compiled-in digest before starting V8. The physical runner still
+needs a source-linked V8 package and a driver before it can run this voter.
+
+### Packaged CPython voter
+
+The [CPython voter example](python_voter.rs) embeds the same `app.py` as the
+RF3 fixture and serves the same unmanaged namespace as the JavaScript voters.
+It requires a build-bound [CPython runtime inventory](../../tools/python/README.md).
+Use a provisioned CPython 3.14 with a shared libpython. The example has no
+wheel dependencies or extra import roots. Build once so the capture tool can
+inspect the executable's linked libraries, then rebuild with the inventory.
+
+```sh
+python=/absolute/runtime/bin/python3.14
+state=$(mktemp -d)
+example=examples/primitive-guest-storage
+env -u CELLAR_PYTHON_INVENTORY PYO3_PYTHON="$python" \
+  cargo build --locked --config build.incremental=true -p cellar-python \
+  --features embed --example cellar-primitive-python-storage --target-dir "$state/build"
+"$python" tools/python/environment.py capture --python "$python" \
+  --native-host "$state/build/debug/examples/cellar-primitive-python-storage" \
+  --source "$example/app.py" --filename app.py --descriptor "$example/python_descriptor.json" \
+  --target "$(rustc -vV | sed -n 's/^host: //p')" --output "$state/python-inventory.json"
+CELLAR_PYTHON_INVENTORY="$state/python-inventory.json" PYO3_PYTHON="$python" \
+  cargo build --locked --config build.incremental=true -p cellar-python \
+  --features embed --example cellar-primitive-python-storage --target-dir "$state/build"
+```
+
+Use the same unmanaged configuration, `provision` command and voter startup
+as the Node example. Keep the verified runtime at the captured absolute
+paths. The voter verifies its environment, embedded app and registrations
+before starting CPython, and observes the joined native shutdown outcome.
+The physical runner still needs a source-linked CPython package and a driver.
+
 ### Docker diagnostic
 
 Build the `primitive-node` image on the dedicated Colima lab from a clean

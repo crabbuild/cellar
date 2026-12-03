@@ -192,6 +192,23 @@ class CoverageTests(unittest.TestCase):
                 records.append({"symbol": symbol, "identity": f"original-{index}-{number}",
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
+            replay = coverage.sql_kv_reply_record(entry["id"], config["path"])
+            if replay and scenario in ("retry", "leader"):
+                symbol, kind = replay
+                command = f"lost-write-{index}"
+                recorded = {"outcome": kind, "result_sha256": "a" * 64,
+                            "state_sha256": "b" * 64, "error_code": None}
+                records.append({"symbol": symbol, "identity": f"{command}/{symbol}",
+                                "expected": recorded, "observed": recorded,
+                                "proof": config["minimum"] if kind == "committed" else "none",
+                                "duplicate_commits": 0})
+                ordered = [event for event in observations["events"]
+                           if event["kind"] not in ("commit-reply-lost", "same-id-reconciled")]
+                ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})
+                ordered.append({"kind": "same-id-reconciled", "subjects": [command]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                observations["events"] = ordered
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
                 clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]
@@ -250,6 +267,8 @@ class CoverageTests(unittest.TestCase):
                     event["sequence"] = sequence
             if (entry["id"], scenario, config["path"]) == ("kv-operator-revisions", "leader", "admin"):
                 revision = f"cg1:{'a' * 64}:2"
+                size = coverage.KV_OPERATOR_VALUE_BYTES
+                cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
                 records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
@@ -257,8 +276,9 @@ class CoverageTests(unittest.TestCase):
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
                 kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
-                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [revision]})
-                ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
+                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [cut]})
+                ordered.append({"kind": "kv-edit-receipt-replayed", "subjects": [cut]})
+                ordered.append({"kind": "kv-revision-recovered", "subjects": [cut]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
             if (entry["id"], scenario) == ("kv-binding", "leader"):
@@ -423,6 +443,43 @@ class CoverageTests(unittest.TestCase):
         self.mutate_artifact(run, "observations", change)
         with self.assertRaisesRegex(coverage.CoverageError, "preceding lost reply for the same identity"):
             self.verify(report)
+
+    def test_sql_kv_fault_events_cannot_borrow_an_unrelated_operation(self):
+        for entry, path in (("sql-binding", "sdk"), ("sql-binding", "native"), ("sql-binding", "axum"),
+                            ("kv-binding", "sdk"), ("kv-binding", "native"), ("kv-binding", "axum"),
+                            ("kv-stateless-identity", "native"), ("kv-stateless-identity", "axum")):
+            with self.subTest(entry=entry, path=path):
+                report = self.report()
+                run = self.edit_run(report, lambda row: row["cell"].startswith(f"{entry}/retry/")
+                                    and row["configuration"]["path"] == path)
+
+                def borrow_identity(value):
+                    for event in value["events"]:
+                        if event["kind"] in ("commit-reply-lost", "same-id-reconciled"):
+                            event["subjects"] = ["another-command"]
+
+                self.mutate_artifact(run, "observations", borrow_identity)
+                with self.assertRaisesRegex(coverage.CoverageError, "replay identity lacks"):
+                    self.verify(report)
+
+    def test_sql_kv_leader_reply_must_reconcile_after_the_retained_restart(self):
+        for entry in ("sql-binding", "kv-binding"):
+            with self.subTest(entry=entry):
+                report = self.report()
+                run = self.edit_run(report, lambda row: row["cell"].startswith(f"{entry}/leader/")
+                                    and row["configuration"]["path"] == "axum")
+
+                def recover_too_early(value):
+                    events = value["events"]
+                    early = next(event for event in events if event["kind"] == "same-id-reconciled")
+                    events.remove(early)
+                    events.insert(1, early)
+                    for sequence, event in enumerate(events, 1):
+                        event["sequence"] = sequence
+
+                self.mutate_artifact(run, "observations", recover_too_early)
+                with self.assertRaisesRegex(coverage.CoverageError, "scheduled faults"):
+                    self.verify(report)
 
     def test_report_and_binary_provenance_are_checked(self):
         report = self.report()
@@ -1158,21 +1215,36 @@ class RunCheckTests(unittest.TestCase):
 
     def test_kv_operator_replacement_requires_its_original_revision(self):
         revision = f"cg1:{'a' * 64}:2"
+        size = coverage.KV_OPERATOR_VALUE_BYTES
+        payload = f"{size}/{coverage.sha(b'v' * size)}"
+        cut = f"{revision}/{payload}"
         record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
-            ("kv-edit-reply-lost", [revision]), ("leader-killed", ["old"]),
-            ("retained-restart", ["joined"]), ("kv-revision-recovered", [revision]))]
+            ("kv-edit-reply-lost", [cut]), ("leader-killed", ["old"]),
+            ("retained-restart", ["joined"]), ("kv-edit-receipt-replayed", [cut]),
+            ("kv-revision-recovered", [cut]))]
 
         def check():
             coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
                                                    {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
 
         check()
-        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3"]
+        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
         with self.assertRaisesRegex(coverage.CoverageError, "original qualified revision"):
             check()
-        events[-1]["subjects"] = [revision]
+        events[-1]["subjects"] = [f"{revision}/{size}/{'0' * 64}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "expected external value bytes"):
+            check()
+        events[0]["subjects"] = events[-1]["subjects"]
+        with self.assertRaisesRegex(coverage.CoverageError, "expected external value bytes"):
+            check()
+        events[0]["subjects"] = [cut]
+        events[-1]["subjects"] = [cut]
+        events[-2]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "original receipt"):
+            check()
+        events[-2]["subjects"] = [cut]
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()

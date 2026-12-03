@@ -89,28 +89,32 @@ pub(super) async fn stage_operator(
     mut body: Value,
     deadline: u64,
 ) -> Result<Value> {
+    if let Some(bytes) = take_operator_value(&mut body) {
+        let reference =
+            raft_wire::publish_admin_bytes(owner, scope, name, bytes.into(), deadline).await?;
+        body["externalValue"] = json!(reference);
+    }
+    Ok(body)
+}
+
+pub(super) fn take_operator_value(body: &mut Value) -> Option<Vec<u8>> {
     if !matches!(body["op"].as_str(), Some("put-base64" | "edit")) {
-        return Ok(body);
+        return None;
     }
-    let Some(encoded) = body["value"].as_str() else {
-        return Ok(body);
-    };
+    let encoded = body["value"].as_str()?;
     if encoded.len() <= policy::MAX_INLINE_VALUE_BYTES {
-        return Ok(body);
+        return None;
     }
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-        return Ok(body);
-    };
-    if bytes.len() <= policy::MAX_INLINE_VALUE_BYTES || bytes.len() > policy::MAX_VALUE_BYTES {
-        return Ok(body);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    if !(policy::MAX_INLINE_VALUE_BYTES + 1..=policy::MAX_VALUE_BYTES).contains(&bytes.len()) {
+        return None;
     }
     // Discard the base64 allocation before publication. Only the compact
     // descriptor enters StructuredValue and the native RPC codec below.
     body["value"] = Value::Null;
-    let reference =
-        raft_wire::publish_admin_bytes(owner, scope, name, bytes.into(), deadline).await?;
-    body["externalValue"] = json!(reference);
-    Ok(body)
+    Some(bytes)
 }
 
 pub(super) async fn expand_operator(

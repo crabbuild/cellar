@@ -566,6 +566,7 @@ cat offset-ms
             self.clock_events.append({
                 "Type": "runner-clock", "Action": "offset",
                 "Actor": {"ID": process, "Attributes": {"before": str(before), "after": str(offset)}},
+                "timeNano": time.time_ns(),
             })
             return {"process": process, "offset_ms": offset}
         require(offset_ms is None, "Only a clock action can set an offset")

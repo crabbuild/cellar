@@ -384,7 +384,7 @@ impl StoredReceipt {
         }
     }
 
-    pub(in crate::raft) fn interruption(&self) -> Option<CommandFailure> {
+    pub(crate) fn interruption(&self) -> Option<CommandFailure> {
         match self.rpc {
             RpcReceiptState::Interrupted { step } => Some(CommandFailure::Interrupted {
                 command: self.id,

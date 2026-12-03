@@ -19,6 +19,7 @@ const SERVICES: [&str; 4] = [
 ];
 const CRON: &str = "* * * * *";
 const QUEUE: &str = "guest-jobs";
+const DEAD_LETTER_QUEUE: &str = "guest-jobs-dead";
 
 pub fn enable_tracing() -> Result<()> {
     static TRACE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
@@ -54,13 +55,18 @@ fn configure(deployment: &mut cellar::fleet::LoadedDeployment) {
     options
         .kv_bindings
         .push(("CACHE".into(), "guest-cache".into()));
-    options
-        .queue_bindings
-        .push(cellar::engine_api::QueueBinding {
+    options.queue_bindings.extend([
+        cellar::engine_api::QueueBinding {
             environment: "JOBS".into(),
             queue: QUEUE.into(),
             delivery_delay: 0,
-        });
+        },
+        cellar::engine_api::QueueBinding {
+            environment: "JOBS_DLQ".into(),
+            queue: DEAD_LETTER_QUEUE.into(),
+            delivery_delay: 0,
+        },
+    ]);
     options
         .queue_consumers
         .push(cellar::protocol::QueueConsumerConfig {
@@ -68,7 +74,7 @@ fn configure(deployment: &mut cellar::fleet::LoadedDeployment) {
             max_batch_size: 1,
             max_batch_timeout: 0,
             max_retries: 2,
-            dead_letter_queue: None,
+            dead_letter_queue: Some(DEAD_LETTER_QUEUE.into()),
             max_concurrency: Some(1),
             retry_delay: None,
         });
@@ -95,11 +101,16 @@ async fn send(
     serde_json::from_str(&body).with_context(|| format!("{path}: {body}"))
 }
 
-async fn inspect_queue(client: &reqwest::Client, cluster: &Cluster, voter: usize) -> Result<Value> {
+async fn inspect_queue(
+    client: &reqwest::Client,
+    cluster: &Cluster,
+    voter: usize,
+    queue: &str,
+) -> Result<Value> {
     let info = cluster.nodes[voter].info();
     let path = format!(
-        "/runtime/{}?name={QUEUE}",
-        cellar::engine_api::queue_cell_scope(QUEUE)
+        "/runtime/{}?name={queue}",
+        cellar::engine_api::queue_cell_scope(queue)
     );
     let body = serde_json::to_vec(&json!({"op": "peek", "limit": 4}))?;
     let auth = cellar::peer_auth::PeerAuth::new([31; 32], "shared-bindings-diagnostics")?;
@@ -112,7 +123,7 @@ async fn inspect_queue(client: &reqwest::Client, cluster: &Cluster, voter: usize
         .await?;
     let status = response.status();
     let body = response.text().await?;
-    ensure!(status.is_success(), "Queue peek: {status}: {body}");
+    ensure!(status.is_success(), "Queue {queue} peek: {status}: {body}");
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -137,24 +148,45 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
     );
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let observer = (voter + 1) % cluster.urls.len();
+    let state_path = format!("/state/{key}");
     loop {
-        let state = send(
-            client,
-            cluster,
-            observer,
-            reqwest::Method::GET,
-            &format!("/state/{key}"),
-        )
-        .await?;
+        let state = send(client, cluster, observer, reqwest::Method::GET, &state_path).await?;
         ensure!(
             state["writes"] == 1 && state["kv"] == json!({"value": key}),
             "binding state: {state}"
         );
         if state["delivered"] == 1 {
-            return Ok(());
+            // The SQL insert commits before the guest asks the broker to ack.
+            // Peek includes active leases, so a retained row still owns a retry.
+            let queue = inspect_queue(client, cluster, observer, QUEUE).await?;
+            let queued = queue["result"]["messages"]
+                .as_array()
+                .context("missing Queue peek messages")?;
+            if queued.is_empty() {
+                let dead = inspect_queue(client, cluster, observer, DEAD_LETTER_QUEUE).await?;
+                ensure!(
+                    dead["result"]["messages"] == json!([]),
+                    "Queue transferred the delivery to its dead-letter queue: {dead}"
+                );
+                // Read SQL again after the Queue row is gone. A retry could
+                // have inserted another row after the earlier state read.
+                let settled =
+                    send(client, cluster, observer, reqwest::Method::GET, &state_path).await?;
+                ensure!(
+                    settled == state,
+                    "binding state after Queue drainage: {settled}"
+                );
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Queue settlement exceeded the original observation deadline"
+                );
+                return Ok(());
+            }
         }
-        if state["delivered"] != 0 || tokio::time::Instant::now() >= deadline {
-            let queue = inspect_queue(client, cluster, observer).await;
+        if !matches!(state["delivered"].as_u64(), Some(0 | 1))
+            || tokio::time::Instant::now() >= deadline
+        {
+            let queue = inspect_queue(client, cluster, observer, QUEUE).await;
             anyhow::bail!("queue delivery did not settle once: {state}; broker peek: {queue:?}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -225,6 +257,26 @@ pub async fn run(
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
+    run_scenario(application, image, minimum, store, false).await
+}
+
+/// Isolate the existing first delivery oracle from leader transfer and cron.
+#[allow(dead_code)] // The CPython full fixture also includes this module.
+pub async fn run_first_queue_round(
+    application: Arc<dyn Application>,
+    image: RaftImageStorage,
+    minimum: Durability,
+) -> Result<()> {
+    run_scenario(application, image, minimum, None, true).await
+}
+
+async fn run_scenario(
+    application: Arc<dyn Application>,
+    image: RaftImageStorage,
+    minimum: Durability,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
+    first_queue_round: bool,
+) -> Result<()> {
     let cluster = shared_cluster::start_with_bindings(
         application,
         Deployment {
@@ -255,6 +307,9 @@ pub async fn run(
             "before",
         )
         .await?;
+        if first_queue_round {
+            return Ok(());
+        }
         let successor = cluster.move_leader().await?;
         round(&client, &cluster, leader, "after").await?;
         let retained = send(

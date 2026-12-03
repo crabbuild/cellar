@@ -54,6 +54,7 @@ serde_json.workspace = true
 axum.workspace = true
 cellar-axum.workspace = true
 cellar-container.workspace = true
+cellar-primitive-coverage.workspace = true
 tar.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -94,6 +95,11 @@ required-features = ["embed"]
 [[example]]
 name = "python-offered-load"
 path = "../../tools/python/offered_load.rs"
+
+[[example]]
+name = "cellar-primitive-python-storage"
+path = "../../examples/primitive-guest-storage/python_voter.rs"
+required-features = ["embed"]
 
 [[test]]
 name = "bridge"

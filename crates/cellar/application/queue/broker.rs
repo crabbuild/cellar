@@ -201,7 +201,18 @@ impl Broker {
             None
         };
         let lease = if paused {
-            None
+            // Pausing stops delivery. A purge still owns its leased rows
+            // until settlement or expiry, including after owner loss.
+            self.exec(
+                "SELECT leased_until FROM __sys_queue_messages
+                 INDEXED BY __sys_queue_messages_purge_due
+                 WHERE purge_on_settle=1 AND lease_id IS NOT NULL AND leased_until IS NOT NULL
+                 ORDER BY leased_until,seq LIMIT 1",
+                &[],
+            )?
+            .first()
+            .map(|row| number(row, "leased_until"))
+            .transpose()?
         } else {
             self.exec("SELECT leased_until FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease WHERE lease_id IS NOT NULL ORDER BY leased_until LIMIT 1",&[])?.first().map(|row|number(row,"leased_until")).transpose()?
         };
@@ -366,7 +377,43 @@ impl Broker {
         self.open()?;
         let cutoff = self.retention_cutoff(at);
         let limit = self.config.limits.sweep_batch_rows;
-        let messages=self.storage.transaction_sync(|_| {let rows=self.exec("SELECT seq,lease_id,leased_until FROM __sys_queue_messages WHERE enqueued_at<=? AND (purge_on_settle=0 OR lease_id IS NULL OR leased_until<=?) ORDER BY enqueued_at,seq LIMIT ?",&[cutoff.into(),at.into(),(limit as i64).into()])?;for row in &rows {let seq=number(row,"seq")?;if optional_text(row,"lease_id")?.is_some() && optional_number(row,"leased_until")?.is_some_and(|until|until>at) {self.exec("UPDATE __sys_queue_messages SET purge_on_settle=1 WHERE seq=?",&[seq.into()])?;}else{self.exec("DELETE FROM __sys_queue_messages WHERE seq=?",&[seq.into()])?;}}Ok(rows.len())})?;
+        let messages = self.storage.transaction_sync(|_| {
+            let purged = self.exec(
+                "DELETE FROM __sys_queue_messages WHERE seq IN (
+                   SELECT seq FROM __sys_queue_messages INDEXED BY __sys_queue_messages_purge_due
+                   WHERE purge_on_settle=1 AND lease_id IS NOT NULL AND leased_until<=?
+                   ORDER BY leased_until,seq LIMIT ?
+                 ) RETURNING seq",
+                &[at.into(), i64::try_from(limit)?.into()],
+            )?;
+            let remaining = limit - purged.len();
+            if remaining == 0 {
+                return Ok(purged.len());
+            }
+            let rows = self.exec(
+                "SELECT seq,lease_id,leased_until FROM __sys_queue_messages
+                 WHERE enqueued_at<=? AND (purge_on_settle=0 OR lease_id IS NULL OR leased_until<=?)
+                 ORDER BY enqueued_at,seq LIMIT ?",
+                &[cutoff.into(), at.into(), i64::try_from(remaining)?.into()],
+            )?;
+            for row in &rows {
+                let seq = number(row, "seq")?;
+                if optional_text(row, "lease_id")?.is_some()
+                    && optional_number(row, "leased_until")?.is_some_and(|until| until > at)
+                {
+                    self.exec(
+                        "UPDATE __sys_queue_messages SET purge_on_settle=1 WHERE seq=?",
+                        &[seq.into()],
+                    )?;
+                } else {
+                    self.exec(
+                        "DELETE FROM __sys_queue_messages WHERE seq=?",
+                        &[seq.into()],
+                    )?;
+                }
+            }
+            Ok(purged.len() + rows.len())
+        })?;
         let remaining = limit - messages;
         if remaining == 0 {
             return Ok(messages);

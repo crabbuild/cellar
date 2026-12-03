@@ -138,6 +138,12 @@ Activation pins both generation and shared-cell factory
 bindings after proof. Superseded activation completions cannot reopen or cancel a
 newer source latch; an already pinned generation cannot adopt a recreated ID.
 
+The compiled definitions also contribute to the reserved broker and catalog
+initializer digests. Replacing a retired resource's ID changes that namespace
+contract at startup. Same-name recreation over a retained catalog still needs a
+compatible provisioning transition that keeps its retired-resource receipts and
+preserves the previous generation's pin.
+
 Embedded shared-event nodes return a control-capable handle with public ingress
 closed. After installing Raft and provisioning the declared stream/catalog groups,
 the owner calls `Node::activate_event_resources`. The daemon activates after its
@@ -153,6 +159,15 @@ retirement and operators. Long polling releases the writer between proven roots.
 Test interruption, leader replacement, retention, clocks, movement/wake, archive
 outage and fenced fresh-incarnation recovery with original event/receipt IDs.
 External effects still require receiver idempotency or reconciliation.
+
+The expanded retention drill checks that coordinated retirement refuses while a
+required subscription is behind, then retires the whole resource with explicit
+data-loss acknowledgment. It carries cleanup through broker leadership transfer
+and replays the exact terminal receipt through a replacement catalog leader.
+The retired resource refuses its prior cursor, acknowledgment and a new
+configuration revision for its closed ID. The earlier
+subscription recreation checks still run in the same fixture. The expanded
+native and RustFS results are pending.
 
 The [remaining priorities](remaining-work.md#primitive-delivery-priority) retain
 all primitive and CG-13/15/16 gates. This source checkpoint accepts no complete

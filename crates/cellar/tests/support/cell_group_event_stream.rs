@@ -285,7 +285,8 @@ impl Cell for Caller {
                             match delivery.code {
                                 events::ErrorCode::LeaseExpired
                                 | events::ErrorCode::StaleReceipt
-                                | events::ErrorCode::SubscriptionReset => {
+                                | events::ErrorCode::SubscriptionReset
+                                | events::ErrorCode::DestinationDeleted => {
                                     json!(delivery.code.as_str())
                                 }
                                 _ => return Err(error),
@@ -331,7 +332,48 @@ impl Cell for Caller {
                     let operation = args["operation"]
                         .as_str()
                         .context("configuration operation")?;
-                    json!(self.0.configure(&context, &definition, operation).await?)
+                    match self.0.configure(&context, &definition, operation).await {
+                        Ok(status) => json!(status),
+                        Err(error)
+                            if error.downcast_ref::<events::DeliveryError>().is_some_and(
+                                |failure| failure.code == events::ErrorCode::DestinationDeleted,
+                            ) =>
+                        {
+                            json!({"error":"DestinationDeleted"})
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                "Retire" | "RetirementStatus" => {
+                    let status = if method == "Retire" {
+                        self.0
+                            .retire(&context, &serde_json::from_value(args)?)
+                            .await
+                    } else {
+                        self.0
+                            .retirement_status(
+                                &context,
+                                args.as_str().context("retirement operation")?,
+                            )
+                            .await
+                    };
+                    match status {
+                        Ok(status) => serde_json::to_value(status)?,
+                        Err(error) => {
+                            let Some(delivery) = error.downcast_ref::<events::DeliveryError>()
+                            else {
+                                return Err(error);
+                            };
+                            match delivery.code {
+                                events::ErrorCode::PendingDelivery
+                                | events::ErrorCode::OperationUnknown
+                                | events::ErrorCode::ConfigConflict => {
+                                    json!({"error":delivery.code.as_str()})
+                                }
+                                _ => return Err(error),
+                            }
+                        }
+                    }
                 }
                 "Configuration" => json!(self.0.configuration_status(&context).await?),
                 "Seal" => {
@@ -425,7 +467,9 @@ fn application_for_selector(
     if retained_definition.is_some() {
         class = class
             .json_cell_rpc("RetentionPage", [231; 32])?
-            .json_cell_rpc("RetentionConfigure", [232; 32])?;
+            .json_cell_rpc("RetentionConfigure", [232; 32])?
+            .json_cell_rpc("Retire", [236; 32])?
+            .json_cell_rpc("RetirementStatus", [237; 32])?;
     }
     if cut.is_some() {
         class = class
@@ -505,6 +549,27 @@ async fn call(
         .0)
 }
 
+async fn seal_source(
+    cluster: &ManagedCluster,
+    history: &CellHistory,
+    sequence: &mut std::collections::BTreeMap<String, u64>,
+    operation: &str,
+) -> Result<()> {
+    call(cluster, history, sequence, "Seal", json!(operation)).await?;
+    cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let observed = call(cluster, history, sequence, "Inspect", json!(null)).await?;
+            let state: serde_json::Value = serde_json::from_slice(&observed.result)?;
+            if state["lanes"][0]["seal_state"] == "accepted" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("terminal seal delivery deadline")?
+}
+
 async fn call_options(
     cluster: &ManagedCluster,
     history: &CellHistory,
@@ -514,7 +579,13 @@ async fn call_options(
 ) -> Result<(CommandReceipt, CommandOptions)> {
     let readonly = matches!(
         method,
-        "Configuration" | "Read" | "RetentionPage" | "Inspect" | "Effects" | "Status"
+        "Configuration"
+            | "Read"
+            | "RetentionPage"
+            | "Inspect"
+            | "Effects"
+            | "Status"
+            | "RetirementStatus"
     );
     let consumer = method == "Consume"
         && input["ack"].as_bool() == Some(false)
@@ -1209,27 +1280,13 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                 })
                 .await
                 .context("outbox settlement deadline")??;
-                call(
+                seal_source(
                     &cluster,
                     &source,
                     &mut sequence,
-                    "Seal",
-                    json!("03030303030303030303030303030303"),
+                    "03030303030303030303030303030303",
                 )
                 .await?;
-                cellar::asyncrt::timeout(Duration::from_secs(20), async {
-                    loop {
-                        let observed =
-                            call(&cluster, &source, &mut sequence, "Inspect", json!(null)).await?;
-                        let observed: serde_json::Value = serde_json::from_slice(&observed.result)?;
-                        if observed["lanes"][0]["seal_state"] == "accepted" {
-                            return Ok::<_, anyhow::Error>(());
-                        }
-                        cellar::asyncrt::sleep(Duration::from_millis(100)).await;
-                    }
-                })
-                .await
-                .context("terminal seal delivery deadline")??;
                 let survivor = cluster.hosts[0].cell(sink)?;
                 for node in cluster.nodes.split_off(1) {
                     node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;

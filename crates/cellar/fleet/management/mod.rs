@@ -15,7 +15,7 @@ pub use events::{EventStreamAction, OutboxAction};
 pub use filesystem::{FilesystemQuotas, FilesystemState, FilesystemUsage};
 mod inventory;
 mod kv;
-pub use kv::{EditExpiration, KvEdit, RevisionCondition};
+pub use kv::{EditExpiration, EditIdentity, KvEdit, RevisionCondition};
 mod nodes;
 mod operations;
 mod raft;

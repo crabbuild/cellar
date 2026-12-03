@@ -40,6 +40,7 @@ FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron"
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
 CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
 CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
+KV_OPERATOR_VALUE_BYTES = 1024 * 1024 + 1
 FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
 AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
         "minimum": ["quorum", "s3"], "occupancy": [1, 2]}
@@ -657,6 +658,40 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
 
 
+def sql_kv_reply_record(entry, path):
+    """Return the public operation which witnesses the replay for this cell."""
+    if entry == "sql-binding":
+        return "cellar::sdk::sql::Database::batch", "committed"
+    if entry == "kv-stateless-identity":
+        return "cellar::sdk::kv::Namespace::put_text_with_identity", "committed"
+    if entry == "kv-binding":
+        # HTTP binding cells check the signed put in the driver, then record
+        # its public readback. The SDK path retains the outer command receipt.
+        if path == "sdk":
+            return "cellar::sdk::kv::Namespace::put_text", "committed"
+        return "cellar::sdk::kv::Namespace::get", "observed"
+    return None
+
+
+def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
+    operation = sql_kv_reply_record(entry["id"], config["path"])
+    if operation is None or scenario not in ("retry", "leader"):
+        return
+    symbol, outcome = operation
+    expected = ["commit-reply-lost", "same-id-reconciled"]
+    if scenario == "leader":
+        expected[1:1] = LEADER_FAULT_ORDER
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected,
+            "SQL/KV reply loss must precede recovery of the original operation after the scheduled faults")
+    identity = events[0]["subjects"]
+    require(len(identity) == 1 and events[-1]["subjects"] == identity,
+            "SQL/KV replay must name one original operation")
+    require(any(row["symbol"] == symbol and row["identity"] == f"{identity[0]}/{symbol}"
+                and row["observed"]["outcome"] == outcome for row in ledger["records"]),
+            "SQL/KV replay identity lacks its original committed write or public readback")
+
+
 def check_held_sql_child(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["path"]) != ("sql-binding", "leader", "sdk"):
         return
@@ -677,14 +712,21 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
 def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
         return
-    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart", "kv-revision-recovered"]
+    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
+                "kv-edit-receipt-replayed", "kv-revision-recovered"]
     events = [event for event in observations["events"] if event["kind"] in expected]
     require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
-    revision = events[0]["subjects"]
-    require(len(revision) == 1 and re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision[0])
-            and revision == events[-1]["subjects"],
+    cuts = [event["subjects"] for event in (events[0], events[-1])]
+    require(all(len(subjects) == 1 for subjects in cuts), "KV edit cuts must each identify one value")
+    original, recovered = (subjects[0].split("/", 1) for subjects in cuts)
+    revision = original[0]
+    require(re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision) and recovered[0] == revision,
             "KV operator replacement must recover the original qualified revision")
-    records = [row for row in ledger["records"] if row["identity"] == revision[0]]
+    expected_value = f"{KV_OPERATOR_VALUE_BYTES}/{sha(b'v' * KV_OPERATOR_VALUE_BYTES)}"
+    require(original[1:] == recovered[1:] == [expected_value],
+            "KV operator replacement must recover the expected external value bytes")
+    require(events[-2]["subjects"] == cuts[0], "KV operator replacement must replay the original receipt")
+    records = [row for row in ledger["records"] if row["identity"] == revision]
     require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
             and records[0]["expected"]["outcome"] == "committed",
             "Retained KV revision lacks a committed edit in its original ledger")
@@ -909,6 +951,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+        check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_replacement(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1080,6 +1123,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)

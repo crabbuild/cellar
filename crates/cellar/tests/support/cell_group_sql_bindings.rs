@@ -75,8 +75,11 @@ impl Cell for Caller {
                         .raw(&context, true).await?)
                 }
                 "ReadOnlyReject" => {
-                    ensure!(database.prepare_read_only("DELETE FROM data")
-                        .all(&context).await.is_err());
+                    let error = database.prepare_read_only("DELETE FROM data")
+                        .all(&context).await.err().context("read-only SQL accepted DELETE")?;
+                    if error.family != "SQL_ERROR" || error.cause() != "not authorized" {
+                        return Err(error.into());
+                    }
                     json!(true)
                 }
                 "ReadOnlyFirst" => {
