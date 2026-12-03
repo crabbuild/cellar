@@ -71,8 +71,9 @@ JavaScript and 592 Python cells.
    their independent image identities, committed source manifests and
    executable checksums. All 82 focused port and runner tests pass. The
    independent port runs are queued for the serial Docker lab.
-   The independent outbound probe configures the remote
-   controller and checks HTTP and HTTPS through the public SDK before and
+   The outbound probe has dedicated image targets for the Linux egress helper
+   and curl scaffold. The probe configures the remote controller and checks
+   HTTP and HTTPS through the public SDK before and
    after killing the installing voter. It requires rejection of the old
    rules, a fresh CA and the same running Engine application. The physical
    run remains due. The volume design specifies how old-host fencing, physical

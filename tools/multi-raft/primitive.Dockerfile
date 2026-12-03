@@ -184,6 +184,25 @@ COPY --from=port-build /out/cellar-primitive-port-controller /usr/local/bin/
 COPY --from=port-build /out/primitive-source.sha256 /usr/local/bin/port-controller-source.sha256
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-port-controller"]
 
+FROM sources AS port-egress-build
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    find Cargo.toml Cargo.lock crates vendor -type f -exec touch {} + && \
+    export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-egress --features helper --bin cellar-egress && \
+    install -Dm755 target/debug/cellar-egress /out/cellar-egress
+
+FROM native-runtime AS primitive-port-egress
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+RUN apt-get update && apt-get install -y --no-install-recommends nftables && rm -rf /var/lib/apt/lists/*
+COPY --from=port-egress-build /out/cellar-egress /opt/cellar-egress/bin/cellar-egress
+
+FROM native-runtime AS primitive-port-curl
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+
 FROM native-runtime
 ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}

@@ -114,10 +114,25 @@ successor exchanges bytes through fresh relays on the same container
 generation and listener. The server records one WebSocket handshake per
 invocation.
 
+For outbound interception, build the helper and curl scaffold from the same
+revision in the dedicated lab.
+
+```sh
+for target in primitive-port-egress primitive-port-curl; do
+  git archive "$revision" | docker --context "$lab_context" build \
+    --target "$target" --build-arg "SOURCE_REVISION=$revision" \
+    -f tools/multi-raft/primitive.Dockerfile -t "cellar-$target:$revision" -
+done
+egress_helper_image=$(docker --context "$lab_context" image inspect \
+  --format '{{.Id}}' "cellar-primitive-port-egress:$revision")
+scaffold_image=$(docker --context "$lab_context" image inspect \
+  --format '{{.Id}}' "cellar-primitive-port-curl:$revision")
+```
+
 Add `--outbound-interception --egress-helper-image "$egress_helper_image"`
-to exercise HTTP and HTTPS through the public outbound interceptor. Use the
-pinned curl application image as `--scaffold-image` for this run. It must
-provide `/bin/sleep`, `/bin/sh` and `/usr/bin/curl`. Voters receive the exact
+to the physical diagnostic and pass that curl image as `--scaffold-image`.
+The helper supplies `cellar-egress` and `nft`. The scaffold supplies
+`/bin/sleep`, `/bin/sh` and `/usr/bin/curl`. Voters receive the exact
 outbound policy in their private controller manifests. The first leader
 installs both rules and sends requests to the cohosted service, then the
 driver kills that leader. The successor must fail closed with no rule
