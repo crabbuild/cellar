@@ -15,19 +15,25 @@ JavaScript and 592 Python cells.
    and committed the target reservation, then expired before callback entry.
    The controller fixture has two ordinary slots. The parent and child
    retain both while the child asks for its exact source proof. Authenticated
-   source proofs now have a dedicated bounded controller budget. Repeat the
-   original deadline checks and exercise independent owner loss with full
-   receipt and client counts and byte pressure on RustFS.
+   source proofs have dedicated node and namespace admission. Private target
+   routing also has bounded namespace admission so a local reservation can
+   acquire its command slot while the route is retained. The retained-restart
+   fixture uses two ordinary slots at both levels. Repeat the original deadline
+   checks and exercise independent owner loss with full receipt and client
+   counts and byte pressure on RustFS.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
-   Main can begin, seed and abort unmanaged replacement. The next operator
-   path must promote the exact caught-up learner, finish joint consensus and
-   verify the stable roster after retained restart. Qualify leader loss,
-   minority refusal, bookmarks, sessions, TTL and large values.
+   Main can begin, seed and abort unmanaged replacement. The follow-up adds
+   SDK promotion and finish and a fixture that checks the stable roster and
+   bookmark readback after the promoted voter restarts on its original disk.
+   Qualify leader loss, minority refusal, bookmarks, sessions, TTL and large
+   values.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise container port replacement and owner loss. Check the provider
    volume contract against restore and retention evidence. The V8 and
-   CPython storage probes are in the runner. Forwarded Queue at extent/S3,
-   guest lifecycle and the full language schedule remain due.
+   CPython storage probes are in the runner. A focused CPython lifecycle
+   fixture checks same-cell writes after the guest parks and context revocation
+   on cancellation. Hosted execution, forwarded Queue at extent/S3 and the
+   full language schedule remain due.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.
