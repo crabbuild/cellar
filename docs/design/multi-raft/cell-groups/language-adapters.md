@@ -842,7 +842,12 @@ Raft histories through Axum.
 They verify the wide integer result through a higher-term provider, reply
 replay after a later mutation, and conflict for changed input under the
 original operation ID. The hosted Node 24.13.1 test passed in 14.782 seconds
-with the development store. The RustFS run remains due.
+with the development store. On isolated RustFS 1.0.0-rc.1, the first run
+returned `Ambiguous/unknown` from a dependent increment. The traced
+repeat returned `DeadlineExceeded/unknown` on the initial provider read
+before dependent dispatch. Both runs kept the original deadlines. The
+trace recorded archive cuts taking more than five seconds from capture
+to publication.
 
 ### Increment 5 development fixtures
 

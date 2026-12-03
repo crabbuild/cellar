@@ -38,6 +38,12 @@ fn qualify(
     real_rustfs: bool,
     dependent: Option<(RaftImageStorage, Durability)>,
 ) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/rpc/dist");
     let (class, binding, target, digest, caller_digest, ingress) = match backend {
         #[cfg(feature = "embed")]

@@ -611,8 +611,12 @@ source revisions.
    local RustFS at materialized Quorum. The
    `javascript-dependent-typed-rpc` suite selects both cases. Node/Axum
    also passed the hosted dependent RPC check at extent-backed S3 in
-   14.782 seconds with the development store. The isolated RustFS
-   extent/S3 run remains due.
+   14.782 seconds with the development store. In isolated host-native
+   RustFS, a dependent increment returned `Ambiguous/unknown`. The
+   traced rerun returned `DeadlineExceeded/unknown` on the initial
+   provider read before dependent dispatch. Group archive cuts exceeded
+   the five-second public request deadline. The extent/S3 path still
+   needs archive proof latency within that deadline.
    The `python-named-service-cancellation` suite exercises a native cell
    calling an ordinary packaged CPython provider through named
    `Context::service` and `Fetcher::fetch_with_signal` on Axum ingress.

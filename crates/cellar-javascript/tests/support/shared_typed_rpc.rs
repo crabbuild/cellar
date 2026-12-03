@@ -2,7 +2,7 @@
 
 //! Run the generated Counter caller and provider through shared public ingress.
 use super::shared_cluster::{self, Cluster, Deployment, Ingress, TIMEOUT};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{consensus::*, Application};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -219,7 +219,8 @@ pub async fn run_dependent_on(
             &original,
             json!({"value": WIDE}),
         )
-        .await?;
+        .await
+        .context("original dependent RPC write")?;
 
         let target = shared_cluster::history_at(0)?;
         let caller = shared_cluster::history_at(1)?;
@@ -244,7 +245,8 @@ pub async fn run_dependent_on(
             &next,
             count.clone(),
         )
-        .await?;
+        .await
+        .context("dependent RPC write on the successor")?;
         request(
             &client,
             &cluster,
@@ -253,7 +255,8 @@ pub async fn run_dependent_on(
             &original,
             json!({"value": WIDE}),
         )
-        .await?;
+        .await
+        .context("original dependent RPC receipt replay")?;
         request(
             &client,
             &cluster,
