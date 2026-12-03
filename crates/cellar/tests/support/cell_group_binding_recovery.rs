@@ -2,7 +2,9 @@
 
 //! Recovery settles the original parent receipt without replaying the callback.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::cell_image_history_digest;
+use cellar::application::consensus::verification::cell_groups::{
+    cell_image_history_digest, CellImageCommitment,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,11 +99,19 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
 }
 
 pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, Durability::Quorum, None, RecoveryCut::Restart).await
+    qualify_limits_on_rustfs(
+        false,
+        durability,
+        Durability::Quorum,
+        None,
+        RecoveryCut::Restart,
+    )
+    .await
 }
 
 pub(super) async fn qualify_at_full_image_on_rustfs(durability: Durability) -> Result<()> {
     qualify_limits_on_rustfs(
+        false,
         durability,
         Durability::Quorum,
         Some(128 * 1024),
@@ -112,6 +122,7 @@ pub(super) async fn qualify_at_full_image_on_rustfs(durability: Durability) -> R
 
 pub(super) async fn qualify_full_image_after_leader_stop(durability: Durability) -> Result<()> {
     qualify_limits_on_rustfs(
+        false,
         durability,
         Durability::Quorum,
         Some(128 * 1024),
@@ -120,8 +131,9 @@ pub(super) async fn qualify_full_image_after_leader_stop(durability: Durability)
     .await
 }
 
-pub(super) async fn qualify_s3_target_full_image_after_leader_stop() -> Result<()> {
+pub(super) async fn qualify_s3_target_full_image_after_leader_stop(rooted: bool) -> Result<()> {
     qualify_limits_on_rustfs(
+        rooted,
         Durability::S3,
         Durability::S3,
         Some(128 * 1024),
@@ -131,6 +143,7 @@ pub(super) async fn qualify_s3_target_full_image_after_leader_stop() -> Result<(
 }
 
 async fn qualify_limits_on_rustfs(
+    rooted: bool,
     durability: Durability,
     minimum: Durability,
     image_bytes: Option<u64>,
@@ -154,9 +167,9 @@ async fn qualify_limits_on_rustfs(
         (Durability::S3, RecoveryCut::Restart, true) => "binding-image-capacity-s3",
     };
     run_case(
-        false,
+        rooted,
         durability,
-        Arc::new(catalog_fault::Store::around(rustfs::store(case, false)?)),
+        Arc::new(catalog_fault::Store::around(rustfs::store(case, rooted)?)),
         Some(bindings::RecoveryCapacity {
             retained_receipts: 12,
             clients: 3,
@@ -385,6 +398,13 @@ async fn run_case(
                         settled.result == b"0" && settled.witness.position.term > term,
                         "parent settlement must commit in the surviving quorum"
                     );
+                    ensure!(
+                        matches!(
+                            settled.version.image.commitment,
+                            CellImageCommitment::Extents { .. }
+                        ) == rooted,
+                        "parent receipt settled under a different image profile"
+                    );
                 }
                 let probe = source
                     .command(
@@ -402,14 +422,18 @@ async fn run_case(
                     "missing source durability proof"
                 );
                 if let Some(image_bytes) = image_bytes {
-                    return verify_full_image(
+                    verify_full_image(
                         &target,
                         &source_history,
                         durability,
                         image_bytes,
                         former_term,
+                        rooted,
                     )
-                    .await;
+                    .await?;
+                    if !rooted {
+                        return Ok(());
+                    }
                 }
                 return verify_target_at_capacity(&target, last, expected_result).await;
             }
@@ -579,6 +603,7 @@ async fn verify_full_image(
     durability: Durability,
     image_bytes: u64,
     former_term: Option<Term>,
+    rooted: bool,
 ) -> Result<()> {
     // This source starts with no outgoing lanes. Its first binding owns
     // lane zero and the first sequence on the pre-enrolled target.
@@ -621,6 +646,13 @@ async fn verify_full_image(
     ensure!(
         serde_json::from_slice::<u64>(&bytes.result)? == image_bytes,
         "recovery changed the committed target image allocation"
+    );
+    ensure!(
+        matches!(
+            bytes.version.image.commitment,
+            CellImageCommitment::Extents { .. }
+        ) == rooted,
+        "original target settled under a different image profile"
     );
     if let Some(term) = former_term {
         ensure!(

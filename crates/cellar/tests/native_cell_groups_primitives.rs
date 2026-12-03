@@ -752,7 +752,13 @@ async fn rustfs_s3_settles_full_image_binding_after_leader_stop() -> Result<()> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_s3_target_settles_full_image_binding_after_leader_stop() -> Result<()> {
-    binding_recovery::qualify_s3_target_full_image_after_leader_stop().await
+    binding_recovery::qualify_s3_target_full_image_after_leader_stop(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_extent_s3_target_settles_full_image_binding_after_leader_stop() -> Result<()> {
+    binding_recovery::qualify_s3_target_full_image_after_leader_stop(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
