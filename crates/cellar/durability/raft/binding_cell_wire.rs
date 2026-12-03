@@ -171,18 +171,20 @@ fn validate_original(request: &binding_seal::Request) -> Result<(), TransportErr
     Ok(())
 }
 
-fn digest(request: &binding_seal::Request) -> Result<[u8; 32], TransportError> {
-    request.proof_digest().map_err(|_| TransportError::Protocol)
+fn digest(operation: &binding_seal::TargetOperation) -> Result<[u8; 32], TransportError> {
+    operation
+        .proof_digest()
+        .map_err(|_| TransportError::Protocol)
 }
 
 pub(in crate::raft) fn encode_reply(
     result: &Result<CellCommandResponse, CommandFailure>,
-    request: &binding_seal::Request,
-    kind: binding_seal::TargetRead,
+    operation: &binding_seal::TargetOperation,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut bytes = command_marker(kind).to_vec();
-    bytes.extend_from_slice(&digest(request)?);
+    let request = operation.request();
+    let mut bytes = command_marker(operation.kind()).to_vec();
+    bytes.extend_from_slice(&digest(operation)?);
     let id = match result {
         Ok(response) => response
             .local_receipt()
@@ -217,18 +219,18 @@ pub(in crate::raft) fn encode_observation(
     token: &CellVersionToken,
     durability: Durability,
     outcome: &[u8],
-    request: &binding_seal::Request,
-    kind: binding_seal::TargetRead,
+    operation: &binding_seal::TargetOperation,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
     let [state @ (1 | 2)] = outcome else {
         return Err(TransportError::Protocol);
     };
+    let kind = operation.kind();
     if kind == binding_seal::TargetRead::Reservation && *state != 1 {
         return Err(TransportError::Protocol);
     }
     let mut bytes = observation_marker(kind).to_vec();
-    bytes.extend_from_slice(&digest(request)?);
+    bytes.extend_from_slice(&digest(operation)?);
     bytes.push(durability_code(durability));
     bytes.push(*state);
     string(&mut bytes, token.as_str())?;
@@ -240,28 +242,22 @@ pub(in crate::raft) fn encode_observation(
 
 pub(in crate::raft) fn decode_reply(
     bytes: &[u8],
-    kind: binding_seal::TargetRead,
-    context: (
-        &binding_seal::Request,
-        &CellHistory,
-        [u8; 32],
-        &VersionKeys,
-        u64,
-        usize,
-        MemberId,
-    ),
+    operation: &binding_seal::TargetOperation,
+    context: (&CellHistory, [u8; 32], &VersionKeys, u64, usize, MemberId),
 ) -> Result<binding_seal::TargetReceipt, TransportError> {
-    let (request, cell, schema, keys, now, limit, served_by) = context;
+    let (cell, schema, keys, now, limit, served_by) = context;
     if bytes.len() > limit {
         return Err(TransportError::Limit);
     }
+    let request = operation.request();
+    let kind = operation.kind();
     request
         .check_target(cell)
         .map_err(|_| TransportError::Authentication)?;
     let mut reader = Reader(bytes);
     let reply_type = reader.take(8)?;
-    let request_digest = digest(request)?;
-    if reader.array::<32>()? != request_digest {
+    let operation_digest = digest(operation)?;
+    if reader.array::<32>()? != operation_digest {
         return Err(TransportError::Authentication);
     }
     let minimum = match request.durability {
@@ -290,7 +286,7 @@ pub(in crate::raft) fn decode_reply(
             observation: version.observation().clone(),
             durability: achieved,
             kind,
-            request_digest,
+            operation_digest,
         });
     }
     if reply_type != command_marker(kind) {
@@ -320,7 +316,7 @@ pub(in crate::raft) fn decode_reply(
         observation: value.value.version.observation().clone(),
         durability: value.durability,
         kind,
-        request_digest,
+        operation_digest,
     })
 }
 

@@ -66,8 +66,6 @@ impl State {
         if !gateway.accepting.load(Ordering::Acquire) {
             return Err(TransportError::Refused);
         }
-        let request = call.operation.request().clone();
-        let kind = call.operation.kind();
         let result = async {
             let cut = self
                 .runtime
@@ -86,7 +84,7 @@ impl State {
             self.authorize_cell_command(route)
                 .map_err(|_| CommandFailure::Unavailable)?;
             let options = gateway.storage.for_cell(&cell);
-            match call.operation {
+            match &call.operation {
                 binding_seal::TargetOperation::Retire(request) => {
                     gateway
                         .controller
@@ -95,7 +93,7 @@ impl State {
                             options,
                             cell,
                             (selected, deadline),
-                            request,
+                            request.clone(),
                         )
                         .await
                 }
@@ -107,7 +105,7 @@ impl State {
                             options,
                             cell,
                             (selected, deadline),
-                            *source,
+                            source.as_ref().clone(),
                         )
                         .await
                 }
@@ -117,8 +115,7 @@ impl State {
         .await;
         super::super::query_replies::Reply::binding_target(
             result,
-            &request,
-            kind,
+            &call.operation,
             self.options.max_query_response_bytes,
         )
     }

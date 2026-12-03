@@ -16,14 +16,14 @@ impl BindingTargetProof {
     pub(crate) fn into_receipt(
         self,
         kind: binding_seal::TargetRead,
-        request_digest: [u8; 32],
+        operation_digest: [u8; 32],
     ) -> binding_seal::TargetReceipt {
         match self {
             Self::Command(response) => binding_seal::TargetReceipt {
                 observation: response.observation(),
                 durability: response.durability(),
                 kind,
-                request_digest,
+                operation_digest,
             },
             Self::Observation {
                 response,
@@ -32,7 +32,7 @@ impl BindingTargetProof {
                 observation: response.observation().clone(),
                 durability,
                 kind,
-                request_digest,
+                operation_digest,
             },
         }
     }

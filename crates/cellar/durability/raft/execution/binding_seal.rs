@@ -116,6 +116,16 @@ impl TargetOperation {
             Self::Reserve(_) => TargetRead::Reservation,
         }
     }
+
+    /// Bind a reservation reply to the authority that can arm it. A retry
+    /// changes only transport metadata, which is outside this digest.
+    pub(crate) fn proof_digest(&self) -> anyhow::Result<[u8; 32]> {
+        let encoded = match self {
+            Self::Retire(request) => serde_json::to_vec(request)?,
+            Self::Reserve(source) => serde_json::to_vec(source)?,
+        };
+        Ok(Sha256::digest(encoded).into())
+    }
 }
 
 /// The proof is returned only after validating the operation, exact target
@@ -124,7 +134,7 @@ pub(crate) struct TargetReceipt {
     pub observation: crate::raft::version::CellVersionObservation,
     pub durability: Durability,
     pub kind: TargetRead,
-    pub request_digest: [u8; 32],
+    pub operation_digest: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,10 +164,6 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn proof_digest(&self) -> anyhow::Result<[u8; 32]> {
-        Ok(Sha256::digest(serde_json::to_vec(self)?).into())
-    }
-
     pub(crate) fn for_claim(pending: &Pending, target: &CellHistory) -> anyhow::Result<Self> {
         let body = &pending.body;
         anyhow::ensure!(

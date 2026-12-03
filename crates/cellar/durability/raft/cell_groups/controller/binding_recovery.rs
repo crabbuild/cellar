@@ -51,8 +51,7 @@ impl CellGroupController {
                 .timeout
                 .min(std::time::Duration::from_millis(remaining));
         }
-        let request_digest = operation
-            .request()
+        let operation_digest = operation
             .proof_digest()
             .map_err(|_| CellDispatchError::Invalid("binding target request digest"))?;
         let minimum =
@@ -115,7 +114,7 @@ impl CellGroupController {
                             .await
                         }
                     }
-                    .map(|proof| proof.into_receipt(kind, request_digest))
+                    .map(|proof| proof.into_receipt(kind, operation_digest))
                 }
                 Err(MutationSelectionError::StalePlacement)
                     if usize::from(attempt.ordinal()) < session.maximum_attempts() =>
@@ -134,7 +133,7 @@ impl CellGroupController {
                     if receipt.observation.version.history != cell
                         || receipt.durability < minimum
                         || receipt.kind != kind
-                        || receipt.request_digest != request_digest
+                        || receipt.operation_digest != operation_digest
                     {
                         return Err(CellDispatchError::Invalid("binding target receipt proof"));
                     }

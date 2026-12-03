@@ -1831,11 +1831,56 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
         };
         assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
     }
+
+    let observation = cell_observation();
+    let keys = keys();
+    let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
+    let operation = routed.operation;
+    let reply =
+        binding::encode_observation(&token, Durability::S3, &[1], &operation, 8192).unwrap();
+    let decode = |reply: &[u8], operation: &TargetOperation| {
+        binding::decode_reply(
+            reply,
+            operation,
+            (
+                &history,
+                [9; 32],
+                &keys,
+                1000,
+                8192,
+                MemberId::new(2).unwrap(),
+            ),
+        )
+    };
+    let verified = decode(&reply, &operation).unwrap();
+    assert_eq!(verified.durability, Durability::S3);
+    assert_eq!(verified.operation_digest, operation.proof_digest().unwrap());
+    assert_eq!(verified.observation, observation);
+    assert!(decode(
+        &reply,
+        &TargetOperation::Retire(call.source.request.target.clone())
+    )
+    .is_err());
+    assert!(binding::encode_observation(&token, Durability::S3, &[2], &operation, 8192).is_err());
+    let mut new_deadline = call.source.clone();
+    new_deadline.request.deadline_unix_ms += 1;
+    let mut new_schema = call.source.clone();
+    new_schema.schema[0] ^= 1;
+    let mut new_history = call.source.clone();
+    new_history.incarnation[0] ^= 1;
+    let mut weaker_source = call.source.clone();
+    weaker_source.minimum = 1;
+    for changed in [new_deadline, new_schema, new_history, weaker_source] {
+        assert!(matches!(
+            decode(&reply, &TargetOperation::Reserve(Box::new(changed))),
+            Err(TransportError::Authentication)
+        ));
+    }
 }
 
 #[test]
 fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
-    use crate::raft::execution::binding_seal::TargetRead;
+    use crate::raft::execution::binding_seal::{Request, TargetOperation};
 
     let mut client = [19; 16];
     client[..4].copy_from_slice(b"RCB1");
@@ -1877,12 +1922,11 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     assert!(invalid.encode(8192).is_err());
     let keys = keys();
     let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
-    let decode_kind = |reply: &[u8], request, kind| {
+    let decode = |reply: &[u8], request: &Request| {
         binding::decode_reply(
             reply,
-            kind,
+            &TargetOperation::Retire(request.clone()),
             (
-                request,
                 &observation.version.history,
                 [9; 32],
                 &keys,
@@ -1892,37 +1936,17 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
             ),
         )
     };
-    let decode = |reply: &[u8], request| decode_kind(reply, request, TargetRead::Retirement);
-    let encode = |durability, outcome: &[u8], request, limit| {
+    let encode = |durability, outcome: &[u8], request: &Request, limit| {
         binding::encode_observation(
             &token,
             durability,
             outcome,
-            request,
-            TargetRead::Retirement,
+            &TargetOperation::Retire(request.clone()),
             limit,
         )
     };
     let proof = encode(Durability::S3, &[1], &call.request, 8192).unwrap();
     decode(&proof, &call.request).unwrap();
-    let reserved = binding::encode_observation(
-        &token,
-        Durability::S3,
-        &[1],
-        &call.request,
-        TargetRead::Reservation,
-        8192,
-    )
-    .unwrap();
-    let verified = decode_kind(&reserved, &call.request, TargetRead::Reservation).unwrap();
-    assert_eq!(verified.durability, Durability::S3);
-    assert_eq!(
-        verified.request_digest,
-        call.request.proof_digest().unwrap()
-    );
-    assert_eq!(verified.observation, observation);
-    assert!(decode(&reserved, &call.request).is_err());
-    assert!(decode_kind(&proof, &call.request, TargetRead::Reservation).is_err());
     let mut other_intent = call.request.clone();
     other_intent.source_claim = [23; 32];
     assert!(decode(&proof, &other_intent).is_err());

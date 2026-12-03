@@ -730,9 +730,8 @@ impl State {
                                 .map_err(|_| TransportError::Authentication)?;
                             let result = wire::binding::decode_reply(
                                 &body,
-                                call.operation.kind(),
+                                &call.operation,
                                 (
-                                    call.operation.request(),
                                     &request.cell,
                                     request.route.schema_digest,
                                     request.keys.as_ref().ok_or(TransportError::Protocol)?,

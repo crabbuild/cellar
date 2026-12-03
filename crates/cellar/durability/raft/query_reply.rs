@@ -71,8 +71,7 @@ impl Reply {
 
     pub(super) fn binding_target(
         result: Result<BindingTargetProof, CommandFailure>,
-        request: &crate::raft::execution::binding_seal::Request,
-        kind: crate::raft::execution::binding_seal::TargetRead,
+        operation: &crate::raft::execution::binding_seal::TargetOperation,
         limit: usize,
     ) -> Result<Self, TransportError> {
         let result = match result {
@@ -86,8 +85,7 @@ impl Reply {
                     response.token(),
                     durability,
                     response.result(),
-                    request,
-                    kind,
+                    operation,
                     limit,
                 )?;
                 let owner = (durability == Durability::S3).then_some(Owner::Query {
@@ -99,7 +97,7 @@ impl Reply {
                 });
             }
         };
-        let bytes = wire::binding::encode_reply(&result, request, kind, limit)?;
+        let bytes = wire::binding::encode_reply(&result, operation, limit)?;
         let owner = result
             .ok()
             .filter(|r| r.durability() == Durability::S3)
