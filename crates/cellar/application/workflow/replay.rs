@@ -2,13 +2,43 @@
 
 use super::cell::*;
 use super::*;
-use crate::application::{Context, HandlerFuture, Storage};
+use crate::application::{Context, HandlerFuture, ListOptions, Storage};
 use futures_util::task::AtomicWaker;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll};
+
+#[cfg(test)]
+#[path = "replay_tests.rs"]
+mod tests;
+
+fn find_queued_event(
+    storage: &Storage,
+    generation: &str,
+    event_type: &str,
+    deadline: f64,
+) -> Result<Option<(String, StructuredValue, f64)>> {
+    let mut options = ListOptions {
+        prefix: Some(format!("{}event.", prefix(generation))),
+        limit: Some(1),
+        ..Default::default()
+    };
+    while let Some((key, stored)) = storage.list_clone(&options)?.pop() {
+        let event = stored.value;
+        if text(&event, "type")? == event_type {
+            // A callback can replay after expiry. The event must have arrived
+            // before the deadline retained for this wait.
+            let timestamp = number(&event, "timestampMs")?;
+            if timestamp < deadline {
+                return Ok(Some((key, event, timestamp)));
+            }
+        }
+        options.start_after = Some(key);
+    }
+    Ok(None)
+}
 
 pub(super) fn failure(error: &anyhow::Error) -> StepFailure {
     let mut failure = error
@@ -799,31 +829,29 @@ impl Step {
                     let current = read(transaction, &key)?.ok_or_else(|| error("event ledger disappeared"))?;
                     if text(&current, "status")? == "completed" { return property(&current, "value"); }
                     if text(&current, "status")? == "failed" { return Err(revive(&current)?); }
-                    for (event_key, event) in list(transaction, &format!("{}event.", prefix(&shared.generation)))? {
-                        if text(&event, "type")? != text(&current, "type")? { continue; }
-                        // Replay can run after the deadline. Use the event's
-                        // committed arrival to decide whether it can satisfy the wait.
-                        let timestamp = number(&event, "timestampMs")?;
-                        if timestamp >= deadline { continue; }
-                        let mut value = data(json!({"type": text(&event, "type")?}))?;
-                        if let Some(payload) = property(&event, "payload")? { set(&mut value, "payload", &payload)?; }
-                        set(&mut value, "timestamp", &StructuredValue {
-                            root: CloneValue::Reference(0),
-                            objects: vec![cellar_native::clone::Object::Date(timestamp)],
-                        })?;
-                        transaction.delete(&event_key)?;
-                        let mut completed = data(json!({
-                            "kind": "event", "status": "completed", "ordinal": number(&current, "ordinal")?,
-                        }))?;
-                        set(&mut completed, "value", &value)?;
-                        let mut meta = required(transaction)?;
-                        ensure!(text(&meta, "generation")? == shared.generation && !terminal(&meta)?, "WORKFLOW_ERROR: workflow generation retired");
-                        super::history::step_change(transaction, &mut meta, &key, Some(&current), &completed)?;
-                        transaction.put_clone(&key, &completed)?;
-                        transaction.put_clone(META, &meta)?;
-                        return Ok(Some(value));
-                    }
-                    Ok(None)
+                    let event_type = text(&current, "type")?;
+                    let Some((event_key, event, timestamp)) =
+                        find_queued_event(transaction, &shared.generation, &event_type, deadline)?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut value = data(json!({"type": event_type}))?;
+                    if let Some(payload) = property(&event, "payload")? { set(&mut value, "payload", &payload)?; }
+                    set(&mut value, "timestamp", &StructuredValue {
+                        root: CloneValue::Reference(0),
+                        objects: vec![cellar_native::clone::Object::Date(timestamp)],
+                    })?;
+                    transaction.delete(&event_key)?;
+                    let mut completed = data(json!({
+                        "kind": "event", "status": "completed", "ordinal": number(&current, "ordinal")?,
+                    }))?;
+                    set(&mut completed, "value", &value)?;
+                    let mut meta = required(transaction)?;
+                    ensure!(text(&meta, "generation")? == shared.generation && !terminal(&meta)?, "WORKFLOW_ERROR: workflow generation retired");
+                    super::history::step_change(transaction, &mut meta, &key, Some(&current), &completed)?;
+                    transaction.put_clone(&key, &completed)?;
+                    transaction.put_clone(META, &meta)?;
+                    Ok(Some(value))
                 }))?;
                 if let Some(value) = consumed {
                     return Ok(StepResult::Value(value));

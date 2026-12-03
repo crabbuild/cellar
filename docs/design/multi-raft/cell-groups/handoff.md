@@ -871,6 +871,12 @@ and repeat both RustFS startup paths within their original deadlines.
    resolves cross-deployment redrive through the destination consumer's
    declared DLQ edge and the selected owners of both queues. Rerun public
    redrive under the original limit and verify each original message ID.
+   At `60fa45666`, the managed redrive fixture refused at host admission,
+   before sending a Queue request. The new private dispatcher reservations
+   exceed the fixture's 16 MiB namespace budget with three default
+   directory caches. The Queue and EventStream fixtures now configure
+   2 MiB caches within the original node budget, keeping the existing
+   request, callback and invocation limits.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog
@@ -1065,8 +1071,17 @@ and repeat both RustFS startup paths within their original deadlines.
    and alarm claim could advance the version before the successor ran the
    handler. The sleep fixture now observes the rewound successor's sample
    and the following committed waiting state. It checks that the eventual
-   autonomous wake uses the original deadline. Both tests need a
-   current-source run.
+   autonomous wake uses the original deadline. At `60fa45666`, the
+   materialized fixture reached that Waiting state. All three retained
+   images show the promised deadline and an unclaimed alarm at that time.
+   The fixture had started its five-second wake observation while the
+   original sleep was still pending. It now starts that window at the
+   retained deadline and checks when the autonomous callback actually ran.
+   All three retained event-wait images show a completed step and instance
+   after node-zero public status failed with `Transport(Authentication)`.
+   The timing fixture now reads public status through the voter whose clock
+   it changes. Forwarded reads under the time change remain a separate
+   qualification requirement. Rerun both native tests.
    The step-result receiver now rechecks continuation authority before
    resuming the handler. Restart, termination or pause can win while an
    older step is running or its proof yields the writer. Compensation

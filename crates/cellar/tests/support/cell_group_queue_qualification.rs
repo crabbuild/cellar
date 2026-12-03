@@ -493,6 +493,9 @@ impl Scenario {
         }
         fixture.image_bytes = 128 * 1024 * 1024;
         fixture.max_input_bytes = 16 * 1024;
+        // Three namespaces share the 16 MiB host bank with the private
+        // binding proof and target routing reservations.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.cell_limits.queue.retention_ms = retention_ms;
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();

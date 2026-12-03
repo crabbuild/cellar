@@ -117,7 +117,7 @@ pub(super) async fn exercise_event_wait(
 ) -> Result<()> {
     let owner = managed_fixture::leader(&cluster.hosts, group).await?;
     call_at(cluster, owner, "create", EVENT_INSTANCE).await?;
-    state(cluster, EVENT_INSTANCE, "waiting").await?;
+    state_at(cluster, owner, EVENT_INSTANCE, "waiting").await?;
     let first_sample = signals.event_wait_started_ms.load(Ordering::SeqCst);
     ensure!(first_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == owner as i64);
     let earliest_deadline = first_sample + EVENT_WAIT_MS;
@@ -139,7 +139,7 @@ pub(super) async fn exercise_event_wait(
     clock.offsets_ms[owner].store(advance, Ordering::SeqCst);
     ensure!(clock.now(owner) > latest_deadline);
     signals.release_timeout.notify_one();
-    state(cluster, EVENT_INSTANCE, "complete").await?;
+    state_at(cluster, owner, EVENT_INSTANCE, "complete").await?;
     ensure!(signals.last.load(Ordering::SeqCst) == 1);
     Ok(())
 }
@@ -226,6 +226,10 @@ pub(super) async fn exercise(
     ensure!(signals.first.load(Ordering::SeqCst) == 0);
 
     clock.restore();
+    // Start the scheduler's original observation budget at the retained
+    // deadline. Restoring wall time can leave most of the sleep still ahead.
+    let until_due = deadline.saturating_sub(clock.now(successor)).max(0);
+    cellar::asyncrt::sleep(Duration::from_millis(u64::try_from(until_due)?)).await;
     cellar::asyncrt::timeout(TIMEOUT, async {
         while signals.first.load(Ordering::SeqCst) == 0 {
             cellar::asyncrt::sleep(Duration::from_millis(20)).await;
@@ -238,7 +242,7 @@ pub(super) async fn exercise(
         woke_at >= deadline,
         "Workflow woke at {woke_at} before {deadline}"
     );
-    state(cluster, INSTANCE, "complete").await?;
+    state_at(cluster, successor, INSTANCE, "complete").await?;
     ensure!(signals.first.load(Ordering::SeqCst) == 1);
     Ok(())
 }

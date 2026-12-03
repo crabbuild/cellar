@@ -50,6 +50,8 @@ An event wait uses the matching event's committed arrival time. A callback
 that resumes after its deadline can consume an event recorded before that
 deadline. An event recorded at or after the deadline remains queued and
 cannot satisfy that wait.
+The lookup reads one queued envelope at a time in journal order and stops
+at the first eligible match. Later inbox payloads stay unread in that turn.
 Resume shifts pending sleep, event and retry deadlines by the elapsed
 pause. It scans the current step and compensation journals one record at
 a time and writes only records whose deadlines change.

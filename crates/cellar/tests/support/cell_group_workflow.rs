@@ -423,9 +423,18 @@ async fn operator(
 }
 
 async fn state(cluster: &ManagedCluster, id: &str, expected: &str) -> Result<serde_json::Value> {
+    state_at(cluster, 0, id, expected).await
+}
+
+async fn state_at(
+    cluster: &ManagedCluster,
+    node: usize,
+    id: &str,
+    expected: &str,
+) -> Result<serde_json::Value> {
     cellar::asyncrt::timeout(Duration::from_secs(30), async {
         loop {
-            let value = call(cluster, "status", id)
+            let value = call_at(cluster, node, "status", id)
                 .await
                 .with_context(|| format!("Workflow {id} awaiting {expected}"))?;
             if value["state"] == expected {

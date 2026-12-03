@@ -367,6 +367,7 @@ async fn qualify_host(
         // The unchanged 1-MiB invocation bank holds two input copies plus
         // framing. This profile also fits the maximum definition envelope.
         fixture.max_input_bytes = 384 << 10;
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.cell_limits.events.max_event_bytes = 2048;
         fixture.cell_limits.events.max_batch_bytes = 4096;
         fixture.cell_limits.events.max_outbox_bytes = 64 << 10;
