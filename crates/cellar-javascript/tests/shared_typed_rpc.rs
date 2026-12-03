@@ -5,7 +5,10 @@
 #![recursion_limit = "256"]
 
 use anyhow::{Context as _, Result};
-use cellar::sdk::{consensus::RaftImageStorage, rpc};
+use cellar::sdk::{
+    consensus::{Durability, RaftImageStorage},
+    rpc,
+};
 use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -27,7 +30,14 @@ enum Backend {
     Node,
 }
 
-fn qualify(backend: Backend, real_rustfs: bool, dependent: bool) -> Result<()> {
+const DEPENDENT_QUORUM: (RaftImageStorage, Durability) =
+    (RaftImageStorage::Materialized, Durability::Quorum);
+
+fn qualify(
+    backend: Backend,
+    real_rustfs: bool,
+    dependent: Option<(RaftImageStorage, Durability)>,
+) -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/rpc/dist");
     let (class, binding, target, digest, caller_digest, ingress) = match backend {
         #[cfg(feature = "embed")]
@@ -68,7 +78,7 @@ fn qualify(backend: Backend, real_rustfs: bool, dependent: bool) -> Result<()> {
                     initializer: String::new(),
                 },
             )?;
-        if dependent {
+        if dependent.is_some() {
             return source
                 .cell_events("RpcCaller", [EventKind::Fetch])
                 .shared_cell(
@@ -91,17 +101,23 @@ fn qualify(backend: Backend, real_rustfs: bool, dependent: bool) -> Result<()> {
             .worker_threads(8)
             .enable_all()
             .build()?;
-        if dependent {
+        if let Some((image, minimum)) = dependent {
+            let case = format!("{target}-dependent-typed-rpc-{minimum:?}").to_lowercase();
             let store = real_rustfs
-                .then(|| rustfs::store(&format!("{target}-dependent-typed-rpc-quorum"), false))
+                .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
                 .transpose()?;
-            return runtime.block_on(shared_rpc::run_dependent(
+            return runtime.block_on(shared_rpc::run_dependent_on(
                 application,
-                class,
-                binding,
+                shared_cluster::Deployment {
+                    class,
+                    binding,
+                    vars: vec![],
+                    image,
+                    minimum,
+                    ingress,
+                    store,
+                },
                 target,
-                ingress,
-                store,
             ));
         }
         shared_cluster::qualify(
@@ -149,51 +165,73 @@ fn qualify(backend: Backend, real_rustfs: bool, dependent: bool) -> Result<()> {
 #[cfg(feature = "embed")]
 #[test]
 fn javascript_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
-    qualify(Backend::V8, false, false)
+    qualify(Backend::V8, false, None)
 }
 
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_javascript_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
-    qualify(Backend::V8, true, false)
+    qualify(Backend::V8, true, None)
 }
 
 #[cfg(feature = "node")]
 #[test]
 fn node_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
-    qualify(Backend::Node, false, false)
+    qualify(Backend::Node, false, None)
 }
 
 #[cfg(feature = "node")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_node_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
-    qualify(Backend::Node, true, false)
+    qualify(Backend::Node, true, None)
 }
 
 #[cfg(feature = "embed")]
 #[test]
 fn javascript_shared_dependent_typed_rpc_preserves_target_receipt() -> Result<()> {
-    qualify(Backend::V8, false, true)
+    qualify(Backend::V8, false, Some(DEPENDENT_QUORUM))
 }
 
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt() -> Result<()> {
-    qualify(Backend::V8, true, true)
+    qualify(Backend::V8, true, Some(DEPENDENT_QUORUM))
 }
 
 #[cfg(feature = "node")]
 #[test]
 fn node_axum_shared_dependent_typed_rpc_preserves_target_receipt() -> Result<()> {
-    qualify(Backend::Node, false, true)
+    qualify(Backend::Node, false, Some(DEPENDENT_QUORUM))
 }
 
 #[cfg(feature = "node")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt() -> Result<()> {
-    qualify(Backend::Node, true, true)
+    qualify(Backend::Node, true, Some(DEPENDENT_QUORUM))
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "focused hosted dependent RPC S3 diagnostic"]
+fn node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3() -> Result<()> {
+    qualify(
+        Backend::Node,
+        false,
+        Some((RaftImageStorage::Extents, Durability::S3)),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3() -> Result<()> {
+    qualify(
+        Backend::Node,
+        true,
+        Some((RaftImageStorage::Extents, Durability::S3)),
+    )
 }

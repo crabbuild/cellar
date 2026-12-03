@@ -834,6 +834,14 @@ Both S3 configurations stopped on the first combined write before leader
 transfer. The remaining binding and generated RPC configurations still need
 evidence.
 
+Select `node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3`
+from the `shared_typed_rpc` target for the hosted extent/S3 diagnostic.
+Prefix the test name with `rustfs_` to use an isolated RustFS store.
+Both opt-in tests exercise two independent Raft histories through Axum.
+They verify the wide integer result through a higher-term provider, reply
+replay after a later mutation, and conflict for changed input under the
+original operation ID.
+
 ### Increment 5 development fixtures
 
 The hosted V8 materialized Quorum fixture parks a shared-cell handler after

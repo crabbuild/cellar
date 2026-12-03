@@ -30,7 +30,9 @@ in their existing plans. Keep the closeout changes together in
    Quorum rerun stopped before any voter started. The guest manifest check
    expired after 35 seconds, and the untimestamped controller log recorded
    the post-publication listener message. A materialized retry is queued
-   with timestamped controller output and the same images and deadlines.
+   with timestamped controller output and the original deadlines. The
+   recreated Colima guest lacked the cached voter and controller images.
+   The queued retry rebuilds those images at their original source revision.
    Keep volume recovery at its design milestone.
 3. **Guest adapters.** Node and bundled V8 passed the exact SQL
    child-reply-loss cut on independent Docker voters and RustFS at
@@ -46,6 +48,13 @@ in their existing plans. Keep the closeout changes together in
    queued in both namespace modes. The hosted CPython admission test passed
    typed overload, cancellation and fresh admission in the original term.
    Track the remaining runtime scenarios in the 1,184-cell inventory.
+   The recreated Colima guest used 2 GiB and killed the Node and V8
+   compilers during alarm image builds. The dedicated profile now uses
+   8 CPUs and 16 GiB. The alarm rerun is queued at the original revision.
+   Canonical guest leader and shutdown drivers remain open. Leader needs
+   the five-fault schedule and a measured guest standby. Shutdown needs
+   public cancellation and proof that the original obligation settles
+   after retained restart.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

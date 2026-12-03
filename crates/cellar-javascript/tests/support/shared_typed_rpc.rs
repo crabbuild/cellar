@@ -147,6 +147,7 @@ pub async fn run(
     outcome.and(closed)
 }
 
+#[allow(dead_code)] // The CPython fixture uses the materialized Quorum profile.
 pub async fn run_dependent(
     application: Arc<dyn Application>,
     class: &'static str,
@@ -155,7 +156,7 @@ pub async fn run_dependent(
     ingress: Ingress,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
-    let cluster = shared_cluster::start_with_bindings(
+    run_dependent_on(
         application,
         Deployment {
             class,
@@ -166,6 +167,19 @@ pub async fn run_dependent(
             ingress,
             store,
         },
+        target,
+    )
+    .await
+}
+
+pub async fn run_dependent_on(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    target: &str,
+) -> Result<()> {
+    let cluster = shared_cluster::start_with_bindings(
+        application,
+        deployment,
         &["RpcCaller"],
         |deployment| {
             deployment.options.do_classes.push("RpcCaller".into());
