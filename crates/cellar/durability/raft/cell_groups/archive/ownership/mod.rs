@@ -18,9 +18,8 @@ const INTENT_DOMAIN: &str = "cellar-cell-group-archive-intent-1";
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_INTENT_BYTES: usize = 8192;
 
-/// A fresh allocation after the original reservation slot is proven consumed.
-/// Peer coverage must be acquired instead of redundantly uploading its cut.
-pub(crate) enum CellGroupArchiveReservationRenewal {
+/// One exact allocation intent prepared against a registry observation.
+pub(crate) enum CellGroupArchiveAllocationPlan {
     Acquire(CellGroupArchiveIntent),
     Upload(CellGroupArchiveIntent),
 }
@@ -183,17 +182,6 @@ pub struct CellGroupArchiveIntent {
 }
 
 impl CellGroupArchiveIntent {
-    pub(crate) fn require_initial_upload(&self) -> Result<()> {
-        self.digest()?;
-        match &self.action {
-            Action::Reserve { parent: None } => Ok(()),
-            Action::Reserve { .. } => Err(CellGroupArchiveError::Conflict),
-            _ => Err(CellGroupArchiveError::Invalid(
-                "initial upload intent purpose",
-            )),
-        }
-    }
-
     pub(crate) fn acquire_marker(&self) -> Result<&GroupManifest> {
         self.digest()?;
         match &self.action {
@@ -529,6 +517,41 @@ impl CellGroupArchiveRegistry {
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }
 
+    /// Select one allocation from the same registry state that binds its intent.
+    /// A follower may bootstrap only when that state has no selected root.
+    pub(in crate::raft::cell_groups) async fn prepare_archive_allocation(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        publishing: bool,
+        should_acquire: impl FnOnce(&GroupManifest) -> bool + Send,
+    ) -> Result<CellGroupArchiveAllocationPlan> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                let state = self.load().await?.0;
+                if let Some(root) = &state.selected {
+                    // Preserve the hold preflight even when publication needs a new cut.
+                    let acquisition =
+                        self.intent(&state, Action::Acquire { root: root.clone() })?;
+                    if should_acquire(&root.marker) {
+                        return Ok(CellGroupArchiveAllocationPlan::Acquire(acquisition));
+                    }
+                    if !publishing {
+                        return Err(CellGroupArchiveError::Busy);
+                    }
+                }
+                self.intent(
+                    &state,
+                    Action::Reserve {
+                        parent: state.selected.clone(),
+                    },
+                )
+                .map(CellGroupArchiveAllocationPlan::Upload)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
     /// Prepare a successor only when fresh registry state proves that the old
     /// reservation cannot allocate now or through a delayed CAS. This grants
     /// no permission to replace a ticket or an uncertain publication.
@@ -537,7 +560,7 @@ impl CellGroupArchiveRegistry {
         domain: &impl CellGroupArchiveExecution,
         original: &CellGroupArchiveIntent,
         current: &GroupManifest,
-    ) -> Result<Option<CellGroupArchiveReservationRenewal>> {
+    ) -> Result<Option<CellGroupArchiveAllocationPlan>> {
         domain
             .run(async {
                 let _io = self.archive.admit()?;
@@ -551,7 +574,7 @@ impl CellGroupArchiveRegistry {
                     .filter(|root| &root.marker == current)
                 {
                     self.intent(&state, Action::Acquire { root: root.clone() })
-                        .map(CellGroupArchiveReservationRenewal::Acquire)
+                        .map(CellGroupArchiveAllocationPlan::Acquire)
                         .map(Some)
                 } else {
                     self.intent(
@@ -560,7 +583,7 @@ impl CellGroupArchiveRegistry {
                             parent: state.selected.clone(),
                         },
                     )
-                    .map(CellGroupArchiveReservationRenewal::Upload)
+                    .map(CellGroupArchiveAllocationPlan::Upload)
                     .map(Some)
                 }
             })

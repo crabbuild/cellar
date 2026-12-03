@@ -45,7 +45,7 @@ pub use upload::{
 };
 mod ownership;
 pub(crate) use ownership::CellGroupArchiveAcquireOutcome;
-pub(crate) use ownership::CellGroupArchiveReservationRenewal;
+pub(crate) use ownership::CellGroupArchiveAllocationPlan;
 pub use ownership::{
     CellGroupArchiveCreation, CellGroupArchiveHold, CellGroupArchiveIntent,
     CellGroupArchiveRegistry, CellGroupArchiveUploadTicket, PreparedCellGroupArchiveCreation,

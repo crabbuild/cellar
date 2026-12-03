@@ -361,6 +361,16 @@ JavaScript and 592 Python cells.
    the child returned. Both used owned RustFS. These runs used different host
    source from the first experiment. The variant stays outside the
    branch, and the full compound binding scenario remains open.
+   Archive allocation planning now chooses the intent from one registry
+   observation. It retains the acquire preflight and binds the intended
+   predecessor and revision before the existing conditional write.
+   The counted object-store check measured one read each of identity and
+   registry state. It also proved that a follower's bootstrap intent
+   expired after a competing publication and that the selected cut
+   remained acquirable. The Node materialized S3 repro on this change
+   still returned HTTP 500 at the original five-second deadline. The
+   trace proved the Queue source checkpoint at 4,463 ms and never
+   observed Queue submission before the cutoff.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
