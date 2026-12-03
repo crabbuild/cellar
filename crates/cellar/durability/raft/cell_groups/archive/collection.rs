@@ -10,6 +10,7 @@ use futures_util::TryStreamExt;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CellGroupArchiveCollectionLimits {
+    /// Maximum complete inventory. Exceeding it refuses the pass before deletion.
     pub max_scan_objects: usize,
     pub max_delete_objects: usize,
 }
@@ -82,7 +83,8 @@ fn parse(path: &str, prefix: &Path, registry: [u8; 32]) -> Result<Key> {
 
 impl CellGroupArchiveRegistry {
     /// Mark selected roots, explicit holds and pending parents; retain entire
-    /// pending/new generations. Verify every marked object before any DELETE.
+    /// pending/new generations. Verify every marked object and scan the complete
+    /// bounded inventory before any DELETE.
     /// No unknown owner expires by time. Cancellation may leave partial garbage,
     /// but cannot permit a deleted key to be rebound by a later allocation.
     pub async fn collect(
@@ -139,14 +141,17 @@ impl CellGroupArchiveRegistry {
                 let mut candidates = Vec::new();
                 self.archive
                     .io(async {
-                        while report.scanned_objects < limits.max_scan_objects {
-                            let Some(object) = objects
-                                .try_next()
-                                .await
-                                .map_err(CellGroupArchiveError::Storage)?
-                            else {
-                                break;
-                            };
+                        // The store does not guarantee listing order. Returning
+                        // success for a prefix can hide garbage behind live keys
+                        // on every pass.
+                        while let Some(object) = objects
+                            .try_next()
+                            .await
+                            .map_err(CellGroupArchiveError::Storage)?
+                        {
+                            if report.scanned_objects == limits.max_scan_objects {
+                                return Err(CellGroupArchiveError::Limit);
+                            }
                             report.scanned_objects += 1;
                             let key = parse(object.location.as_ref(), &prefix, self.id())?;
                             if key.object.generation <= protection.revision

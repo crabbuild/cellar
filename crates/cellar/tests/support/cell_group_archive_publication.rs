@@ -617,6 +617,23 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         .await?;
     drop(candidate);
     drop(unprotected);
+    let deletes = s.remote.deletes.load(Ordering::Acquire);
+    assert!(matches!(
+        s.gc_registry
+            .collect(
+                &s.gc_domain,
+                &s.gc_owners,
+                &s.gc_tails,
+                CellGroupArchiveCollectionLimits {
+                    max_scan_objects: 1,
+                    max_delete_objects: 1,
+                },
+            )
+            .await,
+        Err(CellGroupArchiveError::Limit)
+    ));
+    assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+    assert!(s.remote.get(&first_root).await.is_ok());
     let report = s.collect().await?;
     assert!(report.deleted_objects > 0);
     assert!(matches!(

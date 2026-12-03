@@ -932,8 +932,9 @@ and repeat both RustFS startup paths within their original deadlines.
    the deletion. Append replay requires byte-identical retained events
    and refuses missing bytes unless that lane's sequence was pruned.
    Older development broker images lack the watermark and refuse the
-   new broker contract. The focused library run at
-   `f415cb563` passed all 20 selected EventStream and Queue tests.
+   new broker contract. All native test targets type-checked at `0d317c11e`.
+   The focused library run at `f415cb563` passed all 20 selected EventStream
+   and Queue tests.
    The same binary passed all 106 family unit tests on a rerun. The first
    broad run stopped when the broker admission test exceeded its deadline.
    Broker preparation and catalog reconciliation now return a definite
@@ -1136,7 +1137,16 @@ and repeat both RustFS startup paths within their original deadlines.
    ownership record if its payload read sees a missing object. A durable
    retirement means another pass released the allocation after the scan
    began. A missing payload for a live allocation still refuses.
-   The public native and RustFS protocol runs remain due.
+   Archive generation collection returns a limit error before deleting when
+   it cannot finish its bounded inventory. An unordered listing can otherwise
+   repeat the same live objects and hide later garbage on every pass. The
+   retained-root fixture checks that an undersized pass issues no deletes,
+   then collects the retired root with a complete inventory and recovers the
+   selected root. A focused object-store probe reproduced the incomplete
+   success and verified that the revised pass refuses before deletion. An
+   inventory exactly at the limit deleted the retired object and kept the
+   selected, pending and above-watermark generations. The public native and
+   RustFS protocol runs remain due.
    Filesystem collection now uses the persisted inode version and oldest
    truncate cutoff to give both orphan cleanup and discarded ranges a turn.
    The direct SQLite regression reproduced a stalled 64 KiB orphan on the
