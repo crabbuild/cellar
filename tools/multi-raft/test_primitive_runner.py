@@ -4,6 +4,7 @@
 
 No process or container starts here."""
 
+from collections import Counter
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
@@ -642,18 +643,14 @@ class PlanningTests(unittest.TestCase):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
             plans = runner.plan(self.inventory, [entry], ["retry"])
-            allowed = [plan for plan in plans if plan["deployment"]["minimum"] == "quorum"]
-            self.assertEqual(len(allowed), 8)
+            self.assertEqual(len(plans), 16)
+            self.assertEqual(Counter(plan["deployment"]["minimum"] for plan in plans), {"quorum": 8, "s3": 8})
             for plan in plans:
                 with self.subTest(runtime=runtime, plan=plan["name"]):
-                    if plan in allowed:
-                        compiled = select(plan, runtime)
-                        self.assertEqual(compiled, {**plan, plan_key: runtime})
-                        self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
-                        self.assertNotIn("diagnostic", compiled)
-                    else:
-                        with self.assertRaisesRegex(lab.RunnerError, "unmanaged.*Quorum"):
-                            select(plan, runtime)
+                    compiled = select(plan, runtime)
+                    self.assertEqual(compiled, {**plan, plan_key: runtime})
+                    self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
+                    self.assertNotIn("diagnostic", compiled)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 report = root / "report"
@@ -661,7 +658,7 @@ class PlanningTests(unittest.TestCase):
                         "--scenario", "retry", f"--guest-{binding}-retry", runtime,
                         "--image", "sha256:" + "1" * 64, "--colima-profile", "lab", "--colima-home", str(root),
                         "--report", str(report), "--private", str(root / "private")]
-                for profile in allowed:
+                for profile in plans:
                     argv.extend(("--only", profile["name"]))
                 digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
                 with (patch("sys.argv", argv), patch("sys.stdout"),
@@ -682,9 +679,9 @@ class PlanningTests(unittest.TestCase):
                 stage.assert_called_once()
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
                 self.assertEqual(colima.return_value.docker.call_args_list,
-                                 [mock.call("ps", "-q", "--filter", f"label={docker.LABEL}")] * (len(allowed) - 1))
+                                 [mock.call("ps", "-q", "--filter", f"label={docker.LABEL}")] * (len(plans) - 1))
                 self.assertEqual([call.args[2] for call in run.call_args_list],
-                                 [{**plan, plan_key: runtime} for plan in allowed])
+                                 [{**plan, plan_key: runtime} for plan in plans])
 
     def test_guest_sql_retry_evidence_requires_independent_verification_and_joined_voters(self):
         self.assert_guest_binding_retry_evidence("javascript-sql-binding", runner.guest_sql_retry)
@@ -1434,11 +1431,6 @@ class DockerContractTests(unittest.TestCase):
                 deployment = {"feature": feature, "target": "sql", probe: True,
                               "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
-                if probe == "guest_sql_binding" and minimum == "s3":
-                    with self.assertRaisesRegex(lab.RunnerError, "Invalid Docker voter feature"):
-                        docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
-                                      "managed", deployment, "guest", package_files=package, runtime=runtime)
-                    continue
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)
                 platform.prefix = "10.231.12"

@@ -7,7 +7,7 @@ use cellar::application::consensus::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
     CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchivePool, CellGroupArchiveRegistry,
     CellGroupArchiveStore, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellId, CellImagePin,
-    GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
+    CellManifestLeaf, GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
 };
 use cellar::sdk::{
     consensus::{Catalog, RaftCells, RaftImageStorage},
@@ -27,6 +27,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+#[path = "guest_child_archive.rs"]
+mod child;
+#[cfg(feature = "qualification-sql-reply-loss")]
+pub(super) use child::{observe_child, ChildEvidence};
 
 const MAX_INTENT_BYTES: u64 = 16 * 1024;
 
@@ -96,14 +102,90 @@ pub(super) async fn observe(
     location: &ArchiveLocation,
     stage: Stage,
 ) -> Result<Evidence> {
-    let history = Namespace::Probe.group()?;
+    let target = ArchiveCell {
+        namespace: Namespace::Probe,
+        path: &location.directory,
+        cell: &location.cell,
+        selection: Publication::QuorumCut,
+    };
+    let history = target.namespace.group()?;
+    let slot = config.slot;
+    restore_cell(
+        domain,
+        config,
+        service,
+        target,
+        move |cut, leaf, image, database| {
+            let (count, writes) = check_rows(database, stage)?;
+            Ok(Evidence {
+                slot,
+                stage,
+                cell: leaf.version.history.cell.as_str().to_owned(),
+                group: hex::encode(history.group.bytes()),
+                incarnation: hex::encode(history.incarnation.bytes()),
+                index: cut.position().index.get(),
+                term: cut.position().term.get(),
+                membership_revision: cut.membership_revision(),
+                cut_sha256: hex::encode(Sha256::digest(serde_json::to_vec(cut)?)),
+                image,
+                cells: cut.root().cells(),
+                count,
+                writes,
+            })
+        },
+    )
+    .await
+}
+
+struct ArchiveCell<'a> {
+    namespace: Namespace,
+    path: &'a Path,
+    cell: &'a CellId,
+    selection: Publication,
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    QuorumCut,
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    CoveringArchive,
+}
+
+impl Publication {
+    fn require(self, selected: &GroupManifest, archived: &GroupManifest) -> Result<()> {
+        match self {
+            Self::QuorumCut => require_cut(archived, selected),
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            Self::CoveringArchive => {
+                ensure!(
+                    archived.route() == selected.route()
+                        && archived.membership_revision() == selected.membership_revision(),
+                    "held archive has a different route or membership"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn restore_cell<T: Send + 'static>(
+    domain: &ExecutionDomain,
+    config: &Config,
+    service: &RaftCells,
+    target: ArchiveCell<'_>,
+    inspect: impl FnOnce(&GroupManifest, &CellManifestLeaf, &'static str, &Connection) -> Result<T>
+        + Send
+        + 'static,
+) -> Result<T> {
+    let history = target.namespace.group()?;
     let selected = service.group(history)?.quorum_membership(TIMEOUT).await?;
     let configured = config.peer(config.slot)?;
     let local = service.identity();
     let replica = selected.replica();
     let managed = config.mode == Mode::Managed;
     ensure!(
-        (replica.node, replica.disk) == (configured.node, configured.disk)
+        replica.scope == history
+            && (replica.node, replica.disk) == (configured.node, configured.disk)
             && (replica.node, replica.disk, replica.process)
                 == (local.node, local.disk, local.process)
             && (managed || replica.process == configured.process),
@@ -127,6 +209,7 @@ pub(super) async fn observe(
         namespace
     };
     let layout = namespace.image_storage;
+    let expected_image = config.image.clone();
     let directory = RangeDirectory::new(
         domain.run(catalog.existing_namespace(namespace)).await??,
         bounds.directory,
@@ -137,56 +220,46 @@ pub(super) async fn observe(
     ensure!(birth.route() == cut.route(), "archive group route changed");
     let pool = CellGroupArchivePool::new(archive.io)?;
     let registry = directory.open_group_archive(domain, &pool, &birth).await?;
-    let path = location.directory.clone();
-    let journal = path.join("held-cut.intent");
-    let hold = acquire_hold(domain, &registry, &path, &journal).await?;
+    let journal = target.path.join("held-cut.intent");
+    let hold = acquire_hold(domain, &registry, target.path, &journal).await?;
     let verified = async {
-        require_cut(hold.marker(), &cut)?;
+        target.selection.require(&cut, hold.marker())?;
         let tails = CellGroupArchiveTailPool::new(archive.tails)?;
         let (receiver, scratch, private) =
-            receiver(domain, &path, cut.route().clone(), layout).await?;
+            receiver(domain, target.path, cut.route().clone(), layout).await?;
         let cache = private.path().join("sql-cache");
         let logical = async {
             let recovered = registry
                 .verify_hold(domain, &hold, &tails, receiver)
                 .await?;
-            require_cut(recovered.marker(), &cut)?;
+            require_cut(recovered.marker(), hold.marker())?;
             ensure!(
                 recovered.recovery().membership() == &membership
                     && recovered.recovery().configuration() == &configuration,
                 "archive replay membership differs from the selected quorum cut"
             );
-            let (_, image) = recovered
+            let marker = recovered.marker().clone();
+            let (leaf, image) = recovered
                 .recovery()
                 .manifest()
-                .pin_cell(&location.cell)
+                .pin_cell(target.cell)
                 .context("archive cut lacks the named guest cell")?;
+            let leaf = leaf.clone();
             domain
-                .blocking(move || check_image(image, cache, scratch, stage))?
+                .blocking(move || {
+                    inspect_image(image, cache, scratch, |layout, database| {
+                        ensure!(
+                            layout == expected_image,
+                            "archive image storage differs from the guest deployment"
+                        );
+                        inspect(&marker, &leaf, layout, database)
+                    })
+                })?
                 .await?
         }
         .await;
         domain.blocking(move || private.close())?.await??;
-        let (image, count, writes) = logical?;
-        ensure!(
-            image == config.image,
-            "archive image storage differs from the guest deployment"
-        );
-        Ok::<_, anyhow::Error>(Evidence {
-            slot: config.slot,
-            stage,
-            cell: location.cell.as_str().to_owned(),
-            group: hex::encode(history.group.bytes()),
-            incarnation: hex::encode(history.incarnation.bytes()),
-            index: cut.position().index.get(),
-            term: cut.position().term.get(),
-            membership_revision: cut.membership_revision(),
-            cut_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&cut)?)),
-            image,
-            cells: cut.root().cells(),
-            count,
-            writes,
-        })
+        logical
     }
     .await;
     // Retain the persisted intent across any ambiguous acquire/release. Upon
@@ -375,12 +448,12 @@ async fn receiver(
         .await?
 }
 
-fn check_image(
+fn inspect_image<T>(
     image: CellImagePin,
     cache: PathBuf,
     scratch: ScratchPool,
-    stage: Stage,
-) -> Result<(&'static str, i64, usize)> {
+    inspect: impl FnOnce(&'static str, &Connection) -> Result<T>,
+) -> Result<T> {
     let (layout, database) = match image {
         CellImagePin::Materialized(pin) => ("materialized", open_immutable(pin, read_services())?),
         CellImagePin::Extents(pin) => (
@@ -392,8 +465,7 @@ fn check_image(
         ),
         CellImagePin::Empty => anyhow::bail!("guest cell has no archived image"),
     };
-    let (count, writes) = check_rows(database.connection(), stage)?;
-    Ok((layout, count, writes))
+    inspect(layout, database.connection())
 }
 
 fn check_rows(database: &Connection, stage: Stage) -> Result<(i64, usize)> {

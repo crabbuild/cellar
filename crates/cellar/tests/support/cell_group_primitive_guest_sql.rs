@@ -67,11 +67,13 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         Run::Acceptance => {
             matches!(config.namespace.as_str(), "managed" | "unmanaged")
                 && matches!(config.image.as_str(), "materialized" | "extents")
+                && matches!(config.minimum.as_str(), "quorum" | "s3")
                 && matches!(config.occupancy, 1 | 2)
         }
         _ => {
             config.namespace == "unmanaged"
                 && config.image == "materialized"
+                && config.minimum == "quorum"
                 && config.occupancy == 1
         }
     };
@@ -80,7 +82,6 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
             && config.backend == "cell-group-raft"
             && config.path == "sdk"
             && config.provider == "none"
-            && config.minimum == "quorum"
             && profile,
         "unsupported guest SQL probe profile"
     );
@@ -134,9 +135,13 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         .error_for_status()?
         .json()
         .await?;
+    let target_incarnation = before["target_incarnation"]
+        .as_str()
+        .filter(|_| hex_bytes(&before["target_incarnation"], 16))
+        .context("the original guest write needs an enrolled SQL target")?;
     ensure!(
-        before["source_absent"] == true && hex_bytes(&before["target_incarnation"], 16),
-        "the original guest write needs a fresh source and an enrolled SQL target"
+        before["source_absent"] == true,
+        "the original guest write needs a fresh source"
     );
     let source_neighbor = json!({"count":7,"writes":1});
     let sql_neighbor = json!({"id":"neighbor","delta":9,"result":9});
@@ -172,8 +177,15 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         .await?;
     }
     let (cut, original_groups) = if run != Run::ApplicationReplyProbe {
-        let (cut, groups) =
-            child_reply::recover(&client, &slots, token.trim(), &first, config).await?;
+        let (cut, groups) = child_reply::recover(
+            &client,
+            &slots,
+            token.trim(),
+            &first,
+            config,
+            target_incarnation,
+        )
+        .await?;
         (Some(cut), Some(groups))
     } else {
         let upstream = endpoint(0)
@@ -208,7 +220,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
                 .as_str()
                 .is_some_and(|client| client.starts_with("52434231"))
             && original["sequence"] == 1
-            && original["minimum"] == "quorum"
+            && original["minimum"] == config.minimum.as_str()
             && hex_bytes(&original["source_incarnation"], 16)
             && original["target_incarnation"] == before["target_incarnation"]
             && hex_bytes(&original["result_sha256"], 32)
@@ -323,6 +335,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
                     .to_owned(),
                 &observed_state,
             )?;
+            let minimum = config.minimum.clone();
             let ledger = &mut execution.cells_mut()[0];
             let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
             for group in groups {
@@ -338,7 +351,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
                 &format!("{identity}/{symbol}"),
                 expected,
                 observed,
-                "quorum",
+                &minimum,
                 0,
             )?;
             execution.finish()?;

@@ -723,7 +723,7 @@ pub(super) fn lookup_identity(
 /// An initial cell image may precede receipt schema installation. Losing schema
 /// after a mutation, or retaining only half of it, is corruption, not absence.
 /// A missing receipt never proves that a submitted command cannot still commit.
-pub(super) fn lookup_cell_identity(
+pub(crate) fn lookup_cell_identity(
     connection: &Connection,
     request: &CommandRequest,
     limits: &ExecutionLimits,

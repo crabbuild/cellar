@@ -10,6 +10,7 @@ producer's symbol list.
 import argparse
 from collections import Counter
 import hashlib
+import hmac
 import heapq
 import io
 import itertools
@@ -101,6 +102,7 @@ GUEST_NAMED_SYMBOLS = {
 GUEST_SQL_CLIENT = re.compile(r"52434231[0-9a-f]{24}")
 GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
 GROUP_COMPONENT = re.compile(r"[0-9a-f]{32}")
+GUEST_CHILD_GROUP = re.compile(r"sql/[0-9a-f]{32}/[0-9a-f]{32}")
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -606,11 +608,12 @@ def guest_binding_retry_profile(entry, scenario, config):
     image = config.get("image")
     occupancy = config.get("occupancy")
     namespace = config.get("namespace")
+    minimum = config.get("minimum")
     return (scenario == "retry" and image in ("materialized", "extents") and occupancy in (1, 2)
-            and namespace in ("managed", "unmanaged")
+            and namespace in ("managed", "unmanaged") and minimum in ("quorum", "s3")
             and same_config(config, {
                 "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
-                "minimum": "quorum", "namespace": namespace, "occupancy": occupancy,
+                "minimum": minimum, "namespace": namespace, "occupancy": occupancy,
                 "path": "sdk", "provider": "none",
             }))
 
@@ -868,11 +871,129 @@ def guest_child_retry_voters(observations, label):
     return voters
 
 
+def guest_child_cell(named):
+    # The SQL and named Fetch fixtures use different classes in the same
+    # physical namespace. Recompute their public named IDs independently.
+    if named:
+        script, cell_class, name = "primitive-guest-storage", "StoragePeer", b"one"
+        namespace = f"cells:v1:{len(script)}:{script}:{cell_class}"
+    else:
+        cell_class, name = "__SQLDatabase", b"guest-db"
+        namespace = f"cells:v1:sql:{cell_class}"
+    key = hashlib.sha256(namespace.encode()).digest()
+    prefix = hmac.digest(key, name, "sha256")[:16]
+    return f"{cell_class}:{(prefix + hmac.digest(key, prefix, 'sha256')[:16]).hex()}"
+
+
+def guest_child_history_digest(cell, incarnation):
+    # Fixture cluster and SQL namespace identifiers, using the image history
+    # framing shared by materialized images and extent manifests.
+    cell = cell.encode()
+    return hashlib.sha256(
+        b"cellar-cell-image-history-1\0" + bytes([1] * 16) + bytes([3] * 16)
+        + bytes.fromhex(incarnation) + len(cell).to_bytes(4, "big") + cell
+    ).digest()
+
+
+def guest_child_proof_bytes(value, length):
+    return (isinstance(value, list) and len(value) == length
+            and all(type(byte) is int and 0 <= byte <= 255 for byte in value) and any(value))
+
+
+def check_guest_child_archive_witness(witness):
+    fields(witness, "covered_index covered_term cell_sequence cell_proposal archive_index archive_term "
+           "membership_revision manifest_sha256 result_sha256 token_sha256 request_sha256 target_history_sha256",
+           "guest S3 reply archive witness")
+    require(all(type(witness[key]) is int and 0 < witness[key] < 2**64
+                for key in ("covered_index", "covered_term", "cell_sequence",
+                            "archive_index", "archive_term", "membership_revision"))
+            and guest_child_proof_bytes(witness["cell_proposal"], 16)
+            and all(guest_child_proof_bytes(witness[key], 32)
+                    for key in ("manifest_sha256", "result_sha256", "token_sha256",
+                                "request_sha256", "target_history_sha256"))
+            and witness["membership_revision"] <= witness["archive_index"]
+            and witness["covered_index"] <= witness["archive_index"]
+            and witness["covered_term"] <= witness["archive_term"]
+            and (witness["covered_index"] != witness["archive_index"]
+                 or witness["covered_term"] == witness["archive_term"]),
+            "Guest S3 reply witness does not prove an archive covering the cell decision")
+
+
+def guest_child_archive_covers(cut, witness):
+    return (cut["index"] >= witness["archive_index"] and cut["term"] >= witness["archive_term"]
+            and cut["membership_revision"] >= witness["membership_revision"]
+            and cut["cell_sequence"] >= witness["cell_sequence"]
+            and (cut["cell_sequence"] != witness["cell_sequence"]
+                 or cut["cell_proposal"] == witness["cell_proposal"])
+            and (cut["index"] != witness["archive_index"]
+                 or (cut["term"] == witness["archive_term"]
+                     and cut["membership_revision"] == witness["membership_revision"]
+                     and cut["manifest_sha256"] == witness["manifest_sha256"])))
+
+
+def check_guest_child_archive(proof, observations, config, *, named):
+    s3 = proof["s3"]
+    fields(s3, "observer drop receipt restored origin_token_sha256", "guest S3 child evidence")
+    dropped, receipt, restored = s3["drop"], s3["receipt"], s3["restored"]
+    check_guest_child_archive_witness(dropped)
+    check_guest_child_archive_witness(receipt)
+    require(guest_child_proof_bytes(s3["origin_token_sha256"], 32)
+            and s3["origin_token_sha256"] == receipt["token_sha256"],
+            "Guest S3 origin did not authenticate the recorded target receipt")
+    fields(restored, "slot history cell cell_incarnation cell_sequence cell_proposal index term membership_revision "
+           "manifest_sha256 image cells client sequence result_sha256 request_sha256 target_history_sha256",
+           "guest S3 restored child")
+    processes = [process["id"] for process in observations["processes"]]
+    require(type(restored["slot"]) is int and 0 <= restored["slot"] < len(processes)
+            and s3["observer"] == processes[restored["slot"]]
+            and s3["observer"] not in {proof["source"], proof["target"]}
+            and (not named or s3["observer"] == proof["observer"]),
+            "Guest S3 child needs an independently measured third voter")
+    target = next(group for group in observations["groups"] if group["history"].startswith("sql/"))
+    require(matches(restored["history"], GUEST_CHILD_GROUP) and restored["history"] == target["history"]
+            and restored["cell"] == guest_child_cell(named)
+            and matches(restored["cell_incarnation"], GROUP_COMPONENT)
+            and restored["cell_incarnation"] != "0" * 32
+            and restored["image"] == config["image"]
+            and type(restored["cells"]) is int and restored["cells"] == target["cells"] == config["occupancy"],
+            "Guest S3 restored child does not identify the exact target cell, group and deployment")
+    require(all(type(restored[key]) is int and 0 < restored[key] < 2**64
+                for key in ("index", "term", "membership_revision", "cell_sequence"))
+            and restored["membership_revision"] <= restored["index"]
+            and guest_child_proof_bytes(restored["cell_proposal"], 16)
+            and all(guest_child_proof_bytes(restored[key], 32)
+                    for key in ("manifest_sha256", "request_sha256", "target_history_sha256")),
+            "Invalid guest S3 restored archive position or digest")
+    require(restored["client"] == proof["client"]
+            and type(restored["sequence"]) is int and restored["sequence"] == proof["sequence"]
+            and restored["result_sha256"] == proof["result_sha256"]
+            and all(bytes(witness["result_sha256"]).hex() == proof["result_sha256"]
+                    and witness["request_sha256"] == restored["request_sha256"]
+                    and witness["target_history_sha256"] == restored["target_history_sha256"]
+                    for witness in (dropped, receipt))
+            and bytes(restored["target_history_sha256"]) ==
+            guest_child_history_digest(restored["cell"], restored["cell_incarnation"]),
+            "Guest S3 archive proof does not preserve the original child identity, request and result")
+    receipt_cut = {**receipt, "index": receipt["archive_index"], "term": receipt["archive_term"]}
+    require(guest_child_archive_covers(receipt_cut, dropped)
+            and (not named or dropped["covered_term"] == proof["target_term"])
+            and receipt["covered_index"] >= dropped["covered_index"]
+            and receipt["covered_term"] >= dropped["covered_term"]
+            and (receipt["cell_sequence"] != dropped["cell_sequence"]
+                 or (receipt["covered_index"] == dropped["covered_index"]
+                     and receipt["covered_term"] == dropped["covered_term"]))
+            and guest_child_archive_covers(restored, dropped)
+            and (restored["index"] != receipt["archive_index"] or guest_child_archive_covers(restored, receipt)),
+            "Guest S3 restored or reconciled cut does not cover the original archive and cell decision")
+
+
 def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, config):
     voters = guest_child_retry_voters(observations, "Guest SQL child")
     proofs = [event.get("guest_sql_child") for event in events]
     for proof in proofs:
-        fields(proof, "client sequence source target plan_sha256 result_sha256", "guest SQL child reply witness")
+        archive = " s3" if config["minimum"] == "s3" else ""
+        fields(proof, "client sequence source target plan_sha256 result_sha256" + archive,
+               "guest SQL child reply witness")
         require(matches(proof["client"], GUEST_SQL_CLIENT) and type(proof["sequence"]) is int and proof["sequence"] == 1
                 and matches(proof["source"], SHA) and matches(proof["target"], SHA)
                 and proof["source"] != proof["target"] and {proof["source"], proof["target"]} <= voters
@@ -882,6 +1003,8 @@ def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, 
     dropped, reconciled = proofs
     require(dropped == reconciled and identity == f"named-child/{dropped['client']}/{dropped['sequence']}",
             "The original guest SQL child reply and recovered receipt do not match")
+    if config["minimum"] == "s3":
+        check_guest_child_archive(dropped, observations, config, named=False)
     records = ledger["records"]
     require(len(records) == 1 and records[0]["symbol"] == symbol and records[0]["identity"] == f"{identity}/{symbol}"
             and records[0]["proof"] == config["minimum"]
@@ -905,8 +1028,9 @@ def check_guest_named_child_retry(ledger, observations, entry, scenario, config)
         lost, recovered = events[index * 2:index * 2 + 2]
         for event in (lost, recovered):
             proof = event.get("guest_named_child")
-            fields(proof, "client sequence source target observer source_term target_term plan_sha256 result_sha256",
-                   "guest named child reply witness")
+            archive = " s3" if config["minimum"] == "s3" else ""
+            fields(proof, "client sequence source target observer source_term target_term "
+                   "plan_sha256 result_sha256" + archive, "guest named child reply witness")
             require(matches(proof["client"], GUEST_SQL_CLIENT)
                     and type(proof["sequence"]) is int and proof["sequence"] == index + 1
                     and all(matches(proof[role], SHA) for role in ("source", "target", "observer"))
@@ -921,6 +1045,8 @@ def check_guest_named_child_retry(ledger, observations, entry, scenario, config)
         dropped = lost["guest_named_child"]
         require(dropped == recovered["guest_named_child"],
                 "Original guest named child reply and recovered receipt differ")
+        if config["minimum"] == "s3":
+            check_guest_child_archive(dropped, observations, config, named=True)
         matches_record = [row for row in records if row["identity"] == identity and row["symbol"] == symbol]
         result = {"outcome": "committed", "result_sha256": dropped["result_sha256"],
                   "state_sha256": final_state, "error_code": None}
@@ -934,6 +1060,14 @@ def check_guest_named_child_retry(ledger, observations, entry, scenario, config)
     require(all(buffered[key] == streamed[key] for key in stable)
             and all(buffered[key] != streamed[key] for key in ("plan_sha256", "result_sha256")),
             "Guest named Fetches must reuse the same lane and voter terms with distinct plans and results")
+    if config["minimum"] == "s3":
+        first, second = (proof["s3"]["drop"] for proof in (buffered, streamed))
+        require(first["request_sha256"] != second["request_sha256"]
+                and first["target_history_sha256"] == second["target_history_sha256"]
+                and first["cell_sequence"] < second["cell_sequence"]
+                and first["covered_index"] < second["covered_index"]
+                and first["archive_index"] < second["archive_index"],
+                "Guest S3 named Fetches need two ordered archive decisions for the same target")
 
 
 def check_guest_archive_retry(ledger, observations, events, identity, config):

@@ -26,6 +26,7 @@ use cellar::sdk::{
 use futures_util::future::{select, Either};
 use serde::Serialize;
 use std::{
+    future::Future,
     net::{SocketAddr, TcpListener},
     sync::Arc,
     time::Duration,
@@ -86,6 +87,37 @@ impl Observer {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok(local)
+    }
+
+    async fn read_archive<T, F>(
+        self: Arc<Self>,
+        read: impl FnOnce(Arc<Self>, ArchiveLocation) -> F,
+    ) -> Result<Json<T>, StatusCode>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, StatusCode>> + Send + 'static,
+    {
+        let location = self.archive.clone().ok_or(StatusCode::NOT_FOUND)?;
+        let permit = self
+            .archive_admission
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let domain = self.domain.clone();
+        let read = read(self, location);
+        let task = domain
+            .spawn(async move {
+                // A disconnected caller cannot start another acquisition. The
+                // observer owns the entered work and joins it on shutdown.
+                let _permit = permit;
+                read.await
+            })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let evidence = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+        Ok(Json(evidence))
     }
 }
 
@@ -230,7 +262,11 @@ async fn observe_sql_receipt(
     observer.authorize(&headers)?;
     observer.local_identity()?;
     let source = observer.sql_source.clone().ok_or(StatusCode::NOT_FOUND)?;
-    sql_receipt::observe(&observer.service, source, stage)
+    let minimum = observer
+        .config
+        .durability()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sql_receipt::observe(&observer.service, source, stage, minimum)
         .await
         .map(Json)
         .map_err(|error| {
@@ -357,44 +393,59 @@ async fn observe_reply_loss(
         .map_err(reply_loss_error)
 }
 
+#[cfg(feature = "qualification-sql-reply-loss")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildArchiveRequest {
+    #[serde(default)]
+    probe: reply_loss::Probe,
+    dropped: cellar::sql_reply_loss_probe::ArchiveWitness,
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn observe_reply_loss_archive(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+    Json(request): Json<ChildArchiveRequest>,
+) -> Result<Json<archive::ChildEvidence>, StatusCode> {
+    observer.authorize_reply_loss(&headers)?;
+    observer
+        .read_archive(move |observer, location| async move {
+            let cells = observer.reply_loss_cells(request.probe)?;
+            archive::observe_child(
+                &observer.domain,
+                &observer.config,
+                &observer.service,
+                &location,
+                cells,
+                request.probe,
+                request.dropped,
+            )
+            .await
+            .map_err(reply_loss_error)
+        })
+        .await
+}
+
 async fn observe_archive(
     State(observer): State<Arc<Observer>>,
     Path(stage): Path<archive::Stage>,
     headers: HeaderMap,
 ) -> Result<Json<archive::Evidence>, StatusCode> {
     observer.authorize(&headers)?;
-    let location = observer.archive.clone().ok_or(StatusCode::NOT_FOUND)?;
-    let permit = observer
-        .archive_admission
-        .clone()
-        .try_lock_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let owner = observer.domain.clone();
-    let task = observer
-        .domain
-        .spawn({
-            let observer = observer.clone();
-            async move {
-                // A disconnected caller cannot start another acquisition. The
-                // observer owns the entered work and joins it on shutdown.
-                let _permit = permit;
-                archive::observe(
-                    &owner,
-                    &observer.config,
-                    &observer.service,
-                    &location,
-                    stage,
-                )
-                .await
-            }
+    observer
+        .read_archive(move |observer, location| async move {
+            archive::observe(
+                &observer.domain,
+                &observer.config,
+                &observer.service,
+                &location,
+                stage,
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         })
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let evidence = tokio::time::timeout(Duration::from_secs(20), task)
         .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(evidence))
 }
 
 fn listener(address: SocketAddr) -> std::io::Result<TcpListener> {
@@ -533,7 +584,12 @@ impl Server {
                         "/observe/sql-fault",
                         get(observe_reply_loss).post(arm_reply_loss),
                     )
-                    .layer(axum::extract::DefaultBodyLimit::max(1024)),
+                    .layer(axum::extract::DefaultBodyLimit::max(1024))
+                    .route(
+                        "/observe/sql-fault/archive",
+                        post(observe_reply_loss_archive)
+                            .layer(axum::extract::DefaultBodyLimit::max(2048)),
+                    ),
             );
             let router = if state.alarm.is_some() {
                 router.merge(alarm::routes())

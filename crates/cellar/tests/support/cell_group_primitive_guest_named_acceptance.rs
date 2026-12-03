@@ -4,7 +4,7 @@
 use super::{
     super::{
         evidence,
-        primitive_guest_sql_child::{Probe, ReplyCut},
+        primitive_guest_sql_child::{Probe, RecoveryTarget, ReplyCut},
         primitive_guest_storage::{observe_rf3, read_reply},
     },
     hex_identity, Receipt,
@@ -82,7 +82,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             && config.provider == "none"
             && matches!(config.namespace.as_str(), "managed" | "unmanaged")
             && matches!(config.image.as_str(), "materialized" | "extents")
-            && config.minimum == "quorum"
+            && matches!(config.minimum.as_str(), "quorum" | "s3")
             && matches!(config.occupancy, 1 | 2),
         "unsupported guest named acceptance profile"
     );
@@ -156,7 +156,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             .await?;
         }
     }
-    let probe = Probe::new(&client, &slots, token);
+    let probe = Probe::new(&client, &slots, token, config);
     let owners = probe.separate_owners().await?;
     let original_groups = observe_rf3(&client, &slots, token, config).await?;
     let mut recovered = Vec::with_capacity(ROUNDS.len());
@@ -167,7 +167,17 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             .post(public(owners.0.slot, round.path))
             .json(&json!({"id":round.id,"delta":round.delta}));
         let cut = probe
-            .recover(&owners, Some(round.probe), sequence, request, &expected)
+            .recover(
+                &owners,
+                Some(round.probe),
+                sequence,
+                request,
+                &expected,
+                RecoveryTarget {
+                    group: &original_groups[1],
+                    cell_incarnation: target_incarnation,
+                },
+            )
             .await?;
         ensure!(
             probe.owners(true).await? == owners,
@@ -281,6 +291,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
         "the observed RF3 histories or occupancy changed across the two named child cuts"
     );
     let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
+    let minimum = config.minimum.clone();
     let ledger = &mut execution.cells_mut()[0];
     for group in groups {
         ledger.group(&group.history, &voters, u64::from(group.cells))?;
@@ -311,7 +322,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             Some(witness.clone()),
         )?;
         ledger.event_with_evidence("same-id-reconciled", &[&identity, symbol], Some(witness))?;
-        ledger.record(symbol, &identity, expected, observed, "quorum", 0)?;
+        ledger.record(symbol, &identity, expected, observed, &minimum, 0)?;
     }
     execution.finish()?;
     Ok(())

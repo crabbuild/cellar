@@ -396,6 +396,54 @@ pub(super) struct GuestArchiveEvidence {
     pub cut: GuestArchiveCut,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildArchiveWitness {
+    pub covered_index: u64,
+    pub covered_term: u64,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub archive_index: u64,
+    pub archive_term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub result_sha256: [u8; 32],
+    pub token_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildRestore {
+    pub slot: usize,
+    pub history: String,
+    pub cell: String,
+    pub cell_incarnation: String,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub image: String,
+    pub cells: u32,
+    pub client: String,
+    pub sequence: u64,
+    pub result_sha256: String,
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestChildS3Evidence {
+    pub observer: String,
+    pub origin_token_sha256: [u8; 32],
+    pub drop: GuestChildArchiveWitness,
+    pub receipt: GuestChildArchiveWitness,
+    pub restored: GuestChildRestore,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct GuestBindingChildEvidence {
     pub client: String,
@@ -404,6 +452,8 @@ pub(super) struct GuestBindingChildEvidence {
     pub target: String,
     pub plan_sha256: String,
     pub result_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3: Option<Box<GuestChildS3Evidence>>,
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -716,8 +716,8 @@ Select `--guest-named-retry Node`, `V8` or `CPython` with
 `python-named-cell-bindings-retry-`. Append `umq1`, `umq2`, `ueq1` or `ueq2`
 for the materialized and extent-backed unmanaged Quorum profiles with one
 or two cells per group. The managed equivalents are `mmq1`, `mmq2`,
-`meq1` and `meq2`. Repeat `--only` to run selected profiles serially with
-one staged package. Build the pinned runtime image with
+`meq1` and `meq2`. Replace the `q` with `s` to select S3. Repeat
+`--only` to run selected profiles serially with one staged package. Build the pinned runtime image with
 `QUALIFICATION_SQL_REPLY_LOSS=1`, the same compile gate as the SQL child
 probe. Both features exercise the public named Fetch SDK.
 
@@ -750,14 +750,15 @@ The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
 `python-sql-binding-retry-` for CPython. Append `umq1`, `umq2`, `ueq1` or
 `ueq2` for the materialized and extent-backed unmanaged Quorum profiles
 with one or two cells per group. Use `mmq1`, `mmq2`, `meq1` or `meq2`
-for the managed equivalents. Repeat `--only` to run selected profiles
-serially with one staged runtime package. Build the pinned qualification
+for the managed equivalents. Replace the `q` with `s` to select S3.
+Repeat `--only` to run selected profiles serially with one staged runtime
+package. Build the pinned qualification
 image with `QUALIFICATION_SQL_REPLY_LOSS=1`.
 
 The original public SQL operation must recover the exact framework child
 after the target drops its committed reply. The verifier ties both witnesses
 to the original lane-zero identity, the participating voter processes and
-the exact Quorum result. Readback on the third voter checks the SQL rows
+the exact durable result. Readback on the third voter checks the SQL rows
 after recovery and a later write. At occupancy two, public writes seed a
 second source cell and a second database in the SQL group. The independent
 voter reads those writes after recovery, and all three report the original
@@ -774,12 +775,15 @@ the captured `StorageProbe` descriptor omitted its registered alarm handler.
 The descriptor now declares both Fetch and Alarm in voter registration order.
 The CPython reruns remain due.
 
-The qualification transport can also arm an exact S3 child. It records the
-held archive cut at the target's dropped command reply and at the flushed
-receipt reply. The origin hashes the authenticated receipt token so the
-driver can match the target's receipt to that read. The S3 runner still
-requires a third voter to restore a covering archive cut and verify the
-exact retained child receipt before it can select these profiles.
+For SQL and named Fetch at S3, the qualification transport records the
+held archive cut at the dropped command reply and at the flushed receipt
+reply. The origin hashes its authenticated receipt token, and the driver
+matches it to the target's receipt. A third voter holds and restores a
+covering archive in fresh local storage. It uses the receipt reader to
+check the original child identity, S3 minimum, input and exact result from
+the restored SQLite image. The report verifier checks both witnesses and
+the restored cut against the original cell and RF3 deployment. Physical S3
+runs remain due.
 
 #### Packaged alarm owner loss
 

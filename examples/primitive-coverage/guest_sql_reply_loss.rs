@@ -9,8 +9,8 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{
     application::consensus::command_request_digest,
     sdk::consensus::{
-        CellGroupObservation, CellId, GroupHistory, LeadershipTransfer, MemberId, NodeIdentity,
-        ProcessGeneration, RaftCells,
+        CellGroupObservation, CellHistory, CellId, CommandId, GroupHistory, LeadershipTransfer,
+        MemberId, NodeIdentity, ProcessGeneration, RaftCells,
     },
     sql_reply_loss_probe::{self, Arm},
 };
@@ -69,7 +69,23 @@ pub(super) enum Probe {
 }
 
 impl Probe {
-    fn transport(self) -> sql_reply_loss_probe::Probe {
+    pub(super) fn child_request(
+        self,
+        source_history: &CellHistory,
+    ) -> Result<(CommandId, Vec<u8>)> {
+        match self {
+            Self::Sql => Ok((sql::child_id(source_history)?, sql::insert_request(2)?)),
+            Self::NamedBuffered | Self::NamedStream => {
+                let streamed = self == Self::NamedStream;
+                Ok((
+                    named::child_id(source_history, streamed)?,
+                    named::request(streamed, false)?,
+                ))
+            }
+        }
+    }
+
+    pub(super) fn transport(self) -> sql_reply_loss_probe::Probe {
         match self {
             Self::Sql => sql_reply_loss_probe::Probe::Sql,
             Self::NamedBuffered => sql_reply_loss_probe::Probe::NamedBuffered,
@@ -137,7 +153,7 @@ pub(super) struct Evidence {
 pub(super) fn supported(config: &Config) -> bool {
     config.target == Target::Sql
         && matches!(config.image.as_str(), "materialized" | "extents")
-        && config.minimum == "quorum"
+        && matches!(config.minimum.as_str(), "quorum" | "s3")
         && config.voters.len() == INITIAL_VOTERS
         && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0)
 }
@@ -376,16 +392,7 @@ impl Fault {
         target_replica.process = target_node.process;
         let source_history = source_history.context("guest fault source is absent")?;
         let probe = selection.probe;
-        let (command, input) = match probe {
-            Probe::Sql => (sql::child_id(&source_history)?, sql::insert_request(2)?),
-            Probe::NamedBuffered | Probe::NamedStream => {
-                let streamed = probe == Probe::NamedStream;
-                (
-                    named::child_id(&source_history, streamed)?,
-                    named::request(streamed, false)?,
-                )
-            }
-        };
+        let (command, input) = probe.child_request(&source_history)?;
         let plan = Arm {
             command,
             source: source_node,

@@ -155,19 +155,44 @@ def guest_sql_child_witness(voters):
             "plan_sha256": "c" * 64, "result_sha256": "a" * 64}
 
 
-def guest_named_child_rows(entry, voters):
+def guest_s3_child_witness(proof, voters, config, *, named):
+    sequence = proof["sequence"]
+    cell = coverage.guest_child_cell(named)
+    incarnation = "3" * 32
+    history = list(coverage.guest_child_history_digest(cell, incarnation))
+    result = list(bytes.fromhex(proof["result_sha256"]))
+    dropped = {"covered_index": 4 * sequence, "covered_term": 3, "cell_sequence": sequence + 1,
+               "cell_proposal": [sequence] * 16, "archive_index": 4 * sequence + 1, "archive_term": 3,
+               "membership_revision": 1, "manifest_sha256": [sequence + 2] * 32, "result_sha256": result,
+               "token_sha256": [sequence + 3] * 32, "request_sha256": [sequence + 4] * 32,
+               "target_history_sha256": history}
+    receipt = {**dropped, "token_sha256": [sequence + 5] * 32}
+    restored = {"slot": 2, "history": GUEST_PEER, "cell": cell, "cell_incarnation": incarnation,
+                "cell_sequence": dropped["cell_sequence"], "cell_proposal": dropped["cell_proposal"],
+                "index": dropped["archive_index"], "term": dropped["archive_term"], "membership_revision": 1,
+                "manifest_sha256": dropped["manifest_sha256"], "image": config["image"], "cells": config["occupancy"],
+                "client": proof["client"], "sequence": sequence, "result_sha256": proof["result_sha256"],
+                "request_sha256": dropped["request_sha256"], "target_history_sha256": history}
+    return {"observer": voters[2], "drop": dropped, "receipt": receipt, "restored": restored,
+            "origin_token_sha256": receipt["token_sha256"]}
+
+
+def guest_named_child_rows(entry, voters, config=None):
     events, records = [], []
     for sequence, symbol in enumerate(coverage.GUEST_NAMED_SYMBOLS[entry], 1):
         proof = {**guest_sql_child_witness(voters), "sequence": sequence,
                  "observer": voters[2], "source_term": 2, "target_term": 3,
                  "plan_sha256": f"{sequence:064x}", "result_sha256": f"{sequence + 2:064x}"}
+        minimum = config["minimum"] if config is not None else "quorum"
+        if minimum == "s3":
+            proof["s3"] = guest_s3_child_witness(proof, voters, config, named=True)
         identity = f"named-child/{proof['client']}/{sequence}"
         for kind in ("commit-reply-lost", "same-id-reconciled"):
             events.append({"sequence": len(events) + 1, "kind": kind, "subjects": [identity, symbol],
                            "guest_named_child": dict(proof)})
         outcome = {"outcome": "committed", "result_sha256": proof["result_sha256"],
                    "state_sha256": guest_result(9, 3), "error_code": None}
-        records.append({"symbol": symbol, "identity": identity, "proof": "quorum", "duplicate_commits": 0,
+        records.append({"symbol": symbol, "identity": identity, "proof": minimum, "duplicate_commits": 0,
                         "expected": dict(outcome), "observed": dict(outcome)})
     return events, records
 
@@ -234,8 +259,8 @@ class GuestSqlChildRetryTests(unittest.TestCase):
                         self.check(observation, config=config, entry=entry, ledger=ledger)
                     group["cells"] = occupancy
 
-    def test_refuses_profiles_outside_quorum_sdk_retry(self):
-        for change in ({"image": "invalid"}, {"namespace": "ordinary"}, {"minimum": "s3"},
+    def test_refuses_profiles_outside_durable_sdk_retry(self):
+        for change in ({"image": "invalid"}, {"namespace": "ordinary"}, {"minimum": "none"},
                        {"path": "native"}, {"feature": "python"}, {"occupancy": True}, {"occupancy": 3}):
             with self.subTest(change=change):
                 self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "retry", {**self.config, **change}))
@@ -270,6 +295,64 @@ class GuestSqlChildRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
             self.check(self.observation)
 
+    def s3_report(self):
+        config = {**self.config, "minimum": "s3"}
+        observation = copy.deepcopy(self.observation)
+        observation["configuration"] = config
+        voters = [process["id"] for process in observation["processes"]]
+        for event in observation["events"]:
+            proof = event["guest_sql_child"]
+            proof["s3"] = guest_s3_child_witness(proof, voters, config, named=False)
+        ledger = {"records": [{**self.ledger["records"][0], "proof": "s3"}]}
+        return config, observation, ledger
+
+    def test_s3_recovers_exact_sql_receipt_from_the_same_or_a_later_cut(self):
+        config, observation, ledger = self.s3_report()
+        self.check(observation, config=config, ledger=ledger)
+        for event in observation["events"]:
+            s3 = event["guest_sql_child"]["s3"]
+            s3["receipt"].update(archive_index=6, manifest_sha256=[10] * 32)
+            s3["restored"].update(index=7, manifest_sha256=[11] * 32)
+        self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_rejects_invalid_child_archive_metadata_in_both_events(self):
+        changes = (
+            ("restored", "slot", 0), ("restored", "history", GUEST_PRIMARY),
+            ("restored", "cell", "__SQLDatabase:" + "9" * 64),
+            ("restored", "cell_incarnation", "4" * 32),
+            ("restored", "cells", 2), ("restored", "sequence", True),
+            ("restored", "result_sha256", "b" * 64),
+            ("restored", "request_sha256", [10] * 32), ("restored", "index", 4),
+            ("restored", "manifest_sha256", [10] * 32),
+            ("restored", "cell_proposal", [10] * 16), ("restored", "term", 4),
+            ("receipt", "covered_index", 6), ("receipt", "request_sha256", [10] * 32),
+            ("drop", "cell_sequence", True), ("drop", "membership_revision", 2**64),
+        )
+        for stage, field, value in changes:
+            with self.subTest(stage=stage, field=field, value=value):
+                config, observation, ledger = self.s3_report()
+                for event in observation["events"]:
+                    event["guest_sql_child"]["s3"][stage][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, "Guest S3|Invalid guest S3"):
+                    self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_rejects_a_receipt_token_not_authenticated_by_the_origin(self):
+        config, observation, ledger = self.s3_report()
+        for event in observation["events"]:
+            event["guest_sql_child"]["s3"]["origin_token_sha256"] = [11] * 32
+        with self.assertRaisesRegex(coverage.CoverageError, "origin did not authenticate"):
+            self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_only_evidence_is_required_and_rejected_at_quorum(self):
+        config, observation, ledger = self.s3_report()
+        observation["configuration"] = self.config
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid guest SQL child reply witness fields"):
+            self.check(observation)
+        observation["configuration"] = config
+        del observation["events"][1]["guest_sql_child"]["s3"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid guest SQL child reply witness fields"):
+            self.check(observation, config=config, ledger=ledger)
+
     def test_refuses_an_extra_ledger_row(self):
         row, = self.ledger["records"]
         self.ledger["records"].append({**row, "identity": "another-operation"})
@@ -294,6 +377,17 @@ class GuestNamedChildRetryTests(unittest.TestCase):
                                     {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True)
         coverage.check_guest_named_child_retry({"records": records}, observation,
                                                {"id": self.entry}, "retry", self.config)
+
+    def test_s3_named_fetch_requires_matching_archive_evidence_for_each_child(self):
+        self.config = {**self.config, "minimum": "s3"}
+        observation = copy.deepcopy(self.observation)
+        observation["configuration"] = self.config
+        observation["events"], records = guest_named_child_rows(self.entry, self.processes, self.config)
+        self.check(observation, records)
+        observation["events"][1]["guest_named_child"]["s3"] = copy.deepcopy(
+            observation["events"][3]["guest_named_child"]["s3"])
+        with self.assertRaisesRegex(coverage.CoverageError, "Original guest named child"):
+            self.check(observation, records)
 
     def test_verifies_the_quorum_profiles_for_both_features(self):
         profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
@@ -324,7 +418,7 @@ class GuestNamedChildRetryTests(unittest.TestCase):
 
     def test_keeps_other_named_profiles_outside_the_child_verifier(self):
         profile = {**self.config, "image": "extents", "occupancy": 2}
-        for change in ({"namespace": "ordinary"}, {"minimum": "s3"}, {"path": "native"},
+        for change in ({"namespace": "ordinary"}, {"minimum": "none"}, {"path": "native"},
                        {"feature": "python"}, {"occupancy": True}):
             with self.subTest(change=change):
                 self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "retry", {**profile, **change}))
@@ -594,6 +688,8 @@ class CoverageTests(unittest.TestCase):
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
             sql_child = guest_sql_child_witness(process_ids) if guest_sql else None
+            if sql_child is not None and config["minimum"] == "s3":
+                sql_child["s3"] = guest_s3_child_witness(sql_child, process_ids, config, named=False)
             replay = ((coverage.GUEST_SQL_SYMBOLS[entry["id"]], "committed") if guest_sql
                       else coverage.sql_kv_reply_record(entry["id"], config["path"]))
             if replay and scenario in ("retry", "leader"):
@@ -641,7 +737,7 @@ class CoverageTests(unittest.TestCase):
                     event["sequence"] = sequence
                 observations["events"] = ordered
             if guest_named:
-                observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3])
+                observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3], config)
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
                 clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]

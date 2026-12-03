@@ -33,7 +33,12 @@ pub(super) enum Stage {
     ChangedInput,
 }
 
-pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -> Result<Value> {
+pub(super) async fn observe(
+    service: &RaftCells,
+    source: CellId,
+    stage: Stage,
+    minimum: Durability,
+) -> Result<Value> {
     let source = guest_binding_receipt::source_history(service, source).await?;
     let target = target_history(service).await?;
     let target_incarnation = hex::encode(target.incarnation.bytes());
@@ -52,7 +57,7 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
                 id,
                 contract: target.contract("__sqlQuery")?,
                 input: insert_request(if changed { 3 } else { 2 })?,
-                durability: Durability::Quorum,
+                durability: minimum,
             },
             TIMEOUT,
         )
@@ -72,11 +77,11 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
     ensure!(
         response.command() == id
             && response.observation().version.history == *target.history()
-            && response.durability() == Durability::Quorum,
+            && response.durability() == minimum,
         "unexpected SQL child identity, history or durability"
     );
     let stored = response.receipt().context("original SQL child receipt")?;
-    ensure!(stored.command() == id && stored.minimum_durability() == Durability::Quorum);
+    ensure!(stored.command() == id && stored.minimum_durability() == minimum);
     let bytes = stored.result();
     let row = original_row(bytes)?;
     Ok(json!({
@@ -84,7 +89,10 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
         "sequence": id.sequence(),
         "source_incarnation": hex::encode(source.incarnation.bytes()),
         "target_incarnation": target_incarnation,
-        "minimum": "quorum",
+        "minimum": match minimum {
+            Durability::Quorum => "quorum",
+            Durability::S3 => "s3",
+        },
         "result_sha256": hex::encode(Sha256::digest(bytes)),
         "row": row,
     }))

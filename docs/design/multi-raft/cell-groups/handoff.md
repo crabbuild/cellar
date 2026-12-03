@@ -35,20 +35,17 @@ in their existing plans. Keep the closeout changes together in
 3. **Guest adapters.** Node and bundled V8 passed the exact SQL
    child-reply-loss cut on independent Docker voters and RustFS at
    `df736fd19`. Each run verified one ledger record across two groups at
-   one-cell materialized Quorum. The driver now includes both image forms
-   and occupancies at managed and unmanaged Quorum. CPython and the added profiles
-   need physical runs. The case 9 driver now stages the
-   separate exact buffered and finite-stream named Fetch cuts on four
-   deployments per feature in each Quorum namespace mode. At `a3f603f2b`, Node passed
-   both cuts on independent Docker voters and RustFS at materialized
-   Quorum with one cell per group. The CPython and additional profile runs
-   are still due. A Node run of the two-cell extent profiles for both
-   drivers is queued in both namespace modes. The hosted CPython admission test
-   passed typed overload, cancellation and fresh admission in the original
-   term. The exact S3 probe can bind the held archive at the drop and the
-   target receipt consumed by the origin. The third-voter archive recovery
-   and runner selection still need wiring. Track the remaining runtime
-   scenarios in the 1,184-cell inventory.
+   one-cell materialized Quorum. At `a3f603f2b`, Node passed the buffered
+   and finite-stream named Fetch cuts at the same physical profile. Both
+   drivers now select 16 retry profiles per runtime across namespace modes,
+   image forms, durability minima and occupancies. S3 matches the target's
+   flushed receipt to the receipt the origin authenticated. A third voter
+   independently holds and restores a covering archive and checks the
+   original retained child. Physical S3 runs and the additional Quorum
+   runs remain due. A Node run of the two-cell extent Quorum profiles is
+   queued in both namespace modes. The hosted CPython admission test passed
+   typed overload, cancellation and fresh admission in the original term.
+   Track the remaining runtime scenarios in the 1,184-cell inventory.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

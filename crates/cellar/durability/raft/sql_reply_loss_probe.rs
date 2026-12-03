@@ -6,6 +6,7 @@ use crate::raft::cell_groups::{
     cell_image_history_digest, CellCommandRequest, CellCommandResponse, CellReceiptRequest,
     CellReceiptResponse, GroupManifest,
 };
+use crate::raft::execution::{CommandRequest, ExecutionError, ExecutionLimits};
 use cellar_logic::{
     cell_group::{CellHistory, CommitWitness, GroupHistory},
     consensus::{CommandId, Durability, NodeIdentity, ReplicaIdentity},
@@ -72,7 +73,8 @@ pub struct Snapshot {
 }
 
 /// A local S3 proof retained at the physical reply boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiveWitness {
     pub covered_index: u64,
     pub covered_term: u64,
@@ -84,6 +86,8 @@ pub struct ArchiveWitness {
     pub manifest_sha256: [u8; 32],
     pub result_sha256: [u8; 32],
     pub token_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
 }
 
 impl ArchiveWitness {
@@ -119,6 +123,8 @@ impl ArchiveWitness {
             manifest_sha256: Sha256::digest(serde_json::to_vec(marker).ok()?).into(),
             result_sha256,
             token_sha256: Sha256::digest(token.as_bytes()).into(),
+            request_sha256: plan.input_digest,
+            target_history_sha256: cell_image_history_digest(&plan.history),
         })
     }
 }
@@ -461,6 +467,54 @@ pub(crate) fn observe_receipt_write(receipt: ReceiptWrite) {
     if let Ok(mut slots) = PROBES.lock() {
         slots.observe_receipt_write(receipt);
     }
+}
+
+/// Read the exact final child result from a freshly restored, immutable image.
+pub fn verify_archive_receipt(
+    connection: &rusqlite::Connection,
+    request: CellReceiptRequest,
+    cell_sequence: u64,
+    expected: &ArchiveWitness,
+) -> Result<[u8; 32], ExecutionError> {
+    let digest = command_request_digest(&request.input);
+    if request.durability != Durability::S3
+        || request.contract.kind != OperationKind::Command
+        || digest != expected.request_sha256
+    {
+        return Err(ExecutionError::Invalid(
+            "qualification archive receipt request",
+        ));
+    }
+    let lookup = CommandRequest {
+        id: request.id,
+        operation: request.contract.operation,
+        contract_digest: request.contract.digest,
+        request_digest: digest,
+        durability: request.durability,
+        // The immutable lookup uses the stored retry deadline and never
+        // allocates a new receipt.
+        retry_until_ms: 0,
+    };
+    let limits = ExecutionLimits {
+        max_result_bytes: 64 * 1024,
+        ..ExecutionLimits::default()
+    };
+    let receipt =
+        crate::raft::receipts::lookup_cell_identity(connection, &lookup, &limits, cell_sequence)?
+            .ok_or(ExecutionError::Invalid(
+            "qualification archive receipt missing",
+        ))?;
+    let result = Sha256::digest(receipt.result()).into();
+    if receipt.minimum_durability() != Durability::S3
+        || receipt.interruption().is_some()
+        || receipt.final_request_identity() != Some((lookup.id, digest))
+        || result != expected.result_sha256
+    {
+        return Err(ExecutionError::Invalid(
+            "qualification archive receipt differs",
+        ));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
