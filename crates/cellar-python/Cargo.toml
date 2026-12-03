@@ -152,6 +152,12 @@ path = "tests/shared_typed_rpc.rs"
 harness = false
 required-features = ["embed"]
 
+[[test]]
+name = "shared_named_service"
+path = "tests/shared_named_service.rs"
+harness = false
+required-features = ["embed"]
+
 [[bin]]
 name = "cellar-streaming-python"
 path = "../../examples/streaming/python.rs"

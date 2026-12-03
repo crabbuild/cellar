@@ -154,6 +154,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "binding-capacity", "binding-settlement-diagnostic",
                                      "managed-shutdown-retirement", "python-dependent-typed-rpc",
                                      "javascript-dependent-typed-rpc",
+                                     "python-named-service-cancellation",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -545,6 +546,14 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_typed_rpc")
         self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_named_service_cancellation_selects_the_hosted_cpython_adapter(self):
+        suite = "python-named-service-cancellation"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_named_service")
+        self.assertEqual(cases, ("rustfs_python_shared_named_service_cancels_after_checkpoint",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
         self.campaign(suite=suite)
 

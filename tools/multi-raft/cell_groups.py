@@ -491,6 +491,14 @@ SUITES = {
         "Observe the completed cron occurrence and its committed guest effect through different "
         "voters. Three voters share one host process. Typed RPC has a separate gate.",
     ),
+    "python-named-service-cancellation": (
+        "shared_named_service",
+        ("rustfs_python_shared_named_service_cancels_after_checkpoint",),
+        "a native Raft cell calls an ordinary CPython provider through a named service",
+        "Materialized Quorum through Axum. Read the committed source checkpoint while the "
+        "provider waits, check the caller's original abort reason and the provider's joined "
+        "callback, and verify a fresh service result. All three voters share one host process.",
+    ),
     "javascript-typed-rpc": (
         "shared_typed_rpc",
         (
@@ -1205,6 +1213,7 @@ ADAPTER_PACKAGES = {
     "python-websockets": ("cellar-python", "embed"),
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
+    "python-named-service-cancellation": ("cellar-python", "embed"),
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
     "python-typed-rpc": ("cellar-python", "embed"),
     "python-dependent-typed-rpc": ("cellar-python", "embed"),
@@ -1791,6 +1800,7 @@ def main():
                                                    "binding-capacity", "binding-settlement-diagnostic",
                                                    "managed-shutdown-retirement", "python-dependent-typed-rpc",
                                                    "javascript-dependent-typed-rpc",
+                                                   "python-named-service-cancellation",
                                                ) else 2)}), flush=True)
 
 
