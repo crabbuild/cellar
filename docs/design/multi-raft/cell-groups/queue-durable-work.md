@@ -132,6 +132,12 @@ leaves leases for expiry and redelivery. Committed target effects need their
 own idempotency policy. Dead-letter transfers retain stable transfer IDs
 and the destination's existing deduplication receipts.
 
+Shared Queue mutations retain the latest broker wall-clock sample in their
+SQLite image. A successor uses that floor for delay, lease, retry and retention
+decisions. Expiry observed by a committed settlement cannot reverse after a
+clock rewind. Read-only inspection uses the selected image's floor and leaves
+it unchanged. Callback execution budgets still use the monotonic clock.
+
 The peer-authenticated operator entrance routes `cellar queue` operations to
 the same broker. Its operator contract is absent from producer binding discovery.
 The existing authorization binds method, path, body and addressed node. Operator
@@ -165,6 +171,16 @@ conflict leaves no message or receipt from that batch. Expected refusals return
 only after the read-only transaction closes successfully. Existing
 receipt expiry and source transfer IDs remain unchanged; an uncertain source
 must retain its original transfer identity and payload.
+
+The Raft source checks retention again when claiming each transfer batch. A
+candidate that expires between selection and claim is left for the sweep. The
+source schedules that sweep at the retention deadline even if an existing
+transfer claim would otherwise wake later for retry.
+
+The broker can redrive across deployments when the destination queue's
+registered consumer declares the owning source queue as its DLQ. Both queues
+resolve through their existing namespace ownership. This broker path carries
+the same transfer identity and destination durability proof.
 
 When finite Queue retention is configured, the destination's scheduled sweep
 also expires transfer receipts. Purge leaves live receipts in place through

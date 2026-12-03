@@ -411,6 +411,7 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
         vec![
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
+            Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
     )
@@ -1567,6 +1568,17 @@ async fn ordinary_workflows_use_shared_quorum() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_controls_fence_late_step_results() -> Result<()> {
+    Box::pin(workflows::continuation_fence(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_controls_fence_late_step_results() -> Result<()> {
+    Box::pin(workflows::continuation_fence(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow_deletion_cancels_callbacks_and_recreates() -> Result<()> {
     workflows::deletion_progress(false, false).await
 }
@@ -1674,6 +1686,28 @@ async fn workflow_status_reads_progress_during_checkpoints_and_restart() -> Resu
 #[ignore = "requires the owned RustFS qualification backend"]
 async fn rustfs_workflow_status_reads_progress_during_checkpoints_and_restart() -> Result<()> {
     workflows::status_progress(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_absolute_sleep_resumes_after_wall_clock_rewind() -> Result<()> {
+    workflows::absolute_sleep_replay(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_absolute_sleep_resumes_after_wall_clock_rewind() -> Result<()> {
+    workflows::absolute_sleep_replay(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_committed_event_survives_wait_deadline() -> Result<()> {
+    workflows::event_wait_replay(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_committed_event_survives_wait_deadline() -> Result<()> {
+    workflows::event_wait_replay(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3983,6 +4017,17 @@ async fn rustfs_queue_transfer_receipts_bind_payload_after_purge_and_restart() -
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_axum_queue_transfer_receipts_bind_payload_after_purge_and_restart() -> Result<()> {
     Box::pin(queues::qualify_transfer_identity(true, true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_redrive_splits_batches_at_the_named_binding_limit() -> Result<()> {
+    Box::pin(queues::qualify_bounded_redrive(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_queue_redrive_splits_batches_at_the_named_binding_limit() -> Result<()> {
+    Box::pin(queues::qualify_bounded_redrive(true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

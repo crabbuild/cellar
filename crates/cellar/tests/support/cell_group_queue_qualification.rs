@@ -24,7 +24,9 @@ const FAST: &str = "quorum-fast";
 
 #[path = "cell_group_queue_transfers.rs"]
 mod transfers;
-pub use transfers::{qualify as qualify_transfer_identity, qualify_receipt_expiry};
+pub use transfers::{
+    qualify as qualify_transfer_identity, qualify_bounded_redrive, qualify_receipt_expiry,
+};
 
 /// Timed healthy traffic, separate from the unchanged fault/load qualification.
 pub async fn qualify_perf() -> Result<()> {
@@ -477,7 +479,8 @@ impl Scenario {
         } = applications(signals.clone(), minimums)?;
         let mut fixture =
             Fixture::with_definition_policies(rooted, definitions, application, store.clone())
-                .await?;
+                .await
+                .context("provision the Queue fixture catalog and namespace declarations")?;
         fixture.configuration = Some(options);
         fixture.cohosted = cohosted;
         fixture.effects = Some(RaftEffectOptions {
@@ -490,6 +493,9 @@ impl Scenario {
         }
         fixture.image_bytes = 128 * 1024 * 1024;
         fixture.max_input_bytes = 16 * 1024;
+        // Three namespaces share the 16 MiB host bank with the private
+        // binding proof and target routing reservations.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.cell_limits.queue.retention_ms = retention_ms;
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();
@@ -502,7 +508,8 @@ impl Scenario {
             None,
             FirstGroupSetup::Normal,
         ))
-        .await;
+        .await
+        .context("start the managed Queue fleet and its first group");
         let cluster = match started {
             Ok(c) => c,
             Err(mut error) => {
@@ -522,8 +529,12 @@ impl Scenario {
         };
         let initialized = domain
             .run(async {
-                let queue = install_group(&cluster, 0, 181).await?;
-                let dead = install_group(&cluster, 1, 185).await?;
+                let queue = install_group(&cluster, 0, 181)
+                    .await
+                    .context("install the source Queue group")?;
+                let dead = install_group(&cluster, 1, 185)
+                    .await
+                    .context("install the dead-letter Queue group")?;
                 ready(&cluster, &[cluster.history, queue, dead]).await?;
                 if !warm {
                     return Ok((queue, dead));

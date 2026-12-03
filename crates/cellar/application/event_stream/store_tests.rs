@@ -88,6 +88,7 @@ async fn run_case(
         db.tx(|tx| {
             tx.system_sql("INSERT INTO __sys_stream(singleton,definition,revision,lifecycle,next_offset,earliest_offset,bytes,rows,logical_ms,config_operation,config_digest,config_principal,config_grant,byte_position) VALUES(1,?,1,'active',3,1,2,2,0,'operation','digest','shop','owner',2)",&[serde_json::to_string(&definition)?.into()])?;
             tx.system_sql("INSERT INTO __sys_stream_subscriptions(id,name,generation,start,checkpoint,required) VALUES('00000000000000000000000000000002','projection','00000000000000000000000000000003','\"earliest\"',0,1)",&[])?;
+            tx.system_sql("INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through) VALUES('lane','source','incarnation','shop','owner',2)", &[])?;
             for offset in 1..=2 {
                 tx.system_sql("INSERT INTO __sys_stream_events(offset,lane,sequence,envelope,size,append_ms,byte_position) VALUES(?,'lane',?,?,1,100,?)",
                     &[offset.into(),offset.into(),SqlValue::Blob(vec![b'a']),offset.into()])?;
@@ -623,6 +624,76 @@ async fn retained_read_observes_one_frontier_without_mutating_stream_or_work() -
 }
 
 #[tokio::test]
+async fn retained_read_fits_padded_records_and_framing_under_the_reply_limit() -> Result<()> {
+    run_case(|db, definition| {
+        let first = 1_000_000_000_000_000_000i64;
+        let end = first + 100;
+        let result_limit = 44_096;
+        db.tx(|tx| {
+            tx.system_sql("DELETE FROM __sys_stream_events", &[])?;
+            for offset in first..end {
+                tx.system_sql(
+                    "INSERT INTO __sys_stream_events
+                       (offset,lane,sequence,envelope,size,append_ms,byte_position)
+                     VALUES(?,'lane',?,zeroblob(300),300,100,?)",
+                    &[offset.into(), (offset - first + 1).into(), ((offset - first + 1) * 300).into()],
+                )?;
+            }
+            tx.system_sql(
+                "UPDATE __sys_stream SET earliest_offset=?,next_offset=?,rows=100,bytes=30000,byte_position=30000",
+                &[first.into(), end.into()],
+            )?;
+            Ok(())
+        })?;
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        let wire_len = |page| -> Result<usize> {
+            let crate::application::Output::Rpc(value) = super::super::broker::reply(Ok(page))? else {
+                anyhow::bail!("expected a stream RPC reply")
+            };
+            Ok(crate::application::consensus::native_rpc::encode_response(&value)?.len())
+        };
+        let unbounded = read_selected(&db, &caller, &json!({}), usize::MAX)?;
+        assert_eq!(unbounded["records"].as_array().unwrap().len(), 100);
+        assert!(wire_len(unbounded.clone())? > result_limit);
+
+        let first_page = read_selected(&db, &caller, &json!({}), result_limit)?;
+        let following = read_selected(&db, &caller, &json!({"next":first_page["next"]}), result_limit)?;
+        assert!(wire_len(first_page.clone())? <= result_limit);
+        assert!(wire_len(following.clone())? <= result_limit);
+        let mut recovered = first_page["records"].as_array().unwrap().clone();
+        assert!(!recovered.is_empty() && recovered.len() < 100);
+        recovered.extend_from_slice(following["records"].as_array().unwrap());
+        assert_eq!(json!(recovered), unbounded["records"]);
+        assert_eq!(following["next"], end.to_string());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn retained_read_refuses_missing_records_before_the_advertised_tail() -> Result<()> {
+    run_case(|db, definition| {
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        for input in [json!({}), json!({"next":"2"})] {
+            let failure = read_selected(&db, &caller, &input, usize::MAX).unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<DeliveryError>().unwrap().code,
+                ErrorCode::InvalidCursor
+            );
+        }
+        let prefix = read_selected(&db, &caller, &json!({"max_records":1}), usize::MAX)?;
+        assert_eq!(prefix["next"], "2");
+        let tail = read_selected(&db, &caller, &json!({"next":"3"}), usize::MAX)?;
+        assert_eq!(tail["records"], json!([]));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn retained_read_requires_current_read_grant_and_live_resource() -> Result<()> {
     run_case(|db, definition| {
         let mut caller = status_caller(&definition)?;
@@ -787,6 +858,127 @@ async fn required_protection_quiesces_age_work_then_progress_rearms_bounded_swee
 }
 
 #[tokio::test]
+async fn retention_refuses_missing_offsets_without_advancing_the_floor() -> Result<()> {
+    run_case(|db, definition| {
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        let prune = || db.tx(|tx| sweep(tx, &definition, 1500, 0, 0));
+        let assert_refused = |earliest, retained_rows| -> Result<()> {
+            let failure = prune().unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<DeliveryError>().unwrap().code,
+                ErrorCode::UnsupportedProtocol
+            );
+            let (_, row) = load(&db)?;
+            assert_eq!(number(&row, "earliest_offset")?, earliest);
+            assert_eq!(number(&row, "rows")?, retained_rows);
+            assert_eq!(number(&row, "bytes")?, retained_rows);
+            Ok(())
+        };
+
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=1", &[])?;
+        assert_refused(1, 2)?;
+        assert_eq!(
+            db.system_sql("SELECT offset FROM __sys_stream_events WHERE offset=2", &[])?
+                .len(),
+            1
+        );
+
+        db.system_sql(
+            "INSERT INTO __sys_stream_events VALUES(1,'lane',1,?,1,100,1)",
+            &[SqlValue::Blob(vec![b'a'])],
+        )?;
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        assert!(prune()?);
+        assert_refused(2, 1)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn producer_replay_requires_bytes_until_pruning_commits() -> Result<()> {
+    run_case(|db, definition| {
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Append;
+        caller.source = Some("source".into());
+        let event = |sequence, bytes| {
+            (
+                Envelope {
+                    id: format!("v1:lane:{sequence}"),
+                    lane: "lane".into(),
+                    sequence,
+                    source: "source".into(),
+                    source_incarnation: "incarnation".into(),
+                    family: definition.resource.family.clone(),
+                    version: 1,
+                    key: "order".into(),
+                    created_at_ms: 100,
+                    payload: json!({"sequence":sequence}),
+                },
+                vec![bytes],
+            )
+        };
+        let attempt = |batch: &[_]| {
+            append_records(
+                &db,
+                &definition,
+                &caller,
+                "lane",
+                batch,
+                crate::application::limits::current().events,
+            )
+        };
+        let assert_refusal = |batch: &[_], code| {
+            let error = attempt(batch).unwrap_err();
+            assert_eq!(error.downcast_ref::<DeliveryError>().unwrap().code, code);
+        };
+        let producer = || -> Result<(i64, i64)> {
+            let row = db
+                .system_sql("SELECT * FROM __sys_stream_producers", &[])?
+                .remove(0);
+            Ok((
+                number(&row, "accepted_through")?,
+                number(&row, "pruned_through")?,
+            ))
+        };
+
+        assert_eq!(attempt(&[event(1, b'a')])?.1, 1);
+        assert_refusal(&[event(1, b'b')], ErrorCode::ConfigConflict);
+        let rolled_back: Result<()> = db.tx(|tx| {
+            assert!(sweep(tx, &definition, 1500, 0, 0)?);
+            anyhow::bail!("roll back the retention turn")
+        });
+        assert_eq!(
+            rolled_back.unwrap_err().to_string(),
+            "roll back the retention turn"
+        );
+        assert_eq!(producer()?, (2, 0));
+        assert_refusal(&[event(1, b'b')], ErrorCode::ConfigConflict);
+
+        assert!(db.tx(|tx| sweep(tx, &definition, 1500, 0, 0))?);
+        assert_eq!(producer()?, (2, 1));
+        assert_eq!(attempt(&[event(1, b'b'), event(2, b'a')])?.1, 2);
+        assert_refusal(&[event(2, b'b')], ErrorCode::ConfigConflict);
+
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        assert_refusal(&[event(2, b'a')], ErrorCode::UnsupportedProtocol);
+        assert_refusal(
+            &[event(2, b'a'), event(3, b'c')],
+            ErrorCode::UnsupportedProtocol,
+        );
+        assert_eq!(producer()?, (2, 1));
+        let (_, row) = load(&db)?;
+        assert_eq!(number(&row, "next_offset")?, 3);
+        assert!(db
+            .system_sql("SELECT offset FROM __sys_stream_events", &[])?
+            .is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn live_lease_schedules_only_expiry_then_expired_lease_cleanup_unblocks_age() -> Result<()> {
     run_case(|db,mut definition| {
         definition.retention=Retention::Bounded;
@@ -838,11 +1030,6 @@ async fn capacity_refusal_commits_only_a_bounded_eligible_prefix() -> Result<()>
                 "INSERT INTO __sys_stream_leases
                  VALUES('optional-id',1,'token','fetch',1,2,?,?)",
                 &[now.into(), (now + 60_000).into()],
-            )?;
-            tx.system_sql(
-                "INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through)
-                 VALUES('lane','source','incarnation','shop','owner',2)",
-                &[],
             )?;
             Ok(())
         })?;

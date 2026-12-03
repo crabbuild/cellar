@@ -93,15 +93,15 @@ pub(super) fn required_steps(
 }
 
 pub(super) async fn drive(shared: Arc<Shared>) -> Result<Option<f64>> {
+    if !admitted(&shared)? {
+        return Ok(None);
+    }
     let meta = required(&shared.storage)?;
     let cause = ErrorRecord::from_value(
         property(&meta, "rollbackError")?.ok_or_else(|| error("missing rollback cause"))?,
     )?;
     let records = required_steps(&shared.storage, &shared.generation)?;
     for (forward_key, forward) in records {
-        if !admitted(&shared)? {
-            return Ok(None);
-        }
         let registration = shared.registration(&forward_key).ok_or_else(|| {
             error("a recorded rollback handler is missing from the current workflow")
         })?;
@@ -114,13 +114,16 @@ pub(super) async fn drive(shared: Arc<Shared>) -> Result<Option<f64>> {
         )
         .await;
         shared.checkpoint().await?;
+        // A pause may have acquired the writer during the callback or its
+        // proof. Retain the attempt record and defer its logical outcome.
+        if !admitted(&shared)? {
+            return Ok(None);
+        }
         if let Some(at) = result? {
-            return Ok(if admitted(&shared)? { Some(at) } else { None });
+            return Ok(Some(at));
         }
     }
-    if admitted(&shared)? {
-        finish(&shared, None)?;
-    }
+    finish(&shared, None)?;
     Ok(None)
 }
 

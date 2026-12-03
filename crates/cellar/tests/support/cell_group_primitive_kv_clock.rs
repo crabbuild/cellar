@@ -18,7 +18,8 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
-// Keep the requested backward step within the measured clock profile's lease budget.
+const REWIND_WINDOW_MS: i64 = 2_500;
+// Keep the backward step within the measured clock profile's lease budget.
 const MAX_REWIND_MS: i64 = 5_500;
 const REARMED: &str = "rearmed";
 
@@ -49,19 +50,23 @@ fn before_expiry(wall_ms: i64, expiry_ms: i64) -> Result<()> {
 }
 
 fn rewind_offset(offset_ms: i64, expired_at: i64, first_expiry: i64) -> Result<i64> {
-    ensure!(
-        expired_at >= first_expiry,
-        "KV expiry recovery wall clock preceded the first expiry"
-    );
-    let offset = offset_ms
-        .checked_sub(MAX_REWIND_MS)
-        .context("KV clock offset overflow")?;
+    let elapsed = expired_at
+        .checked_sub(first_expiry)
+        .filter(|elapsed| *elapsed >= 0)
+        .context("KV expiry recovery wall clock preceded the first expiry")?;
+    // Late recovery can still leave time to read without exceeding the lease budget.
+    let step = elapsed
+        .checked_add(REWIND_WINDOW_MS)
+        .context("KV clock rewind overflow")?
+        .min(MAX_REWIND_MS);
     let rewound = expired_at
-        .checked_sub(MAX_REWIND_MS)
+        .checked_sub(step)
         .context("KV rewound wall clock overflow")?;
     before_expiry(rewound, first_expiry)
         .context("KV expiry exhausted the 5500 ms rewind budget")?;
-    Ok(offset)
+    offset_ms
+        .checked_sub(step)
+        .context("KV clock offset overflow")
 }
 
 async fn send(
@@ -94,6 +99,7 @@ struct ExpiringKey {
     receipt: Option<Value>,
     state: Value,
     expiry_floor_ms: i64,
+    expiry_ceiling_ms: i64,
 }
 
 impl ExpiringKey {
@@ -109,7 +115,9 @@ impl ExpiringKey {
         let put = json!({"name":"put-text","key":key,"text":text,
             "options":{"expiration_ttl":TTL_SECONDS,"metadata":metadata}});
         let before = observe_clock(deployment, leader).await?.wall_ms;
-        let (reply, receipt) = send(deployment, leader, path, &command, &put).await?;
+        let (reply, receipt) = send(deployment, leader, path, &command, &put)
+            .await
+            .with_context(|| format!("{} KV TTL put on voter {}", path.name(), leader.index))?;
         let after = observe_clock(deployment, leader).await?.wall_ms;
         ensure!(reply.is_null(), "{key} put: {reply}");
         let peer = &deployment.slots[(leader.index + 2) % 3].public;
@@ -136,13 +144,17 @@ impl ExpiringKey {
             receipt,
             state,
             expiry_floor_ms,
+            // The list's rounded-down second and the owner's post-commit
+            // sample independently bound the receiver-clock deadline.
+            expiry_ceiling_ms: (expiry_floor_ms + 999).min(after + ttl_ms),
         })
     }
 
     async fn verify_transfer(&self, deployment: &Deployment, successor: &Slot) -> Result<Value> {
         if let Some(original) = &self.receipt {
-            let (_, replay) =
-                send(deployment, successor, self.path, &self.command, &self.put).await?;
+            let (_, replay) = send(deployment, successor, self.path, &self.command, &self.put)
+                .await
+                .with_context(|| format!("KV TTL receipt replay on voter {}", successor.index))?;
             ensure!(
                 replay.as_ref() == Some(original),
                 "{} command receipt changed after transfer",
@@ -158,14 +170,7 @@ impl ExpiringKey {
         Ok(state)
     }
 
-    async fn verify_expired(
-        &self,
-        deployment: &Deployment,
-        successor: &Slot,
-    ) -> Result<(KvTtlReadback, Value)> {
-        let before = observe_clock(deployment, successor).await?;
-        before_expiry(before.wall_ms, self.expiry_floor_ms)
-            .with_context(|| format!("before {} absent readback", self.key))?;
+    async fn read_expired(&self, deployment: &Deployment, successor: &Slot) -> Result<Value> {
         let (reply, _) = send(
             deployment,
             successor,
@@ -174,27 +179,19 @@ impl ExpiringKey {
             &json!({"name":"get","key":self.key}),
         )
         .await
-        .with_context(|| format!("{} absent readback on voter {}", self.key, successor.index))?;
-        let after = observe_clock(deployment, successor).await?;
-        before_expiry(after.wall_ms, self.expiry_floor_ms)
-            .with_context(|| format!("after {} absent readback", self.key))?;
+        .with_context(|| {
+            format!(
+                "{} KV absent readback on rewound voter {}",
+                self.path.name(),
+                successor.index
+            )
+        })?;
         ensure!(
             reply.is_null(),
             "{} resurrected after the wall-clock rewind: {reply}",
             self.key
         );
-        Ok((
-            KvTtlReadback {
-                voter: successor.process.clone(),
-                wall_before_ms: before.wall_ms,
-                wall_after_ms: after.wall_ms,
-                mono_before_ms: before.monotonic_ms,
-                mono_after_ms: after.monotonic_ms,
-                old_expiry_floor_ms: self.expiry_floor_ms,
-                new_expiry_floor_ms: None,
-            },
-            reply,
-        ))
+        Ok(reply)
     }
 }
 
@@ -222,6 +219,13 @@ pub(super) async fn exercise(
             .map(|path| ExpiringKey::create(deployment, old, path, TEXT)),
     )
     .await?;
+    let writer = view(deployment, old.index, GROUP).await?;
+    ensure!(
+        writer.member == original.member
+            && writer.term == original.term
+            && writer.history() == original.history(),
+        "KV TTL setup changed the owner whose clock bounded the writes"
+    );
     let first_expiry = keys
         .iter()
         .map(|key| key.expiry_floor_ms)
@@ -230,6 +234,11 @@ pub(super) async fn exercise(
     let last_expiry = keys
         .iter()
         .map(|key| key.expiry_floor_ms + 1_000)
+        .max()
+        .context("no expiring keys")?;
+    let idle_until = keys
+        .iter()
+        .map(|key| key.expiry_ceiling_ms)
         .max()
         .context("no expiring keys")?;
 
@@ -283,10 +292,16 @@ pub(super) async fn exercise(
                 "KV group changed during idle expiry"
             );
             let now = observe_clock(deployment, successor).await?.wall_ms;
-            if now >= last_expiry && leader.applied > before.applied {
+            if now >= idle_until && leader.applied > before.applied {
                 break Ok::<_, anyhow::Error>(now);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let remaining = u64::try_from(idle_until - now).unwrap_or(0);
+            let delay = if remaining == 0 {
+                250
+            } else {
+                remaining.min(250)
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
     })
     .await
@@ -303,13 +318,37 @@ pub(super) async fn exercise(
         rewind_ms,
     )
     .await?;
+    // One pair of samples bounds all of the concurrent public requests.
+    let before_read = observe_clock(deployment, successor).await?;
+    before_expiry(before_read.wall_ms, first_expiry)
+        .context("clock installation missed the rewind window")?;
     let absent = try_join_all(
         keys.iter()
-            .map(|key| key.verify_expired(deployment, successor)),
+            .map(|key| key.read_expired(deployment, successor)),
     )
     .await?;
-    for (key, (readback, reply)) in keys.iter().zip(absent) {
-        faults.kv_ttl(key.path, "kv-ttl-absent", &key.key, readback);
+    let after_read = observe_clock(deployment, successor).await?;
+    before_expiry(after_read.wall_ms, first_expiry).with_context(|| {
+        format!(
+            "absent readbacks missed the rewind window starting at {}",
+            before_read.wall_ms
+        )
+    })?;
+    for (key, reply) in keys.iter().zip(absent) {
+        faults.kv_ttl(
+            key.path,
+            "kv-ttl-absent",
+            &key.key,
+            KvTtlReadback {
+                voter: successor.process.clone(),
+                wall_before_ms: before_read.wall_ms,
+                wall_after_ms: after_read.wall_ms,
+                mono_before_ms: before_read.monotonic_ms,
+                mono_after_ms: after_read.monotonic_ms,
+                old_expiry_floor_ms: key.expiry_floor_ms,
+                new_expiry_floor_ms: None,
+            },
+        );
         let absent = outcome(OutcomeKind::Observed, &Value::Null, &Value::Null)?;
         records
             .get_mut(&key.path)
@@ -325,12 +364,16 @@ pub(super) async fn exercise(
 
     // A later value at the same key has its own expiry. Move past every old
     // expiry again while the new values are still inside their own lifetimes.
-    let mut rearmed = Vec::new();
-    for key in keys {
-        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED).await?;
+    let rearmed = try_join_all(keys.iter().map(|key| async {
+        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED)
+            .await
+            .with_context(|| format!("rearming KV TTL for {}", key.key))?;
         ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
-        faults.push(key.path, "kv-ttl-rearmed", &fresh.key);
-        rearmed.push((key.expiry_floor_ms, fresh));
+        Ok::<_, anyhow::Error>((key.expiry_floor_ms, fresh))
+    }))
+    .await?;
+    for (_, fresh) in &rearmed {
+        faults.push(fresh.path, "kv-ttl-rearmed", &fresh.key);
     }
     let now = observe_clock(deployment, successor).await?.wall_ms;
     let forward_ms = rewind_ms + (last_expiry + 1_000 - now).max(1_000);
@@ -362,7 +405,14 @@ pub(super) async fn exercise(
             &Command::new(client_id()?, 1)?,
             &json!({"name":"get","key":key.key}),
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "{} KV rearmed readback on advanced voter {}",
+                key.path.name(),
+                successor.index
+            )
+        })?;
         let current = observe(deployment, &old.public, &key.key).await?;
         let readback = observe_clock(deployment, successor).await?;
         ensure!(
@@ -404,16 +454,26 @@ pub(super) async fn exercise(
 }
 
 #[test]
-fn rewind_keeps_a_positive_window_within_the_lease_budget() -> Result<()> {
+fn rewind_covers_original_ttls_within_the_test_budget() -> Result<()> {
     let first_expiry = 120_000;
+    let offset = 200;
+    let target_elapsed = MAX_REWIND_MS - REWIND_WINDOW_MS;
+    for elapsed in [0, 1_000, target_elapsed] {
+        let recovered_at = first_expiry + elapsed;
+        let rewind = rewind_offset(offset, recovered_at, first_expiry)?;
+        assert_eq!(
+            recovered_at - offset + rewind,
+            first_expiry - REWIND_WINDOW_MS
+        );
+    }
     // Recovered 3064 ms after the first expiration in the extent/S3 run.
     // This gives 2436 ms before mailbox and read costs inside the 5500 ms step.
-    let offset = rewind_offset(200, first_expiry + 3_064, first_expiry)?;
-    assert_eq!(offset, -5_300);
-    assert_eq!(first_expiry + 3_064 + offset - 200, first_expiry - 2_436);
-    assert!(rewind_offset(200, first_expiry - 1, first_expiry).is_err());
-    assert!(rewind_offset(200, first_expiry + MAX_REWIND_MS - 1, first_expiry).is_ok());
-    let expired = rewind_offset(200, first_expiry + MAX_REWIND_MS, first_expiry).unwrap_err();
+    let rewind = rewind_offset(offset, first_expiry + 3_064, first_expiry)?;
+    assert_eq!(rewind, -5_300);
+    assert_eq!(first_expiry + 3_064 + rewind - offset, first_expiry - 2_436);
+    assert!(rewind_offset(offset, first_expiry - 1, first_expiry).is_err());
+    assert!(rewind_offset(offset, first_expiry + MAX_REWIND_MS - 1, first_expiry).is_ok());
+    let expired = rewind_offset(offset, first_expiry + MAX_REWIND_MS, first_expiry).unwrap_err();
     assert!(expired.downcast_ref::<RewindWindowElapsed>().is_some());
     assert!(before_expiry(first_expiry, first_expiry).is_err());
     Ok(())

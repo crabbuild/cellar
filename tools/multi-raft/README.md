@@ -1977,6 +1977,13 @@ ordinary SDK, full-size wire or combined KV disaster qualification. The separate
 without Raft voters. The collector refuses an incomplete inventory and never
 expires unknown owners by time.
 
+`--suite public-kv-payload-recovery --keep-going` runs the public KV
+missing/corrupt object and positive older-cut tests in separate catalog prefixes
+on the owned RustFS backend. Both cases require materialized and extent images.
+The older-cut test also requires Quorum and S3 minima. The report verifies every
+profile before crediting either case. It retains both failures when the two
+independent cases fail.
+
 All these campaigns use the owned RustFS backend and preserve exact test/source
 hashes and failed cases. The RF3 fixtures run on the development host, within
 one process. The backend's one-CPU/two-GiB cgroup does not qualify independent

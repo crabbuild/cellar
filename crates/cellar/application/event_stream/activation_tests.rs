@@ -217,9 +217,11 @@ fn explicit_adoption_polls_both_authorities_and_requires_both_proofs() -> Result
             ];
             let (catalog, catalog_reply) = tokio::sync::oneshot::channel();
             let (partition, partition_reply) = tokio::sync::oneshot::channel();
+            let mut pending = status;
+            pending["state"] = json!("creating");
             let host = Gated {
                 known,
-                configured: fresh.then_some(status),
+                configured: fresh.then_some(pending),
                 replies: [
                     Mutex::new(Some(catalog_reply)),
                     Mutex::new(Some(partition_reply)),
@@ -271,13 +273,15 @@ fn explicit_adoption_polls_both_authorities_and_requires_both_proofs() -> Result
 }
 
 #[tokio::test]
-async fn broker_birth_preparation_and_catalog_bootstrap_make_progress_together() -> Result<()> {
+async fn broker_birth_waits_for_catalog_admission() -> Result<()> {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     };
 
     struct Bootstrap {
+        refuse: bool,
+        accepted: Arc<AtomicBool>,
         entered: Arc<AtomicBool>,
         completed: Arc<AtomicBool>,
         catalog: Arc<tokio::sync::Notify>,
@@ -287,14 +291,19 @@ async fn broker_birth_preparation_and_catalog_bootstrap_make_progress_together()
     impl super::Host for Bootstrap {
         fn prepare_broker(&self, principal: &str, declared: &Definition) -> HandlerFuture<bool> {
             let admitted = principal == "app" && declared == &definition();
+            let accepted = self.accepted.clone();
             let entered = self.entered.clone();
             let completed = self.completed.clone();
             let catalog = self.catalog.clone();
             Box::pin(async move {
                 anyhow::ensure!(admitted, "preparation changed its declared owner/resource");
+                anyhow::ensure!(
+                    accepted.load(Ordering::SeqCst),
+                    "broker birth preceded admission"
+                );
                 entered.store(true, Ordering::SeqCst);
-                // Preparation cannot finish until the catalog runs. Awaiting
-                // either whole path before starting the other cannot pass.
+                // The catalog status wait and broker preparation can progress
+                // together after the initial catalog intent has been proved.
                 catalog.notified().await;
                 completed.store(true, Ordering::SeqCst);
                 Ok(true)
@@ -311,6 +320,8 @@ async fn broker_birth_preparation_and_catalog_bootstrap_make_progress_together()
             _args: Value,
         ) -> HandlerFuture<Value> {
             let admitted = principal == "app";
+            let refuse = self.refuse;
+            let accepted = self.accepted.clone();
             let validated = authority.validate_target(&scope, Some(&name), method);
             let entered = self.entered.clone();
             let catalog = self.catalog.clone();
@@ -320,13 +331,22 @@ async fn broker_birth_preparation_and_catalog_bootstrap_make_progress_together()
                 validated?;
                 match method {
                     "__catalogConfigure" => {
-                        anyhow::ensure!(
-                            entered.load(Ordering::SeqCst),
-                            "catalog bootstrap ran before broker preparation was polled"
-                        );
+                        anyhow::ensure!(!entered.load(Ordering::SeqCst));
+                        if refuse {
+                            return Err(super::super::error::error(
+                                super::super::ErrorCode::ConfigConflict,
+                                "retired name proof is missing",
+                            ));
+                        }
+                        accepted.store(true, Ordering::SeqCst);
+                        let mut pending = active;
+                        pending["state"] = json!("creating");
+                        return Ok(pending);
+                    }
+                    "__catalogStatus" => {
+                        anyhow::ensure!(entered.load(Ordering::SeqCst));
                         catalog.notify_one();
                     }
-                    "__catalogStatus" => (),
                     _ => anyhow::bail!("unexpected bootstrap call {method}"),
                 }
                 Ok(active)
@@ -334,28 +354,108 @@ async fn broker_birth_preparation_and_catalog_bootstrap_make_progress_together()
         }
     }
     let declared = definition();
-    let host = Bootstrap {
-        entered: Arc::new(AtomicBool::new(false)),
-        completed: Arc::new(AtomicBool::new(false)),
-        catalog: Arc::new(tokio::sync::Notify::new()),
-        active: json!({"state":"active","resource":declared.resource.id,
-            "operation":super::super::raft::operation("app", &declared)?,
-            "accepted_revision":"1",
-            "accepted_digest":hex::encode(Sha256::digest(serde_json::to_vec(&declared)?))}),
-    };
+    let active = json!({"state":"active","resource":declared.resource.id,
+        "operation":super::super::raft::operation("app", &declared)?,
+        "accepted_revision":"1",
+        "accepted_digest":hex::encode(Sha256::digest(serde_json::to_vec(&declared)?))});
     let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let observed = domain
-        .run(crate::asyncrt::timeout(
-            std::time::Duration::from_secs(1),
-            configure(&host, &[("app".into(), declared)], &[]),
-        ))
-        .await?;
+    for refuse in [false, true] {
+        let host = Bootstrap {
+            refuse,
+            accepted: Arc::new(AtomicBool::new(false)),
+            entered: Arc::new(AtomicBool::new(false)),
+            completed: Arc::new(AtomicBool::new(false)),
+            catalog: Arc::new(tokio::sync::Notify::new()),
+            active: active.clone(),
+        };
+        let declared = [("app".into(), declared.clone())];
+        let result = domain
+            .run(crate::asyncrt::timeout(
+                std::time::Duration::from_secs(1),
+                configure(&host, &declared, &[]),
+            ))
+            .await??;
+        assert_eq!(host.entered.load(Ordering::SeqCst), !refuse);
+        assert_eq!(host.completed.load(Ordering::SeqCst), !refuse);
+        if refuse {
+            let error = result.expect_err("refused catalog intent admitted a broker");
+            assert_eq!(
+                error
+                    .downcast_ref::<super::super::DeliveryError>()
+                    .unwrap()
+                    .code,
+                super::super::ErrorCode::ConfigConflict
+            );
+        } else {
+            result?;
+        }
+    }
     domain.shutdown().await;
-    observed??;
-    assert!(
-        host.completed.load(Ordering::SeqCst),
-        "catalog success dropped preparation"
-    );
+    Ok(())
+}
+
+#[test]
+fn pending_broker_activation_preserves_the_first_definite_refusal() -> Result<()> {
+    use std::{future::Future, task::Poll};
+
+    struct Bootstrap {
+        catalog_refuses: bool,
+        configured: Value,
+    }
+
+    impl super::Host for Bootstrap {
+        fn prepare_broker(&self, _: &str, _: &Definition) -> HandlerFuture<bool> {
+            if self.catalog_refuses {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Err(RuntimeError::NotReady.into()) })
+            }
+        }
+
+        fn rpc(
+            &self,
+            _: &str,
+            authority: native_event_rpc::Authority,
+            scope: String,
+            name: String,
+            method: &'static str,
+            _: Value,
+        ) -> HandlerFuture<Value> {
+            let validation = authority.validate_target(&scope, Some(&name), method);
+            let configured = self.configured.clone();
+            let catalog_refuses = self.catalog_refuses;
+            Box::pin(async move {
+                validation?;
+                match method {
+                    "__catalogConfigure" => Ok(configured),
+                    "__catalogStatus" if catalog_refuses => Err(RuntimeError::NotFound.into()),
+                    "__catalogStatus" => std::future::pending().await,
+                    _ => anyhow::bail!("unexpected bootstrap call {method}"),
+                }
+            })
+        }
+    }
+
+    let definition = definition();
+    for catalog_refuses in [false, true] {
+        let host = Bootstrap {
+            catalog_refuses,
+            configured: json!({"state":"creating","resource":definition.resource.id,
+                "operation":super::super::raft::operation("app", &definition)?}),
+        };
+        let definitions = [("app".into(), definition.clone())];
+        let mut activation = Box::pin(configure(&host, &definitions, &[]));
+        let mut context = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        let Poll::Ready(Err(error)) = activation.as_mut().poll(&mut context) else {
+            anyhow::bail!("activation did not return the failed branch's refusal");
+        };
+        let expected = if catalog_refuses {
+            RuntimeError::NotFound
+        } else {
+            RuntimeError::NotReady
+        };
+        assert_eq!(error.downcast_ref::<RuntimeError>(), Some(&expected));
+    }
     Ok(())
 }
 
@@ -441,11 +541,15 @@ async fn unproven_brokers_and_other_backends_require_current_adoption() -> Resul
     foreign["resource"]["id"] = json!("02020202020202020202020202020202");
     for (known, sharing) in [(false, true), (false, false), (true, false)] {
         let mut replies = Vec::new();
+        if !known {
+            let mut accepted = current.clone();
+            if sharing {
+                accepted["state"] = json!("creating");
+            }
+            replies.push(("__catalogConfigure", accepted));
+        }
         if sharing {
             replies.push(("__streamResolve", foreign.clone()));
-        }
-        if !known {
-            replies.push(("__catalogConfigure", current.clone()));
         }
         replies.extend([
             ("__catalogStatus", current.clone()),
@@ -528,7 +632,9 @@ async fn proved_catalog_rejects_revoked_binding_capabilities() -> Result<()> {
                 "accepted_digest":hex::encode(Sha256::digest(serde_json::to_vec(&declared)?))});
             let mut replies = Vec::new();
             if !known {
-                replies.push(("__catalogConfigure", current.clone()));
+                let mut pending = current.clone();
+                pending["state"] = json!("creating");
+                replies.push(("__catalogConfigure", pending));
             }
             replies.push(("__catalogStatus", current));
             let host = Proved(Host {

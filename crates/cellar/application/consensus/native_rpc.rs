@@ -80,6 +80,14 @@ pub(crate) fn binding_digest(operation: &str, digest: [u8; 32]) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// Bound the encoded argument independently of preparing or admitting a call.
+pub(crate) fn request_argument_limit(name: Option<&str>, max_bytes: usize) -> Result<usize> {
+    let overhead = name.map_or(12, |name| name.len().saturating_add(16));
+    max_bytes
+        .checked_sub(overhead)
+        .ok_or_else(|| super::CommandFailure::Overloaded.into())
+}
+
 pub(crate) fn encode_request(
     name: Option<&str>,
     args: &RpcData,
@@ -90,11 +98,10 @@ pub(crate) fn encode_request(
         RpcData::Structured(value) => value.len(),
         RpcData::Leased { .. } => anyhow::bail!(super::CommandFailure::UnsupportedCapability),
     };
-    let length = bytes
-        .checked_add(12)
-        .and_then(|n| n.checked_add(name.map_or(0, |name| name.len().saturating_add(4))))
-        .ok_or(super::CommandFailure::Overloaded)?;
-    ensure!(length <= max_bytes, super::CommandFailure::Overloaded);
+    ensure!(
+        bytes <= request_argument_limit(name, max_bytes)?,
+        super::CommandFailure::Overloaded
+    );
     let mut output = Vec::new();
     output.extend_from_slice(MAGIC);
     output.push(FORMAT);

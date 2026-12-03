@@ -146,7 +146,7 @@ exports and 6,560 required cells for the listed entries. The matrix includes
 The [handoff](handoff.md#remaining-work-in-the-users-order) records proof and
 qualification limits for each adapter.
 
-The [current handoff](handoff.md#current-cg-17-handoff-through-main-2deb5128d)
+The [current handoff](handoff.md#current-cg-17-handoff-through-main-01bac7db2)
 tracks the consolidated [PR #314](https://github.com/crabbuild/cellar/pull/314)
 against main `2deb5128d`. The PR catalog classifies 2,471 public symbols
 across 38 entries and lists 6,560 required cells. Another 2,797 compiled

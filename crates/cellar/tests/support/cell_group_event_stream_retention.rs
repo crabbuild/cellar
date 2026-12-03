@@ -36,7 +36,12 @@ pub(super) async fn read_page(
             Some(failure) if failure.code == events::ErrorCode::CursorExpired => {
                 Ok(json!({"error":failure.code.as_str(),"data":failure.data}))
             }
-            Some(failure) if failure.code == events::ErrorCode::DestinationDeleted => {
+            Some(failure)
+                if matches!(
+                    failure.code,
+                    events::ErrorCode::DestinationDeleted | events::ErrorCode::InvalidCursor
+                ) =>
+            {
                 Ok(json!({"error":failure.code.as_str()}))
             }
             _ => Err(error),
@@ -400,7 +405,7 @@ async fn restart_after_committed_ack(
     Ok(())
 }
 
-async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> Result<()> {
+async fn exercise(cluster: &mut ManagedCluster, cut: &Arc<ack_recovery::AckCut>) -> Result<()> {
     let broker = named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
     ensure!(broker != cluster.history);
     let catalog = named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
@@ -638,14 +643,100 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> R
         &consumer,
         &mut sequence,
         revision,
-        (continuation, last_ack),
+        (continuation, last_ack.clone()),
+    )
+    .await?;
+    recreate_stream(
+        cluster,
+        cut,
+        &consumer,
+        &mut sequence,
+        continuation,
+        last_ack,
     )
     .await
+}
+
+async fn recreate_stream(
+    cluster: &mut ManagedCluster,
+    cut: &Arc<ack_recovery::AckCut>,
+    consumer: &CellHistory,
+    sequence: &mut BTreeMap<String, u64>,
+    old_cursor: &str,
+    old_ack: Value,
+) -> Result<()> {
+    let successor = successor_definition();
+    let (app, configuration) = application_for_selector(
+        true,
+        Some(cut.clone()),
+        Some(retention_definition()),
+        Some(successor.clone()),
+    )?;
+    app.validate_configuration(&configuration)?;
+    for fixture in &mut cluster.fixtures {
+        fixture.application = app.clone();
+        fixture.event_streams = vec![successor.clone()];
+    }
+    named_service::restart(cluster)
+        .await
+        .context("retained restart with the selected successor")?;
+    activate(cluster).await?;
+    let status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
+    ensure!(
+        status["resource"] == successor.resource.id
+            && status["state"] == "active"
+            && status["accepted_revision"] == "1",
+        "the named binding did not adopt the new resource: {status}"
+    );
+    let empty = invoke(cluster, consumer, sequence, PAGE, Value::Null).await?;
+    ensure!(
+        empty["earliest"] == 1 && empty["end"] == 1 && empty["records"] == json!([]),
+        "the successor inherited retired broker data: {empty}"
+    );
+    ensure!(
+        invoke(
+            cluster,
+            consumer,
+            sequence,
+            PAGE,
+            json!({"cursor":old_cursor})
+        )
+        .await?
+            == json!({"error":"InvalidCursor"})
+    );
+    ensure!(invoke(cluster, consumer, sequence, "Ack", old_ack).await? == "StaleReceipt");
+    ensure!(invoke(cluster, consumer, sequence, "Effects", Value::Null).await? == 3);
+    let message = "published to the successor";
+    ensure!(invoke(cluster, consumer, sequence, "PublishS3", json!(message)).await? == 1);
+    let page = cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let pending = invoke(cluster, consumer, sequence, "Inspect", Value::Null).await?;
+            if pending["pending_rows"] == "0" {
+                return invoke(cluster, consumer, sequence, PAGE, Value::Null).await;
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("successor publication settling")??;
+    ensure!(
+        page["earliest"] == 1
+            && page["end"] == 2
+            && page["records"][0]["event"]["payload"]["value"] == message,
+        "the successor did not start its own publication history: {page}"
+    );
+    Ok(())
 }
 
 fn retention_definition() -> events::Definition {
     let mut definition = definition();
     definition.max_age_ms = AGE_MS;
+    definition
+}
+
+fn successor_definition() -> events::Definition {
+    let mut definition = retention_definition();
+    definition.resource.id = "02020202020202020202020202020202".into();
     definition
 }
 
@@ -656,8 +747,12 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
         catalog_fault::Store::default()
     });
     let cut = Arc::new(ack_recovery::AckCut::default());
-    let (app, configuration) =
-        application_for_selector(false, Some(cut.clone()), Some(retention_definition()))?;
+    let (app, configuration) = application_for_selector(
+        true,
+        Some(cut.clone()),
+        Some(retention_definition()),
+        Some(successor_definition()),
+    )?;
     app.validate_configuration(&configuration)?;
     let definitions = [
         ("Counter", Durability::Quorum),
@@ -671,6 +766,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
+    fixture.directory_cache_bytes = Some(2 << 20);
     fixture.effects = Some(RaftEffectOptions {
         callback_timeout_ms: 5000,
         ..Default::default()

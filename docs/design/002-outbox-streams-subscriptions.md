@@ -493,7 +493,7 @@ Creation/update proceeds as follows:
 | --- | --- |
 | `__sys_stream` | Singleton; stream UUID, partition, family, config revision, next offset, earliest offset, bytes/count, retention policy, logical time, lifecycle state |
 | `__sys_stream_events` | Offset PK; lane, sequence, immutable envelope bytes, encoded size, append time; unique `(lane, sequence)` |
-| `__sys_stream_producers` | Lane PK; accepted-through sequence, immutable source/principal identity, open/sealed status |
+| `__sys_stream_producers` | Lane PK; accepted-through and pruned-through sequences, immutable source/principal identity, open/sealed status |
 | `__sys_stream_subscriptions` | Subscription UUID PK; unique live name, generation, checkpoint, start definition, required flag, paused/active/expired state, next lease generation, retry deadline |
 | `__sys_stream_leases` | Subscription PK; lease generation, random token, fetch request UUID, first/last offset, issued time, expiry, attempts |
 | `__sys_stream_ack_receipts` | Subscription PK; last acknowledged lease generation/token and end offset |
@@ -607,7 +607,7 @@ Validate reply watermarks as well as identity: acceptance cannot be below the se
 
 - Already accepted sequences need no original offset in the reply.
 - This is why the outbox append RPC is internal: an arbitrary caller cannot reuse a lane sequence with different bytes.
-- For retained duplicates the destination can compare the envelope digest and reject conflicts; after payload expiry the protocol relies on the authorized immutable source lane.
+- For retained duplicates the destination requires the original envelope bytes. A missing retained event is a protocol failure. After pruning has committed for that sequence, the protocol relies on the authorized immutable source lane.
 - A byte-comparison guarantee for arbitrary historical client requests would require additional unbounded receipts and is outside this contract.
 
 - Transient routing, capacity, timeout, and availability errors schedule bounded exponential backoff with injected jitter, capped at 60 seconds.
@@ -758,7 +758,7 @@ Retention must be configured explicitly at stream creation. Configuration includ
 
 Age and capacity select an oldest-prefix deletion candidate. Live delivery leases cap that candidate so their batches remain available through lease expiry. Read-only cursor requests copy a bounded snapshot under the same serialization boundary; deletion after that copy cannot invalidate its bytes.
 
-Delete the eligible prefix in bounded transactions and atomically advance the earliest offset and byte/row counters. If protected leases or a bounded sweep prevent sufficient reclamation, reject append with `StreamFull` and retry later. An admissible batch can leave a committed sweep on refusal so the retry can continue from the new retention floor. Only a successful append advances the producer prefix. A batch that exceeds the stream's total capacity leaves its history intact. Maximum bytes is a hard admission limit. Maximum age is a reclamation target that live leases and maintenance delay may temporarily extend.
+Delete the eligible prefix in bounded transactions and atomically advance the earliest offset, byte and row counters, and each affected lane's pruning watermark. If protected leases or a bounded sweep prevent sufficient reclamation, reject append with `StreamFull` and retry later. An admissible batch can leave a committed sweep on refusal so the retry can continue from the new retention floor. Only a successful append advances the accepted producer prefix. A batch that exceeds the stream's total capacity leaves its history intact. Maximum bytes is a hard admission limit. Maximum age is a reclamation target that live leases and maintenance delay may temporarily extend.
 
 - Maintenance schedules an age deadline only when the first retained record lies inside the current deletion frontier.
 - A required checkpoint can protect the entire prefix indefinitely; without a lease-expiry deadline, that state has no periodic age wake.

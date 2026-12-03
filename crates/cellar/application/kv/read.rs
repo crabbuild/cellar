@@ -69,7 +69,7 @@ fn inline(
     if integer(installed, "count")? != 2 {
         return Ok(None);
     }
-    let at = now();
+    let at = super::raft_expiry::observe(storage, now())?;
     let mut remaining = result_limit.saturating_sub(256);
     let mut rows = Vec::new();
     let mut values = Vec::new();

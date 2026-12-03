@@ -35,6 +35,7 @@ fn service(catalog: bool) -> Result<RaftClass> {
     Ok(super::super::native_services::event_service(
         &configuration,
         &[definition()],
+        &Default::default(),
         catalog,
     )?)
 }
@@ -345,7 +346,7 @@ async fn event_stream_enrollment_installs_declared_state_and_subscriptions_atomi
         let options = super::super::NativeCellConfiguration::default().options("shop");
         let configuration = super::super::AdmittedCellConfiguration::from_options(&options)?;
         let class = super::super::native_services::event_service(
-            &configuration, std::slice::from_ref(&definition), false,
+            &configuration, std::slice::from_ref(&definition), &Default::default(), false,
         )?;
         let root = tempfile::tempdir()?;
         let mut database = crate::storage::CommandDatabase::open(
@@ -808,7 +809,12 @@ fn event_services_refuse_sql_only_profiles_without_raising_their_quotas() -> Res
         }));
     let options = super::super::NativeCellConfiguration::default().options("shop");
     let configuration = super::super::AdmittedCellConfiguration::from_options(&options)?;
-    let large = super::super::native_services::event_service(&configuration, &[large], false)?;
+    let large = super::super::native_services::event_service(
+        &configuration,
+        &[large],
+        &Default::default(),
+        false,
+    )?;
     assert!(large.validate_event_host(&host, limits).is_err());
     assert_eq!(host.max_input_bytes, 16 << 10);
     host.max_input_bytes = 2 << 20;

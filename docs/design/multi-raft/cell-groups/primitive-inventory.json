@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "7a70326e04635a581b51442c71f8dbbd3a9fd84b240ed1d3f62f39d4ab622c9b",
-    "crates/cellar/application/mod.rs": "9e08458f091d08ea64237a735724419c7b5ae3869244f4c383431d8ca8fd4928",
+    "crates/cellar/application/mod.rs": "f15540a70dac6f074b54825d41d6e1d4db8b16ecc094f1d0a367a68bb28d0731",
     "packages/cellar-sdk/index.d.ts": "4fc5bfd9aed27a5e2eda34e7b20968e54afc5d9861a3d0332ded345b8f6c6912",
     "packages/cellar-sdk/rpc/client.d.ts": "ee387d1f0d223cb3016eca8be5122a7b55086441f5d820f85398acb860bb28fe",
     "packages/cellar-sdk/rpc/index.d.ts": "b6d65c410386d6e94207b9da3b9ede7e23ad03c788a26c54e88ae276459da1bc",
@@ -371,6 +371,7 @@
       "family": "event-stream",
       "symbols": [
         "cellar::sdk::Registry::raft_event_stream",
+        "cellar::sdk::Registry::raft_event_stream_successor",
         "cellar::sdk::event_stream::Stream",
         "cellar::sdk::event_stream::Stream::configure",
         "cellar::sdk::event_stream::Stream::read",

@@ -60,7 +60,7 @@ pub(crate) fn operator(storage: Storage, args: RpcData) -> Result<Option<RpcData
     {
         return Ok(None);
     }
-    let at = now();
+    let at = super::clock::observe(&storage, now())?;
     let cutoff = limits
         .retention_ms
         .map_or(i64::MIN, |ms| at.saturating_sub(ms));

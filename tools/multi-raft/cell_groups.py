@@ -30,6 +30,13 @@ from read_cohort_evidence import CASE as READ_COHORT_CASE, observations as read_
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "native_cell_groups_archive_controller"
 ARCHIVE_FAIRNESS_CASE = "rustfs_short_archived_groups_checkpoint_and_recover_independently"
+KV_PAYLOAD_SUITE = "public-kv-payload-recovery"
+KV_PAYLOAD_PROFILES = {
+    "rustfs_kv_payload_reads_resume_after_outage_and_retained_restart":
+        ("payload refusal and read recovery",),
+    "rustfs_kv_payload_survives_collection_and_replay_from_an_older_cut":
+        ("older payload archive minimum=Quorum", "older payload archive minimum=S3"),
+}
 NAMED_BINDING_CASES = {
     "rustfs_ordinary_named_cell_bindings_use_shared_group_quorum": False,
     "rustfs_interrupted_named_bindings_recover_after_retained_restart": True,
@@ -670,6 +677,15 @@ SUITES = {
         "Both image forms with low-level RF3 archive fixtures. Missing and corrupt bytes "
         "refuse coverage; actual collection preserves old retained cuts and entered readers. "
         "The fixture seeds a KV row directly; ordinary SDK and independent host durability remain separate gates.",
+    ),
+    KV_PAYLOAD_SUITE: (
+        "native_cell_groups_primitives",
+        tuple(KV_PAYLOAD_PROFILES),
+        "public KV payload refusal and older-cut byte recovery",
+        "Separate managed fleets for missing/corrupt payload refusal and valid older-cut recovery. "
+        "Both image forms retain the original public byte checks and deadlines. The older-cut case "
+        "checks both Quorum/S3 namespace minima after replacement and collection. Voters share a "
+        "host process. Independent voter loss and restored public ingress remain separate gates.",
     ),
     "filesystem-disaster": (
         "native_cell_groups_archive",
@@ -1637,6 +1653,17 @@ def docker_configuration(profile, environment):
     return {"context": context, "socket": str(socket), "image": image}
 
 
+def kv_payload_profiles(output, selection):
+    profiles = KV_PAYLOAD_PROFILES[selection]
+    expected = {f"KV {profile} RustFS=true extents={extents} Axum=false: PASS"
+                for profile in profiles for extents in ("false", "true")}
+    prefixes = tuple(f"KV {profile} " for profile in profiles)
+    observed = [line for line in output.splitlines() if line.startswith(prefixes)]
+    if len(observed) != len(expected) or set(observed) != expected:
+        raise ValueError(f"{selection} lacks its exact RustFS payload profiles")
+    return sorted(observed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(SUITES), default="archive",
@@ -1649,7 +1676,8 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
+    isolated_cases = docker_suite or args.suite in ("binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
+    if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1738,13 +1766,12 @@ def main():
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]
-        if args.suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
+        if args.suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", KV_PAYLOAD_SUITE):
             # Large coroutine layouts make incremental cache serialization a
             # poor fit for the constrained local qualification machine.
             env.update(CARGO_INCREMENTAL="0", CARGO_BUILD_JOBS="1")
             record["build_environment"] = {key: env[key] for key in ("CARGO_INCREMENTAL", "CARGO_BUILD_JOBS")}
         operator_cli = None
-        isolated_cases = docker_suite or args.suite in ("binding-capacity", "queue-primitives")
         for number, selection in enumerate(("--list", *cases)):
             # Each standalone RustFS case must start from its own catalog
             # namespace. Reusing one prefix makes a later case observe an
@@ -1758,7 +1785,8 @@ def main():
             if (selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
-            elif number and (docker_suite or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
+            elif number and (docker_suite or args.suite == KV_PAYLOAD_SUITE
+                             or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
                              or args.suite in ("controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
@@ -1864,6 +1892,21 @@ def main():
                     "case": selection, "path": ledger.name, "sha256": sha(ledger),
                     "records": len(rows),
                 }
+            if number and args.suite == KV_PAYLOAD_SUITE:
+                try:
+                    profiles = kv_payload_profiles(output, selection)
+                except ValueError as error:
+                    record["failed_cases"].append(selection)
+                    record.setdefault("evidence_failures", []).append({
+                        "case": selection, "reason": str(error),
+                    })
+                    save()
+                    if not args.keep_going:
+                        raise
+                    print(f"FAIL {selection}: incomplete KV payload evidence; continuing independent cases",
+                          flush=True)
+                    continue
+                record.setdefault("kv_payload_profiles", {})[selection] = profiles
             if number and selection == ARCHIVE_OWNER_CASE:
                 rows = archive_owner_observations(output, selection)
                 ledger = out / f"{number:02}-physical-owner-evidence.json"

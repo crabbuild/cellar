@@ -123,6 +123,89 @@ async fn fire(runtime: &RuntimeManager, id: &str, op: u64) -> Result<()> {
     Ok(())
 }
 
+async fn resume_stream_after_restart(runtime: &RuntimeManager, first_alarm: u64) -> Result<()> {
+    for op in first_alarm..first_alarm + 8 {
+        let observed = call(runtime, "status", "stream").await?;
+        if observed["state"] == serde_json::to_value(State::Waiting)? {
+            return Ok(());
+        }
+        assert_eq!(
+            observed["state"],
+            serde_json::to_value(State::Queued)?,
+            "{observed}"
+        );
+        fire(runtime, "stream", op).await?;
+    }
+    state(runtime, "stream", State::Waiting).await
+}
+
+async fn expiry_refuses_history_streams_and_restart(runtime: &RuntimeManager) -> Result<()> {
+    async fn rpc(
+        runtime: &RuntimeManager,
+        method: &str,
+        argument: Value,
+    ) -> Result<StructuredValue> {
+        let reply = runtime
+            .rpc(
+                scope(EXPIRING_STREAM_INSTANCE),
+                Some(format!("orders/{EXPIRING_STREAM_INSTANCE}")),
+                method.into(),
+                cellar::application::encode_rpc(&StructuredValue::from_json(json!([argument]))?)?,
+                Some(cellar::engine_api::next_request_id()),
+            )
+            .await?;
+        cellar::application::decode_rpc_result(&reply.data)
+    }
+
+    let id = EXPIRING_STREAM_INSTANCE;
+    call(runtime, "create", id).await?;
+    fire(runtime, id, 263).await?;
+    state(runtime, id, State::Waiting).await?;
+    assert_eq!(call(runtime, "read-stream", id).await?, 3);
+    let history = rpc(runtime, "__wfHistory", json!({"cursor":0}))
+        .await
+        .context("read Workflow history before its retention deadline")?;
+    assert!(matches!(field(&history, "count").root, CloneValue::Number(count) if count > 0.0));
+    let selector = json!({"name":"bytes","count":1});
+    let manifest = rpc(runtime, "__wfStreamOpen", selector.clone())
+        .await?
+        .to_json()?;
+    let chunk = json!({
+        "id":manifest["__cellarWorkflowStream"]["id"],
+        "generation":manifest["generation"],
+        "index":0
+    });
+    assert!(chunk["id"].is_string());
+    rpc(runtime, "__wfStreamRead", chunk.clone()).await?;
+
+    call(runtime, "event", id).await?;
+    fire(runtime, id, 264).await?;
+    let deadline = runtime
+        .alarm(&scope(id))
+        .context("retention cleanup alarm")?;
+    assert!(deadline <= cellar::ownership_store::now_ms() as i64);
+    for (method, argument) in [
+        ("__wfHistory", json!({"cursor":0})),
+        ("__wfStreamOpen", selector),
+        ("__wfStreamRead", chunk.clone()),
+        ("__wfRestart", json!({})),
+    ] {
+        let failure = rpc(runtime, method, argument).await.unwrap_err();
+        assert!(
+            failure.to_string().contains("instance does not exist"),
+            "{method}: {failure:#}"
+        );
+        assert_eq!(runtime.alarm(&scope(id)), Some(deadline));
+    }
+    fire(runtime, id, 265).await?;
+    assert_eq!(runtime.alarm(&scope(id)), None);
+    call(runtime, "create", id).await?;
+    state(runtime, id, State::Queued).await?;
+    let failure = rpc(runtime, "__wfStreamRead", chunk).await.unwrap_err();
+    assert!(failure.to_string().contains("stream generation retired"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_workflow_journals_controls_retries_and_cancellation() -> Result<()> {
     cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
@@ -538,6 +621,23 @@ async fn run() -> Result<()> {
         signals.v2_rollback.lock().unwrap().last().unwrap().0,
         "reserve"
     );
+    call(&runtime, "create", "rollback-held-failure").await?;
+    fire(&runtime, "rollback-held-failure", 180).await?;
+    let driving = runtime.clone();
+    let held =
+        cellar::asyncrt::spawn(async move { fire(&driving, "rollback-held-failure", 181).await });
+    signals.rollback_started.notified().await;
+    call(&runtime, "pause", "rollback-held-failure").await?;
+    state(&runtime, "rollback-held-failure", State::WaitingForPause).await?;
+    signals.release_rollback.notify_one();
+    held.await??;
+    state(&runtime, "rollback-held-failure", State::Paused).await?;
+    call(&runtime, "resume", "rollback-held-failure").await?;
+    fire(&runtime, "rollback-held-failure", 182).await?;
+    state(&runtime, "rollback-held-failure", State::Errored).await?;
+    let failed = call(&runtime, "status", "rollback-held-failure").await?;
+    assert_eq!(failed["rollback"]["outcome"], "failed");
+    assert_eq!(failed["rollback"]["error"]["message"], "held refund failed");
     call(&runtime, "create", "stream").await?;
     call(&runtime, "create", "bad-delay").await?;
     fire(&runtime, "bad-delay", 129).await?;
@@ -596,6 +696,27 @@ async fn run() -> Result<()> {
         call(&runtime, "read-stream", "stream").await?,
         2 * 1024 * 1024 + 17
     );
+    call(&runtime, "select-stream-wait", "stream").await?;
+    resume_stream_after_restart(&runtime, 400).await?;
+    assert_eq!(signals.stream_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        call(&runtime, "read-stream", "stream").await?,
+        2 * 1024 * 1024 + 17
+    );
+
+    call(&runtime, "restart", "stream").await?;
+    fire(&runtime, "stream", 410).await?;
+    state(&runtime, "stream", State::Queued).await?;
+    runtime.swap_out_cell(&scope("stream"), 1).await?;
+    runtime.start_cell(scope("stream"), 1, false).await?;
+    runtime.publish_cell(&scope("stream"), 1)?;
+    resume_stream_after_restart(&runtime, 411).await?;
+    assert_eq!(signals.stream_runs.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        call(&runtime, "read-stream", "stream").await?,
+        2 * 1024 * 1024 + 17
+    );
+    expiry_refuses_history_streams_and_restart(&runtime).await?;
     call(&runtime, "create", "main").await?;
     assert!(
         !bucket.list("").await?.is_empty(),
@@ -710,6 +831,8 @@ async fn run() -> Result<()> {
     concurrent.await??;
     assert_eq!(signals.race_calls.load(Ordering::SeqCst), 1);
     state(&runtime, "race", State::Waiting).await?;
+    let continuations = signals.race_continuations.load(Ordering::SeqCst);
+    assert!(continuations > 0);
     call(&runtime, "terminate", "race").await?;
     state(&runtime, "race", State::Terminated).await?;
     call(&runtime, "restart", "race").await?;
@@ -725,6 +848,11 @@ async fn run() -> Result<()> {
         signals.race_calls.load(Ordering::SeqCst),
         2,
         "an older drive cannot overwrite a restarted and terminated generation"
+    );
+    assert_eq!(
+        signals.race_continuations.load(Ordering::SeqCst),
+        continuations,
+        "the retired handler resumed after its step returned"
     );
     call(&runtime, "create", "hung").await?;
     let fired = runtime.clone();
@@ -955,6 +1083,7 @@ async fn run() -> Result<()> {
         "rollback",
         "rollback-failed",
         "rollback-held",
+        "rollback-held-failure",
         "bad-delay",
         "terminate-rollback",
         "stream",

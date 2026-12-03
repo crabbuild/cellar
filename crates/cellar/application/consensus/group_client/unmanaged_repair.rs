@@ -379,7 +379,7 @@ impl RaftGroupHandle {
         let domain = &self.owner.handle.domain;
         super::drain::within(domain, deadline, async {
             domain
-                .run(directory.require_unmanaged_selected_route(route))
+                .run(Box::pin(directory.require_unmanaged_selected_route(route)))
                 .await
                 .map_err(|_| RuntimeError::Closed)?
                 .map_err(|error| match error {

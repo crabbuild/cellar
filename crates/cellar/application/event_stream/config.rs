@@ -71,6 +71,14 @@ pub struct Definition {
     pub subscriptions: Vec<SubscriptionDefinition>,
 }
 
+/// A compiled next incarnation of a registered resource. It is eligible
+/// only after the catalog proves terminal retirement of its predecessor.
+#[derive(Clone, Serialize)]
+pub(crate) struct Successor {
+    pub predecessor: Resource,
+    pub definition: Definition,
+}
+
 impl Definition {
     pub fn validate(&self) -> Result<()> {
         self.resource.validate()?;

@@ -186,6 +186,21 @@ impl CellQueryExecution {
     ) -> Result<CellQueryResponse, CellDispatchError> {
         let cell = &attempt.request().cell;
         let schema = self.dispatcher.class.schema_digest();
+        let kv_inline_read = self.dispatcher.class.kv_inline_read_contract().as_ref()
+            == Some(&self.request.contract);
+        let trace_kv_stage = |phase| {
+            if kv_inline_read {
+                tracing::debug!(
+                    target: "cellar::raft::resource_read",
+                    phase,
+                    invocation = ?self.request.invocation,
+                    group = ?attempt.route().history,
+                    ordinal = attempt.ordinal(),
+                    deadline_ms = attempt.deadline_ms(),
+                    "executing KV read"
+                );
+            }
+        };
         let consistency = match &self.request.consistency {
             CellQueryConsistency::Stale => CellReadConsistency::Stale,
             CellQueryConsistency::RecentSource { max_age_ms } => {
@@ -215,6 +230,7 @@ impl CellQueryExecution {
             // A parked local read must finish the same fresh-quorum wake as a
             // command before selecting a SQL image. Explicit historical modes
             // retain their separate consistency and admission contracts.
+            trace_kv_stage("routing-read");
             runtime
                 .routing_status(attempt.route().history, attempt.deadline_ms())
                 .await
@@ -258,6 +274,7 @@ impl CellQueryExecution {
         };
         let mut consistency = consistency;
         let mut selected = loop {
+            trace_kv_stage("waiting-for-read-index");
             let authority = runtime
                 .read_authority(
                     attempt.route().history,
@@ -271,6 +288,7 @@ impl CellQueryExecution {
                 return Err(CellDispatchError::Invalid("destination route binding"));
             }
             let observed = authority.cell().version.clone();
+            trace_kv_stage("reading-sql");
             match read_selected(authority).await {
                 Err(error) => match classify_query_error(error, may_wait) {
                     QueryError::WaitForChange => {
@@ -324,8 +342,7 @@ impl CellQueryExecution {
             .queue_operator_read_contract()
             .as_ref()
             == Some(&self.request.contract)
-            || self.dispatcher.class.kv_inline_read_contract().as_ref()
-                == Some(&self.request.contract))
+            || kv_inline_read)
             && self.dispatcher.host_binding()?.0.minimum_durability
                 == cellar_logic::consensus::Durability::S3;
         let binding_prepare = matches!(self.admission, QueryAdmission::BindingPrepare(_));
@@ -339,6 +356,7 @@ impl CellQueryExecution {
                 .s3
                 .as_ref()
                 .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady))?;
+            trace_kv_stage("waiting-for-archive");
             let settled = client
                 .query(
                     runtime,
@@ -347,6 +365,7 @@ impl CellQueryExecution {
                     attempt.deadline_ms(),
                 )
                 .await?;
+            trace_kv_stage("checking-archive-authority");
             settled
                 .proof
                 .require_current(&self.dispatcher.domain, attempt.deadline_ms())
@@ -384,6 +403,7 @@ impl CellQueryExecution {
             selected = *settled.selected;
             selected.retain_archive(settled.proof);
         }
+        trace_kv_stage("issuing-version");
         let token = self
             .dispatcher
             .keys

@@ -60,6 +60,8 @@ pub(super) struct UnmanagedRepairAppend {
     term: Term,
     revision: LogIndex,
     deadline: u64,
+    // The transport routes lead back to this runtime. Keep only the
+    // synchronous registry-lock capability in the queued proposal.
     transport: Arc<dyn UnmanagedRepairTransport>,
     standby: Option<UnmanagedStandby>,
 }
@@ -94,13 +96,13 @@ impl UnmanagedRepairAppend {
         })
     }
 
-    pub(super) fn append<T>(
+    pub(super) fn append(
         &self,
         term: Term,
         revision: LogIndex,
         domain: &crate::asyncrt::DomainToken,
-        append: impl FnOnce() -> T,
-    ) -> Result<T, RuntimeError> {
+        append: impl FnOnce() -> raft::Result<()>,
+    ) -> Result<raft::Result<()>, RuntimeError> {
         if term != self.term || revision != self.revision {
             return Err(RuntimeError::StaleCompletion);
         }

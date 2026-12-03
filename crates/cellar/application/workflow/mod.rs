@@ -34,9 +34,11 @@ mod history;
 mod journal_key;
 mod operator;
 mod replay;
+mod restart;
 mod rollback;
 mod steps;
 mod stream;
+mod stream_gc;
 mod turn;
 mod types;
 pub(crate) use turn::join_turn;
@@ -108,10 +110,14 @@ fn check_event_type(name: &str) -> Result<()> {
 }
 
 fn check_horizon(ms: f64, what: &str) -> Result<()> {
+    check_horizon_at(ms, what, cell::now())
+}
+
+fn check_horizon_at(ms: f64, what: &str, at: i64) -> Result<()> {
     ensure!(
         ms.is_finite()
             && ms >= 0.0
-            && ms < i64::MAX.saturating_sub(cell::now()) as f64
+            && ms < i64::MAX.saturating_sub(at) as f64
             && limits()
                 .max_sleep_ms
                 .is_none_or(|maximum| ms <= maximum as f64),

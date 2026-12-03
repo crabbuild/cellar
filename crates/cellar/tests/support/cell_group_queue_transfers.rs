@@ -187,21 +187,82 @@ async fn exercise_receipt_expiry(s: &Scenario) -> Result<()> {
     Ok(())
 }
 
+async fn exercise_bounded_redrive(s: &Scenario) -> Result<()> {
+    admin(&s.cluster, QUEUE, json!({"op":"pause"})).await?;
+    let bodies = (0..10_u8)
+        .map(|index| (format!("message-{index}"), vec![index; 1700]))
+        .collect::<Vec<_>>();
+    // Each message fits the fixture's 16 KiB binding request, including the
+    // probe's numeric-array encoding. The combined bodies alone exceed it.
+    for (count, (id, body)) in bodies.iter().enumerate() {
+        let batch = json!([{
+            "transferId": format!("seed-{id}"),
+            "deadLetterSource": QUEUE,
+            "entry": {"id":id, "body":body, "contentType":"bytes", "size":body.len()},
+        }]);
+        accepted(&s.cluster, batch, count as u64 + 1).await?;
+    }
+    let result = admin(
+        &s.cluster,
+        DEAD,
+        json!({"op":"redrive","limit":bodies.len()}),
+    )
+    .await?;
+    ensure!(
+        result["redriven"].as_u64() == Some(bodies.len() as u64),
+        "redrive result: {result}"
+    );
+    s.empty(DEAD).await?;
+    let restored = admin(&s.cluster, QUEUE, json!({"op":"peek","limit":bodies.len()})).await?;
+    let rows = restored["messages"]
+        .as_array()
+        .context("redriven Queue rows")?;
+    ensure!(rows.len() == bodies.len());
+    let mut transfers = BTreeSet::new();
+    for (id, expected) in &bodies {
+        let row = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(id.as_str()))
+            .context("redriven identity")?;
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(row["bodyBase64"].as_str().context("redriven payload")?)?;
+        ensure!(&payload == expected, "redrive changed {id} bytes");
+        let transfer = row["provenance"]["transferId"]
+            .as_str()
+            .context("redrive transfer ID")?;
+        ensure!(transfer != format!("seed-{id}") && transfers.insert(transfer));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TransferCase {
+    Identity,
+    Expiry,
+    BoundedRedrive,
+}
+
 pub async fn qualify_receipt_expiry(real: bool, external: bool) -> Result<()> {
-    qualify_scenario(real, external, true).await
+    qualify_scenario(real, external, TransferCase::Expiry).await
 }
 
 pub async fn qualify(real: bool, external: bool) -> Result<()> {
-    qualify_scenario(real, external, false).await
+    qualify_scenario(real, external, TransferCase::Identity).await
 }
 
-async fn qualify_scenario(real: bool, external: bool, expiry: bool) -> Result<()> {
-    let prefix = match (expiry, external) {
-        (true, true) => "queue-transfer-horizon-axum",
-        (true, false) => "queue-transfer-horizon-native",
-        (false, true) => "queue-transfer-axum",
-        (false, false) => "queue-transfer-native",
+pub async fn qualify_bounded_redrive(real: bool) -> Result<()> {
+    qualify_scenario(real, false, TransferCase::BoundedRedrive).await
+}
+
+async fn qualify_scenario(real: bool, external: bool, case: TransferCase) -> Result<()> {
+    let (prefix, label) = match (case, external) {
+        (TransferCase::Expiry, true) => ("queue-transfer-horizon-axum", "HORIZON"),
+        (TransferCase::Expiry, false) => ("queue-transfer-horizon-native", "HORIZON"),
+        (TransferCase::Identity, true) => ("queue-transfer-axum", "IDENTITY"),
+        (TransferCase::Identity, false) => ("queue-transfer-native", "IDENTITY"),
+        (TransferCase::BoundedRedrive, _) => ("queue-bounded-redrive", "BOUNDED_REDRIVE"),
     };
+    let expiry = matches!(case, TransferCase::Expiry);
     for rooted in [false, true] {
         let store = Arc::new(if real {
             catalog_fault::Store::around(rustfs::store(prefix, rooted)?)
@@ -220,17 +281,21 @@ async fn qualify_scenario(real: bool, external: bool, expiry: bool) -> Result<()
                 RaftEffectOptions::default().callback_timeout_ms
             },
             expiry.then_some(RECEIPT_RETENTION_MS),
-            2,
+            if matches!(case, TransferCase::BoundedRedrive) {
+                4
+            } else {
+                2
+            },
             Durability::Quorum.into(),
         )
         .await?;
         let domain = s.cluster.fixtures[0].domain.clone();
         let result = domain
             .run(async {
-                if expiry {
-                    exercise_receipt_expiry(&s).await
-                } else {
-                    exercise(&mut s).await
+                match case {
+                    TransferCase::Identity => exercise(&mut s).await,
+                    TransferCase::Expiry => exercise_receipt_expiry(&s).await,
+                    TransferCase::BoundedRedrive => exercise_bounded_redrive(&s).await,
                 }
             })
             .await;
@@ -241,8 +306,9 @@ async fn qualify_scenario(real: bool, external: bool, expiry: bool) -> Result<()
         }
         result??;
         cleanup?;
-        let case = if expiry { "HORIZON" } else { "IDENTITY" };
-        eprintln!("QUEUE_TRANSFER_{case} realRustFS={real} extents={rooted} axum={external}: PASS");
+        eprintln!(
+            "QUEUE_TRANSFER_{label} realRustFS={real} extents={rooted} axum={external}: PASS"
+        );
     }
     Ok(())
 }

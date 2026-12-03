@@ -464,11 +464,13 @@ pub(super) async fn start_with_recovery_observer(
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
     if let Some(capacity) = capacity {
+        // Keep one slot for the parent and one for its child. The child's
+        // independent source proof must run while both are retained.
+        fixture.ordinary_admission = Some((2, 64 * 1024));
+        fixture.max_dispatch_invocations = Some(2);
         fixture.max_retained_receipts = Some(capacity.retained_receipts);
         fixture.max_client_identities = capacity.clients;
         fixture.max_cell_image_bytes = image_bytes;
-        // The parent and child retain both namespace slots at the source proof.
-        fixture.dispatch_invocations = Some(2);
     }
     Box::pin(ManagedCluster::start_with_applications(
         fixture,

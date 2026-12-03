@@ -74,6 +74,7 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
+RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
 MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
@@ -466,7 +467,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     slots, _ = execution_slots(planned)
     diagnostic = planned.get("diagnostic", False)
     entry, scenario = planned["entry"], planned["scenario"]
-    retry = scenario == "retry" and entry in {"sql-binding", "kv-binding", "kv-stateless-identity", "queue"}
+    retry = scenario == "retry" and entry in RETRY_ENTRIES
     leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
     guest_retry = planned.get("guest_storage_retry")

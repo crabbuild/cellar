@@ -1008,6 +1008,22 @@ verifier stores and releases journal locks before closing runtime/SQL ownership.
 Fresh verifier stores are required on restart. No unrelated domain work is joined
 through this archive-specific drain.
 
+### Binding source proof admission
+
+An admitted parent and its child can occupy every ordinary controller slot
+while the child waits for a linearizable source decision. Binding source
+proofs have an independent byte and item budget. A proof received from another
+replica uses a second budget so a node's outstanding outbound reads cannot
+exclude replies to other nodes' proofs. Each budget uses `max_commands` and
+`max_command_bytes` as its ceiling. Both retain admission through physical
+read completion and response delivery. The existing per-namespace dispatcher,
+request, SQL and archive limits also apply.
+
+Only the private binding source decision read can enter either budget. It
+still requires the original deadline, exact source identity and route,
+linearizable selection, and the declared durability proof. A positive S3
+decision also requires the independently archived cut and a fresh source check.
+
 ### Local command S3 response gate
 
 `CellGroupDispatcher::with_s3` binds local command settlement to a controller in

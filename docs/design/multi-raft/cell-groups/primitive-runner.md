@@ -786,6 +786,15 @@ attempt manifest has SHA-256
 `3c6123f0b454419e8bbf3650231108819732590aa467a8b234440519823db9e8`.
 The remaining constrained retry profiles and the combined source are open.
 
+At `28848bdfc`, the signed KV operator retry passed on Docker with
+RustFS for managed extent/S3 and materialized/Quorum at occupancy one.
+An independent voter observed the committed revision after the lost reply.
+Replaying the signed edit returned the same receipt, and changing the input
+under that identity refused. The verifier checked four records across two
+groups and six fault observations in each profile. The scoped report is
+diagnostic and has SHA-256
+`d9dae1f1f951df9565da4cdc9701684f909f2e5bd0d4c7bebf61c931fcaf1d07`.
+
 The leader driver keeps the original text, bytes and external stream across
 replacement and retained restart. It continues the original list cursor
 through the restarted voter on each public path, checks metadata and expiry
@@ -801,10 +810,25 @@ old deadline while the newer value's TTL is still live. Each readback
 records the successor's wall and monotonic clocks immediately before and
 after the public request. The verifier ties those samples to the measured
 clock changes and reconstructs the original and rearmed value, metadata and
-list expiry hashes. It rejects an absent read after the original expiry, a
+list expiry hashes. Each cut must install the same offset on all three voters
+with one confirmation in the runner journal. The verifier checks continuity
+from each voter's previous offset and refuses unobserved offsets in the journal.
+It rejects an absent read after the original expiry, a
 rearmed read before the old expiry or after the new one, and a deadline that
 differs from the public list result. The expanded clock run still needs
 constrained Docker and RustFS results.
+
+The positive TTL drill runs the three setup writes, absent readbacks and
+rearm writes concurrently within their respective phases. The original
+owner's post-commit clock and the public list's rounded expiration both bound
+the wait for idle expiry. The successor samples its wall and monotonic clocks
+before and after the entire batch of concurrent absent readbacks. For the rewind it
+targets 2,500 ms before the earliest recorded original deadline. If expiry
+recovery arrives too late and would require a step greater than 5,500 ms,
+the test refuses before changing those clocks. The runner keeps the production
+node lease configuration and the original request and enrollment deadlines.
+The readback still has to finish before the captured expiry. A separate
+physical lease-expiry run must demonstrate refusal after authority is lost.
 
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback
@@ -825,6 +849,22 @@ The original forward and backward clock checks still need a constrained run
 with the renewal trace and the journal's confirmed host offset timestamps.
 The case still needs the ordinary TTL readbacks within their original
 deadlines and a physical refusal after ownership expires.
+
+The Docker attempt at `18d379fe3` preceded the bounded rewind. The managed
+extent/S3 clock profile changed all three voter offsets to -34,800 ms.
+All three voters logged `NodeLeaseExpired`, and the SDK returned an
+unambiguous 503 before the runner recorded TTL readback evidence. At that
+source the ingress used the startup message for a closed service. The voter
+now distinguishes those states. The clock driver also labels the original
+TTL write, receipt replay, rewound readback, rearm and advanced readback.
+
+Two leader attempts from the same source reached the replacement's retained
+restart. The managed materialized/Quorum SDK read returned an ambiguous
+`Unavailable`. The managed extent/S3 SDK cleanup delete returned an
+ambiguous `DeadlineExceeded`. Both preserved the submitted operation
+identity, and neither produced complete cell evidence. The frozen attempt
+manifest has SHA-256
+`b716d18cc17fa47b6dde877129369caf8cf1fef9b1c22a03f01b020bf854125b`.
 
 ## Decisions for review
 
@@ -873,8 +913,14 @@ deadlines and a physical refusal after ownership expires.
    The original request must return the retained receipt, and changed input
    under that identity must conflict. The old condition on the ordinary edit
    route must also conflict, and a fresh condition must advance the revision
-   once. The constrained leader result and the separate admin `retry` driver
-   remain open. The verifier rejects
+   once. The admin `retry` driver drops the signed edit's successful reply
+   through one voter, reads the committed value through a second and replays
+   through the third. It checks the original external bytes and TTL, refuses
+   changed input under the same identity, and verifies that the original edit
+   advanced the revision once. The verifier binds the signed history, client
+   and sequence to the reconciled revision and checks the ordered fault
+   observations and matching ledger. The remaining constrained leader and
+   retry profiles need runs. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.

@@ -677,24 +677,9 @@ async fn authorize_target_binding(
     let fence = execution
         .effect_authority(&version, term)
         .map_err(CellDispatchError::Runtime)?;
-    let host = dispatcher
-        .bindings
-        .get()
-        .ok_or(CellDispatchError::Invalid("binding source host"))?;
-    if !host
-        .prove_binding_source(source.clone(), binding_target_remaining(shared, deadline)?)
-        .await
-        .map_err(|error| {
-            error.downcast_ref::<CommandFailure>().cloned().map_or(
-                CellDispatchError::Runtime(RuntimeError::NotReady),
-                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
-            )
-        })?
-    {
-        return Err(CellDispatchError::Execution(ExecutionError::Refused(
-            CommandFailure::Unavailable,
-        )));
-    }
+    dispatcher
+        .require_binding_source(source, binding_target_remaining(shared, deadline)?)
+        .await?;
     fence.check().map_err(CellDispatchError::Runtime)?;
     Ok((turn, fence, term))
 }

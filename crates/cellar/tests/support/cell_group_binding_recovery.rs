@@ -188,6 +188,15 @@ async fn run_case(
     capacity: Option<bindings::RecoveryCapacity>,
     cut: RecoveryCut,
 ) -> Result<()> {
+    if capacity.is_some() {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("warn,cellar::raft::binding=debug")
+        });
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     let checkpoint = Arc::new(Notify::new());
     let mut cluster = Box::pin(bindings::start_with_recovery_observer(
         rooted,
@@ -694,12 +703,13 @@ async fn verify_target_at_capacity(
         .context("target released a client identity during recovery")?;
     ensure!(refused.cause.refusal() == Some(&CommandFailure::Overloaded));
 
-    // Retirement replaces the unfinished receipt in place. Its settlement
-    // slot is available after the child becomes terminal, exactly once.
+    // Completing the reserved callback exchanges two occupied slots for
+    // one receipt. Fill the released slot with a zero-delta command from the
+    // preloaded client before testing the ordinary ceiling again.
     let mut next = last;
     next.id = CommandId::new(next.id.client, next.id.sequence() + 1)?;
-    let refill = target.command(&add, b"0".to_vec(), next.clone()).await?;
-    ensure!(serde_json::from_slice::<serde_json::Value>(&refill.result)?["value"] == json!(1));
+    let reused = target.command(&add, b"0".to_vec(), next.clone()).await?;
+    ensure!(serde_json::from_slice::<serde_json::Value>(&reused.result)?["value"] == json!(1));
     next.id = CommandId::new(next.id.client, next.id.sequence() + 1)?;
     let refused = target
         .command(&add, b"1000".to_vec(), next)

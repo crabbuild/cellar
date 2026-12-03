@@ -109,7 +109,12 @@ impl Ingress {
         self.authorized(headers)?;
         match self.cells.lock().ok().and_then(|cells| cells.clone()) {
             Some(service) if !service.is_closed() => Ok(service),
-            _ => Err(failure(
+            Some(_) => Err(failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Raft service is closed",
+                false,
+            )),
+            None => Err(failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Raft groups are starting",
                 false,

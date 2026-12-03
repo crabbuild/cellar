@@ -895,27 +895,41 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
             "SQL owner loss must fall between the child's commit and the same parent interruption")
 
 
-def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
-    if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
+def check_kv_operator_recovery(ledger, observations, entry, scenario, config):
+    if (entry["id"], config["path"]) != ("kv-operator-revisions", "admin") or scenario not in ("retry", "leader"):
         return
-    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
-                "kv-edit-receipt-replayed", "kv-revision-recovered"]
+    if scenario == "retry":
+        expected = ["commit-reply-lost", "kv-edit-reply-lost", "kv-edit-receipt-replayed",
+                    "kv-edit-conflict-refused", "kv-revision-recovered", "same-id-reconciled"]
+    else:
+        expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
+                    "kv-edit-receipt-replayed", "kv-revision-recovered"]
     events = [event for event in observations["events"] if event["kind"] in expected]
-    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
-    cuts = [event["subjects"] for event in (events[0], events[-1])]
+    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator recovery evidence")
+    subjects = {event["kind"]: event["subjects"] for event in events}
+    cuts = [subjects["kv-edit-reply-lost"], subjects["kv-revision-recovered"]]
     require(all(len(subjects) == 1 for subjects in cuts), "KV edit cuts must each identify one value")
     original, recovered = (subjects[0].split("/", 1) for subjects in cuts)
     revision = original[0]
     require(re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision) and recovered[0] == revision,
-            "KV operator replacement must recover the original qualified revision")
+            "KV operator recovery must preserve the original qualified revision")
     expected_value = f"{KV_OPERATOR_VALUE_BYTES}/{sha(b'v' * KV_OPERATOR_VALUE_BYTES)}"
     require(original[1:] == recovered[1:] == [expected_value],
-            "KV operator replacement must recover the expected external value bytes")
-    require(events[-2]["subjects"] == cuts[0], "KV operator replacement must replay the original receipt")
-    records = [row for row in ledger["records"] if row["identity"] == revision]
+            "KV operator recovery must preserve the expected external value bytes")
+    require(subjects["kv-edit-receipt-replayed"] == cuts[0], "KV operator recovery must replay the original receipt")
+    identity = revision
+    if scenario == "retry":
+        lost = subjects["commit-reply-lost"]
+        require(len(lost) == 1 and subjects["same-id-reconciled"] == subjects["kv-edit-conflict-refused"] == lost,
+                "KV operator retry must replay the original signed edit and refuse changed input under it")
+        identity = lost[0]
+        history = revision.split(":")[1]
+        require(re.fullmatch(rf"kv-edit/{history}/[0-9a-f]{{24}}/[1-9][0-9]*/{re.escape(revision)}", identity),
+                "KV operator retry identity must bind the signed request to its committed revision")
+    records = [row for row in ledger["records"] if row["identity"] == identity]
     require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
             and records[0]["expected"]["outcome"] == "committed",
-            "Retained KV revision lacks a committed edit in its original ledger")
+            "Recovered KV revision lacks a committed edit in its original ledger")
 
 
 def check_kv_retained_readback(ledger, observations, entry, scenario):
@@ -951,15 +965,28 @@ def check_kv_retained_readback(ledger, observations, entry, scenario):
             "KV retained readback is missing the original external stream bytes")
 
 
-def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
-    if (entry["id"], scenario, config["backend"]) != ("kv-binding", "clock", "cell-group-raft"):
-        return
+def kv_ttl_phase_events(events):
     schedule = ("clock-leader-changed", "timer-recovered", "kv-ttl-absent",
                 "kv-ttl-rearmed", "kv-ttl-survived")
-    events = observations["events"]
     phases = [event for event in events if event["kind"] in schedule]
     require(tuple(event["kind"] for event in phases) == schedule,
             "Missing or unordered KV TTL recovery evidence")
+    return phases
+
+
+def kv_ttl_clock_windows(events, phases):
+    for kind, start, end in (("clock-backward", phases[1], phases[2]),
+                             ("clock-forward", phases[3], phases[4])):
+        cuts = [event for event in events if event["kind"] in CLOCK_DIRECTIONS
+                and start["sequence"] < event["sequence"] < end["sequence"]]
+        yield kind, cuts, end
+
+
+def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("kv-binding", "clock", "cell-group-raft"):
+        return
+    events = observations["events"]
+    phases = kv_ttl_phase_events(events)
     groups = [group for group in observations["groups"] if group["history"].startswith("kv/")]
     require(len(groups) == 1, "KV clock recovery must identify its source history")
     voters = set(groups[0]["voters"])
@@ -972,13 +999,13 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
             "KV clock recovery changed the original key")
     successor = leaders[1]
     readbacks = []
-    for kind, start, end in (("clock-backward", phases[1], phases[2]),
-                             ("clock-forward", phases[3], phases[4])):
-        cuts = [event for event in events
-                if event["kind"] == kind and start["sequence"] < event["sequence"] < end["sequence"]]
+    for kind, cuts, end in kv_ttl_clock_windows(events, phases):
         changed = [event["subjects"][0] for event in cuts]
-        require(len(changed) == len(voters) and set(changed) == voters,
-                "KV TTL recovery requires measured clock changes on all voters")
+        require(len(changed) == len(voters) and set(changed) == voters
+                and all(event["kind"] == kind for event in cuts),
+                "KV TTL recovery requires measured clock changes on all voters in the expected direction")
+        require(len({event["clock"]["offset_after_ms"] for event in cuts}) == 1,
+                "KV TTL recovery requires one common offset for every voter in each cut")
         cut = next(event["clock"] for event in cuts if event["subjects"] == [successor])
         sample = end.get("kv_ttl")
         fields(sample, "voter wall_before_ms wall_after_ms mono_before_ms mono_after_ms "
@@ -997,6 +1024,15 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
             require(readbacks[-1]["mono_after_ms"] <= cut["mono_before_ms"],
                     "KV absent readback must precede the successor's second clock change")
         readbacks.append(sample)
+
+    offsets = dict.fromkeys(voters, 0)
+    for event in events:
+        if event["kind"] in CLOCK_DIRECTIONS:
+            voter, = event["subjects"]
+            cut = event["clock"]
+            require(voter in offsets and offsets[voter] == cut["offset_before_ms"],
+                    "KV TTL clock cut does not continue the voter's prior offset")
+            offsets[voter] = cut["offset_after_ms"]
 
     absent, survived = readbacks
     old_expiry = absent["old_expiry_floor_ms"]
@@ -1180,7 +1216,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
-        check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+        check_kv_operator_recovery(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
         check_kv_clock_recovery(ledger, observations, entry, scenario, config)
         check_queue_groups(observations, entry, scenario, config)
@@ -1229,7 +1265,11 @@ def read_journal(data):
         attributes = actor.get("Attributes") or {}
         # Network events name the container in their attributes.
         subject = attributes.get("container") if event["Type"] == "network" else actor.get("ID")
-        entries.append((event["Type"], event["Action"], subject, attributes))
+        confirmation = event.get("timeNano")
+        if (event["Type"], event["Action"]) == ("runner-clock", "offset"):
+            require(type(confirmation) is int and confirmation > 0,
+                    "Runner clock offset lacks a confirmation time")
+        entries.append((event["Type"], event["Action"], subject, attributes, confirmation))
     require(entries, "Empty Docker event journal")
     return entries
 
@@ -1260,7 +1300,7 @@ def replacement_standby(subjects, source_voters):
 def retained_start_after_kill(entries, killed_at, cursor, subject):
     """Match the first start of the same container after its verified death."""
     for index in range(killed_at, len(entries)):
-        kind, action, actor, _ = entries[index]
+        kind, action, actor, _, _ = entries[index]
         if kind != "container" or actor != subject:
             continue
         if action in {"create", "destroy"}:
@@ -1273,12 +1313,13 @@ def retained_start_after_kill(entries, killed_at, cursor, subject):
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
-    executions = {attrs[EXECUTION_LABEL] for kind, action, subject, attrs in entries
+    executions = {attrs[EXECUTION_LABEL] for kind, action, subject, attrs, _ in entries
                   if (kind, action) == ("container", "create") and subject in voters
                   and attrs.get(ROLE_LABEL) == "voter" and matches(attrs.get(EXECUTION_LABEL), ID)}
     require(len(executions) <= 1, "Docker journal mixes voter executions")
     network = next((f"cprim-{execution}" for execution in executions), None)
     cursor = clock_cursor = 0
+    clock_entries = {}
     leader_deaths = {}
     for event in observation["events"]:
         kind = event["kind"]
@@ -1292,6 +1333,7 @@ def check_journal(entries, observation):
                         and entries[index][3].get("after") == after), None)
             require(end is not None, f"Runner journal lacks {kind} offset readback for the selected voter")
             clock_cursor = end
+            clock_entries[event["sequence"]] = end - 1
             continue
         if kind in RUSTFS_RULES:
             end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
@@ -1329,6 +1371,17 @@ def check_journal(entries, observation):
             ends.append(end)
         require(ends, f"Docker journal lacks {kind} for any observed voter")
         cursor = max(ends)
+
+    events = observation["events"]
+    if any(event["kind"] in KV_TTL_READBACKS for event in events):
+        recorded = {index for index, entry in enumerate(entries) if entry[:2] == ("runner-clock", "offset")}
+        require(recorded == set(clock_entries.values()), "KV TTL journal contains an unobserved clock offset")
+        previous = 0
+        for _, cuts, _ in kv_ttl_clock_windows(events, kv_ttl_phase_events(events)):
+            confirmations = {entries[clock_entries[event["sequence"]]][4] for event in cuts}
+            require(len(confirmations) == 1 and min(confirmations) > previous,
+                    "KV TTL clock cut needs one coordinated confirmation after its preceding cut")
+            previous = next(iter(confirmations))
 
 
 def check_run(root, context_path, output_path, repository=ROOT, journal_path=None, development=False):
@@ -1377,7 +1430,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
-    check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+    check_kv_operator_recovery(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)
     check_kv_clock_recovery(ledger, observations, entry, scenario, config)
     check_queue_groups(observations, entry, scenario, config)

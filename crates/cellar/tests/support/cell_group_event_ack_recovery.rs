@@ -187,6 +187,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
+    fixture.directory_cache_bytes = Some(2 << 20);
     fixture.effects = Some(RaftEffectOptions {
         callback_timeout_ms: 5000,
         ..Default::default()
