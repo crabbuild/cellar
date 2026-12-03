@@ -3,6 +3,7 @@
 //! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
+use cellar::sdk::consensus::MAX_ISSUER_CLOCK_LEAD_MS;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
 pub(super) const INSTANCE: &str = "absolute-sleep";
@@ -109,6 +110,17 @@ pub(super) async fn event_workflow(
     Ok(event)
 }
 
+fn query_bytes_written(host: &RaftCells) -> Result<u64> {
+    let snapshot = host.performance();
+    ensure!(snapshot.available && !snapshot.saturated);
+    snapshot
+        .counters
+        .iter()
+        .find(|counter| counter.name == "transport_query_write_bytes")
+        .map(|counter| counter.value)
+        .context("Workflow status query socket byte counter")
+}
+
 pub(super) async fn exercise_event_wait(
     cluster: &ManagedCluster,
     group: GroupHistory,
@@ -116,6 +128,7 @@ pub(super) async fn exercise_event_wait(
     clock: &Clock,
 ) -> Result<()> {
     let owner = managed_fixture::leader(&cluster.hosts, group).await?;
+    let follower = (owner + 1) % cluster.hosts.len();
     call_at(cluster, owner, "create", EVENT_INSTANCE).await?;
     state_at(cluster, owner, EVENT_INSTANCE, "waiting").await?;
     let first_sample = signals.event_wait_started_ms.load(Ordering::SeqCst);
@@ -131,15 +144,51 @@ pub(super) async fn exercise_event_wait(
     ensure!(signals.last.load(Ordering::SeqCst) == 0);
 
     // Hold only the callback. Its event and original wait remain committed.
-    let approach = latest_deadline - clock.now(owner) - 500;
+    // Leave room for the voter clock's quantization at the signed-token bound.
+    let issuer_lead_limit = i64::try_from(MAX_ISSUER_CLOCK_LEAD_MS)?;
+    let approach = latest_deadline - clock.now(owner) - issuer_lead_limit / 2;
     if approach > 0 {
         cellar::asyncrt::sleep(Duration::from_millis(approach as u64)).await;
     }
-    let advance = (latest_deadline - clock.now(owner)).max(0) + VOTER_CLOCK_PERIOD_MS;
+    let before_jump = clock.now(owner);
+    ensure!(
+        before_jump < latest_deadline,
+        "the clock jump missed the held Workflow deadline"
+    );
+    let advance = latest_deadline - before_jump + VOTER_CLOCK_PERIOD_MS;
     clock.offsets_ms[owner].store(advance, Ordering::SeqCst);
-    ensure!(clock.now(owner) > latest_deadline);
+    ensure!(
+        clock.now(owner) > latest_deadline
+            && clock.now(owner) - clock.now(follower) <= issuer_lead_limit,
+        "the clock step did not cross the event deadline within the signed-version allowance"
+    );
     signals.release_timeout.notify_one();
-    state_at(cluster, owner, EVENT_INSTANCE, "complete").await?;
+    let completed = state_at(cluster, owner, EVENT_INSTANCE, "complete").await?;
+    ensure!(managed_fixture::leader(&cluster.hosts, group).await? == owner);
+    let before = query_bytes_written(&cluster.hosts[follower])?;
+    let forwarded = call_at(cluster, follower, "status", EVENT_INSTANCE)
+        .await
+        .context("forwarded Workflow status within the signed-version allowance")?;
+    ensure!(
+        forwarded == completed && query_bytes_written(&cluster.hosts[follower])? > before,
+        "the follower did not forward the committed Workflow status"
+    );
+
+    clock.offsets_ms[owner].store(issuer_lead_limit * 2, Ordering::SeqCst);
+    ensure!(clock.now(owner) - clock.now(follower) > issuer_lead_limit);
+    let rejected = call_at(cluster, follower, "status", EVENT_INSTANCE).await;
+    clock.restore();
+    let error = rejected
+        .err()
+        .context("forwarded Workflow status accepted a version outside the signed allowance")?;
+    ensure!(
+        error.to_string().contains("Transport(Authentication)"),
+        "over-limit issuer clock lead returned another error: {error:#}"
+    );
+    let recovered = call_at(cluster, follower, "status", EVENT_INSTANCE)
+        .await
+        .context("forwarded Workflow status after restoring both clocks")?;
+    ensure!(recovered == completed);
     ensure!(signals.last.load(Ordering::SeqCst) == 1);
     Ok(())
 }

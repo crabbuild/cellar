@@ -1079,9 +1079,14 @@ and repeat both RustFS startup paths within their original deadlines.
    retained deadline and checks when the autonomous callback actually ran.
    All three retained event-wait images show a completed step and instance
    after node-zero public status failed with `Transport(Authentication)`.
-   The timing fixture now reads public status through the voter whose clock
-   it changes. Forwarded reads under the time change remain a separate
-   qualification requirement. Rerun both native tests.
+   The previous synthetic jump approached the deadline with a 500 ms
+   margin and added one clock tick. That can exceed the signed version's
+   documented 500 ms issuer lead. The fixture now checks local completion
+   and requires the same status through a forwarding voter while the
+   clock difference is within the allowance. It then checks refusal beyond
+   the limit and reads the same completion after restoring the clocks.
+   Rerun both native clock tests and carry the public checks into the
+   independent process campaign.
    The step-result receiver now rechecks continuation authority before
    resuming the handler. Restart, termination or pause can win while an
    older step is running or its proof yields the writer. Compensation
