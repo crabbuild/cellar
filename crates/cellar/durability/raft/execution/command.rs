@@ -3,6 +3,7 @@
 //! Receipt admission and one atomic business/receipt transaction for both owners.
 
 use super::*;
+use crate::raft::source_receipt_bank;
 
 #[cfg(test)]
 #[path = "command_tests.rs"]
@@ -32,10 +33,23 @@ pub(super) fn prepare(
     // An owner transition exchanges a reservation for its receipt. The final
     // check sees both changes in the same transaction, including stale work.
     let operation = attempt.request.operation.as_str();
-    let reserved = invocation_owner == Some(attempt.request.id.client)
-        && (operation == receipts::SETTLE_INVOCATION
-            || crate::storage::raft_binding_recovery::uses_reserved_receipt(operation));
-    prepare_new(connection, limits, cursor, attempt, allow_new, reserved)
+    let scoped = invocation_owner == Some(attempt.request.id.client);
+    let source = scoped && crate::storage::raft_binding_recovery::uses_reserved_receipt(operation);
+    let funded = source && source_receipt_bank::funded(connection, attempt.request.id)?;
+    if source
+        && !funded
+        && crate::storage::raft_binding_recovery::reserved_slots(connection).map_err(storage)? != 0
+    {
+        return Err(receipts::corrupt());
+    }
+    let slots = if funded {
+        SlotUse::FundedRecovery
+    } else if scoped && operation == receipts::SETTLE_INVOCATION {
+        SlotUse::Reserved
+    } else {
+        SlotUse::New
+    };
+    prepare_new(connection, limits, cursor, attempt, allow_new, slots)
 }
 
 pub(super) fn prepare_reserved_binding(
@@ -49,7 +63,21 @@ pub(super) fn prepare_reserved_binding(
     if receipts::preflight_binding_rpc(connection, &attempt.request, source_claim, &limits)? {
         return Ok(Admission::Duplicate);
     }
-    prepare_new(connection, limits, cursor, attempt, allow_new, true)
+    prepare_new(
+        connection,
+        limits,
+        cursor,
+        attempt,
+        allow_new,
+        SlotUse::Reserved,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotUse {
+    New,
+    Reserved,
+    FundedRecovery,
 }
 
 fn prepare_new(
@@ -58,12 +86,12 @@ fn prepare_new(
     cursor: &mut Option<ClientId>,
     attempt: &CommandAttempt,
     allow_new: bool,
-    reserved: bool,
+    slots: SlotUse,
 ) -> Result<Admission, ExecutionError> {
     let count = receipts::occupied_slots(connection)?;
     let ceiling = limits.max_retained_receipts;
     let maintenance = match limits.receipt_maintenance {
-        Some(limits) if count >= ceiling - ceiling / 4 => {
+        Some(limits) if slots != SlotUse::FundedRecovery && count >= ceiling - ceiling / 4 => {
             let plan = crate::raft::receipt_maintenance::plan(
                 connection,
                 attempt.inputs.now_unix_millis,
@@ -80,7 +108,7 @@ fn prepare_new(
         .map_or(0, |plan| plan.reclaimed_slots());
     if count
         .checked_sub(removed)
-        .and_then(|count| count.checked_add(usize::from(!reserved)))
+        .and_then(|count| count.checked_add(usize::from(slots == SlotUse::New)))
         .is_none_or(|count| count > ceiling)
     {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
@@ -161,13 +189,21 @@ pub(super) fn finish(
     connection: &rusqlite::Connection,
     invocation_owner: Option<ClientId>,
 ) -> anyhow::Result<()> {
-    if let Some(owner) = invocation_owner {
-        receipts::release_unused_owner_identity(connection, owner)?;
-    }
+    let binding_slots = crate::storage::raft_binding_recovery::reserved_slots(connection)?;
+    // Only the shared cell executor can derive the exact source owner and
+    // preserve its funding at each committed checkpoint.
     anyhow::ensure!(
-        receipts::occupied_slots(connection)? <= limits.max_retained_receipts,
+        binding_slots == 0 || invocation_owner.is_some(),
+        CommandFailure::UnsupportedCapability
+    );
+    anyhow::ensure!(
+        receipts::occupied_with_bindings(connection, binding_slots)?
+            <= limits.max_retained_receipts,
         CommandFailure::Overloaded
     );
+    if let Some(owner) = invocation_owner {
+        receipts::reconcile_source_recovery(connection, owner, binding_slots)?;
+    }
     if limits.receipt_reserve_bytes != 0 {
         let usage = crate::storage::CommandDatabase::capacity(connection, limits.max_image_bytes)?;
         limits

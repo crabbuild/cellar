@@ -7,6 +7,7 @@ use rusqlite::types::Value;
 
 fn scan_operation(operation: Value) -> Result<()> {
     let database = rusqlite::Connection::open_in_memory()?;
+    source_receipt_bank::install(&database)?;
     database.execute_batch(
         "CREATE TABLE __sys_raft_clients(client_id BLOB, last_sequence BLOB);
          CREATE TABLE __sys_raft_receipts(client_id BLOB, sequence BLOB, operation);",

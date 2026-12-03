@@ -188,3 +188,80 @@ fn checkpoint_rolls_back_when_the_owner_identity_cannot_fit() -> anyhow::Result<
     assert_eq!(receipts::occupied_slots(database.framework())?, 0);
     Ok(())
 }
+
+#[test]
+fn funded_source_recovery_exchanges_its_existing_slot_without_pruning() -> anyhow::Result<()> {
+    use crate::storage::raft_binding_recovery::CLAIM;
+
+    let temp = tempfile::tempdir()?;
+    let limits = ExecutionLimits {
+        max_client_identities: 2,
+        max_retained_receipts: 5,
+        ..Default::default()
+    };
+    let mut database = CommandDatabase::open(
+        &temp.path().join("funded.sqlite"),
+        None,
+        limits.max_image_bytes,
+    )?;
+    receipts::install(database.framework())?;
+    let parent = attempt(1, 1, "Call")?;
+    let recovery = attempt(9, 1, CLAIM)?;
+    let owner = recovery.request.id.client;
+    database.transaction(parent.inputs, |tx| {
+        let connection = tx.framework()?;
+        connection.execute_batch(
+            "CREATE TABLE __sys_raft_binding_intents(phase);
+             INSERT INTO __sys_raft_binding_intents VALUES(0);",
+        )?;
+        receipts::record_rpc_step(&connection, &parent.request, &limits, 1, 1500)?;
+        receipts::reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+        finish(limits, &connection, Some(owner))
+    })?;
+    assert_eq!(receipts::client(database.framework(), owner)?, Some((0, 0)));
+    assert_eq!(receipts::retained_count(database.framework())?, 1);
+    assert_eq!(receipts::occupied_slots(database.framework())?, 5);
+
+    let legacy = attempt(1, 2, "Unscoped")?;
+    assert!(matches!(
+        apply(&mut database, limits, &legacy, None, None, |_| Ok(vec![9])),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
+    assert_eq!(receipts::retained_count(database.framework())?, 1);
+    assert_eq!(receipts::occupied_slots(database.framework())?, 5);
+
+    assert!(matches!(
+        prepare(
+            database.framework(),
+            limits,
+            &mut None,
+            &recovery,
+            true,
+            Some(owner)
+        )?,
+        Admission::New(None)
+    ));
+    apply(&mut database, limits, &recovery, None, Some(owner), |tx| {
+        let connection = tx.framework()?;
+        connection.execute("UPDATE __sys_raft_binding_intents SET phase=4", [])?;
+        tx.pin_binding_receipt(recovery.request.id)?;
+        Ok(vec![2])
+    })?;
+    assert_eq!(receipts::client(database.framework(), owner)?, Some((1, 0)));
+    assert_eq!(receipts::retained_count(database.framework())?, 2);
+    assert_eq!(receipts::occupied_slots(database.framework())?, 5);
+    assert!(matches!(
+        prepare(
+            database.framework(),
+            limits,
+            &mut None,
+            &recovery,
+            true,
+            Some(owner)
+        )?,
+        Admission::Duplicate
+    ));
+    Ok(())
+}

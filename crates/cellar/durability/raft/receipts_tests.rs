@@ -2088,3 +2088,145 @@ fn admitted_binding_enters_and_seals_in_place_at_the_page_ceiling() -> anyhow::R
     }
     Ok(())
 }
+
+#[test]
+fn source_recovery_receipts_preserve_normal_lookup_and_prune_across_both_trees(
+) -> anyhow::Result<()> {
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference, CLAIM, CONFIRM};
+
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 512)?;
+    install(&connection)?;
+    let mut claim = request(1, 1000);
+    claim.operation = CLAIM.into();
+    let owner = claim.id.client;
+    let mut parent = request(1, 1000);
+    parent.id = CommandId::new(ClientId::new([7; 16])?, 1)?;
+    let limits = ExecutionLimits::default();
+
+    connection.execute_batch("BEGIN")?;
+    record_rpc_step(&connection, &parent, &limits, 1, 900)?;
+    reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+    source_receipt_bank::reconcile(&connection, owner, 3)?;
+    assert_eq!(retained_count(&connection)?, 1);
+    assert!(lookup_identity(&connection, &claim, &limits)?.is_none());
+    connection.execute_batch("COMMIT")?;
+    let configured: u32 =
+        connection.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
+    let free: u32 = connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    for page in 0..free {
+        connection.execute_batch(&format!("CREATE TABLE recovery_pressure_{page}(v)"))?;
+    }
+    assert_eq!(
+        connection.pragma_query_value(None, "freelist_count", |row| row.get::<_, u32>(0))?,
+        0
+    );
+    let pages: u32 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    connection.execute_batch("BEGIN")?;
+    record_pinned_binding_recovery(&connection, &claim, vec![2])?;
+    assert_eq!(
+        connection.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))?,
+        pages
+    );
+    let observed = lookup_identity(&connection, &claim, &limits)?.unwrap();
+    assert_eq!(observed.result, vec![2]);
+    assert_eq!(observed.operation, claim.operation);
+    assert_eq!(observed.minimum_durability, claim.durability);
+    assert_eq!(observed.retry_until_ms, claim.retry_until_ms);
+    connection.execute_batch("ROLLBACK")?;
+    connection.pragma_update(None, "max_page_count", configured)?;
+    connection.execute_batch("BEGIN")?;
+    assert!(lookup_identity(&connection, &claim, &limits)?.is_none());
+    assert_eq!(client(&connection, owner)?, Some((0, 0)));
+    record_pinned_binding_recovery(&connection, &claim, vec![2])?;
+    let normal = request(2, 1000);
+    record(&connection, &normal, vec![42, 37])?;
+    source_receipt_bank::reconcile(&connection, owner, 1)?;
+    let mut confirmation = request(3, 1000);
+    confirmation.operation = CONFIRM.into();
+    record(&connection, &confirmation, vec![1])?;
+    source_receipt_bank::reconcile(&connection, owner, 0)?;
+    assert!(matches!(
+        prune(&connection, owner, 2, 1001),
+        Err(ExecutionError::RetentionNotExpired)
+    ));
+    let reference = ReceiptReference {
+        client: owner.bytes(),
+        sequence: 1,
+        retry_until_ms: claim.retry_until_ms,
+        durability: 1,
+        candidate_lost: false,
+        outcome: ClaimOutcome::BeforeDispatch,
+    };
+    release_binding_recovery_pin(&connection, &reference, CLAIM, claim.request_digest, 2)?;
+    assert_eq!(
+        lookup_identity(&connection, &claim, &limits)?
+            .unwrap()
+            .result,
+        vec![2]
+    );
+    assert_eq!(
+        lookup_identity(&connection, &normal, &limits)?
+            .unwrap()
+            .result,
+        vec![42, 37]
+    );
+    let plan = crate::raft::receipt_maintenance::plan(
+        &connection,
+        1001,
+        crate::raft::receipt_maintenance::ReceiptMaintenanceLimits::default(),
+        None,
+    )?;
+    assert_eq!(plan.rows_removed, 2);
+    plan.apply(&connection, 1001)?;
+    assert!(matches!(
+        lookup_identity(&connection, &claim, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+    ));
+    assert!(matches!(
+        lookup_identity(&connection, &normal, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+    ));
+    assert_eq!(
+        lookup_identity(&connection, &confirmation, &limits)?
+            .unwrap()
+            .result,
+        vec![1]
+    );
+    assert_eq!(client(&connection, owner)?, Some((3, 2)));
+    connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
+fn recovery_credit_rejects_collision_with_ordinary_receipt() -> anyhow::Result<()> {
+    use crate::storage::raft_binding_recovery::CLAIM;
+
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    let mut claim = request(2, 1000);
+    claim.operation = CLAIM.into();
+    let owner = claim.id.client;
+    connection.execute_batch("BEGIN")?;
+    record(&connection, &request(1, 1000), vec![3])?;
+    source_receipt_bank::reconcile(&connection, owner, 1)?;
+    insert_receipt(&connection, &claim, vec![1], None, false)?;
+    assert!(matches!(
+        source_receipt_bank::record(&connection, &claim, &[2], true),
+        Err(ExecutionError::Refused(CommandFailure::CorruptState))
+    ));
+    connection.execute(
+        "DELETE FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
+        params![owner.bytes().as_slice(), 2_u64.to_be_bytes().as_slice()],
+    )?;
+    record_pinned_binding_recovery(&connection, &claim, vec![2])?;
+    insert_receipt(&connection, &claim, vec![1], None, false)?;
+    assert!(matches!(
+        lookup_identity(&connection, &claim, &ExecutionLimits::default()),
+        Err(ExecutionError::Refused(CommandFailure::CorruptState))
+    ));
+    connection.execute_batch("ROLLBACK")?;
+    assert_eq!(retained_count(&connection)?, 0);
+    Ok(())
+}

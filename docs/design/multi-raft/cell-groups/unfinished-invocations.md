@@ -509,8 +509,20 @@ a real row for the history's system client while the command can still roll
 back. Destination sequence rows and intent index keys now have bounded widths.
 The intent uses a rowid table so variable-length bodies stay out of interior
 cells during confirmation. Focused rollback controls confirm both deletions
-at capped page counts. The separate ordinary recovery receipt insertion
-still needs physical funding.
+at capped page counts.
+
+The first unresolved intent now funds exactly the remaining source recovery
+receipts. A dedicated tree holds fixed-width placeholders at the next
+sequences of the exact source maintenance client. Claim, settlement and
+confirmation replace those rows in place. Duplicate lookup and pruning use
+the same command identity and retention rules across both receipt trees.
+The placeholder's pages count against the existing receipt byte allowance.
+An intervening ordinary maintenance command may advance the same client
+only if its transaction can keep funding the outstanding intents. If the
+write or replenishment fails, the transaction keeps the original client
+floor, proof and placeholder. A stale no-op can need replenishment because
+it has changed no obligation. A capped control refused that no-op and then
+committed the still-due claim at the unconsumed sequence.
 
 A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
 retained all three ordinary recovery receipts without extending the file.
@@ -519,13 +531,10 @@ transitions still wrote four, five and five WAL frames, respectively.
 The capacity calculation has to account for B-tree headroom and the
 separate capture limits on dirty pages.
 
-Capacity admission must cover each transition's peak page use before
-publishing the first unresolved intent. Subsequent image writes must
-preserve the capacity promised to other unresolved intents. The check
-must cover each B-tree and its indexes, as well as structural page growth.
-A transition releases its allowance only when the matching state change
-and receipt commit together. Keep the ordinary recovery receipts queryable
-by their exact identities and preserve the allowance on rollback.
+Independent owner loss still needs qualification with full receipt count,
+client count and physical bytes. Initial intent and destination admission,
+vacant target seals and variable business results can need new pages. The
+separate dirty-page capture limit still needs coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the

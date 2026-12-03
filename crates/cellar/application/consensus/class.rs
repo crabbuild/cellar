@@ -2597,6 +2597,7 @@ impl RaftClass {
         hash.update(b"raft-system-owner-floor-reservation-1");
         hash.update(b"raft-fixed-invocation-expiry-checkpoint-1");
         hash.update(b"raft-fixed-target-reservation-checkpoint-1");
+        hash.update(b"raft-source-recovery-receipt-bank-1");
         if self.uses_cell_factory() {
             hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");

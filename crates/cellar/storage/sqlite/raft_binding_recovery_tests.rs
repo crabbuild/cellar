@@ -1111,3 +1111,106 @@ fn resolved_intents_belong_to_the_parent_and_cleanup_preserves_a_reused_lane() -
     assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 1);
     Ok(())
 }
+
+#[test]
+fn stale_source_noops_cannot_consume_another_intents_funding() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "page_size", 512)?;
+    let (db, scope, origin, key) = fixture_on(db, 0, 12)?;
+    let owner = claim_request(Durability::S3).id.client;
+    let mut historical = claim_request(Durability::S3);
+    historical.operation = CONFIRM.into();
+    db.execute_batch("BEGIN")?;
+    db.execute(
+        "INSERT INTO __sys_raft_clients VALUES(?1,zeroblob(8),zeroblob(8),1)",
+        [owner.bytes().as_slice()],
+    )?;
+    crate::raft::receipts::reconcile_source_recovery(&db, owner, 1)?;
+    crate::raft::receipts::record(&db, &historical, vec![1])?;
+    crate::raft::receipts::reconcile_source_recovery(&db, owner, reserved_slots(&db)?)?;
+    db.execute_batch("COMMIT")?;
+    let free: u32 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    for page in 0..free {
+        db.execute_batch(&format!("CREATE TABLE pressure_{page}(v)"))?;
+    }
+    let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    db.pragma_update(None, "max_page_count", pages)?;
+    assert_eq!(
+        db.pragma_query_value(None, "freelist_count", |r| r.get::<_, u32>(0))?,
+        0
+    );
+    let mut stale = key.clone();
+    stale.ordinal += 1;
+
+    for operation in [CLAIM, CONFIRM] {
+        let mut next = historical.clone();
+        next.id = CommandId::new(owner, 2)?;
+        next.operation = operation.into();
+        db.execute_batch("BEGIN")?;
+        let result = if operation == CLAIM {
+            let pending = due(&db, 1000)?.unwrap();
+            let mut stale_claim = pending.claim_request();
+            stale_claim.key = stale.clone();
+            let outcome = super::claim(&db, &scope, origin, 1000, &stale_claim, &next)?;
+            assert_eq!(outcome, ClaimOutcome::Gone);
+            outcome as u8
+        } else {
+            let pending = due(&db, 1000)?.unwrap();
+            let confirmation = Confirmation {
+                key: stale.clone(),
+                digest: pending.digest,
+                receipt: ReceiptReference::new(&historical, false, ClaimOutcome::BeforeDispatch),
+            };
+            super::confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
+            1
+        };
+        crate::raft::receipts::record(&db, &next, vec![result])?;
+        let failed =
+            crate::raft::receipts::reconcile_source_recovery(&db, owner, reserved_slots(&db)?)
+                .unwrap_err();
+        assert!(matches!(
+            failed,
+            crate::raft::execution::ExecutionError::Refused(CommandFailure::StorageFull)
+        ));
+        assert!(db.is_autocommit());
+        assert_eq!(
+            db.query_row(
+                "SELECT last_sequence FROM __sys_raft_clients WHERE client_id=?1",
+                [owner.bytes().as_slice()],
+                |r| r.get::<_, [u8; 8]>(0),
+            )?,
+            1_u64.to_be_bytes()
+        );
+        assert_eq!(reserved_slots(&db)?, 3);
+        assert!(due(&db, 1000)?.unwrap().key == key);
+    }
+
+    let pending = due(&db, 1000)?.unwrap();
+    let mut current = claim_request(Durability::S3);
+    current.id = CommandId::new(owner, 2)?;
+    db.execute_batch("BEGIN")?;
+    assert_eq!(
+        self::claim(
+            &db,
+            &scope,
+            origin,
+            1000,
+            &pending.claim_request(),
+            &current
+        )?,
+        ClaimOutcome::BeforeDispatch
+    );
+    crate::raft::receipts::reconcile_source_recovery(&db, owner, reserved_slots(&db)?)?;
+    db.execute_batch("COMMIT")?;
+    let selected = due(&db, 1000)?.unwrap();
+    let Some(RecoveryReceipt::Claim(reference)) = selected.recovery else {
+        anyhow::bail!("winning claim did not record its exact identity");
+    };
+    assert_eq!(reference.sequence, 2);
+    assert_eq!(reserved_slots(&db)?, 2);
+    assert_eq!(
+        db.pragma_query_value(None, "page_count", |r| r.get::<_, u32>(0))?,
+        pages
+    );
+    Ok(())
+}

@@ -54,9 +54,16 @@ JavaScript and 592 Python cells.
    retained their ordinary receipts. Effect discovery now rotates its first
    choice on each pass through a group so a repeated ordinary refusal cannot
    keep due invocation or binding recovery behind the same last committed
-   operation. Five focused scan tests pass. Peak allocation for ordinary
-   recovery receipts and business results, vacant target seals and independent
-   owner loss remain due.
+   operation. Five focused scan tests pass. Unresolved intents now reserve
+   fixed-width receipt rows on the exact source maintenance stream. Each
+   recovery transition exchanges its next placeholder for the committed
+   receipt in the same transaction. The physical pages count against the
+   existing receipt allowance. An unrelated maintenance write must preserve
+   the remaining placeholders or roll back. Capped controls exercised two
+   interleaved intents, an unrelated binary result and a refused stale
+   transition. Initial destination preparation and ordinary business results
+   still need space. Vacant target seals, WAL capture ceilings and
+   independent owner-loss evidence remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -96,8 +103,9 @@ JavaScript and 592 Python cells.
    term change. The driver now stages only the voter executable for these
    probes. The voter and controller images share one Rust build and retain
    their independent image identities, committed source manifests and
-   executable checksums. All 82 focused port and runner tests pass. The
-   independent port runs are queued for the serial Docker lab. The driver
+   executable checksums. All 154 focused port, coverage and runner tests
+   pass. Sixteen independent port diagnostics are queued for the serial
+   Docker lab at `86fc7ebed`, starting with materialized Quorum. The driver
    now supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The outbound probe has dedicated image targets for the Linux egress helper

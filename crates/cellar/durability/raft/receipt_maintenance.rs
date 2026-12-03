@@ -204,9 +204,17 @@ pub(super) fn plan(
             continue;
         }
         let maximum = older.min((limits.max_rows_per_command - plan.rows_scanned) as u64) as usize;
-        let mut statement = connection.prepare(
-            "SELECT sequence,retry_until,binding_recovery_pin FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
-        ).map_err(storage)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence,retry_until,binding_recovery_pin FROM __sys_raft_receipts
+               WHERE client_id=?1 AND sequence>?2 AND sequence<?3
+             UNION ALL
+             SELECT sequence,substr(body,65,8),substr(body,73,1)>=X'80'
+               FROM __sys_raft_recovery_receipts
+               WHERE client_id=?1 AND sequence>?2 AND sequence<?3 AND body!=zeroblob(73)
+             ORDER BY sequence LIMIT ?4",
+            )
+            .map_err(storage)?;
         let mut rows = statement
             .query(params![
                 client.id.bytes().as_slice(),

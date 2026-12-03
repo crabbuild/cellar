@@ -5,7 +5,7 @@
 use super::{alarm, outbox, RaftOutbox};
 use crate::{
     application::consensus::RaftClass,
-    raft::{budget::Permit, receipts},
+    raft::{budget::Permit, receipts, source_receipt_bank},
 };
 use anyhow::{ensure, Result};
 use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
@@ -287,12 +287,17 @@ pub(crate) fn scan_connection_fair(
         "SELECT CASE WHEN typeof(r.operation)='text' AND length(CAST(r.operation AS BLOB)) BETWEEN 1 AND 128 THEN r.operation ELSE NULL END FROM __sys_raft_clients c JOIN __sys_raft_receipts r ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1",
         [client.bytes().as_slice()], |row| row.get(0),
     ).optional()?;
+    let compact = source_receipt_bank::latest_operation(connection, client)?;
+    ensure!(
+        previous.is_none() || compact.is_none(),
+        CommandFailure::CorruptState
+    );
     scan_connection(
         connection,
         scope,
         class,
         now,
-        previous.as_deref(),
+        previous.as_deref().or(compact),
         (binding_ready, preference),
         reservation,
     )
