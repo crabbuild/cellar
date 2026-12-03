@@ -726,6 +726,13 @@ refused a write with `ContextExpired/not_committed`. Both committed markers
 survived and a fresh same-cell write and read succeeded. All three voters
 shared one host process.
 
+The hosted `javascript-guest-deadline` suite ran the same native ingress
+fault on owned RustFS at materialized Quorum. Bundled V8 and packaged
+Node returned the sanitized HTTP 500 after 5.006 and 5.007 seconds.
+Their captured Storage handles returned `ContextMismatch/not_committed`.
+Both committed writes survived. A fresh write and read succeeded with
+the original leader and term, and the runtime and bridge joined.
+
 The `python-filesystem-leader` and `javascript-filesystem-leader` suites
 exercise ordinary filesystem and Storage APIs through Axum for CPython,
 V8 and Node. Each commits a checked file and application state, renames

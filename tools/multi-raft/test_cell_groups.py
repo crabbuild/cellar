@@ -163,6 +163,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "python-filesystem-leader",
                                      "javascript-filesystem-leader",
                                      "python-guest-deadline",
+                                     "javascript-guest-deadline",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -639,6 +640,17 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         self.assertEqual(target, "primitive_guest_storage")
         self.assertEqual(cases, ("rustfs_python_packaged_storage_retires_expired_context",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_guest_deadline_selects_packaged_v8_and_node(self):
+        suite = "javascript-guest-deadline"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "primitive_guest_storage")
+        self.assertEqual(cases, (
+            "rustfs_v8_bundled_storage_retires_expired_context",
+            "rustfs_node_packaged_storage_retires_expired_context",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_named_service_cancellation_selects_native_v8_and_axum_node(self):

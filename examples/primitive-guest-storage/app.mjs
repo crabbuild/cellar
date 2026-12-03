@@ -5,8 +5,9 @@ import { jsonResponse, request, response } from "@cellar/sdk";
 const CHECKPOINT = "lifecycle-checkpoint";
 const NEIGHBOR = "lifecycle-neighbor";
 const FORBIDDEN = "lifecycle-forbidden";
-// The fixture marks a checkpoint on the process that owns the parked callback.
-let parked = false;
+// Keep the original handle to test that retirement revokes its authority.
+/** @type {import("@cellar/sdk").Context["storage"] | undefined} */
+let parkedStorage;
 
 /** @param {string} url */
 function pathOf(url) {
@@ -67,11 +68,11 @@ async function lifecycleCell(operation, { storage }) {
   switch (operation) {
     case "POST /lifecycle/hold": {
       const checkpoint = await storage.read(CHECKPOINT);
-      if (checkpoint.present || parked)
+      if (checkpoint.present || parkedStorage)
         return jsonResponse({ error: "lifecycle checkpoint already used" }, { status: 409 });
       await storage.apply({ checks: { [CHECKPOINT]: checkpoint }, puts: { [CHECKPOINT]: "held" } });
       await storage.sync();
-      parked = true;
+      parkedStorage = storage;
       await new Promise(() => {});
       throw new Error("parked callback completed without cancellation");
     }
@@ -184,7 +185,21 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  */
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
-  if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parked);
+  if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parkedStorage !== undefined);
+  if (path === "/lifecycle/try-retired-write" && req.method === "POST") {
+    const retired = parkedStorage;
+    if (!retired) return jsonResponse({ error: "no parked callback" }, { status: 409 });
+    parkedStorage = undefined;
+    try {
+      await retired.apply({ puts: { [FORBIDDEN]: true } });
+    } catch (error) {
+      if (error instanceof Error && "code" in error && typeof error.code === "string" &&
+          "outcome" in error && typeof error.outcome === "string")
+        return jsonResponse({ code: error.code, outcome: error.outcome });
+      throw error;
+    }
+    throw new Error("retired callback accepted a storage mutation");
+  }
   if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
     return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);

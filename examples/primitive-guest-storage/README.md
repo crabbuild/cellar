@@ -33,8 +33,16 @@ npm ci --prefix examples/primitive-guest-storage --ignore-scripts
 npm run --prefix examples/primitive-guest-storage build
 CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE="$PWD/examples/primitive-guest-storage/app.bundle.js" \
   cargo nextest run --locked --config build.incremental=true -p cellar-javascript \
-  --features embed --test primitive_guest_storage --run-ignored only
+  --features embed --test primitive_guest_storage --run-ignored only \
+  -E 'test(=v8_bundled_storage_survives_leader_transfer)'
 ```
+
+The hosted materialized Quorum fixture also runs one packaged guest past the
+native ingress deadline after a committed checkpoint. With the local RustFS
+variables set, select `rustfs_node_packaged_storage_retires_expired_context`
+with the `node` feature or `rustfs_v8_bundled_storage_retires_expired_context`
+with the `embed` feature and the bundle above. Each checks bridge cleanup,
+retirement of the original storage handle, and a fresh write in the same term.
 
 ## Python
 
@@ -48,6 +56,10 @@ PYO3_PYTHON="$(command -v python3.14)" \
   --features embed --test primitive_guest_storage -- \
   python_packaged_storage_survives_leader_transfer --exact
 ```
+
+With the local RustFS variables set, add `--ignored` and select
+`rustfs_python_packaged_storage_retires_expired_context` for the hosted
+ingress deadline, context retirement and same-term write checks.
 
 ## Physical runner
 

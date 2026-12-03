@@ -2,14 +2,20 @@
 
 #![cfg(any(feature = "embed", feature = "node"))]
 #![allow(clippy::disallowed_methods)]
+#![recursion_limit = "256"]
 
 use anyhow::Result;
-use cellar_javascript::{EventKind, Options, SharedCell, Source};
+use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+#[path = "support/primitive_guest_deadline.rs"]
+mod deadline;
 #[path = "support/native.rs"]
 mod native;
+#[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
 #[path = "support/shared_cluster.rs"]
 mod shared_cluster;
 #[path = "support/primitive_guest_storage.rs"]
@@ -41,6 +47,11 @@ fn options() -> Options {
 #[cfg(feature = "node")]
 #[test]
 fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
+    run_node(|app| storage_fixture::run(app, false))
+}
+
+#[cfg(feature = "node")]
+fn run_node<T>(host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>) -> Result<T> {
     let directory = tempfile::tempdir()?;
     let sdk = directory.path().join("node_modules/@cellar/sdk");
     std::fs::create_dir_all(&sdk)?;
@@ -68,15 +79,18 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
     if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
         node.executable = executable.into();
     }
-    cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, |app| {
-        storage_fixture::run(app, false)
-    })
+    cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, host)
 }
 
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires built guest application bundle"]
 fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
+    run_v8(|app| storage_fixture::run(app, false))
+}
+
+#[cfg(feature = "embed")]
+fn run_v8<T>(host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>) -> Result<T> {
     use anyhow::Context as _;
 
     let bundle = std::env::var_os("CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE")
@@ -85,6 +99,22 @@ fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
     cellar_javascript::JavaScriptRuntime::run(
         options(),
         registration(Source::new(code, "primitive-guest-storage.bundle.js"))?,
-        |app| storage_fixture::run(app, false),
+        host,
     )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_packaged_storage_retires_expired_context() -> Result<()> {
+    let application = run_node(|app| deadline::run(app, "node-guest-deadline"))?;
+    deadline::check_joined(&application)
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires the built application bundle and isolated real RustFS"]
+fn rustfs_v8_bundled_storage_retires_expired_context() -> Result<()> {
+    let application = run_v8(|app| deadline::run(app, "v8-guest-deadline"))?;
+    deadline::check_joined(&application)
 }

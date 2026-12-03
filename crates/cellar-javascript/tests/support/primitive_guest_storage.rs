@@ -20,7 +20,11 @@ mod readback;
 pub const INITIALIZER: &str =
     include_str!("../../../../examples/primitive-guest-storage/schema.sql");
 
-async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) -> Result<()> {
+pub(super) async fn expect(
+    request: RequestBuilder,
+    status: StatusCode,
+    expected: Value,
+) -> Result<()> {
     let response = request.send().await?;
     let url = response.url().clone();
     let actual_status = response.status();
@@ -167,30 +171,32 @@ pub fn run(application: Arc<dyn Application>, python_storage: bool) -> Result<()
         .enable_all()
         .build()?
         .block_on(async move {
-            let deployment = shared_cluster::Deployment {
-                class: "StorageProbe",
-                binding: "PROBES",
-                vars: vec![],
-                image: RaftImageStorage::Materialized,
-                minimum: Durability::Quorum,
-                ingress: shared_cluster::Ingress::Native,
-                store: None,
-            };
-            let cluster = shared_cluster::start_with_bindings(
-                application,
-                deployment,
-                &["StoragePeer"],
-                |graph| {
-                    graph.options.do_classes.push("StoragePeer".into());
-                    graph
-                        .options
-                        .bindings
-                        .push(("PEERS".into(), "StoragePeer".into()));
-                },
-            )
-            .await?;
+            let cluster = start(application, None).await?;
             let checked = exercise_cluster(&cluster, python_storage).await;
             let closed = cluster.close().await;
             checked.and(closed)
         })
+}
+
+pub(super) async fn start(
+    application: Arc<dyn Application>,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
+) -> Result<shared_cluster::Cluster> {
+    let deployment = shared_cluster::Deployment {
+        class: "StorageProbe",
+        binding: "PROBES",
+        vars: vec![],
+        image: RaftImageStorage::Materialized,
+        minimum: Durability::Quorum,
+        ingress: shared_cluster::Ingress::Native,
+        store,
+    };
+    shared_cluster::start_with_bindings(application, deployment, &["StoragePeer"], |graph| {
+        graph.options.do_classes.push("StoragePeer".into());
+        graph
+            .options
+            .bindings
+            .push(("PEERS".into(), "StoragePeer".into()));
+    })
+    .await
 }

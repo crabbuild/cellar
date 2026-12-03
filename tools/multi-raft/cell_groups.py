@@ -707,6 +707,18 @@ SUITES = {
         "release, retired-context refusal and a fresh same-cell call. The owner stays "
         "ready in the same term. Three voters share one host process.",
     ),
+    "javascript-guest-deadline": (
+        "primitive_guest_storage",
+        (
+            "rustfs_v8_bundled_storage_retires_expired_context",
+            "rustfs_node_packaged_storage_retires_expired_context",
+        ),
+        "V8 and Node context retirement after the public ingress deadline",
+        "Materialized Quorum. Check both committed writes, bridge admission release, "
+        "retired-context refusal and a fresh same-cell call under the same owner and term. "
+        "Each runtime hosts three voters in one process. Requires the built guest bundle "
+        "at CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE and a supported Node executable.",
+    ),
     "javascript-filesystem-leader": (
         "shared_filesystem",
         (
@@ -1317,6 +1329,7 @@ ADAPTER_PACKAGES = {
     "python-alarm-leader": ("cellar-python", "embed"),
     "python-filesystem-leader": ("cellar-python", "embed"),
     "python-guest-deadline": ("cellar-python", "embed"),
+    "javascript-guest-deadline": ("cellar-javascript", "embed,node"),
     "javascript-filesystem-leader": ("cellar-javascript", "embed,node"),
     "javascript-queue-s3": ("cellar-javascript", "embed,node"),
     "python-queue-s3": ("cellar-python", "embed"),
@@ -1917,6 +1930,7 @@ def main():
                                                    "python-filesystem-leader",
                                                    "javascript-filesystem-leader",
                                                    "python-guest-deadline",
+                                                   "javascript-guest-deadline",
                                                ) else 2)}), flush=True)
 
 

@@ -113,17 +113,18 @@ JavaScript and 592 Python cells.
    for reservation, the first child checkpoint and retirement. The oversized
    final turn made no commit, and the target retained its original seeded
    data and first checkpoint.
-   The managed materialized Quorum SQL leader case passed on independent
-   local voters and owned RustFS. A read from a separate voter observed
-   the child's one committed update before the runner killed the owner.
+   The managed SQL leader case passed at materialized Quorum and extent
+   S3 on independent local voters and owned RustFS. A read from a separate
+   voter observed the child's one committed update before the runner killed
+   the owner.
    A higher-term successor returned definitive `Interrupted` for the
    original parent, with two checkpoints and no duplicate child commit.
    The fixture resolves the SQL history before the parent starts, so
    prepare and reservation-open commit together before the arm. The
    driver and verifier require that exact count. The full development
    case also passed minority refusal, voter catch-up, standby replacement
-   and retained restart through SDK, native and Axum. Independent
-   capacity limits and Docker qualification remain due.
+   and retained restart through SDK, native and Axum in both profiles.
+   Independent capacity limits and Docker qualification remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -417,6 +418,12 @@ JavaScript and 592 Python cells.
    The callback joined, bridge admission drained, the retired context
    refused a write with `ContextExpired/not_committed`, and a fresh
    same-cell write and read succeeded under the same leader and term.
+   The `javascript-guest-deadline` suite passed the same hosted case
+   for bundled V8 and packaged Node on owned RustFS. Both returned the
+   sanitized HTTP 500 at the original ingress deadline, rejected the
+   retired Storage handle with `ContextMismatch/not_committed`, retained
+   both markers and accepted a fresh write in the same term. Both runtimes
+   joined with no live bridge permits or retained bytes.
    The hosted `python-axum-websockets` suite passed on owned RustFS with
    host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
    preserved the surviving Python Room sessions, their ordered frames and
