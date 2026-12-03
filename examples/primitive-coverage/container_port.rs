@@ -2,19 +2,19 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
-    containers::{
-        BackendIdentity, BindingJournal, BindingObservation, ExecOptions,
-        ExecutionControllerLimits, FilePath, StartOptions,
-    },
+    containers::{BindingJournal, BindingObservation, ExecOptions, FilePath, StartOptions},
     http::OutboundRequest,
     Context, ExecutionDomain,
 };
 use cellar_container::{
     controller::{
-        remote::{ClientTls, RemoteController, RemoteOptions},
+        remote::{ClientTls, RemoteController},
         ControllerProvider, NativeContainerAdapter,
     },
     Limits,
+};
+use cellar_primitive_coverage::controller_manifest::{
+    transport_options, ControllerEndpoint, BINDING, MAX_ENDPOINT_BYTES, PROVIDER, TLS_NAME,
 };
 use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -22,28 +22,11 @@ use rustls::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{fs::File, io::Read as _, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{fs::File, io::Read as _, path::Path, sync::Arc, time::Duration};
 
 pub(crate) const OPERATION: &str = "container-port";
-const BINDING: &str = "DOCKER";
 const PORT: u16 = 8080;
-const MAX_ENDPOINT_BYTES: u64 = 64 * 1024;
 const HITS: &str = "/workspace/container-port-hits";
-
-/// The client-only manifest issued by the independent Docker controller test.
-/// The address must be reachable from the voter. The controller certificate
-/// keeps the fixture's fixed TLS name and exact leaf pin.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Endpoint {
-    address: SocketAddr,
-    identity: BackendIdentity,
-    limits: ExecutionControllerLimits,
-    ca: Vec<u8>,
-    server_pin: [u8; 32],
-    client_certificate: Vec<u8>,
-    client_key: Vec<u8>,
-}
 
 pub(crate) fn adapter(
     domain: Arc<ExecutionDomain>,
@@ -58,10 +41,10 @@ pub(crate) fn adapter(
         bytes.len() as u64 <= MAX_ENDPOINT_BYTES,
         "container controller manifest is too large"
     );
-    let endpoint: Endpoint = serde_json::from_slice(&bytes)?;
+    let endpoint: ControllerEndpoint = serde_json::from_slice(&bytes)?;
     ensure!(
         endpoint.identity.binding == BINDING
-            && endpoint.identity.provider == "docker-exec"
+            && endpoint.identity.provider == PROVIDER
             && !endpoint.address.ip().is_unspecified(),
         "container controller manifest does not name the Docker fixture"
     );
@@ -69,19 +52,14 @@ pub(crate) fn adapter(
     server_roots.add(CertificateDer::from(endpoint.ca))?;
     let controller = RemoteController::new(
         domain,
-        RemoteOptions {
-            address: endpoint.address,
-            max_connections: 16,
-            max_frame_bytes: 1024 * 1024,
-            timeout_ms: 5000,
-        },
+        transport_options(endpoint.address),
         endpoint.identity,
         endpoint.limits,
         ClientTls {
             certificates: vec![CertificateDer::from(endpoint.client_certificate)],
             key: PrivatePkcs8KeyDer::from(endpoint.client_key).into(),
             server_roots,
-            server_name: "localhost".try_into()?,
+            server_name: TLS_NAME.try_into()?,
             server_certificate_sha256: endpoint.server_pin,
         },
     )?;
