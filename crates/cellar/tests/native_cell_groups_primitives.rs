@@ -1287,6 +1287,28 @@ async fn trace_event_stream_target_publication() -> Result<()> {
     Box::pin(events::qualify(false)).await
 }
 
+fn trace_event_stream_activation_phases() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::enrollment_timing=trace,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug,cellar::raft::execution_readiness=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::group_archive=debug")
+        .with_test_writer()
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("trace subscriber: {error}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic: cold materialized Quorum EventStream activation only"]
+async fn trace_cold_event_stream_quorum_activation() -> Result<()> {
+    trace_event_stream_activation_phases()?;
+    Box::pin(events::trace_cold_activation()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic: cold materialized EventStream activation with S3 targets on owned RustFS"]
+async fn trace_cold_event_stream_s3_activation() -> Result<()> {
+    trace_event_stream_activation_phases()?;
+    Box::pin(event_streams::trace_cold_s3_activation()).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn axum_event_streams_activate_deliver_and_recover_through_shared_quorum() -> Result<()> {
     Box::pin(events::qualify_axum(false)).await

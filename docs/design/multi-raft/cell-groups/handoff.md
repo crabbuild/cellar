@@ -84,7 +84,13 @@ JavaScript and 592 Python cells.
    active catalog at index 5 before the caller deadline. Upload, independent
    verification and publication followed the deadline. The immutable catalog
    images distinguish this S3 readiness wait from the earlier Quorum
-   preparation-only failure.
+   preparation-only failure. The native integration target now provides
+   `trace_cold_event_stream_quorum_activation` and
+   `trace_cold_event_stream_s3_activation` for separate node-0 traces under
+   the original deadlines. The first uses the development store and the
+   second uses owned RustFS. Both select materialized images. The offline
+   replay verified the retained catalog images and rejected an early-upload
+   control. Run each named diagnostic separately to capture its phase logs.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
    term change. The driver now stages only the voter executable for these

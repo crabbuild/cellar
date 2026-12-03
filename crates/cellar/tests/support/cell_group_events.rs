@@ -291,31 +291,42 @@ async fn read(cluster: &ManagedCluster, node: usize) -> Result<serde_json::Value
 }
 
 pub async fn qualify(real_rustfs: bool) -> Result<()> {
-    qualify_host(real_rustfs, false, Durability::Quorum, false).await
+    qualify_host(real_rustfs, false, Durability::Quorum, Scope::Full).await
 }
 
 pub async fn qualify_axum(real_rustfs: bool) -> Result<()> {
-    qualify_host(real_rustfs, true, Durability::Quorum, false).await
+    qualify_host(real_rustfs, true, Durability::Quorum, Scope::Full).await
 }
 
 pub async fn qualify_target_s3(external: bool) -> Result<()> {
-    qualify_host(true, external, Durability::S3, false).await
+    qualify_host(true, external, Durability::S3, Scope::Full).await
 }
 
 pub async fn qualify_enrollment(real_rustfs: bool) -> Result<()> {
     for minimum in [Durability::Quorum, Durability::S3] {
-        qualify_host(real_rustfs, false, minimum, true)
+        qualify_host(real_rustfs, false, minimum, Scope::Enrollment)
             .await
             .with_context(|| format!("catalog enrollment minimum={minimum:?}"))?;
     }
     Ok(())
 }
 
+pub async fn trace_cold_activation() -> Result<()> {
+    qualify_host(false, false, Durability::Quorum, Scope::ColdActivation).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Full,
+    Enrollment,
+    ColdActivation,
+}
+
 async fn qualify_host(
     real_rustfs: bool,
     external: bool,
     target_minimum: Durability,
-    enrollment_only: bool,
+    scope: Scope,
 ) -> Result<()> {
     let default_filter = "cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::cell_groups::controller::effects=debug,cellar::raft::read_refusal=debug,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug";
     let _ = tracing_subscriber::fmt()
@@ -325,8 +336,10 @@ async fn qualify_host(
         )
         .with_test_writer()
         .try_init();
-    for rooted in [false, true] {
-        let label = match (enrollment_only, external, target_minimum) {
+    let cold_only = scope == Scope::ColdActivation;
+    let image_profiles: &[bool] = if cold_only { &[false] } else { &[false, true] };
+    for &rooted in image_profiles {
+        let label = match (scope == Scope::Enrollment, external, target_minimum) {
             (true, false, Durability::Quorum) => "events-genesis",
             (true, true, Durability::Quorum) => "events-axum-genesis",
             (true, false, Durability::S3) => "events-genesis-target-s3",
@@ -401,10 +414,18 @@ async fn qualify_host(
             .run(async {
                 let stream_group = named_service::activate_namespace(&cluster, 0, "stream-archive").await.context("provision stream service group")?;
                 let catalog_group = named_service::activate_namespace(&cluster, 1, "catalog-archive").await.context("provision catalog service group")?;
+                if cold_only {
+                    let started = cellar::asyncrt::mono_ms();
+                    eprintln!("Cold EventStream activation node=0 minimum={target_minimum:?} start_ms={started}");
+                    let result = cluster.nodes[0].activate_event_resources().await;
+                    let elapsed = cellar::asyncrt::mono_ms().saturating_sub(started);
+                    eprintln!("Cold EventStream activation node=0 minimum={target_minimum:?} ok={} elapsed_ms={elapsed}", result.is_ok());
+                    return result.context("cold materialized Quorum EventStream activation node=0");
+                }
                 for (index, node) in cluster.nodes.iter().enumerate() {
                     node.activate_event_resources().await.with_context(|| format!("initial event activation node={index} extents={rooted} Axum={external}"))?;
                 }
-                if enrollment_only {
+                if scope == Scope::Enrollment {
                     // Use the same persisted catalog address as ordinary Fleet
                     // conformance. The existing private sequence query reads
                     // an immutable image under the normal public SDK barrier.
