@@ -8,6 +8,7 @@ use cellar::sdk::consensus::RaftCells;
 use serde::Serialize;
 use std::sync::Arc;
 use subtle::ConstantTimeEq as _;
+use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
 
 struct Observer {
     config: Arc<Config>,
@@ -73,22 +74,63 @@ async fn observe(
     }))
 }
 
-/// Bind to the fixture's separate ingress inside the native host's task domain.
-pub async fn start(config: Arc<Config>, service: RaftCells) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(config.ingress).await?;
-    let state = Arc::new(Observer {
-        authorization: format!("Bearer {}", config.token()?),
-        config,
-        service,
-    });
-    let router = Router::new()
-        .route("/observe", get(observe))
-        .with_state(state);
-    cellar::asyncrt::try_spawn(async move {
-        if let Err(error) = axum::serve(listener, router).await {
-            eprintln!("guest storage observer stopped: {error}");
-        }
-    })?
-    .detach();
-    Ok(())
+/// The fixture's observer owns its listener and accepted connections.
+pub struct Server {
+    runtime: Runtime,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Server {
+    /// Reserve the listener before starting the host. The host supplies the
+    /// service when its Raft startup hook runs.
+    pub fn prepare(config: Arc<Config>) -> Result<(Self, oneshot::Sender<RaftCells>)> {
+        let listener = std::net::TcpListener::bind(config.ingress)?;
+        listener.set_nonblocking(true)?;
+        let authorization = format!("Bearer {}", config.token()?);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let (bind, ready) = oneshot::channel();
+        let (stop, mut stopping) = oneshot::channel();
+        let task = runtime.spawn(async move {
+            let service = tokio::select! {
+                result = ready => match result {
+                    Ok(service) => service,
+                    Err(_) => return Ok(()),
+                },
+                _ = &mut stopping => return Ok(()),
+            };
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            let state = Arc::new(Observer {
+                config,
+                service,
+                authorization,
+            });
+            let router = Router::new()
+                .route("/observe", get(observe))
+                .with_state(state);
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopping.await;
+                })
+                .await
+        });
+        Ok((
+            Self {
+                runtime,
+                stop,
+                task,
+            },
+            bind,
+        ))
+    }
+
+    /// Stop admission and join the server and its connections after Host exits.
+    pub fn shutdown(self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.runtime.block_on(self.task)??;
+        Ok(())
+    }
 }

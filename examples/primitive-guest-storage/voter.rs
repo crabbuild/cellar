@@ -125,21 +125,32 @@ impl Voter {
                     namespaces,
                 ));
         }
-        let observer = self.with_peer.then(|| config.clone());
+        let (server, observer) = if self.with_peer {
+            let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
+            (Some(server), Some(bind))
+        } else {
+            (None, None)
+        };
         let host = Host::local(graph)
             .register(SCRIPT, VERSION, move || Ok(application.clone()))?
-            .raft_cells_with_startup(
+            .raft_cells(
                 SCRIPT,
                 move |native| async move {
                     unmanaged::prepare_namespaces(config, native, namespaces).await
                 },
-                move |service| async move {
-                    if let Some(config) = observer {
-                        guest_storage_observe::start(config, service).await?;
+                move |service| {
+                    if let Some(bind) = observer {
+                        bind.send(service).map_err(|_| {
+                            anyhow::anyhow!("guest storage observer stopped during startup")
+                        })?;
                     }
                     Ok(())
                 },
             )?;
-        start_host(host)
+        let result = start_host(host);
+        if let Some(server) = server {
+            return result.and(server.shutdown());
+        }
+        result
     }
 }
