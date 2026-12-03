@@ -3,7 +3,48 @@
 //! A complete authenticated descriptor must carry the exact consumed fleet
 //! repair permit. These metadata checks mint no transport or catalog authority.
 use super::*;
-use crate::raft::member_state::{FleetMembershipPermit, FleetPermitPhase, RepairPhase};
+use crate::raft::member_state::{FleetMembershipPermit, FleetPermitPhase, RepairPhase, RepairPlan};
+use cellar_logic::consensus::{EngineInstanceId, LogIndex, NodeIdentity};
+
+/// Immutable expectations for an operator-selected, already admitted learner.
+/// The source still has to authenticate a fresh quorum and the exact plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnmanagedRepairSeed {
+    pub plan: RepairPlan,
+    pub started_at: LogIndex,
+    pub standby: NodeIdentity,
+    pub engine: EngineInstanceId,
+}
+
+impl UnmanagedRepairSeed {
+    pub(crate) fn check_membership(&self, membership: &GroupMembership) -> Result<()> {
+        let repair = membership
+            .repair_status()?
+            .ok_or(CellGroupCheckpointError::Invalid(
+                "seed has no unmanaged repair",
+            ))?;
+        if membership.fleet_status().is_some()
+            || repair.plan != self.plan
+            || repair.phase != RepairPhase::Seeding
+            || repair.started_at != self.started_at
+            || repair.changed_at != self.started_at
+            || membership.revision() != self.started_at
+        {
+            return Err(CellGroupCheckpointError::Invalid("seed unmanaged repair"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn seed_unmanaged_repair(
+    snapshot: &raft::prelude::Snapshot,
+    expected: &UnmanagedRepairSeed,
+) -> Result<()> {
+    let header = Header::decode(&snapshot.data)?;
+    // The common seed_marker path already validated the canonical descriptor and
+    // its exact nonvoting destination. Check the repair before staging storage.
+    expected.check_membership(&header.membership)
+}
 
 #[cfg(test)]
 #[path = "seed_tests.rs"]

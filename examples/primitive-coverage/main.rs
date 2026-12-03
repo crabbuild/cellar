@@ -12,6 +12,7 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
+mod container_port;
 mod ingress;
 mod kv;
 mod managed;
@@ -49,17 +50,29 @@ fn main() -> Result<()> {
 /// Create the deployment's namespaces once, before any voter starts.
 fn provision(directory: PathBuf) -> Result<()> {
     let config = Config::from_env()?;
-    let application = application::application(config.token()?.into(), config.target)?;
-    application.validate_deployment(&application::deployment(config.target).primary)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        match config.mode {
-            Mode::Managed => managed::provision(&config, application).await,
-            Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
+        let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
+        let result = async {
+            let adapter = config
+                .container_controller
+                .as_deref()
+                .map(|path| container_port::adapter(domain.clone(), path))
+                .transpose()?;
+            let application =
+                application::application(config.token()?.into(), config.target, adapter)?;
+            application.validate_deployment(&application::deployment(config.target).primary)?;
+            match config.mode {
+                Mode::Managed => managed::provision(&config, application).await,
+                Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
+            }
         }
+        .await;
+        domain.shutdown().await;
+        result
     })
 }
 
@@ -75,6 +88,11 @@ fn serve() -> Result<()> {
         .enable_all()
         .build()?;
     let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
+    let adapter = config
+        .container_controller
+        .as_deref()
+        .map(|path| container_port::adapter(domain.clone(), path))
+        .transpose()?;
     let ingress = ingress::Ingress::new(&config, &domain, token.clone(), observed.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
@@ -83,7 +101,7 @@ fn serve() -> Result<()> {
     let target = config.target;
     let mut host =
         Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
-            application::application(factory.clone(), target)
+            application::application(factory.clone(), target, adapter.clone())
         })?;
     if let Some(observed) = observed {
         for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {

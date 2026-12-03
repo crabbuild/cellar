@@ -8,7 +8,7 @@ use cellar_logic::{
     cell_group::GroupHistory,
     consensus::{
         ClusterId, DiskLineage, GroupId, IncarnationId, LogIndex, MemberId, NamespaceId, NodeId,
-        ProposalId,
+        ProcessGeneration, ProposalId,
     },
 };
 use raft::prelude::{ConfChangeV2, ConfState};
@@ -145,4 +145,53 @@ fn managed_seed_base_preserves_genesis_and_committed_enrollment_origins() {
         };
         assert!(source.seed_initial(&wrong).is_err());
     }
+}
+
+#[test]
+fn unmanaged_seed_requires_exact_seeding_repair_and_membership_revision() {
+    let (managed, _, _) = fixture(true);
+    let before = ConfState {
+        voters: vec![1, 2, 3],
+        ..Default::default()
+    };
+    let initial = GroupMembership::initial(&before);
+    let plan = managed.repair_status().unwrap().unwrap().plan;
+    let target = NodeIdentity {
+        node: plan.replacement.node,
+        disk: plan.replacement.disk,
+        process: ProcessGeneration::new([17; 16]).unwrap(),
+    };
+    let expected = UnmanagedRepairSeed {
+        plan: plan.clone(),
+        started_at: LogIndex::new(2),
+        standby: target,
+        engine: EngineInstanceId::new([19; 16]).unwrap(),
+    };
+    assert!(expected.check_membership(&initial).is_err());
+    assert!(expected.check_membership(&managed).is_err());
+    let mut change = ConfChangeV2::default();
+    initial
+        .bind_repair_start(&mut change, &before, &plan)
+        .unwrap();
+    let mut learners = before.clone();
+    learners.learners.push(4);
+    let seeding = initial
+        .applied(&change, &before, &learners, expected.started_at)
+        .unwrap();
+    expected.check_membership(&seeding).unwrap();
+
+    let mut wrong_id = expected.clone();
+    wrong_id.plan.id = ProposalId::new([21; 16]).unwrap();
+    assert!(wrong_id.check_membership(&seeding).is_err());
+    let mut wrong_revision = expected.clone();
+    wrong_revision.started_at = LogIndex::new(3);
+    assert!(wrong_revision.check_membership(&seeding).is_err());
+
+    seeding
+        .bind_repair_step(&mut change, &learners, plan.id, RepairStep::AbortLearner)
+        .unwrap();
+    let aborted = seeding
+        .applied(&change, &learners, &before, LogIndex::new(3))
+        .unwrap();
+    assert!(expected.check_membership(&aborted).is_err());
 }

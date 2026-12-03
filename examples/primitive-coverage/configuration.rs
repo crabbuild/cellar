@@ -123,6 +123,9 @@ pub struct Config {
     /// Private file holding the 32-byte version-signing key, hex encoded.
     pub version_key: PathBuf,
     pub tls: Tls,
+    /// Private client manifest for the optional independent Docker controller.
+    #[serde(default)]
+    pub container_controller: Option<PathBuf>,
     pub store: Store,
     /// Application-owned listener for canonical commands and observation.
     pub ingress: SocketAddr,
