@@ -209,6 +209,14 @@ fn javascript_parked_callback_loses_authority_after_leader_move() -> Result<()> 
 #[cfg(feature = "node")]
 #[test]
 fn node_parked_callback_loses_authority_after_leader_move() -> Result<()> {
+    run_node(lifecycle_options(), parked_callback)
+}
+
+#[cfg(feature = "node")]
+fn run_node<T>(
+    options: Options,
+    host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>,
+) -> Result<T> {
     let directory = tempfile::tempdir()?;
     let entry = directory.path().join("shared-counter.mjs");
     std::fs::write(&entry, format!("{APP}\nexport default CellarApp;\n"))?;
@@ -216,12 +224,7 @@ fn node_parked_callback_loses_authority_after_leader_move() -> Result<()> {
     if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
         node.executable = executable.into();
     }
-    cellar_javascript::NodeRuntime::run(
-        lifecycle_options(),
-        node,
-        registrations(Source::module())?,
-        parked_callback,
-    )
+    cellar_javascript::NodeRuntime::run(options, node, registrations(Source::module())?, host)
 }
 
 fn parked_callback(app: Arc<JavaScriptApplication>) -> Result<()> {
@@ -239,31 +242,52 @@ fn parked_callback(app: Arc<JavaScriptApplication>) -> Result<()> {
         })
 }
 
-#[cfg(feature = "embed")]
-#[test]
-fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
-    let options = Options {
+fn overload_options() -> Options {
+    Options {
         // Two permits hold the caller and cell. The third admits another caller
         // but leaves no permit for its target.
         max_invocations: 3,
-        turn_timeout: Duration::from_secs(2),
-        ..Options::default()
-    };
-    JavaScriptRuntime::run(options, embedded_source()?, |app| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(8)
-            .enable_all()
-            .build()?
-            .block_on(async move {
-                let deployment =
-                    shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
-                let cluster = shared_cluster::start(app.clone(), deployment).await?;
-                admission_and_joined_shutdown(&app, cluster).await
-            })
-    })
+        ..lifecycle_options()
+    }
 }
 
 #[cfg(feature = "embed")]
+#[test]
+fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let app = JavaScriptRuntime::run(overload_options(), embedded_source()?, shared_overload)?;
+    check_overload_runtime_joined(&app)
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let app = run_node(overload_options(), shared_overload)?;
+    check_overload_runtime_joined(&app)
+}
+
+fn shared_overload(app: Arc<JavaScriptApplication>) -> Result<Arc<JavaScriptApplication>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let deployment =
+                shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+            let cluster = shared_cluster::start(app.clone(), deployment).await?;
+            admission_and_joined_shutdown(&app, cluster).await
+        })?;
+    Ok(app)
+}
+
+fn check_overload_runtime_joined(app: &JavaScriptApplication) -> Result<()> {
+    let usage = app.bridge_usage();
+    anyhow::ensure!(
+        usage.stopped && usage.active_invocations == 0 && usage.retained_bytes == 0,
+        "runtime shutdown retained guest work: {usage:?}"
+    );
+    Ok(())
+}
+
 async fn admission_and_joined_shutdown(
     app: &JavaScriptApplication,
     cluster: shared_cluster::Cluster,

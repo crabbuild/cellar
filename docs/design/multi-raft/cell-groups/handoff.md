@@ -232,13 +232,16 @@ JavaScript and 592 Python cells.
    The ordinary Destroy case keeps its original deadline and success
    assertion. The supervised case still needs a physical run.
    At both materialized minima, the leased WebSocket, generation, close and
-   provider-restart cases stopped before the first callback committed.
-   The SDK returned an upgraded socket. The owner then logged an
-   ambiguous Raft deadline on its first Open command. The retained
-   generation probe logs show that the first ingress identity repeatedly
-   received `Execution(Uncertain)` under both minima. The initial invocation-scoped TCP
-   and WebSocket exchange passed at both minima, and the held
-   invocation finished before the transfer witness. The driver now
+   provider-restart cases returned the public upgrade receipt after the
+   provider handshake. The separate framework Open callback then expired
+   with an ambiguous result. The retained generation logs show the original
+   Open ingress identity repeatedly received `Execution(Uncertain)` under
+   both minima. The Open error path closes the relay with 1012 before the
+   frame pump starts. The driver observed no successful Open and first-frame
+   pair before its original deadline. The Open receipt still needs
+   reconciliation against the retained cell image. The initial
+   invocation-scoped TCP and WebSocket exchange passed at both minima. The
+   held invocation finished before the transfer witness. The driver now
    retains the early HTTP status and typed failure. At both minima,
    outbound Start returned HTTP 504 before the interception checks.
    Checksum-verified retained journals matched each original operation.
@@ -318,12 +321,14 @@ JavaScript and 592 Python cells.
    member 1 in term 2 at apply index 7 to member 3 in term 3 at index 11.
    The local runs used unmanaged materialized Quorum. Docker journal and
    cgroup evidence remain due.
-   The hosted V8 shared-group overload test passed with the original
-   follower-ingress deadline and joined shutdown. It observed the typed
-   nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
-   active invocations after shutdown. The fixture needed the same Rust
-   recursion limit as the adapter library for the Axum service bound. A
-   parked-callback run on that host reached the stale-context refusal, then
+   The hosted V8 and Node shared-group overload tests passed at materialized
+   Quorum with host `004aacbdc` and the development store. Three voters
+   shared one process. Both runtimes preserved the typed nested refusal
+   through follower ingress, returned HTTP 503 with `x-cellar-overload` at
+   full application admission and shut down with no live invocations or
+   retained bridge bytes. The fixture uses the adapter library's Rust
+   recursion limit for the Axum service bound. A separate parked-callback
+   run on that host reached the stale-context refusal, then
    returned HTTP 500 on its final public state read. The identical binary
    passed that read on eight further runs, four with a focused bridge trace.
    The same hosted RF3 lifecycle test now
