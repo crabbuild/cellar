@@ -64,6 +64,43 @@ class PortImageTests(unittest.TestCase):
                 probe.stage_image(lab, image, report, "/guest/report", digests, voter_only=True)
 
 
+class PortProfileTests(unittest.TestCase):
+    def test_each_voter_must_observe_the_selected_profile(self):
+        lab = probe.PortLab.__new__(probe.PortLab)
+        lab.mode = "unmanaged"
+        lab.deployment = {**probe.DEPLOYMENT, "image": "extents", "minimum": "s3"}
+        lab.voters = [
+            {"slot": slot, "identity": {"node": f"node-{slot}", "process": f"process-{slot}"}}
+            for slot in range(3)
+        ]
+        profiles = [
+            {"slot": voter["slot"], **voter["identity"], "standby": False,
+             "deployment": {"mode": "unmanaged", "target": "sql", "image": "extents", "minimum": "s3"}}
+            for voter in lab.voters
+        ]
+        lab.request = Mock(side_effect=[(200, profile) for profile in profiles])
+        self.assertEqual(lab.observe_profile(), [
+            {key: profile[key] for key in ("slot", "node", "process", "deployment")} for profile in profiles
+        ])
+        for changed in (
+                {**profiles[1], "deployment": {**profiles[1]["deployment"], "image": "materialized"}},
+                {**profiles[1], "deployment": {**profiles[1]["deployment"], "minimum": "quorum"}},
+                {**profiles[1], "process": profiles[0]["process"]}):
+            lab.request.side_effect = [(200, profiles[0]), (200, changed)]
+            with self.assertRaisesRegex(RunnerError, "Voter 1 did not observe"):
+                lab.observe_profile()
+
+    def test_public_command_requires_the_selected_receipt_minimum(self):
+        lab = probe.PortLab.__new__(probe.PortLab)
+        lab.client, lab.command_sequence = "fixture", 0
+        lab.deployment = {**probe.DEPLOYMENT, "minimum": "s3"}
+        body = {"durability": "s3", "sequence": 1, "result": {"ok": {"hits": 1}}}
+        lab.command = Mock(side_effect=[(200, body), (200, {**body, "durability": "quorum"})])
+        self.assertEqual(lab.action(0, "fetch"), {"sequence": 1, "hits": 1})
+        with self.assertRaisesRegex(RunnerError, "did not return a receipt at minimum s3"):
+            lab.action(0, "fetch")
+
+
 class PortOracleTests(unittest.TestCase):
     def test_successor_agreement_rejects_stale_follower_and_changed_history(self):
         before = observation(1, 3, 1, 5)

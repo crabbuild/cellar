@@ -91,7 +91,9 @@ JavaScript and 592 Python cells.
    probes. The voter and controller images share one Rust build and retain
    their independent image identities, committed source manifests and
    executable checksums. All 82 focused port and runner tests pass. The
-   independent port runs are queued for the serial Docker lab.
+   independent port runs are queued for the serial Docker lab. The driver
+   now supports both image forms and durability minima, verifies the profile
+   with every voter and requires matching SDK receipts.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
    HTTP and HTTPS through the public SDK before and

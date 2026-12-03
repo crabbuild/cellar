@@ -86,12 +86,18 @@ python3 tools/multi-raft/primitive_port_probe.py \
   --scaffold-image "$scaffold_image" --report "$new_report" --private "$new_private"
 ```
 
+The driver defaults to `--image-storage materialized --minimum quorum`.
+Repeat each diagnostic with separate report and private roots for the four
+combinations of `materialized` or `extents` and `quorum` or `s3`. The driver
+checks all three voters' authenticated deployment observations and requires
+successful public command receipts at the selected minimum.
+
 The report records the public receipts and Raft observations around exactly
-one SIGKILL. The listener PID and Linux process start time come from the
+one SIGKILL for the fetch diagnostic. The listener PID and Linux process start time come from the
 Engine and guest process table. The Docker event journal must contain one
 SIGKILL and exit status 137 for the observed leader. The other voters and
-controller keep their original processes. A passing report is scoped to this
-materialized, Quorum diagnostic. Keep it in the diagnostic evidence directory.
+controller keep their original processes. A passing report is scoped to the selected image,
+durability minimum and diagnostic. Keep it in the diagnostic evidence directory.
 
 Add `--leased-websocket` to exercise the leased SDK upgrade. The first leader
 owns the socket. The driver transfers leadership, sends an ordered frame,

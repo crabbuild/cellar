@@ -67,8 +67,8 @@ class PortLab(Docker):
     """Attach the independent controller before the inherited voter provision."""
 
     def __init__(self, lab, voter_image, controller_image, scaffold_image, guest, private, ident, *,
-                 helper_image=None):
-        super().__init__(lab, voter_image, guest, private, DEPLOYMENT["namespace"], DEPLOYMENT, ident)
+                 deployment, helper_image=None):
+        super().__init__(lab, voter_image, guest, private, deployment["namespace"], deployment, ident)
         self.controller_image = controller_image
         self.scaffold_image = scaffold_image
         self.helper_image = helper_image
@@ -134,12 +134,31 @@ class PortLab(Docker):
         text, status = value.rsplit("\n", 1)
         return int(status), json.loads(text)
 
+    def observe_profile(self):
+        expected = {
+            "mode": self.mode,
+            **{key: self.deployment[key] for key in ("image", "minimum", "target")},
+        }
+        observations = []
+        for voter in self.voters:
+            slot = voter["slot"]
+            status, body = self.request(slot, "/observe", 10)
+            require(status == 200 and body.get("slot") == slot
+                    and body.get("node") == voter["identity"]["node"]
+                    and body.get("process") == voter["identity"]["process"]
+                    and body.get("standby") is False and body.get("deployment") == expected,
+                    f"Voter {slot} did not observe the selected port profile")
+            observations.append({"slot": slot, "node": body["node"], "process": body["process"],
+                                 "deployment": body["deployment"]})
+        return observations
+
     def action(self, slot, operation, *, timeout_ms=SDK_TIMEOUT_MS):
         self.command_sequence += 1
         status, body = self.command(slot, operation, self.client, self.command_sequence, timeout_ms)
-        require(status == 200 and body.get("durability") == "quorum"
-                and type(body.get("sequence")) is int,
-                f"Public container {operation} did not return a quorum receipt: {status} {body}")
+        minimum = self.deployment["minimum"]
+        require(status == 200 and body.get("durability") == minimum
+                and type(body.get("sequence")) is int and body["sequence"] > 0,
+                f"Public container {operation} did not return a receipt at minimum {minimum}: {status} {body}")
         result = body.get("result", {}).get("ok")
         require(isinstance(result, dict), f"Public container {operation} did not return an outcome")
         return {"sequence": body["sequence"], **result}
@@ -717,6 +736,8 @@ def main():
     cases.add_argument("--outbound-interception", action="store_const", dest="case", const="outbound",
                        help="exercise public outbound HTTP and HTTPS after loss of the installing voter")
     parser.add_argument("--egress-helper-image", help="immutable offline egress helper image for outbound")
+    parser.add_argument("--image-storage", choices=("materialized", "extents"), default=DEPLOYMENT["image"])
+    parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
     parser.set_defaults(case="fetch")
     args = parser.parse_args()
     if (args.case == "outbound") != (args.egress_helper_image is not None):
@@ -724,7 +745,8 @@ def main():
     report, private = args.report.resolve(), args.private.resolve()
     platform = None
     created_report = False
-    record = {"format": 1, "scope": "diagnostic", "configuration": DEPLOYMENT, "status": "failed",
+    deployment = {**DEPLOYMENT, "image": args.image_storage, "minimum": args.minimum}
+    record = {"format": 1, "scope": "diagnostic", "configuration": deployment, "status": "failed",
               "case": args.case}
     try:
         require(not private.is_relative_to(report) and not report.is_relative_to(private),
@@ -756,10 +778,11 @@ def main():
         ident = "port-owner-" + secrets.token_hex(6)
         stage_image(lab, args.voter_image, report, f"{guest}/report", digests, voter_only=True)
         platform = PortLab(lab, args.voter_image, args.controller_image, args.scaffold_image,
-                           guest, private, ident, helper_image=args.egress_helper_image)
+                           guest, private, ident, deployment=deployment, helper_image=args.egress_helper_image)
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
+        record["voter_profiles"] = platform.observe_profile()
         probes = {"fetch": exercise, "leased-websocket": exercise_leased,
                   "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
         probes[args.case](platform, processes, record)
