@@ -113,7 +113,17 @@ JavaScript and 592 Python cells.
    for reservation, the first child checkpoint and retirement. The oversized
    final turn made no commit, and the target retained its original seeded
    data and first checkpoint.
-   Independent voter loss still needs coverage.
+   The managed materialized Quorum SQL leader case passed on independent
+   local voters and owned RustFS. A read from a separate voter observed
+   the child's one committed update before the runner killed the owner.
+   A higher-term successor returned definitive `Interrupted` for the
+   original parent, with two checkpoints and no duplicate child commit.
+   The fixture resolves the SQL history before the parent starts, so
+   prepare and reservation-open commit together before the arm. The
+   driver and verifier require that exact count. The full development
+   case also passed minority refusal, voter catch-up, standby replacement
+   and retained restart through SDK, native and Axum. Independent
+   capacity limits and Docker qualification remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

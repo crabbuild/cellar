@@ -437,7 +437,7 @@ class CoverageTests(unittest.TestCase):
                     event["sequence"] = sequence
             if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
                 parent = f"held-sql-parent-{index}"
-                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 3,
+                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 2,
                                "result_sha256": coverage.sha(b""), "state_sha256": coverage.sha(b"1")}
                 records.append({"symbol": "cellar::sdk::sql::PreparedStatement::run", "identity": parent,
                                 "expected": interrupted, "observed": interrupted,
@@ -1509,7 +1509,7 @@ class RunCheckTests(unittest.TestCase):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
-        outcome = {"outcome": "interrupted", "checkpoints": 3, "state_sha256": coverage.sha(b"1")}
+        outcome = {"outcome": "interrupted", "checkpoints": 2, "state_sha256": coverage.sha(b"1")}
         records = [{"identity": "original-parent", "expected": outcome,
                     "symbol": "cellar::sdk::sql::PreparedStatement::run"}]
         events = [{"kind": "dependent-commit-observed", "subjects": ["original-parent"]},
@@ -1529,6 +1529,10 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
             check()
         events[0], events[1] = events[1], events[0]
+        outcome["checkpoints"] = 3
+        with self.assertRaisesRegex(coverage.CoverageError, "combined prepare/open and arm checkpoints"):
+            check()
+        outcome["checkpoints"] = 2
         outcome["state_sha256"] = coverage.sha(b"2")
         with self.assertRaisesRegex(coverage.CoverageError, "one dependent SQL commit"):
             check()

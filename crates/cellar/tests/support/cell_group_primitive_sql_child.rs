@@ -130,10 +130,12 @@ impl HeldChild {
         let refusal = error
             .downcast_ref::<Interrupted>()
             .with_context(|| format!("parent did not reach a definitive Interrupted: {error:#}"))?;
-        let checkpoints = NonZeroU64::new(3).unwrap();
+        // The strong read in `start` resolves the target history. Prepare
+        // and reservation-open commit together, followed by the arm.
+        let checkpoints = NonZeroU64::new(2).unwrap();
         ensure!(
             refusal.command == identity && refusal.checkpoints == checkpoints,
-            "parent lost the original command or a prepare, reservation-open, or arm checkpoint: {refusal}"
+            "parent must retain the original command and both the combined prepare/open and arm checkpoints: {refusal}"
         );
         let observer = if leader == 0 { 1 } else { 0 };
         let observed = observe(deployment, observer, STATE).await?;
