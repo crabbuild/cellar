@@ -20,8 +20,12 @@ mod native;
 mod shared_cluster;
 #[path = "support/shared_counter.rs"]
 mod shared_counter;
+#[path = "support/shared_lifecycle.rs"]
+mod shared_lifecycle;
 
 const APP: &str = r#"
+let heldContext;
+
 function reply(ctx, value) {
   return {
     status: 200,
@@ -38,6 +42,18 @@ var CellarApp = {
   // Every node's ingress can forward to the named cells.
   fetch: async function (request, ctx) {
     const route = path(request.url);
+    if (route === "/lifecycle/ready") return reply(ctx, heldContext !== undefined);
+    if (route === "/lifecycle/try-retired-write") {
+      if (!heldContext) throw new Error("missing retired context");
+      const retired = heldContext;
+      heldContext = undefined;
+      try {
+        await retired.storage.apply({puts: {forbidden: true}});
+      } catch (error) {
+        return reply(ctx, {code: error.code, outcome: error.outcome});
+      }
+      throw new Error("retired context accepted a storage mutation");
+    }
     if (route === "/admission-ready") return reply(ctx, {ready: true});
     if (route === "/hold-application") await new Promise(() => {});
     const probe = route === "/admission-target";
@@ -65,6 +81,27 @@ var CellarApp = {
         const route = request.method + " " + path(request.url);
         if (route === "GET /hold") {
           await new Promise(() => {});
+        }
+        if (route === "POST /lifecycle/hold") {
+          if (heldContext) throw new Error("already holding a context");
+          await ctx.storage.apply({puts: {checkpoint: "held"}});
+          await ctx.storage.sync();
+          heldContext = ctx;
+          await new Promise(() => {});
+        }
+        if (route === "POST /lifecycle/neighbor") {
+          const checkpoint = await ctx.storage.read("checkpoint");
+          if (checkpoint.value !== "held") throw new Error("missing checkpoint");
+          await ctx.storage.apply({puts: {neighbor: "published"}});
+          await ctx.storage.sync();
+          return reply(ctx, checkpoint.value);
+        }
+        if (route === "GET /lifecycle/state") {
+          return reply(ctx, {
+            checkpoint: (await ctx.storage.read("checkpoint")).value,
+            neighbor: (await ctx.storage.read("neighbor")).value,
+            forbidden_present: (await ctx.storage.read("forbidden")).present,
+          });
         }
         if (route === "POST /increment") {
           const snapshot = await ctx.storage.read("count");
@@ -142,6 +179,28 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
                 let deployment = shared_counter::deployment(image, minimum);
                 let cluster = shared_cluster::start(application, deployment).await?;
                 let exercised = shared_counter::exercise(&cluster).await;
+                let closed = cluster.close().await;
+                exercised.and(closed)
+            })
+    })
+}
+
+#[test]
+fn javascript_parked_callback_loses_authority_after_leader_move() -> Result<()> {
+    let options = Options {
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    JavaScriptRuntime::run(options, source()?, |app| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let deployment =
+                    shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+                let cluster = shared_cluster::start(app.clone(), deployment).await?;
+                let exercised = shared_lifecycle::exercise(&app, &cluster).await;
                 let closed = cluster.close().await;
                 exercised.and(closed)
             })

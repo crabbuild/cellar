@@ -53,7 +53,9 @@ JavaScript and 592 Python cells.
    loss. Capture and restore implementation and fault evidence remain due.
    The V8 and CPython storage probes are in the runner. A focused CPython
    lifecycle fixture checks same-cell writes after the guest parks and context
-   revocation on cancellation. Report assembly verifies feature-specific
+   revocation on cancellation. The hosted V8 fixture passed the same-cell
+   writer check and retired the parked context after a higher-term election.
+   Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed
    after dropping a committed response, verifying the target state through
@@ -67,7 +69,8 @@ JavaScript and 592 Python cells.
    quorum membership for both groups and records all four storage symbols.
    Its local verifier run passed, including rejection of a changed replay
    identity. The constrained Docker execution, other language fault drivers
-   and forwarded Queue at extent/S3 remain due.
+   and forwarded Queue at extent/S3 remain due. The hosted Node extent/S3
+   diagnostic at `bf85192ce` stopped during SQL setup before reaching Queue.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle. The native binding and

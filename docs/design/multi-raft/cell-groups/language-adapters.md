@@ -659,6 +659,17 @@ The `javascript-bindings`, `python-bindings`, `javascript-typed-rpc` and
 `python-typed-rpc` RustFS suites select the V8, Node and CPython fixtures in
 both image forms and at both namespace minima. Runtime evidence remains pending.
 
+### Increment 5 development fixtures
+
+The hosted V8 materialized Quorum fixture parks a shared-cell handler after
+`storage.sync()`. A second writer publishes to that cell while the first
+callback stays pending. A higher term retires the old callback and releases
+its bridge admission. A retained context refuses the next mutation, and the
+successor reads both committed writes. The hosted CPython fixture exercises
+the same writer handoff and revokes a cancelled handler's retained context.
+Independent process loss, deadline expiry and the full lifecycle matrix
+remain due.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per
