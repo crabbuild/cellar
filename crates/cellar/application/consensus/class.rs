@@ -568,7 +568,7 @@ impl RaftClass {
         Self::definition(
             crate::deploy::QUEUE_CLASS.into(),
             1,
-            Sha256::digest(b"cellar-raft-queue-service-1").into(),
+            Sha256::digest(b"cellar-raft-queue-service-clock-1").into(),
         )
     }
 

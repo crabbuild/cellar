@@ -833,6 +833,12 @@ and repeat both RustFS startup paths within their original deadlines.
    acknowledged prefix settles its original transfer IDs. An individually
    oversized transfer retains its original ID and retry wake. Run the
    focused wire regression and confirm expiry and settlement on RustFS.
+   Shared Queue mutations now keep a clock floor in the broker image. A
+   successor uses it before testing lease expiry or scheduling a delayed
+   delivery, retry or retention sweep. The retained regression observes
+   expiry exactly at the deadline and refuses the same lease after reopen
+   with the clock one millisecond earlier. Read-only inspection leaves the
+   floor in the selected image unchanged.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog

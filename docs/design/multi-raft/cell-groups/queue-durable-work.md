@@ -132,6 +132,12 @@ leaves leases for expiry and redelivery. Committed target effects need their
 own idempotency policy. Dead-letter transfers retain stable transfer IDs
 and the destination's existing deduplication receipts.
 
+Shared Queue mutations retain the latest broker wall-clock sample in their
+SQLite image. A successor uses that floor for delay, lease, retry and retention
+decisions. Expiry observed by a committed settlement cannot reverse after a
+clock rewind. Read-only inspection uses the selected image's floor and leaves
+it unchanged. Callback execution budgets still use the monotonic clock.
+
 The peer-authenticated operator entrance routes `cellar queue` operations to
 the same broker. Its operator contract is absent from producer binding discovery.
 The existing authorization binds method, path, body and addressed node. Operator

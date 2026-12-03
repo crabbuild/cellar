@@ -6,6 +6,7 @@
 pub(crate) const OPERATOR: &str = "__queueOperator";
 
 mod broker;
+mod clock;
 mod configuration;
 pub(crate) mod message;
 pub(crate) mod metadata;
