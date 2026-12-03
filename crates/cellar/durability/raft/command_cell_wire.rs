@@ -2,6 +2,7 @@
 
 //! Command payloads are accepted only under an authenticated command-purpose route.
 use super::*;
+use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{CellCommandRequest, CellCommandResponse};
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
 use crate::storage::CommandInputs;
@@ -128,6 +129,20 @@ impl CellCommandCall {
         self.encode_kind(limit, b"CLGCEQ01")
     }
 
+    pub fn encode_admitted(
+        &self,
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Vec<u8>, TransportError> {
+        match admission {
+            CommandAdmission::Public => self.encode(limit),
+            CommandAdmission::Event => self.encode_event(limit),
+            CommandAdmission::Binding => self.encode_kind(limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => self.encode_kind(limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
+    }
+
     fn encode_kind(&self, limit: usize, magic: &[u8; 8]) -> Result<Vec<u8>, TransportError> {
         let r = &self.request;
         if self.route_epoch == 0 || self.birth_digest == [0; 32] {
@@ -173,6 +188,20 @@ impl CellCommandCall {
 
     pub fn decode_event(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
         Self::decode_kind(bytes, limit, b"CLGCEQ01")
+    }
+
+    pub fn decode_admitted(
+        bytes: &[u8],
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Self, TransportError> {
+        match admission {
+            CommandAdmission::Public => Self::decode(bytes, limit),
+            CommandAdmission::Event => Self::decode_event(bytes, limit),
+            CommandAdmission::Binding => Self::decode_kind(bytes, limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => Self::decode_kind(bytes, limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
     }
 
     fn decode_kind(bytes: &[u8], limit: usize, magic: &[u8; 8]) -> Result<Self, TransportError> {

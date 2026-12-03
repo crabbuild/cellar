@@ -353,6 +353,12 @@ impl Host for BindingHost {
         let prepared = require_framework_dispatch()
             .and_then(|()| self.owner())
             .and_then(|owner| {
+                use super::super::CommandAdmission;
+                let admission = match admission {
+                    CommandAdmission::Public => CommandAdmission::Binding,
+                    CommandAdmission::Event => CommandAdmission::BindingEvent,
+                    _ => anyhow::bail!(super::super::CommandFailure::UnsupportedCapability),
+                };
                 Ok(owner
                     .cell(history)?
                     .command_direct_admitted(&contract, input, options, admission))

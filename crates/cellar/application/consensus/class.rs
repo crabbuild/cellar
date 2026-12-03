@@ -440,11 +440,32 @@ pub(crate) enum CommandAdmission {
     Public,
     System,
     Event,
+    Binding,
+    BindingEvent,
 }
 
 impl CommandAdmission {
     pub(crate) fn is_system(self) -> bool {
         self == Self::System
+    }
+
+    pub(crate) fn is_event(self) -> bool {
+        matches!(self, Self::Event | Self::BindingEvent)
+    }
+
+    pub(crate) fn validate_client(
+        self,
+        client: super::ClientId,
+    ) -> Result<(), super::CommandFailure> {
+        // System commands already require their exact cell-scoped client.
+        if self.is_system() {
+            return Ok(());
+        }
+        let binding = matches!(self, Self::Binding | Self::BindingEvent);
+        if binding != client.bytes().starts_with(b"RCB1") {
+            return Err(super::CommandFailure::UnsupportedCapability);
+        }
+        Ok(())
     }
 }
 
@@ -2164,8 +2185,19 @@ impl RaftClass {
         match admission {
             CommandAdmission::Public => self.validate_operation(contract),
             CommandAdmission::System => self.validate_system_operation(contract),
-            CommandAdmission::Event if self.event_contract().as_ref() == Some(contract) => Ok(()),
-            CommandAdmission::Event => Err(RegistrationError::ContractMismatch),
+            CommandAdmission::Binding
+                if self.binding_contract(&contract.operation).as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            CommandAdmission::Event | CommandAdmission::BindingEvent
+                if self.event_contract().as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            CommandAdmission::Binding
+            | CommandAdmission::Event
+            | CommandAdmission::BindingEvent => Err(RegistrationError::ContractMismatch),
         }
     }
 

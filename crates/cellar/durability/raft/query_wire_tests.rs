@@ -825,6 +825,51 @@ fn private_event_commands_bind_purpose_and_refuse_public_command_bodies() {
 }
 
 #[test]
+fn binding_commands_authenticate_distinct_peer_purposes_and_bodies() {
+    use crate::application::consensus::CommandAdmission;
+    let mut call = command_call();
+    let mut client = [71; 16];
+    client[..4].copy_from_slice(b"RCB1");
+    call.request.id = CommandId::new(ClientId::new(client).unwrap(), 3).unwrap();
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let kinds = [
+        (CommandAdmission::Public, "Command"),
+        (CommandAdmission::Event, "EventCommand"),
+        (CommandAdmission::Binding, "BindingCommand"),
+        (CommandAdmission::BindingEvent, "BindingEventCommand"),
+    ];
+    for (admission, _) in [kinds[2], kinds[3]] {
+        let binding_route = route().for_command_admission(admission).unwrap();
+        assert!(binding_route.requires_command_grant());
+        assert!(binding_route.command_admission() == Some(admission));
+        let body = call.encode_admitted(4096, admission).unwrap();
+        let decoded = command::CellCommandCall::decode_admitted(&body, 4096, admission).unwrap();
+        assert_eq!(decoded.request.id, call.request.id);
+        assert_eq!(decoded.timeout_ms, call.timeout_ms);
+        assert_eq!(decoded.encode_admitted(4096, admission).unwrap(), body);
+        let request = RequestHead::new(binding_route, 4, &body);
+        let head = request_head(&auth, &[3; 32], &request, &body, &options).unwrap();
+        assert!(read_request(&head, &auth, &[3; 32], &options).is_ok());
+        for (other, purpose) in kinds {
+            if other == admission {
+                continue;
+            }
+            assert!(command::CellCommandCall::decode_admitted(&body, 4096, other).is_err());
+            let mut value = serde_json::to_value(&request).unwrap();
+            value["route"]["purpose"] = serde_json::json!(purpose);
+            let changed = FrameHead {
+                prefix: head.prefix,
+                header: serde_json::to_vec(&value).unwrap(),
+                tag: head.tag,
+                payload_len: head.payload_len,
+            };
+            assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+        }
+    }
+}
+
+#[test]
 fn private_resource_queries_authenticate_purpose_and_minimum_without_public_admission() {
     use crate::application::consensus::QueryAdmission;
     use crate::raft::cell_groups::CellQueryConsistency;

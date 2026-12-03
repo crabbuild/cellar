@@ -92,7 +92,7 @@ pub(super) fn read_refusal_body(request: &RequestHead) -> Result<&'static [u8], 
     Ok(READ_REFUSED)
 }
 
-/// Only these public command-origin purposes consume the terminal observation.
+/// These command-origin purposes consume the terminal observation.
 /// It is deliberately distinct from both read denial and mutation disposition.
 /// Enrollment passes the same namespace write-grant check as commands, so a
 /// denied origin learns it was refused instead of seeing an opaque disconnect.
@@ -100,6 +100,8 @@ pub(super) fn read_refusal_body(request: &RequestHead) -> Result<&'static [u8], 
 /// creation; read and empty refusals still cannot decode on enrollment.
 pub(super) fn command_origin_refusal_allowed(request: &RequestHead) -> bool {
     request.route.is_command()
+        || request.route.command_admission()
+            == Some(crate::application::consensus::CommandAdmission::Binding)
         || request.route.is_command_probe()
         || request.route.is_receipt()
         || request.route.is_enrollment()
