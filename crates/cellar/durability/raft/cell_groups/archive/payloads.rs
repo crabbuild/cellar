@@ -405,6 +405,48 @@ impl CellGroupArchiveRegistry {
         Ok(())
     }
 
+    /// Open a continued inventory for one namespace already indexed by this
+    /// registry. The exact registry mark stays fixed across scan turns.
+    pub async fn begin_payload_collection(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        cluster: cellar_logic::consensus::ClusterId,
+        namespace: cellar_logic::consensus::NamespaceId,
+        limits: super::super::CellGroupPayloadCollectionLimits,
+    ) -> Result<Option<Box<super::super::CellGroupPayloadCollectionScan>>> {
+        domain
+            .run(async {
+                let _admission = self.archive.admit()?;
+                let Some((index, _)) = self.payload_namespaces().await? else {
+                    return Ok(None);
+                };
+                if !index.namespaces.contains(&Namespace {
+                    cluster: cluster.bytes(),
+                    namespace: namespace.bytes(),
+                }) {
+                    return Ok(None);
+                }
+                let protection = self.protection().await?;
+                let mark = super::super::payload::PayloadArchiveCollectionMark {
+                    scope: self.id(),
+                    revision: protection.revision,
+                    pending: protection.pending_generations.into_iter().collect(),
+                    protected: protection
+                        .roots
+                        .iter()
+                        .map(|root| (root.object.generation, root.object.digest))
+                        .collect(),
+                };
+                self.archive
+                    .payload_namespace(cluster, namespace)?
+                    .begin_marked_collection(limits, Some(mark))
+                    .map(Some)
+                    .map_err(CellGroupArchiveError::Payload)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
     /// Retire only this registry's unselected payload roots. The mark includes
     /// retained recovery cuts and pending parents; newer and pending generations
     /// cannot be swept by an older observation. Other registries' pins survive.

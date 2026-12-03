@@ -1151,7 +1151,12 @@ and repeat both RustFS startup paths within their original deadlines.
    turns cannot remove a root from that mark or make a generation above its
    watermark collectible. A new scan can retire roots released during the
    previous inventory. The retained-root fixture checks these boundaries with
-   one object per turn. The public native and RustFS protocol runs remain due.
+   one object per turn. External-payload ownership can also continue across
+   bounded turns, with a fixed registry mark for an indexed namespace. The
+   collector joins each turn before refunding its operation slot and checks
+   current pins by CAS before deletion. The older-cut KV fixture runs collection
+   one ownership record at a time before reading the retained bytes. The public
+   native and RustFS protocol runs remain due.
    Filesystem collection now uses the persisted inode version and oldest
    truncate cutoff to give both orphan cleanup and discarded ranges a turn.
    The direct SQLite regression reproduced a stalled 64 KiB orphan on the

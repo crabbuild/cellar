@@ -362,19 +362,44 @@ async fn incomplete_inventory_and_corrupt_protected_bytes_refuse_before_delete(
                 Err(CellGroupPayloadError::Invalid(_))
             ));
             assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+            let limits = CellGroupPayloadCollectionLimits {
+                max_scan_objects: 1,
+                max_delete_objects: 1,
+            };
+            let mut scan = store.begin_collection(limits)?;
+            loop {
+                match scan.scan_next(timeout).await {
+                    Ok(CellGroupPayloadCollectionProgress::Pending(next)) => {
+                        assert_eq!(pool.usage().operations, 0);
+                        assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+                        scan = next;
+                    }
+                    Err(CellGroupPayloadError::Invalid(_)) => break,
+                    _ => anyhow::bail!("corrupt protected bytes must refuse the continued scan"),
+                }
+            }
+            assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
             remote
                 .put(
                     &store.path(protected.reference()),
                     bytes::Bytes::from_static(b"protected").into(),
                 )
                 .await?;
-            assert_eq!(
-                store
-                    .collect(Default::default(), timeout)
-                    .await?
-                    .deleted_objects,
-                1
-            );
+            let scan = store.begin_collection(limits)?;
+            let CellGroupPayloadCollectionProgress::Pending(scan) = scan.scan_next(timeout).await?
+            else {
+                anyhow::bail!("two ownership records must take two turns");
+            };
+            assert_eq!(pool.usage().operations, 0);
+            assert!(pool.usage().retained_bytes > 0);
+            assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+            let CellGroupPayloadCollectionProgress::Complete(report) =
+                scan.scan_next(timeout).await?
+            else {
+                anyhow::bail!("the second turn must finish the inventory");
+            };
+            assert_eq!((report.scanned_objects, report.deleted_objects), (2, 1));
+            assert_eq!(pool.usage().retained_bytes, 0);
             Ok::<_, anyhow::Error>(())
         })
         .await?;

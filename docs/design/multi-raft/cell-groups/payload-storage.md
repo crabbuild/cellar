@@ -168,8 +168,12 @@ protect entered GETs until the complete body is local; returned bytes continue
 charging memory without requiring a remote pin. Collection validates the full
 bounded ownership inventory and hashes confirmed protected objects before any
 DELETE in that namespace. A namespace exceeding `max_scan_objects` refuses the
-pass before deletion; the caller must provide sufficient inventory admission.
-It never treats an unordered truncated first page as a complete mark. Each pass
+one-turn pass before deletion. For larger inventories, `begin_collection`
+continues the opaque object-store listing across bounded turns. The registry's
+`begin_payload_collection` also captures retirement authority for a known
+indexed namespace. Paused inventories keep their memory charge and release their
+I/O slot. No turn changes ownership before the whole namespace listing finishes.
+A new process starts a fresh scan. Each pass
 charges `max_delete_objects` for each allocation it processes for retirement
 or deletion. A first retirement consumes a slot even if its bytes are missing.
 A completed tombstone whose payload is still absent leaves its slot available
