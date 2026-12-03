@@ -597,6 +597,50 @@ park and wake, clock jumps, retention expiry and deployment changes. The
 oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
 and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
+#### Priorities for PR #276
+
+1. Finish runner increment 4 (cases 2, 22, 26 and 30). Carry the checked
+   48-cell SQL retry campaign forward from `313acc57b` and qualify constrained
+   KV retry and both SQL and KV leader scenarios on the combined source.
+   Exercise cross-voter bookmarks, write rollback, history-qualified revisions
+   and TTL with different voter clocks before and after standby replacement
+   and retained restart. The signed KV operator condition protects against
+   stale revisions. Preserving a reply through stateless retries still needs a
+   stable request identity and receipt lookup. Include external values so a
+   retry also preserves the original payload reference.
+2. Run the Queue faults together (cases 4, 24, 28 and 30). The constrained
+   producer batch returned an ambiguous 504 before fault injection. Trace the
+   original command through admission, owner routing and commit within its
+   existing deadline. Then prove partial settlement across SIGKILL and lease
+   expiry, followed by a lost reply to a broker-owned DLQ transfer in a
+   different group. Compare the original message IDs, lease generations and
+   DLQ contents with independent reads before and after receipt expiry.
+3. Close Workflow's external boundary (cases 6, 23, 24, 29 and 30). Scoped
+   native live transfer and retained restart passed in both image modes for
+   pending compensation and callback fencing. Repeat the exact pending step
+   under an independent process kill and RustFS. Check the provider's receipt
+   or generation fence, then exercise the supported deployment transition
+   with durable work pending and verify that stale executors refuse.
+4. Prove the older recovery cut through public storage (cases 8, 25 and 27).
+   The filesystem fixture now overwrites the live value, seeds fresh voters
+   from the older archive and checks file and business bytes. Its runtime
+   result is pending. Pair it with ordinary external KV and Blob reads from
+   the older cut after the newer value has been replaced or deleted. Check
+   missing and corrupt payload refusal, and verify bounded reclamation while
+   readers, pending uploads or other archive cuts protect their own references.
+5. Combine EventStream replay and pruning with physical recovery (cases 5,
+   24 and 28). The scoped native test passed in both image modes after the
+   fixture waited for the same pending subscription operation to become active.
+   Join the destination's single committed business effect, the original
+   delivery identity and source settlement after a lost reply and leader kill.
+   Include slow-reader retention and the subscription delete/recreate fence.
+
+The shared run still owes the case 21 storage-owner and no-fallback checks,
+case 22 interrupted nested transactions and output gates, and cases 7, 24
+and 30 alarm and cron rediscovery without traffic. Use the same process and
+clock fault schedule where the exact family-specific assertions can all be
+preserved. The scoped passes leave formal acceptance at 0/32.
+
 The local follow-up based on `4ce2ba59d` extends the SQL retry driver with
 cross-voter bookmark resumption, failed session rollback and cross-database
 batch refusal. The in-memory RF3 SQL binding and operator checks also passed
