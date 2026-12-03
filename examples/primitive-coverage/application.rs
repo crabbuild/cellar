@@ -18,11 +18,35 @@ use cellar_container::controller::NativeContainerAdapter;
 use futures_util::TryStreamExt as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Instant};
 use subtle::ConstantTimeEq as _;
 
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
+
+pub(crate) fn binding_fingerprint(operation: &str, input: &[u8]) -> Option<String> {
+    (tracing::enabled!(target: "cellar::primitive::sdk_binding", tracing::Level::DEBUG)
+        && (sql::OPERATIONS.contains(&operation) || kv::OPERATIONS.contains(&operation)))
+    .then(|| hex::encode(Sha256::digest(input)))
+}
+
+async fn trace_binding<T, E>(
+    operation: &str,
+    input: &str,
+    work: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    let Some(body_sha256) = binding_fingerprint(operation, input.as_bytes()) else {
+        return work.await;
+    };
+    let started = Instant::now();
+    tracing::debug!(target: "cellar::primitive::sdk_binding",
+        phase = "callback_entered", %operation, %body_sha256);
+    let result = work.await;
+    tracing::debug!(target: "cellar::primitive::sdk_binding",
+        phase = "callback_finished", %operation, %body_sha256,
+        success = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
+    result
+}
 
 pub fn deployment(target: Target, outbound: bool) -> DeploymentGraph {
     let (sql_bindings, kv_bindings) = match target {
@@ -154,7 +178,7 @@ impl Cell for Probe {
                         && request.path == "sdk",
                     "probe request names another operation or path"
                 );
-                let result = kv::execute(&context, request).await?;
+                let result = trace_binding(&method, &input, kv::execute(&context, request)).await?;
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
@@ -178,13 +202,14 @@ impl Cell for Probe {
             // a retry with the same command identity replays it. An unresolved
             // binding call fails the command, which the caller retries with
             // its original identity.
-            let result = match sql::execute(&context, &request).await {
-                Ok(value) => json!({"ok": value}),
-                Err(error) => match sql::classify(error) {
-                    sql::Failure::Refused(refusal) => json!({"refused": refusal}),
-                    sql::Failure::Unresolved(message) => anyhow::bail!(message),
-                },
-            };
+            let result =
+                match trace_binding(&method, &input, sql::execute(&context, &request)).await {
+                    Ok(value) => json!({"ok": value}),
+                    Err(error) => match sql::classify(error) {
+                        sql::Failure::Refused(refusal) => json!({"refused": refusal}),
+                        sql::Failure::Unresolved(message) => anyhow::bail!(message),
+                    },
+                };
             Ok(Output::Rpc(RpcData::Json(result.to_string())))
         })
     }

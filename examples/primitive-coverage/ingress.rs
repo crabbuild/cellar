@@ -253,7 +253,27 @@ async fn command(
         Ok(prepared) => prepared,
         Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
     };
-    match cell.command(&contract, body.to_vec(), options).await {
+    let trace = crate::application::binding_fingerprint(&operation, &body).map(|body_sha256| {
+        let command = format!(
+            "{}:{}",
+            hex::encode(options.id.client.bytes()),
+            options.id.sequence()
+        );
+        tracing::debug!(target: "cellar::primitive::sdk_binding",
+            phase = "dispatch", slot = ingress.slot, %operation, %command, %body_sha256,
+            timeout_ms = options.timeout.as_millis() as u64);
+        (command, body_sha256, Instant::now())
+    });
+    let result = cell.command(&contract, body.to_vec(), options).await;
+    if let Some((command, body_sha256, started)) = trace {
+        let failure = result.as_ref().err();
+        tracing::debug!(target: "cellar::primitive::sdk_binding",
+            phase = "dispatch_finished", slot = ingress.slot, %operation, %command, %body_sha256,
+            success = result.is_ok(), cause = ?failure.map(|error| &error.cause),
+            ambiguous = failure.is_some_and(|error| error.ambiguous),
+            elapsed_ms = started.elapsed().as_millis() as u64);
+    }
+    match result {
         Ok(receipt) => match serde_json::from_slice::<Value>(&receipt.result) {
             Ok(result) => {
                 // The probe records a typed refusal so the same command can

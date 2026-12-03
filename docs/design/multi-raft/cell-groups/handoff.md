@@ -61,9 +61,11 @@ JavaScript and 592 Python cells.
    The complete promotion and retained restart sequence needs a rerun.
    The independent Docker/RustFS run at `18d379fe3` reached standby
    replacement in the materialized Quorum and extent S3 cases. Retained KV
-   access then failed on a get and a delete, respectively. The extent S3
-   clock case reached the rewind, then the voters fenced on expired node
-   leases. This revision predates the clock-step lease fix (#301). All 15
+   access then failed on a get and a delete, respectively. The next physical
+   retry can trace canonical SQL and KV SDK dispatch, callback entry and
+   return, and the final proof or typed refusal without logging request
+   bodies. The extent S3 clock case reached the rewind, then the voters
+   fenced on expired node leases. This revision predates the clock-step lease fix (#301). All 15
    focused lease readback tests pass on the current revision. The older
    physical evidence is in `cellar-cg17-kv-rearm-lab-V5Vann/report`.
    Repeat those cases on a current revision. Bookmarks, sessions, TTL and

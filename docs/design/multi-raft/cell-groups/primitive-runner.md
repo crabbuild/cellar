@@ -692,6 +692,15 @@ resumed writer's confirmed dependency. Compare the final command result with
 archive publication to identify a remaining proof wait. Keep the original
 stateless request deadline and durable pin protocol.
 
+For a canonical SDK SQL or KV request that fails after retained restart, add
+`cellar::primitive::sdk_binding=debug` to `--voter-log`. Find the request's
+command ID in the originating voter's `dispatch` event and correlate its
+operation and body digest across the voter logs. Trace one request at a time
+when identical bodies are possible. `callback_entered` places
+the request at the probe binding. `callback_finished` records whether the
+binding returned successfully. A successful callback followed by a failed
+`dispatch_finished` places the remaining wait after the binding returned.
+
 The local managed extent/Quorum SQL retry run reached the case without voter
 restarts. The independent state read caught that the lost SDK HTTP 200 had
 recorded a typed SQL refusal. The voter now returns HTTP 422 with the original

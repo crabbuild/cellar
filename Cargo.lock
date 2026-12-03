@@ -684,6 +684,7 @@ dependencies = [
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
