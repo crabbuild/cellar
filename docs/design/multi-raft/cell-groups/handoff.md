@@ -684,7 +684,16 @@ two-second inspection interval so the successor can retry during the original
 90-second observation window. Framework logs identify the fenced stage and
 typed controller failure. Failed port reports preserve whichever close or
 relay observation completed and sample the verified Engine resource before
-teardown. Rerun the failing physical cases with these diagnostics.
+teardown. The provider restart path stopped and joined the original
+scaffold, then started it again while reasserting the saved running claim.
+Controller recovery now restores that fence with the scaffold stopped.
+Normal activation and a term move of a running scaffold still use their
+existing transition. The WebSocket fallback now counts the exchange time
+inside each retry interval. With a 60-second initial delay and three
+five-second exchanges, the third result formerly arrived at 95 seconds.
+The corrected cadence gives an 85-second budget for those steps. Rerun
+the failing physical cases with these changes and the split close and
+relay observations.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

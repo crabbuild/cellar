@@ -1119,6 +1119,7 @@ impl NativeCellFactory {
                     };
                     // Probing twice is harmless and a lost row closes once, so
                     // the lease needs no claim proof before its exchanges.
+                    let probe_started_ms = crate::asyncrt::wall_ms();
                     if let Some(id) = crate::application::websocket_shared::lease(sessions).await? {
                         // One lost session per command receives its callback.
                         let close = Invocation::WebSocketClose {
@@ -1147,7 +1148,7 @@ impl NativeCellFactory {
                         crate::application::websocket_shared::remove(sessions, id)?;
                         crate::application::websocket_shared::release(sessions).await?;
                     }
-                    crate::application::websocket_shared::rearm_lease()?;
+                    crate::application::websocket_shared::rearm_lease(probe_started_ms)?;
                     crate::storage::raft_native_work(|db| {
                         super::native_work::complete(db, &work, leased_until)
                     })?;

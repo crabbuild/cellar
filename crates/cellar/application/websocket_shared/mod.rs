@@ -729,19 +729,38 @@ pub(crate) async fn lease(context: &Context) -> Result<Option<u64>> {
     rows::next_lost()
 }
 
-/// Re-arm the lease after one lease command: at once while a lost session
-/// awaits its callback, after the retry interval while an owner has failed
-/// probes, so loss is confirmed within a few retries, and after the lease
-/// interval while sessions remain.
-pub(crate) fn rearm_lease() -> Result<()> {
+fn next_probe_at(started_ms: i64, now: i64, interval: i64) -> i64 {
+    started_ms.saturating_add(interval).max(now)
+}
+
+/// Re-arm at once for a lost session that still needs its callback. Measure
+/// probe intervals from the start of the exchange so transport timeouts do
+/// not extend the cadence that bounds owner-loss detection.
+pub(crate) fn rearm_lease(started_ms: i64) -> Result<()> {
     let now = crate::asyncrt::wall_ms();
     if rows::next_lost()?.is_some() {
         arm_lease(now)
     } else if rows::any_failing()? {
-        arm_lease(now.saturating_add(RETRY_INTERVAL_MS))
+        arm_lease(next_probe_at(started_ms, now, RETRY_INTERVAL_MS))
     } else if rows::any()? {
-        arm_lease(now.saturating_add(LEASE_INTERVAL_MS))
+        arm_lease(next_probe_at(started_ms, now, LEASE_INTERVAL_MS))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_loss_before_a_new_leader_indexes_the_cell_fits_the_lease() {
+        let exchange = EXCHANGE_MS as i64;
+        let mut probe = LEASE_INTERVAL_MS;
+        for _ in 1..LOST_AFTER_FAILURES {
+            probe = next_probe_at(probe, probe + exchange, RETRY_INTERVAL_MS);
+        }
+        assert_eq!(probe, 80_000);
+        assert!(probe + exchange < crate::ws_shared::OWNER_LEASE_MS as i64);
     }
 }
