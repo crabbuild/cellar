@@ -518,10 +518,12 @@ class PlanningTests(unittest.TestCase):
                 with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
                     runner.storage_probe(other, runtime)
 
-    def test_guest_storage_retry_selects_unmanaged_quorum_profiles(self):
+    def test_guest_storage_retry_selects_supported_unmanaged_profiles(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-cell-storage"
             expected = {f"{entry}-retry-{suffix}" for suffix in ("umq1", "umq2", "ueq1", "ueq2")}
+            if runtime == "CPython":
+                expected.add(f"{entry}-retry-ums1")
             plans = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(plans), 16)
             selected = set()

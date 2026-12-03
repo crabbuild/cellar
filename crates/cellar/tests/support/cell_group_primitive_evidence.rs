@@ -371,11 +371,37 @@ pub(super) struct KvTtlReadback {
     pub new_expiry_floor_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestArchiveCut {
+    pub slot: usize,
+    pub stage: String,
+    pub cell: String,
+    pub group: String,
+    pub incarnation: String,
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub cut_sha256: String,
+    pub image: String,
+    pub cells: u32,
+    pub count: i64,
+    pub writes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestArchiveEvidence {
+    pub observer: String,
+    pub operation: &'static str,
+    pub cut: GuestArchiveCut,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum EventEvidence {
     Clock { clock: ClockCut },
     KvTtl { kv_ttl: KvTtlReadback },
+    GuestArchive { guest_archive: GuestArchiveEvidence },
 }
 
 #[derive(Debug, Serialize)]
@@ -759,7 +785,7 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

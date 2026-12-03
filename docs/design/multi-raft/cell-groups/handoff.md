@@ -112,9 +112,12 @@ JavaScript and 592 Python cells.
    later cuts from different voters, refused mismatched stage requests,
    and replayed the original result through public ingress. The extent S3
    counterpart returned HTTP 500 in the peer-cell setup before the first
-   archive observation. The runner
-   still gates S3 cells pending integration of these observations into its
-   report. Constrained Docker executions, other language fault drivers and
+   archive observation. The compiled CPython runner now accepts the unmanaged
+   materialized S3 retry profile with one cell per group. It binds the
+   original and later archive observations to distinct voters and to the
+   matching public result digests. The exact compiled driver and report
+   verifier passed focused controls. Constrained Docker executions, other
+   S3 profiles, other language fault drivers and
    forwarded Queue at extent/S3 remain due. The original hosted Node
    extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks

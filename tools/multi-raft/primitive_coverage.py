@@ -91,6 +91,8 @@ LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
 MAX_UNCLASSIFIED = 32768
 NODE_STORAGE_ENTRY = "javascript-cell-storage"
 PYTHON_STORAGE_ENTRY = "python-cell-storage"
+GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
+GROUP_COMPONENT = re.compile(r"[0-9a-f]{32}")
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -578,7 +580,15 @@ def check_clock_cut(event, voters):
             "Clock samples do not prove the requested jump relative to monotonic time")
 
 
-def check_observations(observation, config, binaries, revision, case, faults, development=False):
+def guest_archive_retry_profile(entry, scenario, config):
+    return (entry, scenario) == (PYTHON_STORAGE_ENTRY, "retry") and config == {
+        "backend": "cell-group-raft", "feature": "python", "image": "materialized",
+        "namespace": "unmanaged", "minimum": "s3", "occupancy": 1, "path": "sdk", "provider": "none",
+    }
+
+
+def check_observations(observation, config, binaries, revision, case, faults, development=False, *,
+                       guest_archive=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
     require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
@@ -625,6 +635,8 @@ def check_observations(observation, config, binaries, revision, case, faults, de
         kind = event.get("kind") if isinstance(event, dict) else None
         require(isinstance(kind, str), "Invalid fault event kind")
         details = " clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS else ""
+        if guest_archive and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_archive"
         fields(event, "sequence kind subjects" + details, "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
@@ -798,6 +810,61 @@ def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
                         and row["identity"] != f"{identity[0]}/{delete}"
                         and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
                     "Python storage replay lacks the later committed delete")
+        if guest_archive_retry_profile(entry["id"], scenario, config):
+            check_guest_archive_retry(ledger, observations, events, identity[0], config)
+
+
+def check_guest_archive_retry(ledger, observations, events, identity, config):
+    require(identity == "cells/one/original", "Guest archive retry must name the original named-cell write")
+    groups = observations["groups"]
+    processes = [process["id"] for process in observations["processes"]]
+    primary = [group for group in groups if group["history"].startswith("probe/")]
+    require(len(groups) == 2 and len(processes) == 3 and len(primary) == 1
+            and all(group["voters"] == processes for group in groups)
+            and any(group["history"].startswith("sql/") for group in groups),
+            "Guest archive retry requires both exact RF3 histories")
+    archive_cuts = []
+    observers = set()
+    phases = (("original", identity, 2, 1, ("apply", "sync", "put_json")),
+              ("later", "cells/one/next", 6, 2, ("delete",)))
+    for event, (stage, operation, count, writes, symbols) in zip(events, phases, strict=True):
+        proof = event["guest_archive"]
+        fields(proof, "observer operation cut", "guest archive event")
+        cut = proof["cut"]
+        fields(cut, "slot stage cell group incarnation index term membership_revision cut_sha256 image cells count writes",
+               "guest archive cut")
+        require(type(cut["slot"]) is int and 0 <= cut["slot"] < len(processes)
+                and proof["observer"] == processes[cut["slot"]] and proof["observer"] not in observers,
+                "Guest archive stages require independently observed voters")
+        observers.add(proof["observer"])
+        require(proof["operation"] == operation and cut["stage"] == stage
+                and cut["image"] == config["image"]
+                and type(cut["cells"]) is int and cut["cells"] == config["occupancy"]
+                and type(cut["count"]) is int and cut["count"] == count
+                and type(cut["writes"]) is int and cut["writes"] == writes,
+                "Guest archive cut has the wrong stage, deployment or logical state")
+        require(matches(cut["cell"], GUEST_ARCHIVE_CELL)
+                and matches(cut["group"], GROUP_COMPONENT) and matches(cut["incarnation"], GROUP_COMPONENT)
+                and primary[0]["history"] == f'probe/{cut["group"]}/{cut["incarnation"]}'
+                and matches(cut["cut_sha256"], SHA) and cut["cut_sha256"] != "0" * 64
+                and all(type(cut[key]) is int and 0 < cut[key] < 2**64
+                        for key in ("index", "term", "membership_revision"))
+                and cut["membership_revision"] <= cut["index"],
+                "Guest archive cut does not bind the selected physical history")
+        archive_cuts.append(cut)
+        digest = sha(json.dumps({"count": count, "writes": writes}, separators=(",", ":")).encode())
+        for name in symbols:
+            symbol = f"cellar.Storage.{name}"
+            rows = [row for row in ledger["records"] if row["identity"] == f"{operation}/{symbol}"]
+            require(len(rows) == 1 and rows[0]["symbol"] == symbol and rows[0]["proof"] == "s3"
+                    and rows[0]["observed"]["outcome"] == "committed"
+                    and rows[0]["observed"]["result_sha256"] == digest,
+                    f"Guest archive cut lacks its matching public {name} result")
+    original, later = archive_cuts
+    require(original["cell"] == later["cell"] and original["index"] < later["index"]
+            and original["term"] <= later["term"] and original["membership_revision"] == later["membership_revision"]
+            and original["cut_sha256"] != later["cut_sha256"],
+            "Guest archive cuts must be distinct and ordered for the same named cell")
 
 
 def check_held_sql_child(ledger, observations, entry, scenario, config):
@@ -1096,7 +1163,8 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         observations = artifacts.json(run["observations"])
         ledger = artifacts.json(run["ledger"])
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
-        check_observations(observations, config, selected, revision, case, faults)
+        check_observations(observations, config, selected, revision, case, faults,
+                           guest_archive=guest_archive_retry_profile(entry["id"], scenario, config))
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
@@ -1289,7 +1357,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     recorded = (directory / "ledger.json").read_bytes()
     observations, ledger = read_json(observed), read_json(recorded)
     binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
-    check_observations(observations, config, binaries, revision, case, faults, development)
+    check_observations(observations, config, binaries, revision, case, faults, development,
+                       guest_archive=guest_archive_retry_profile(entry["id"], scenario, config))
     require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
     if journal_path is not None:

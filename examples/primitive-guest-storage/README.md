@@ -228,8 +228,14 @@ The compiled driver accepts the `umq1`, `umq2`, `ueq1`, and `ueq2` suffixes
 for their runtime's `--only` argument. The two-cell profiles write a distinct
 value to a second cell in each group and read both values through different
 voters before and after replay. The driver verifies the requested occupancy
-in both roots through each voter's authenticated quorum observer. S3 and
-managed cells still require their own proof paths.
+in both roots through each voter's authenticated quorum observer.
+
+CPython also accepts `--only python-cell-storage-retry-ums1` with
+`--python-storage-retry`. This selects unmanaged, materialized S3 with one
+cell per group. The compiled driver checks the original and later archive
+cuts through distinct voters and binds both observations to the exact SDK
+results in the report. Extent and two-cell S3 profiles and managed guest
+profiles still need their own retry evidence.
 
 An unmanaged S3 guest voter has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the
@@ -238,5 +244,4 @@ write, before sending another public request to that cell. The observer checks
 the archive publication against the local voter's fresh quorum cut, restores
 the complete held group in separate storage, and checks the named guest cell's
 keyed SQL rows. The reply includes the stage, cell, history, cut and aggregate
-values. The observer refuses a mismatched cut or stage. The compiled runner
-still gates S3 cells while archive evidence is integrated into the report.
+values. The observer refuses a mismatched cut or stage.

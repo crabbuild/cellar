@@ -128,6 +128,89 @@ def kv_clock_fixture(path, voters):
     return events, records
 
 
+GUEST_PRIMARY = f"probe/{'5' * 32}/{'4' * 32}"
+GUEST_PEER = f"sql/{'6' * 32}/{'7' * 32}"
+
+
+def guest_archive_cut(stage, voters, slot, count, writes):
+    return {"observer": voters[slot], "operation": "cells/one/" + ("original" if stage == "original" else "next"),
+            "cut": {"slot": slot, "stage": stage, "cell": f"StorageProbe:{'a' * 64}",
+                    "group": "5" * 32, "incarnation": "4" * 32, "index": writes * 4 + 2, "term": 2,
+                    "membership_revision": 1, "cut_sha256": f"{writes:064x}", "image": "materialized",
+                    "cells": 1, "count": count, "writes": writes}}
+
+
+def guest_result(count, writes):
+    return coverage.sha(f'{{"count":{count},"writes":{writes}}}'.encode())
+
+
+class GuestArchiveRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {"backend": "cell-group-raft", "feature": "python", "image": "materialized",
+                       "namespace": "unmanaged", "minimum": "s3", "occupancy": 1, "path": "sdk", "provider": "none"}
+        self.revision = "a" * 40
+        self.case = "primitives_storage_sql_kv_atomicity"
+        voters = [f"{index:064x}" for index in range(1, 4)]
+        self.binaries = {role: {"artifact": {"sha256": "b" * 64}} for role in coverage.ROLES}
+        self.faults = {"commit-reply-lost", "same-id-reconciled"}
+        self.observation = {
+            "format": 1, "platform": "docker", "source_revision": self.revision, "case": self.case,
+            "configuration": self.config,
+            "binaries": {role: binary["artifact"]["sha256"] for role, binary in self.binaries.items()},
+            "groups": [{"history": history, "cells": 1, "voters": voters} for history in (GUEST_PRIMARY, GUEST_PEER)],
+            "processes": [{"id": process, "disk": f"disk-{process}", "cgroup": f"cgroup-{process}",
+                           "cpu_millis": 1000, "memory_bytes": 1024**3, "voter_sha256": "b" * 64}
+                          for process in voters],
+            "events": [{"sequence": seq, "kind": kind, "subjects": ["cells/one/original"],
+                        "guest_archive": guest_archive_cut(stage, voters, slot, count, writes)}
+                       for seq, kind, stage, slot, count, writes in (
+                           (1, "commit-reply-lost", "original", 2, 2, 1),
+                           (2, "same-id-reconciled", "later", 1, 6, 2))],
+        }
+        self.ledger = {"records": []}
+        for name, operation, count, writes in (("apply", "original", 2, 1), ("sync", "original", 2, 1),
+                                               ("put_json", "original", 2, 1), ("delete", "next", 6, 2)):
+            symbol = f"cellar.Storage.{name}"
+            self.ledger["records"].append({"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
+                                           "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}})
+
+    def check(self, observation):
+        coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case, self.faults,
+                                    guest_archive=True)
+        coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": coverage.PYTHON_STORAGE_ENTRY},
+                                            "retry", self.config)
+
+    def test_archive_cuts_bind_both_public_write_results(self):
+        self.check(self.observation)
+        self.ledger["records"][-1]["observed"]["result_sha256"] = guest_result(2, 1)
+        with self.assertRaisesRegex(coverage.CoverageError, "matching public delete result"):
+            self.check(self.observation)
+
+    def test_refuses_duplicate_wrong_and_mislabeled_cuts(self):
+        original = self.observation["events"][0]["guest_archive"]
+        for field, value, error in (
+                ("cut_sha256", original["cut"]["cut_sha256"], "distinct and ordered"),
+                ("index", original["cut"]["index"], "distinct and ordered"),
+                ("cell", f"StorageProbe:{'b' * 64}", "same named cell"),
+                ("group", "6" * 32, "selected physical history"),
+                ("image", "extents", "wrong stage, deployment or logical state"),
+                ("stage", "original", "wrong stage, deployment or logical state")):
+            with self.subTest(field=field):
+                observation = copy.deepcopy(self.observation)
+                observation["events"][1]["guest_archive"]["cut"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, error):
+                    self.check(observation)
+        observation = copy.deepcopy(self.observation)
+        later = observation["events"][1]["guest_archive"]
+        later["cut"]["slot"] = original["cut"]["slot"]
+        later["observer"] = original["observer"]
+        with self.assertRaisesRegex(coverage.CoverageError, "independently observed voters"):
+            self.check(observation)
+        del observation["events"][1]["guest_archive"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid fault event fields"):
+            self.check(observation)
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -184,6 +267,7 @@ class CoverageTests(unittest.TestCase):
             binaries = cls.binaries[config["feature"]]
             process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
             range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
+            guest_archive = coverage.guest_archive_retry_profile(entry["id"], scenario, config)
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
@@ -206,6 +290,11 @@ class CoverageTests(unittest.TestCase):
                     if event["kind"] in coverage.CLOCK_DIRECTIONS:
                         event["subjects"] = process_ids[:1]
                         event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
+            if guest_archive:
+                observations["processes"] = observations["processes"][:3]
+                for group, history in zip(observations["groups"], (GUEST_PRIMARY, GUEST_PEER), strict=True):
+                    group["history"] = history
+                    group["voters"] = process_ids[:3]
             queue = entry["id"] == "queue" and raft
             if queue and scenario in {"retry", "clock"}:
                 observations["groups"] = [
@@ -229,8 +318,8 @@ class CoverageTests(unittest.TestCase):
             replay = coverage.sql_kv_reply_record(entry["id"], config["path"])
             if replay and scenario in ("retry", "leader"):
                 symbol, kind = replay
-                command = f"lost-write-{index}"
-                recorded = {"outcome": kind, "result_sha256": "a" * 64,
+                command = "cells/one/original" if guest_archive else f"lost-write-{index}"
+                recorded = {"outcome": kind, "result_sha256": guest_result(2, 1) if guest_archive else "a" * 64,
                             "state_sha256": "b" * 64, "error_code": None}
                 records.append({"symbol": symbol, "identity": f"{command}/{symbol}",
                                 "expected": recorded, "observed": recorded,
@@ -240,13 +329,21 @@ class CoverageTests(unittest.TestCase):
                     sync = "@cellar/sdk::Context.storage.sync"
                     records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
                 if (entry["id"], scenario) == (coverage.PYTHON_STORAGE_ENTRY, "retry"):
-                    for op, name in ((command, "sync"), (command, "put_json"), (f"next-{index}", "delete")):
+                    later = "cells/one/next" if guest_archive else f"next-{index}"
+                    for op, name in ((command, "sync"), (command, "put_json"), (later, "delete")):
                         extra = f"cellar.Storage.{name}"
-                        records.append({**records[-1], "symbol": extra, "identity": f"{op}/{extra}"})
+                        row = {**records[-1], "symbol": extra, "identity": f"{op}/{extra}"}
+                        if guest_archive and name == "delete":
+                            outcome = {**row["observed"], "result_sha256": guest_result(6, 2)}
+                            row.update(expected=outcome, observed=outcome)
+                        records.append(row)
                 ordered = [event for event in observations["events"]
                            if event["kind"] not in ("commit-reply-lost", "same-id-reconciled")]
                 ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})
                 ordered.append({"kind": "same-id-reconciled", "subjects": [command]})
+                if guest_archive:
+                    ordered[0]["guest_archive"] = guest_archive_cut("original", process_ids, 2, 2, 1)
+                    ordered[-1]["guest_archive"] = guest_archive_cut("later", process_ids, 1, 6, 2)
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered

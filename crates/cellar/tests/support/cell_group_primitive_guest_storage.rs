@@ -3,7 +3,9 @@
 //! Guest storage retry on the runner's independent voters.
 use super::{evidence, primitive_relay::Relay};
 use anyhow::{ensure, Context as _, Result};
-use evidence::{Outcome, OutcomeKind, OutcomeKind::*};
+use evidence::{
+    EventEvidence, GuestArchiveCut, GuestArchiveEvidence, Outcome, OutcomeKind, OutcomeKind::*,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -66,6 +68,57 @@ async fn read_reply(response: Response, status: StatusCode, expected: &Value) ->
     Ok(body)
 }
 
+async fn archive_cut(
+    client: &Client,
+    slots: &[evidence::Slot],
+    slot: usize,
+    token: &str,
+    original: bool,
+) -> Result<GuestArchiveEvidence> {
+    let (stage, operation, count, writes) = if original {
+        ("original", IDENTITY, 2, 1)
+    } else {
+        ("later", NEXT, 6, 2)
+    };
+    let endpoint = &slots[slot].endpoints.observation;
+    ensure!(
+        endpoint.ends_with("/observe"),
+        "invalid guest archive observer"
+    );
+    let cut: GuestArchiveCut = client
+        .post(format!("{endpoint}/archive/{stage}"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        cut.slot == slot
+            && cut.stage == stage
+            && cut.image == "materialized"
+            && cut.cells == 1
+            && cut
+                .cell
+                .strip_prefix("StorageProbe:")
+                .is_some_and(evidence::is_sha256)
+            && evidence::is_sha256(&cut.cut_sha256)
+            && cut.cut_sha256.bytes().any(|byte| byte != b'0')
+            && cut.index > 0
+            && cut.term > 0
+            && cut.membership_revision > 0
+            && cut.membership_revision <= cut.index
+            && cut.count == count
+            && cut.writes == writes,
+        "guest archive did not prove the {stage} write"
+    );
+    Ok(GuestArchiveEvidence {
+        observer: slots[slot].process.clone(),
+        operation,
+        cut,
+    })
+}
+
 pub async fn run() -> Result<()> {
     let Some(mut execution) = evidence::Execution::from_env(CASE)? else {
         // The ordinary native test suite has no packaged guest voters.
@@ -98,7 +151,11 @@ pub async fn run() -> Result<()> {
             && config.backend == "cell-group-raft"
             && config.namespace == "unmanaged"
             && matches!(config.image.as_str(), "materialized" | "extents")
-            && config.minimum == "quorum"
+            && (config.minimum == "quorum"
+                || (python
+                    && config.minimum == "s3"
+                    && config.image == "materialized"
+                    && config.occupancy == 1))
             && matches!(config.occupancy, 1 | 2)
             && config.path == "sdk"
             && config.provider == "none",
@@ -106,6 +163,7 @@ pub async fn run() -> Result<()> {
     );
     let image = config.image.clone();
     let occupancy = config.occupancy;
+    let durability = config.minimum.clone();
     let mut slots = execution.plan().slots.clone();
     slots.sort_by_key(|slot| slot.slot);
     ensure!(
@@ -120,6 +178,10 @@ pub async fn run() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?;
+    let secrets =
+        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
+    let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?;
+    let token = token.trim();
     let url = |slot: usize, path: &str| format!("{}{path}", slots[slot].endpoints.public);
     let write = |address, id, delta| {
         client
@@ -181,6 +243,11 @@ pub async fn run() -> Result<()> {
     .await;
     ensure!(lost.is_err(), "the original response reached the caller");
     relay.settled(1)?;
+    let original_archive = if durability == "s3" {
+        Some(archive_cut(&client, &slots, 2, token, true).await?)
+    } else {
+        None
+    };
     let committed = read_reply(read(2, PRIMARY).send().await?, StatusCode::OK, &first).await?;
     let put = if python {
         Some(
@@ -194,14 +261,17 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    execution.event("commit-reply-lost", &[IDENTITY])?;
-
     let next = read_reply(
         write(url(0, PRIMARY), "next", 4).send().await?,
         StatusCode::OK,
         &later,
     )
     .await?;
+    let later_archive = if durability == "s3" {
+        Some(archive_cut(&client, &slots, 1, token, false).await?)
+    } else {
+        None
+    };
     let deleted = if python {
         Some(
             read_reply(
@@ -250,16 +320,11 @@ pub async fn run() -> Result<()> {
         )
         .await?;
     }
-    execution.event("same-id-reconciled", &[IDENTITY])?;
-
-    let secrets =
-        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
-    let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?;
     let mut groups = None;
     for (index, slot) in slots.iter().enumerate() {
         let observation: Observation = client
             .get(&slot.endpoints.observation)
-            .bearer_auth(token.trim())
+            .bearer_auth(token)
             .send()
             .await?
             .error_for_status()?
@@ -269,7 +334,7 @@ pub async fn run() -> Result<()> {
             observation.slot == index
                 && observation.mode == "unmanaged"
                 && observation.image == image
-                && observation.minimum == "quorum"
+                && observation.minimum == durability
                 && observation.groups.len() == 2
                 && observation.groups[0].history.starts_with("probe/")
                 && observation.groups[1].history.starts_with("sql/")
@@ -289,8 +354,32 @@ pub async fn run() -> Result<()> {
         }
     }
     let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
+    let groups = groups.context("no guest groups observed")?;
+    if let (Some(original), Some(later)) = (&original_archive, &later_archive) {
+        let primary = &groups[0].history;
+        ensure!(
+            format!("probe/{}/{}", original.cut.group, original.cut.incarnation) == *primary
+                && format!("probe/{}/{}", later.cut.group, later.cut.incarnation) == *primary
+                && original.cut.cell == later.cut.cell
+                && original.cut.index < later.cut.index
+                && original.cut.term <= later.cut.term
+                && original.cut.membership_revision == later.cut.membership_revision
+                && original.cut.cut_sha256 != later.cut.cut_sha256,
+            "guest archive did not prove ordered cuts of the same physical cell"
+        );
+    }
     let ledger = &mut execution.cells_mut()[0];
-    for group in groups.context("no guest groups observed")? {
+    ledger.event_with_evidence(
+        "commit-reply-lost",
+        &[IDENTITY],
+        original_archive.map(|guest_archive| EventEvidence::GuestArchive { guest_archive }),
+    )?;
+    ledger.event_with_evidence(
+        "same-id-reconciled",
+        &[IDENTITY],
+        later_archive.map(|guest_archive| EventEvidence::GuestArchive { guest_archive }),
+    )?;
+    for group in groups {
         ledger.group(&group.history, &voters, u64::from(group.cells))?;
     }
     for (symbol, kind, expected, observed, expected_state, state) in [
@@ -320,6 +409,7 @@ pub async fn run() -> Result<()> {
             kind,
             (expected, expected_state),
             (observed, state),
+            &durability,
         )?;
     }
     if let (Some(put), Some(deleted)) = (put, deleted) {
@@ -331,6 +421,7 @@ pub async fn run() -> Result<()> {
                 Observed,
                 (&expected_put[field], &expected_delete[field]),
                 (&put[field], &deleted[field]),
+                &durability,
             )?;
         }
         record(
@@ -340,6 +431,7 @@ pub async fn run() -> Result<()> {
             Committed,
             (&first, &expected_put),
             (&replay, &put),
+            &durability,
         )?;
         record(
             ledger,
@@ -348,6 +440,7 @@ pub async fn run() -> Result<()> {
             Committed,
             (&later, &expected_delete),
             (&next, &deleted),
+            &durability,
         )?;
     }
     execution.finish()?;
@@ -361,6 +454,7 @@ fn record(
     kind: OutcomeKind,
     expected: (&Value, &Value),
     observed: (&Value, &Value),
+    durability: &str,
 ) -> Result<()> {
     let outcome = |(result, state): (&Value, &Value)| -> Result<Outcome> {
         Ok(Outcome::new(
@@ -375,7 +469,11 @@ fn record(
         &format!("{operation}/{symbol}"),
         outcome(expected)?,
         outcome(observed)?,
-        if kind == Committed { "quorum" } else { "none" },
+        if kind == Committed {
+            durability
+        } else {
+            "none"
+        },
         0,
     )
 }
