@@ -84,6 +84,28 @@ class PlanTests(unittest.TestCase):
             return plan.check_evidence(self.manifest["tasks"][0], record, self.manifest, self.baseline,
                                        self.profiles, self.profile_digest, self.root)
 
+    def managed_disaster_fixture(self, profile):
+        deployments = []
+        for cohort in range(profile["repetitions"] * len(profile["image_modes"])):
+            for scenario in ("managed-reclaimed", "managed-unpublished", "managed-published"):
+                directory = f"cohort-{cohort:03}/scenario-{scenario}"
+                prefix = f'.cellar/profiles/{profile["id"]}/managed-topology/{directory}'
+                observations, voters = [], {}
+                for generation in (0, 1):
+                    for slot in range(profile["nodes"]):
+                        container = hashlib.sha256(f"{directory}/{generation}/{slot}".encode()).hexdigest()
+                        references = []
+                        for epoch in range(1, 2 + generation):
+                            body = json.dumps({"validator_fixture_only": True, "container": container, "epoch": epoch})
+                            capacity = f"capacity-{hashlib.sha256(body.encode()).hexdigest()}.json"
+                            observations.append(self.put(f"{prefix}/{capacity}", body))
+                            references.append(capacity)
+                        voters[container] = {"generation": generation, "slot": slot, "capacity": references}
+                placement = {"format": 1, "voters": voters, "validator_fixture_only": True}
+                observations.append(self.put(f"{prefix}/managed-docker.json", placement))
+                deployments.append({"directory": directory, "observations": observations})
+        return deployments
+
     def profile_fixture(self, pid="mixed_quorum"):
         profile = next(p for p in self.profiles["profiles"] if p["id"] == pid)
         metrics = {name: next(iter(bounds.values())) for name, bounds in profile["checks"].items()}
@@ -111,6 +133,8 @@ class PlanTests(unittest.TestCase):
         topology = {"kind": profile["topology"], "nodes": [
             {"id": str(n), "physical_host": f"host{n}", "failure_domain": f"domain{n % 3}"}
             for n in range(profile["nodes"])]}
+        if pid == "rustfs_disaster":
+            topology["managed_deployments"] = self.managed_disaster_fixture(profile)
         verification = {"source_revision": self.revision, "complete": True, "ledger_sha256": ledger["sha256"],
                         "measurements_sha256": measurements["sha256"]}
         report = {"format": 1, "profile_id": pid, "source_revision": self.revision,
@@ -602,6 +626,8 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(envelope["primitive_coverage"]["report_sha256"], primitive_report["sha256"])
             self.assertEqual(envelope["primitive_coverage"]["covered_cells"], 6560)
             self.assertEqual(set(envelope["profiles"]), plan.PROFILE_IDS)
+            self.assertEqual(envelope["profiles"]["rustfs_disaster"]["report_sha256"],
+                             profile_items["rustfs_disaster"]["sha256"])
             independent = envelope["profiles"]["independent_domain_loss"]
             self.assertEqual(independent["topology"], {"kind": "independent_hosts", "nodes": 5,
                                                        "physical_hosts": 5, "failure_domains": 3})
