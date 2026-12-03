@@ -442,6 +442,16 @@ catch-up, promotion and retained restart remain open.
 The native directory and public primitive targets type-checked with the
 replacement preflight and target reservation.
 
+The first unmanaged operator increment can admit and abort one nonvoting
+learner through the SDK. Check the original term, membership revision,
+deadline and standby identity in the Raft owner immediately before append.
+Return the exact admission only after a fresh quorum observation. Confirm
+recovery of stable cuts containing terminal static repair records before
+exposing that operator. The current archive gate refuses those records, and
+static transport still needs to install an advisory learner route from the
+committed roster before the existing seed protocol can run. Exercise an
+old-term request and two competing requests at the same revision.
+
 The SQL probe reopens the actual returned primary bookmark through a
 different voter and checks it again after catch-up and retained restart.
 With occupancy two it compares the original database with an independently
