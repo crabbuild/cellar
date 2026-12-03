@@ -64,6 +64,8 @@ fn malformed_effect_state_refuses_instead_of_reporting_idle() {
 
 #[test]
 fn call_obligations_schedule_recovery_and_unresolved_calls_prevent_idle() {
+    use rusqlite::types::Value;
+
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE __sys_raft_binding_intents(format,phase,next_at); INSERT INTO __sys_raft_binding_intents VALUES(1,0,20),(1,1,30),(1,2,40),(1,3,50);").unwrap();
     let summary = read(&db, 4).unwrap();
@@ -81,9 +83,26 @@ fn call_obligations_schedule_recovery_and_unresolved_calls_prevent_idle() {
         "confirmation-only work must prevent idle retirement"
     );
     assert_eq!(read(&db, 4).unwrap().next_due_unix_millis(), Some(20));
-    db.execute("UPDATE __sys_raft_binding_intents SET phase=6", [])
-        .unwrap();
-    assert!(read(&db, 4).is_err());
+    for phase in [6, 7] {
+        db.execute("UPDATE __sys_raft_binding_intents SET phase=?1", [phase])
+            .unwrap();
+        let summary = read(&db, 4).unwrap();
+        assert_eq!(summary.pending_calls, 4, "unresolved phase {phase}");
+        assert_eq!(summary.next_due_unix_millis(), Some(20));
+    }
+    for phase in [
+        Value::Integer(8),
+        Value::Real(6.5),
+        Value::Text("6".into()),
+        Value::Null,
+    ] {
+        db.execute("UPDATE __sys_raft_binding_intents SET phase=?1", [phase])
+            .unwrap();
+        assert!(matches!(
+            read(&db, 4),
+            Err(ExecutionError::Invalid("binding intent summary state"))
+        ));
+    }
 }
 
 #[test]

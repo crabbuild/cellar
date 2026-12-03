@@ -329,7 +329,7 @@ impl CellQueryExecution {
             && self.dispatcher.host_binding()?.0.minimum_durability
                 == cellar_logic::consensus::Durability::S3;
         let binding_prepare = matches!(self.admission, QueryAdmission::BindingPrepare(_));
-        // An absent or changed prepare confers no admission authority.
+        // A negative source decision confers no admission authority.
         let needs_archive = self.admission.minimum()
             == Some(cellar_logic::consensus::Durability::S3)
             && (!binding_prepare || selected.result() == [1]);

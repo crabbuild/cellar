@@ -1743,8 +1743,9 @@ fn shared_name_lookup_purpose_is_read_only_and_authenticated() {
 #[test]
 fn binding_reservation_uses_its_own_bounded_authenticated_request() {
     use crate::raft::execution::binding_seal::{
-        PrepareRead, PrepareSource, Request, TargetOperation, TargetRead,
+        ExpectedSourceDecision, PrepareRead, PrepareSource, Request, TargetOperation, TargetRead,
     };
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference};
 
     let history = cell_observation().version.history;
     let mut client = [19; 16];
@@ -1766,6 +1767,7 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
             schema: [23; 32],
             minimum: 2,
             request: PrepareRead {
+                expected: ExpectedSourceDecision::Prepared,
                 intent,
                 target: Request {
                     format: 1,
@@ -1793,6 +1795,19 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
     let decoded = binding::ReservationCall::decode(&bytes, 8192).unwrap();
     assert!(decoded.source.request.target == call.source.request.target);
     assert_eq!(decoded.source.request.deadline_unix_ms, 5000);
+    let mut aborted = decoded;
+    aborted.source.request.expected = ExpectedSourceDecision::Aborted(ReceiptReference {
+        client: [32; 16],
+        sequence: 2,
+        retry_until_ms: 60_000,
+        durability: 2,
+        candidate_lost: false,
+        outcome: ClaimOutcome::AbortReservation,
+    });
+    assert!(aborted.encode(8192).is_err());
+    let mut invalid_reserve = bytes[..8].to_vec();
+    invalid_reserve.extend(serde_json::to_vec(&aborted).unwrap());
+    assert!(binding::ReservationCall::decode(&invalid_reserve, 8192).is_err());
     let mut routed = binding::TargetCall::decode(&bytes, 8192, TargetRead::Reservation).unwrap();
     assert!(matches!(&routed.operation, TargetOperation::Reserve(_)));
     assert_eq!(routed.encode(8192).unwrap(), bytes);

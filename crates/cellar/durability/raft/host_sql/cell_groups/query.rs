@@ -769,7 +769,7 @@ pub(super) fn run(
         }
         Callback::BindingPrepare {
             request, minimum, ..
-        } => binding::observe_target_prepare(
+        } => binding::observe_target_source(
             database.connection(),
             &observation.version.history,
             binding_source_origin(&query.authority)?,

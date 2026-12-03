@@ -254,7 +254,7 @@ impl Host for BindingHost {
         })
     }
 
-    fn prove_prepare(
+    fn prove_binding_source(
         &self,
         source: binding_seal::PrepareSource,
         timeout: Duration,

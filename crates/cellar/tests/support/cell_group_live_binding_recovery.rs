@@ -116,12 +116,15 @@ async fn run_case(
                 Cut::Unused => {
                     let receipt = source
                         .command(&contract, b"{}".to_vec(), original.clone())
-                        .await.context("unused-sequence parent before recovery")?;
+                        .await.with_context(|| format!(
+                            "unused-sequence parent before recovery; target refusal callbacks={}",
+                            observer.rejected.load(Ordering::Acquire),
+                        ))?;
                     ensure!(receipt.result == b"true");
                     let rejected = observer.rejected.load(Ordering::Acquire);
                     ensure!(
-                        rejected != 0,
-                        "unused-sequence cut must reach the refusing target"
+                        rejected == 1,
+                        "unused-sequence cut must observe one refusing target callback: {rejected}"
                     );
                     // The completed parent does not shorten its outgoing intent's
                     // original deadline. Do not ask recovery to steal a live lane.

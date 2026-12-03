@@ -2381,7 +2381,7 @@ impl RaftClass {
                     &serde_json::from_slice(input)?,
                     request,
                 )?;
-                return Ok(vec![u8::from(claimed)]);
+                return Ok(vec![claimed as u8]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
                 crate::storage::raft_binding_recovery::confirm(
@@ -2707,10 +2707,11 @@ impl RaftClass {
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");
             hash.update(crate::raft::execution::binding_seal::contract().digest);
+            hash.update(crate::raft::execution::binding_seal::prepare_query_contract().digest);
             hash.update(crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN);
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
-            hash.update(b"binding-settlement-confirmation-1");
+            hash.update(b"binding-dispatch-checkpoint-and-settlement-confirmation-1");
         }
         if !self.system_commands.is_empty() {
             hash.update(b"system-commands-1");
