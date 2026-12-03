@@ -176,10 +176,26 @@ class GuestArchiveRetryTests(unittest.TestCase):
                                            "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}})
 
     def check(self, observation):
+        archive = coverage.guest_archive_retry_profile(self.entry, "retry", self.config)
         coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case, self.faults,
-                                    guest_archive=True)
+                                    guest_archive=archive)
         coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": self.entry},
                                             "retry", self.config)
+
+    def test_managed_s3_requires_both_exact_cuts(self):
+        self.config.update(namespace="managed", image="extents", occupancy=2)
+        for group in self.observation["groups"]:
+            group["cells"] = 2
+        for event in self.observation["events"]:
+            event["guest_archive"]["cut"].update(image="extents", cells=2)
+        self.check(self.observation)
+
+        for event in self.observation["events"]:
+            with self.subTest(event=event["kind"]):
+                cut = event.pop("guest_archive")
+                with self.assertRaisesRegex(coverage.CoverageError, "Invalid fault event fields"):
+                    self.check(self.observation)
+                event["guest_archive"] = cut
 
     def test_archive_cuts_bind_both_public_write_results(self):
         self.check(self.observation)

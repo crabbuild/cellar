@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Private, fresh recovery of the guest retry fixture's archived SQLite state.
-use crate::configuration::{limits, Config, Namespace, TIMEOUT};
+use crate::configuration::{limits, Config, Mode, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use cellar::application::consensus::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
@@ -94,18 +94,34 @@ pub(super) async fn observe(
 ) -> Result<Evidence> {
     let history = Namespace::Probe.group()?;
     let selected = service.group(history)?.quorum_membership(TIMEOUT).await?;
-    let local = config.peer(config.slot)?;
+    let configured = config.peer(config.slot)?;
+    let local = service.identity();
     let replica = selected.replica();
+    let managed = config.mode == Mode::Managed;
     ensure!(
-        (replica.node, replica.disk, replica.process) == (local.node, local.disk, local.process),
+        (replica.node, replica.disk) == (configured.node, configured.disk)
+            && (replica.node, replica.disk, replica.process)
+                == (local.node, local.disk, local.process)
+            && (managed || replica.process == configured.process),
         "archive observation selected another process"
     );
+    ensure!(
+        selected.membership().fleet_status().is_some() == managed,
+        "archive observation selected a different membership mode"
+    );
     let cut = selected.root().clone();
+    let membership = selected.membership().clone();
+    let configuration = selected.configuration().clone();
     drop(selected);
     let bounds = limits(config.target);
     let archive = bounds.archive.context("missing archive limits")?;
     let catalog = Catalog::new(config.store()?, config.catalog())?;
     let namespace = config.namespace(history.namespace, cut.route().schema_digest)?;
+    let namespace = if managed {
+        config.fleet(domain)?.bind_namespace(namespace)?
+    } else {
+        namespace
+    };
     let layout = namespace.image_storage;
     let directory = RangeDirectory::new(
         domain.run(catalog.existing_namespace(namespace)).await??,
@@ -131,6 +147,11 @@ pub(super) async fn observe(
                 .verify_hold(domain, &hold, &tails, receiver)
                 .await?;
             require_cut(recovered.marker(), &cut)?;
+            ensure!(
+                recovered.recovery().membership() == &membership
+                    && recovered.recovery().configuration() == &configuration,
+                "archive replay membership differs from the selected quorum cut"
+            );
             let (_, image) = recovered
                 .recovery()
                 .manifest()

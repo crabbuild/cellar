@@ -583,11 +583,13 @@ def check_clock_cut(event, voters):
 def guest_archive_retry_profile(entry, scenario, config):
     feature = {NODE_STORAGE_ENTRY: "javascript", PYTHON_STORAGE_ENTRY: "python"}.get(entry)
     image = config.get("image")
+    namespace = config.get("namespace")
     occupancy = config.get("occupancy")
     return (feature is not None and scenario == "retry" and image in ("materialized", "extents")
+            and namespace in ("managed", "unmanaged")
             and type(occupancy) is int and occupancy in (1, 2) and config == {
                 "backend": "cell-group-raft", "feature": feature, "image": image,
-                "namespace": "unmanaged", "minimum": "s3", "occupancy": occupancy,
+                "namespace": namespace, "minimum": "s3", "occupancy": occupancy,
                 "path": "sdk", "provider": "none",
             })
 

@@ -100,9 +100,8 @@ impl Voter {
             ensure!(
                 config.target == Target::Sql
                     && config.voters.len() == INITIAL_VOTERS
-                    && config.durability()? == Durability::Quorum
                     && config.admin.is_some() == (config.slot == 0),
-                "{backend} managed storage voter requires the Quorum retry deployment"
+                "{backend} managed storage voter requires the RF3 storage retry deployment"
             );
         }
         Ok(Self {

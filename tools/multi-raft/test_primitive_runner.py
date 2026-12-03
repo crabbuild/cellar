@@ -522,19 +522,13 @@ class PlanningTests(unittest.TestCase):
     def test_guest_storage_retry_selects_supported_profiles(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-cell-storage"
-            expected = {f"{entry}-retry-u{image}{minimum}{occupancy}"
-                        for image in ("m", "e") for minimum in ("q", "s") for occupancy in (1, 2)}
-            expected.update(f"{entry}-retry-m{image}q{occupancy}"
-                            for image in ("m", "e") for occupancy in (1, 2))
+            expected = {f"{entry}-retry-{namespace}{image}{minimum}{occupancy}"
+                        for namespace, image, minimum, occupancy in product("mu", "me", "qs", (1, 2))}
             plans = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(plans), 16)
             selected = set()
             for plan in plans:
                 with self.subTest(runtime=runtime, profile=plan["name"]):
-                    if plan["name"] not in expected:
-                        with self.assertRaisesRegex(lab.RunnerError, "needs an unmanaged Quorum"):
-                            runner.guest_storage_retry(plan, runtime)
-                        continue
                     compiled = runner.guest_storage_retry(plan, runtime)
                     selected.add(compiled["name"])
                     self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
@@ -1014,14 +1008,14 @@ class DockerContractTests(unittest.TestCase):
               "memory.current": "1"}
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
-        profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), (1, 2))
-        for (runtime, feature), image, occupancy in profiles:
+        profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2))
+        for (runtime, feature), image, minimum, occupancy in profiles:
             with (
-                self.subTest(runtime=runtime, image=image, occupancy=occupancy),
+                self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy),
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 deployment = {"feature": feature, "target": "sql", "guest_storage_retry": True,
-                              "image": image, "minimum": "quorum", "occupancy": occupancy}
+                              "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)

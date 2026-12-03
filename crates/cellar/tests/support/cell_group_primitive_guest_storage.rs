@@ -74,6 +74,8 @@ async fn archive_cut(
     slot: usize,
     token: &str,
     original: bool,
+    image: &str,
+    occupancy: u64,
 ) -> Result<GuestArchiveEvidence> {
     let (stage, operation, count, writes) = if original {
         ("original", IDENTITY, 2, 1)
@@ -96,8 +98,8 @@ async fn archive_cut(
     ensure!(
         cut.slot == slot
             && cut.stage == stage
-            && cut.image == "materialized"
-            && cut.cells == 1
+            && cut.image == image
+            && u64::from(cut.cells) == occupancy
             && cut
                 .cell
                 .strip_prefix("StorageProbe:")
@@ -154,13 +156,12 @@ pub async fn run() -> Result<()> {
             config.minimum.as_str(),
             config.occupancy
         ),
-        ("managed", "materialized" | "extents", "quorum", 1 | 2)
-            | (
-                "unmanaged",
-                "materialized" | "extents",
-                "quorum" | "s3",
-                1 | 2
-            )
+        (
+            "managed" | "unmanaged",
+            "materialized" | "extents",
+            "quorum" | "s3",
+            1 | 2
+        )
     );
     ensure!(
         context.scenario == "retry"
@@ -253,7 +254,7 @@ pub async fn run() -> Result<()> {
     ensure!(lost.is_err(), "the original response reached the caller");
     relay.settled(1)?;
     let original_archive = if durability == "s3" {
-        Some(archive_cut(&client, &slots, 2, token, true).await?)
+        Some(archive_cut(&client, &slots, 2, token, true, &image, occupancy).await?)
     } else {
         None
     };
@@ -277,7 +278,7 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     let later_archive = if durability == "s3" {
-        Some(archive_cut(&client, &slots, 1, token, false).await?)
+        Some(archive_cut(&client, &slots, 1, token, false, &image, occupancy).await?)
     } else {
         None
     };

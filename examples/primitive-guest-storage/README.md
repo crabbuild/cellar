@@ -251,20 +251,21 @@ observations to the exact SDK results in the report. Each S3 cut must match
 the selected image form and occupancy. The configured profiles still need
 independent Docker/RustFS evidence.
 
-The managed Quorum profiles accept `mmq1`, `mmq2`, `meq1`, and `meq2` for
-materialized and extent images at both occupancies. For example, use
-`--only javascript-cell-storage-retry-meq2` for Node or V8 and
-`--only python-cell-storage-retry-meq2` for CPython to select managed extents
-with two cells per group. The packaged voter declares its own two storage
-classes. The compiled fleet CLI admits the three measured voters and creates
-both first groups before public requests. The same lost-reply, original-receipt
-and exact occupancy checks apply in every profile.
+The managed profiles use `mmq1`, `mmq2`, `meq1`, and `meq2` at Quorum and
+`mms1`, `mms2`, `mes1`, and `mes2` at S3. For example, use
+`--only javascript-cell-storage-retry-mes2` for Node or V8 and
+`--only python-cell-storage-retry-mes2` for CPython to select managed extent
+images at S3 with two cells per group. The packaged voter declares its own two
+storage classes. The compiled fleet CLI admits the three measured voters and
+creates both first groups before public requests. The same lost-reply,
+original-receipt and exact occupancy checks apply in every profile.
 
-An unmanaged S3 guest voter has a private authenticated archive observer at
+A guest voter at S3 has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the
 first after losing the original write reply and the second after the next
 write, before sending another public request to that cell. The observer checks
 the archive publication against the local voter's fresh quorum cut, restores
-the complete held group in separate storage, and checks the named guest cell's
-keyed SQL rows. The reply includes the stage, cell, history, cut and aggregate
-values. The observer refuses a mismatched cut or stage.
+the complete held group and exact membership in separate storage, and checks
+the named guest cell's keyed SQL rows. Managed voters open the archive through
+their fleet-bound namespace. The reply includes the stage, cell, history, cut
+and aggregate values. The observer refuses a mismatched cut or stage.
