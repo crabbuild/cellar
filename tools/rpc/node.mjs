@@ -2,11 +2,11 @@
 
 // A plain JavaScript entry and generated JS client/registration. Business
 // messages cross the same wire contract as the independently generated TS API.
-import { Counter, handler } from "./app.js";
+import { Counter, dependentCaller, handler } from "./app.js";
 import { CounterClient, CounterRegistration } from "./fixtures/generated/javascript/counter_cellar.js";
 import { jsonResponse } from "@cellar/sdk";
 
-export const cells = {NodeCounter:Counter};
+export const cells = {NodeCounter:Counter, RpcCaller:dependentCaller(CounterClient, "NODE")};
 export const rpc = {NodeCounter:CounterRegistration};
 const business = handler(CounterClient, () => new (Reflect.get(globalThis, "AbortController"))());
 

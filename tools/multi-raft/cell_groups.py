@@ -517,6 +517,18 @@ SUITES = {
         "on replay. Check a typed conflict and an independent read. Three voters share "
         "one host process. Requires the pinned protobuf distribution.",
     ),
+    "javascript-dependent-typed-rpc": (
+        "shared_typed_rpc",
+        (
+            "rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt",
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
+        ),
+        "V8 and Node generated RPC between separate shared Raft groups",
+        "Materialized Quorum through native V8 ingress and Node with Axum. The target "
+        "moves leaders, accepts a later write and returns the original receipt on replay. "
+        "Check a typed conflict and an independent read. Three voters share one host "
+        "process. Requires the built tools/rpc fixtures.",
+    ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
         (
@@ -1194,6 +1206,7 @@ ADAPTER_PACKAGES = {
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
     "python-typed-rpc": ("cellar-python", "embed"),
     "python-dependent-typed-rpc": ("cellar-python", "embed"),
+    "javascript-dependent-typed-rpc": ("cellar-javascript", "embed,node"),
 }
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
@@ -1772,7 +1785,11 @@ def main():
                                        if args.suite == "native-docker" else len(cases)),
                       "image_modes_per_case": (None if args.suite == "native-docker" else
                                                0 if args.suite == "immutable-payloads" else
-                                               1 if args.suite in ("binding-capacity", "binding-settlement-diagnostic", "managed-shutdown-retirement", "python-dependent-typed-rpc") else 2)}), flush=True)
+                                               1 if args.suite in (
+                                                   "binding-capacity", "binding-settlement-diagnostic",
+                                                   "managed-shutdown-retirement", "python-dependent-typed-rpc",
+                                                   "javascript-dependent-typed-rpc",
+                                               ) else 2)}), flush=True)
 
 
 if __name__ == "__main__":

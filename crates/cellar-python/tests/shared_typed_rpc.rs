@@ -92,7 +92,14 @@ fn qualify(case: &str) -> Result<()> {
                 let store = real_rustfs
                     .then(|| rustfs::store("python-dependent-typed-rpc-quorum", false))
                     .transpose()?;
-                return runtime.block_on(shared_rpc::run_dependent(application, store));
+                return runtime.block_on(shared_rpc::run_dependent(
+                    application,
+                    "Counter",
+                    "COUNTERS",
+                    "python",
+                    shared_cluster::Ingress::Native,
+                    store,
+                ));
             }
             shared_cluster::qualify("Python shared typed RPC", |image, minimum| {
                 let case = format!("python-typed-rpc-{minimum:?}").to_lowercase();

@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Run the generated Counter caller and provider through shared native ingress.
+//! Run the generated Counter caller and provider through shared public ingress.
 use super::shared_cluster::{self, Cluster, Deployment, Ingress, TIMEOUT};
 use anyhow::{ensure, Result};
 use cellar::sdk::{consensus::*, Application};
@@ -147,20 +147,23 @@ pub async fn run(
     outcome.and(closed)
 }
 
-#[allow(dead_code)] // Only the CPython package declares the independent caller.
 pub async fn run_dependent(
     application: Arc<dyn Application>,
+    class: &'static str,
+    binding: &'static str,
+    target: &str,
+    ingress: Ingress,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
     let cluster = shared_cluster::start_with_bindings(
         application,
         Deployment {
-            class: "Counter",
-            binding: "COUNTERS",
+            class,
+            binding,
             vars: vec![],
             image: RaftImageStorage::Materialized,
             minimum: Durability::Quorum,
-            ingress: Ingress::Native,
+            ingress,
             store,
         },
         &["RpcCaller"],
@@ -180,7 +183,7 @@ pub async fn run_dependent(
             .no_proxy()
             .timeout(TIMEOUT)
             .build()?;
-        let read = [("target", "python")];
+        let read = [("target", target)];
         let original = [("delta", WIDE), ("id", "dependent-original")];
         let next = [("delta", "7"), ("id", "dependent-next")];
         let conflict = [("delta", "1"), ("id", "dependent-original")];

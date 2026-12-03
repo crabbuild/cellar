@@ -150,7 +150,11 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(summary["image_modes_per_case"],
                                  None if suite == "native-docker" else
                                  0 if suite == "immutable-payloads" else
-                                 1 if suite in ("binding-capacity", "binding-settlement-diagnostic", "managed-shutdown-retirement", "python-dependent-typed-rpc") else 2)
+                                 1 if suite in (
+                                     "binding-capacity", "binding-settlement-diagnostic",
+                                     "managed-shutdown-retirement", "python-dependent-typed-rpc",
+                                     "javascript-dependent-typed-rpc",
+                                 ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
                     self.assertEqual(record["planned_configurations"], {
@@ -541,6 +545,17 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         self.assertEqual(target, "shared_typed_rpc")
         self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_dependent_rpc_profiles_select_native_v8_and_axum_node(self):
+        suite = "javascript-dependent-typed-rpc"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, (
+            "rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt",
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
         self.campaign(suite=suite)
 
 
