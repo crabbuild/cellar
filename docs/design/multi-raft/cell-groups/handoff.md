@@ -386,6 +386,14 @@ JavaScript and 592 Python cells.
    still returned HTTP 500 at the original five-second deadline. The
    trace proved the Queue source checkpoint at 4,463 ms and never
    observed Queue submission before the cutoff.
+   New archive publications now decode the exact root bytes fetched
+   after the conditional create. The verified tail and recovered state
+   still bind the root before the publishing CAS. A focused in-memory
+   object-store control used the production readback code and measured
+   one GET after a normal create, a concurrent create, or a lost PUT
+   reply. Missing and altered bytes refused. Cellar metadata passed.
+   The full archive publication test and compound Node S3 rerun remain
+   due.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original

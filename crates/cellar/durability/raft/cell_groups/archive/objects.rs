@@ -46,6 +46,18 @@ impl Object {
     }
 }
 
+/// The exact bytes read from the store after an immutable create attempt.
+pub(super) struct ConfirmedObject {
+    object: Object,
+    bytes: Vec<u8>,
+}
+
+impl ConfirmedObject {
+    pub(super) fn into_parts(self) -> (Object, Vec<u8>) {
+        (self.object, self.bytes)
+    }
+}
+
 impl CellGroupArchive {
     pub(super) fn object_path(&self, kind: &str, object: &Object) -> Path {
         self.prefix
@@ -146,6 +158,19 @@ impl CellGroupArchive {
         bytes: Vec<u8>,
         limit: usize,
     ) -> Result<Object> {
+        self.put_generation_readback(registry, generation, kind, bytes, limit)
+            .await
+            .map(|confirmed| confirmed.object)
+    }
+
+    pub(super) async fn put_generation_readback(
+        &self,
+        registry: [u8; 32],
+        generation: u64,
+        kind: &str,
+        bytes: Vec<u8>,
+        limit: usize,
+    ) -> Result<ConfirmedObject> {
         if bytes.is_empty() || bytes.len() > limit {
             return Err(CellGroupArchiveError::Limit);
         }
@@ -167,7 +192,7 @@ impl CellGroupArchive {
         // Lost/failed PUT responses are ambiguous. Only an exact GET confirms
         // publication, including a concurrent conditional-create winner.
         match self.read(kind, &object, limit).await? {
-            Some(_) => Ok(object),
+            Some(bytes) => Ok(ConfirmedObject { object, bytes }),
             None => match put {
                 Err(error) => Err(error),
                 Ok(_) => Err(CellGroupArchiveError::Invalid("unconfirmed archive object")),
