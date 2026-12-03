@@ -346,7 +346,18 @@ JavaScript and 592 Python cells.
    source arm was proved. The fetch deadline expired at 5,000 ms before
    its receipt was returned. The Queue-group archive upload completed
    after that cutoff. This trace reached target submission, later than
-   the earlier failure before Queue entry.
+   the earlier failure before Queue entry. A second baseline run also
+   failed the first combined write after Queue submission.
+   A local experiment on the same host source uploaded a full foreground
+   cut in its own generation without reading the predecessor graph.
+   Independent verification of each newly published cut remained enabled.
+   Queue returned its receipt in 4,407 ms and 4,809 ms on two runs. The
+   first public write finished at 4,942 ms. Its separate state read then
+   timed out after submitting the final KV get. The second run expired
+   before the parent fetch returned. Both runs used owned RustFS with the
+   original five-second deadline. The experimental change stays outside
+   the branch while the byte-bounded variant is being checked. The full
+   compound binding scenario remains open.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
