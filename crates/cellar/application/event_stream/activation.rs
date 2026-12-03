@@ -242,9 +242,7 @@ pub(crate) async fn configure(
         };
         // Once the catalog accepts the intent, broker preparation and the
         // current catalog proof can overlap without granting readiness early.
-        let (prepared, reconciled) = futures_util::join!(preparation, reconciliation);
-        let partitions = prepared?;
-        reconciled?;
+        let (partitions, ()) = futures_util::try_join!(preparation, reconciliation)?;
         // Reconciliation has now independently proved the exact active catalog
         // definition and its own minimum durability. Reuse only those broker
         // proofs that also completed in this same activation, never receipts.

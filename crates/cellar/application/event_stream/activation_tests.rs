@@ -394,6 +394,71 @@ async fn broker_birth_waits_for_catalog_admission() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pending_broker_activation_preserves_the_first_definite_refusal() -> Result<()> {
+    use std::{future::Future, task::Poll};
+
+    struct Bootstrap {
+        catalog_refuses: bool,
+        configured: Value,
+    }
+
+    impl super::Host for Bootstrap {
+        fn prepare_broker(&self, _: &str, _: &Definition) -> HandlerFuture<bool> {
+            if self.catalog_refuses {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Err(RuntimeError::NotReady.into()) })
+            }
+        }
+
+        fn rpc(
+            &self,
+            _: &str,
+            authority: native_event_rpc::Authority,
+            scope: String,
+            name: String,
+            method: &'static str,
+            _: Value,
+        ) -> HandlerFuture<Value> {
+            let validation = authority.validate_target(&scope, Some(&name), method);
+            let configured = self.configured.clone();
+            let catalog_refuses = self.catalog_refuses;
+            Box::pin(async move {
+                validation?;
+                match method {
+                    "__catalogConfigure" => Ok(configured),
+                    "__catalogStatus" if catalog_refuses => Err(RuntimeError::NotFound.into()),
+                    "__catalogStatus" => std::future::pending().await,
+                    _ => anyhow::bail!("unexpected bootstrap call {method}"),
+                }
+            })
+        }
+    }
+
+    let definition = definition();
+    for catalog_refuses in [false, true] {
+        let host = Bootstrap {
+            catalog_refuses,
+            configured: json!({"state":"creating","resource":definition.resource.id,
+                "operation":super::super::raft::operation("app", &definition)?}),
+        };
+        let definitions = [("app".into(), definition.clone())];
+        let mut activation = Box::pin(configure(&host, &definitions, &[]));
+        let mut context = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        let Poll::Ready(Err(error)) = activation.as_mut().poll(&mut context) else {
+            anyhow::bail!("activation did not return the failed branch's refusal");
+        };
+        let expected = if catalog_refuses {
+            RuntimeError::NotFound
+        } else {
+            RuntimeError::NotReady
+        };
+        assert_eq!(error.downcast_ref::<RuntimeError>(), Some(&expected));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn retained_definition_proof_does_not_authorize_revoked_or_foreign_bindings() -> Result<()> {
     let mut declared = definition();

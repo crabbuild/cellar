@@ -886,7 +886,13 @@ and repeat both RustFS startup paths within their original deadlines.
    and structured reply framing before copying payloads. A shorter page
    resumes at the first omitted offset. Reads and leases refuse when the
    selected retained interval is missing a record, including an absent
-   suffix before the advertised tail.
+   suffix before the advertised tail. The focused library run at
+   `f415cb563` passed all 20 selected EventStream and Queue tests.
+   The same binary passed all 106 family unit tests on a rerun. The first
+   broad run stopped when the broker admission test exceeded its deadline.
+   Broker preparation and catalog reconciliation now return a definite
+   refusal as soon as either branch fails. The success path still requires
+   both proofs. The regression holds each opposite branch pending.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
@@ -1043,8 +1049,9 @@ and repeat both RustFS startup paths within their original deadlines.
    The direct SQLite regression reproduced a stalled 64 KiB orphan on the
    previous collector. It passed with the new ordering after reopening the
    database, with a one-chunk budget, a pinned directory chain, fresh
-   truncates and a rewrite newer than every retained cutoff. Run the owning
-   storage regression and the shared-group maintenance tests.
+   truncates and a rewrite newer than every retained cutoff. All 17 owning
+   filesystem storage tests passed at `a65c9e9b2`. Shared-group maintenance
+   and public older-cut qualification remain due.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 cases 3 and 22 interrupted callbacks, nested transactions and output gates,
