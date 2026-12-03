@@ -383,7 +383,9 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
     artifacts = report.get("artifacts", {})
     for role in ("ledger", "measurements", "topology", "fault_schedule", "verification"):
         require(role in artifacts, f"Missing profile artifact: {role}")
-        artifact(root, artifacts[role])
+        path = artifact(root, artifacts[role])
+        if role == "topology" and profile["id"] == "rustfs_disaster":
+            check_managed_docker_witness(root, path, read_json(path), profile)
     measured = read_json(artifact(root, artifacts["measurements"]))
     require(measured.get("metrics") == metrics, "Summary differs from retained measurements")
     expected = {("replacement", o, mode, rep) for o in profile["occupancies"]
@@ -424,16 +426,13 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
             require(metrics[name] == aggregate, f"Metric does not retain worst cohort: {name}")
             if op == "eq":
                 require(all(value == bound for value in values), f"Cohort equality gate failed: {name}")
-    topology_path = artifact(root, artifacts["topology"])
-    topology = read_json(topology_path)
+    topology = read_json(artifact(root, artifacts["topology"]))
     require(topology.get("kind") == profile["topology"], "Actual topology mismatch")
     nodes = topology.get("nodes", [])
     require(len(nodes) == profile["nodes"] and len({n["id"] for n in nodes}) == len(nodes), "Incomplete topology inventory")
     if profile["topology"] == "independent_hosts":
         require(len({n["physical_host"] for n in nodes}) == len(nodes), "Containers do not prove independent hosts")
         require(len({n["failure_domain"] for n in nodes}) >= profile["voters"], "Independent failure domains missing")
-    if profile["id"] == "rustfs_disaster":
-        check_managed_docker_witness(root, topology_path, topology, profile)
     verified = read_json(artifact(root, artifacts["verification"]))
     require(verified.get("source_revision") == revision and verified.get("complete") is True, "History verification incomplete")
     require(verified.get("ledger_sha256") == artifacts["ledger"]["sha256"], "History verification used another ledger")
