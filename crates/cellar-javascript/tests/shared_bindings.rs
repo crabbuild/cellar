@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
+use binding_fixture::QueueRound;
 use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use std::{sync::Arc, time::Duration};
@@ -46,7 +47,7 @@ fn registrations(source: Source) -> Result<Source> {
 fn qualify(
     backend: Backend,
     real_rustfs: bool,
-    first_queue_round: Option<(RaftImageStorage, Durability)>,
+    first_queue_round: Option<(RaftImageStorage, Durability, QueueRound)>,
 ) -> Result<()> {
     binding_fixture::enable_tracing()?;
     let options = Options {
@@ -58,12 +59,13 @@ fn qualify(
             .worker_threads(8)
             .enable_all()
             .build()?;
-        if let Some((image, minimum)) = first_queue_round {
+        if let Some((image, minimum, round)) = first_queue_round {
             eprintln!("{backend:?} first Queue round image={image:?} minimum={minimum:?}");
             return runtime.block_on(binding_fixture::run_first_queue_round(
                 application,
                 image,
                 minimum,
+                round,
             ));
         }
         shared_cluster::qualify(&format!("{backend:?} shared bindings"), |image, minimum| {
@@ -138,7 +140,11 @@ fn javascript_shared_queue_first_round() -> Result<()> {
     qualify(
         Backend::V8,
         false,
-        Some((RaftImageStorage::Materialized, Durability::Quorum)),
+        Some((
+            RaftImageStorage::Materialized,
+            Durability::Quorum,
+            QueueRound::Bindings,
+        )),
     )
 }
 
@@ -149,7 +155,11 @@ fn javascript_shared_queue_first_round_extents_s3() -> Result<()> {
     qualify(
         Backend::V8,
         false,
-        Some((RaftImageStorage::Extents, Durability::S3)),
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Bindings,
+        )),
     )
 }
 
@@ -160,7 +170,11 @@ fn node_shared_queue_first_round() -> Result<()> {
     qualify(
         Backend::Node,
         false,
-        Some((RaftImageStorage::Materialized, Durability::Quorum)),
+        Some((
+            RaftImageStorage::Materialized,
+            Durability::Quorum,
+            QueueRound::Bindings,
+        )),
     )
 }
 
@@ -171,6 +185,40 @@ fn node_shared_queue_first_round_extents_s3() -> Result<()> {
     qualify(
         Backend::Node,
         false,
-        Some((RaftImageStorage::Extents, Durability::S3)),
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Bindings,
+        )),
+    )
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "hosted Queue-only diagnostic with the development object store"]
+fn javascript_shared_queue_isolated_extents_s3() -> Result<()> {
+    qualify(
+        Backend::V8,
+        false,
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Isolated,
+        )),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "hosted Queue-only diagnostic with the development object store"]
+fn node_shared_queue_isolated_extents_s3() -> Result<()> {
+    qualify(
+        Backend::Node,
+        false,
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Isolated,
+        )),
     )
 }

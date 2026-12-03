@@ -158,13 +158,30 @@ async fn check_children(client: &reqwest::Client, cluster: &Cluster, voter: usiz
     Ok(())
 }
 
-async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &str) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueueRound {
+    Bindings,
+    #[allow(dead_code)] // The CPython fixture uses the compound binding round.
+    Isolated,
+}
+
+async fn round(
+    client: &reqwest::Client,
+    cluster: &Cluster,
+    voter: usize,
+    key: &str,
+    round: QueueRound,
+) -> Result<()> {
+    let (write_route, state_route) = match round {
+        QueueRound::Bindings => ("write", "state"),
+        QueueRound::Isolated => ("only-queue", "delivery-count"),
+    };
     let written = send(
         client,
         cluster,
         voter,
         reqwest::Method::POST,
-        &format!("/write/{key}"),
+        &format!("/{write_route}/{key}"),
     )
     .await?;
     ensure!(
@@ -173,7 +190,10 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
     );
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let observer = (voter + 1) % cluster.urls.len();
-    let state_path = format!("/state/{key}");
+    let state_path = format!("/{state_route}/{key}");
+    if round == QueueRound::Isolated {
+        eprintln!("public Queue send returned for {key}");
+    }
     loop {
         let state = match send(client, cluster, observer, reqwest::Method::GET, &state_path).await {
             Ok(state) => state,
@@ -182,10 +202,12 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
                 return Err(error.context(diagnostics));
             }
         };
-        ensure!(
-            state["writes"] == 1 && state["kv"] == json!({"value": key}),
-            "binding state: {state}"
-        );
+        if round == QueueRound::Bindings {
+            ensure!(
+                state["writes"] == 1 && state["kv"] == json!({"value": key}),
+                "binding state: {state}"
+            );
+        }
         if state["delivered"] == 1 {
             // The SQL insert commits before the guest asks the broker to ack.
             // Peek includes active leases, so a retained row still owns a retry.
@@ -211,6 +233,9 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
                     tokio::time::Instant::now() < deadline,
                     "Queue settlement exceeded the original observation deadline"
                 );
+                if round == QueueRound::Isolated {
+                    eprintln!("public Queue delivery and broker drain confirmed for {key}");
+                }
                 return Ok(());
             }
         }
@@ -289,17 +314,18 @@ pub async fn run(
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
-    run_scenario(application, image, minimum, store, false).await
+    run_scenario(application, image, minimum, store, None).await
 }
 
-/// Isolate the existing first delivery oracle from leader transfer and cron.
+/// Run the first delivery and settlement oracle on three hosted voters.
 #[allow(dead_code)] // The CPython full fixture also includes this module.
 pub async fn run_first_queue_round(
     application: Arc<dyn Application>,
     image: RaftImageStorage,
     minimum: Durability,
+    round: QueueRound,
 ) -> Result<()> {
-    run_scenario(application, image, minimum, None, true).await
+    run_scenario(application, image, minimum, None, Some(round)).await
 }
 
 async fn run_scenario(
@@ -307,9 +333,9 @@ async fn run_scenario(
     image: RaftImageStorage,
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
-    first_queue_round: bool,
+    first_queue_round: Option<QueueRound>,
 ) -> Result<()> {
-    let run_cron = !first_queue_round;
+    let run_cron = first_queue_round.is_none();
     // Cron is the final service in the full fixture, with its own namespace.
     let services: &[&str] = if run_cron {
         &SERVICES
@@ -337,10 +363,10 @@ async fn run_scenario(
             .no_proxy()
             .timeout(TIMEOUT)
             .build()?;
-        let setup_paths: &[&str] = if first_queue_round {
-            &["/setup/writes", "/setup/deliveries"]
-        } else {
-            &["/setup"]
+        let setup_paths: &[&str] = match first_queue_round {
+            Some(QueueRound::Bindings) => &["/setup/writes", "/setup/deliveries"],
+            Some(QueueRound::Isolated) => &["/setup/deliveries"],
+            None => &["/setup"],
         };
         for path in setup_paths {
             let ready = send(&client, &cluster, leader, reqwest::Method::POST, path).await?;
@@ -350,16 +376,14 @@ async fn run_scenario(
             );
         }
         let follower = (leader + 1) % cluster.urls.len();
-        if !first_queue_round {
-            check_children(&client, &cluster, follower).await?;
+        if let Some(first) = first_queue_round {
+            return round(&client, &cluster, follower, "before", first).await;
         }
-        round(&client, &cluster, follower, "before").await?;
-        if first_queue_round {
-            return Ok(());
-        }
+        check_children(&client, &cluster, follower).await?;
+        round(&client, &cluster, follower, "before", QueueRound::Bindings).await?;
         let successor = cluster.move_leader().await?;
         check_children(&client, &cluster, leader).await?;
-        round(&client, &cluster, leader, "after").await?;
+        round(&client, &cluster, leader, "after", QueueRound::Bindings).await?;
         let retained = send(
             &client,
             &cluster,

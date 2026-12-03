@@ -648,6 +648,15 @@ cron namespaces each have their own RF3 group. One voter reads the completed
 cron history entry and another serves the guest-written value for that exact
 occurrence through native ingress.
 
+`node_shared_queue_isolated_extents_s3` and
+`javascript_shared_queue_isolated_extents_s3` select the Queue round with
+extent images and an S3 minimum. They use the public guest Queue binding and
+verify forwarded delivery through two public SQL reads, terminal broker
+settlement and an empty dead-letter queue. The Node probe passed on the
+`004aacbdc` host with the development object store. The V8 test compiled.
+Independent RustFS runs for both guests and the compound bindings run remain
+due.
+
 `shared_typed_rpc` uses the existing generated Counter clients and provider
 registrations. It checks exact i64 values, replays the business receipt after
 moving provider leadership, verifies a changed delta conflicts with the

@@ -45,6 +45,14 @@ class BindingProbe {
     if (path.startsWith("/cron/")) {
       return json(ctx, { event: (await ctx.kv("CACHE").get(`cron/${key}`)) ?? null });
     }
+    if (path.startsWith("/only-queue/")) {
+      await ctx.queue("JOBS").send({ key });
+      return json(ctx, { queued: key });
+    }
+    if (path.startsWith("/delivery-count/")) {
+      const deliveries = await db.query("SELECT count(*) AS count FROM deliveries WHERE id = ?", [key]);
+      return json(ctx, { delivered: deliveries.results[0].count });
+    }
     if (path.startsWith("/write/")) {
       await db.query("INSERT INTO writes VALUES (?)", [key]);
       await ctx.kv("CACHE").put(key, { value: key });
