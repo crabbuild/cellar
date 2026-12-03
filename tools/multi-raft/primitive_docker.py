@@ -217,6 +217,7 @@ class Docker:
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
         self.operator = None
         self.clock_events = []
+        self.lease_expiry = None
         self.networks = []
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
@@ -654,14 +655,20 @@ for clock do cat "$clock/offset-ms"; done
                 and all(labels.get(key) == value for key, value in owned.items()),
                 "Controlled container is not an owned voter")
         if action == "clock-offset":
-            require(state == "running", f"Slot {slot} is not running")
+            paused_probe = (state == "paused" and self.deployment.get("lease_expiry_probe")
+                            and voter.get("may_be_paused"))
+            require(state == "running" or paused_probe, f"Slot {slot} is not running")
             clock = voter.get("clock_directory")
             require(clock is not None, f"Slot {slot} has no planned clock control")
             offset = clock_offset(offset_ms)
+            require(not paused_probe or offset == -30_000, "Lease expiry probe requires the suspended rewind")
             require(len(self.clock_events) < 256, "Clock action budget exhausted")
+            check_prior = '[ "$old" = 0 ] || exit 1' if paused_probe else ':'
             observed = self.lab.run(f'''set -eu
 cd {shlex.quote(clock)}
-cat offset-ms
+old=$(cat offset-ms)
+{check_prior}
+printf '%s\\n' "$old"
 pending=$(mktemp offset.XXXXXX)
 trap 'rm -f -- "$pending"' EXIT
 printf '%s\n' {offset} > "$pending"
@@ -672,8 +679,15 @@ cat offset-ms
             require(len(observed) == 2 and observed[1] == str(offset), f"Slot {slot} clock offset did not confirm")
             before = clock_offset(int(observed[0]))
             self.record_clock_offset(process, before, offset, time.time_ns())
+            if paused_probe:
+                voter["lease_probe_rewound"] = True
             return {"process": process, "offset_ms": offset}
         require(offset_ms is None, "Only a clock action can set an offset")
+        if action == "wait-lease-expired":
+            require(self.deployment.get("lease_expiry_probe") and self.lease_expiry is None
+                    and voter.get("lease_probe_rewound") and not voter.get("may_be_paused")
+                    and state in ("running", "exited"), "No resumed lease-expiry probe for this voter")
+            return self.wait_lease_expired(slot, process)
         if action == "start":
             require(state in ("created", "exited"), f"Slot {slot} is not stopped")
             if voter.get("role") == "standby" and not voter.get("admitted"):
@@ -715,6 +729,27 @@ cat offset-ms
         self.lab.docker(*arguments, process, timeout=75)
         code = int(self.lab.docker("wait", process, timeout=20))
         require(code == (137 if action == "kill" else 0), f"Slot {slot} exited with {code}")
+        return {"process": process, "exit_code": code}
+
+    def wait_lease_expired(self, slot, process):
+        started = self.lab.docker("inspect", "--format", "{{.State.StartedAt}}", process, timeout=15)
+        require(started and not started.startswith("0001-"), "Lease-expiry subject did not start")
+        code = int(self.lab.docker("wait", process, timeout=30))
+        require(code > 0, f"Expired voter slot {slot} exited successfully")
+        reports = []
+        for line in self.lab.docker("logs", "--since", started, process, timeout=15).splitlines():
+            if not line.lstrip().startswith("{"):
+                continue
+            try:
+                report = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(report, dict) and report.get("event") == "daemon_node_stopped":
+                reports.append(report)
+        expected = {"event": "daemon_node_stopped", "outcome": "fenced", "fence_code": 3,
+                    "reason": "node_lease_expired"}
+        require(reports == [expected], f"Slot {slot} lacks its exact joined node lease-expiry report")
+        self.lease_expiry = {"slot": slot, "process": process, "exit_code": code, "report": expected}
         return {"process": process, "exit_code": code}
 
     def admit_standby(self, voter, record):

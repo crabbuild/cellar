@@ -814,8 +814,16 @@ targets 2,500 ms before the earliest recorded original deadline. If expiry
 recovery arrives too late and would require a step greater than 5,500 ms,
 the test refuses before changing those clocks. The runner keeps the production
 node lease configuration and the original request and enrollment deadlines.
-The readback still has to finish before the captured expiry. A separate
-physical lease-expiry run must demonstrate refusal after authority is lost.
+The readback still has to finish before the captured expiry. The separate
+Docker diagnostic `--probe kv-lease-expiry` uses one KV clock deployment.
+It suspends the KV leader past the unmodified ten-second node lease and
+rewinds its wall clock by thirty seconds before resuming it. A public SDK
+mutation in flight at resume must receive no acknowledgement. The runner
+requires the joined `node_lease_expired` report and the original container's
+pause, resume and exit events. The surviving quorum must keep its logical
+history and serve the original value through SDK, Native HTTP and Axum.
+A second voter checks the original metadata and TTL. The diagnostic emits
+no acceptance marker. Its physical execution remains due.
 
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback

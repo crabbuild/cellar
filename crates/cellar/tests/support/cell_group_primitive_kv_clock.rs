@@ -5,7 +5,7 @@
 
 use super::{call, client_id, listing, observe, outcome, record, value, Command, TEXT};
 use crate::{
-    evidence::{KvTtlReadback, OutcomeKind, Plan, Platform},
+    evidence::{Execution, KvTtlReadback, OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Record, Slot},
     primitive_lab::{observe_clock, shift_clock, shift_voter_clocks, Action, Lab},
     primitive_leader::{select_leader, settled, view},
@@ -426,6 +426,93 @@ pub(super) async fn exercise(
                 "none",
             ));
     }
+    Ok(())
+}
+
+/// Force a node lease to expire while the original KV leader is suspended.
+/// On resume its wall clock is behind the original expiry. The production
+/// host must still fence on its elapsed monotonic deadline.
+pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
+    let Some(execution) = Execution::from_env(case)? else {
+        return super::check_public_coverage();
+    };
+    ensure!(execution.plan().platform == Platform::Docker);
+    let deployment = Deployment::open(&execution, false, false).await?;
+    deployment.enroll_probes(Duration::from_secs(20)).await?;
+    deployment
+        .groups(
+            &["probe", GROUP],
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
+        .await?;
+    let mut lab = Lab::open(execution.plan())?;
+    let owner = &deployment.slots[0];
+    let original = select_leader(&deployment, VOTERS, GROUP, owner.index).await?;
+    let key = ExpiringKey::create(&deployment, owner, Path::Sdk, TEXT).await?;
+    let still_live = observe(&deployment, &deployment.slots[1].public, &key.key).await?;
+    ensure!(still_live == key.state);
+
+    lab.action(Action::Pause, owner.index as u64).await?;
+    // This exceeds the unchanged ten-second production lease. The waiter
+    // runs on the test process's clock, outside the suspended voter.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    lab.action(Action::ClockOffset(-30_000), owner.index as u64)
+        .await?;
+    let command = Command::new(client_id()?, 1)?;
+    let stale_put = json!({"name":"put-text", "key":key.key, "text":"stale writer"});
+    let submitted = command.send(&deployment, &owner.command, &stale_put);
+    tokio::pin!(submitted);
+    tokio::select! {
+        reply = &mut submitted => anyhow::bail!("the suspended voter was not holding the request: {reply:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => (),
+    }
+    let (resumed, response) =
+        tokio::join!(lab.action(Action::Resume, owner.index as u64), submitted);
+    resumed?;
+    match response {
+        Ok((status, reply)) => ensure!(
+            status == 503 && reply["ambiguous"] == false,
+            "the expired voter did not refuse the command: {status} {reply}"
+        ),
+        Err(error) => ensure!(
+            error.downcast_ref::<reqwest::Error>().is_some(),
+            "unexpected error submitting to the expired voter: {error:#}"
+        ),
+    }
+    // This command waits for Docker's exit and the exact joined host outcome.
+    // A disconnected HTTP connection alone cannot satisfy the probe.
+    let fenced = lab
+        .action(Action::WaitLeaseExpired, owner.index as u64)
+        .await?;
+    ensure!(fenced.exit_code.is_some_and(|code| code != 0));
+
+    let survived = settled(&deployment, &[1, 2], GROUP, |_, leader| {
+        leader.term > original.term && leader.history() == original.history()
+    })
+    .await?;
+    let successor = &deployment.slots[survived.member - 1];
+    for path in Path::APPLICATION {
+        let (reply, _) = send(
+            &deployment,
+            successor,
+            path,
+            &Command::new(client_id()?, 1)?,
+            &json!({"name":"get", "key":key.key}),
+        )
+        .await?;
+        ensure!(
+            reply == key.state["value"],
+            "{} observed a stale write: {reply}",
+            path.name()
+        );
+    }
+    let independent = &deployment.slots[if successor.index == 1 { 2 } else { 1 }];
+    ensure!(
+        observe(&deployment, &independent.public, &key.key).await? == key.state,
+        "the original value, metadata or TTL changed on a surviving voter"
+    );
+    eprintln!("KV probe observed physical lease expiry and preserved the original state");
     Ok(())
 }
 

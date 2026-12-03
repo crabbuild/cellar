@@ -25,6 +25,7 @@ pub(super) enum Action {
     Connect,
     Pause,
     Resume,
+    WaitLeaseExpired,
     ClockOffset(i64),
     VoterClockOffset(i64),
 }
@@ -39,6 +40,7 @@ impl Action {
             Self::Connect => ("connect", None),
             Self::Pause => ("pause", None),
             Self::Resume => ("resume", None),
+            Self::WaitLeaseExpired => ("wait-lease-expired", None),
             Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
             Self::VoterClockOffset(offset) => ("clock-offset-voters", Some(offset)),
         }
