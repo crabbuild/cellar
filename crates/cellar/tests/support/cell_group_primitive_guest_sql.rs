@@ -65,17 +65,21 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
     };
     let profile = match run {
         Run::Acceptance => {
-            matches!(config.image.as_str(), "materialized" | "extents")
+            matches!(config.namespace.as_str(), "managed" | "unmanaged")
+                && matches!(config.image.as_str(), "materialized" | "extents")
                 && matches!(config.occupancy, 1 | 2)
         }
-        _ => config.image == "materialized" && config.occupancy == 1,
+        _ => {
+            config.namespace == "unmanaged"
+                && config.image == "materialized"
+                && config.occupancy == 1
+        }
     };
     ensure!(
         context.scenario == "retry"
             && config.backend == "cell-group-raft"
             && config.path == "sdk"
             && config.provider == "none"
-            && config.namespace == "unmanaged"
             && config.minimum == "quorum"
             && profile,
         "unsupported guest SQL probe profile"

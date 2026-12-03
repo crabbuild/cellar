@@ -210,12 +210,14 @@ class GuestSqlChildRetryTests(unittest.TestCase):
                                     guest_sql_child=coverage.guest_sql_child_retry_profile(entry, "retry", config))
         coverage.check_sql_kv_reply_recovery(ledger, observation, {"id": entry}, "retry", config)
 
-    def test_verifies_both_groups_in_each_unmanaged_quorum_profile(self):
-        profiles = itertools.product(("javascript", "python"), ("materialized", "extents"), (1, 2))
-        for feature, image, occupancy in profiles:
+    def test_verifies_both_groups_in_each_quorum_profile(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), (1, 2))
+        for feature, namespace, image, occupancy in profiles:
             entry = f"{feature}-sql-binding"
-            with self.subTest(feature=feature, image=image, occupancy=occupancy):
-                config = {**self.config, "feature": feature, "image": image, "occupancy": occupancy}
+            with self.subTest(feature=feature, namespace=namespace, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "namespace": namespace,
+                          "image": image, "occupancy": occupancy}
                 self.assertTrue(coverage.guest_sql_child_retry_profile(entry, "retry", config))
                 observation = copy.deepcopy(self.observation)
                 observation["configuration"] = config
@@ -232,8 +234,8 @@ class GuestSqlChildRetryTests(unittest.TestCase):
                         self.check(observation, config=config, entry=entry, ledger=ledger)
                     group["cells"] = occupancy
 
-    def test_refuses_profiles_outside_unmanaged_quorum_sdk_retry(self):
-        for change in ({"image": "invalid"}, {"namespace": "managed"}, {"minimum": "s3"},
+    def test_refuses_profiles_outside_quorum_sdk_retry(self):
+        for change in ({"image": "invalid"}, {"namespace": "ordinary"}, {"minimum": "s3"},
                        {"path": "native"}, {"feature": "python"}, {"occupancy": True}, {"occupancy": 3}):
             with self.subTest(change=change):
                 self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "retry", {**self.config, **change}))
@@ -293,12 +295,14 @@ class GuestNamedChildRetryTests(unittest.TestCase):
         coverage.check_guest_named_child_retry({"records": records}, observation,
                                                {"id": self.entry}, "retry", self.config)
 
-    def test_verifies_the_unmanaged_quorum_profiles_for_both_features(self):
-        profiles = itertools.product(("javascript", "python"), ("materialized", "extents"), (1, 2))
-        for feature, image, occupancy in profiles:
+    def test_verifies_the_quorum_profiles_for_both_features(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), (1, 2))
+        for feature, namespace, image, occupancy in profiles:
             entry = f"{feature}-named-cell-bindings"
-            with self.subTest(feature=feature, image=image, occupancy=occupancy):
-                config = {**self.config, "feature": feature, "image": image, "occupancy": occupancy}
+            with self.subTest(feature=feature, namespace=namespace, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "namespace": namespace,
+                          "image": image, "occupancy": occupancy}
                 self.assertTrue(coverage.guest_named_child_retry_profile(entry, "retry", config))
                 observation = copy.deepcopy(self.observation)
                 observation["configuration"] = config
@@ -320,7 +324,7 @@ class GuestNamedChildRetryTests(unittest.TestCase):
 
     def test_keeps_other_named_profiles_outside_the_child_verifier(self):
         profile = {**self.config, "image": "extents", "occupancy": 2}
-        for change in ({"namespace": "managed"}, {"minimum": "s3"}, {"path": "native"},
+        for change in ({"namespace": "ordinary"}, {"minimum": "s3"}, {"path": "native"},
                        {"feature": "python"}, {"occupancy": True}):
             with self.subTest(change=change):
                 self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "retry", {**profile, **change}))

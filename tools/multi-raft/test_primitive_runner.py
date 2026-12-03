@@ -642,9 +642,8 @@ class PlanningTests(unittest.TestCase):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
             plans = runner.plan(self.inventory, [entry], ["retry"])
-            allowed = [plan for plan in plans if plan["deployment"]["namespace"] == "unmanaged"
-                       and plan["deployment"]["minimum"] == "quorum"]
-            self.assertEqual(len(allowed), 4)
+            allowed = [plan for plan in plans if plan["deployment"]["minimum"] == "quorum"]
+            self.assertEqual(len(allowed), 8)
             for plan in plans:
                 with self.subTest(runtime=runtime, plan=plan["name"]):
                     if plan in allowed:
@@ -1426,7 +1425,7 @@ class DockerContractTests(unittest.TestCase):
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
         profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2),
-                           ("guest_storage_retry", "guest_named_binding"))
+                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding"))
         for (runtime, feature), image, minimum, occupancy, probe in profiles:
             with (
                 self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy, probe=probe),
@@ -1435,6 +1434,11 @@ class DockerContractTests(unittest.TestCase):
                 deployment = {"feature": feature, "target": "sql", probe: True,
                               "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
+                if probe == "guest_sql_binding" and minimum == "s3":
+                    with self.assertRaisesRegex(lab.RunnerError, "Invalid Docker voter feature"):
+                        docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
+                                      "managed", deployment, "guest", package_files=package, runtime=runtime)
+                    continue
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)
                 platform.prefix = "10.231.12"

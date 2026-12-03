@@ -605,10 +605,12 @@ def guest_archive_retry_profile(entry, scenario, config):
 def guest_binding_retry_profile(entry, scenario, config):
     image = config.get("image")
     occupancy = config.get("occupancy")
+    namespace = config.get("namespace")
     return (scenario == "retry" and image in ("materialized", "extents") and occupancy in (1, 2)
+            and namespace in ("managed", "unmanaged")
             and same_config(config, {
                 "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
-                "minimum": "quorum", "namespace": "unmanaged", "occupancy": occupancy,
+                "minimum": "quorum", "namespace": namespace, "occupancy": occupancy,
                 "path": "sdk", "provider": "none",
             }))
 

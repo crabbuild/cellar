@@ -9,7 +9,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use reqwest::{Client, RequestBuilder, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -19,18 +19,22 @@ struct Group {
     leader: Option<u64>,
     term: u64,
     ready: bool,
+    process: [u8; 16],
 }
 
 #[derive(Deserialize)]
 struct Topology {
+    slot: usize,
     probe: Group,
     sql: Group,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Owner {
     pub slot: usize,
+    member: u64,
     pub term: u64,
+    process: [u8; 16],
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -77,7 +81,7 @@ impl<'a> Probe<'a> {
     }
 
     async fn topology(&self, slot: usize) -> Result<Topology> {
-        let topology: Topology = self
+        Ok(self
             .client
             .get(self.address(slot, "/topology"))
             .bearer_auth(self.token)
@@ -85,26 +89,22 @@ impl<'a> Probe<'a> {
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        ensure!(
-            topology.probe.member == self.slots[slot].slot + 1
-                && topology.sql.member == topology.probe.member,
-            "child fault topology reported an unexpected member"
-        );
-        Ok(topology)
+            .await?)
     }
 
     pub async fn owners(&self, distinct: bool) -> Result<(Owner, Owner)> {
+        Ok(self.settled_topology(distinct).await?.1)
+    }
+
+    async fn settled_topology(&self, distinct: bool) -> Result<([Topology; 3], (Owner, Owner))> {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let topology =
                     tokio::try_join!(self.topology(0), self.topology(1), self.topology(2))?;
                 let samples = [topology.0, topology.1, topology.2];
-                let source = consistent_owner(samples.each_ref().map(|sample| &sample.probe));
-                let target = consistent_owner(samples.each_ref().map(|sample| &sample.sql));
-                if let (Some(source), Some(target)) = (source, target) {
-                    if !distinct || source.slot != target.slot {
-                        return Ok((source, target));
+                if let Some(owners) = topology_owners(&samples)? {
+                    if !distinct || owners.0.slot != owners.1.slot {
+                        return Ok((samples, owners));
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -139,17 +139,22 @@ impl<'a> Probe<'a> {
     }
 
     pub async fn separate_owners(&self) -> Result<(Owner, Owner)> {
-        let (source, target) = self.owners(false).await?;
+        let (topology, (source, target)) = self.settled_topology(false).await?;
         if source.slot != target.slot {
             return Ok((source, target));
         }
 
         let new_slot = (source.slot + 1) % self.slots.len();
+        let destination = &topology[new_slot].probe;
         let response = self
             .client
             .post(self.address(source.slot, "/transfer"))
             .bearer_auth(self.token)
-            .json(&json!({"target_slot":new_slot,"term":source.term}))
+            .json(&json!({
+                "target_slot": new_slot,
+                "target_member": destination.member,
+                "term": source.term,
+            }))
             .send()
             .await?;
         ensure!(
@@ -158,7 +163,10 @@ impl<'a> Probe<'a> {
         );
         let (next_source, next_target) = self.owners(true).await?;
         ensure!(
-            next_source.slot == new_slot && next_source.term > source.term,
+            next_source.slot == new_slot
+                && next_source.member == destination.member
+                && next_source.process == destination.process
+                && next_source.term > source.term,
             "source transfer did not take effect"
         );
         Ok((next_source, next_target))
@@ -176,8 +184,9 @@ impl<'a> Probe<'a> {
         ensure!(source.slot != target.slot, "the child cut needs two owners");
         let attempt: [u8; 16] = rand::random();
         let mut selection = json!({
-            "attempt":attempt, "source_slot":source.slot, "target_slot":target.slot,
-            "source_term":source.term, "target_term":target.term,
+            "attempt": attempt,
+            "source": source,
+            "target": target,
         });
         if let Some(probe) = probe {
             selection["probe"] = json!(probe);
@@ -238,6 +247,30 @@ impl<'a> Probe<'a> {
     }
 }
 
+fn topology_owners(samples: &[Topology; 3]) -> Result<Option<(Owner, Owner)>> {
+    for (slot, sample) in samples.iter().enumerate() {
+        ensure!(
+            sample.slot == slot
+                && sample.probe.process != [0; 16]
+                && sample.probe.process == sample.sql.process
+                && sample.probe.member != 0
+                && sample.sql.member != 0,
+            "child fault topology reported an invalid local identity"
+        );
+        ensure!(
+            samples[..slot].iter().all(|previous| {
+                previous.probe.process != sample.probe.process
+                    && previous.probe.member != sample.probe.member
+                    && previous.sql.member != sample.sql.member
+            }),
+            "child fault topology repeated a process or group member"
+        );
+    }
+    let source = consistent_owner(samples.each_ref().map(|sample| &sample.probe));
+    let target = consistent_owner(samples.each_ref().map(|sample| &sample.sql));
+    Ok(source.zip(target))
+}
+
 fn consistent_owner(groups: [&Group; 3]) -> Option<Owner> {
     let (slot, owner) = groups
         .iter()
@@ -248,7 +281,9 @@ fn consistent_owner(groups: [&Group; 3]) -> Option<Owner> {
         .all(|group| group.term == owner.term && group.leader == owner.leader)
         .then_some(Owner {
             slot,
+            member: owner.member,
             term: owner.term,
+            process: owner.process,
         })
 }
 
@@ -283,4 +318,86 @@ pub(super) async fn recover(
     eprintln!("guest SQL child reply proof source_slot={} source_term={} target_slot={} target_term={} plan_sha256={} result_sha256={}",
               owners.0.slot, owners.0.term, owners.1.slot, owners.1.term, cut.proof.plan_sha256, cut.proof.result_sha256);
     Ok((cut, groups))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topologies() -> [Topology; 3] {
+        std::array::from_fn(|slot| {
+            let process = [slot as u8 + 1; 16];
+            let source_member = [3, 1, 2][slot];
+            let target_member = [2, 3, 1][slot];
+            Topology {
+                slot,
+                probe: Group {
+                    member: source_member,
+                    leader: Some(2),
+                    term: 4,
+                    ready: source_member == 2,
+                    process,
+                },
+                sql: Group {
+                    member: target_member,
+                    leader: Some(2),
+                    term: 5,
+                    ready: target_member == 2,
+                    process,
+                },
+            }
+        })
+    }
+
+    #[test]
+    fn guest_fault_owners_use_members_per_group() -> Result<()> {
+        let (source, target) = topology_owners(&topologies())?.context("missing owners")?;
+        assert_eq!(
+            source,
+            Owner {
+                slot: 2,
+                member: 2,
+                term: 4,
+                process: [3; 16],
+            }
+        );
+        assert_eq!(
+            target,
+            Owner {
+                slot: 0,
+                member: 2,
+                term: 5,
+                process: [1; 16],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_fault_owners_refuse_unbound_or_duplicate_identities() {
+        let mut samples = topologies();
+        samples[0].slot = 1;
+        assert!(topology_owners(&samples).is_err());
+
+        let mut samples = topologies();
+        samples[1].sql.process = [9; 16];
+        assert!(topology_owners(&samples).is_err());
+
+        let mut samples = topologies();
+        samples[2].probe.process = samples[1].probe.process;
+        samples[2].sql.process = samples[1].sql.process;
+        assert!(topology_owners(&samples).is_err());
+
+        let mut samples = topologies();
+        samples[1].probe.member = samples[0].probe.member;
+        assert!(topology_owners(&samples).is_err());
+    }
+
+    #[test]
+    fn guest_fault_owners_wait_for_one_agreed_term() -> Result<()> {
+        let mut samples = topologies();
+        samples[1].probe.term += 1;
+        assert!(topology_owners(&samples)?.is_none());
+        Ok(())
+    }
 }

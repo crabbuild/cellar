@@ -260,9 +260,10 @@ def require_guest_sql_retry_profile(execution, runtime, *, diagnostic=False):
             and deployment["feature"] == feature and len(cells) == 1
             and coverage.guest_sql_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
             and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED})
-            and (not diagnostic or (deployment["image"] == "materialized" and deployment["occupancy"] == 1)),
+            and (not diagnostic or (deployment["namespace"] == "unmanaged"
+                                    and deployment["image"] == "materialized" and deployment["occupancy"] == 1)),
             f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell"
-            if diagnostic else f"The {runtime} SQL retry driver needs an unmanaged Quorum SDK SQL-binding retry cell")
+            if diagnostic else f"The {runtime} SQL retry driver needs a managed or unmanaged Quorum SDK SQL-binding retry cell")
 
 
 def guest_sql_probe(execution, runtime, *, child_reply=False):
@@ -298,7 +299,7 @@ def guest_named_retry(execution, runtime):
             and deployment["feature"] == GUEST_FEATURES[runtime] and len(cells) == 1
             and coverage.guest_named_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
             and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED}),
-            f"The {runtime} named retry driver needs an unmanaged Quorum SDK named-cell retry cell")
+            f"The {runtime} named retry driver needs a managed or unmanaged Quorum SDK named-cell retry cell")
     return {**execution, "guest_named_retry": runtime}
 
 

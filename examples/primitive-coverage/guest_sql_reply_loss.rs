@@ -9,7 +9,8 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{
     application::consensus::command_request_digest,
     sdk::consensus::{
-        CellGroupObservation, CellId, LeadershipTransfer, MemberId, NodeIdentity, RaftCells,
+        CellGroupObservation, CellId, GroupHistory, LeadershipTransfer, MemberId, NodeIdentity,
+        ProcessGeneration, RaftCells,
     },
     sql_reply_loss_probe::{self, Arm},
 };
@@ -23,6 +24,7 @@ pub(super) struct Fault {
 
 #[derive(Serialize)]
 pub(super) struct Topology {
+    slot: usize,
     probe: Group,
     sql: Group,
 }
@@ -30,6 +32,7 @@ pub(super) struct Topology {
 #[derive(Serialize)]
 struct Group {
     member: u64,
+    process: [u8; 16],
     leader: Option<u64>,
     term: u64,
     ready: bool,
@@ -39,6 +42,7 @@ impl From<CellGroupObservation> for Group {
     fn from(observation: CellGroupObservation) -> Self {
         Self {
             member: observation.replica.member.get(),
+            process: observation.replica.process.bytes(),
             leader: observation.status.leader,
             term: observation.status.term.get(),
             ready: observation.status.ready,
@@ -50,6 +54,7 @@ impl From<CellGroupObservation> for Group {
 #[serde(deny_unknown_fields)]
 pub(super) struct Transfer {
     target_slot: usize,
+    target_member: u64,
     term: u64,
 }
 
@@ -91,10 +96,17 @@ pub(super) struct Selection {
     #[serde(default)]
     pub(super) probe: Probe,
     attempt: [u8; 16],
-    source_slot: usize,
-    target_slot: usize,
-    source_term: u64,
-    target_term: u64,
+    source: SelectedOwner,
+    target: SelectedOwner,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedOwner {
+    slot: usize,
+    member: u64,
+    term: u64,
+    process: [u8; 16],
 }
 
 #[derive(Clone, Serialize)]
@@ -117,26 +129,101 @@ pub(super) struct Evidence {
 }
 
 pub(super) fn supported(config: &Config) -> bool {
-    config.mode == Mode::Unmanaged
-        && config.target == Target::Sql
+    config.target == Target::Sql
         && matches!(config.image.as_str(), "materialized" | "extents")
         && config.minimum == "quorum"
         && config.voters.len() == INITIAL_VOTERS
-        && config.admin.is_none()
+        && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0)
 }
 
-fn member(slot: usize) -> Result<MemberId> {
+fn selected_member(mode: Mode, slot: usize, member: u64) -> Result<MemberId> {
     ensure!(slot < INITIAL_VOTERS, "invalid guest probe voter slot");
-    Ok(MemberId::new(slot as u64 + 1)?)
+    ensure!(
+        mode == Mode::Managed || member == slot as u64 + 1,
+        "unmanaged fault member does not match its configured voter slot"
+    );
+    Ok(MemberId::new(member)?)
 }
 
-fn node(config: &Config, slot: usize) -> Result<NodeIdentity> {
+fn configured_node(config: &Config, slot: usize) -> Result<NodeIdentity> {
+    ensure!(slot < config.voters.len(), "invalid guest probe voter slot");
     let peer = config.peer(slot)?;
     Ok(NodeIdentity {
         node: peer.node,
         disk: peer.disk,
         process: peer.process,
     })
+}
+
+fn verify_local_member(
+    config: &Config,
+    service: &RaftCells,
+    member: MemberId,
+    identity: NodeIdentity,
+) -> Result<()> {
+    let configured = configured_node(config, config.slot)?;
+    let local = service.identity();
+    ensure!(
+        local.node == configured.node
+            && local.disk == configured.disk
+            && (config.mode == Mode::Managed || local.process == configured.process)
+            && identity == local,
+        "unexpected guest fault observer identity"
+    );
+    selected_member(config.mode, config.slot, member.get())?;
+    Ok(())
+}
+
+async fn remote_voter(
+    config: &Config,
+    service: &RaftCells,
+    slot: usize,
+    member: MemberId,
+    history: GroupHistory,
+) -> Result<NodeIdentity> {
+    let configured = configured_node(config, slot)?;
+    if config.mode == Mode::Unmanaged {
+        return Ok(configured);
+    }
+    // Managed boot chooses its process, and the fleet can permute the initial
+    // member IDs. Check the selected remote voter over authenticated transport.
+    let observed = service
+        .inspect_peer_physical_inventory(configured.node, 1, TIMEOUT)
+        .await?;
+    let actual = observed.view.node.identity;
+    let physical = observed
+        .inventory
+        .as_ref()
+        .and_then(|inventory| inventory.group_history(&history))
+        .context("managed guest fault voter has no physical group")?;
+    ensure!(
+        actual.node == configured.node
+            && actual.disk == configured.disk
+            && physical.member() == member
+            && physical.in_configuration()
+            && !physical.source_retirement_applied(),
+        "managed guest fault voter does not match the selected slot and member"
+    );
+    Ok(actual)
+}
+
+async fn selected_node(
+    config: &Config,
+    service: &RaftCells,
+    owner: &SelectedOwner,
+    member: MemberId,
+    history: GroupHistory,
+) -> Result<NodeIdentity> {
+    let node = if owner.slot == config.slot {
+        service.identity()
+    } else {
+        remote_voter(config, service, owner.slot, member, history).await?
+    };
+    ensure!(
+        node.process == ProcessGeneration::new(owner.process)?,
+        "guest fault voter process changed after topology observation"
+    );
+    Ok(node)
 }
 
 async fn observation(
@@ -147,11 +234,15 @@ async fn observation(
     let history = namespace.group()?;
     let observation = service.group(history)?.observe(TIMEOUT).await?;
     ensure!(
-        observation.replica.scope == history
-            && observation.replica.member == member(config.slot)?
-            && observation.replica.node_identity() == node(config, config.slot)?,
-        "unexpected guest fault observer identity"
+        observation.replica.scope == history,
+        "unexpected guest fault group history"
     );
+    verify_local_member(
+        config,
+        service,
+        observation.replica.member,
+        observation.replica.node_identity(),
+    )?;
     Ok(observation)
 }
 
@@ -161,6 +252,7 @@ pub(super) async fn topology(config: &Config, service: &RaftCells) -> Result<Top
         observation(config, service, Namespace::Sql),
     )?;
     Ok(Topology {
+        slot: config.slot,
         probe: probe.into(),
         sql: sql.into(),
     })
@@ -173,30 +265,43 @@ impl Fault {
         service: &RaftCells,
         request: Transfer,
     ) -> Result<()> {
-        let target = member(request.target_slot)?;
+        let target = selected_member(config.mode, request.target_slot, request.target_member)?;
         ensure!(request.target_slot != config.slot && request.term != 0);
         ensure!(
             self.armed.lock().unwrap().is_empty(),
             "guest fault already armed"
         );
-        let probe = observation(config, service, Namespace::Probe).await?;
+        let history = Namespace::Probe.group()?;
+        let probe = service.group(history)?;
+        let membership = async { Ok::<_, anyhow::Error>(probe.quorum_membership(TIMEOUT).await?) };
+        let (proof, _) = tokio::try_join!(
+            membership,
+            remote_voter(config, service, request.target_slot, target, history)
+        )?;
+        let replica = proof.replica();
         ensure!(
-            probe.status.ready
-                && probe.status.leader == Some(probe.replica.member.get())
-                && probe.status.term.get() == request.term,
-            "guest fault source leader changed before transfer"
+            replica.scope == history,
+            "unexpected guest fault group history"
         );
-        Ok(service
-            .group(probe.replica.scope)?
-            .transfer_leadership(
-                LeadershipTransfer {
-                    target,
-                    expected_term: probe.status.term,
-                    expected_revision: probe.membership_revision,
-                },
-                TIMEOUT,
-            )
-            .await?)
+        verify_local_member(config, service, replica.member, replica.node_identity())?;
+        let status = proof.status();
+        let configuration = proof.configuration();
+        ensure!(
+            status.ready
+                && status.leader == Some(replica.member.get())
+                && status.term.get() == request.term
+                && target != replica.member
+                && configuration.get_voters().contains(&target.get())
+                && configuration.get_voters_outgoing().is_empty(),
+            "guest fault source term or transfer target changed before transfer"
+        );
+        let request = LeadershipTransfer {
+            target,
+            expected_term: status.term,
+            expected_revision: proof.membership().revision(),
+        };
+        drop(proof);
+        Ok(probe.transfer_leadership(request, TIMEOUT).await?)
     }
 
     pub(super) async fn arm(
@@ -206,13 +311,15 @@ impl Fault {
         cells: Cells<'_>,
         selection: Selection,
     ) -> Result<Armed> {
-        let source_member = member(selection.source_slot)?;
-        let target_member = member(selection.target_slot)?;
-        let on_source = config.slot == selection.source_slot;
+        let source_member =
+            selected_member(config.mode, selection.source.slot, selection.source.member)?;
+        let target_member =
+            selected_member(config.mode, selection.target.slot, selection.target.member)?;
+        let on_source = config.slot == selection.source.slot;
         ensure!(
             selection.attempt != [0; 16]
-                && selection.source_slot != selection.target_slot
-                && (on_source || config.slot == selection.target_slot),
+                && selection.source.slot != selection.target.slot
+                && (on_source || config.slot == selection.target.slot),
             "guest fault must select distinct owner voters"
         );
         let target_history = async {
@@ -221,30 +328,46 @@ impl Fault {
                 None => sql::target_history(service).await,
             }
         };
-        let (probe, target, source_history, target_history) = tokio::try_join!(
+        let (probe, target, source_history, target_history, source_node, target_node) = tokio::try_join!(
             observation(config, service, Namespace::Probe),
             observation(config, service, Namespace::Sql),
             guest_binding_receipt::source_history(service, cells.source.clone()),
             target_history,
+            selected_node(
+                config,
+                service,
+                &selection.source,
+                source_member,
+                Namespace::Probe.group()?
+            ),
+            selected_node(
+                config,
+                service,
+                &selection.target,
+                target_member,
+                Namespace::Sql.group()?
+            ),
         )?;
+        let (local, local_member, local_node) = if on_source {
+            (&probe, source_member, source_node)
+        } else {
+            (&target, target_member, target_node)
+        };
         ensure!(
             probe.status.leader == Some(source_member.get())
-                && probe.status.term.get() == selection.source_term
+                && probe.status.term.get() == selection.source.term
                 && target.status.leader == Some(target_member.get())
-                && target.status.term.get() == selection.target_term
-                && if on_source {
-                    probe.status.ready
-                } else {
-                    target.status.ready
-                },
-            "guest fault owner term changed before arm"
+                && target.status.term.get() == selection.target.term
+                && local.status.ready
+                && local.replica.member == local_member
+                && local.replica.node_identity() == local_node,
+            "guest fault owner identity or term changed before arm"
         );
-        let destination = node(config, selection.target_slot)?;
         let mut target_replica = target.replica;
         target_replica.member = target_member;
-        target_replica.node = destination.node;
-        target_replica.disk = destination.disk;
-        target_replica.process = destination.process;
+        target_replica.node = target_node.node;
+        target_replica.disk = target_node.disk;
+        target_replica.process = target_node.process;
         let source_history = source_history.context("guest fault source is absent")?;
         let probe = selection.probe;
         let (command, input) = match probe {
@@ -259,7 +382,7 @@ impl Fault {
         };
         let plan = Arm {
             command,
-            source: node(config, selection.source_slot)?,
+            source: source_node,
             target: target_replica,
             history: target_history,
             input_digest: command_request_digest(&input),

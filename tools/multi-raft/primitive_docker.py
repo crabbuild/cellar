@@ -210,9 +210,11 @@ class Docker:
         self.runtime = runtime
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
         self.guest_binding_probe = any(deployment.get(profile) for profile in GUEST_BINDING_ENV)
+        minimum = deployment.get("minimum")
         managed_retry = (mode == "managed"
-                         and (deployment.get("guest_storage_retry") or deployment.get("guest_named_binding"))
-                         and deployment.get("target") == "sql" and deployment.get("minimum") in {"quorum", "s3"}
+                         and (deployment.get("guest_storage_retry") or deployment.get("guest_named_binding")
+                              or (deployment.get("guest_sql_binding") and minimum == "quorum"))
+                         and deployment.get("target") == "sql" and minimum in {"quorum", "s3"}
                          and deployment.get("image") in {"materialized", "extents"}
                          and deployment.get("occupancy") in {1, 2})
         require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]

@@ -132,17 +132,18 @@ impl Voter {
         );
         if sql_binding || alarm {
             ensure!(
-                config.mode == Mode::Unmanaged
-                    && config.target == Target::Sql
+                config.target == Target::Sql
                     && config.voters.len() == INITIAL_VOTERS
                     && config.durability()? == Durability::Quorum
-                    && config.admin.is_none(),
-                "the guest SQL and alarm diagnostics require unmanaged Quorum RF3 SQL placement"
+                    && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0),
+                "the guest SQL and alarm diagnostics require Quorum RF3 SQL placement"
             );
         }
         ensure!(
-            !alarm || config.image_storage()? == RaftImageStorage::Materialized,
-            "the guest alarm diagnostic requires materialized images"
+            !alarm
+                || (config.mode == Mode::Unmanaged
+                    && config.image_storage()? == RaftImageStorage::Materialized),
+            "the guest alarm diagnostic requires unmanaged materialized images"
         );
         if config.mode == Mode::Managed {
             ensure!(

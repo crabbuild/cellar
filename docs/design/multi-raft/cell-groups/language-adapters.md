@@ -715,8 +715,9 @@ Select `--guest-named-retry Node`, `V8` or `CPython` with
 `javascript-named-cell-bindings-retry-`. For CPython use
 `python-named-cell-bindings-retry-`. Append `umq1`, `umq2`, `ueq1` or `ueq2`
 for the materialized and extent-backed unmanaged Quorum profiles with one
-or two cells per group. Repeat `--only` to run selected profiles serially
-with one staged package. Build the pinned runtime image with
+or two cells per group. The managed equivalents are `mmq1`, `mmq2`,
+`meq1` and `meq2`. Repeat `--only` to run selected profiles serially with
+one staged package. Build the pinned runtime image with
 `QUALIFICATION_SQL_REPLY_LOSS=1`, the same compile gate as the SQL child
 probe. Both features exercise the public named Fetch SDK.
 
@@ -731,12 +732,15 @@ one loss and recovery per symbol, three distinct voter roles, the same
 source lane and terms across both calls, and the final peer state.
 The two-cell driver verifies distinct public writes in the additional source
 and peer cells after both cuts. It checks the original groups and occupancy on
-all three voters before and after the cuts. Node passed both cuts at the
+all three voters before and after the cuts. Managed runs use the live member
+and process generation observed for each group's leader. The arm binds those
+identities to the same command and result on both participating voters.
+Node passed both cuts at the
 one-cell materialized profile on Docker and RustFS at `a3f603f2b`.
 The 19.9-second attempt joined all three voters with exit zero. The
 source-pinned independent verifier checked two ledger records, two groups
 and four fault events for that JavaScript inventory cell. CPython and the
-additional image and occupancy combinations remain due.
+additional namespace, image and occupancy combinations remain due.
 
 #### Exact guest SQL retry
 
@@ -745,7 +749,8 @@ The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
 `javascript-sql-binding-retry-` for Node or V8 and
 `python-sql-binding-retry-` for CPython. Append `umq1`, `umq2`, `ueq1` or
 `ueq2` for the materialized and extent-backed unmanaged Quorum profiles
-with one or two cells per group. Repeat `--only` to run selected profiles
+with one or two cells per group. Use `mmq1`, `mmq2`, `meq1` or `meq2`
+for the managed equivalents. Repeat `--only` to run selected profiles
 serially with one staged runtime package. Build the pinned qualification
 image with `QUALIFICATION_SQL_REPLY_LOSS=1`.
 

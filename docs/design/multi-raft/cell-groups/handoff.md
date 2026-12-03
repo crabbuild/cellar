@@ -36,14 +36,14 @@ in their existing plans. Keep the closeout changes together in
    child-reply-loss cut on independent Docker voters and RustFS at
    `df736fd19`. Each run verified one ledger record across two groups at
    one-cell materialized Quorum. The driver now includes both image forms
-   and occupancies at unmanaged Quorum. CPython and the added profiles
+   and occupancies at managed and unmanaged Quorum. CPython and the added profiles
    need physical runs. The case 9 driver now stages the
    separate exact buffered and finite-stream named Fetch cuts on four
-   unmanaged Quorum deployments per feature. At `a3f603f2b`, Node passed
+   deployments per feature in each Quorum namespace mode. At `a3f603f2b`, Node passed
    both cuts on independent Docker voters and RustFS at materialized
    Quorum with one cell per group. The CPython and additional profile runs
    are still due. A Node run of the two-cell extent profiles for both
-   drivers is queued at `800199586`. The hosted CPython admission test
+   drivers is queued in both namespace modes. The hosted CPython admission test
    passed typed overload, cancellation and fresh admission in the original
    term. Track the remaining runtime scenarios in the 1,184-cell inventory.
 

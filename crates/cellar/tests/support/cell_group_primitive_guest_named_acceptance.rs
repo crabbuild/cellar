@@ -80,7 +80,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             && config.backend == "cell-group-raft"
             && config.path == "sdk"
             && config.provider == "none"
-            && config.namespace == "unmanaged"
+            && matches!(config.namespace.as_str(), "managed" | "unmanaged")
             && matches!(config.image.as_str(), "materialized" | "extents")
             && config.minimum == "quorum"
             && matches!(config.occupancy, 1 | 2),
