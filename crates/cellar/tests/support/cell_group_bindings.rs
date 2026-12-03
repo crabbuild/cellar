@@ -372,6 +372,8 @@ pub(super) async fn start_with_recovery_observer(
     if let Some(capacity) = capacity {
         fixture.max_retained_receipts = Some(capacity.retained_receipts);
         fixture.max_client_identities = capacity.clients;
+        // The parent and child retain both namespace slots at the source proof.
+        fixture.dispatch_invocations = Some(2);
     }
     Box::pin(ManagedCluster::start_with_applications(
         fixture,

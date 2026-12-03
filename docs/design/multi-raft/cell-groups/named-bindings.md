@@ -325,11 +325,16 @@ keeps its target history, input and minimum durability. It stops retrying at the
 parent's original deadline, on fence loss or on abort. An earlier ambiguous
 attempt keeps the outcome ambiguous until the original receipt proves it.
 
-The child's fresh source proof can run on a node where the parent and child
-already hold ordinary controller slots. Authenticated binding source reads
-use their own controller bank, bounded by the same configured item and byte
-ceilings as ordinary calls. Each proof retains its original deadline and
-still passes namespace, quorum and SQL admission.
+The child's fresh source proof can run while the parent and child hold the
+ordinary controller and namespace invocation slots. Authenticated binding
+source reads have separate controller and namespace dispatcher banks.
+Binding-maintenance classes also reserve independent namespace capacity for
+target routing. A target route can hold its reservation while asking for a
+source proof or waiting for a local system command. The namespace registration
+charges both banks. Each fits one maximum-size request, uses the configured
+invocation item limit, and otherwise caps bytes at the ordinary retention
+limit. Routing and physical execution retain the original deadlines and still
+require quorum and SQL admission.
 Initializer and application failures retain their existing settlement rules.
 See [unfinished invocations](unfinished-invocations.md#dependent-call-retry-by-identity).
 

@@ -55,6 +55,7 @@ pub struct Fixture {
     pub cell_limits: cellar::application::limits::CellLimits,
     pub sql_workers: usize,
     pub ordinary_admission: Option<(usize, usize)>,
+    pub dispatch_invocations: Option<usize>,
     pub max_pending_transactions: usize,
     pub max_client_identities: usize,
     pub max_retained_receipts: Option<usize>,
@@ -248,6 +249,7 @@ impl Fixture {
             cell_limits: Default::default(),
             sql_workers: 2,
             ordinary_admission: None,
+            dispatch_invocations: None,
             max_pending_transactions: 32,
             max_client_identities: 1024,
             max_retained_receipts: None,
@@ -444,6 +446,9 @@ impl Fixture {
         }
         shared.sql.workers = self.sql_workers;
         shared.dispatch.max_input_bytes = self.max_input_bytes;
+        if let Some(items) = self.dispatch_invocations {
+            shared.dispatch.max_invocations = items;
+        }
         if self.small_segments {
             shared.controller.checkpoints = Some(CellGroupCheckpointPolicy {
                 interval_entries: 1,
