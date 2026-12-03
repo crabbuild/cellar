@@ -854,9 +854,15 @@ and repeat both RustFS startup paths within their original deadlines.
    expired while another batch was in flight remains available for sweeping.
    The source includes its retention deadline when scheduling maintenance,
    even while a later retry is held by an earlier claim.
-   At `576c567c7`, the managed extent/S3 Queue clock profile passed on SDK,
-   Native HTTP and Axum. The attempt manifest has SHA-256
-   `603984762904701bc308d995eb8e420e6cd050fa123e969c128f124db0c069ca`.
+   At `576c567c7`, the managed extent/S3 and materialized/Quorum Queue clock
+   profiles passed on SDK, Native HTTP and Axum. Their attempt manifests have
+   SHA-256 `603984762904701bc308d995eb8e420e6cd050fa123e969c128f124db0c069ca`
+   and `f6773102c3eba677b4a026982ba8a0df5da3388161bc98f846263827407d9509`.
+   The managed extent/S3 retry profile passed with 92 ledger records and
+   three groups across the same paths. It includes the SDK callback-owner
+   kill, lease expiry and recovery of the original batch members. Its
+   attempt manifest has SHA-256
+   `cd78f17921f8c6499a13cb2669cb8ad52c470aa270674796542683cd235edfd7`.
    The in-memory `547c47c83` public redrive test reached the operator but
    returned HTTP 503 after `UnsupportedCapability` during target dispatch.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
@@ -1027,7 +1033,12 @@ and repeat both RustFS startup paths within their original deadlines.
    On `547c47c83`, the materialized event test encountered
    `Transport(Authentication)` while polling status after the handoff.
    The materialized sleep test observed the original voter's clock sample
-   where it expected the successor's. Both tests need a current-source run.
+   where it expected the successor's. The retained images show that the event
+   and alarm claim could advance the version before the successor ran the
+   handler. The sleep fixture now observes the rewound successor's sample
+   and the following committed waiting state. It checks that the eventual
+   autonomous wake uses the original deadline. Both tests need a
+   current-source run.
    The step-result receiver now rechecks continuation authority before
    resuming the handler. Restart, termination or pause can win while an
    older step is running or its proof yields the writer. Compensation

@@ -77,6 +77,9 @@ pub(super) async fn workflow(
     steps.sleep_until("wake", deadline as f64).await?;
     steps
         .run("after-wake", move |_| async move {
+            signals
+                .absolute_sleep_woke_ms
+                .store(cellar::asyncrt::wall_ms(), Ordering::SeqCst);
             signals.first.fetch_add(1, Ordering::SeqCst);
             StructuredValue::from_json(json!(deadline))
         })
@@ -191,28 +194,35 @@ pub(super) async fn exercise(
     // Sending an unrelated event makes the new leader replay the pending sleep
     // before its due time. The retained alarm must still use the original cut.
     clock.rewind_to(successor, deadline - HORIZON_MS - 2_000)?;
+    let rewound = clock.now(successor);
     call_at(cluster, successor, "event", INSTANCE).await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
-            let current = instance_version(cluster, group, INSTANCE, 191).await?;
-            ensure!(current.history == before_wake.history);
-            // The event and the alarm that restores the wake each mutate the cell.
-            if current.sequence.get() >= before_wake.sequence.get() + 2 {
-                return Ok::<_, anyhow::Error>(());
+            let sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+            if sample >= rewound
+                && sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == successor as i64
+                && deadline - sample > HORIZON_MS
+            {
+                // The runner commits Running before entering the handler. A
+                // public Waiting read after this sample observes the replayed
+                // wait, even if the alarm claim alone advanced the version.
+                let status = call_at(cluster, successor, "status", INSTANCE).await?;
+                if status["state"] == "waiting" {
+                    let current = instance_version(cluster, group, INSTANCE, 191).await?;
+                    ensure!(current.history == before_wake.history);
+                    ensure!(current.sequence.get() >= before_wake.sequence.get() + 2);
+                    return Ok::<_, anyhow::Error>(());
+                }
+                ensure!(status["state"] == "running", "replayed Workflow: {status}");
             }
             cellar::asyncrt::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .context("commit the successor's replay of the pending sleep")??;
-    let replay_sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
-    ensure!(replay_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == successor as i64);
-    ensure!(
-        deadline - replay_sample > HORIZON_MS,
-        "replay did not observe the rewind beyond the new sleep horizon"
-    );
-    let status = call_at(cluster, successor, "status", INSTANCE).await?;
-    ensure!(status["state"] == "waiting", "replayed Workflow: {status}");
+    .with_context(|| {
+        let sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+        format!("commit the successor's replay of the pending sleep at {deadline}, last clock sample {sample}")
+    })??;
     ensure!(signals.first.load(Ordering::SeqCst) == 0);
 
     clock.restore();
@@ -223,6 +233,11 @@ pub(super) async fn exercise(
     })
     .await
     .context("rediscover the original sleep without client traffic")?;
+    let woke_at = signals.absolute_sleep_woke_ms.load(Ordering::SeqCst);
+    ensure!(
+        woke_at >= deadline,
+        "Workflow woke at {woke_at} before {deadline}"
+    );
     state(cluster, INSTANCE, "complete").await?;
     ensure!(signals.first.load(Ordering::SeqCst) == 1);
     Ok(())
