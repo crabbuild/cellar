@@ -12,13 +12,16 @@ use serde::{Deserialize, Serialize};
 #[path = "raft_bindings_tests.rs"]
 mod tests;
 
+/// The binding schema and the committed effect projection validate the same phases.
+pub(crate) const MAX_INTENT_PHASE: u8 = 7;
+
 pub(crate) fn install(connection: &Connection) -> Result<()> {
     as_framework_sql(|| {
-        connection.execute_batch(
+        connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
           parent_client BLOB NOT NULL,parent_sequence BLOB NOT NULL,ordinal BLOB NOT NULL,
           format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
-          phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 7),selected BLOB,result_digest BLOB,
+          phase INTEGER NOT NULL CHECK(typeof(phase)='integer' AND phase BETWEEN 0 AND {MAX_INTENT_PHASE}),selected BLOB,result_digest BLOB,
           next_at INTEGER NOT NULL CHECK(next_at>=0),
           recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,
           CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
@@ -36,7 +39,7 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
           epoch BLOB NOT NULL,lane INTEGER NOT NULL,cluster BLOB NOT NULL,namespace BLOB NOT NULL,
           cell TEXT NOT NULL,incarnation BLOB NOT NULL,sequence BLOB NOT NULL,
           PRIMARY KEY(epoch,lane,cluster,namespace,cell,incarnation)) WITHOUT ROWID;",
-    )
+    ))
     })?;
     Ok(())
 }
