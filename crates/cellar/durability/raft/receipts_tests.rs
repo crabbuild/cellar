@@ -1364,28 +1364,70 @@ fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() 
 #[test]
 fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 512)?;
     install(&connection)?;
+    connection.execute_batch("CREATE TABLE pressure(payload BLOB)")?;
     connection.execute_batch("BEGIN")?;
-    let limits = ExecutionLimits::default();
+    let full_limits = ExecutionLimits {
+        max_retained_receipts: 3,
+        max_client_identities: 2,
+        ..Default::default()
+    };
     let target = binding(1);
     let claim = [81; 32];
     let replacement = [82; 32];
-    let maintenance = request(1, 2000).id.client;
+    let original_receipt = request(1, 2000);
+    let maintenance = original_receipt.id.client;
     assert!(reserve_binding_sequence(
         &connection,
         &target,
         claim,
         RESERVATION_DUE,
         maintenance,
-        &limits
+        &full_limits,
     )?);
-    record(&connection, &request(1, 2000), vec![1])?;
+    record(&connection, &original_receipt, vec![1])?;
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(
+        occupied_slots(&connection)?,
+        full_limits.max_retained_receipts
+    );
+    assert_eq!(
+        client_count(&connection)?,
+        full_limits.max_client_identities
+    );
+    let pages: u32 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let previous_cap: u32 =
+        connection.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    assert_eq!(
+        connection
+            .execute("INSERT INTO pressure VALUES(zeroblob(1 << 20))", [])
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert!(observe_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        &full_limits,
+        2
+    )?);
+    let mut conflicting = target.clone();
+    conflicting.request_digest = [99; 32];
+    assert!(matches!(
+        observe_binding_reservation(&connection, &conflicting, claim, &full_limits, 2),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+
+    connection.execute_batch("BEGIN")?;
     assert!(settle_binding_reservation(
         &connection,
         &target,
         claim,
         BindingReservationDecision::AbortedBeforeArm,
-        &limits,
+        &full_limits,
         1000,
     )?);
     assert!(!settle_binding_reservation(
@@ -1393,7 +1435,7 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
         &target,
         claim,
         BindingReservationDecision::AbortedBeforeArm,
-        &limits,
+        &full_limits,
         1000,
     )?);
     assert_eq!(client(&connection, target.id.client)?, None);
@@ -1403,7 +1445,7 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
             &target,
             claim,
             BindingReservationDecision::AbortedBeforeArm,
-            &limits,
+            &full_limits,
             2
         )?,
         Some(BindingSettlementOutcome::AbortedBeforeArm)
@@ -1413,11 +1455,28 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
         &target,
         claim,
         BindingReservationDecision::Armed,
-        &limits,
+        &full_limits,
         2
     )
     .is_err());
     assert_eq!(occupied_slots(&connection)?, 1);
+    assert_eq!(client_count(&connection)?, 1);
+    assert!(lookup_identity(&connection, &target, &full_limits)?.is_none());
+    assert_eq!(
+        lookup_identity(&connection, &original_receipt, &full_limits)?
+            .unwrap()
+            .result,
+        vec![1]
+    );
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(
+        connection.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))?,
+        pages
+    );
+
+    connection.pragma_update(None, "max_page_count", previous_cap)?;
+    connection.execute_batch("BEGIN")?;
+    let limits = ExecutionLimits::default();
     assert!(reserve_binding_sequence(
         &connection,
         &target,

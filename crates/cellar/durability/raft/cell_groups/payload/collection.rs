@@ -93,7 +93,7 @@ impl CellGroupPayloadStore {
 
     /// A confirmed pin in the scan requires the exact payload unless a newer
     /// observation proves the allocation was retired before the read.
-    async fn verify_collection_pin(
+    pub(super) async fn verify_collection_pin(
         &self,
         reference: &CellGroupPayloadReference,
         deadline: u64,

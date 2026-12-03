@@ -27,9 +27,10 @@ in their existing plans. Keep the closeout changes together in
    Quorum and extent-backed S3, with the original deadlines. Retain the
    existing generation, term transfer, invocation relay, provider restart
    and outbound observations. Keep volume recovery at its design milestone.
-3. **Guest adapters.** The Node SDK passed the exact SQL child-reply-loss
-   cut on independent Docker voters and RustFS at `df736fd19`. Run the
-   bundled V8 and CPython variants. The case 9 driver now stages the
+3. **Guest adapters.** Node and bundled V8 passed the exact SQL
+   child-reply-loss cut on independent Docker voters and RustFS at
+   `df736fd19`. Each run verified one ledger record across two groups.
+   The CPython variant is still due. The case 9 driver now stages the
    separate exact buffered and finite-stream named Fetch cuts on two inventory
    rows. Run those cuts with independent Docker voters and RustFS. Reuse the
    existing runtime lifecycle evidence and track the remaining scenarios in

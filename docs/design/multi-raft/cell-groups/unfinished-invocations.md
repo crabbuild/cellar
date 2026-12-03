@@ -542,6 +542,10 @@ Authenticated pre-arm abort proves a vacant sequence without a write.
 Armed retirement refuses vacancy and keeps the original identity unresolved.
 A focused test exercises both outcomes at concurrent receipt, client and
 byte ceilings.
+The pre-arm abort test also exercises a committed tentative reservation at
+those limits. It reads back the exact reservation, refuses changed input,
+and releases the tentative row and unused client while preserving the original
+maintenance receipt and image size. The independent lost-reply cut remains due.
 The separate dirty-page capture limit still needs coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
