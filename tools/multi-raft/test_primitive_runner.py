@@ -210,10 +210,12 @@ class NodeStorageTests(unittest.TestCase):
         slots = [{"slot": slot, "process": processes[slot]["id"], "endpoints": {"public": url}}
                  for slot, url in enumerate(urls)]
         platform.deploy.return_value = (processes, slots, {})
-        plan = next(execution for execution in runner.plan(runner.load_inventory(), [coverage.NODE_STORAGE_ENTRY], ["retry"])
-                    if execution["name"].endswith("-umq1"))
+        inventory = runner.load_inventory()
         for runtime, case in runner.STORAGE_PROBES.items():
             with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as directory:
+                feature = docker.GUEST_FEATURES[runtime]
+                plan = next(execution for execution in runner.plan(inventory, [f"{feature}-cell-storage"], ["retry"])
+                            if execution["name"].endswith("-umq1"))
                 output = f"{case}\n".encode()
                 platform.run_test.return_value = (output, runner.PROBE_COMPLETION[case].encode(), 0)
                 report = Path(directory)
@@ -221,7 +223,7 @@ class NodeStorageTests(unittest.TestCase):
                                                 digests, "a" * 40, False, 30)
                 self.assertTrue(attempt["passed"])
                 self.assertFalse(attempt["evidence"])
-                self.assertEqual(attempt["argv"], ["binaries/javascript/test", case, *urls])
+                self.assertEqual(attempt["argv"], [f"binaries/{feature}/test", case, *urls])
                 with mock.patch.object(runner, "source_manifest", return_value={}):
                     summary = runner.assemble(report)
                 self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 0))
@@ -360,6 +362,105 @@ class V8StorageTests(unittest.TestCase):
                 platform.identity(slot, voter_sha)
 
 
+class PythonStorageTests(unittest.TestCase):
+    def test_python_package_binds_the_inventory_to_the_committed_application(self):
+        descriptor = {"handlers": {"events": ["fetch"], "cells": {"StorageProbe": ["fetch"]}},
+                      "distributions": []}
+        package = {"app.py": b"pass\n", "python_descriptor.json": json.dumps(descriptor).encode(),
+                   "schema.sql": b"CREATE TABLE sample(value);\n"}
+        sources = {path: coverage.sha(package[name]) for name, path in coverage.PYTHON_STORAGE_INPUTS.items()}
+        sources[docker.GUEST_DRIVER] = coverage.sha(b"committed driver")
+        inventory = {"format": 1, "target": "aarch64-unknown-linux-gnu", "version": "3.14.5",
+                     "soabi": "cpython-314-aarch64-linux-gnu", "home": "/usr/local",
+                     "executable": "/usr/local/bin/python3.14", "module_paths": [],
+                     "source": {"filename": "app.py", "sha256": coverage.sha(package["app.py"]),
+                                "descriptor": descriptor["handlers"], "distributions": []},
+                     "files": {"/usr/local/bin/python3.14": {"kind": "file"}},
+                     "prerequisites": {"format": 1}}
+        package["python-inventory.json"] = json.dumps(inventory).encode()
+        instance = mock.Mock()
+        revision = "a" * 40
+        immutable_image = "sha256:" + "1" * 64
+        digests = {"voter": "e" * 64, "cli": "f" * 64, "test": sources[docker.GUEST_DRIVER]}
+
+        def image(action, *args):
+            if action == "info":
+                return f"linux 2 8 {16 * 1024 ** 3}"
+            if action == "ps":
+                return ""
+            if action == "image":
+                return revision
+            if action in {"create", "rm"}:
+                return "container"
+            if action == "run":
+                prefix, name = args[-1].rsplit("/", 1)
+                self.assertEqual(prefix, docker.PYTHON_BIN)
+                if name == docker.MANIFEST:
+                    return "\n".join(f"{digest}  {path}" for path, digest in sources.items())
+                role = next(role for role, binary in docker.PYTHON_BINARIES.items() if binary == name)
+                return f"{digests[role]}  {args[-1]}"
+            self.assertEqual(action, "cp")
+            prefix, name = args[0].rsplit("/", 1)
+            self.assertEqual(prefix, f"container:{docker.PYTHON_BIN}/python-package")
+            Path(args[1]).write_bytes(package[name])
+            return ""
+
+        instance.docker.side_effect = image
+        self.assertEqual(docker.preflight(instance, immutable_image, revision, sources,
+                                          feature="python", runtime="CPython"), digests)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            role = runner.stage_python_guest(instance, immutable_image, report, revision, sources)
+            self.assertEqual(role["id"], "python-cpython-storage-application")
+            self.assertEqual(role["feature"], "python")
+            self.assertEqual(role["artifact"]["path"], "binaries/python/application.tar")
+            self.assertEqual(role["build"]["image"], immutable_image)
+            archive = coverage.Artifacts(report).bytes(role["artifact"])
+            self.assertEqual(coverage.verify_python_storage(archive, sources), package)
+
+            with self.assertRaisesRegex(coverage.CoverageError, "differs from committed source"):
+                coverage.verify_python_storage(archive, {**sources, coverage.PYTHON_STORAGE_INPUTS["app.py"]: "c" * 64})
+            inventory["soabi"] = "cpython-314-x86_64-linux-gnu"
+            package["python-inventory.json"] = json.dumps(inventory).encode()
+            with self.assertRaisesRegex(coverage.CoverageError, "Unexpected CPython storage inventory layout"):
+                runner.stage_python_guest(instance, immutable_image, report, revision, sources)
+            inventory["soabi"] = "cpython-314-aarch64-linux-gnu"
+            inventory["source"]["sha256"] = "d" * 64
+            package["python-inventory.json"] = json.dumps(inventory).encode()
+            with self.assertRaisesRegex(coverage.CoverageError, "inventory describes a different application"):
+                runner.stage_python_guest(instance, immutable_image, report, revision, sources)
+
+    def test_python_passes_the_same_bound_inventory_to_provision_and_voter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            instance = mock.Mock()
+            instance.docker.side_effect = lambda action, *_args, **_kwargs: "exited 0" if action == "inspect" else "a" * 64
+            package = {name: b"verified" for name in coverage.PYTHON_STORAGE_FILES}
+            platform = docker.Docker(instance, "sha256:" + "1" * 64, "/guest", Path(directory) / "private",
+                                     "unmanaged", {"feature": "python"}, "python-1",
+                                     package_files=package, runtime="CPython")
+            platform.prefix, platform.storage_prefix = "10.231.7", "10.231.8"
+            platform.network_name, platform.storage_network = "peer", "objects"
+            platform.user, platform.bucket = "1000:1000", "isolated"
+            slot = {"slot": 0, "disk": "/guest/python-1/slot-0", "identity": {"label": "primitive-0"}}
+            platform.voters = [slot]
+            platform.provision()
+            platform.create(slot)
+            calls = [call for call in instance.docker.call_args_list if call.args[0] == "create"]
+            self.assertEqual(len(calls), 2)
+            for call in calls:
+                self.assertIn(f"type=bind,src=/guest/python-1/application,dst={docker.PYTHON_APP},readonly",
+                              call.args)
+                self.assertEqual(call.args[call.args.index("--entrypoint") + 1],
+                                 f"{docker.PYTHON_BIN}/{docker.PYTHON_BINARIES['voter']}")
+                self.assertEqual(call.kwargs["environment"]["CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256"],
+                                 coverage.sha(package["python-inventory.json"]))
+            voter_sha = "f" * 64
+            instance.docker.side_effect = ["123", f"{voter_sha}  /proc/1/exe",
+                                           f"{'9' * 64}  {docker.PYTHON_INVENTORY}"]
+            with self.assertRaisesRegex(lab.RunnerError, "Running CPython inventory differs"):
+                platform.identity(slot, voter_sha)
+
+
 class PlanningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -373,11 +474,11 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_guest_storage_probes_select_one_diagnostic_configuration(self):
-        executions = runner.plan(self.inventory, [coverage.NODE_STORAGE_ENTRY], ["retry"])
-        selected = next(execution for execution in executions if execution["name"].endswith("-umq1"))
-        other = next(execution for execution in executions if execution != selected)
         for runtime, case in runner.STORAGE_PROBES.items():
             with self.subTest(runtime=runtime):
+                executions = runner.plan(self.inventory, [f"{docker.GUEST_FEATURES[runtime]}-cell-storage"], ["retry"])
+                selected = next(execution for execution in executions if execution["name"].endswith("-umq1"))
+                other = next(execution for execution in executions if execution != selected)
                 probe = runner.storage_probe(selected, runtime)
                 self.assertEqual(probe["case"], case)
                 self.assertTrue(probe["diagnostic"])

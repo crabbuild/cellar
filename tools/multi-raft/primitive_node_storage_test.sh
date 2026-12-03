@@ -11,6 +11,7 @@ case_name=$1
 case "$case_name" in
     primitive_node_storage_probe) runtime=Node ;;
     primitive_v8_storage_probe) runtime=V8 ;;
+    primitive_python_storage_probe) runtime=CPython ;;
     *) echo "Unknown guest storage probe" >&2; exit 2 ;;
 esac
 shift

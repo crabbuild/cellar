@@ -34,7 +34,10 @@ import tempfile
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import Colima, Docker, allocate_guest_run, preflight, read_v8_package, stage_image
+from primitive_docker import (
+    GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight, read_python_package,
+    read_v8_package, stage_image,
+)
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
@@ -43,8 +46,9 @@ TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
 NODE_STORAGE_PROBE = "primitive_node_storage_probe"
 V8_STORAGE_PROBE = "primitive_v8_storage_probe"
-STORAGE_PROBES = {"Node": NODE_STORAGE_PROBE, "V8": V8_STORAGE_PROBE}
-STORAGE_OPTIONS = {"node-storage": "Node", "v8-storage": "V8"}
+PYTHON_STORAGE_PROBE = "primitive_python_storage_probe"
+STORAGE_PROBES = {"Node": NODE_STORAGE_PROBE, "V8": V8_STORAGE_PROBE, "CPython": PYTHON_STORAGE_PROBE}
+STORAGE_OPTIONS = {"node-storage": "Node", "v8-storage": "V8", "python-storage": "CPython"}
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
@@ -181,8 +185,9 @@ def kv_probe(execution):
 
 def storage_probe(execution, runtime="Node"):
     deployment = execution["deployment"]
-    require(execution["entry"] == coverage.NODE_STORAGE_ENTRY and execution["scenario"] == "retry"
-            and deployment["feature"] == "javascript" and deployment["namespace"] == "unmanaged"
+    entry = coverage.PYTHON_STORAGE_ENTRY if runtime == "CPython" else coverage.NODE_STORAGE_ENTRY
+    require(execution["entry"] == entry and execution["scenario"] == "retry"
+            and deployment["feature"] == GUEST_FEATURES[runtime] and deployment["namespace"] == "unmanaged"
             and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
             and deployment["occupancy"] == 1,
             f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
@@ -311,11 +316,11 @@ def stage_guest(report, repository=ROOT):
     return stage_guest_package(report, revision, package)
 
 
-def stage_guest_package(report, revision, package, *, runtime="node", provenance=None):
-    directory = report / "binaries/javascript"
+def stage_guest_package(report, revision, package, *, feature="javascript", runtime="node", provenance=None):
+    directory = report / "binaries" / feature
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "application.tar"
-    manifest = {"id": f"javascript-{runtime}-storage-application", "role": "application", "feature": "javascript",
+    manifest = {"id": f"{feature}-{runtime}-storage-application", "role": "application", "feature": feature,
                 "source_revision": revision,
                 "artifact": {"path": str(target.relative_to(report)), "sha256": coverage.sha(package)}}
     if provenance is not None:
@@ -336,6 +341,16 @@ def stage_v8_guest(lab, image, report, revision, manifest):
         {"path": path, "sha256": digest} for path, digest in manifest.items()
     ])}
     return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance)
+
+
+def stage_python_guest(lab, image, report, revision, manifest):
+    package = coverage.pack_storage(read_python_package(lab, image), coverage.PYTHON_STORAGE_FILES,
+                                    "CPython", limit=coverage.MAX_PYTHON_PACKAGE_BYTES)
+    coverage.verify_python_storage(package, manifest)
+    provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
+        {"path": path, "sha256": digest} for path, digest in manifest.items()
+    ])}
+    return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance)
 
 
 def record_attempt(report, attempt):
@@ -560,7 +575,7 @@ def main():
             else:
                 require(args.platform == "docker", "The SQL leader probes require the Docker platform")
                 executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
-        feature = "javascript" if runtime is not None else "native"
+        feature = GUEST_FEATURES[runtime] if runtime is not None else "native"
         runtime = runtime or "Node"
         unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {feature})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
@@ -577,15 +592,19 @@ def main():
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
                                 runtime=runtime)
             package_files, application = None, None
-            if feature == "javascript":
+            if feature != "native":
                 if runtime == "V8":
                     guest_manifest = stage_v8_guest(lab, args.image, report, revision, manifest)
+                    verify = coverage.verify_v8_storage
+                elif runtime == "CPython":
+                    guest_manifest = stage_python_guest(lab, args.image, report, revision, manifest)
+                    verify = coverage.verify_python_storage
                 else:
                     guest_manifest = stage_guest(report)
+                    verify = coverage.verify_node_storage
                 require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
                 application = guest_manifest["artifact"]["sha256"]
                 data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
-                verify = coverage.verify_v8_storage if runtime == "V8" else coverage.verify_node_storage
                 package_files = verify(data, manifest)
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
                                    feature=feature, application=application, runtime=runtime)

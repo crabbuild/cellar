@@ -90,6 +90,7 @@ LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
                          "python": ("cellar.", "cellar_rpc.")}
 MAX_UNCLASSIFIED = 32768
 NODE_STORAGE_ENTRY = "javascript-cell-storage"
+PYTHON_STORAGE_ENTRY = "python-cell-storage"
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -104,6 +105,12 @@ V8_STORAGE_INPUTS = {
 }
 V8_STORAGE_LOCK = "examples/primitive-guest-storage/package-lock.json"
 MAX_PACKAGE_BYTES = 1024 * 1024
+PYTHON_STORAGE_INPUTS = {
+    name: f"examples/primitive-guest-storage/{name}"
+    for name in ("app.py", "python_descriptor.json", "schema.sql")
+}
+PYTHON_STORAGE_FILES = frozenset(PYTHON_STORAGE_INPUTS) | {"python-inventory.json"}
+MAX_PYTHON_PACKAGE_BYTES = 4 * MAX_PACKAGE_BYTES
 
 # The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
 # format is accepted only after the walker below is reviewed against it.
@@ -180,9 +187,9 @@ def pack_node_storage(files):
     return pack_storage(files, NODE_STORAGE_FILES, "Node")
 
 
-def pack_storage(files, expected, runtime):
+def pack_storage(files, expected, runtime, *, limit=MAX_PACKAGE_BYTES):
     require(set(files) == set(expected), f"Unexpected {runtime} storage package members")
-    require(sum(len(data) for data in files.values()) <= MAX_PACKAGE_BYTES,
+    require(sum(len(data) for data in files.values()) <= limit,
             f"{runtime} storage package exceeds its size bound")
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as package:
@@ -191,12 +198,12 @@ def pack_storage(files, expected, runtime):
             member.size, member.mode = len(data), 0o644
             package.addfile(member, io.BytesIO(data))
     archive = output.getvalue()
-    require(len(archive) <= MAX_PACKAGE_BYTES, f"{runtime} storage package exceeds its size bound")
+    require(len(archive) <= limit, f"{runtime} storage package exceeds its size bound")
     return archive
 
 
-def unpack_storage(data, expected, runtime):
-    require(0 < len(data) <= MAX_PACKAGE_BYTES, f"{runtime} storage package exceeds its size bound")
+def unpack_storage(data, expected, runtime, *, limit=MAX_PACKAGE_BYTES):
+    require(0 < len(data) <= limit, f"{runtime} storage package exceeds its size bound")
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
             members = archive.getmembers()
@@ -204,12 +211,13 @@ def unpack_storage(data, expected, runtime):
                     f"Unexpected or duplicate {runtime} storage package member")
             files = {}
             for member in members:
-                require(member.isfile() and 0 < member.size <= MAX_PACKAGE_BYTES,
+                require(member.isfile() and 0 < member.size <= limit,
                         f"Expected a bounded regular package member at {member.name}")
                 files[member.name] = archive.extractfile(member).read()
     except tarfile.TarError as error:
         raise CoverageError(f"Invalid {runtime} storage package archive") from error
-    require(data == pack_storage(files, expected, runtime), f"Noncanonical {runtime} storage package archive")
+    require(data == pack_storage(files, expected, runtime, limit=limit),
+            f"Noncanonical {runtime} storage package archive")
     return files
 
 
@@ -242,6 +250,36 @@ def verify_v8_storage(data, source_inputs):
             "The V8 bundle package lock differs from committed source")
     require(inventory["bundle_sha256"] == sha(files["app.bundle.js"]),
             "The V8 bundle SHA-256 differs from its build inventory")
+    return files
+
+
+def verify_python_storage(data, source_inputs):
+    """Bind the packaged application and capture to the committed source."""
+    files = unpack_storage(data, PYTHON_STORAGE_FILES, "CPython", limit=MAX_PYTHON_PACKAGE_BYTES)
+    for name, path in PYTHON_STORAGE_INPUTS.items():
+        require(sha(files[name]) == source_inputs.get(path),
+                f"CPython storage package differs from committed source at {path}")
+    inventory = read_json(files["python-inventory.json"])
+    require(isinstance(inventory, dict), "Invalid CPython storage inventory")
+    require(type(inventory.get("format")) is int and inventory["format"] == 1
+            and inventory.get("version") == "3.14.5"
+            and (inventory.get("target"), inventory.get("soabi")) in (
+                ("aarch64-unknown-linux-gnu", "cpython-314-aarch64-linux-gnu"),
+                ("x86_64-unknown-linux-gnu", "cpython-314-x86_64-linux-gnu"),
+            )
+            and inventory.get("home") == "/usr/local"
+            and inventory.get("executable") == "/usr/local/bin/python3.14"
+            and inventory.get("module_paths") == [],
+            "Unexpected CPython storage inventory layout")
+    descriptor = read_json(files["python_descriptor.json"])
+    fields(descriptor, "handlers distributions", "CPython storage descriptor")
+    require(inventory.get("source") == {
+        "filename": "app.py", "sha256": sha(files["app.py"]),
+        "descriptor": descriptor["handlers"], "distributions": descriptor["distributions"],
+    }, "CPython inventory describes a different application")
+    require(isinstance(inventory.get("files"), dict) and inventory["files"]
+            and isinstance(inventory.get("prerequisites"), dict) and inventory["prerequisites"],
+            "CPython storage inventory lacks filesystem or native dependency evidence")
     return files
 
 

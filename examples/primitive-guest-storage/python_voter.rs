@@ -5,7 +5,7 @@
 
 mod voter;
 
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use cellar::protocol::FEATURE_EMBEDDED_PYTHON_V1;
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,12 @@ fn main() -> Result<()> {
     let voter = voter::Voter::from_env("CPython")?;
     let inventory = cellar_python::verified_inventory_sha256()
         .context("CPython storage voter requires a build-bound CELLAR_PYTHON_INVENTORY")?;
+    if let Some(expected) = std::env::var_os("CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256") {
+        ensure!(
+            expected == inventory.as_str(),
+            "CPython storage voter inventory differs from the staged inventory"
+        );
+    }
     // SAFETY: The process main thread owns initialization. No Python API or
     // host worker starts before PythonRuntime finishes its bootstrap.
     unsafe {
