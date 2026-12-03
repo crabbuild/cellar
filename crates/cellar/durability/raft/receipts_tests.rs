@@ -418,9 +418,9 @@ fn expired_invocation_prunes_completed_children_and_preserves_pending_work() -> 
     let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
     connection.execute(
         "INSERT INTO __sys_raft_binding_intents
-         (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at)
-         VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',3,900),
-               (?1,?2,?3,1,zeroblob(32),x'',x'',1,900)",
+         (parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,next_at)
+         VALUES(?1,?2,?2,1,zeroblob(32),x'',3,900),
+               (?1,?2,?3,1,zeroblob(32),x'',1,900)",
         params![
             command.id.client.bytes().as_slice(),
             1_u64.to_be_bytes().as_slice(),
@@ -731,7 +731,7 @@ fn reserved_rpc_checkpoint_can_only_reuse_its_slot_once() -> anyhow::Result<()> 
     record_reserved_rpc_step(&connection, &target, SOURCE_CLAIM, &limits, 900)?;
     let absent_owner = ClientId::new([42; 16])?;
     assert!(matches!(
-        check_owner_identity_capacity(&connection, absent_owner, limits.max_client_identities),
+        reserve_owner_identity(&connection, absent_owner, limits.max_client_identities),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     connection.execute_batch("ROLLBACK; BEGIN")?;
@@ -747,7 +747,7 @@ fn reserved_rpc_checkpoint_can_only_reuse_its_slot_once() -> anyhow::Result<()> 
     assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
     assert_eq!(retained_count(&connection)?, 2);
     assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
-    check_owner_identity_capacity(
+    reserve_owner_identity(
         &connection,
         maintenance.id.client,
         limits.max_client_identities,
@@ -1709,5 +1709,150 @@ fn binding_confirmation_pins_expired_receipts_until_proven_cleanup() -> anyhow::
     db.execute_batch("COMMIT")?;
     prune(&db, original.id.client, 1, 1001)?;
     assert_eq!(client(&db, original.id.client)?, Some((1, 1)));
+    Ok(())
+}
+
+#[test]
+fn unused_private_floor_releases_at_the_page_cap() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let connection = Connection::open_in_memory()?;
+    connection.execute_batch("PRAGMA page_size=4096;")?;
+    install(&connection)?;
+    let owner = ClientId::new([9; 16])?;
+    let first = request(1, 2000);
+    let mut second = request(1, 2000);
+    second.id = CommandId::new(ClientId::new([7; 16])?, 1)?;
+    let mut outsider = request(1, 2000);
+    outsider.id = CommandId::new(ClientId::new([10; 16])?, 1)?;
+    let limits = ExecutionLimits {
+        max_client_identities: 3,
+        max_retained_receipts: 4,
+        ..Default::default()
+    };
+
+    connection.execute_batch("BEGIN")?;
+    record_rpc_step(&connection, &first, &limits, 1, 900)?;
+    reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+    assert_eq!(client(&connection, owner)?, Some((0, 0)));
+    assert_eq!(retained_count(&connection)?, 1);
+    connection.execute_batch("ROLLBACK; BEGIN")?;
+    assert_eq!(client(&connection, owner)?, None);
+    assert_eq!(retained_count(&connection)?, 0);
+
+    record_rpc_step(&connection, &first, &limits, 1, 900)?;
+    reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+    record_rpc_step(&connection, &second, &limits, 1, 950)?;
+    reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(retained_count(&connection)?, 2);
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+    assert!(matches!(
+        preflight_identity(&connection, &outsider, &limits, Some(owner)),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+
+    let pages: u32 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    assert_eq!(
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get::<_, u32>(0))?,
+        0
+    );
+    connection.execute_batch("BEGIN")?;
+    complete_rpc(&connection, &first, &limits, 1, vec![1])
+        .context("complete first RPC at the cap")?;
+    release_unused_owner_identity(&connection, owner)
+        .context("release private floor at the cap")?;
+    assert_eq!(client(&connection, owner)?, Some((0, 0)));
+    connection.execute_batch("COMMIT")?;
+
+    let (selection, minimum) = due_invocation(&connection, 950)?.unwrap();
+    let settle = || -> anyhow::Result<()> {
+        assert!(settle_invocation(&connection, selection, minimum, 950)
+            .context("settle final RPC at the cap")?);
+        release_unused_owner_identity(&connection, owner)
+            .context("release private floor at the cap")?;
+        assert_eq!(client(&connection, owner)?, None);
+        assert_eq!(retained_count(&connection)?, 2);
+        assert!(preflight_identity(&connection, &outsider, &limits, Some(owner))?.is_none());
+        assert_eq!(
+            connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))?,
+            pages
+        );
+        Ok(())
+    };
+    connection.execute_batch("BEGIN")?;
+    settle()?;
+    connection.execute_batch("ROLLBACK")?;
+    assert_eq!(client(&connection, owner)?, Some((0, 0)));
+    assert_eq!(
+        rpc_receipt(&connection, &second, &limits, 1)?.unfinished_step(),
+        Some(1)
+    );
+    connection.execute_batch("BEGIN")?;
+    settle()?;
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(client_count(&connection)?, 2);
+    assert_eq!(
+        lookup_rpc_identity(&connection, &second, &limits)?
+            .unwrap()
+            .rpc,
+        RpcReceiptState::Interrupted { step: 1 }
+    );
+    Ok(())
+}
+
+#[test]
+fn private_floor_cannot_enter_binding_and_keeps_its_first_consumed_sequence() -> anyhow::Result<()>
+{
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    let invocation = request(1, 2000);
+    // Even a private client whose hash begins with RCB1 must retain its role.
+    let mut maintenance = binding(1);
+    let owner = maintenance.id.client;
+    let limits = ExecutionLimits::default();
+    connection.execute_batch("BEGIN")?;
+    record_rpc_step(&connection, &invocation, &limits, 1, 900)?;
+    reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+    assert!(matches!(
+        preflight_binding_rpc(&connection, &maintenance, SOURCE_CLAIM, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    let plan = super::super::receipt_maintenance::plan(
+        &connection,
+        950,
+        crate::raft::receipt_maintenance::ReceiptMaintenanceLimits::default(),
+        None,
+    )?;
+    assert_eq!(plan.clients_scanned, 2);
+    assert_eq!(plan.rows_removed, 0);
+    maintenance.operation = "PrivateMaintenance".into();
+    assert!(preflight_identity(&connection, &maintenance, &limits, Some(owner))?.is_none());
+    record(&connection, &maintenance, vec![7])?;
+    complete_rpc(&connection, &invocation, &limits, 1, vec![8])?;
+    release_unused_owner_identity(&connection, owner)?;
+    assert_eq!(client(&connection, owner)?, Some((1, 0)));
+    assert_eq!(
+        lookup_identity(&connection, &maintenance, &limits)?
+            .unwrap()
+            .result,
+        vec![7]
+    );
+    connection.execute_batch("COMMIT")?;
+
+    connection.execute_batch("PRAGMA ignore_check_constraints=ON; BEGIN")?;
+    connection.execute(
+        "UPDATE __sys_raft_clients SET last_sequence=X'0000000000000000',owner_reserved=1
+         WHERE client_id=?1",
+        [owner.bytes().as_slice()],
+    )?;
+    assert!(matches!(
+        client(&connection, owner),
+        Err(ExecutionError::Refused(CommandFailure::CorruptState))
+    ));
+    connection.execute_batch("ROLLBACK")?;
+    assert_eq!(client(&connection, owner)?, Some((1, 0)));
     Ok(())
 }

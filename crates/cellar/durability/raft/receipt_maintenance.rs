@@ -106,9 +106,11 @@ fn clients(
     // Both ranges use the primary key and disjoint bounds. A wrapped scan
     // visits each identity at most once, including when the cursor disappeared.
     let sql = if after.is_some() {
-        "SELECT client_id,last_sequence,expired_through FROM __sys_raft_clients WHERE client_id>?1 ORDER BY client_id LIMIT ?2"
+        "SELECT client_id,last_sequence,expired_through,owner_reserved FROM __sys_raft_clients
+         WHERE client_id>?1 ORDER BY client_id LIMIT ?2"
     } else {
-        "SELECT client_id,last_sequence,expired_through FROM __sys_raft_clients WHERE ?1 IS NULL ORDER BY client_id LIMIT ?2"
+        "SELECT client_id,last_sequence,expired_through,owner_reserved FROM __sys_raft_clients
+         WHERE ?1 IS NULL ORDER BY client_id LIMIT ?2"
     };
     read_clients(
         connection,
@@ -118,9 +120,14 @@ fn clients(
         &mut selected,
     )?;
     if after.is_some() && selected.len() < limit {
-        read_clients(connection,
-            "SELECT client_id,last_sequence,expired_through FROM __sys_raft_clients WHERE client_id<=?1 ORDER BY client_id LIMIT ?2",
-            after.as_ref().map(|id| id.as_slice()), limit - selected.len(), &mut selected)?;
+        read_clients(
+            connection,
+            "SELECT client_id,last_sequence,expired_through,owner_reserved FROM __sys_raft_clients
+             WHERE client_id<=?1 ORDER BY client_id LIMIT ?2",
+            after.as_ref().map(|id| id.as_slice()),
+            limit - selected.len(),
+            &mut selected,
+        )?;
     }
     Ok(selected)
 }
@@ -141,9 +148,7 @@ fn read_clients(
         let id = ClientId::new(id.try_into().map_err(|_| corrupt())?).map_err(|_| corrupt())?;
         let last = number(row.get(1).map_err(storage)?)?;
         let floor = number(row.get(2).map_err(storage)?)?;
-        if floor > last || (last == 0 && !receipts::has_tentative_binding(connection, id, 1)?) {
-            return Err(corrupt());
-        }
+        receipts::validate_client_floor(connection, id, last, floor, row.get(3).map_err(storage)?)?;
         selected.push(Client { id, last, floor });
     }
     Ok(())

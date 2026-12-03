@@ -108,13 +108,14 @@ pub(super) fn apply(
     limits: ExecutionLimits,
     attempt: &CommandAttempt,
     maintenance: Option<crate::raft::receipt_maintenance::Plan>,
+    invocation_owner: Option<ClientId>,
     command: impl FnOnce(&CommandTransaction<'_>) -> anyhow::Result<Vec<u8>>,
 ) -> Result<(), ExecutionError> {
     database
         .transaction(attempt.inputs, |transaction| {
             maintain(attempt, maintenance, transaction)?;
             let result = command(transaction)?;
-            record(limits, attempt, result, transaction)
+            record(limits, attempt, result, transaction, invocation_owner)
         })
         .map_err(private_failure)?;
     Ok(())
@@ -138,6 +139,7 @@ pub(super) fn record(
     attempt: &CommandAttempt,
     result: Vec<u8>,
     transaction: &CommandTransaction<'_>,
+    invocation_owner: Option<ClientId>,
 ) -> anyhow::Result<()> {
     if result.len() > limits.max_result_bytes {
         return Err(anyhow::Error::new(CommandFailure::Overloaded));
@@ -149,13 +151,19 @@ pub(super) fn record(
     } else {
         receipts::record(&connection, &attempt.request, result)?;
     }
-    check_capacity(limits, &connection)
+    finish(limits, &connection, invocation_owner)
 }
 
-pub(super) fn check_capacity(
+/// A command may have pruned the last unfinished receipt during admission.
+/// Keep its reserved floor until all writes in this transaction are complete.
+pub(super) fn finish(
     limits: ExecutionLimits,
     connection: &rusqlite::Connection,
+    invocation_owner: Option<ClientId>,
 ) -> anyhow::Result<()> {
+    if let Some(owner) = invocation_owner {
+        receipts::release_unused_owner_identity(connection, owner)?;
+    }
     anyhow::ensure!(
         receipts::occupied_slots(connection)? <= limits.max_retained_receipts,
         CommandFailure::Overloaded

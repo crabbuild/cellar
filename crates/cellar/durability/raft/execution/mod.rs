@@ -864,6 +864,7 @@ impl PrivateExecutor {
             self.options.limits,
             &attempt,
             maintenance,
+            None,
             command,
         )?;
         let prepared = self.freeze(

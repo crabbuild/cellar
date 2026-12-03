@@ -46,8 +46,8 @@ fn invocation_owner_can_settle_at_capacity() -> anyhow::Result<()> {
     database.transaction(parent.inputs, |tx| {
         let connection = tx.framework()?;
         receipts::record_rpc_step(&connection, &parent.request, &limits, 1, 1000)?;
-        receipts::check_owner_identity_capacity(&connection, owner, limits.max_client_identities)?;
-        check_capacity(limits, &connection)
+        receipts::reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+        finish(limits, &connection, Some(owner))
     })?;
     assert_eq!(receipts::occupied_slots(database.framework())?, 2);
     assert!(matches!(
@@ -72,7 +72,9 @@ fn invocation_owner_can_settle_at_capacity() -> anyhow::Result<()> {
         )?,
         Admission::New(None)
     ));
-    apply(&mut database, limits, &fill, None, |_| Ok(vec![6]))?;
+    apply(&mut database, limits, &fill, None, Some(owner), |_| {
+        Ok(vec![6])
+    })?;
     assert_eq!(receipts::occupied_slots(database.framework())?, 3);
     assert!(matches!(
         prepare(
@@ -113,24 +115,38 @@ fn invocation_owner_can_settle_at_capacity() -> anyhow::Result<()> {
         Admission::New(None)
     ));
     assert!(matches!(
-        apply(&mut database, limits, &settlement, None, |_| Ok(vec![0])),
+        apply(
+            &mut database,
+            limits,
+            &settlement,
+            None,
+            Some(owner),
+            |_| Ok(vec![0])
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
-    assert_eq!(receipts::client(database.framework(), owner)?, None);
+    assert_eq!(receipts::client(database.framework(), owner)?, Some((0, 0)));
     assert_eq!(receipts::occupied_slots(database.framework())?, 3);
 
     let (selected, minimum) = receipts::due_invocation(database.framework(), 1100)?.unwrap();
-    apply(&mut database, limits, &settlement, None, |tx| {
-        let connection = tx.framework()?;
-        let changed = receipts::settle_invocation(
-            &connection,
-            selected,
-            minimum,
-            tx.inputs().now_unix_millis,
-        )?;
-        assert!(changed);
-        Ok(vec![1])
-    })?;
+    apply(
+        &mut database,
+        limits,
+        &settlement,
+        None,
+        Some(owner),
+        |tx| {
+            let connection = tx.framework()?;
+            let changed = receipts::settle_invocation(
+                &connection,
+                selected,
+                minimum,
+                tx.inputs().now_unix_millis,
+            )?;
+            assert!(changed);
+            Ok(vec![1])
+        },
+    )?;
     let original =
         receipts::lookup_rpc_identity(database.framework(), &parent.request, &limits)?.unwrap();
     assert_eq!(original.rpc, RpcReceiptState::Interrupted { step: 1 });
@@ -158,8 +174,8 @@ fn checkpoint_rolls_back_when_the_owner_identity_cannot_fit() -> anyhow::Result<
     let result = database.transaction(parent.inputs, |tx| {
         let connection = tx.framework()?;
         receipts::record_rpc_step(&connection, &parent.request, &limits, 1, 1500)?;
-        receipts::check_owner_identity_capacity(&connection, owner, limits.max_client_identities)?;
-        check_capacity(limits, &connection)
+        receipts::reserve_owner_identity(&connection, owner, limits.max_client_identities)?;
+        finish(limits, &connection, Some(owner))
     });
     assert!(matches!(
         private_failure(result.unwrap_err()),

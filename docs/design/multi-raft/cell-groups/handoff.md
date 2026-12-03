@@ -30,11 +30,16 @@ JavaScript and 592 Python cells.
    claim and settlement, including overflowed rows at the 512-byte, 4 KiB
    and 64 KiB page ceilings. The source pins the ordinary recovery receipt at
    insertion and clears the prior pin in the same transaction that advances
-   the intent. This removes the separate pin index and cuts over the shared
-   receipt layout. At a full 1 MiB image with 64 KiB pages, claim, settlement
-   and confirmation retained their ordinary receipts. Other page layouts
-   can still refuse a claim or settlement when the image is full. Physical
-   funding for peak allocation and independent owner loss remain due.
+   the intent. This removes the separate pin index. The first durable RPC
+   checkpoint now reserves the exact system client row in the same transaction.
+   Its first private receipt consumes the floor. Settling the final obligation
+   releases an unused floor. This cuts over the shared client layout and
+   counts the floor against the existing client limit. All 54 focused SQLite
+   tests pass. At a full 1 MiB image with 64 KiB pages, claim, settlement and
+   confirmation retained their ordinary receipts. A separate 512-byte control
+   exhausted SQLite on receipt-free expiry before releasing the owner floor.
+   Physical funding for peak receipt allocation and independent owner loss
+   remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -50,7 +55,12 @@ JavaScript and 592 Python cells.
    large values still need physical coverage.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
-   term change. The independent outbound probe now configures the remote
+   term change. The driver now stages only the voter executable for these
+   probes. The voter and controller images share one Rust build and retain
+   their independent image identities, committed source manifests and
+   executable checksums. All 82 focused port and runner tests pass. The
+   independent port runs are queued for the serial Docker lab.
+   The independent outbound probe configures the remote
    controller and checks HTTP and HTTPS through the public SDK before and
    after killing the installing voter. It requires rejection of the old
    rules, a fresh CA and the same running Engine application. The physical
@@ -61,9 +71,11 @@ JavaScript and 592 Python cells.
    lifecycle fixture checks same-cell writes after the guest parks and context
    revocation on cancellation. The hosted V8 fixture passed the same-cell
    writer check and retired the parked context after a higher-term election.
-   A separate V8 overload probe reached its five-second ingress deadline
-   and returned `Ambiguous` on the unchanged fixture and after parking
-   the held writer. Its typed overload result remains unverified.
+   An earlier retained V8 host returned `Ambiguous` at the five-second
+   ingress deadline through both follower and leader entry. Its adapter
+   reported capacity refusal with all three permits occupied. That binary
+   predates the host's typed overload mapping, so the current host still
+   needs a runtime check through public ingress.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed
@@ -94,9 +106,9 @@ JavaScript and 592 Python cells.
    patched deadline and latency still need a runtime check.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
-after breaking the archive client type cycle and again after changing the
-receipt layout. The native binding and unmanaged replacement results remain
-pending.
+after breaking the archive client type cycle and with both the resolved-target
+checkpoint and compact receipt layout at `8a191b48b`. The native binding and
+unmanaged replacement runtime results remain pending.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.

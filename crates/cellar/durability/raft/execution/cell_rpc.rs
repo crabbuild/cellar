@@ -349,6 +349,7 @@ impl CellPrivateExecutor {
         // A callback destructor runs with its Storage view uninstalled.
         let dropped = drop_handler(future);
         let cancelled = transaction.cancel_work();
+        let owner = self.invocation_owner()?;
         let failure = result
             .as_ref()
             .err()
@@ -394,7 +395,7 @@ impl CellPrivateExecutor {
                     // This is a completed private maintenance command, not a
                     // successful application result. Output 2 records failure.
                     receipts::complete_rpc(&connection, &attempt.request, &limits, step, vec![2])?;
-                    command::check_capacity(limits, &connection)
+                    command::finish(limits, &connection, Some(owner))
                 })
                 .map_err(private_failure)?;
         } else {
@@ -424,7 +425,7 @@ impl CellPrivateExecutor {
                             result,
                         )?;
                     }
-                    command::check_capacity(self.options.limits, &connection)
+                    command::finish(self.options.limits, &connection, Some(owner))
                 })
             });
             self.working
@@ -463,10 +464,7 @@ impl CellPrivateExecutor {
         let due = turn
             .due
             .ok_or(ExecutionError::Invalid("RPC checkpoint deadline"))?;
-        let owner = (step == 1)
-            .then(|| crate::raft::effects::system_client(&self.authority.cell().version.history))
-            .transpose()
-            .map_err(ExecutionError::Refused)?;
+        let owner = self.invocation_owner()?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
@@ -487,14 +485,14 @@ impl CellPrivateExecutor {
                         due,
                     )?;
                 }
-                if let Some(owner) = owner {
-                    receipts::check_owner_identity_capacity(
+                if step == 1 {
+                    receipts::reserve_owner_identity(
                         &connection,
                         owner,
                         self.options.limits.max_client_identities,
                     )?;
                 }
-                command::check_capacity(self.options.limits, &connection)
+                command::finish(self.options.limits, &connection, Some(owner))
             })
             .map_err(private_failure)?;
         self.working

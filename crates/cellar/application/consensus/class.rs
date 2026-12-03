@@ -2594,6 +2594,7 @@ impl RaftClass {
         hash.update(self.base_schema_digest);
         hash.update(b"raft-receipt-owner-reserved-due-index-1");
         hash.update(b"raft-binding-recovery-receipt-pin-1");
+        hash.update(b"raft-system-owner-floor-reservation-1");
         if self.uses_cell_factory() {
             hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");

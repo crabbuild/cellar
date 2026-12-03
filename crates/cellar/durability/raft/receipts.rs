@@ -341,8 +341,10 @@ pub(crate) fn install(connection: &Connection) -> anyhow::Result<()> {
         client_id BLOB PRIMARY KEY CHECK(typeof(client_id)='blob' AND length(client_id)=16),
         last_sequence BLOB NOT NULL CHECK(typeof(last_sequence)='blob' AND length(last_sequence)=8),
         expired_through BLOB NOT NULL CHECK(typeof(expired_through)='blob' AND length(expired_through)=8),
-        CHECK(last_sequence != X'0000000000000000'
-           OR (substr(client_id,1,4)=X'52434231' AND expired_through=X'0000000000000000'))
+        owner_reserved INTEGER NOT NULL DEFAULT 0 CHECK(owner_reserved IN (0,1)),
+        CHECK((owner_reserved=0 AND last_sequence!=X'0000000000000000')
+           OR (last_sequence=X'0000000000000000' AND expired_through=X'0000000000000000'
+               AND (owner_reserved=1 OR substr(client_id,1,4)=X'52434231')))
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS __sys_raft_receipts (
         client_id BLOB NOT NULL CHECK(typeof(client_id)='blob' AND length(client_id)=16),
@@ -390,26 +392,64 @@ pub(super) fn client(
     connection: &Connection,
     id: ClientId,
 ) -> Result<Option<(u64, u64)>, ExecutionError> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = connection
+    Ok(client_floor(connection, id)?.map(|row| (row.last, row.expired)))
+}
+
+struct ClientFloor {
+    last: u64,
+    expired: u64,
+    owner_reserved: i64,
+}
+
+fn client_floor(
+    connection: &Connection,
+    id: ClientId,
+) -> Result<Option<ClientFloor>, ExecutionError> {
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = connection
         .query_row(
-            "SELECT last_sequence,expired_through FROM __sys_raft_clients WHERE client_id=?1",
+            "SELECT last_sequence,expired_through,owner_reserved FROM __sys_raft_clients WHERE client_id=?1",
             [id.bytes().as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(storage)?;
-    row.map(|(last, floor)| {
-        let last = number(last)?;
-        let floor = number(floor)?;
-        if floor > last || (last == 0 && !has_tentative_binding(connection, id, 1)?) {
-            return Err(corrupt());
-        }
-        Ok((last, floor))
+    row.map(|(last, expired, owner_reserved)| {
+        let row = ClientFloor {
+            last: number(last)?,
+            expired: number(expired)?,
+            owner_reserved,
+        };
+        validate_client_floor(connection, id, row.last, row.expired, owner_reserved)?;
+        Ok(row)
     })
     .transpose()
 }
 
-pub(super) fn has_tentative_binding(
+pub(super) fn validate_client_floor(
+    connection: &Connection,
+    id: ClientId,
+    last: u64,
+    expired: u64,
+    owner_reserved: i64,
+) -> Result<(), ExecutionError> {
+    let valid = match owner_reserved {
+        0 => expired <= last && (last != 0 || has_tentative_binding(connection, id, 1)?),
+        1 if last == 0 && expired == 0 => !connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE client_id=?1)",
+                [id.bytes().as_slice()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(storage)?,
+        _ => false,
+    };
+    if !valid {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn has_tentative_binding(
     connection: &Connection,
     id: ClientId,
     sequence: u64,
@@ -461,15 +501,78 @@ fn client_count(connection: &Connection) -> Result<usize, ExecutionError> {
         .map_err(storage)
 }
 
-pub(super) fn check_owner_identity_capacity(
+/// Install the exact private client's zero floor in the first checkpoint's
+/// transaction. It owns one existing identity slot and has no receipt.
+pub(super) fn reserve_owner_identity(
     connection: &Connection,
     owner: ClientId,
     limit: usize,
 ) -> Result<(), ExecutionError> {
-    if client(connection, owner)?.is_none() && client_count(connection)? >= limit {
+    if connection.is_autocommit() {
+        return Err(ExecutionError::Invalid(
+            "owner floor reservation requires transaction",
+        ));
+    }
+    if let Some(row) = client_floor(connection, owner)? {
+        // An RCB1 tentative floor cannot stand in for a system client.
+        if row.last == 0 && row.owner_reserved == 0 {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    if client_count(connection)? >= limit {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
     }
+    if !owner_identity_needed(connection)? {
+        return Err(corrupt());
+    }
+    connection
+        .execute(
+            "INSERT INTO __sys_raft_clients(client_id,last_sequence,expired_through,owner_reserved)
+         VALUES(?1,X'0000000000000000',X'0000000000000000',1)",
+            [owner.bytes().as_slice()],
+        )
+        .map_err(reservation_storage)?;
     Ok(())
+}
+
+/// A client that has executed a command owns a permanent floor. A reservation
+/// can go away when the last durable obligation is resolved without using it.
+pub(super) fn release_unused_owner_identity(
+    connection: &Connection,
+    owner: ClientId,
+) -> Result<(), ExecutionError> {
+    if connection.is_autocommit() {
+        return Err(ExecutionError::Invalid(
+            "owner floor release requires transaction",
+        ));
+    }
+    if let Some(row) = client_floor(connection, owner)? {
+        if row.owner_reserved == 1 && !owner_identity_needed(connection)? {
+            let removed = connection
+                .execute(
+                    "DELETE FROM __sys_raft_clients WHERE client_id=?1 AND owner_reserved=1",
+                    [owner.bytes().as_slice()],
+                )
+                .map_err(reservation_storage)?;
+            if removed != 1 {
+                return Err(corrupt());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn owner_identity_needed(connection: &Connection) -> Result<bool, ExecutionError> {
+    let unfinished = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE rpc_owner=1 AND rpc_due IS NOT NULL)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage)?;
+    Ok(unfinished
+        || crate::storage::raft_binding_recovery::reserved_slots(connection).map_err(storage)? != 0)
 }
 
 pub(super) fn preflight(
@@ -501,17 +604,7 @@ pub(super) fn preflight_identity(
                     Some(owner)
                         if owner != request.id.client && client(connection, owner)?.is_none() =>
                     {
-                        let unfinished: bool = connection
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE rpc_owner=1)",
-                                [],
-                                |row| row.get::<_, bool>(0),
-                            )
-                            .map_err(storage)?;
-                        unfinished
-                            || crate::storage::raft_binding_recovery::reserved_slots(connection)
-                                .map_err(storage)?
-                                != 0
+                        owner_identity_needed(connection)?
                     }
                     _ => false,
                 };
@@ -865,7 +958,8 @@ fn record_row(
     let sequence = request.id.sequence().to_be_bytes();
     connection.execute(
         "INSERT INTO __sys_raft_clients(client_id,last_sequence,expired_through)
-        VALUES(?1,?2,?3) ON CONFLICT(client_id) DO UPDATE SET last_sequence=excluded.last_sequence",
+        VALUES(?1,?2,?3) ON CONFLICT(client_id) DO UPDATE SET
+        last_sequence=excluded.last_sequence,owner_reserved=0",
         params![
             id.as_slice(),
             sequence.as_slice(),
@@ -1010,7 +1104,11 @@ fn binding_identity(
     source_claim: [u8; 32],
     limits: &ExecutionLimits,
 ) -> Result<BindingIdentity, ExecutionError> {
-    let (last, floor) = client(connection, request.id.client)?.unwrap_or((0, 0));
+    let state = client_floor(connection, request.id.client)?;
+    if state.as_ref().is_some_and(|row| row.owner_reserved == 1) {
+        return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+    }
+    let (last, floor) = state.map(|row| (row.last, row.expired)).unwrap_or((0, 0));
     let sequence = request.id.sequence();
     if sequence <= floor {
         return Ok(BindingIdentity::Expired);
@@ -1175,11 +1273,17 @@ fn advance_tentative_binding_client(
     request: &CommandRequest,
 ) -> Result<(), ExecutionError> {
     let sequence = request.id.sequence();
-    let advanced = connection.execute(
-        "UPDATE __sys_raft_clients SET last_sequence=?2 WHERE client_id=?1 AND last_sequence=?3",
-        params![request.id.client.bytes().as_slice(), sequence.to_be_bytes().as_slice(),
-            (sequence - 1).to_be_bytes().as_slice()],
-    ).map_err(reservation_storage)?;
+    let advanced = connection
+        .execute(
+            "UPDATE __sys_raft_clients SET last_sequence=?2
+         WHERE client_id=?1 AND last_sequence=?3 AND owner_reserved=0",
+            params![
+                request.id.client.bytes().as_slice(),
+                sequence.to_be_bytes().as_slice(),
+                (sequence - 1).to_be_bytes().as_slice()
+            ],
+        )
+        .map_err(reservation_storage)?;
     if advanced != 1 {
         return Err(corrupt());
     }
@@ -1443,7 +1547,8 @@ pub(super) fn settle_binding_reservation(
                 let removed = connection
                     .execute(
                         "DELETE FROM __sys_raft_clients WHERE client_id=?1
-                     AND last_sequence=X'0000000000000000' AND expired_through=X'0000000000000000'",
+                     AND owner_reserved=0 AND last_sequence=X'0000000000000000'
+                     AND expired_through=X'0000000000000000'",
                         [id.as_slice()],
                     )
                     .map_err(storage)?;

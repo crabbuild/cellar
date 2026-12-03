@@ -491,6 +491,7 @@ impl CellPrivateExecutor {
             StageAdmission::Duplicate(receipt) => return Ok(CellStageCapture::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
+        let owner = self.invocation_owner()?;
         let working = self
             .working
             .as_mut()
@@ -500,6 +501,7 @@ impl CellPrivateExecutor {
             self.options.limits,
             &attempt,
             preparation.maintenance.take(),
+            Some(owner),
             callback,
         )?;
         self.capture_stage_input(attempt, preparation)
@@ -528,9 +530,7 @@ impl CellPrivateExecutor {
                 source_claim,
             )?
         } else {
-            let invocation_owner =
-                crate::raft::effects::system_client(&self.authority.cell().version.history)
-                    .map_err(ExecutionError::Refused)?;
+            let invocation_owner = self.invocation_owner()?;
             command::prepare(
                 connection,
                 self.options.limits,
@@ -549,6 +549,11 @@ impl CellPrivateExecutor {
             command::Admission::New(maintenance) => maintenance,
         };
         self.begin_stage(maintenance).map(StageAdmission::New)
+    }
+
+    fn invocation_owner(&self) -> Result<ClientId, ExecutionError> {
+        crate::raft::effects::system_client(&self.authority.cell().version.history)
+            .map_err(ExecutionError::Refused)
     }
 
     fn check_stage_ready(&self) -> Result<(), ExecutionError> {
@@ -621,6 +626,7 @@ impl CellPrivateExecutor {
                 CellReceiptSettlement::new(&self.authority, outcome),
             )));
         }
+        let owner = self.invocation_owner()?;
         let preparation = self.begin_stage(None)?;
         self.working
             .as_mut()
@@ -629,7 +635,7 @@ impl CellPrivateExecutor {
             .transaction(attempt.inputs, |transaction| {
                 let connection = transaction.framework()?;
                 settlement.work.apply(&connection, &attempt, &limits)?;
-                command::check_capacity(limits, &connection)
+                command::finish(limits, &connection, Some(owner))
             })
             .map_err(private_failure)?;
         self.capture_stage_input(attempt, preparation).map(|input| {
