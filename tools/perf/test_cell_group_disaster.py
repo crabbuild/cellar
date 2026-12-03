@@ -174,7 +174,8 @@ class Driver:
         histories = [{'history': 'restored-' + row['history'], 'source': row['history'], 'cells': row['cells'],
                       'voters': row['voters']} for row in sources]
         restored = {cell: row for row in histories for cell in row['cells']}
-        replicas = self.replicas(restored)
+        baseline = dict(self.state) if scenario['namespace'] == 'managed' else dict.fromkeys(cells, 0)
+        replicas = self.replicas(restored, baseline)
         for cell, (identifier, command) in self.last.items():
             replay = self.event(event='invoke', id=f'replay-{cell}', cell=cell, phase='restored', operation='replay',
                                 identity=command, of=identifier)
@@ -187,11 +188,12 @@ class Driver:
                        identity=f'{cell}/fresh', delta=1)
             self.state[cell] += 1
             self.event(event='complete', id=f'fresh-{cell}', outcome='acknowledged', value=self.state[cell],
-                       version=self.state[cell] + 1, durability='s3', history=row['history'], token=f'fresh-{cell}')
+                       version=self.state[cell] - baseline[cell] + 1, durability='s3', history=row['history'],
+                       token=f'fresh-{cell}')
             self.event(event='invoke', id=f'read-{cell}', cell=cell, phase='restored', operation='read',
                        consistency='linearizable')
             self.event(event='complete', id=f'read-{cell}', outcome='acknowledged', value=self.state[cell],
-                       version=self.state[cell] + 1, history=row['history'])
+                       version=self.state[cell] - baseline[cell] + 1, history=row['history'])
         for index in range(1, nodes + 1):
             self.witness(event='restart', container=self.container(f'new-{index}'))
         new = [self.container(f'new-{n}') for n in range(1, nodes + 1)]
@@ -202,7 +204,7 @@ class Driver:
             'archive': [{'history': row['history'], 'acknowledged_index': 40, 'archived_index': 41,
                          'reclaimed_index': 12 if scenario['reclaimed'] else 0} for row in sources],
             'authority': self.authority,
-            'restore': {'histories': histories, 'replicas': replicas, 'retained': self.replicas(restored),
+            'restore': {'histories': histories, 'replicas': replicas, 'retained': self.replicas(restored, baseline),
                         'old_tokens': [{'cell': cell, 'token': token, 'accepted': False}
                                        for cell, token in self.tokens.items()],
                         'callbacks': dict.fromkeys(new, 0), 'peer_seed_bytes': dict.fromkeys(new, 0)},
@@ -213,9 +215,10 @@ class Driver:
             'errors': []}
         return record, self.ledger
 
-    def replicas(self, restored):
+    def replicas(self, restored, baseline):
         return [{'cell': cell, 'node': node, 'history': row['history'], 'value': self.state[cell],
-                 'version': self.state[cell] + 1} for cell, row in restored.items() for node in row['voters']]
+                 'version': self.state[cell] - baseline[cell] + 1}
+                for cell, row in restored.items() for node in row['voters']]
 
 
 def write(directory, record, ledger):
@@ -381,6 +384,40 @@ class Scenario(unittest.TestCase):
         self.assertEqual({name: metrics[name] for name in disaster.SUMMED}, dict.fromkeys(disaster.SUMMED, 0))
         self.assertEqual(self.verify(child, 'published')['double_writers'], 0)
         self.assertEqual(self.verify(child, 'unpublished')['double_writers'], 1)
+
+    def test_managed_version_proof_detects_borrowed_or_downgraded_versions(self):
+        def borrowed_source_version(record, ledger):
+            self.acknowledged(ledger)[0]['version'] += 1
+
+        def downgraded_restored_version(record, ledger):
+            self.acknowledged(ledger, 'read', 'restored')[0]['version'] = 1
+
+        def borrowed_import_version(record, ledger):
+            rows = record['restore']['replicas']
+            cell = next(row['cell'] for row in rows if row['value'] > 0)
+            for row in rows:
+                if row['cell'] == cell:
+                    row['version'] = row['value'] + 1
+
+        def downgraded_retained_version(record, ledger):
+            rows = record['restore']['retained']
+            cell = next(row['cell'] for row in rows if row['version'] > 1)
+            for row in rows:
+                if row['cell'] == cell:
+                    row['version'] = 1
+
+        for change in (borrowed_source_version, downgraded_restored_version,
+                       borrowed_import_version, downgraded_retained_version):
+            with self.subTest(change=change.__name__):
+                metrics = self.verify(change)
+                self.assertEqual(metrics['restored_cells'], 8)
+                self.assertGreater(metrics['unexpected_errors'], 0)
+
+        def invalid_version(record, ledger):
+            self.acknowledged(ledger)[0]['version'] = '2'
+
+        with self.assertRaisesRegex(ValueError, 'invalid counter version'):
+            self.verify(invalid_version)
 
     def test_authority_probe_and_restore_violations_are_counted(self):
         def token(record, ledger):

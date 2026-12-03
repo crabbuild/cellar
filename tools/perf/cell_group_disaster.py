@@ -422,6 +422,8 @@ def ledger_history(events, cohort, scenario, first_new, platform):
                          'replay': 'value durability history'}[source['operation']]
                 fields(event, 'order monotonic_ns event id outcome ' + extra, 'acknowledgement')
                 count(event['value'], 'counter value')
+                if source['operation'] != 'replay':
+                    require(count(event['version'], 'counter version') > 0, 'counter version must be nonzero')
             else:
                 fields(event, 'order monotonic_ns event id outcome', 'completion')
                 require(event['outcome'] in OUTCOMES, 'unknown outcome')
@@ -439,7 +441,7 @@ def ledger_history(events, cohort, scenario, first_new, platform):
 
 
 def replicas(rows, restored, label):
-    """Return each cell's value when all of its restored voters agree."""
+    """Return each cell's value and version when all restored voters agree."""
     observed = {}
     for row in array(rows, label + ' replica observations'):
         fields(row, 'cell node history value version', label + ' replica')
@@ -453,8 +455,9 @@ def replicas(rows, restored, label):
         if any(row['history'] != history['history'] for row in rows):
             continue
         states = {(count(row['value'], 'replica value'), count(row['version'], 'replica version')) for row in rows}
+        require(all(version > 0 for _, version in states), 'replica version must be nonzero')
         if len(states) == 1:
-            values[cell] = next(iter(states))[0]
+            values[cell] = next(iter(states))
     require(not observed, f'{label} observations name an unplanned cell')
     return values
 
@@ -488,7 +491,7 @@ def restoration(record, sources, used, new):
     return restored, data, tokens
 
 
-def counters(cell, operations, invoked, completed, restored, writers, first, final):
+def counters(cell, operations, invoked, completed, restored, writers, first, final, managed):
     """Independent unit-counter oracle for one cell's ordered operations.
 
     Every write adds one, so each acknowledged result names a distinct commit.
@@ -496,7 +499,9 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
     ambiguous attempts bound it from above. A strong read must observe every
     write acknowledged before it began and nothing no attempt could produce.
     """
-    result = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)
+    result = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded', 'invalid_versions'), 0)
+    initial, terminal = first.get(cell), final.get(cell)
+    restored_base = initial[0] if initial is not None else 0
     before, after, floor, token = [], [], [], None
     ambiguous = {'load': 0, 'restored': 0}
     attempts = {'load': [], 'restored': []}  # Invocation orders of writes that may have committed.
@@ -518,6 +523,10 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             continue  # Refused attempts may be retried under the same identity.
         allowed = writers[cell] if row['phase'] == 'load' else {restored[cell]['history']}
         result['double_writers'] += reply['history'] not in allowed
+        if managed and row['operation'] != 'replay' and (row['phase'] == 'load' or initial is not None):
+            # Enrollment starts at value zero, and archive import rebases the sequence to one.
+            base = restored_base if row['phase'] == 'restored' else 0
+            result['invalid_versions'] += reply['version'] != reply['value'] - base + 1
         if row['operation'] == 'write':
             result['downgraded'] += reply['durability'] != 's3'
             (before if row['phase'] == 'load' else after).append(reply['value'])
@@ -525,7 +534,7 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             if row['phase'] == 'load':
                 token = reply['token']
         elif row['operation'] == 'read':
-            base = first.get(cell, 0) if row['phase'] == 'restored' else 0
+            base = restored_base if row['phase'] == 'restored' else 0
             reached = max((value for clock, value in floor if clock < row['monotonic_ns']), default=base)
             ceiling = base + sum(order < reply['order'] for order in attempts[row['phase']])
             if row['phase'] == 'load' or cell in first:
@@ -538,18 +547,19 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             result['lost'] += 1  # No attempt returned the restored receipt.
         result['duplicates'] += sum(value != completed[original]['value'] for value in values)
     result['duplicates'] += len(before) - len(set(before)) + len(after) - len(set(after))
-    if cell in first:
-        restored_value = first[cell]
-        result['lost'] += sum(value > restored_value for value in before)
-        result['duplicates'] += max(0, restored_value - len(before) - ambiguous['load'])
-        if cell in final:
-            retained = final[cell]
+    if initial is not None:
+        result['invalid_versions'] += managed and initial[1] != 1
+        result['lost'] += sum(value > restored_base for value in before)
+        result['duplicates'] += max(0, restored_base - len(before) - ambiguous['load'])
+        if terminal is not None:
+            retained, version = terminal
+            result['invalid_versions'] += managed and version != retained - restored_base + 1
             # Retained restart must keep the verified restored state as well.
-            result['lost'] += max(0, restored_value - retained)
-            result['lost'] += sum(value <= restored_value or value > retained for value in after)
-            result['duplicates'] += max(0, retained - restored_value - len(after) - ambiguous['restored'])
+            result['lost'] += max(0, restored_base - retained)
+            result['lost'] += sum(value <= restored_base or value > retained for value in after)
+            result['duplicates'] += max(0, retained - restored_base - len(after) - ambiguous['restored'])
         else:
-            result['lost'] += sum(value <= restored_value for value in after)
+            result['lost'] += sum(value <= restored_base for value in after)
     fresh = any(row['operation'] == 'write' and row['phase'] == 'restored'
                 and completed[row['id']]['outcome'] == 'acknowledged' for row in operations)
     return result, token, bool(replays), fresh
@@ -600,13 +610,14 @@ def measure(directory, cohort, scenario, executable, platform):
                                                          cohort, scenario, witness['first_new'], platform)
     first = replicas(data['replicas'], restored, 'restored')
     final = replicas(data['retained'], restored, 'retained')
-    totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)
+    totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded', 'invalid_versions'), 0)
+    managed = scenario['namespace'] == 'managed'
     histories_written, by_cell = set(), {}
     for row in sorted(invoked.values(), key=lambda row: row['order']):
         by_cell.setdefault(row['cell'], []).append(row)
     for cell in restored:
         result, token, replayed, fresh = counters(cell, by_cell.get(cell, []), invoked, completed,
-                                                  restored, writers, first, final)
+                                                  restored, writers, first, final, managed)
         for key, value in result.items():
             totals[key] += value
         if token is not None:
@@ -638,7 +649,8 @@ def measure(directory, cohort, scenario, executable, platform):
     return {'lost_acknowledged_effects': totals['lost'], 'duplicate_mutations': totals['duplicates'],
             'stale_strong_reads': totals['stale'],
             'double_writers': witness['double_writers'] + totals['double_writers'],
-            'unexpected_errors': failed + totals['downgraded'] + len(errors), 'unjoined_owners': unjoined,
+            'unexpected_errors': failed + totals['downgraded'] + totals['invalid_versions'] + len(errors),
+            'unjoined_owners': unjoined,
             'old_token_acceptances': sum(row['accepted'] for row in tokens.values()),
             'old_host_restart_acceptances': witness['old_host_restart_acceptances'],
             'peer_seed_bytes': sum(data['peer_seed_bytes'].values()),

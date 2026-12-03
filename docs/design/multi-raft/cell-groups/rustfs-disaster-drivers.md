@@ -44,7 +44,10 @@ that `verify_scenario` checks:
   and retained-restart events.
 - **Restore.** The restored histories, the replica observations after
   restoration and after the retained restart, old-token probes, restored
-  receipt callbacks and peer-seed bytes per new voter.
+  receipt callbacks and peer-seed bytes per new voter. For the managed counter,
+  archive import starts the new history at sequence one with the restored value.
+  Each later unit write advances the value and sequence together. The verifier
+  checks those sequences in acknowledged and replica observations.
 - **Resources and stops.** The cgroup memory peak and limit of every voter
   container, and a joined stop of every new voter.
 

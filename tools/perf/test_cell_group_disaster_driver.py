@@ -27,19 +27,23 @@ class Memory:
 
     def __init__(self, owners):
         self.owners, self.values = dict(owners), dict.fromkeys(owners, 0)
+        self.baseline = dict(self.values)
         self.receipts, self.lock = {}, threading.Lock()
+
+    def version(self, cell):
+        return self.values[cell] - self.baseline[cell] + 1
 
     def write(self, cell, identity):
         with self.lock:
             self.values[cell] += 1
             value, history = self.values[cell], self.owners[cell]
             self.receipts[identity] = value
-            return {'value': value, 'version': value + 1, 'durability': 's3', 'history': history,
+            return {'value': value, 'version': self.version(cell), 'durability': 's3', 'history': history,
                     'token': f'{history}/{cell}/{value}'}
 
     def read(self, cell):
         with self.lock:
-            return {'value': self.values[cell], 'version': self.values[cell] + 1, 'history': self.owners[cell]}
+            return {'value': self.values[cell], 'version': self.version(cell), 'history': self.owners[cell]}
 
     def replay(self, cell, identity):
         with self.lock:
@@ -51,7 +55,7 @@ class Memory:
     def replicas(self, histories):
         with self.lock:
             return [{'cell': cell, 'node': node, 'history': row['history'], 'value': self.values[cell],
-                     'version': self.values[cell] + 1} for row in histories for cell in row['cells']
+                     'version': self.version(cell)} for row in histories for cell in row['cells']
                     for node in row['voters']]
 
 
@@ -95,6 +99,8 @@ def scenario_run(directory, cohort, scenario, backend=Memory, workers=64):
     histories = [{'history': 'r-' + row['history'], 'source': row['history'], 'cells': row['cells'],
                   'voters': row['voters']} for row in sources]
     memory.owners = {cell: row['history'] for row in histories for cell in row['cells']}
+    if scenario['namespace'] == 'managed':
+        memory.baseline = dict(memory.values)
     first = memory.replicas(histories)
     restored = driver.Restored(operations, cells)
     restored.replays()
