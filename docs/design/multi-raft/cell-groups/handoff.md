@@ -832,6 +832,12 @@ failed baseline so each family drill can establish that it reached its fault.
    provider key identity. Old unescaped replacement-character entries cannot
    identify the original step and refuse callback replay. The shared Workflow
    contract digest changes so retained incompatible roots refuse startup.
+   Workflow status, history, stream opens, existing chunk reads and restart
+   now share the terminal retention deadline. The focused gate tests
+   reproduce history, stream and restart access at the deadline on the old
+   code. The corrected gates refuse while the cleanup alarm still owns
+   reclamation. The native fixture holds that alarm and checks recreation
+   under a fresh generation. RF3 retention and restart remain due.
    Run the two owner
    cuts on both image modes, then kill an independent process during the exact
    pending step and verify the provider receipt or generation fence,

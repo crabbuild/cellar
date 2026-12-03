@@ -123,6 +123,73 @@ async fn fire(runtime: &RuntimeManager, id: &str, op: u64) -> Result<()> {
     Ok(())
 }
 
+async fn expiry_refuses_history_streams_and_restart(runtime: &RuntimeManager) -> Result<()> {
+    async fn rpc(
+        runtime: &RuntimeManager,
+        method: &str,
+        argument: Value,
+    ) -> Result<StructuredValue> {
+        let reply = runtime
+            .rpc(
+                scope(EXPIRING_STREAM_INSTANCE),
+                Some(format!("orders/{EXPIRING_STREAM_INSTANCE}")),
+                method.into(),
+                cellar::application::encode_rpc(&StructuredValue::from_json(json!([argument]))?)?,
+                Some(cellar::engine_api::next_request_id()),
+            )
+            .await?;
+        cellar::application::decode_rpc_result(&reply.data)
+    }
+
+    let id = EXPIRING_STREAM_INSTANCE;
+    call(runtime, "create", id).await?;
+    fire(runtime, id, 263).await?;
+    state(runtime, id, State::Waiting).await?;
+    assert_eq!(call(runtime, "read-stream", id).await?, 3);
+    let history = rpc(runtime, "__wfHistory", json!({"cursor":0}))
+        .await?
+        .to_json()?;
+    assert!(history["count"].as_u64().is_some_and(|count| count > 0));
+    let selector = json!({"name":"bytes","count":1});
+    let manifest = rpc(runtime, "__wfStreamOpen", selector.clone())
+        .await?
+        .to_json()?;
+    let chunk = json!({
+        "id":manifest["__cellarWorkflowStream"]["id"],
+        "generation":manifest["generation"],
+        "index":0
+    });
+    assert!(chunk["id"].is_string());
+    rpc(runtime, "__wfStreamRead", chunk.clone()).await?;
+
+    call(runtime, "event", id).await?;
+    fire(runtime, id, 264).await?;
+    let deadline = runtime
+        .alarm(&scope(id))
+        .context("retention cleanup alarm")?;
+    assert!(deadline <= cellar::ownership_store::now_ms() as i64);
+    for (method, argument) in [
+        ("__wfHistory", json!({"cursor":0})),
+        ("__wfStreamOpen", selector),
+        ("__wfStreamRead", chunk.clone()),
+        ("__wfRestart", json!({})),
+    ] {
+        let failure = rpc(runtime, method, argument).await.unwrap_err();
+        assert!(
+            failure.to_string().contains("instance does not exist"),
+            "{method}: {failure:#}"
+        );
+        assert_eq!(runtime.alarm(&scope(id)), Some(deadline));
+    }
+    fire(runtime, id, 265).await?;
+    assert_eq!(runtime.alarm(&scope(id)), None);
+    call(runtime, "create", id).await?;
+    state(runtime, id, State::Queued).await?;
+    let failure = rpc(runtime, "__wfStreamRead", chunk).await.unwrap_err();
+    assert!(failure.to_string().contains("stream generation retired"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_workflow_journals_controls_retries_and_cancellation() -> Result<()> {
     cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
@@ -596,6 +663,7 @@ async fn run() -> Result<()> {
         call(&runtime, "read-stream", "stream").await?,
         2 * 1024 * 1024 + 17
     );
+    expiry_refuses_history_streams_and_restart(&runtime).await?;
     call(&runtime, "create", "main").await?;
     assert!(
         !bucket.list("").await?.is_empty(),

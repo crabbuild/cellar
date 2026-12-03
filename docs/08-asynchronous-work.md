@@ -166,7 +166,10 @@ made by the extended implementation, without backfilling older execution events.
 Native workflow binding configuration accepts `default_retention` and
 `schedules`. Per-instance retention overrides the binding default; otherwise
 the default is 30 days. Successful and terminated instances use success
-retention; errored instances use error retention. For example:
+retention; errored instances use error retention. At the retention deadline,
+public history and stream reads stop serving the terminal instance, and
+restart refuses it. The retention alarm reclaims the stored journal and
+chunks. For example:
 
 ```json
 {

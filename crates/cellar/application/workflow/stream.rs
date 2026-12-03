@@ -130,7 +130,7 @@ impl StreamOutput {
         let value = match &self.source {
             Source::Local(storage) => {
                 ensure!(
-                    text(&required(storage)?, "generation")? == self.generation,
+                    text(&required_retained(storage)?, "generation")? == self.generation,
                     "WORKFLOW_ERROR: stream generation retired"
                 );
                 read(storage, &chunk_key(&self.id, self.position))?
@@ -491,7 +491,7 @@ pub(super) fn control(
     method: &str,
     argument: &StructuredValue,
 ) -> Result<StructuredValue> {
-    let meta = required(storage)?;
+    let meta = required_retained(storage)?;
     if method == "__wfStreamOpen" {
         let name = property(argument, "name")?.ok_or_else(|| error("missing stream step name"))?;
         let CloneValue::String(name) = name.root else {

@@ -48,14 +48,7 @@ pub(super) fn status_value(meta: &StructuredValue) -> Result<StructuredValue> {
 /// Expiration is observable without a write. The committed retention alarm owns
 /// physical cleanup; querying must not create a new command/receipt or alarm.
 pub(super) fn read_status(storage: &Storage) -> Result<StructuredValue> {
-    let meta = required(storage)?;
-    ensure!(
-        !(terminal(&meta)?
-            && property(&meta, "expiresMs")?.is_some()
-            && number(&meta, "expiresMs")? <= now() as f64),
-        "WORKFLOW_ERROR: instance does not exist"
-    );
-    status_value(&meta)
+    status_value(&required_retained(storage)?)
 }
 
 pub(super) fn now() -> i64 {
@@ -132,6 +125,20 @@ pub(super) fn terminal(meta: &StructuredValue) -> Result<bool> {
     ))
 }
 
+pub(super) fn retention_expired(meta: &StructuredValue, at: i64) -> Result<bool> {
+    Ok(terminal(meta)?
+        && property(meta, "expiresMs")?.is_some()
+        && number(meta, "expiresMs")? <= at as f64)
+}
+
+pub(super) fn required_retained(storage: &Storage) -> Result<StructuredValue> {
+    let meta = required(storage)?;
+    if retention_expired(&meta, now())? {
+        return Err(error("instance does not exist"));
+    }
+    Ok(meta)
+}
+
 pub(super) fn prefix(generation: &str) -> String {
     format!("__wf.{generation}.")
 }
@@ -170,7 +177,7 @@ fn expire(storage: &Storage, meta: &mut StructuredValue) -> Result<bool> {
         finish_retention(meta, storage)?;
         storage.put_clone(META, meta)?;
     }
-    if number(meta, "expiresMs")? > now() as f64 {
+    if !retention_expired(meta, now())? {
         return Ok(false);
     }
     clear(storage)?;
@@ -354,7 +361,7 @@ impl InstanceCell {
             }
             "__wfPause" | "__wfResume" | "__wfTerminate" => {
                 storage.transaction_sync(|transaction| {
-                    let mut meta = required(transaction)?;
+                    let mut meta = required_retained(transaction)?;
                     let before = meta.clone();
                     let status = text(&meta, "status")?;
                     match method {
@@ -425,7 +432,7 @@ impl InstanceCell {
             }
             "__wfRestart" => {
                 storage.transaction_sync(|transaction| {
-                    let mut meta = required(transaction)?;
+                    let mut meta = required_retained(transaction)?;
                     let old = prefix(&text(&meta, "generation")?);
                     let history = list(transaction, &format!("{old}step."))?;
                     let mut ordinal = None;
@@ -510,6 +517,8 @@ impl InstanceCell {
                         "rollbackError",
                         "rollbackStarted",
                         "started",
+                        "endedMs",
+                        "expiresMs",
                     ] {
                         remove(&mut meta, key)?;
                     }
@@ -533,7 +542,7 @@ impl InstanceCell {
                     check_value(payload, "the event payload")?;
                 }
                 storage.transaction_sync(|transaction| {
-                    let meta = required(transaction)?;
+                    let meta = required_retained(transaction)?;
                     ensure!(
                         !terminal(&meta)?,
                         "WORKFLOW_ERROR: cannot send an event to a terminal instance"

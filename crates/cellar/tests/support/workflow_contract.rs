@@ -24,6 +24,7 @@ pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
 pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
 pub(crate) const UTF16_INSTANCE: &str = "utf16-step-identity";
 pub(crate) const UTF16_NAMES: [u16; 3] = [0xd800, 0xd801, 0xfffd];
+pub(crate) const EXPIRING_STREAM_INSTANCE: &str = "expiring-stream";
 
 pub(crate) fn sink_scope() -> String {
     cellar_native::cell_id::Namespace::new(
@@ -422,7 +423,12 @@ pub(crate) async fn workflow(
             }
             StructuredValue::from_json(json!({"bytes":output.size()}))
         }
-        "stream" => {
+        "stream" | EXPIRING_STREAM_INSTANCE => {
+            let length = if event.instance_id == EXPIRING_STREAM_INSTANCE {
+                3
+            } else {
+                2 * 1024 * 1024 + 17
+            };
             let captured = signals.clone();
             let producer_context = context.clone();
             let mut output = steps
@@ -431,7 +437,7 @@ pub(crate) async fn workflow(
                     let pipe = cellar::sdk::streams::IdentityTransformStream::new();
                     let writer = pipe.writable.get_writer()?;
                     producer_context.wait_until_byte_stream(&pipe.readable, async move {
-                        writer.write(vec![7; 2 * 1024 * 1024 + 17]).await?;
+                        writer.write(vec![7; length]).await?;
                         writer.close().await?;
                         Ok(())
                     })?;
@@ -443,7 +449,7 @@ pub(crate) async fn workflow(
                 assert!(bytes.iter().all(|byte| *byte == 7));
                 total += bytes.len();
             }
-            assert_eq!(total, 2 * 1024 * 1024 + 17);
+            assert_eq!(total, length);
             steps.wait_for_event("finish", "approve").await?;
             StructuredValue::from_json(json!({"bytes":total}))
         }
@@ -701,13 +707,16 @@ pub(crate) async fn worker(
                 CreateOptions {
                     id: Some(id.into()),
                     params: Some(complex()),
-                    retention: if id == "terminate-rollback" {
-                        Retention {
+                    retention: match id {
+                        "terminate-rollback" => Retention {
                             success: None,
                             error: Some(WfDuration::Milliseconds(1.0)),
-                        }
-                    } else {
-                        Default::default()
+                        },
+                        EXPIRING_STREAM_INSTANCE => Retention {
+                            success: Some(WfDuration::Milliseconds(0.0)),
+                            error: None,
+                        },
+                        _ => Default::default(),
                     },
                     ..Default::default()
                 },
