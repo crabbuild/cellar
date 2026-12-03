@@ -755,6 +755,23 @@ minority request and applied-position checks still gate advancement. The
 SQL minority diagnostic separately isolates Raft traffic while retaining
 object-store lease access.
 
+## Constrained KV retry and retained readback
+
+At `c06bd071b`, the managed extent/S3 retry profile at occupancy one passed
+SDK, Native and Axum across two groups. The independent verifier checked 97
+records and matched the lost and recovered operation IDs on each path. The
+attempt manifest has SHA-256
+`3c6123f0b454419e8bbf3650231108819732590aa467a8b234440519823db9e8`.
+The remaining constrained retry profiles and the combined source are open.
+
+The leader driver keeps the original text, bytes and external stream across
+replacement and retained restart. It continues the original list cursor
+through the restarted voter on each public path, checks metadata and expiry
+against an independent voter, then runs the single and bulk deletions. The
+verifier matches the readback to the restarted process and to the original
+read and cursor results, including the external stream's length and digest.
+The expanded physical leader run is pending.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);

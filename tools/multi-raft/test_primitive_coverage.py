@@ -56,6 +56,25 @@ def leader_events(processes):
             for sequence, (kind, subjects) in enumerate(schedule, 1)]
 
 
+def kv_readback_rows():
+    stream = bytes([165]) * 1048613
+    probes = [
+        ("get", b'{"bytes":1048613,"sha256":"' + coverage.sha(stream).encode() + b'"}'),
+        ("get", b"bytes"), ("get", b"json"), ("get_with_metadata", b"metadata"),
+        ("get_many", b"bulk"), ("get_many_with_metadata", b"bulk with metadata"),
+        ("list", b"continued page"),
+    ]
+    records = []
+    for index, (name, value) in enumerate(probes):
+        outcome = {"outcome": "observed", "result_sha256": coverage.sha(value),
+                   "state_sha256": coverage.sha(value), "error_code": None}
+        row = {"symbol": f"cellar::sdk::kv::Namespace::{name}", "expected": outcome,
+               "observed": outcome, "proof": "none", "duplicate_commits": 0}
+        records.extend(({**row, "identity": f"baseline-read-{index}"},
+                        {**copy.deepcopy(row), "identity": f"retained/read-{index}"}))
+    return records
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -207,6 +226,11 @@ class CoverageTests(unittest.TestCase):
                 ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
+            if (entry["id"], scenario) == ("kv-binding", "leader"):
+                records.extend(kv_readback_rows())
+                events = observations["events"]
+                events.append({"sequence": len(events) + 1, "kind": "kv-retained-readback",
+                               "subjects": [process_ids[3]]})
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
@@ -1110,6 +1134,28 @@ class RunCheckTests(unittest.TestCase):
         events[-1]["subjects"] = [revision]
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
+
+    def test_kv_readback_requires_original_reads_and_the_restarted_voter(self):
+        records = kv_readback_rows()
+        events = [{"kind": "retained-restart", "subjects": ["joined"]},
+                  {"kind": "kv-retained-readback", "subjects": ["joined"]}]
+
+        def check():
+            coverage.check_kv_retained_readback({"records": records}, {"events": events},
+                                               {"id": "kv-binding"}, "leader")
+
+        check()
+        events[1]["subjects"] = ["survivor"]
+        with self.assertRaisesRegex(coverage.CoverageError, "retained replacement process"):
+            check()
+        events[1]["subjects"] = ["joined"]
+        stream = records[1]["observed"]
+        stream.update(result_sha256="b" * 64, state_sha256="b" * 64)
+        with self.assertRaisesRegex(coverage.CoverageError, "original values"):
+            check()
+        records[0]["observed"].update(stream)
+        with self.assertRaisesRegex(coverage.CoverageError, "external stream bytes"):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):

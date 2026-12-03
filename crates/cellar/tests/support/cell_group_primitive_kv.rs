@@ -80,6 +80,7 @@ pub struct KvBinding {
     records: BTreeMap<Path, Vec<Record>>,
     pending_sdk: Option<LostSdkPut>,
     pending_http: Vec<LostPut>,
+    retained: BTreeMap<Path, RetainedValues>,
 }
 
 struct Command {
@@ -139,36 +140,41 @@ fn client_id() -> Result<[u8; 16]> {
     Ok(client)
 }
 
-struct Baseline<'a> {
+struct BindingRun<'a> {
     deployment: &'a Deployment,
     path: Path,
     slot: usize,
     client: [u8; 16],
     next: usize,
     records: Vec<Record>,
+    after_restart: bool,
 }
 
-impl Baseline<'_> {
+struct RetainedValues {
+    prefix: String,
+    keys: [Value; 3],
+    reads: [(Value, Value); 6],
+    cursor: String,
+}
+
+impl BindingRun<'_> {
     async fn send(&mut self, operation: Value) -> Result<Value> {
         let slot = &self.deployment.slots[self.slot];
         self.next += 1;
         let reply = match self.path {
-            Path::Sdk => Command::receipt(
+            Path::Sdk => Command::new(self.client, self.next)?
+                .send(self.deployment, &slot.command, &operation)
+                .await
+                .and_then(|reply| Command::receipt(self.deployment, reply)),
+            Path::Native | Path::Axum => call(
                 self.deployment,
-                Command::new(self.client, self.next)?
-                    .send(self.deployment, &slot.command, &operation)
-                    .await?,
-            ),
-            Path::Native | Path::Axum => value(
-                call(
-                    self.deployment,
-                    &slot.public,
-                    self.path,
-                    "KV0",
-                    operation.clone(),
-                )
-                .await?,
-            ),
+                &slot.public,
+                self.path,
+                "KV0",
+                operation.clone(),
+            )
+            .await
+            .and_then(value),
             Path::Admin => anyhow::bail!("operator path cannot run a KV binding request"),
         };
         reply.with_context(|| {
@@ -176,8 +182,13 @@ impl Baseline<'_> {
                 Path::Sdk => Command::id(self.client, self.next),
                 Path::Native | Path::Axum | Path::Admin => format!("slot {}", slot.index),
             };
+            let phase = if self.after_restart {
+                "retained"
+            } else {
+                "baseline"
+            };
             format!(
-                "{} KV {} (operation {}, read type {}, {command})",
+                "{} KV {phase} {} (operation {}, read type {}, {command})",
                 self.path.name(),
                 operation["name"],
                 self.next,
@@ -240,6 +251,11 @@ impl Baseline<'_> {
             Path::Native | Path::Axum => format!("{}/{name}/{}", self.path.name(), self.next),
             Path::Admin => anyhow::bail!("operator path cannot record a KV binding request"),
         };
+        let identity = if self.after_restart {
+            format!("retained/{identity}")
+        } else {
+            identity
+        };
         let expected = outcome(kind, expected_reply, expected_state)?;
         let observed = outcome(kind, reply, state)?;
         self.records.extend(
@@ -284,7 +300,7 @@ impl Baseline<'_> {
         )
     }
 
-    async fn pages(&mut self, prefix: &str, expected_keys: &[Value]) -> Result<()> {
+    async fn pages(&mut self, prefix: &str, expected_keys: &[Value]) -> Result<String> {
         let first = self
             .send(json!({"name":"list","prefix":prefix,"limit":1}))
             .await?;
@@ -292,13 +308,6 @@ impl Baseline<'_> {
             .as_str()
             .filter(|cursor| !cursor.is_empty())
             .context("first KV list cursor")?;
-        let page = |listed: &Value| {
-            json!({
-                "keys": listed["keys"], "list_complete": listed["list_complete"],
-                "has_cursor": listed["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty()),
-                "cache_status": listed["cache_status"],
-            })
-        };
         let expected_state = listing(expected_keys);
         let state = self
             .independent(json!({"name":"list","prefix":prefix,"limit":3}))
@@ -312,6 +321,16 @@ impl Baseline<'_> {
         // Resume the original opaque cursor through a different voter via
         // the same public binding path.
         self.slot = (self.slot + 1) % 3;
+        self.resume_page(prefix, expected_keys, cursor).await?;
+        Ok(cursor.to_owned())
+    }
+
+    async fn resume_page(
+        &mut self,
+        prefix: &str,
+        expected_keys: &[Value],
+        cursor: &str,
+    ) -> Result<()> {
         let last = self
             .send(json!({"name":"list","prefix":prefix,"limit":3,"cursor":cursor}))
             .await?;
@@ -321,11 +340,18 @@ impl Baseline<'_> {
         self.record(
             "list", OutcomeKind::Observed,
             &json!({"keys":expected_keys[1..],"list_complete":true,"has_cursor":false,"cache_status":null}),
-            &page(&last), &expected_state, &observed,
+            &page(&last), &listing(expected_keys), &observed,
         )
     }
 
-    async fn exercise(&mut self) -> Result<()> {
+    async fn observe_values(&mut self, reads: &[(Value, Value)]) -> Result<()> {
+        for (operation, expected) in reads {
+            self.read(operation.clone(), expected.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn exercise(&mut self) -> Result<Option<RetainedValues>> {
         let prefix = format!("case26/ordinary/{}/", self.path.name());
         let limits: cellar::sdk::limits::KvLimits = cellar::sdk::KvLimits::default();
         let text = format!("{prefix}a");
@@ -370,50 +396,63 @@ impl Baseline<'_> {
             stream_value.clone(),
         )
         .await?;
-        self.read(
-            json!({"name":"get","key":stream,"kind":"stream"}),
-            stream_value,
-        )
-        .await?;
-        self.read(
-            json!({"name":"get","key":bytes,"kind":"bytes"}),
-            bytes_value,
-        )
-        .await?;
-        self.read(
-            json!({"name":"get","key":text,"kind":"json"}),
-            json_value.clone(),
-        )
-        .await?;
-        self.read(
-            json!({"name":"get-with-metadata","key":text,"kind":"json"}),
-            with_metadata(&json_value, &metadata),
-        )
-        .await?;
-        self.read(
-            json!({"name":"get-many","keys":[text,missing,text]}),
-            json!([[text, text_value], [missing, null]]),
-        )
-        .await?;
-        self.read(
-            json!({"name":"get-many-with-metadata","keys":[text,missing]}),
-            json!([
-                [text, with_metadata(&text_value, &metadata)],
-                [missing, with_metadata(&Value::Null, &Value::Null)]
-            ]),
-        )
-        .await?;
-        self.pages(&prefix, &[text_key.clone(), bytes_key, stream_key.clone()])
-            .await?;
+        let reads = [
+            (
+                json!({"name":"get","key":stream,"kind":"stream"}),
+                stream_value,
+            ),
+            (
+                json!({"name":"get","key":bytes,"kind":"bytes"}),
+                bytes_value,
+            ),
+            (
+                json!({"name":"get","key":text,"kind":"json"}),
+                json_value.clone(),
+            ),
+            (
+                json!({"name":"get-with-metadata","key":text,"kind":"json"}),
+                with_metadata(&json_value, &metadata),
+            ),
+            (
+                json!({"name":"get-many","keys":[text,missing,text]}),
+                json!([[text, text_value], [missing, null]]),
+            ),
+            (
+                json!({"name":"get-many-with-metadata","keys":[text,missing]}),
+                json!([
+                    [text, with_metadata(&text_value, &metadata)],
+                    [missing, with_metadata(&Value::Null, &Value::Null)]
+                ]),
+            ),
+        ];
+        self.observe_values(&reads).await?;
+        let keys = [text_key, bytes_key, stream_key];
+        let cursor = self.pages(&prefix, &keys).await?;
+        let retained = RetainedValues {
+            prefix,
+            keys,
+            reads,
+            cursor,
+        };
+        if self.deployment.standby.is_some() {
+            return Ok(Some(retained));
+        }
+        self.cleanup(&retained).await?;
+        Ok(None)
+    }
+
+    async fn cleanup(&mut self, values: &RetainedValues) -> Result<()> {
+        let [text, bytes, stream] = &values.keys;
         self.write(
-            json!({"name":"delete","key":bytes}),
-            json!({"name":"list","prefix":prefix}),
-            listing(&[text_key, stream_key]),
+            json!({"name":"delete","key":bytes["name"]}),
+            json!({"name":"list","prefix":values.prefix}),
+            listing(&[text.clone(), stream.clone()]),
         )
         .await?;
+        let missing = format!("{}missing", values.prefix);
         self.write(
-            json!({"name":"delete-many","keys":[text,stream,missing]}),
-            json!({"name":"list","prefix":prefix}),
+            json!({"name":"delete-many","keys":[text["name"],stream["name"],missing]}),
+            json!({"name":"list","prefix":values.prefix}),
             listing(&[]),
         )
         .await
@@ -422,6 +461,14 @@ impl Baseline<'_> {
 
 fn listing(keys: &[Value]) -> Value {
     json!({"keys":keys,"list_complete":true,"cursor":null,"cache_status":null})
+}
+
+fn page(listed: &Value) -> Value {
+    json!({
+        "keys": listed["keys"], "list_complete": listed["list_complete"],
+        "has_cursor": listed["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty()),
+        "cache_status": listed["cache_status"],
+    })
 }
 
 const SDK_KEY: &str = "case26/ordinary/sdk-retry";
@@ -553,15 +600,18 @@ impl FamilyDriver for KvBinding {
             match phase {
                 Phase::Baseline => {
                     for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
-                        let mut baseline = Baseline {
+                        let mut baseline = BindingRun {
                             deployment,
                             path,
                             slot,
                             client: client_id()?,
                             next: 0,
                             records: Vec::new(),
+                            after_restart: false,
                         };
-                        baseline.exercise().await?;
+                        if let Some(values) = baseline.exercise().await? {
+                            self.retained.insert(path, values);
+                        }
                         self.records.insert(path, baseline.records);
                     }
                 }
@@ -594,6 +644,37 @@ impl FamilyDriver for KvBinding {
                         .push(recover_sdk_reply(deployment, pending, joined, faults).await?);
                     for pending in std::mem::take(&mut self.pending_http) {
                         pending.recover_reply(deployment, joined, faults).await?;
+                    }
+                    if let Some(slot) = joined {
+                        ensure!(
+                            self.retained.len() == Path::APPLICATION.len(),
+                            "missing baseline values for retained KV readback"
+                        );
+                        for (path, values) in std::mem::take(&mut self.retained) {
+                            let mut recovered = BindingRun {
+                                deployment,
+                                path,
+                                slot,
+                                client: client_id()?,
+                                next: 0,
+                                records: Vec::new(),
+                                after_restart: true,
+                            };
+                            recovered.observe_values(&values.reads).await?;
+                            recovered
+                                .resume_page(&values.prefix, &values.keys, &values.cursor)
+                                .await?;
+                            recovered.cleanup(&values).await?;
+                            self.records
+                                .get_mut(&path)
+                                .context("missing retained KV baseline")?
+                                .extend(recovered.records);
+                            faults.push(
+                                path,
+                                "kv-retained-readback",
+                                &deployment.slots[slot].process,
+                            );
+                        }
                     }
                 }
             }

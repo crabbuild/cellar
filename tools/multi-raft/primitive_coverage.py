@@ -8,6 +8,7 @@ producer's symbol list.
 """
 
 import argparse
+from collections import Counter
 import hashlib
 import heapq
 import io
@@ -689,6 +690,39 @@ def check_kv_operator_replacement(ledger, observations, entry, scenario, config)
             "Retained KV revision lacks a committed edit in its original ledger")
 
 
+def check_kv_retained_readback(ledger, observations, entry, scenario):
+    if (entry["id"], scenario) != ("kv-binding", "leader"):
+        return
+    events = [event for event in observations["events"]
+              if event["kind"] in {"retained-restart", "kv-retained-readback"}]
+    require([event["kind"] for event in events] == ["retained-restart", "kv-retained-readback"]
+            and len(events[0]["subjects"]) == 1 and events[0]["subjects"] == events[1]["subjects"],
+            "KV readback must use the retained replacement process after restart")
+
+    namespace = "cellar::sdk::kv::Namespace::"
+    counts = {namespace + name: count for name, count in (
+        ("get", 3), ("get_with_metadata", 1), ("get_many", 1),
+        ("get_many_with_metadata", 1), ("list", 1),
+    )}
+    before, after = Counter(), Counter()
+    for row in ledger["records"]:
+        result = row["observed"]
+        if row["symbol"] in counts and result["outcome"] == "observed":
+            key = row["symbol"], result["result_sha256"], result["state_sha256"]
+            target = after if row["identity"].startswith("retained/") else before
+            target[key] += 1
+    observed = Counter()
+    for (symbol, _, _), count in after.items():
+        observed[symbol] += count
+    require(observed == counts and not (after - before),
+            "KV retained reads must match the original values, metadata and continued page")
+    streamed = bytes([165]) * (1024 * 1024 + 37)
+    stream_sha = sha(json.dumps({"bytes": len(streamed), "sha256": sha(streamed)},
+                                separators=(",", ":")).encode())
+    require(after[(namespace + "get", stream_sha, stream_sha)] == 1,
+            "KV retained readback is missing the original external stream bytes")
+
+
 def check_queue_groups(observations, entry, scenario, config):
     if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
         return
@@ -838,6 +872,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+        check_kv_retained_readback(ledger, observations, entry, scenario)
         check_queue_groups(observations, entry, scenario, config)
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
@@ -1007,6 +1042,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+    check_kv_retained_readback(ledger, observations, entry, scenario)
     check_queue_groups(observations, entry, scenario, config)
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)

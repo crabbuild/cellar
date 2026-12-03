@@ -604,8 +604,10 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
    SQL leader run at `1eb92fe98` passed SDK, Native and Axum in the managed
    materialized/Quorum profile at occupancy one across two groups. The
    independent verifier checked 187 records through reply loss, quorum
-   refusal, standby replacement and retained restart. Finish constrained KV
-   retry and both leader matrices on the combined source.
+   refusal, standby replacement and retained restart. The first constrained
+   KV retry profile passed all three paths. Finish the KV retry and SQL/KV
+   leader matrices, including retained KV readback, on the
+   [constrained runner](primitive-runner.md#constrained-kv-retry-and-retained-readback).
    Exercise cross-voter bookmarks, write rollback, history-qualified revisions
    and TTL with different voter clocks before and after standby replacement
    and retained restart. The signed KV operator condition protects against
