@@ -241,6 +241,13 @@ python3 tools/multi-raft/primitive_guest_lifecycle_probe.py --runtime V8 --image
 
 Use `--runtime Node` or `--runtime CPython` with its image and fresh report
 paths for the other runtimes. Omitting `--runtime` selects CPython.
+The default is unmanaged materialized Quorum with one cell per group.
+Select `--namespace managed`, `--image-storage extents`, `--minimum s3`,
+and `--occupancy 2` independently. Every voter must prove both group
+histories and the selected occupancy before the kill. The survivors must
+prove the same deployment, including the second cell in each group when
+selected. The diagnostic verifies public readback. S3 archive-cut verification
+and formal lifecycle ledger entries require their own evidence.
 
 The packaged SQL diagnostic uses `Context.sql("DB").query` from a guest cell
 and places the shared SQL database in a separate RF3 group. For V8, use its

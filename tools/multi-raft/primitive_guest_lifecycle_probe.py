@@ -25,7 +25,7 @@ DEPLOYMENT = {"target": "sql", "image": "materialized", "minimum": "quorum",
               "namespace": "unmanaged", "occupancy": 1, "guest_storage_retry": True}
 EMPTY = {"checkpoint": None, "neighbor": None, "forbidden_present": False}
 PARKED = {"checkpoint": "held", "neighbor": "published", "forbidden_present": False}
-GROUP_HISTORY = re.compile(r"probe/[0-9a-f]{32}/[0-9a-f]{32}")
+GROUP_HISTORY = re.compile(r"(?:probe|sql)/[0-9a-f]{32}/[0-9a-f]{32}")
 TRANSPORT_LOSS = {52, 55, 56}  # Connected, then the owner stopped the exchange.
 PUBLIC_REQUEST_SECONDS = 30  # Same client bound as the packaged storage retry.
 OWNER_SAMPLE_SECONDS = 5
@@ -53,7 +53,28 @@ def request(platform, slot, path, *, method="GET", observer=False, payload=None,
     return code, int(status), json.loads(body) if status == b"200" else None
 
 
-def owner(platform, slots, *, previous=None):
+def observe_profiles(platform, slots, deployment, *, expected=None):
+    groups = expected
+    for slot in slots:
+        code, status, view = request(platform, slot, "/observe", observer=True)
+        require(code == 0 and status == 200 and view["slot"] == slot
+                and (view["image"], view["minimum"], view["mode"]) ==
+                (deployment["image"], deployment["minimum"], deployment["namespace"]),
+                "A voter did not prove the selected guest deployment")
+        observed = view["groups"]
+        require(isinstance(observed, list) and len(observed) == 2
+                and all(coverage.matches(group["history"], GROUP_HISTORY)
+                        and group["history"].startswith(namespace + "/")
+                        and group["voters"] == [1, 2, 3]
+                        and type(group["cells"]) is int and group["cells"] == deployment["occupancy"]
+                        for group, namespace in zip(observed, ("probe", "sql"), strict=True)),
+                "A voter did not prove both occupied RF3 groups")
+        require(groups is None or observed == groups, "Guest voters reported different group histories")
+        groups = observed
+    return groups
+
+
+def owner(platform, slots, history, occupancy, *, previous=None):
     deadline = time.monotonic() + OBSERVATION_SECONDS
     while time.monotonic() < deadline:
         views = []
@@ -61,31 +82,42 @@ def owner(platform, slots, *, previous=None):
             code, status, view = request(platform, slot, "/observe/lifecycle-owner", observer=True, deadline=deadline)
             if code or status != 200:
                 break
-            require(view["slot"] == slot and view["member"] == slot + 1 and view["cells"] in (0, 1)
-                    and coverage.matches(view["history"], GROUP_HISTORY)
+            require(view["slot"] == slot and view["member"] == slot + 1
+                    and type(view["cells"]) is int and 0 <= view["cells"] <= occupancy
+                    and view["history"] == history
                     and view["term"] > 0 and view["applied"] > 0,
                     "A voter reported an unrelated lifecycle authority")
             views.append(view)
         if len(views) == len(slots):
             first = views[0]
             if all((v["history"], v["term"], v["leader"], v["cells"]) ==
-                   (first["history"], first["term"], first["leader"], 1) for v in views):
+                   (first["history"], first["term"], first["leader"], occupancy) for v in views):
                 leader = next((v for v in views if v["leader"] == v["member"] and v["ready"]), None)
-                if leader and (previous is None or (leader["term"] > previous["term"]
-                                and leader["history"] == previous["history"])):
+                if leader and (previous is None or leader["term"] > previous["term"]):
                     return leader
         time.sleep(0.05)
     raise RunnerError("The original physical storage group did not settle")
 
 
-def exercise(platform, processes, record):
+def exercise(platform, processes, record, deployment):
     slots = tuple(range(INITIAL_VOTERS))
     peer = {"count": 5, "writes": 1}
     require(request(platform, 2, "/peer-cells/one", method="POST", payload={"id": "peer", "delta": 5})
             == (0, 200, peer), "The second storage group did not publish its independent write")
     require(request(platform, 0, "/lifecycle/state") == (0, 200, EMPTY),
             "The lifecycle cell did not enroll with empty fixture state")
-    before = owner(platform, slots)
+    additional = []
+    if deployment["occupancy"] == 2:
+        for slot, path, delta in [(1, "/cells/two", 7), (2, "/peer-cells/two", 9)]:
+            state = {"count": delta, "writes": 1}
+            require(request(platform, slot, path, method="POST", payload={"id": "other", "delta": delta})
+                    == (0, 200, state), "An additional public guest cell did not commit")
+            additional.append((path, state))
+    groups = observe_profiles(platform, slots, deployment)
+    record["groups"] = groups
+    history = groups[0]["history"]
+    occupancy = deployment["occupancy"]
+    before = owner(platform, slots, history, occupancy)
     record["original_owner"] = before
     old = before["slot"]
     others = tuple(slot for slot in slots if slot != old)
@@ -116,7 +148,7 @@ def exercise(platform, processes, record):
         exit_code, status, _ = held.result()
         require(exit_code in TRANSPORT_LOSS and status is None,
                 "The outstanding guest call did not lose its response on process death")
-    successor = owner(platform, others, previous=before)
+    successor = owner(platform, others, history, occupancy, previous=before)
     require(successor["applied"] >= observed["applied"], "The successor lost the original applied prefix")
     require(request(platform, successor["slot"], "/lifecycle/ready") == (0, 200, False),
             "A successor process inherited an in-memory guest callback")
@@ -124,13 +156,21 @@ def exercise(platform, processes, record):
     require(final == (0, 200, PARKED), "The successor lost a checkpoint or published a stale guest write")
     require(request(platform, successor["slot"], "/peer-cells/one") == (0, 200, peer),
             "The other storage history changed when the callback owner died")
+    for path, expected in additional:
+        require(request(platform, successor["slot"], path) == (0, 200, expected),
+                "An additional guest cell changed after owner loss")
+    observe_profiles(platform, others, deployment, expected=groups)
     record.update(successor=successor, held_transport_exit=exit_code,
-                  state=final[2], peer_state=peer)
+                  state=final[2], peer_state=peer, additional_states=dict(additional))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", choices=GUEST_FEATURES, default="CPython")
+    parser.add_argument("--image-storage", choices=("materialized", "extents"), default=DEPLOYMENT["image"])
+    parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
+    parser.add_argument("--namespace", choices=("managed", "unmanaged"), default=DEPLOYMENT["namespace"])
+    parser.add_argument("--occupancy", type=int, choices=(1, 2), default=DEPLOYMENT["occupancy"])
     for flag in ("image", "colima-profile"):
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("colima-home", "report", "private"):
@@ -154,15 +194,16 @@ def main():
     package, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
     guest = allocate_guest_run(lab)
     ident = runtime.lower() + "-owner-" + secrets.token_hex(6)
-    deployment = {**DEPLOYMENT, "feature": feature}
-    platform = Docker(lab, args.image, guest, private / ident, "unmanaged", deployment, ident,
+    deployment = {**DEPLOYMENT, "feature": feature, "image": args.image_storage, "minimum": args.minimum,
+                  "namespace": args.namespace, "occupancy": args.occupancy}
+    platform = Docker(lab, args.image, guest, private / ident, args.namespace, deployment, ident,
                       package_files=package_files, runtime=runtime)
     record = {"scope": "diagnostic", "source_revision": revision, "image": args.image, "runtime": runtime,
-              "binaries": binaries, "application": package, "run": ident, "status": "failed"}
+              "binaries": binaries, "application": package, "run": ident, "configuration": deployment, "status": "failed"}
     try:
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, binaries["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
-        exercise(platform, processes, record)
+        exercise(platform, processes, record, deployment)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         record["failure"] = redact(str(error), platform.secret_values())

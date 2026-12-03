@@ -522,6 +522,14 @@ JavaScript and 592 Python cells.
    the callback is parked. That read and the stateless release take no
    checkpoints of their own. Pinned metadata and the JavaScript package
    build passed. Live counter measurements remain due.
+   The packaged guest owner-loss driver accepts both namespace modes,
+   image forms, minima and occupancies. It checks two exact occupied RF3
+   groups before the kill and again on the survivors. At occupancy two,
+   it writes both additional cells through ordinary ingress and verifies
+   their original results after the failure. Driver controls passed
+   across all 16 profile combinations, including refusal of a mismatched
+   minimum or moved group. The physical profiles and exact S3 archive-cut
+   evidence for lifecycle acceptance remain due.
    The hosted `python-axum-websockets` suite passed on owned RustFS with
    host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
    preserved the surviving Python Room sessions, their ordered frames and
