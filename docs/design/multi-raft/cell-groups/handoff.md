@@ -962,7 +962,10 @@ and repeat both RustFS startup paths within their original deadlines.
    bytes leaves that slot available, and a late PUT at its exact allocation
    remains collectible. The isolated collector regression advanced three
    missing allocations with a limit of one per pass and reclaimed the late
-   PUT. The public native and RustFS protocol runs remain due.
+   PUT. The archive collector now carries the same retirement limit across
+   its indexed payload namespaces. Its regression puts a missing allocation
+   first and requires the second namespace's body to remain until the next
+   pass. The public native and RustFS protocol runs remain due.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 cases 3 and 22 interrupted callbacks, nested transactions and output gates,

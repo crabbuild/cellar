@@ -641,6 +641,16 @@ impl CellGroupPayloadStore {
         limits: CellGroupPayloadCollectionLimits,
         timeout: Duration,
     ) -> Result<CellGroupPayloadCollectionReport> {
+        self.collect_counting_retirements(limits, timeout)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    pub(in crate::raft::cell_groups) async fn collect_counting_retirements(
+        &self,
+        limits: CellGroupPayloadCollectionLimits,
+        timeout: Duration,
+    ) -> Result<(CellGroupPayloadCollectionReport, usize)> {
         if !(1..=65_536).contains(&limits.max_scan_objects)
             || limits.max_delete_objects > limits.max_scan_objects
         {
@@ -735,7 +745,7 @@ impl CellGroupPayloadStore {
                         .ok_or(CellGroupPayloadError::Overloaded)?;
                 }
             }
-            Ok(report)
+            Ok((report, limits.max_delete_objects - remaining))
         })
         .await
         .map_err(|_| CellGroupPayloadError::DeadlineExceeded)?

@@ -8,6 +8,10 @@ use futures_util::TryStreamExt;
 use object_store::{PutMode, UpdateVersion};
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Duration};
 
+#[cfg(test)]
+#[path = "payloads_tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Namespace {
@@ -431,6 +435,7 @@ impl CellGroupArchiveRegistry {
                             .collect();
                         let pending = protection.pending_generations.into_iter().collect();
                         let mut report = super::super::CellGroupPayloadCollectionReport::default();
+                        let mut remaining_retirements = limits.max_delete_objects;
                         for namespace in index.namespaces {
                             let max_scan_objects = limits
                                 .max_scan_objects
@@ -439,11 +444,7 @@ impl CellGroupArchiveRegistry {
                                 .ok_or(CellGroupArchiveError::Limit)?;
                             let remaining = super::super::CellGroupPayloadCollectionLimits {
                                 max_scan_objects,
-                                max_delete_objects: limits
-                                    .max_delete_objects
-                                    .checked_sub(report.deleted_objects)
-                                    .ok_or(CellGroupArchiveError::Limit)?
-                                    .min(max_scan_objects),
+                                max_delete_objects: remaining_retirements.min(max_scan_objects),
                             };
                             let cluster =
                                 cellar_logic::consensus::ClusterId::new(namespace.cluster)
@@ -468,10 +469,11 @@ impl CellGroupArchiveRegistry {
                                 )
                                 .await
                                 .map_err(CellGroupArchiveError::Payload)?;
-                            let pass = store
-                                .collect(remaining, timeout)
+                            let (pass, processed) = store
+                                .collect_counting_retirements(remaining, timeout)
                                 .await
                                 .map_err(CellGroupArchiveError::Payload)?;
+                            remaining_retirements -= processed;
                             report.scanned_objects += pass.scanned_objects;
                             report.protected_objects += pass.protected_objects;
                             report.deleted_objects += pass.deleted_objects;

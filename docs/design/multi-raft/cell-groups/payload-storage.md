@@ -171,7 +171,9 @@ It never treats an unordered truncated first page as a complete mark. Each pass
 charges `max_delete_objects` for each allocation it processes for retirement
 or deletion. A first retirement consumes a slot even if its bytes are missing.
 A completed tombstone whose payload is still absent leaves its slot available
-for another allocation.
+for another allocation. An archive registry shares that retirement limit across
+all indexed namespaces, including when they use separate object stores. The
+report counts the objects and bytes actually deleted.
 
 An irreversible CAS tombstone precedes DELETE. Allocation IDs prevent delayed
 DELETEs from touching a later publication of identical content. Tombstones stay
