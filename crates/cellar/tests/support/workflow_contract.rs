@@ -49,6 +49,7 @@ pub(crate) struct Signals {
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
     pub(crate) v2_rollback: Mutex<Vec<(String, u64)>>,
+    pub(crate) compensation_overlap: AtomicBool,
     pub(crate) stream_runs: AtomicUsize,
     pub(crate) extra_cells: Mutex<Vec<String>>,
     pub(crate) subscribed: Notify,
@@ -258,11 +259,17 @@ pub(crate) async fn workflow(
                             let ctx = ctx.clone();
                             async move {
                                 assert_eq!(rollback.output.unwrap().to_json()?, json!(name));
-                                reverse
-                                    .v2_rollback
-                                    .lock()
-                                    .unwrap()
-                                    .push((name.into(), rollback.ctx.attempt));
+                                {
+                                    let mut observed = reverse.v2_rollback.lock().unwrap();
+                                    if restarting
+                                        && name == "reserve"
+                                        && observed.iter().any(|(step, _)| step == name)
+                                        && !reverse.hung_dropped.load(Ordering::SeqCst)
+                                    {
+                                        reverse.compensation_overlap.store(true, Ordering::SeqCst);
+                                    }
+                                    observed.push((name.into(), rollback.ctx.attempt));
+                                }
                                 if failing {
                                     return Err(
                                         StepFailure::non_retryable("refund rejected").into()

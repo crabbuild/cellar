@@ -440,7 +440,7 @@ enum Scenario {
     Scheduled,
     Status,
     Deletion,
-    Compensation,
+    Compensation(compensation::Cut),
 }
 
 pub async fn qualify(real: bool, external: bool) -> Result<()> {
@@ -468,11 +468,19 @@ pub async fn deletion_progress(real: bool, external: bool) -> Result<()> {
 }
 
 pub async fn compensation_recovery(real: bool) -> Result<()> {
+    compensation_case(real, compensation::Cut::RetainedRestart).await
+}
+
+pub async fn compensation_transfer(real: bool) -> Result<()> {
+    compensation_case(real, compensation::Cut::LiveTransfer).await
+}
+
+async fn compensation_case(real: bool, cut: compensation::Cut) -> Result<()> {
     for extents in [false, true] {
-        Box::pin(case(real, false, extents, Scenario::Compensation))
+        Box::pin(case(real, false, extents, Scenario::Compensation(cut)))
             .await
             .with_context(|| {
-                format!("Workflow compensation recovery RustFS={real} extents={extents}")
+                format!("Workflow compensation {cut:?} RustFS={real} extents={extents}")
             })?;
     }
     Ok(())
@@ -583,8 +591,11 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     }
                 } else if matches!(scenario, Scenario::Status) {
                     "workflow-status-progress"
-                } else if matches!(scenario, Scenario::Compensation) {
-                    "workflow-compensation"
+                } else if let Scenario::Compensation(cut) = scenario {
+                    match cut {
+                        compensation::Cut::RetainedRestart => "workflow-compensation",
+                        compensation::Cut::LiveTransfer => "workflow-compensation-transfer",
+                    }
                 } else if external {
                     if scheduled {
                         "workflow-scheduled-axum"
@@ -608,7 +619,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     });
     let signals = Arc::new(contract::Signals::default());
     let (app, mut config) = application(signals.clone(), scheduled)?;
-    if matches!(scenario, Scenario::Compensation) {
+    if matches!(scenario, Scenario::Compensation(_)) {
         config.workflow_bindings[0].settings.definition = Some(compensation::original_definition());
     }
     let mut fixture = Fixture::with_namespaces(
@@ -674,8 +685,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 deletion::exercise(&mut cluster, &signals).await?;
                 return Ok(());
             }
-            if matches!(scenario, Scenario::Compensation) {
-                compensation::exercise(&mut cluster, &signals, group).await?;
+            if let Scenario::Compensation(cut) = scenario {
+                compensation::exercise(&mut cluster, &signals, group, cut).await?;
                 return Ok(());
             }
             if matches!(scenario, Scenario::Status) {

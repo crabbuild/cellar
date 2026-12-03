@@ -220,6 +220,11 @@ The fixture also compares a bounded operator history page during the hold,
 after the refused startup and retained restart, and after completion. These
 checks bind the resumed attempt to the original definition, generation and
 event prefix, and require the rejected deployment to enter zero callbacks.
+The live-election variant transfers the Workflow group while a compensation
+callback waits. It requires fresh quorum membership in the next term and
+unchanged voter boots. The old callback must drop before the successor enters
+the original pending attempt. The exact history prefix and the independently
+committed compensation effects verify that the completed step stays complete.
 
 The common callback budget is bounded to 300 seconds; long sleeps and event
 waits release that owner, but continuous callback work must fit its admitted

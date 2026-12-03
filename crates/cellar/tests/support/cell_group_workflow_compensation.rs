@@ -1,10 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! The committed compensation prefix survives shutdown of its active owner.
+//! The committed compensation prefix survives restart and leader transfer.
 use super::*;
 
 const INSTANCE: &str = "cancel-restart";
 const DEFINITION_VERSION: &str = "cancel-restart-v1";
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Cut {
+    RetainedRestart,
+    LiveTransfer,
+}
 
 pub(super) fn original_definition() -> cellar::sdk::workflow::Definition {
     definition(DEFINITION_VERSION)
@@ -104,10 +110,51 @@ async fn history_page(cluster: &ManagedCluster) -> Result<serde_json::Value> {
     Ok(body["result"].clone())
 }
 
+async fn transfer_owner(
+    cluster: &ManagedCluster,
+    history: GroupHistory,
+    previous: usize,
+) -> Result<()> {
+    let successor = (previous + 1) % cluster.hosts.len();
+    let member = MemberId::new(u64::try_from(successor)? + 1)?;
+    let sender = cluster.hosts[previous].group(history)?;
+    let target = cluster.hosts[successor].group(history)?;
+    let before = sender.replication_status(TIMEOUT).await?;
+    sender
+        .transfer_leadership(
+            LeadershipTransfer {
+                target: member,
+                expected_term: before.term,
+                expected_revision: before.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await
+        .context("transfer the active compensation owner")?;
+    let cut = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let state = target.status().await?;
+            let former = sender.status().await?;
+            if state.ready && state.leader == Some(member.get()) && former.leader == state.leader {
+                break Ok::<_, anyhow::Error>(target.quorum_membership(TIMEOUT).await?);
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("election while the previous Workflow owner is still running")??;
+    ensure!(
+        cut.configuration().voters == [1, 2, 3],
+        "Workflow election changed RF3 membership"
+    );
+    Ok(())
+}
+
 pub(super) async fn exercise(
     cluster: &mut ManagedCluster,
     signals: &contract::Signals,
     group: GroupHistory,
+    cut: Cut,
 ) -> Result<()> {
     call(cluster, "create", INSTANCE).await?;
     state(cluster, INSTANCE, "waiting").await?;
@@ -163,14 +210,33 @@ pub(super) async fn exercise(
         .replication_status(TIMEOUT)
         .await?
         .term;
-    named_service::restart_with_probe(cluster, |cluster, generation| {
-        Box::pin(refuse_changed_definition(cluster, generation))
-    })
-    .await?;
-    ensure!(
-        signals.hung_dropped.load(Ordering::SeqCst),
-        "old callback was not joined"
-    );
+    let boots: Vec<_> = cluster
+        .hosts
+        .iter()
+        .map(|host| host.identity().process)
+        .collect();
+    match cut {
+        Cut::RetainedRestart => {
+            named_service::restart_with_probe(cluster, |cluster, generation| {
+                Box::pin(refuse_changed_definition(cluster, generation))
+            })
+            .await?;
+            ensure!(
+                signals.hung_dropped.load(Ordering::SeqCst),
+                "old callback was not joined"
+            );
+        }
+        Cut::LiveTransfer => {
+            transfer_owner(cluster, group, old_leader).await?;
+            cellar::asyncrt::timeout(TIMEOUT, async {
+                while !signals.hung_dropped.load(Ordering::SeqCst) {
+                    cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("the live election did not fence the old Workflow callback")?;
+        }
+    }
     // The claim already holds a persisted lease for the original callback
     // budget plus one second. Let that lease become due and keep the ordinary
     // observation budget. No request to the instance can wake it here.
@@ -179,7 +245,26 @@ pub(super) async fn exercise(
     let remaining = (lease + TIMEOUT).saturating_sub(elapsed);
     cellar::asyncrt::timeout(remaining, signals.rollback_started.notified())
         .await
-        .context("retained compensation did not resume by the original lease bound")?;
+        .context("compensation did not resume by the original lease bound")?;
+    ensure!(
+        !signals.compensation_overlap.load(Ordering::SeqCst),
+        "two owners entered the same pending compensation before the previous callback joined"
+    );
+    let observed_boots: Vec<_> = cluster
+        .hosts
+        .iter()
+        .map(|host| host.identity().process)
+        .collect();
+    match cut {
+        Cut::RetainedRestart => ensure!(boots
+            .iter()
+            .zip(&observed_boots)
+            .all(|(before, after)| before != after)),
+        Cut::LiveTransfer => ensure!(
+            boots == observed_boots,
+            "a voter restarted during live Workflow transfer"
+        ),
+    }
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
     ensure!(
         cluster.hosts[leader]
@@ -197,7 +282,7 @@ pub(super) async fn exercise(
     ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
     ensure!(
         history_page(cluster).await? == pending,
-        "refused deployment or resumed callback changed the proven history prefix"
+        "owner cut {cut:?} changed the proven history prefix"
     );
 
     signals.release_rollback.notify_one();
