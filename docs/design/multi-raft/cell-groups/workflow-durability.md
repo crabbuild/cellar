@@ -50,6 +50,9 @@ An event wait uses the matching event's committed arrival time. A callback
 that resumes after its deadline can consume an event recorded before that
 deadline. An event recorded at or after the deadline remains queued and
 cannot satisfy that wait.
+Resume shifts pending sleep, event and retry deadlines by the elapsed
+pause. It scans the current step and compensation journals one record at
+a time and writes only records whose deadlines change.
 Late completion cannot clear a replacement installation or write another
 Workflow generation's journal. Step results recheck generation and control
 state before resuming the handler, including when a proof had yielded the

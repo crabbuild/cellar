@@ -933,6 +933,14 @@ and repeat both RustFS startup paths within their original deadlines.
    samples brackets all three concurrent readbacks after the rewind.
    It keeps the original rewind cap and requires the whole readback batch
    to finish before the earliest original expiry.
+   The pinned `33531a087` Docker/RustFS extent/S3 pilot reached idle expiry
+   and applied all three backward clock offsets. Its journal records 1,964 ms
+   between the first and last offset. The Native HTTP read reached the
+   resource query after the rewind and returned `Runtime(DeadlineExceeded)`
+   at its original 15-second limit. The receiving and fallback voter logs
+   also show query deadlines. This run produced no TTL absence result.
+   Measure clock installation skew and the first successful quorum barrier
+   before repeating the three public readbacks under the existing clock cap.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
@@ -980,6 +988,9 @@ and repeat both RustFS startup paths within their original deadlines.
    checks the same control cut before settling a returned failure, so a
    committed pause defers the recorded outcome to resume. The native
    fixtures exercise both cuts and verify no extra compensation attempt.
+   Resume pages through the current step and compensation journals and
+   shifts only pending deadlines. Queued event payloads stay outside the
+   scan and completed step results keep their original bytes.
 5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
    The filesystem fixture at `0dbd70d78` restored file and business bytes
    from the older archive in both native image modes under the two-receipt

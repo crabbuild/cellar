@@ -114,6 +114,37 @@ pub(super) fn list(storage: &Storage, prefix: &str) -> Result<Vec<(String, Struc
         .collect())
 }
 
+fn resume_timers(storage: &Storage, generation: &str, offset: f64) -> Result<()> {
+    if offset == 0.0 {
+        return Ok(());
+    }
+    let ledger = prefix(generation);
+    for journal in ["step", "rollback"] {
+        // Completed steps may hold large results. Read one journal row at a
+        // time and keep event payloads and other generation data out of the scan.
+        let mut options = ListOptions {
+            prefix: Some(format!("{ledger}{journal}.")),
+            limit: Some(1),
+            ..Default::default()
+        };
+        while let Some((key, stored)) = storage.list_clone(&options)?.pop() {
+            let mut record = stored.value;
+            let timestamp = match text(&record, "status")?.as_str() {
+                "retrying" => Some("nextAt"),
+                "sleeping" | "waiting" => Some("deadline"),
+                _ => None,
+            };
+            if let Some(timestamp) = timestamp {
+                let at = number(&record, timestamp)?;
+                put_number(&mut record, timestamp, at + offset)?;
+                storage.put_clone(&key, &record)?;
+            }
+            options.start_after = Some(key);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn required(storage: &Storage) -> Result<StructuredValue> {
     read(storage, META)?.ok_or_else(|| error("instance does not exist"))
 }
@@ -391,30 +422,17 @@ impl InstanceCell {
                                 transaction.set_alarm(now())?;
                             } else {
                                 ensure!(status == "paused", "WORKFLOW_ERROR: cannot resume an instance with status {status:?}");
+                                let resumed_at = now();
                                 let paused = property(&meta, "pausedMs")?
                                     .map(|value| match value.root {
                                         CloneValue::Number(value) => Ok(value),
                                         _ => Err(error("invalid paused timestamp")),
-                                    }).transpose()?.unwrap_or(now() as f64);
-                                let offset = (now() as f64 - paused).max(0.0);
-                                let ledger = prefix(&text(&meta, "generation")?);
-                                for (key, mut record) in list(transaction, &ledger)?.into_iter().filter(|(key,_)| key.starts_with(&format!("{ledger}step.")) || key.starts_with(&format!("{ledger}rollback."))) {
-                                    match text(&record, "status")?.as_str() {
-                                        "retrying" => {
-                                            let at = number(&record, "nextAt")?;
-                                            put_number(&mut record, "nextAt", at + offset)?;
-                                        }
-                                        "sleeping" | "waiting" => {
-                                            let at = number(&record, "deadline")?;
-                                            put_number(&mut record, "deadline", at + offset)?;
-                                        }
-                                        _ => {}
-                                    }
-                                    transaction.put_clone(&key, &record)?;
-                                }
+                                    }).transpose()?.unwrap_or(resumed_at as f64);
+                                let offset = (resumed_at as f64 - paused).max(0.0);
+                                resume_timers(transaction, &text(&meta, "generation")?, offset)?;
                                 remove(&mut meta, "pausedMs")?;
                                 put_field(&mut meta, "status", json!("queued"))?;
-                                transaction.set_alarm(now())?;
+                                transaction.set_alarm(resumed_at)?;
                             }
                         }
                         _ => {
