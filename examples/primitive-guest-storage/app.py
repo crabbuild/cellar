@@ -340,6 +340,12 @@ class StorageProbe:
             return await sql_binding(request, ctx)
         if request.path.startswith("/lifecycle/"):
             return await lifecycle_cell(request, ctx)
+        if request.path == "/named-shutdown/hold":
+            if request.method != "POST":
+                return Response.json({"error": "method not allowed"}, status=405)
+            return await ctx.namespace("PEERS").get_by_name("one").fetch(
+                Request("http://storage-peer/lifecycle/hold", method="POST")
+            )
         if request.path in ("/named-retry/buffered", "/named-retry/stream"):
             return await call_peer(request, ctx, request.path == "/named-retry/stream")
         if request.path == "/storage":
@@ -420,6 +426,20 @@ async def fetch(request, ctx):
         )
     if request.path.startswith("/lifecycle/"):
         return await lifecycle(request, ctx)
+    if request.path == "/named-shutdown/hold":
+        if request.method != "POST":
+            return Response.json({"error": "method not allowed"}, status=405)
+        return await ctx.namespace("PROBES").get_by_name("one").fetch(
+            Request("http://storage-probe/named-shutdown/hold", method="POST")
+        )
+    if request.path in ("/named-shutdown/state", "/named-shutdown/neighbor"):
+        method = "GET" if request.path == "/named-shutdown/state" else "POST"
+        if request.method != method:
+            return Response.json({"error": "method not allowed"}, status=405)
+        operation = request.path.removeprefix("/named-shutdown")
+        return await ctx.namespace("PEERS").get_by_name("one").fetch(
+            Request("http://storage-peer/lifecycle" + operation, method=method)
+        )
     if request.path in ("/named-retry/buffered", "/named-retry/stream"):
         if request.method != "POST":
             return Response.json({"error": "method not allowed"}, status=405)

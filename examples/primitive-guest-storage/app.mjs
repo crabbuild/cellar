@@ -331,6 +331,13 @@ class StorageProbe {
     if (alarm) return alarmCommand(req, ctx, alarm[1]);
     if (path === "/named-retry/buffered" || path === "/named-retry/stream")
       return callPeer(req, ctx, path === "/named-retry/stream");
+    if (path === "/named-shutdown/hold") {
+      if (req.method !== "POST") return jsonResponse({ error: "method not allowed" }, { status: 405 });
+      // The receipt observer reconstructs this fixed child request.
+      const child = request("http://storage-peer/lifecycle/hold", { method: "POST" });
+      const result = await ctx.cell("PEERS", "one").fetch(child);
+      return response(result.body, { status: result.status, headers: result.headers });
+    }
     if (req.method === "GET") {
       const snapshot = await ctx.storage.read("count");
       return jsonResponse({ count: counterValue(snapshot), writes: await writeCount(ctx) });
@@ -413,6 +420,14 @@ export async function fetch(req, ctx) {
   if (path === "/named-retry/buffered" || path === "/named-retry/stream") {
     if (req.method !== "POST") return jsonResponse({ error: "method not allowed" }, { status: 405 });
     return fetchCell(req, ctx, "PROBES", "one", path);
+  }
+  const shutdown = /^\/named-shutdown\/(hold|state|neighbor)$/.exec(path);
+  if (shutdown) {
+    const action = shutdown[1];
+    if (req.method !== (action === "state" ? "GET" : "POST"))
+      return jsonResponse({ error: "method not allowed" }, { status: 405 });
+    if (action === "hold") return fetchCell(req, ctx, "PROBES", "one", path);
+    return fetchCell(req, ctx, "PEERS", "one", `/lifecycle/${action}`);
   }
   if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
     return fetchCell(req, ctx, "PROBES", "one", path);

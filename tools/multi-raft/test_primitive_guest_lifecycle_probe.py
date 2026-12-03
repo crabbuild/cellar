@@ -177,7 +177,7 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                     platform.secret_values.return_value = []
                     self.assertEqual(probe.main(), 1)
                 self.assertEqual(preflight.call_args.kwargs, {"runtime": runtime, "feature": feature,
-                                                             "guest_storage_retry": True})
+                                                             "guest_storage_retry": True, "sql_child_reply": False})
                 manifest.assert_called_once_with(revision=revision)
                 self.assertEqual(stage.call_args.args, (*preflight.call_args.args[:2], report, revision,
                                                        preflight.call_args.args[3], runtime))
@@ -188,6 +188,129 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                     "image": "extents", "minimum": "s3", "occupancy": 2,
                 })
                 self.assertEqual(docker.call_args.kwargs, {"package_files": package, "runtime": runtime})
+
+
+class GuestNamedShutdownTests(unittest.TestCase):
+    PROCESSES = [{"id": f"{slot + 1}" * 64} for slot in range(3)]
+    IDENTITY = {"client": "52434231" + "a" * 24, "sequence": 1,
+                "source_incarnation": "b" * 32, "target_incarnation": "c" * 32,
+                "request_sha256": probe.NAMED_SHUTDOWN_DIGEST}
+
+    def exercise(self, *, wrong_identity=None, owner_change=False):
+        started, stopped, restarted = (threading.Event() for _ in range(3))
+        target = {"slot": 2, "term": 2}
+        source = {"slot": 1, "term": 4}
+        successor = {"slot": 0, "term": 3}
+        platform = MagicMock()
+        deployment = probe.NAMED_SHUTDOWN_DEPLOYMENT
+        groups = [{"history": name + "/" + "a" * 32 + "/" + "b" * 32, "voters": [1, 2, 3], "cells": 1}
+                  for name in ("probe", "sql")]
+        journal = []
+
+        def control(action, slot, process):
+            self.assertEqual((slot, process), (2, self.PROCESSES[2]["id"]))
+            if action == "stop":
+                self.assertTrue(started.is_set())
+                stopped.set()
+                journal.append("stop")
+                return {"process": process, "exit_code": 0}
+            self.assertEqual(action, "start")
+            self.assertTrue(stopped.is_set())
+            restarted.set()
+            journal.append("start")
+            return {"process": process}
+
+        def request(_, slot, path, *, method="GET", observer=False, deadline=None):
+            if path == "/named-shutdown/hold":
+                self.assertEqual((slot, method), (2, "POST"))
+                started.set()
+                self.assertTrue(stopped.wait(2))
+                return 52, None, None
+            if path == "/lifecycle/ready":
+                self.assertEqual(slot, 2)
+                self.assertIsNotNone(deadline)
+                return 0, 200, started.wait(1)
+            if path == "/observe/sql-fault/topology":
+                self.assertFalse(stopped.is_set())
+                observed = {"term": target["term"] + int(owner_change)}
+                if owner_change:
+                    stopped.set()  # Unblock the test's request worker when the driver refuses the cut.
+                return 0, 200, {"slot": slot, "sql": observed}
+            if path == "/observe/named-retry/before-write":
+                return 0, 200, {"source_absent": True, "target_incarnation": self.IDENTITY["target_incarnation"]}
+            if path == "/observe/named-retry/shutdown-identity":
+                self.assertFalse(stopped.is_set())
+                return 0, 200, self.IDENTITY.copy()
+            if path == "/observe/named-retry/shutdown-interrupted":
+                self.assertTrue(restarted.is_set())
+                self.assertTrue(observer)
+                self.assertEqual(slot, 2)
+                journal.append("receipt")
+                return 0, 200, {**self.IDENTITY, "code": "Interrupted", "checkpoints": 1, **(wrong_identity or {})}
+            if path == "/observe/named-retry/shutdown-changed-input":
+                self.assertTrue(restarted.is_set())
+                return 0, 200, {"code": "CommandConflict"}
+            if path == "/cells/one":
+                return 0, 200, {"count": 0, "writes": 0}
+            if path == "/named-shutdown/state":
+                if slot == 0:
+                    return 0, 200, probe.EMPTY
+                self.assertTrue(restarted.is_set())
+                early = {**probe.EMPTY, "checkpoint": "held"}
+                return 0, 200, early if slot == 2 else probe.PARKED
+            if path == "/named-shutdown/neighbor":
+                self.assertTrue(restarted.is_set())
+                journal.append("neighbor")
+                return 0, 200, "held"
+            raise AssertionError(path)
+
+        platform.control_voter.side_effect = control
+        record = {}
+        with (patch.object(probe, "request", request),
+              patch.object(probe, "observe_profiles", return_value=groups) as profiles,
+              patch.object(probe, "named_owners",
+                           side_effect=[{"probe": source, "sql": target}, {"probe": source, "sql": successor}])
+              as owners):
+            probe.exercise_named_shutdown(platform, self.PROCESSES, record, deployment)
+        self.assertEqual(owners.call_args.args, (platform, (0, 1)))
+        self.assertEqual(owners.call_args.kwargs, {"after_term": 2})
+        self.assertEqual(profiles.call_args.kwargs, {"expected": groups})
+        self.assertEqual(journal, ["stop", "start", "receipt", "neighbor"])
+        return record
+
+    def test_retains_original_interruption_and_reopens_the_target_writer(self):
+        record = self.exercise()
+        self.assertEqual(record["original_child"], self.IDENTITY)
+        self.assertEqual(record["interruption"], {**self.IDENTITY, "code": "Interrupted", "checkpoints": 1})
+        self.assertEqual(record["state"], probe.PARKED)
+
+    def test_rejects_a_changed_receipt_identity_and_untyped_checkpoint_count(self):
+        for different in ({"source_incarnation": "d" * 32}, {"checkpoints": True}, {"code": "Ambiguous"}):
+            with self.subTest(different=different), self.assertRaisesRegex(probe.RunnerError, "exact retained"):
+                self.exercise(wrong_identity=different)
+
+    def test_does_not_stop_a_replaced_owner(self):
+        with self.assertRaisesRegex(probe.RunnerError, "original target changed"):
+            self.exercise(owner_change=True)
+
+    def test_journal_requires_clean_stop_restart_and_final_join_for_original_container(self):
+        record = {"voters": self.PROCESSES, "joined_stop": {"process": self.PROCESSES[2]["id"]}}
+
+        def row(slot, action, tick, attrs=None):
+            return {"Type": "container", "Action": action, "timeNano": tick,
+                    "Actor": {"ID": self.PROCESSES[slot]["id"], "Attributes": attrs or {}}}
+
+        def verify(rows):
+            probe.verify_named_shutdown_journal("\n".join(map(json.dumps, rows)).encode(), record)
+
+        clean = {"exitCode": "0"}
+        entries = [row(0, "start", 1), row(1, "start", 2), row(2, "start", 3), row(2, "die", 4, clean),
+                   row(2, "start", 5), row(0, "die", 6, clean), row(1, "die", 7, clean), row(2, "die", 8, clean)]
+        verify(entries)
+        with self.assertRaisesRegex(probe.RunnerError, "exact joined stop"):
+            verify(entries[:3] + [row(2, "die", 4, {"exitCode": "137"})] + entries[4:])
+        with self.assertRaisesRegex(probe.RunnerError, "exact joined stop"):
+            verify(entries[:4] + [row(1, "start", 5)] + entries[5:])
 
 
 class GuestAlarmProbeTests(unittest.TestCase):
@@ -376,7 +499,7 @@ class GuestAlarmProbeTests(unittest.TestCase):
             storage.assert_not_called()
             preflight.assert_called_once_with(lab.return_value, f"sha256:{digest}", revision, manifest,
                                               runtime="Node", feature="javascript",
-                                              guest_storage_retry=True)
+                                              guest_storage_retry=True, sql_child_reply=False)
             configuration = {**probe.ALARM_DEPLOYMENT, "feature": "javascript"}
             self.assertEqual(docker.call_args.args[4:6], ("unmanaged", configuration))
             self.assertEqual(exercise.call_args.args[:2], (platform, self.PROCESSES))

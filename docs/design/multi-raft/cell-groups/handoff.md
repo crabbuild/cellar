@@ -51,10 +51,13 @@ in their existing plans. Keep the closeout changes together in
    The recreated Colima guest used 2 GiB and killed the Node and V8
    compilers during alarm image builds. The dedicated profile now uses
    8 CPUs and 16 GiB. The alarm rerun is queued at the original revision.
-   Canonical guest leader and shutdown drivers remain open. Leader needs
-   the five-fault schedule and a measured guest standby. Shutdown needs
-   public cancellation and proof that the original obligation settles
-   after retained restart.
+   The packaged named shutdown diagnostic parks a child after its first
+   checkpoint. It records the child identity before stopping the target,
+   checks a clean stop and retained restart, then reads the original
+   interruption and proves fresh target admission. Physical verification
+   is due. Canonical guest leader needs the five-fault schedule and a
+   measured guest standby. Canonical shutdown also needs ingress
+   cancellation and saturation of the declared budgets.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

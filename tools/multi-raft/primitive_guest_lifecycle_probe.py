@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Packaged guest checkpoints and alarms across independent voter loss."""
+"""Packaged guest checkpoints, alarms and named child shutdown recovery."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +24,8 @@ from primitive_runner import source_manifest, source_revision, stage_verified_gu
 DEPLOYMENT = {"target": "sql", "image": "materialized", "minimum": "quorum",
               "namespace": "unmanaged", "occupancy": 1, "guest_storage_retry": True}
 ALARM_DEPLOYMENT = {**DEPLOYMENT, "occupancy": 2, "guest_alarm_probe": True}
+NAMED_SHUTDOWN_DEPLOYMENT = {**DEPLOYMENT, "guest_named_binding": True}
+NAMED_SHUTDOWN_DIGEST = "2cbc4b52aef1c75a9945cdc7bc914d1a80183038628c44f86b5a3548dd3ba76b"
 EMPTY = {"checkpoint": None, "neighbor": None, "forbidden_present": False}
 PARKED = {"checkpoint": "held", "neighbor": "published", "forbidden_present": False}
 GROUP_HISTORY = re.compile(r"(?:probe|sql)/[0-9a-f]{32}/[0-9a-f]{32}")
@@ -167,6 +169,171 @@ def exercise(platform, processes, record, deployment):
     observe_profiles(platform, others, deployment, expected=groups)
     record.update(successor=successor, held_transport_exit=exit_code,
                   state=final[2], peer_state=peer, additional_states=dict(additional))
+
+
+def named_owners(platform, slots, *, after_term=0, source_slot=None, source_term=0):
+    deadline = time.monotonic() + OBSERVATION_SECONDS
+    while time.monotonic() < deadline:
+        views = []
+        for slot in slots:
+            code, status, view = request(platform, slot, "/observe/sql-fault/topology",
+                                         observer=True, deadline=deadline)
+            if code or status != 200:
+                break
+            generations = view["probe"]["process"], view["sql"]["process"]
+            require(view["slot"] == slot and generations[0] == generations[1]
+                    and len(generations[0]) == 16 and any(generations[0])
+                    and all(type(byte) is int and 0 <= byte <= 255 for byte in generations[0]),
+                    "A guest topology sample does not identify its process")
+            views.append(view)
+        if len(views) != len(slots):
+            time.sleep(0.05)
+            continue
+        require(len({tuple(view["sql"]["process"]) for view in views}) == len(slots),
+                "Two guest voters report the same process generation")
+        owners = {}
+        for group in ("probe", "sql"):
+            members = [view[group]["member"] for view in views]
+            require(len(set(members)) == len(slots)
+                    and all(type(member) is int and member > 0 for member in members),
+                    "Two guest voters report the same group member")
+            terms = {(view[group]["leader"], view[group]["term"]) for view in views}
+            if len(terms) != 1:
+                continue
+            leader, term = next(iter(terms))
+            if term <= (after_term if group == "sql" else source_term):
+                continue
+            for view in views:
+                if view[group]["member"] == leader and view[group]["ready"]:
+                    owners[group] = {**view[group], "slot": view["slot"]}
+        if len(owners) == 2 and (source_slot is None or owners["probe"]["slot"] == source_slot):
+            return owners
+        time.sleep(0.05)
+    raise RunnerError("The original guest binding owners did not settle")
+
+
+def named_shutdown_receipt(platform, slot, identity):
+    deadline = time.monotonic() + OBSERVATION_SECONDS
+    while time.monotonic() < deadline:
+        code, status, proof = request(platform, slot, "/observe/named-retry/shutdown-interrupted",
+                                      observer=True, deadline=deadline)
+        if code or status == 503:
+            time.sleep(0.05)
+            continue
+        require(status == 200 and isinstance(proof, dict)
+                and type(proof["checkpoints"]) is int and type(proof["sequence"]) is int
+                and proof == {**identity, "code": "Interrupted", "checkpoints": 1},
+                "The original guest child has no exact retained interruption")
+        return proof
+    raise RunnerError("The original guest child did not settle after the retained restart")
+
+
+def exercise_named_shutdown(platform, processes, record, deployment):
+    slots = tuple(range(INITIAL_VOTERS))
+    require(request(platform, 0, "/named-shutdown/state") == (0, 200, EMPTY),
+            "The named shutdown peer must start without a checkpoint")
+    code, status, before = request(platform, 1, "/observe/named-retry/before-write", observer=True)
+    require(code == 0 and status == 200 and before["source_absent"] is True
+            and coverage.matches(before["target_incarnation"], coverage.GROUP_COMPONENT),
+            "The named shutdown child needs a fresh source and an enrolled peer")
+    require(request(platform, 0, "/cells/one") == (0, 200, {"count": 0, "writes": 0}),
+            "The named shutdown source did not enroll")
+    code, status, identity = request(platform, 1, "/observe/named-retry/shutdown-identity", observer=True)
+    require(code == 0 and status == 200 and isinstance(identity, dict)
+            and set(identity) == {"client", "sequence", "source_incarnation", "target_incarnation", "request_sha256"}
+            and coverage.matches(identity["client"], coverage.GUEST_SQL_CLIENT)
+            and type(identity["sequence"]) is int and identity["sequence"] == 1
+            and coverage.matches(identity["source_incarnation"], coverage.GROUP_COMPONENT)
+            and identity["target_incarnation"] == before["target_incarnation"]
+            and identity["request_sha256"] == NAMED_SHUTDOWN_DIGEST,
+            "Could not identify the exact named child before shutdown")
+    additional = {}
+    if deployment["occupancy"] == 2:
+        for slot, path, delta in [(1, "/cells/two", 7), (2, "/peer-cells/two", 9)]:
+            expected = {"count": delta, "writes": 1}
+            require(request(platform, slot, path, method="POST", payload={"id": "other", "delta": delta})
+                    == (0, 200, expected), "An additional public guest cell did not commit")
+            additional[path] = expected
+    groups = observe_profiles(platform, slots, deployment)
+    owners = named_owners(platform, slots)
+    target, source = owners["sql"], owners["probe"]
+    if source["slot"] == target["slot"]:
+        other = (target["slot"] + 1) % INITIAL_VOTERS
+        code, status, topology = request(platform, other, "/observe/sql-fault/topology", observer=True)
+        require(code == 0 and status == 200 and topology["slot"] == other,
+                "Could not identify the other source-group voter")
+        require(request(platform, source["slot"], "/observe/sql-fault/transfer", method="POST",
+                        observer=True, payload={"target_slot": other, "target_member": topology["probe"]["member"],
+                                                "term": source["term"]})[:2] == (0, 202),
+                "Could not separate the source and target leaders")
+        owners = named_owners(platform, slots, source_slot=other, source_term=source["term"])
+        require(owners["sql"] == target, "The original target changed during source transfer")
+        source = owners["probe"]
+    stopped = target["slot"]
+    process = processes[stopped]["id"]
+    surviving = tuple(slot for slot in slots if slot != stopped)
+    record.update(groups=groups, source_owner=source, target_owner=target, original_child=identity)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        deadline = time.monotonic() + PUBLIC_REQUEST_SECONDS
+        held = pool.submit(request, platform, stopped, "/named-shutdown/hold", method="POST", deadline=deadline)
+        while True:
+            require(not held.done(), "The original named child returned before its checkpoint")
+            ready = request(platform, stopped, "/lifecycle/ready", deadline=deadline)
+            if ready == (0, 200, True):
+                break
+            require(ready == (0, 200, False), "Could not observe the original parked named child")
+            time.sleep(0.02)
+        code, status, topology = request(platform, stopped, "/observe/sql-fault/topology",
+                                         observer=True, deadline=deadline)
+        require(code == 0 and status == 200 and topology["slot"] == stopped
+                and {**topology["sql"], "slot": stopped} == target,
+                "The original target changed before joined shutdown")
+        require(not held.done() and time.monotonic() < deadline,
+                "The original named child completed before the joined stop")
+        stopped_result = platform.control_voter("stop", stopped, process)
+        require(stopped_result == {"process": process, "exit_code": 0}, "The target owner did not join shutdown")
+        record["joined_stop"] = {**stopped_result, "slot": stopped}
+        exit_code, status, _ = held.result()
+        require((exit_code in TRANSPORT_LOSS and status is None) or (exit_code == 0 and status == 500),
+                "The parked named request did not end at the owner stop")
+        record["held_reply"] = {"transport_exit": exit_code, "status": status}
+
+    successor = named_owners(platform, surviving, after_term=target["term"])["sql"]
+    restarted = platform.control_voter("start", stopped, process)
+    require(restarted == {"process": process}, "The exact joined target process did not restart")
+    record["retained_restart"] = restarted
+    observe_profiles(platform, slots, deployment, expected=groups)
+    proof = named_shutdown_receipt(platform, stopped, identity)
+    code, status, conflict = request(platform, stopped, "/observe/named-retry/shutdown-changed-input", observer=True)
+    require((code, status, conflict) == (0, 200, {"code": "CommandConflict"}),
+            "The restarted voter did not refuse different input under the original child identity")
+    require(request(platform, stopped, "/named-shutdown/state") == (0, 200, {**EMPTY, "checkpoint": "held"}),
+            "The retained restart lost the checkpoint or published a stale guest write")
+    require(request(platform, stopped, "/named-shutdown/neighbor", method="POST") == (0, 200, "held"),
+            "A fresh writer could not enter the recovered target")
+    require(request(platform, source["slot"], "/named-shutdown/state") == (0, 200, PARKED),
+            "An independent read did not see the checkpoint and fresh write")
+    for path, expected in additional.items():
+        require(request(platform, successor["slot"], path) == (0, 200, expected),
+                "An additional guest history changed during shutdown")
+    record.update(successor=successor, interruption=proof, state=PARKED, additional_states=additional)
+
+
+def verify_named_shutdown_journal(journal, record):
+    events = coverage.read_journal(journal)
+    stopped = record["joined_stop"]["process"]
+    for voter in record["voters"]:
+        process = voter["id"]
+        lifecycle = [(action, attributes.get("exitCode"), time_ns)
+                     for kind, action, subject, attributes, time_ns in events
+                     if kind == "container" and subject == process and action in {"start", "die"}]
+        expected = [("start", None), ("die", "0")] * (2 if process == stopped else 1)
+        require([(action, code) for action, code, _ in lifecycle] == expected,
+                "The Docker journal lacks the exact joined stop and retained restart")
+        timestamps = [time_ns for _, _, time_ns in lifecycle]
+        require(all(type(value) is int and value > 0 for value in timestamps)
+                and all(left < right for left, right in zip(timestamps, timestamps[1:])),
+                "The Docker journal reordered the retained restart")
 
 
 def vm_wall_ms(platform):
@@ -340,14 +507,22 @@ def main():
     parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
     parser.add_argument("--namespace", choices=("managed", "unmanaged"), default=DEPLOYMENT["namespace"])
     parser.add_argument("--occupancy", type=int, choices=(1, 2))
-    parser.add_argument("--alarm-leader", action="store_true",
-                        help="prove the packaged alarm occurrence after independent leader loss")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--alarm-leader", action="store_true",
+                       help="prove the packaged alarm occurrence after independent leader loss")
+    cases.add_argument("--named-shutdown", action="store_true",
+                       help="prove a parked named Fetch interruption across joined stop and retained restart")
     for flag in ("image", "colima-profile"):
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("colima-home", "report", "private"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     args = parser.parse_args()
-    base = ALARM_DEPLOYMENT if args.alarm_leader else DEPLOYMENT
+    scenario = "alarm-leader" if args.alarm_leader else "named-shutdown" if args.named_shutdown else "owner"
+    base, execute = {
+        "alarm-leader": (ALARM_DEPLOYMENT, exercise_alarm),
+        "named-shutdown": (NAMED_SHUTDOWN_DEPLOYMENT, exercise_named_shutdown),
+        "owner": (DEPLOYMENT, exercise),
+    }[scenario]
     occupancy = args.occupancy if args.occupancy is not None else base["occupancy"]
     if args.alarm_leader and (args.namespace, args.image_storage, args.minimum, occupancy) != (
             "unmanaged", "materialized", "quorum", 2):
@@ -365,23 +540,23 @@ def main():
             "The diagnostic is outside the image's committed source inventory")
     lab = Colima(args.colima_profile, args.colima_home)
     binaries = preflight(lab, args.image, revision, manifest, feature=feature,
-                         runtime=runtime, guest_storage_retry=True)
+                         runtime=runtime, guest_storage_retry=True, sql_child_reply=args.named_shutdown)
     report.mkdir(mode=0o700, parents=True, exist_ok=False)
     package, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
     guest = allocate_guest_run(lab)
-    ident = runtime.lower() + ("-alarm-" if args.alarm_leader else "-owner-") + secrets.token_hex(6)
+    ident = f"{runtime.lower()}-{scenario}-{secrets.token_hex(6)}"
     deployment = {**base, "feature": feature, "image": args.image_storage, "minimum": args.minimum,
                   "namespace": args.namespace, "occupancy": occupancy}
     platform = Docker(lab, args.image, guest, private / ident, args.namespace, deployment, ident,
                       package_files=package_files, runtime=runtime)
     record = {"scope": "diagnostic", "source_revision": revision, "image": args.image, "runtime": runtime,
               "binaries": binaries, "application": package, "run": ident, "configuration": deployment, "status": "failed"}
-    if args.alarm_leader:
-        record["case"] = "alarm-leader"
+    if scenario != "owner":
+        record["case"] = scenario
     try:
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, binaries["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
-        (exercise_alarm if args.alarm_leader else exercise)(platform, processes, record, deployment)
+        execute(platform, processes, record, deployment)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         record["failure"] = redact(str(error), platform.secret_values())
@@ -396,16 +571,23 @@ def main():
                     cut = verify_journal(journal, record["kill"]["process"])
                     if args.alarm_leader and record["status"] == "passed":
                         verify_alarm_journal(journal, record, cut)
+                if args.named_shutdown and record["status"] == "passed":
+                    verify_named_shutdown_journal(journal, record)
             else:
-                require("kill" not in record, "The owner-loss journal is missing")
+                require("kill" not in record and "joined_stop" not in record, "The voter fault journal is missing")
             if record["status"] == "passed":
-                require(record["voter_exits"] == {slot: 137 if slot == record["kill"]["slot"] else 0
+                killed = record.get("kill", {}).get("slot")
+                require(record["voter_exits"] == {slot: 137 if slot == killed else 0
                                                  for slot in range(INITIAL_VOTERS)},
-                        "The surviving voters did not shut down cleanly")
+                        "The live voters did not shut down cleanly")
         except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             record["status"] = "failed"
             record["cleanup_failure"] = redact(str(error), platform.secret_values())
-        record_name = "guest-alarm-leader-probe.json" if args.alarm_leader else "guest-lifecycle-probe.json"
+        record_name = {
+            "alarm-leader": "guest-alarm-leader-probe.json",
+            "named-shutdown": "guest-named-shutdown-probe.json",
+            "owner": "guest-lifecycle-probe.json",
+        }[scenario]
         (report / record_name).write_text(json.dumps(record, indent=2) + "\n")
     return 0 if record["status"] == "passed" else 1
 
