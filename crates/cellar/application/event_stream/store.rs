@@ -516,14 +516,31 @@ pub(crate) fn sweep(
         .remove(0);
     let total_rows = number(&row, "rows")?;
     let total_bytes = number(&row, "bytes")?;
+    let earliest = number(&row, "earliest_offset")?;
+    let next = number(&row, "next_offset")?;
     let frontier = retention_frontier(db, definition, now)?;
     let limits = crate::application::limits::current().events;
-    let candidates=db.system_sql("SELECT offset,size,append_ms FROM __sys_stream_events WHERE offset<=? ORDER BY offset LIMIT ?",
-        &[frontier.into(),i64::try_from(limits.sweep_rows)?.into()])?;
+    let count = (frontier.min(next - 1) - (earliest - 1))
+        .max(0)
+        .min(i64::try_from(limits.sweep_rows)?);
+    if count == 0 {
+        return Ok(false);
+    }
+    let candidates = db.system_sql(
+        "SELECT size,append_ms FROM __sys_stream_events WHERE offset BETWEEN ? AND ? ORDER BY offset",
+        &[earliest.into(), (earliest + (count - 1)).into()],
+    )?;
+    // The primary key makes this bounded interval contiguous only when all
+    // its rows exist. Never let pruning conceal a gap in the retained image.
+    if candidates.len() != usize::try_from(count)? {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "stream retention interval is not contiguous",
+        ));
+    }
     let cutoff = now.saturating_sub(definition.max_age_ms);
     let mut rows = 0i64;
     let mut bytes = 0i64;
-    let mut last = None;
     for candidate in candidates {
         let pressure = total_rows - rows > definition.max_records.saturating_sub(incoming_rows)
             || total_bytes - bytes > definition.max_bytes.saturating_sub(incoming_bytes);
@@ -538,27 +555,21 @@ pub(crate) fn sweep(
         bytes = bytes
             .checked_add(size)
             .ok_or_else(|| anyhow::anyhow!("stream sweep byte overflow"))?;
-        last = Some(number(&candidate, "offset")?);
     }
-    if let Some(last) = last {
+    if rows > 0 {
+        let new_earliest = earliest + rows;
         db.system_sql(
-            "DELETE FROM __sys_stream_events WHERE offset<=?",
-            &[last.into()],
+            "DELETE FROM __sys_stream_events WHERE offset>=? AND offset<?",
+            &[earliest.into(), new_earliest.into()],
         )?;
         db.system_sql(
             "UPDATE __sys_stream SET rows=rows-?,bytes=bytes-?,earliest_offset=? WHERE singleton=1",
-            &[
-                rows.into(),
-                bytes.into(),
-                last.checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("stream floor overflow"))?
-                    .into(),
-            ],
+            &[rows.into(), bytes.into(), new_earliest.into()],
         )?;
         db.system_sql("UPDATE __sys_stream_subscriptions SET state='expired' WHERE state NOT IN ('deleted','expired') AND checkpoint+1<? AND required=0",
-            &[(last+1).into()])?;
+            &[new_earliest.into()])?;
     }
-    Ok(last.is_some())
+    Ok(rows > 0)
 }
 
 pub(crate) fn schedule(db: &Storage, definition: &Definition) -> Result<()> {

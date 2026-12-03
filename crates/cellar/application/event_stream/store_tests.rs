@@ -857,6 +857,44 @@ async fn required_protection_quiesces_age_work_then_progress_rearms_bounded_swee
 }
 
 #[tokio::test]
+async fn retention_refuses_missing_offsets_without_advancing_the_floor() -> Result<()> {
+    run_case(|db, definition| {
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        let prune = || db.tx(|tx| sweep(tx, &definition, 1500, 0, 0));
+        let assert_refused = |earliest, retained_rows| -> Result<()> {
+            let failure = prune().unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<DeliveryError>().unwrap().code,
+                ErrorCode::UnsupportedProtocol
+            );
+            let (_, row) = load(&db)?;
+            assert_eq!(number(&row, "earliest_offset")?, earliest);
+            assert_eq!(number(&row, "rows")?, retained_rows);
+            assert_eq!(number(&row, "bytes")?, retained_rows);
+            Ok(())
+        };
+
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=1", &[])?;
+        assert_refused(1, 2)?;
+        assert_eq!(
+            db.system_sql("SELECT offset FROM __sys_stream_events WHERE offset=2", &[])?
+                .len(),
+            1
+        );
+
+        db.system_sql(
+            "INSERT INTO __sys_stream_events VALUES(1,'lane',1,?,1,100,1)",
+            &[SqlValue::Blob(vec![b'a'])],
+        )?;
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        assert!(prune()?);
+        assert_refused(2, 1)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn live_lease_schedules_only_expiry_then_expired_lease_cleanup_unblocks_age() -> Result<()> {
     run_case(|db,mut definition| {
         definition.retention=Retention::Bounded;
