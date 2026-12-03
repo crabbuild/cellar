@@ -737,7 +737,11 @@ joined all three voters with exit zero. The independent verifier reported
 one ledger record per run. Both runs cover the same JavaScript inventory
 cell. The CPython build at the same revision stopped during inventory capture
 because `_tkinter` could not load `libtk8.6.so`. The shared Python build and
-runtime layer now installs the missing library. The CPython run remains due.
+runtime layer now installs the missing library. Inventory capture passed at
+`a3f603f2b`, but the SQL and named Fetch runs stopped at provisioning because
+the captured `StorageProbe` descriptor omitted its registered alarm handler.
+The descriptor now declares both Fetch and Alarm in voter registration order.
+The CPython reruns remain due.
 
 #### Packaged alarm owner loss
 
