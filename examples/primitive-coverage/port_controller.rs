@@ -24,7 +24,7 @@ use cellar_primitive_coverage::{
     },
 };
 use rand::RngCore as _;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     RootCertStore,
@@ -170,6 +170,8 @@ impl ServerCredentials {
 fn credentials() -> Result<(ServerCredentials, ClientManifests)> {
     let mut ca = CertificateParams::new(Vec::<String>::new())?;
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, "Cellar port diagnostic CA");
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
     let server_key = KeyPair::generate()?;
     let certificate = CertificateParams::new(vec![TLS_NAME.into()])?
