@@ -295,6 +295,9 @@ pub mod verification {
     };
     /// Contracts under integration into the replacement group runtime.
     pub mod cell_groups {
+        pub use super::super::group_client::kv_expiry_observation::{
+            kv_expiry_witness, KvExpiryRow, KvExpiryWitness,
+        };
         pub use super::super::group_contracts::cell_routing_key;
         pub use super::super::group_protocol::*;
         pub use crate::raft::cell_groups::*;

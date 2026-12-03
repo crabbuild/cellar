@@ -81,7 +81,7 @@ def kv_readback_rows():
     return records
 
 
-def kv_clock_fixture(path, voters):
+def kv_clock_fixture(path, voters, history="kv/group/initial"):
     original, successor, follower = voters
     key = f"case30/clock/{path}"
 
@@ -92,10 +92,15 @@ def kv_clock_fixture(path, voters):
                 "subjects": [voter], "clock": cut}
 
     def readback(kind, wall, mono, new_expiry=None):
+        committed = {"history": history, "prior_index": 87,
+                     "observed_wall_ms": 25_180, "observed_mono_ms": 980,
+                     "witness": {"index": 88, "term": 4, "cutoff_ms": 24_500,
+                                 "rows": ["absent", {"expires_at": 24_050}, "absent"]}}
         return {"kind": kind, "subjects": [key], "kv_ttl": {
             "voter": successor, "wall_before_ms": wall, "wall_after_ms": wall + 20,
             "mono_before_ms": mono, "mono_after_ms": mono + 20,
             "old_expiry_floor_ms": 24_000, "new_expiry_floor_ms": new_expiry,
+            "committed_expiry": committed if kind == "kv-ttl-absent" else None,
         }}
 
     events = [
@@ -827,9 +832,10 @@ class CoverageTests(unittest.TestCase):
                 events.append({"sequence": len(events) + 1, "kind": "kv-retained-readback",
                                "subjects": [process_ids[3]]})
             if (entry["id"], scenario, config["backend"]) == ("kv-binding", "clock", "cell-group-raft"):
-                clock_events, clock_rows = kv_clock_fixture(config["path"], process_ids[:3])
                 observations["groups"][1]["history"] = "kv/range-b/initial"
                 observations["groups"][1]["voters"] = process_ids[:3]
+                clock_events, clock_rows = kv_clock_fixture(
+                    config["path"], process_ids[:3], observations["groups"][1]["history"])
                 observations["events"] = clock_events
                 records.extend(clock_rows)
             ledger = {**header, "records": records,
@@ -1923,6 +1929,38 @@ class RunCheckTests(unittest.TestCase):
         follower["offset_before_ms"] -= 1
         follower["wall_before_ms"] -= 1
         with self.assertRaisesRegex(coverage.CoverageError, "prior offset"):
+            check()
+
+    def test_kv_clock_witness_must_cover_every_key_before_the_rewind(self):
+        voters = ["original", "successor", "follower"]
+        events, records = kv_clock_fixture("native", voters)
+        groups = [{"history": "kv/group/initial", "voters": voters}]
+        readback = next(event["kv_ttl"] for event in events if event["kind"] == "kv-ttl-absent")
+        original = copy.deepcopy(readback["committed_expiry"])
+
+        def check():
+            coverage.check_kv_clock_recovery(
+                {"records": records}, {"events": events, "groups": groups},
+                {"id": "kv-binding"}, "clock", {"backend": "cell-group-raft", "path": "native"})
+
+        check()
+        for field, value, message in (
+            ("index", 87, "advance the group"),
+            ("cutoff_ms", None, "survived its committed cutoff"),
+            ("rows", ["absent", "absent", "permanent"], "survived its committed cutoff"),
+            ("rows", ["absent", {"expires_at": 23_900}, "absent"], "original key deadline"),
+            ("rows", ["absent", "absent"], "cover every public path"),
+        ):
+            with self.subTest(field=field, value=value):
+                readback["committed_expiry"] = copy.deepcopy(original)
+                readback["committed_expiry"]["witness"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, message):
+                    check()
+        readback["committed_expiry"] = {**original, "observed_mono_ms": 1200}
+        with self.assertRaisesRegex(coverage.CoverageError, "precede the bounded rewind"):
+            check()
+        readback["committed_expiry"] = {**original, "history": "kv/group/other"}
+        with self.assertRaisesRegex(coverage.CoverageError, "original group history"):
             check()
 
     def test_kv_ttl_journal_requires_one_confirmation_per_coordinated_cut(self):

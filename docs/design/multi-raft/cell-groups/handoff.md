@@ -1882,13 +1882,15 @@ and repeat both RustFS startup paths within their original deadlines.
    bracket and durable absence unverified. All three voters joined.
    A trace rerun at the same revision obtained S3 coverage at index 88 and
    returned the original Axum value after the rewind. The idle check only
-   observed an advance in the applied index. The trace leaves the committed
-   expiry cutoff for that key unverified. Enable
-   `cellar::raft::kv_expiry=trace` for the sampled wall time, selected
-   cutoff and staged sweep counts. The fixture now joins all three
-   readbacks and samples the end of the rewind window even when a public
-   read fails. The next physical check needs a committed expiry witness
-   covering all three keys before the rewind.
+   observed an advance in the applied index. The trace left the Axum key's
+   committed expiry cutoff unverified. The runner now checks all three
+   exact keys in one committed image selected by a fresh quorum read on
+   the successor. It rewinds only when each row is absent or its original
+   expiry falls within the stored cutoff. The independent verifier requires
+   that witness before the clock change and still checks the three public
+   readbacks and the original time window. Run the same physical profile
+   with this stronger expiry check. Enable `cellar::raft::kv_expiry=trace`
+   for the sampled wall time, selected cutoff and staged sweep counts.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. At `28848bdfc`, both constrained signed

@@ -645,6 +645,39 @@ async fn observe_clock(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) 
     )
 }
 
+async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let observed = async {
+        let scope = cellar::engine_api::kv_cell_scope("primitive/k0", 0);
+        let keys = [
+            "case30/clock/sdk",
+            "case30/clock/native",
+            "case30/clock/axum",
+        ];
+        let witness = cellar::application::consensus::verification::cell_groups::kv_expiry_witness(
+            &service,
+            Namespace::Kv.group()?,
+            &scope,
+            keys.map(str::to_owned),
+            TIMEOUT,
+        )
+        .await?;
+        anyhow::Ok(serde_json::to_value(witness)?)
+    }
+    .await;
+    match observed {
+        Ok(witness) => (StatusCode::OK, Json(witness)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 async fn observe_queue(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
     if let Err(reply) = ingress.authorized(&headers) {
         return reply;
@@ -806,6 +839,9 @@ async fn capacity_observation(
 
 pub fn router(ingress: Arc<Ingress>) -> Router {
     let mut router = Router::new();
+    if ingress.namespaces.contains(&Namespace::Kv) {
+        router = router.route("/observe-kv-expiry", get(observe_kv_expiry));
+    }
     if ingress.binding_capacity.is_some() {
         router = router.route(
             "/fixture/binding-capacity/{operation}",

@@ -1231,6 +1231,40 @@ def kv_ttl_clock_windows(events, phases):
         yield kind, cuts, end
 
 
+def check_committed_kv_expiry(committed, cut, old_expiry, path, history):
+    fields(committed, "history prior_index observed_wall_ms observed_mono_ms witness", "committed KV expiry")
+    require(committed["history"] == history, "KV expiry witness changed the original group history")
+    witness = committed["witness"]
+    fields(witness, "index term cutoff_ms rows", "KV expiry witness")
+    before_wall, before_mono = committed["observed_wall_ms"], committed["observed_mono_ms"]
+    require(all(type(value) is int for value in (
+                committed["prior_index"], witness["index"], witness["term"], before_wall, before_mono))
+            and 0 < committed["prior_index"] < witness["index"]
+            and witness["term"] > 0
+            and old_expiry <= before_wall
+            and 0 <= before_mono <= cut["mono_before_ms"]
+            and abs((cut["wall_before_ms"] - before_wall)
+                    - (cut["mono_before_ms"] - before_mono)) <= 30
+            and 0 < cut["offset_before_ms"] - cut["offset_after_ms"] <= 5500,
+            "KV expiry witness must precede the bounded rewind on the same clock and advance the group")
+    cutoff, rows = witness["cutoff_ms"], witness["rows"]
+    require(cutoff is None or (type(cutoff) is int and 0 <= cutoff <= before_wall),
+            "Invalid committed KV expiry cutoff")
+    paths = ("sdk", "native", "axum")
+    require(isinstance(rows, list) and len(rows) == len(paths) and path in paths,
+            "KV expiry witness must cover every public path")
+    for surface, row in zip(paths, rows):
+        if row == "absent":
+            continue
+        require(isinstance(row, dict) and set(row) == {"expires_at"}
+                and type(row["expires_at"]) is int
+                and cutoff is not None and 0 < row["expires_at"] <= cutoff,
+                "KV expiry witness includes a key that survived its committed cutoff")
+        if surface == path:
+            require(old_expiry <= row["expires_at"] < old_expiry + 1000,
+                    "KV expiry witness changed the original key deadline")
+
+
 def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("kv-binding", "clock", "cell-group-raft"):
         return
@@ -1258,7 +1292,7 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
         cut = next(event["clock"] for event in cuts if event["subjects"] == [successor])
         sample = end.get("kv_ttl")
         fields(sample, "voter wall_before_ms wall_after_ms mono_before_ms mono_after_ms "
-               "old_expiry_floor_ms new_expiry_floor_ms", "KV TTL readback")
+               "old_expiry_floor_ms new_expiry_floor_ms committed_expiry", "KV TTL readback")
         require(sample["voter"] == successor
                 and all(type(sample[name]) is int for name in (
                     "wall_before_ms", "wall_after_ms", "mono_before_ms", "mono_after_ms", "old_expiry_floor_ms"))
@@ -1269,6 +1303,12 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
                                 - (sample[f"mono_{bound}_ms"] - cut["mono_after_ms"])) <= 30
                         for bound in ("before", "after")),
                 "KV TTL readback must sample the successor around the read after its measured clock change")
+        if kind == "clock-backward":
+            check_committed_kv_expiry(sample["committed_expiry"], cut,
+                                      sample["old_expiry_floor_ms"], config["path"], groups[0]["history"])
+        else:
+            require(sample["committed_expiry"] is None,
+                    "The rearmed KV readback cannot reuse the original expiry witness")
         if readbacks:
             require(readbacks[-1]["mono_after_ms"] <= cut["mono_before_ms"],
                     "KV absent readback must precede the successor's second clock change")

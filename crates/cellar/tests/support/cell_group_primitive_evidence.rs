@@ -369,6 +369,16 @@ pub(super) struct KvTtlReadback {
     pub mono_after_ms: u64,
     pub old_expiry_floor_ms: i64,
     pub new_expiry_floor_ms: Option<i64>,
+    pub committed_expiry: Option<KvTtlExpiry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct KvTtlExpiry {
+    pub history: String,
+    pub prior_index: u64,
+    pub observed_wall_ms: i64,
+    pub observed_mono_ms: u64,
+    pub witness: cellar::application::consensus::verification::cell_groups::KvExpiryWitness,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
