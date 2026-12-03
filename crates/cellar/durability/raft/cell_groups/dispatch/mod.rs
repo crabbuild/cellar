@@ -389,9 +389,13 @@ impl CellGroupDispatcher {
     ) -> Result<CellQueryInvocation, CellDispatchError> {
         let started_at = self.domain.mono_ms().map_err(|_| closed())?;
         routing.validate(limits)?;
-        if request.contract.operation.len() > 128
-            || request.input.len() > self.limits.max_input_bytes
-        {
+        let binding_prepare = matches!(admission, QueryAdmission::BindingPrepare(_));
+        let input_limit = if binding_prepare {
+            crate::raft::execution::binding_seal::MAX_PREPARE_READ
+        } else {
+            self.limits.max_input_bytes
+        };
+        if request.contract.operation.len() > 128 || request.input.len() > input_limit {
             return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
         }
         if matches!(&request.consistency, CellQueryConsistency::RecentSource { max_age_ms }
@@ -439,10 +443,7 @@ impl CellGroupDispatcher {
             }
             Err(error) => return Err(CellDispatchError::Registration(error)),
         };
-        let metadata_bytes = if matches!(admission, QueryAdmission::BindingPrepare(_)) {
-            if request.input.len() > crate::raft::execution::binding_seal::MAX_PREPARE_READ {
-                return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
-            }
+        let metadata_bytes = if binding_prepare {
             if !matches!(request.consistency, CellQueryConsistency::Linearizable)
                 || limits.timeout
                     > std::time::Duration::from_millis(
