@@ -9,6 +9,11 @@ Purpose: Current implementation checkpoint, evidence transfer and next executor 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
+Main now includes #275 and #276 at `9c3fa7a43`. The
+[current priorities](remaining-work.md#priorities-after-276) incorporate that
+revision and the private binding reservation follow-up in #278. The scoped
+records below retain each run's original source.
+
 - The invocation-port campaign stopped its lab VM and released its lock. The
   VM's disk and Docker build cache were kept.
 - Main CI for `4ce2ba59d` was queued or pending at this checkpoint. #271 also
@@ -468,18 +473,18 @@ diagnostics preserve the journals outside the acceptance report.
      `Port::upgrade_websocket` from #273. The in-process native and real
      RustFS reruns passed. Qualify the full lease and owner lifecycle with
      RustFS, independent voters and a real SIGKILL.
-   - The local increment 4 implements invocation-scoped `Port::connect` and
+   - Increment 4 in #275 implements invocation-scoped `Port::connect` and
      `connect_websocket` over a claim-bound relay. The native and real RustFS
      RF3 fixtures passed both image modes and both durability minima at
-     `eb69666a4`. Integrate this follow-up and run the remaining acceptance
-     oracles.
+     `eb69666a4`. Run the remaining lifecycle and independent-owner oracles
+     against the integrated implementation.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,
-     outbound interception. The local opt-in Docker implementation passed
+     outbound interception. The opt-in Docker implementation in #275 passed
      scoped native and RustFS RF3 development runs with the pinned helper and
-     curl images, including the per-run CA and term change. Integration and
-     the formal public-path gates remain open.
+     curl images, including the per-run CA and term change. The independent
+     owner kill and formal public-path gates remain open.
      The RF3 fixtures take `CELLAR_DOCKER_BACKEND_SOCKET`,
      `CELLAR_EGRESS_ENGINE_IMAGE` and `CELLAR_DOCKER_OUTBOUND_APP_IMAGE`.
      The application image must provide `/bin/sleep`, `/bin/sh` and
@@ -493,14 +498,18 @@ diagnostics preserve the journals outside the acceptance report.
    1. Qualify the original-identity retries merged in #273. Inject both a
       lost reply after the child commits and a target leader move before
       commit. Independently verify a single child mutation in each case.
-   2. Finish validating the local durable receipt owner and its receipt
-      schema cutover.
-   3. Validate the local public `CommandFailure::Interrupted` result through
-      retry and receipt lookup, including the namespace durability proof.
+   2. Finish the durable receipt owner under saturated target budgets.
+      The private route in #278 can reserve and recover the exact tentative
+      child. Connect ordinary calls to the source arm and pre-arm abort,
+      then prove receipt consumption or in-place retirement on the target.
+   3. Validate the public `CommandFailure::Interrupted` result through retry
+      and receipt lookup, including the namespace durability proof, on the
+      completed settlement path.
 
-   Integrate increments 2 and 3 together. Repeat the 16-execution Docker
-   SQL `retry` campaign from the integrated source, then verify the settlement
-   oracle under `leader` and run `check-run` on both ledgers.
+   Integrate the remaining changes to increments 2 and 3 together. Repeat
+   the 16-execution Docker SQL `retry` campaign from the integrated source,
+   then verify the settlement oracle under `leader` and run `check-run` on
+   both ledgers.
 3. Language adapters, from their [increments](language-adapters.md#increments):
    - 4. Run and finish the binding, child fetch, forwarded cron and typed RPC
      fixtures for V8, Node and CPython, in both image modes and both minima.
