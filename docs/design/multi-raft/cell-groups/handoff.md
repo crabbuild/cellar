@@ -645,10 +645,11 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    Quorum profiles. Materialized live transfer failed during initial catalog
    enrollment. The combined retention drill reached committed Ack, restarted
    the extent-image voters and timed out waiting for autonomous settlement.
-   Trace catalog enrollment and the retained source obligation within their
-   original deadlines. Then join broker reply loss and a leader kill with one
-   destination effect, byte-identical replay, slow-consumer retention and the
-   subscription generation fence.
+   The rerun at `9aea7d4ad` passed all four in-memory Quorum Ack profiles and
+   the combined retention drill in both image modes. Repeat against RustFS
+   within the original deadlines. Then join broker reply loss and a leader
+   kill with one destination effect, byte-identical replay, slow-consumer
+   retention and the subscription generation fence.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
