@@ -183,7 +183,9 @@ impl CellPrivateExecutor {
         independent: bool,
         environment: CellRpcEnvironment<'_>,
     ) -> Result<CellRpcStart, ExecutionError> {
-        let reserved_binding = environment.reserved_binding.map(|binding| binding.source_claim);
+        let reserved_binding = environment
+            .reserved_binding
+            .map(|binding| binding.source_claim);
         if reserved_binding.is_some() != environment.admission.is_binding() {
             return Err(ExecutionError::Refused(
                 CommandFailure::UnsupportedCapability,
