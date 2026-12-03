@@ -136,7 +136,8 @@ Use the same unmanaged configuration, `provision` command and voter startup
 as the Node example. Keep the verified runtime at the captured absolute
 paths. The voter verifies its environment, embedded app and registrations
 before starting CPython, and observes the joined native shutdown outcome.
-The physical runner still needs a source-linked CPython package and a driver.
+The Docker diagnostic captures the runtime and binds that inventory into the
+voter on the Linux lab.
 
 ### Docker diagnostic
 
@@ -180,9 +181,28 @@ python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --report /absolute/v8-report --private /absolute/v8-private
 ```
 
+For CPython, use the `primitive-python` image. Its build captures the pinned
+CPython 3.14.5 environment and rebuilds the voter with that inventory. The
+runner checks the source, initializer and descriptor against the committed
+inputs. The provisioner and each voter verify the same inventory digest before
+starting the application.
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --target primitive-python --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-python-storage:run -
+image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \
+  cellar-primitive-python-storage:run)
+python3 tools/multi-raft/primitive_runner.py run --platform docker \
+  --entry python-cell-storage --scenario retry \
+  --only python-cell-storage-retry-umq1 --probe python-storage --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/python-report --private /absolute/python-private
+```
+
 Each probe checks one unmanaged group on three constrained voters. It exercises
 SDK storage and original operation-ID replay through each voter's public
 listener, then checks that the voters exit cleanly. The retry deployment
 provides the layout for this diagnostic. Formal evidence still requires a
-two-group driver with a committed response lost under a Docker fault. CPython
-staging remains pending.
+two-group driver with a committed response lost under a Docker fault.

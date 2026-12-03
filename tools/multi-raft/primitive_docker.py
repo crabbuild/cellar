@@ -26,7 +26,10 @@ import time
 from contextlib import nullcontext
 
 from primitive_control import CONTROL_ENV, REQUEST_BYTES, clock_offset, planned_voter, serve_controls
-from primitive_coverage import MAX_PACKAGE_BYTES, NODE_STORAGE_FILES, V8_STORAGE_FILES
+from primitive_coverage import (
+    MAX_PACKAGE_BYTES, MAX_PYTHON_PACKAGE_BYTES, NODE_STORAGE_FILES, PYTHON_STORAGE_FILES,
+    V8_STORAGE_FILES,
+)
 from primitive_lab import (CPU_MILLIS, GIB, INITIAL_VOTERS, MEMORY_BYTES, Operator, RESTARTS, RunnerError, TLS, evidence, free_ports, probe_bucket, redact, require, slot_configuration)
 
 LABEL = "io.cellar.primitive.run"
@@ -43,9 +46,14 @@ V8_APP = "/opt/cellar/primitive-v8/app"
 V8_BUNDLE = f"{V8_APP}/app.bundle.js"
 V8_PACKAGE = "/usr/local/bin/v8-package"
 V8_BINARIES = {**NODE_BINARIES, "voter": "cellar-primitive-v8-storage"}
-JAVASCRIPT_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES}
-GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES}
-GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP}
+PYTHON_BIN = "/opt/cellar/primitive-python/bin"
+PYTHON_APP = "/opt/cellar/primitive-python/app"
+PYTHON_INVENTORY = f"{PYTHON_APP}/python-inventory.json"
+PYTHON_BINARIES = {**NODE_BINARIES, "voter": "cellar-primitive-python-storage"}
+GUEST_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES, "CPython": PYTHON_BINARIES}
+GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
+GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
+GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
 CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
@@ -197,8 +205,8 @@ class Docker:
         self.mode, self.deployment, self.ident = mode, deployment, ident
         self.feature = deployment.get("feature", "native")
         self.runtime = runtime
-        require(runtime in GUEST_FILES, "Unknown JavaScript storage runtime")
-        require(self.feature == "native" or (self.feature == "javascript" and mode == "unmanaged"
+        require(runtime in GUEST_FILES, "Unknown guest storage runtime")
+        require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime] and mode == "unmanaged"
                                              and package_files is not None
                                              and set(package_files) == set(GUEST_FILES[runtime])),
                 "Invalid Docker voter feature or guest package")
@@ -311,7 +319,7 @@ class Docker:
 
     def provision(self):
         """Declare the namespaces with the voter's `provision` mode, from the guest."""
-        if self.feature == "javascript":
+        if self.feature != "native":
             self.provision_guest()
             return
         config = shlex.quote(self.voters[0]["disk"] + "/config.json")
@@ -328,9 +336,15 @@ class Docker:
     def guest_application(self, environment):
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
+        elif self.runtime == "CPython":
+            environment["CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256"] = self.python_inventory_digest()
+        binary_root, binaries = image_binaries(self.feature, self.runtime)
         mount = f"type=bind,src={self.root}/application,dst={GUEST_MOUNTS[self.runtime]},readonly"
-        voter = f"/usr/local/bin/{JAVASCRIPT_BINARIES[self.runtime]['voter']}"
+        voter = f"{binary_root}/{binaries['voter']}"
         return ["--mount", mount, "--entrypoint", voter]
+
+    def python_inventory_digest(self):
+        return hashlib.sha256(self.package_files["python-inventory.json"]).hexdigest()
 
     def provision_guest(self):
         """Load the same mounted package in the one-shot namespace provisioner."""
@@ -379,7 +393,7 @@ class Docker:
         if role == "standby":
             environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
             arguments += ["--entrypoint", "/bin/sh"]
-        if self.feature == "javascript":
+        if self.feature != "native":
             arguments += self.guest_application(environment)
         for key in environment:
             arguments += ["--env", key]
@@ -398,7 +412,7 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        if self.feature == "javascript":
+        if self.feature != "native":
             url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
             curl_limit = "--noproxy '*' --max-time 2 "
         else:
@@ -430,7 +444,7 @@ done'''
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
         require(pid.isdigit() and int(pid) > 0, f"slot {voter['slot']} has no live container process")
-        if self.feature == "javascript":
+        if self.feature != "native":
             actual = self.lab.docker("exec", container, "sha256sum", "/proc/1/exe")
             require(actual == f"{voter_sha256}  /proc/1/exe",
                     f"Running {self.runtime} voter executable differs from the staged digest")
@@ -438,6 +452,10 @@ done'''
                 digest = hashlib.sha256(self.package_files["app.bundle.js"]).hexdigest()
                 actual_bundle = self.lab.docker("exec", container, "sha256sum", V8_BUNDLE)
                 require(actual_bundle == f"{digest}  {V8_BUNDLE}", "Running V8 bundle differs from the staged digest")
+            elif self.runtime == "CPython":
+                actual_inventory = self.lab.docker("exec", container, "sha256sum", PYTHON_INVENTORY)
+                require(actual_inventory == f"{self.python_inventory_digest()}  {PYTHON_INVENTORY}",
+                        "Running CPython inventory differs from the staged digest")
         lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
 echo "$cgroup"
 for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
@@ -499,7 +517,7 @@ done''', timeout=20)
 
     def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
         require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
-        require(self.feature != "javascript" or slots == initial_voters,
+        require(self.feature == "native" or slots == initial_voters,
                 f"{self.runtime} storage has no standby driver")
         self.journal()
         self.network()
@@ -529,7 +547,7 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        if self.feature == "native" or self.runtime == "V8":
+        if self.feature == "native" or self.runtime != "Node":
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
@@ -779,6 +797,13 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
+def image_binaries(feature, runtime):
+    if feature == "native":
+        return "/usr/local/bin", BINARIES
+    require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
+    return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), GUEST_BINARIES[runtime]
+
+
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node"):
     """Check the lab and the image before any resource exists.
 
@@ -787,6 +812,7 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
     """
+    binary_root, binaries = image_binaries(feature, runtime)
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
@@ -795,16 +821,15 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
             "The image was built from another source revision")
     isolated = ("run", "--rm", "--network", "none", "--entrypoint")
     embedded = {}
-    for line in lab.docker(*isolated, "cat", image, f"/usr/local/bin/{MANIFEST}").splitlines():
+    for line in lab.docker(*isolated, "cat", image, f"{binary_root}/{MANIFEST}").splitlines():
         digest, path = line.split("  ", 1)
         embedded[path] = digest
     require(embedded == manifest, "The image's embedded source manifest differs from this checkout")
-    binaries = JAVASCRIPT_BINARIES[runtime] if feature == "javascript" else BINARIES
-    digests = {role: lab.docker(*isolated, "sha256sum", image, f"/usr/local/bin/{name}").split()[0]
+    digests = {role: lab.docker(*isolated, "sha256sum", image, f"{binary_root}/{name}").split()[0]
                for role, name in binaries.items()}
     require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
             "Invalid executable digest inside the image")
-    if feature == "javascript":
+    if feature != "native":
         require(digests["test"] == manifest.get(GUEST_DRIVER),
                 f"The {runtime} diagnostic driver differs from committed source")
         if runtime == "Node":
@@ -826,16 +851,25 @@ def allocate_guest_run(lab):
 
 
 def read_v8_package(lab, image):
+    return read_image_package(lab, image, V8_PACKAGE, V8_STORAGE_FILES, MAX_PACKAGE_BYTES)
+
+
+def read_python_package(lab, image):
+    return read_image_package(lab, image, f"{PYTHON_BIN}/python-package", PYTHON_STORAGE_FILES,
+                              MAX_PYTHON_PACKAGE_BYTES)
+
+
+def read_image_package(lab, image, package, members, limit):
     """Copy the build output from the preflighted immutable image without starting it."""
     with tempfile.TemporaryDirectory() as directory:
         helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
         try:
             files = {}
-            for name in sorted(V8_STORAGE_FILES):
+            for name in sorted(members):
                 target = Path(directory) / name
-                lab.docker("cp", f"{helper}:{V8_PACKAGE}/{name}", str(target))
-                require(not target.is_symlink() and target.is_file() and 0 < target.stat().st_size <= MAX_PACKAGE_BYTES,
-                        f"Expected a bounded regular V8 build artifact at {name}")
+                lab.docker("cp", f"{helper}:{package}/{name}", str(target))
+                require(not target.is_symlink() and target.is_file() and 0 < target.stat().st_size <= limit,
+                        f"Expected a bounded regular build artifact at {name}")
                 files[name] = target.read_bytes()
             return files
         finally:
@@ -844,8 +878,8 @@ def read_v8_package(lab, image):
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node"):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    binaries = JAVASCRIPT_BINARIES[runtime] if feature == "javascript" else BINARIES
-    if feature == "javascript":
+    binary_root, binaries = image_binaries(feature, runtime)
+    if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
     directory = report / "binaries" / feature
@@ -855,18 +889,18 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
         for role, name in binaries.items():
             target = directory / role
             if not target.exists():
-                lab.docker("cp", f"{helper}:/usr/local/bin/{name}", str(target))
+                lab.docker("cp", f"{helper}:{binary_root}/{name}", str(target))
                 target.chmod(0o755)
             with open(target, "rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == digests[role],
                         f"The report binds a different {role} executable; use a new report")
         quoted = shlex.quote(f"{guest_report}/binaries/{feature}")
         lab.run(f"mkdir -p -m 700 {quoted} && " + " && ".join(
-            f"docker cp {helper}:/usr/local/bin/{name} {quoted}/{role}"
+            f"docker cp {helper}:{binary_root}/{name} {quoted}/{role}"
             for role, name in binaries.items()))
         listed = dict(reversed(line.split("  ", 1)) for line in lab.run(
             f"cd {quoted} && sha256sum voter cli test").splitlines())
         require(all(listed.get(role) == digests[role] for role in binaries), "The guest mirror's executables differ")
     finally:
         lab.docker("rm", helper)
-    return {**digests, "application": application if feature == "javascript" else digests["voter"]}
+    return {**digests, "application": digests["voter"] if feature == "native" else application}
