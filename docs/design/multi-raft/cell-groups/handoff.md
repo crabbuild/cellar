@@ -23,9 +23,15 @@ in their existing plans. Keep the closeout changes together in
    and the existing S3 and WAL-focused controls for the other recovery paths.
 2. **Container ownership.** Supervised Destroy passed at both materialized
    Quorum and extent-backed S3. The leased WebSocket committed its 1006
-   callback in both profiles. Extent S3 also proved relay removal within the
-   lease window. Recheck both profiles with the relay join allowance inside
-   that window. Keep volume recovery at its design milestone.
+   callback in both profiles. The extent S3 rerun at `a447425ee` proved the
+   callback at 56,939 ms and relay exit at 86,657 ms, inside the original
+   90-second window. The source-pinned verifier checked both SIGKILLs
+   and the intervening restore to RF3 in the Docker journal. The materialized
+   Quorum rerun stopped before any voter started. The guest manifest check
+   expired after 35 seconds, and the untimestamped controller log recorded
+   the post-publication listener message. A materialized retry is queued
+   with timestamped controller output and the same images and deadlines.
+   Keep volume recovery at its design milestone.
 3. **Guest adapters.** Node and bundled V8 passed the exact SQL
    child-reply-loss cut on independent Docker voters and RustFS at
    `df736fd19`. Each run verified one ledger record across two groups.

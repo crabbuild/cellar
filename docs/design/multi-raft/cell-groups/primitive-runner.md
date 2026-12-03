@@ -837,7 +837,10 @@ linearizable read path as get. It uses the current leader's list limits and
 clock, the retained expiry cutoff, and the same prefix and cursor rules as
 the command. It requires archive coverage at S3. The command path still
 serves cold schema and pages that exceed the read result reservation. The
-extent S3 clock rerun remains due.
+two focused hosted RF3 tests passed at `b8f0e90a9` with the development
+store. Pagination preserved prefix, cursor and metadata without advancing
+the Raft group. Get and list refused independently during missing archive
+coverage and lost quorum. The extent S3 clock rerun remains due.
 
 The positive TTL drill runs the three setup writes, absent readbacks and
 rearm writes concurrently within their respective phases. The original
