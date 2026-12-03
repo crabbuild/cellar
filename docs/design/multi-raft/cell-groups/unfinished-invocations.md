@@ -304,6 +304,11 @@ the whole request, including the source claim digest, original child identity,
 retry horizon and durability. This gives an exact retirement envelope that
 survives physical group movement. A source claim digest alone grants no
 target reservation or business admission.
+The target writes the source claim digest into the sealed receipt in the
+same transaction that advances the client's sequence. The writer and the committed
+read both require that digest when proving a retained seal. At the expired
+floor, the proof returns sequence consumption only. The receipt schema and
+its class digest change together under the format-1 cutover.
 
 Other work that a checkpoint committed keeps its own owner: outbox and
 EventStream deliveries, provider operations and Workflow steps. Canonical SDK
@@ -361,6 +366,13 @@ on both groups.
    with the original reservation authority. Only preparations that never
    armed can be replaced at the same tentative sequence. The target serializes
    replacement against any remaining tentative reservation.
+
+Reservation and cleanup share a bounded, per-target-writer turn. The target
+owner obtains the turn before proving the live source prepare and holds it
+through reservation apply or joined rollback. Cleanup waits for the same turn
+and obtains a current target barrier before certifying absence. A successor
+revalidates the source prepare under its own target turn. This closes the gap
+where a queued positive prepare read could outlive the abort proof.
 
 Reservations, arms, abort evidence and their cleanup must survive leader
 changes, restarts and movement at the recorded minima. Define how the existing

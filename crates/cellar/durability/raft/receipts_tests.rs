@@ -427,6 +427,8 @@ fn settlement_observes_deadline_step_child_phase_and_original_minimum() -> anyho
     Ok(())
 }
 
+const SOURCE_CLAIM: [u8; 32] = [32; 32];
+
 fn binding(sequence: u64) -> CommandRequest {
     let mut request = request(sequence, 1000);
     let mut client = [9; 16];
@@ -444,20 +446,51 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
     let original = binding(1);
     let limits = ExecutionLimits::default();
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::SealedUnused
     );
     assert_eq!(client(&connection, original.id.client)?, Some((1, 0)));
     assert_eq!(
-        observe_binding_retirement(&connection, &original, &limits, 2, false)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
         Some(BindingSequenceState::Retained)
     );
+    let wrong_claim = [31; 32];
+    assert!(matches!(
+        observe_binding_retirement(&connection, &original, wrong_claim, &limits, 2, true),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(matches!(
+        seal_binding_sequence(
+            &connection,
+            &original,
+            wrong_claim,
+            request(1, 2000).id.client,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert_eq!(retained_count(&connection)?, 1);
+    assert!(connection
+        .execute("UPDATE __sys_raft_receipts SET binding_claim=NULL", [])
+        .is_err());
     assert!(matches!(
         lookup_identity(&connection, &original, &limits),
         Err(ExecutionError::Uncertain)
     ));
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert!(preflight(&connection, &binding(2), &limits)?.is_none());
@@ -467,6 +500,7 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         seal_binding_sequence(
             &connection,
             &conflicting,
+            SOURCE_CLAIM,
             request(1, 2000).id.client,
             &limits
         ),
@@ -476,6 +510,7 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         seal_binding_sequence(
             &connection,
             &binding(3),
+            SOURCE_CLAIM,
             request(1, 2000).id.client,
             &limits
         ),
@@ -500,7 +535,13 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
     let original = binding(1);
     record(&connection, &original, vec![7, 8])?;
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert_eq!(
@@ -512,15 +553,21 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
     let partial = binding(2);
     record_rpc_step(&connection, &partial, &limits, 1, 900)?;
     assert_eq!(
-        observe_binding_retirement(&connection, &partial, &limits, 2, false)?,
+        observe_binding_retirement(&connection, &partial, SOURCE_CLAIM, &limits, 2, false)?,
         None
     );
     assert_eq!(
-        observe_binding_retirement(&connection, &partial, &limits, 2, true)?,
+        observe_binding_retirement(&connection, &partial, SOURCE_CLAIM, &limits, 2, true)?,
         Some(BindingSequenceState::Retained)
     );
     assert_eq!(
-        seal_binding_sequence(&connection, &partial, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &partial,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert_eq!(
@@ -544,21 +591,33 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         },
     ] {
         assert!(matches!(
-            seal_binding_sequence(&connection, &mutated, request(1, 2000).id.client, &limits),
+            seal_binding_sequence(
+                &connection,
+                &mutated,
+                SOURCE_CLAIM,
+                request(1, 2000).id.client,
+                &limits
+            ),
             Err(ExecutionError::Refused(CommandFailure::CommandConflict))
         ));
     }
     prune(&connection, original.id.client, 1, 1001)?;
     assert_eq!(
-        observe_binding_retirement(&connection, &original, &limits, 2, false)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
         None
     );
     assert_eq!(
-        observe_binding_retirement(&connection, &original, &limits, 2, true)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, true)?,
         Some(BindingSequenceState::Expired)
     );
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Expired
     );
     assert!(matches!(
@@ -579,10 +638,12 @@ fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Re
     };
     let original = binding(1);
     assert_eq!(
-        observe_binding_retirement(&connection, &original, &limits, 1, true)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 1, true)?,
         None
     );
-    assert!(observe_binding_retirement(&connection, &original, &limits, 2, true).is_err());
+    assert!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, true).is_err()
+    );
     install(&connection)?;
     record(&connection, &original, vec![3])?;
     assert!(matches!(
@@ -590,11 +651,11 @@ fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Re
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert_eq!(
-        observe_binding_retirement(&connection, &original, &limits, 2, false)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
         Some(BindingSequenceState::Retained)
     );
     assert_eq!(
-        observe_binding_retirement(&connection, &binding(2), &limits, 2, true)?,
+        observe_binding_retirement(&connection, &binding(2), SOURCE_CLAIM, &limits, 2, true)?,
         None
     );
     for conflicting in [
@@ -612,7 +673,7 @@ fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Re
         },
     ] {
         assert!(matches!(
-            observe_binding_retirement(&connection, &conflicting, &limits, 2, true),
+            observe_binding_retirement(&connection, &conflicting, SOURCE_CLAIM, &limits, 2, true),
             Err(ExecutionError::Refused(CommandFailure::CommandConflict))
         ));
     }
@@ -644,22 +705,22 @@ fn binding_observation_checks_idle_writer_for_expired_and_unfinished_at_full_cap
         (&unfinished, BindingSequenceState::Retained),
     ] {
         assert_eq!(
-            observe_binding_retirement(&connection, original, &limits, 3, false)?,
+            observe_binding_retirement(&connection, original, SOURCE_CLAIM, &limits, 3, false)?,
             None
         );
         assert_eq!(
-            observe_binding_retirement(&connection, original, &limits, 3, true)?,
+            observe_binding_retirement(&connection, original, SOURCE_CLAIM, &limits, 3, true)?,
             Some(state)
         );
     }
     let mut wrong = unfinished.clone();
     wrong.request_digest = [41; 32];
     assert!(matches!(
-        observe_binding_retirement(&connection, &wrong, &limits, 3, true),
+        observe_binding_retirement(&connection, &wrong, SOURCE_CLAIM, &limits, 3, true),
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
     assert_eq!(
-        observe_binding_retirement(&connection, &binding(3), &limits, 3, true)?,
+        observe_binding_retirement(&connection, &binding(3), SOURCE_CLAIM, &limits, 3, true)?,
         None
     );
     assert_eq!(client(&connection, expired.id.client)?, Some((2, 1)));
@@ -675,6 +736,7 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
     assert!(seal_binding_sequence(
         &connection,
         &original,
+        SOURCE_CLAIM,
         request(1, 2000).id.client,
         &ExecutionLimits::default()
     )
@@ -685,20 +747,38 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
         ..Default::default()
     };
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());
     limits.max_retained_receipts = 2;
     limits.max_client_identities = 1;
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());
     limits.max_client_identities = 2;
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::SealedUnused
     );
     record(&connection, &request(1, 2000), vec![0])?;
@@ -707,14 +787,25 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
     assert!(client(&connection, original.id.client)?.is_none());
     assert_eq!(retained_count(&connection)?, 0);
     let public = request(1, 1000);
-    assert!(
-        seal_binding_sequence(&connection, &public, request(1, 2000).id.client, &limits).is_err()
-    );
+    assert!(seal_binding_sequence(
+        &connection,
+        &public,
+        SOURCE_CLAIM,
+        request(1, 2000).id.client,
+        &limits
+    )
+    .is_err());
     limits.max_client_identities = 1;
     record(&connection, &public, vec![1])?;
     limits.max_retained_receipts = 3;
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());

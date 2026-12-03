@@ -61,7 +61,7 @@ impl CellGroupDispatcher {
             Ok(authority)
         };
         let mut selected = sql
-            .observe_binding_retirement(options, authority().await?, original)
+            .observe_binding_retirement(options, authority().await?, original, request.source_claim)
             .await
             .map_err(CellDispatchError::Execution)?;
         if selected.result().is_empty() {

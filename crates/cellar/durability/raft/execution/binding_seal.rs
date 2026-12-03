@@ -16,7 +16,7 @@ pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-target-1").into(),
+        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-claim-1").into(),
     }
 }
 
@@ -127,8 +127,13 @@ pub(crate) fn execute(
         CommandFailure::CommandConflict
     );
     let connection = transaction.framework()?;
-    let state =
-        receipts::seal_binding_sequence(&connection, &original, maintenance.client, &limits)?;
+    let state = receipts::seal_binding_sequence(
+        &connection,
+        &original,
+        request.source_claim,
+        maintenance.client,
+        &limits,
+    )?;
     // 0: unused sequence consumed without business execution; 1: an exact
     // complete/partial/sealed receipt already consumed it. Neither is a child
     // business result. 2 reports only a replicated expired-through floor.

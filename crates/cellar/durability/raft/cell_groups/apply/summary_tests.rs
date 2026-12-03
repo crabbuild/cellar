@@ -93,7 +93,7 @@ fn unfinished_parent_contributes_a_wake_deadline_without_a_pending_child() -> an
     db.execute_batch(
         "INSERT INTO __sys_raft_receipts VALUES
         (zeroblob(16),x'0000000000000001','call',zeroblob(32),zeroblob(32),x'',0,
-         x'0000000000001000',x'0000000000000001',1,4000);
+         x'0000000000001000',x'0000000000000001',1,4000,NULL);
         CREATE TABLE __sys_raft_binding_intents(format,phase,next_at);
         INSERT INTO __sys_raft_binding_intents VALUES(1,3,2000);",
     )?;

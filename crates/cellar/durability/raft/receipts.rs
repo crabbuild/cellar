@@ -167,6 +167,9 @@ pub(super) fn install(connection: &Connection) -> anyhow::Result<()> {
         rpc_step BLOB CHECK(rpc_step IS NULL OR (typeof(rpc_step)='blob' AND length(rpc_step)=8 AND rpc_step>X'0000000000000000')),
         rpc_owner INTEGER NOT NULL DEFAULT 0 CHECK(rpc_owner IN (0,1,2,3)),
         rpc_due INTEGER CHECK(rpc_due IS NULL OR (typeof(rpc_due)='integer' AND rpc_due>0)),
+        binding_claim BLOB,
+        CHECK((rpc_owner=3 AND typeof(binding_claim)='blob' AND length(binding_claim)=32)
+           OR (rpc_owner!=3 AND binding_claim IS NULL)),
         CHECK((rpc_owner=0 AND rpc_step IS NULL AND rpc_due IS NULL)
            OR (rpc_owner=1 AND rpc_step IS NOT NULL AND rpc_due IS NOT NULL AND length(result)=0)
            OR (rpc_owner=2 AND rpc_step IS NOT NULL AND rpc_due IS NULL AND length(result)=0)
@@ -586,6 +589,15 @@ pub(super) fn record(
     request: &CommandRequest,
     result: Vec<u8>,
 ) -> anyhow::Result<()> {
+    record_row(connection, request, result, None)
+}
+
+fn record_row(
+    connection: &Connection,
+    request: &CommandRequest,
+    result: Vec<u8>,
+    sealed_claim: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
     connection.execute(
@@ -598,10 +610,12 @@ pub(super) fn record(
         ],
     )?;
     connection.execute("INSERT INTO __sys_raft_receipts
-        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id.as_slice(),sequence.as_slice(),&request.operation,
+        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_claim)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id.as_slice(),sequence.as_slice(),&request.operation,
         request.contract_digest.as_slice(),request.request_digest.as_slice(),result,
-        if request.durability==Durability::S3 {1} else {0},request.retry_until_ms.to_be_bytes().as_slice()])?;
+        if request.durability==Durability::S3 {1} else {0},request.retry_until_ms.to_be_bytes().as_slice(),
+        sealed_claim.map(|_| 1_u64.to_be_bytes()),if sealed_claim.is_some() {3} else {0},
+        sealed_claim.as_ref().map(|claim| claim.as_slice())])?;
     Ok(())
 }
 
@@ -695,6 +709,7 @@ enum BindingIdentity {
 fn binding_identity(
     connection: &Connection,
     request: &CommandRequest,
+    source_claim: [u8; 32],
     limits: &ExecutionLimits,
 ) -> Result<BindingIdentity, ExecutionError> {
     let (last, floor) = client(connection, request.id.client)?.unwrap_or((0, 0));
@@ -716,12 +731,12 @@ fn binding_identity(
     // child result from the retained image to prove an already consumed ID.
     let row = connection.query_row(
         "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_step,rpc_owner,rpc_due,
-                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END
+                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_claim
          FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
         params![request.id.client.bytes().as_slice(), sequence.to_be_bytes().as_slice()],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,
             r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,Option<Vec<u8>>>(5)?,
-            r.get::<_,i64>(6)?,r.get::<_,Option<u64>>(7)?,r.get::<_,i64>(8)?)),
+            r.get::<_,i64>(6)?,r.get::<_,Option<u64>>(7)?,r.get::<_,i64>(8)?,r.get::<_,Option<Vec<u8>>>(9)?)),
     ).optional().map_err(storage)?.ok_or_else(corrupt)?;
     if row.8 < 0 || row.8 as u64 > limits.max_result_bytes as u64 {
         return Err(corrupt());
@@ -734,13 +749,19 @@ fn binding_identity(
     {
         return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
     }
-    if matches!(
-        rpc_state(row.6, row.5, row.7, row.8 == 0)?,
-        RpcReceiptState::Unfinished { .. }
-    ) {
-        Ok(BindingIdentity::Unfinished)
-    } else {
-        Ok(BindingIdentity::Terminal)
+    let state = rpc_state(row.6, row.5, row.7, row.8 == 0)?;
+    match (state, row.9) {
+        (RpcReceiptState::Sealed, Some(claim)) => {
+            if digest(claim)? != source_claim {
+                return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+            }
+            Ok(BindingIdentity::Terminal)
+        }
+        (RpcReceiptState::Unfinished { .. }, None) => Ok(BindingIdentity::Unfinished),
+        (RpcReceiptState::Completed | RpcReceiptState::Interrupted { .. }, None) => {
+            Ok(BindingIdentity::Terminal)
+        }
+        _ => Err(corrupt()),
     }
 }
 
@@ -751,6 +772,7 @@ fn binding_identity(
 pub(super) fn observe_binding_retirement(
     connection: &Connection,
     request: &CommandRequest,
+    source_claim: [u8; 32],
     limits: &ExecutionLimits,
     cell_sequence: u64,
     writer_idle: bool,
@@ -758,17 +780,20 @@ pub(super) fn observe_binding_retirement(
     if !has_receipt_schema(connection, cell_sequence)? {
         return Ok(None);
     }
-    Ok(match binding_identity(connection, request, limits)? {
-        BindingIdentity::Terminal => Some(BindingSequenceState::Retained),
-        BindingIdentity::Unfinished if writer_idle => Some(BindingSequenceState::Retained),
-        BindingIdentity::Expired if writer_idle => Some(BindingSequenceState::Expired),
-        _ => None,
-    })
+    Ok(
+        match binding_identity(connection, request, source_claim, limits)? {
+            BindingIdentity::Terminal => Some(BindingSequenceState::Retained),
+            BindingIdentity::Unfinished if writer_idle => Some(BindingSequenceState::Retained),
+            BindingIdentity::Expired if writer_idle => Some(BindingSequenceState::Expired),
+            _ => None,
+        },
+    )
 }
 
 pub(super) fn seal_binding_sequence(
     connection: &Connection,
     request: &CommandRequest,
+    source_claim: [u8; 32],
     maintenance: ClientId,
     limits: &ExecutionLimits,
 ) -> Result<BindingSequenceState, ExecutionError> {
@@ -778,7 +803,7 @@ pub(super) fn seal_binding_sequence(
     {
         return Err(ExecutionError::Invalid("binding seal transaction/client"));
     }
-    match binding_identity(connection, request, limits)? {
+    match binding_identity(connection, request, source_claim, limits)? {
         BindingIdentity::Expired => {
             // The replicated non-reusable floor proves consumption, but no
             // longer retains input/result identity. Report that weaker fact.
@@ -803,10 +828,6 @@ pub(super) fn seal_binding_sequence(
             original_limits.max_client_identities.saturating_sub(1);
     }
     preflight_identity(connection, request, &original_limits, None)?;
-    record(connection, request, Vec::new()).map_err(storage)?;
-    connection.execute(
-        "UPDATE __sys_raft_receipts SET rpc_step=X'0000000000000001',rpc_owner=3 WHERE client_id=?1 AND sequence=?2",
-        params![request.id.client.bytes().as_slice(), request.id.sequence().to_be_bytes().as_slice()],
-    ).map_err(storage)?;
+    record_row(connection, request, Vec::new(), Some(source_claim)).map_err(storage)?;
     Ok(BindingSequenceState::SealedUnused)
 }

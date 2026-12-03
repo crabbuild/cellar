@@ -30,7 +30,10 @@ enum Callback {
         input: Box<[u8]>,
         system: bool,
     },
-    BindingRetirement(crate::raft::execution::CommandRequest),
+    BindingRetirement {
+        request: crate::raft::execution::CommandRequest,
+        source_claim: [u8; 32],
+    },
     Verification(VerificationCallback),
     Registered {
         class: Arc<crate::application::consensus::RaftClass>,
@@ -263,6 +266,7 @@ impl CellGroupSqlPool {
         options: CellSqlOptions,
         authority: CellReadAuthority,
         request: crate::raft::execution::CommandRequest,
+        source_claim: [u8; 32],
     ) -> Result<CellSqlQueryResult, ExecutionError> {
         if authority.barrier().is_none() {
             return Err(ExecutionError::Invalid(
@@ -270,7 +274,14 @@ impl CellGroupSqlPool {
             ));
         }
         match self
-            .query_callback(options, authority, Callback::BindingRetirement(request))
+            .query_callback(
+                options,
+                authority,
+                Callback::BindingRetirement {
+                    request,
+                    source_claim,
+                },
+            )
             .await?
         {
             CellSqlOutcome::Queried(output) => Ok(output),
@@ -446,7 +457,10 @@ impl CellGroupSqlPool {
             Callback::Registered { input, .. } | Callback::Receipt { input, .. } => {
                 (input.len(), max_result)
             }
-            Callback::BindingRetirement(request) => (request.operation.len(), 1),
+            Callback::BindingRetirement {
+                request,
+                source_claim,
+            } => (request.operation.len() + source_claim.len(), 1),
         };
         let bytes = self.inner.admission.reserve_read(
             authority.route().history,
@@ -618,10 +632,14 @@ pub(super) fn run(
         Callback::Verification(callback) => callback(&database, &observation.version)
             .map(Output::Query)
             .map_err(crate::raft::execution::storage),
-        Callback::BindingRetirement(request) => {
+        Callback::BindingRetirement {
+            request,
+            source_claim,
+        } => {
             let state = crate::raft::receipts::observe_binding_retirement(
                 database.connection(),
                 &request,
+                source_claim,
                 &query.options.limits(),
                 observation.version.sequence.get(),
                 writer_idle && query.authority.is_local_leader_read(),
