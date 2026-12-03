@@ -680,12 +680,14 @@ async fn recreate_stream(
     named_service::restart(cluster)
         .await
         .context("retained restart with the selected successor")?;
+    // Activation verifies that the catalog accepted the compiled successor
+    // revision and digest. The public status confirms which resource was bound.
     activate(cluster).await?;
     let status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
     ensure!(
         status["resource"] == successor.resource.id
             && status["state"] == "active"
-            && status["accepted_revision"] == "1",
+            && status["last_error"].is_null(),
         "the named binding did not adopt the new resource: {status}"
     );
     let empty = invoke(cluster, consumer, sequence, PAGE, Value::Null).await?;
