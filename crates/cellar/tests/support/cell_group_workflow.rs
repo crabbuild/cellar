@@ -822,10 +822,48 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             .await?;
             ensure!(status == 200, "Workflow resume operator: {status} {body}");
             state(&cluster, "recovery", "waiting").await?;
+            call(&cluster, "create", contract::UTF16_INSTANCE).await?;
+            state(&cluster, contract::UTF16_INSTANCE, "waiting").await?;
             eprintln!("WORKFLOW_PHASE retained-restart");
             named_service::restart(&mut cluster).await?;
             state(&cluster, "recovery", "waiting").await?;
             eprintln!("WORKFLOW_PHASE retained-replay-observed");
+            let instance = contract::UTF16_INSTANCE;
+            state(&cluster, instance, "waiting").await?;
+            ensure!(signals.utf16_steps.lock().unwrap().len() == 3);
+            ensure!(call(&cluster, "read-stream", instance).await? == json!(3));
+            call(&cluster, "event", instance).await?;
+            ensure!(
+                state(&cluster, instance, "complete").await?["output"]
+                    == json!([3, contract::UTF16_NAMES[1], contract::UTF16_NAMES[2]])
+            );
+            ensure!(
+                call(&cluster, "utf16-history", instance).await?
+                    == json!(contract::UTF16_NAMES.map(|name| [name]))
+            );
+            call(&cluster, "selected", instance).await?;
+            state(&cluster, instance, "waiting").await?;
+            {
+                let calls = signals.utf16_steps.lock().unwrap();
+                let expected: [u16; 5] = [0xd800, 0xd801, 0xfffd, 0xd801, 0xfffd];
+                ensure!(
+                    calls
+                        .iter()
+                        .map(|(name, _)| name.as_slice())
+                        .eq(expected.iter().map(std::slice::from_ref)),
+                    "selected restart replayed the preserved occurrence or selected an alias"
+                );
+                ensure!(
+                    calls
+                        .iter()
+                        .map(|(_, key)| key)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == expected.len()
+                );
+            }
+            call(&cluster, "event", instance).await?;
+            state(&cluster, instance, "complete").await?;
             ensure!(
                 signals.first.load(Ordering::SeqCst) == 1,
                 "completed step replayed after retained RF3 restart"
