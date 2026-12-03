@@ -61,7 +61,10 @@ fn expected_value(phase: TransitionPhase, ordinal: usize) -> Option<i64> {
         TransitionPhase::Planned => [7, 11],
         TransitionPhase::Prepared => [9, 11],
         TransitionPhase::SealAuthorized => [10, 11],
-        TransitionPhase::Active | TransitionPhase::Retired => [11, 12],
+        TransitionPhase::Active => [11, 12],
+        // The child-archive closure reopens each promoted child and applies
+        // one additional public Add before the Retired observation.
+        TransitionPhase::Retired => [12, 13],
         _ => return None,
     };
     values.get(ordinal).copied()
@@ -133,7 +136,13 @@ pub(super) fn verify(cuts: &[Cut]) -> Result<()> {
                     && write.before.result == value
                     && write.before_retry.result == value
                     && write.after_retry.result == value,
-                "write or read lost an acknowledged cell value"
+                "write or read lost an acknowledged cell value at {:?} for {}: expected {value:?}, before {:?}, receipt {:?}, before retry {:?}, after retry {:?}",
+                cut.phase,
+                cell.cell.as_str(),
+                write.before.result,
+                write.receipt.result,
+                write.before_retry.result,
+                write.after_retry.result
             );
             if let Some(previous) = latest.get(cell.cell.as_str()) {
                 ensure!(
