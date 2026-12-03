@@ -421,8 +421,11 @@ cuts for both group histories, plus the joined process's Docker restart.
 The constrained SQL `retry` run at `313acc57b` passed all 16 profiles
 and independently verified all 48 SDK, Native HTTP and Axum cells. The
 [runner record](primitive-runner.md#constrained-sql-retry-matrix) pins the
-retained report. SQL `leader`, KV and the rest of the family matrix remain
-open.
+retained report and the next constrained SQL leader attempt. That attempt
+passed held-child reconciliation after the owner kill. The bridge cut then
+expired the second voter's node lease during the minority check. The
+corrected pilot uses a retained restart for that voter. A Raft-only
+partition, the full SQL leader matrix and constrained KV remain open.
 
 The Docker suspension smoke check froze one owned cgroup, thawed the same
 PID, and joined an independently suspended process after cleanup thawed it.
@@ -523,7 +526,9 @@ durability minima.
   - transfer payload identity passed 3 cases in 6 configurations.
 - The Native and Axum real RustFS drills cover partial batch acknowledgement
   after leadership transfer, refusal of old lease settlement, active purge
-  and a lost reply from the independent DLQ group in both image modes.
+  and a lost reply from the independent DLQ group in both image modes. The
+  native receipt-retention rerun passed autonomous expiry after purge and
+  replay after that expiry.
 - Needed for full qualification:
   - the same fault oracles with independent process failure and replacement;
   - fixes for the failed load runs: producer 15's ambiguous expiry and the
@@ -544,7 +549,10 @@ durability minima.
   activation. Catalog enrollment consumed 1.965 s of the original 3 s budget.
   The catalog status read was still pending when the deadline elapsed, and
   archive coverage for its next cut arrived afterward. Replay and pruning were
-  outside the part of this run that executed.
+  outside the part of this run that executed. The new retention drill
+  exercises a required consumer protecting two expired events, a one-offset
+  prune, a typed stale cursor and byte-identical replay of the retained
+  event. Its runtime qualification is pending.
 - Needed:
   - initial activation within its 3 s deadline;
   - checkpoint and receipt pruning;
@@ -559,7 +567,11 @@ durability minima.
 
 - On main: the lifecycle fixture passes 8 configurations at `c6e9f7e95`,
   covering compensation, retries, streams, voter replacement, and park and
-  wake.
+  wake. The new live transfer drill holds compensation until the old
+  callback drops and the successor resumes the same attempt. The retained
+  variant exercises a changed deployment over the pending compensation.
+  Both use the same definition at registration and startup. Their runtime
+  qualification is pending.
 - Needed:
   - cancellation and compensation across a leader kill, with stale settlement
     refused;
