@@ -124,7 +124,8 @@ ENTRYPOINT ["/usr/local/bin/cellar-primitive-v8-storage"]
 FROM ${PYTHON_IMAGE} AS python-runtime
 # Both stages use this OS layer so every native dependency captured for the
 # voter has the same identity at runtime. Keep CPython's /usr/local pristine.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config \
+# The pinned CPython includes _tkinter, which the inventory also checks.
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libtk8.6 pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 FROM python-runtime AS python-build

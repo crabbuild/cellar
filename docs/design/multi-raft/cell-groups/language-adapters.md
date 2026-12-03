@@ -735,7 +735,9 @@ on three independent Docker voters and RustFS. The 26.0 and 18.6 second
 runs each proved the original child sequence across two separate groups and
 joined all three voters with exit zero. The independent verifier reported
 one ledger record per run. Both runs cover the same JavaScript inventory
-cell. The CPython run remains due.
+cell. The CPython build at the same revision stopped during inventory capture
+because `_tkinter` could not load `libtk8.6.so`. The shared Python build and
+runtime layer now installs the missing library. The CPython run remains due.
 
 #### Packaged alarm owner loss
 
