@@ -146,3 +146,133 @@ pub async fn run(
     let closed = cluster.close().await;
     outcome.and(closed)
 }
+
+#[allow(dead_code)] // Only the CPython package declares the independent caller.
+pub async fn run_dependent(
+    application: Arc<dyn Application>,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
+) -> Result<()> {
+    let cluster = shared_cluster::start_with_bindings(
+        application,
+        Deployment {
+            class: "Counter",
+            binding: "COUNTERS",
+            vars: vec![],
+            image: RaftImageStorage::Materialized,
+            minimum: Durability::Quorum,
+            ingress: Ingress::Native,
+            store,
+        },
+        &["RpcCaller"],
+        |deployment| {
+            deployment.options.do_classes.push("RpcCaller".into());
+            deployment
+                .options
+                .bindings
+                .push(("CALLERS".into(), "RpcCaller".into()));
+        },
+    )
+    .await?;
+    let outcome = async {
+        let leader = cluster.leader().await?;
+        let entry = (leader + 1) % cluster.urls.len();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()?;
+        let read = [("target", "python")];
+        let original = [("delta", WIDE), ("id", "dependent-original")];
+        let next = [("delta", "7"), ("id", "dependent-next")];
+        let conflict = [("delta", "1"), ("id", "dependent-original")];
+        let count = json!({"value": "9007199254741000"});
+        request(
+            &client,
+            &cluster,
+            entry,
+            "read",
+            &read,
+            json!({"value": "0"}),
+        )
+        .await?;
+        request(
+            &client,
+            &cluster,
+            entry,
+            "dependent/increment",
+            &original,
+            json!({"value": WIDE}),
+        )
+        .await?;
+
+        let target = shared_cluster::history_at(0)?;
+        let caller = shared_cluster::history_at(1)?;
+        let before = cluster.cells[leader].group(target)?.status().await?;
+        let successor = cluster.move_leader().await?;
+        let after = cluster.cells[successor].group(target)?.status().await?;
+        ensure!(
+            successor != leader
+                && after.ready
+                && after.term > before.term
+                && after.leader == Some(cluster.members[successor]),
+            "the dependent RPC target did not move to a higher term"
+        );
+
+        // Advance the target first so the original receipt differs from the
+        // current value. Every dependent request enters a normal guest cell.
+        request(
+            &client,
+            &cluster,
+            leader,
+            "dependent/increment",
+            &next,
+            count.clone(),
+        )
+        .await?;
+        request(
+            &client,
+            &cluster,
+            leader,
+            "dependent/increment",
+            &original,
+            json!({"value": WIDE}),
+        )
+        .await?;
+        request(
+            &client,
+            &cluster,
+            leader,
+            "dependent/increment",
+            &conflict,
+            json!({"error": "operation_conflict"}),
+        )
+        .await?;
+        request(
+            &client,
+            &cluster,
+            leader,
+            "dependent/read",
+            &[],
+            count.clone(),
+        )
+        .await?;
+        let observer = (successor + 1) % cluster.urls.len();
+        request(&client, &cluster, observer, "read", &read, count).await?;
+        for history in [caller, target] {
+            let proof = cluster.cells[observer]
+                .group(history)?
+                .quorum_membership(TIMEOUT)
+                .await?;
+            ensure!(
+                proof.replica().scope == history
+                    && proof.root().route().history == history
+                    && proof.root().root().cells() == 1
+                    && proof.configuration().get_voters() == [1, 2, 3],
+                "the dependent RPC lacks its exact caller or target RF3 history"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let closed = cluster.close().await;
+    outcome.and(closed)
+}

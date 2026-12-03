@@ -150,7 +150,7 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(summary["image_modes_per_case"],
                                  None if suite == "native-docker" else
                                  0 if suite == "immutable-payloads" else
-                                 1 if suite in ("binding-capacity", "binding-settlement-diagnostic", "managed-shutdown-retirement") else 2)
+                                 1 if suite in ("binding-capacity", "binding-settlement-diagnostic", "managed-shutdown-retirement", "python-dependent-typed-rpc") else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
                     self.assertEqual(record["planned_configurations"], {
@@ -343,10 +343,12 @@ class WorkflowCampaignTests(unittest.TestCase):
 class WorkflowLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
-    def test_binding_capacity_selects_both_fixed_durability_cases(self):
+    def test_binding_capacity_selects_receipt_client_and_image_cases_at_both_minima(self):
         self.assertEqual(cell_groups.SUITES["binding-capacity"][1], (
             "rustfs_quorum_settles_binding_at_receipt_and_client_capacity",
             "rustfs_s3_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_quorum_settles_binding_at_full_image",
+            "rustfs_s3_settles_binding_at_full_image",
         ))
 
     def test_lifecycle_captures_native_and_axum_cases(self):
@@ -529,6 +531,14 @@ class LanguageBindingCampaignTests(unittest.TestCase):
                 features = "embed,node" if language == "javascript" else "embed"
                 self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
                 self.campaign(suite=suite)
+
+    def test_dependent_rpc_profile_selects_the_hosted_cpython_adapter(self):
+        suite = "python-dependent-typed-rpc"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
 
 
 class SharedTcpSocketsCampaignTests(unittest.TestCase):
