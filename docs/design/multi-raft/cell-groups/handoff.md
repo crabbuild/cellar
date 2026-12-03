@@ -389,8 +389,13 @@ JavaScript and 592 Python cells.
    preserved the surviving Python Room sessions, their ordered frames and
    replicated metadata across leader movement. The stopped owner produced
    1006 for its session, and reconnect and typed polled refusal passed.
-   The three voters started in one host process. The remaining Axum
-   profiles and independent process faults still need evidence.
+   The `javascript-axum-websockets` suite also passed the same hosted
+   materialized Quorum scenario on owned RustFS with V8 and Node on host
+   `004aacbdc`. Both retained the original sessions and attachments through
+   leader movement, verified the 1006 close from the stopped owner and
+   reconnected. The three voters in each run started in one host process.
+   The remaining Axum profiles and independent process faults still need
+   evidence.
    The hosted `python-cron-leader` suite passed on owned RustFS at
    materialized Quorum with host `004aacbdc`. It stopped the voter owning
    the armed cron occurrence. A successor held the same cron cell and

@@ -459,6 +459,18 @@ SUITES = {
         "cells, Axum ingress, independent voter processes, owner partition or complete WebSocket "
         "family is qualified.",
     ),
+    "javascript-axum-websockets": (
+        "shared_websockets",
+        (
+            "rustfs_javascript_axum_websocket_sessions_survive_leader_moves",
+            "rustfs_node_axum_websocket_sessions_survive_leader_moves",
+        ),
+        "the V8 and Node Rooms over Axum on hosted shared RF3",
+        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "renewals and dialed frames across a leader move. Stop the leader and check survival "
+        "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
+        "polled refusal. Each runtime hosts its three voters in one process.",
+    ),
     "python-websockets": (
         "shared_websockets",
         ("rustfs_python_websocket_sessions_survive_leader_moves",),
@@ -1267,6 +1279,7 @@ SUITES = {
 # features its test target needs. Every other suite qualifies `cellar` itself.
 ADAPTER_PACKAGES = {
     "javascript-websockets": ("cellar-javascript", "embed,node"),
+    "javascript-axum-websockets": ("cellar-javascript", "embed,node"),
     "python-websockets": ("cellar-python", "embed"),
     "python-axum-websockets": ("cellar-python", "embed"),
     "javascript-bindings": ("cellar-javascript", "embed,node"),
@@ -1868,6 +1881,7 @@ def main():
                                                    "python-cron-leader", "python-alarm-leader",
                                                    "javascript-queue-s3", "python-queue-s3",
                                                    "python-axum-websockets",
+                                                   "javascript-axum-websockets",
                                                ) else 2)}), flush=True)
 
 

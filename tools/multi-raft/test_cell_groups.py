@@ -159,6 +159,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "python-cron-leader", "python-alarm-leader",
                                      "javascript-queue-s3", "python-queue-s3",
                                      "python-axum-websockets",
+                                     "javascript-axum-websockets",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -507,6 +508,17 @@ class JavaScriptWebSocketCampaignTests(unittest.TestCase):
             "rustfs_node_websocket_sessions_survive_leader_moves",
         ))
         self.campaign(suite="javascript-websockets")
+
+    def test_runs_both_engines_through_axum_at_materialized_quorum(self):
+        suite = "javascript-axum-websockets"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_websockets")
+        self.assertEqual(cases, (
+            "rustfs_javascript_axum_websocket_sessions_survive_leader_moves",
+            "rustfs_node_axum_websocket_sessions_survive_leader_moves",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
 
     def test_refuses_zero_selection(self):
         self.campaign("zero", "javascript-websockets")

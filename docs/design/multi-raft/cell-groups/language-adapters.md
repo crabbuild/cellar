@@ -607,8 +607,13 @@ Implemented on branch `claude/cg17-js-websockets`:
 Every variant passed in all four configurations, on the local store and on
 real RustFS; the
 [progress record](progress.md#cg-17-javascript-websocket-sessions-language-adapters-increment-2)
-has the runs. Not covered yet: process kills, owner partitions, Axum ingress
-on real RustFS, Python, and the CG17-08 lifecycle matrix.
+has the earlier runs. The `javascript-axum-websockets` suite now exercises
+the same Room through the ordinary Axum `CellarService` for V8 and Node
+at hosted materialized Quorum. Both passed on owned RustFS with host
+`004aacbdc`. They retained the surviving sessions and metadata across the
+leader move and delivered a 1006 close for the stopped owner. The remaining
+Axum profiles, independent process loss, owner partitions and the CG17-08
+lifecycle matrix still need evidence.
 
 ### Increment 3 status
 
