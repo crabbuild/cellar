@@ -587,8 +587,11 @@ durability minima.
   runner verifies the offset readback and suspension journal. The KV driver
   checks the original TTL and SDK receipt after a leader transfer, then waits
   for expiry without KV traffic and reads after a backward clock step. The
-  constrained KV clock run and the other timer drivers remain open. See the
-  runner's [faults](primitive-runner.md#faults).
+  Queue driver reads the persisted due times and active lease through the
+  signed operator path, then checks autonomous delivery and next-generation
+  lease recovery under the original message ID. The constrained KV and Queue
+  runs and the Workflow and cron drivers remain open. See the runner's
+  [faults](primitive-runner.md#faults).
 
 **Order:**
 

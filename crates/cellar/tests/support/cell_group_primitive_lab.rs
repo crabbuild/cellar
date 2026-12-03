@@ -3,7 +3,10 @@
 //! Physical controls belong to the runner that created the deployment.
 #![allow(clippy::disallowed_methods)] // The mailbox is runner-owned test I/O.
 
-use super::evidence::{self, Plan, Platform};
+use super::{
+    evidence::{self, ClockCut, Plan, Platform},
+    primitive_driver::{Deployment, Faults, Slot},
+};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
@@ -295,4 +298,63 @@ fn suspension_actions_use_the_runner_mailbox_protocol() {
         Action::ClockOffset(-2_501).fields(),
         ("clock-offset", Some(-2_501))
     );
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClockSample {
+    slot: usize,
+    node: String,
+    pub(super) wall_ms: i64,
+    monotonic_ms: u64,
+}
+
+pub(super) async fn observe_clock(deployment: &Deployment, slot: &Slot) -> Result<ClockSample> {
+    let (status, reply) = deployment
+        .get(&format!("{}/observe-clock", slot.command))
+        .await?;
+    ensure!(status == 200, "slot {} clock: {status} {reply}", slot.index);
+    let clock: ClockSample = serde_json::from_value(reply)?;
+    ensure!(clock.slot == slot.index && !clock.node.is_empty());
+    Ok(clock)
+}
+
+pub(super) async fn shift_clock(
+    deployment: &Deployment,
+    lab: &mut Lab,
+    faults: &mut Faults,
+    slot: &Slot,
+    old_ms: i64,
+    new_ms: i64,
+) -> Result<()> {
+    let before = observe_clock(deployment, slot).await?;
+    lab.action(Action::ClockOffset(new_ms), slot.index as u64)
+        .await?;
+    let after = observe_clock(deployment, slot).await?;
+    ensure!(
+        before.node == after.node,
+        "clock adjustment changed the voter"
+    );
+    let elapsed = after
+        .monotonic_ms
+        .checked_sub(before.monotonic_ms)
+        .context("voter monotonic clock regressed")?;
+    let measured = after.wall_ms - before.wall_ms - i64::try_from(elapsed)?;
+    ensure!(
+        (measured - (new_ms - old_ms)).abs() <= 30,
+        "slot {} clock changed by {measured} ms, expected {} ms",
+        slot.index,
+        new_ms - old_ms
+    );
+    faults.clock(
+        slot,
+        ClockCut {
+            offset_before_ms: old_ms,
+            offset_after_ms: new_ms,
+            wall_before_ms: before.wall_ms,
+            wall_after_ms: after.wall_ms,
+            mono_before_ms: before.monotonic_ms,
+            mono_after_ms: after.monotonic_ms,
+        },
+    );
+    Ok(())
 }

@@ -369,12 +369,15 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     .await
 }
 
-/// CG-17 case 30 currently exercises the public KV timer in the runner.
+/// CG-17 case 30 exercises public KV and Queue timers in the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> {
     primitive_driver::run_case(
         "primitives_clock_discontinuities_and_timer_generations",
-        vec![Box::new(primitive_kv::KvBinding::default())],
+        vec![
+            Box::new(primitive_kv::KvBinding::default()),
+            Box::new(primitive_queue::Queue::default()),
+        ],
     )
     .await
 }

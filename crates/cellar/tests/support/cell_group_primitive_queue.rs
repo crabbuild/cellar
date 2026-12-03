@@ -14,6 +14,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 
+#[path = "cell_group_primitive_queue_clock.rs"]
+mod clock;
+
 const SEND: &[&str] = &[
     "cellar::sdk::Context::queue",
     "cellar::sdk::queue",
@@ -170,17 +173,20 @@ struct Message {
 async fn deliveries(deployment: &Deployment) -> Result<Vec<DeliveredBatch>> {
     let mut batches = Vec::new();
     for slot in &deployment.slots[..3] {
-        let (status, value) = deployment
-            .get(&format!("{}/observe-queue", slot.command))
-            .await?;
-        ensure!(
-            status == 200,
-            "voter {} Queue observations: {status} {value}",
-            slot.index
-        );
-        batches.extend(serde_json::from_value::<Vec<DeliveredBatch>>(value)?);
+        batches.extend(deliveries_on(deployment, slot.index).await?);
     }
     Ok(batches)
+}
+
+async fn deliveries_on(deployment: &Deployment, slot: usize) -> Result<Vec<DeliveredBatch>> {
+    let (status, value) = deployment
+        .get(&format!("{}/observe-queue", deployment.slots[slot].command))
+        .await?;
+    ensure!(
+        status == 200,
+        "voter {slot} Queue observations: {status} {value}"
+    );
+    Ok(serde_json::from_value(value)?)
 }
 
 async fn drain(deployment: &Deployment, observer: usize, dead_count: f64) -> Result<()> {
@@ -494,5 +500,14 @@ impl FamilyDriver for Queue {
         self.records
             .remove(&path)
             .context("missing Queue proof records")
+    }
+
+    fn clock<'a>(
+        &'a mut self,
+        plan: &'a crate::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(clock::exercise(self, plan, deployment, faults))
     }
 }
