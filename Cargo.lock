@@ -671,6 +671,8 @@ dependencies = [
  "futures-util",
  "hex",
  "object_store",
+ "rand 0.8.7",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
