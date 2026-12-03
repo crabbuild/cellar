@@ -618,51 +618,65 @@ park and wake, clock jumps, retention expiry and deployment changes. The
 oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
 and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
-#### Priorities for PR #276
+#### Priorities after PR #280
 
-1. Finish runner increment 4 (cases 2, 22, 26 and 30). Carry the checked
-   48-cell SQL retry campaign forward from `313acc57b`. The first constrained
-   SQL leader run at `1eb92fe98` passed SDK, Native and Axum in the managed
-   materialized/Quorum profile at occupancy one across two groups. The
-   independent verifier checked 187 records through reply loss, quorum
-   refusal, standby replacement and retained restart. The first constrained
-   KV retry profile passed all three paths. Finish the KV retry and SQL/KV
-   leader matrices, including retained KV readback, on the
-   [constrained runner](primitive-runner.md#constrained-kv-retry-and-retained-readback).
-   Exercise cross-voter bookmarks, write rollback, history-qualified revisions
-   and TTL with different voter clocks before and after standby replacement
-   and retained restart. The signed KV operator condition protects against
-   stale revisions. Preserving a reply through stateless retries still needs a
-   stable request identity and receipt lookup. Include external values so a
-   retry also preserves the original payload reference.
-2. Run the Queue faults together (cases 4, 24, 28 and 30). The constrained
-   producer batch returned an ambiguous 504 before fault injection. Trace the
-   original command through admission, owner routing and commit within its
-   existing deadline. Then prove partial settlement across SIGKILL and lease
-   expiry, followed by a lost reply to a broker-owned DLQ transfer in a
-   different group. Compare the original message IDs, lease generations and
-   DLQ contents with independent reads before and after receipt expiry.
-3. Close Workflow's external boundary (cases 6, 23, 24, 29 and 30). Scoped
-   live transfer and retained restart passed in both image modes for pending
-   compensation and callback fencing, including the host-native run against
-   RustFS at `ef6931a71`. Repeat the exact pending step under an independent
-   process kill. Check the provider's receipt or generation fence, then
-   exercise the supported deployment transition
-   with durable work pending and verify that stale executors refuse.
-4. Prove the older recovery cut through public storage (cases 8, 25 and 27).
-   The filesystem fixture now overwrites the live value, seeds fresh voters
-   from the older archive and checks file and business bytes. The native run
-   at `0dbd70d78` passed both image modes under the two-receipt limit. Repeat
-   on the combined source and with RustFS. Pair it with ordinary external KV
-   and Blob reads from the older cut after replacement or deletion. Check
-   missing and corrupt payload refusal, and verify bounded reclamation while
-   readers, pending uploads or other archive cuts protect their own references.
-5. Combine EventStream replay and pruning with physical recovery (cases 5,
-   24 and 28). The scoped native test passed in both image modes after the
-   fixture waited for the same pending subscription operation to become active.
-   Join the destination's single committed business effect, the original
-   delivery identity and source settlement after a lost reply and leader kill.
-   Include slow-reader retention and the subscription delete/recreate fence.
+The shared implementation gap is the ordinary binding handoff. #278 landed
+reservation and recovery infrastructure. #281 proposes the source dispatch
+checkpoint and pre-dispatch expiry decision. The next shared implementation
+slice for cases 21, 22 and 24 is to prove the target reservation from that
+checkpoint, publish the source arm and submit the dedicated terminal proposal.
+The Queue and EventStream pilots can establish where their deadlines fail
+while that work proceeds.
+See the [vacant target sequence design](unfinished-invocations.md#vacant-target-sequence-admission).
+
+1. Reproduce Queue delivery with the production callback budget (cases 4, 24,
+   28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
+   ordinary DLQ transfer and recorded a definite `Routing(InvalidRequest)`
+   before the source drained or the planned fault began. That revision
+   predates the child route timeout cap merged in #275. Rerun on merged main,
+   then cut the broker-owned destination reply across groups and join the
+   evidence with partial batch settlement after SIGKILL and lease expiry.
+   Compare exact message IDs, lease generations and DLQ contents through
+   independent reads before and after receipt expiry. Include the constrained
+   clock case under the same lease and delay policy.
+2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
+   At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
+   Quorum profiles. Materialized live transfer failed during initial catalog
+   enrollment. The combined retention drill reached committed Ack, restarted
+   the extent-image voters and timed out waiting for autonomous settlement.
+   Trace catalog enrollment and the retained source obligation within their
+   original deadlines. Then join broker reply loss and a leader kill with one
+   destination effect, byte-identical replay, slow-consumer retention and the
+   subscription generation fence.
+3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
+   and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
+   Constrained pilots also passed managed materialized/Quorum SQL `leader` at
+   `1eb92fe98` and managed extent/S3 KV `retry` at `c06bd071b`, each at
+   occupancy one on SDK, Native HTTP and Axum. Finish the
+   [constrained matrices](primitive-runner.md#constrained-kv-retry-and-retained-readback).
+   Include cross-voter SQL bookmarks, rollback and history-qualified KV
+   revisions. Carry absolute TTL and a rearmed value across clock rollback,
+   replacement and retained restart. The signed operator edit needs a
+   caller-stable request identity and exact receipt lookup bound to the cell
+   history and input, including the original external payload reference after
+   reply loss.
+4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
+   `ef6931a71`, real RustFS passed live transfer and retained restart in both
+   image modes for pending compensation, callback fencing and refusal of a
+   changed definition over pending work. Kill an independent process during
+   the exact pending step, verify the provider receipt or generation fence,
+   and exercise a supported deployment transition with the same durable work
+   and stale-executor checks.
+5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
+   The filesystem fixture at `0dbd70d78` restored file and business bytes
+   from the older archive in both native image modes under the two-receipt
+   limit. At `d6d1b1664`, the combined filesystem conformance passed on
+   in-memory storage and RustFS, across both image modes and durability minima,
+   including descriptor fencing and the fsync report gate. Repeat older-cut
+   recovery on the combined source and pair it with ordinary external KV and
+   Blob reads after replacement or deletion. Prove refusal for missing or
+   corrupt payloads and bounded collection around live readers, pending uploads
+   and other retained archive cuts.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 case 22 interrupted nested transactions and output gates, and cases 7, 24
