@@ -13,6 +13,52 @@ function pathOf(url) {
   return url.replace(/^https?:\/\/[^/]+/, "");
 }
 
+/** @param {import("@cellar/sdk").Json} result */
+function sqlRows(result) {
+  if (result === null || typeof result !== "object" || Array.isArray(result) || !Array.isArray(result.results))
+    throw new TypeError("missing SQL result rows");
+  return result.results;
+}
+
+/**
+ * @param {string} path
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ */
+async function sqlBinding(path, req, ctx) {
+  const database = ctx.sql("DB");
+  if (req.method === "POST" && path === "/sql-retry/setup") {
+    await database.query("CREATE TABLE guest_operations (id TEXT PRIMARY KEY, delta INTEGER, result INTEGER)");
+    return jsonResponse({ ready: true });
+  }
+  if (req.method === "GET" && path === "/sql-retry/state") {
+    return jsonResponse(sqlRows(await database.query("SELECT id, delta, result FROM guest_operations ORDER BY id")));
+  }
+  if (req.method !== "POST" || path !== "/sql-retry/write")
+    return jsonResponse({ error: "unknown SQL operation" }, { status: 404 });
+  let operation;
+  try {
+    operation = req.json();
+  } catch {
+    return jsonResponse({ error: "invalid SQL operation" }, { status: 400 });
+  }
+  if (operation === null || typeof operation !== "object" || Array.isArray(operation) ||
+      typeof operation.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(operation.id) ||
+      typeof operation.delta !== "number" || !Number.isSafeInteger(operation.delta) ||
+      operation.delta < 1 || operation.delta > 100)
+    return jsonResponse({ error: "invalid SQL operation" }, { status: 400 });
+  const { id, delta } = operation;
+  const inserted = sqlRows(await database.query(
+    "INSERT OR IGNORE INTO guest_operations SELECT ?, ?, COALESCE(SUM(delta), 0) + ? FROM guest_operations " +
+      "RETURNING id, delta, result", [id, delta, delta],
+  ));
+  if (inserted.length === 1) return jsonResponse(inserted[0]);
+  const [original] = sqlRows(await database.query("SELECT id, delta, result FROM guest_operations WHERE id=?", [id]));
+  if (!original || typeof original !== "object" || Array.isArray(original) || original.delta !== delta)
+    return jsonResponse({ error: "operation identity conflict" }, { status: 409 });
+  return jsonResponse(original);
+}
+
 /**
  * @param {string} operation
  * @param {import("@cellar/sdk").Context} ctx
@@ -76,6 +122,7 @@ class StorageProbe {
    */
   async fetch(req, ctx) {
     const path = pathOf(req.url);
+    if (path.startsWith("/sql-retry/")) return sqlBinding(path, req, ctx);
     if (path.startsWith("/lifecycle/")) return lifecycleCell(`${req.method} ${path}`, ctx);
     if (req.method === "GET") {
       const snapshot = await ctx.storage.read("count");
@@ -138,7 +185,8 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
   if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parked);
-  if (path.startsWith("/lifecycle/")) return fetchCell(req, ctx, "PROBES", "one", path);
+  if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
+    return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);
   if (!route) return jsonResponse({ error: "unknown cell route" }, { status: 404 });
   const [, group, name] = route;

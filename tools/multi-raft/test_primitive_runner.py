@@ -540,6 +540,22 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
             self.assertEqual(selected, expected)
 
+    def test_guest_sql_selects_one_exact_plan_without_acceptance(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            entry = f"{feature}-sql-binding"
+            plans = runner.plan(self.inventory, [entry], ["retry"])
+            allowed = next(plan for plan in plans if plan["name"] == f"{entry}-retry-umq1")
+            with self.subTest(runtime=runtime):
+                probe = runner.guest_sql_probe(allowed, runtime)
+                self.assertTrue(probe["diagnostic"])
+                self.assertEqual(probe["case"], runner.GUEST_SQL_PROBE)
+                self.assertEqual(runner.execution_slots(probe), (3, 3))
+                self.assertTrue(runner.voter_deployment(probe)["guest_sql_binding"])
+                for plan in plans:
+                    if plan != allowed:
+                        with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
+                            runner.guest_sql_probe(plan, runtime)
+
     def test_guest_storage_retry_selects_compiled_test_binaries(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             with self.subTest(runtime=runtime):

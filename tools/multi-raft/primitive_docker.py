@@ -339,6 +339,8 @@ class Docker:
         require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
 
     def guest_application(self, environment):
+        if self.deployment.get("guest_sql_binding"):
+            environment["CELLAR_PRIMITIVE_GUEST_SQL_BINDING"] = "1"
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":
@@ -553,7 +555,8 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        if self.feature == "native" or self.runtime != "Node" or self.deployment.get("guest_storage_retry"):
+        compiled_guest = self.deployment.get("guest_storage_retry") or self.deployment.get("guest_sql_binding")
+        if self.feature == "native" or self.runtime != "Node" or compiled_guest:
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
@@ -567,7 +570,7 @@ done''', timeout=20)
             slot = voter["slot"]
             public = f"http://{self.address(slot, 'public')}"
             command = f"http://{self.address(slot, 'ingress')}" if self.feature == "native" else public
-            if self.feature == "native" or self.deployment.get("guest_storage_retry"):
+            if self.feature == "native" or compiled_guest:
                 observation = f"http://{self.address(slot, 'ingress')}/observe"
             else:
                 observation = f"{public}/cells/one"

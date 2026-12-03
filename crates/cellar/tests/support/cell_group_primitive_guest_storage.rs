@@ -42,8 +42,8 @@ const DELETE: &str = "cellar.Storage.delete";
 mod readback;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Group {
-    history: String,
+pub(super) struct Group {
+    pub(super) history: String,
     voters: Vec<u64>,
     cells: u32,
 }
@@ -57,7 +57,11 @@ struct Observation {
     groups: Vec<Group>,
 }
 
-async fn read_reply(response: Response, status: StatusCode, expected: &Value) -> Result<Value> {
+pub(super) async fn read_reply(
+    response: Response,
+    status: StatusCode,
+    expected: &Value,
+) -> Result<Value> {
     let url = response.url().clone();
     let actual_status = response.status();
     let body: Value = response.json().await?;
@@ -66,6 +70,49 @@ async fn read_reply(response: Response, status: StatusCode, expected: &Value) ->
         "{url}: {actual_status}: {body}"
     );
     Ok(body)
+}
+
+pub(super) async fn observe_rf3(
+    client: &Client,
+    slots: &[evidence::Slot],
+    token: &str,
+    config: &evidence::Configuration,
+) -> Result<Vec<Group>> {
+    let mut groups = None;
+    for (index, slot) in slots.iter().enumerate() {
+        let observation: Observation = client
+            .get(&slot.endpoints.observation)
+            .bearer_auth(token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            observation.slot == index
+                && observation.mode == config.namespace
+                && observation.image == config.image
+                && observation.minimum == config.minimum
+                && observation.groups.len() == 2
+                && observation.groups[0].history.starts_with("probe/")
+                && observation.groups[1].history.starts_with("sql/")
+                && observation
+                    .groups
+                    .iter()
+                    .all(|group| u64::from(group.cells) == config.occupancy
+                        && group.voters == [1, 2, 3]),
+            "guest voter {index} reported the wrong RF3 storage deployment"
+        );
+        if let Some(previous) = &groups {
+            ensure!(
+                previous == &observation.groups,
+                "guest voters reported different group histories"
+            );
+        } else {
+            groups = Some(observation.groups);
+        }
+    }
+    groups.context("no guest groups observed")
 }
 
 async fn archive_cut(
@@ -330,41 +377,8 @@ pub async fn run() -> Result<()> {
         )
         .await?;
     }
-    let mut groups = None;
-    for (index, slot) in slots.iter().enumerate() {
-        let observation: Observation = client
-            .get(&slot.endpoints.observation)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        ensure!(
-            observation.slot == index
-                && observation.mode == namespace
-                && observation.image == image
-                && observation.minimum == durability
-                && observation.groups.len() == 2
-                && observation.groups[0].history.starts_with("probe/")
-                && observation.groups[1].history.starts_with("sql/")
-                && observation
-                    .groups
-                    .iter()
-                    .all(|group| u64::from(group.cells) == occupancy && group.voters == [1, 2, 3]),
-            "guest voter {index} reported the wrong RF3 storage deployment"
-        );
-        if let Some(previous) = &groups {
-            ensure!(
-                previous == &observation.groups,
-                "guest voters reported different group histories"
-            );
-        } else {
-            groups = Some(observation.groups);
-        }
-    }
+    let groups = observe_rf3(&client, &slots, token, config).await?;
     let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
-    let groups = groups.context("no guest groups observed")?;
     if let (Some(original), Some(later)) = (&original_archive, &later_archive) {
         let primary = &groups[0].history;
         ensure!(

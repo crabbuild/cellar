@@ -230,6 +230,19 @@ python3 tools/multi-raft/primitive_guest_lifecycle_probe.py --runtime V8 --image
 Use `--runtime Node` or `--runtime CPython` with its image and fresh report
 paths for the other runtimes. Omitting `--runtime` selects CPython.
 
+The packaged SQL diagnostic uses `Context.sql("DB").query` from a guest cell
+and places the shared SQL database in a separate RF3 group. For V8, use its
+immutable image with the existing Docker runner arguments and add
+`--entry javascript-sql-binding --scenario retry --only javascript-sql-binding-retry-umq1 --probe v8-sql-binding`.
+Use `--probe node-sql-binding` for Node. For CPython, use `python-sql-binding`
+as the entry and `--probe python-sql-binding` with `--only python-sql-binding-retry-umq1`.
+The test loses one successful response, reads the committed write through a
+different voter, commits a later write and checks that replay returns the
+original SQL result. A changed input under the same SQL key must refuse, and
+both group histories must agree across all voters. This diagnostic checks the
+application's SQL key. Formal acceptance separately requires replay of the
+framework's dependent command identity.
+
 For an exact unmanaged JavaScript retry cell, replace
 `--probe node-storage` with `--node-storage-retry` or replace
 `--probe v8-storage` with `--v8-storage-retry`. Keep each runtime in a fresh

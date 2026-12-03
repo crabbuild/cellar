@@ -5,7 +5,7 @@ use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
     sdk::{
-        consensus::{Durability, RaftNamespaceRegistration},
+        consensus::{Durability, RaftImageStorage, RaftNamespaceRegistration},
         Application, DeploymentGraph, Host,
     },
 };
@@ -24,24 +24,31 @@ pub const CLASS: &str = "StorageProbe";
 pub const PEER_CLASS: &str = "StoragePeer";
 const BINDING: &str = "PROBES";
 pub const INITIALIZER: &str = include_str!("schema.sql");
-// The shared fixture's second namespace uses the guest class defined here.
-const NAMESPACES: [(Namespace, &str); 2] =
-    [(Namespace::Probe, CLASS), (Namespace::Sql, PEER_CLASS)];
-
-fn deployment() -> DeploymentGraph {
+fn deployment(peer_class: &str, sql_binding: bool) -> DeploymentGraph {
+    let (bindings, sql_bindings) = if sql_binding {
+        (
+            vec![(BINDING.into(), CLASS.into())],
+            vec![("DB".into(), "guest-db".into())],
+        )
+    } else {
+        (
+            vec![
+                (BINDING.into(), CLASS.into()),
+                ("PEERS".into(), peer_class.into()),
+            ],
+            vec![],
+        )
+    };
     DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         options: WorkerConfigOptions {
             src: String::new(),
             script_name: SCRIPT.into(),
-            do_classes: vec![CLASS.into(), PEER_CLASS.into()],
-            bindings: vec![
-                (BINDING.into(), CLASS.into()),
-                ("PEERS".into(), PEER_CLASS.into()),
-            ],
+            do_classes: vec![CLASS.into(), peer_class.into()],
+            bindings,
             blob_bindings: vec![],
-            sql_bindings: vec![],
+            sql_bindings,
             kv_bindings: vec![],
             queue_bindings: vec![],
             stream_bindings: vec![],
@@ -90,12 +97,29 @@ struct Prepared {
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
+    sql_binding: bool,
 }
 
 impl Voter {
     pub fn from_env(backend: &str) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
+        let sql_binding = match std::env::var("CELLAR_PRIMITIVE_GUEST_SQL_BINDING") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(value) if value == "1" => true,
+            _ => anyhow::bail!("CELLAR_PRIMITIVE_GUEST_SQL_BINDING must be 1"),
+        };
+        if sql_binding {
+            ensure!(
+                config.mode == Mode::Unmanaged
+                    && config.target == Target::Sql
+                    && config.voters.len() == INITIAL_VOTERS
+                    && config.image_storage()? == RaftImageStorage::Materialized
+                    && config.durability()? == Durability::Quorum
+                    && config.admin.is_none(),
+                "the guest SQL diagnostic needs unmanaged materialized Quorum voters"
+            );
+        }
         if config.mode == Mode::Managed {
             ensure!(
                 config.target == Target::Sql
@@ -107,6 +131,7 @@ impl Voter {
         Ok(Self {
             config,
             provision_directory,
+            sql_binding,
         })
     }
 
@@ -115,7 +140,13 @@ impl Voter {
         application: Arc<dyn Application>,
         start_host: impl FnOnce(Host) -> Result<()>,
     ) -> Result<()> {
-        let graph = deployment();
+        let peer = if self.sql_binding {
+            Namespace::Sql.class()
+        } else {
+            PEER_CLASS
+        };
+        let namespaces = [(Namespace::Probe, CLASS), (Namespace::Sql, peer)];
+        let graph = deployment(peer, self.sql_binding);
         let config = self.config;
         if let Some(directory) = self.provision_directory {
             application.validate_deployment(&graph.primary)?;
@@ -126,14 +157,14 @@ impl Voter {
                 .block_on(async {
                     match config.mode {
                         Mode::Managed => {
-                            managed::provision_namespaces(&config, application, &NAMESPACES).await
+                            managed::provision_namespaces(&config, application, &namespaces).await
                         }
                         Mode::Unmanaged => {
                             unmanaged::provision_namespaces(
                                 &config,
                                 application,
                                 &directory,
-                                &NAMESPACES,
+                                &namespaces,
                             )
                             .await
                         }
@@ -167,13 +198,13 @@ impl Voter {
                                         config,
                                         domain,
                                         native,
-                                        &NAMESPACES,
+                                        &namespaces,
                                     )
                                     .await?;
                                     (cells, Some(declarations))
                                 }
                                 Mode::Unmanaged => (
-                                    unmanaged::prepare_namespaces(config, native, &NAMESPACES)
+                                    unmanaged::prepare_namespaces(config, native, &namespaces)
                                         .await?,
                                     None,
                                 ),

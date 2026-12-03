@@ -16,6 +16,39 @@ FORBIDDEN = "lifecycle-forbidden"
 _held = None
 
 
+async def sql_binding(request, ctx):
+    database = ctx.sql("DB")
+    route = request.method, request.path
+    if route == ("POST", "/sql-retry/setup"):
+        await database.query("CREATE TABLE guest_operations (id TEXT PRIMARY KEY, delta INTEGER, result INTEGER)")
+        return Response.json({"ready": True})
+    if route == ("GET", "/sql-retry/state"):
+        selected = await database.query("SELECT id, delta, result FROM guest_operations ORDER BY id")
+        return Response.json(selected["results"])
+    if route != ("POST", "/sql-retry/write"):
+        return Response.json({"error": "unknown SQL operation"}, status=404)
+    try:
+        operation = await request.json()
+    except ValueError:
+        return Response.json({"error": "invalid SQL operation"}, status=400)
+    if not isinstance(operation, dict):
+        return Response.json({"error": "invalid SQL operation"}, status=400)
+    identity, delta = operation.get("id"), operation.get("delta")
+    if (not isinstance(identity, str) or not re.fullmatch(r"[a-z0-9-]{1,64}", identity)
+            or type(delta) is not int or not 1 <= delta <= 100):
+        return Response.json({"error": "invalid SQL operation"}, status=400)
+    inserted = await database.query(
+        "INSERT OR IGNORE INTO guest_operations SELECT ?, ?, COALESCE(SUM(delta), 0) + ? FROM guest_operations "
+        "RETURNING id, delta, result", [identity, delta, delta],
+    )
+    if inserted["results"]:
+        return Response.json(inserted["results"][0])
+    selected = await database.query("SELECT id, delta, result FROM guest_operations WHERE id=?", [identity])
+    if not selected["results"] or selected["results"][0]["delta"] != delta:
+        return Response.json({"error": "operation identity conflict"}, status=409)
+    return Response.json(selected["results"][0])
+
+
 async def lifecycle_cell(request, ctx):
     global _held
     route = request.method, request.path
@@ -99,6 +132,8 @@ async def readback(ctx):
 
 class StorageProbe:
     async def fetch(self, request, ctx):
+        if request.path.startswith("/sql-retry/"):
+            return await sql_binding(request, ctx)
         if request.path.startswith("/lifecycle/"):
             return await lifecycle_cell(request, ctx)
         if request.path == "/storage":
@@ -170,6 +205,11 @@ StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    if request.path.startswith("/sql-retry/"):
+        return await ctx.namespace("PROBES").get_by_name("one").fetch(
+            Request("http://storage-probe" + request.path, method=request.method,
+                    body=request.body, headers=request.headers)
+        )
     if request.path.startswith("/lifecycle/"):
         return await lifecycle(request, ctx)
     route = re.fullmatch(r"https?://[^/]+/(cells|peer-cells)/([a-z0-9-]{1,32})(/storage)?", request.url)
