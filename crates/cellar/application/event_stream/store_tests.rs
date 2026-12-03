@@ -810,6 +810,137 @@ async fn live_lease_schedules_only_expiry_then_expired_lease_cleanup_unblocks_ag
 }
 
 #[tokio::test]
+async fn capacity_refusal_commits_only_a_bounded_eligible_prefix() -> Result<()> {
+    run_case(|db, mut definition| {
+        definition.max_records = 2;
+        definition.max_bytes = 10_000;
+        definition.max_age_ms = 3_600_000;
+        let now = crate::asyncrt::wall_ms().max(1);
+        db.tx(|tx| {
+            tx.system_sql(
+                "UPDATE __sys_stream SET definition=?",
+                &[serde_json::to_string(&definition)?.into()],
+            )?;
+            tx.system_sql(
+                "UPDATE __sys_stream_events SET append_ms=?",
+                &[now.into()],
+            )?;
+            tx.system_sql(
+                "UPDATE __sys_stream_subscriptions SET checkpoint=2",
+                &[],
+            )?;
+            tx.system_sql(
+                "INSERT INTO __sys_stream_subscriptions(id,name,generation,start,checkpoint,required)
+                 VALUES('optional-id','optional','optional-generation','earliest',0,0)",
+                &[],
+            )?;
+            tx.system_sql(
+                "INSERT INTO __sys_stream_leases
+                 VALUES('optional-id',1,'token','fetch',1,2,?,?)",
+                &[now.into(), (now + 60_000).into()],
+            )?;
+            tx.system_sql(
+                "INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through)
+                 VALUES('lane','source','incarnation','shop','owner',2)",
+                &[],
+            )?;
+            Ok(())
+        })?;
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Append;
+        caller.source = Some("source".into());
+        let event = |sequence| -> Result<_> {
+            let envelope = Envelope {
+                id: format!("v1:lane:{sequence}"),
+                lane: "lane".into(),
+                sequence,
+                source: "source".into(),
+                source_incarnation: "incarnation".into(),
+                family: definition.resource.family.clone(),
+                version: 1,
+                key: "order".into(),
+                created_at_ms: now,
+                payload: json!({"sequence": sequence}),
+            };
+            let bytes = serde_json::to_vec(&envelope)?;
+            Ok((envelope, bytes))
+        };
+        let incoming = [event(3)?, event(4)?, event(5)?];
+        let attempt = |batch: &[_]| {
+            append_records(
+                &db,
+                &definition,
+                &caller,
+                "lane",
+                batch,
+                crate::application::limits::current().events,
+            )
+        };
+        let refuse = |batch: &[_]| -> Result<()> {
+            let error = attempt(batch).unwrap_err();
+            let failure = error.downcast_ref::<DeliveryError>().context("typed refusal")?;
+            assert_eq!(failure.code, ErrorCode::StreamFull);
+            assert_eq!(failure.data["batch_records"], "2");
+            Ok(())
+        };
+        let state = || -> Result<_> {
+            let (_, row) = load(&db)?;
+            let producer = db.system_sql("SELECT accepted_through FROM __sys_stream_producers", &[])?;
+            Ok((
+                number(&row, "earliest_offset")?,
+                number(&row, "next_offset")?,
+                number(&row, "rows")?,
+                number(&row, "bytes")?,
+                number(&producer[0], "accepted_through")?,
+            ))
+        };
+        let offsets = || -> Result<Vec<i64>> {
+            db.system_sql("SELECT offset FROM __sys_stream_events ORDER BY offset", &[])?
+                .iter()
+                .map(|row| number(row, "offset"))
+                .collect()
+        };
+
+        let full = (1, 3, 2, 2, 2);
+        refuse(&incoming[..2])?;
+        assert_eq!(state()?, full);
+        assert_eq!(offsets()?, [1, 2]);
+        db.system_sql("DELETE FROM __sys_stream_leases", &[])?;
+        refuse(&incoming)?;
+        assert_eq!(state()?, full);
+        assert_eq!(offsets()?, [1, 2]);
+
+        // The same admissible batch needs two sweeps. Only the first eligible
+        // old offset can disappear on the refusal; no new sequence is accepted.
+        refuse(&incoming[..2])?;
+        assert_eq!(state()?, (2, 3, 1, 1, 2));
+        assert_eq!(offsets()?, [2]);
+        let optional = db.system_sql(
+            "SELECT state,checkpoint FROM __sys_stream_subscriptions WHERE id='optional-id'",
+            &[],
+        )?;
+        assert_eq!(text(&optional[0], "state")?, "expired");
+        assert_eq!(number(&optional[0], "checkpoint")?, 0);
+        assert!(deadline(&db)?.is_some_and(|at| at > now));
+
+        let (accepted, skipped, _) = attempt(&incoming[..2])?;
+        assert_eq!(accepted["accepted_through"], "4");
+        assert_eq!(skipped, 0);
+        let new_size = (incoming[0].1.len() + incoming[1].1.len()) as i64;
+        assert_eq!(state()?, (3, 5, 2, new_size, 4));
+        assert_eq!(offsets()?, [3, 4]);
+        let (replay, skipped, ages) = attempt(&incoming[..2])?;
+        assert_eq!(replay, accepted);
+        assert_eq!(skipped, 2);
+        assert!(ages.is_empty());
+        assert_eq!(state()?, (3, 5, 2, new_size, 4));
+        assert_eq!(offsets()?, [3, 4]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn retention_configuration_release_and_rollback_preserve_deadline_authority() -> Result<()> {
     run_case(|db, mut definition| {
         db.tx(|tx| schedule_at(tx, &definition, 500))?;
