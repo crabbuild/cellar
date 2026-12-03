@@ -701,6 +701,12 @@ The invocation-relay observer only counted the WebSocket relay's
 connection acknowledgement. The observer now verifies the exact command
 line and start time for either process. A synthetic Engine process table
 reproduced the missing TCP relay and passed with the corrected observer.
+The outbound diagnostic now samples the confirmed Engine scaffold
+after installing and exercising the original rules in the original term.
+The former sample preceded the first confirmed provider claim. A
+synthetic confirmation restart reproduced the old identity mismatch.
+The live cut still requires the same PID and start time, old-rule
+refusal and a fresh CA in the successor term.
 In the Destroy run, the successor reached its first failed maintenance
 attempt about 60 seconds after the held voter's refusal. The fixture now uses a
 two-second inspection interval so the successor can retry during the original

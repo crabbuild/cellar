@@ -1000,15 +1000,19 @@ class InvocationRelayTests(unittest.TestCase):
 
 
 class FakeOutboundLab(FakeLab):
-    def __init__(self, *, stale_rule=False, reused_ca=False, replaced_app=False):
+    def __init__(self, *, stale_rule=False, reused_ca=False, replaced_app=False, restart_on_confirmation=False):
         super().__init__()
         self.stale_rule = stale_rule
         self.reused_ca = reused_ca
         self.replaced_app = replaced_app
+        self.restart_on_confirmation = restart_on_confirmation
+        self.confirmed = False
 
     def outbound(self, slot, operation):
         assert slot == (2 if self.killed else 1)
         self.calls.append(("outbound", operation, slot))
+        if operation == "install-http" and not self.killed:
+            self.confirmed = True
         if operation == "unconfigured" and self.stale_rule:
             raise RunnerError("an old outbound rule served after claim revocation")
         ca = ("b" if self.killed and not self.reused_ca else "a") * 64
@@ -1016,10 +1020,18 @@ class FakeOutboundLab(FakeLab):
                 "ca_sha256": ca if operation == "https" else None}
 
     def application_process(self, resource):
-        return {"resource": resource, "pid": 51 + int(self.killed and self.replaced_app), "start_ticks": 300}
+        restarts = int(self.confirmed and self.restart_on_confirmation) + int(self.killed and self.replaced_app)
+        return {"resource": resource, "pid": 51 + restarts, "start_ticks": 300 + restarts}
 
 
 class OutboundInterceptionTests(unittest.TestCase):
+    def test_pins_the_confirmed_scaffold_at_the_kill_cut(self):
+        lab, record = FakeOutboundLab(restart_on_confirmation=True), {}
+        probe.exercise_outbound(lab, lab.processes, record)
+        before, after = record["before"]["application"], record["after"]["application"]
+        self.assertEqual(before, {"resource": "a" * 64, "pid": 52, "start_ticks": 301})
+        self.assertEqual(before, after)
+
     def test_old_rules_refuse_then_new_claim_intercepts_with_a_fresh_ca(self):
         lab, record = FakeOutboundLab(), {}
         probe.exercise_outbound(lab, lab.processes, record)
@@ -1044,3 +1056,6 @@ class OutboundInterceptionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunnerError, error):
                     probe.exercise_outbound(lab, lab.processes, record)
                 self.assertNotIn("destroyed", record)
+                if overrides.get("replaced_app"):
+                    self.assertEqual(record["before"]["application"]["pid"], 51)
+                    self.assertEqual(record["after"]["application"]["pid"], 52)

@@ -1044,11 +1044,13 @@ def exercise_outbound(lab, processes, record):
     leader, opening = settled(lab, slots)
     started = lab.outbound(leader, "start")
     resource = started["resource"]
-    application = lab.application_process(resource)
     old_ca = install_and_request(lab, leader, started)
     owner, before = settled(lab, slots)
     require(owner == leader and before[owner]["term"] == opening[leader]["term"],
             "The rule owner's term changed before its SIGKILL")
+    # The first rule activates the confirmed binding after Start. Observe
+    # the application of that claim at the cut, after the setup traffic.
+    application = lab.application_process(resource)
     record["before"] = {"voters": before, "application": application, "ca_sha256": old_ca,
                         "generation": started["generation"]}
     record["kill"] = kill_voter(lab, processes, voters, owner, before[owner]["term"])
@@ -1060,14 +1062,17 @@ def exercise_outbound(lab, processes, record):
     new_ca = install_and_request(lab, successor, started)
     require(new_ca != old_ca, "The new execution claim reused the old provider CA")
     stable, views = settled(lab, survivors, previous=before[owner])
-    require(stable == successor and views[stable]["term"] == after[successor]["term"]
-            and lab.application_process(resource) == application,
-            "The successor did not preserve the running Engine application under one term")
+    record["after"] = {"voters": views, "ca_sha256": new_ca, "unconfigured": refused}
+    require(stable == successor and views[stable]["term"] == after[successor]["term"],
+            f"Outbound traffic changed the successor from slot {successor} term {after[successor]['term']} "
+            f"to slot {stable} term {views[stable]['term']}")
+    observed_application = lab.application_process(resource)
+    record["after"]["application"] = observed_application
+    require(observed_application == application,
+            "The successor did not preserve the running Engine application")
     require(lab.process_state(lab.containers["port-controller"]) == controller_state
             and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors),
             "A surviving voter or the controller process changed during the outbound cut")
-    record["after"] = {"voters": views, "application": application, "ca_sha256": new_ca,
-                       "unconfigured": refused}
     require(lab.action(successor, "destroy").get("destroyed") is True, "The public container did not destroy")
     lab.clean_provider()
     record["destroyed"] = True
