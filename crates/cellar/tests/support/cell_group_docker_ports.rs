@@ -32,12 +32,12 @@ printf x >> "/workspace/hits$(printf %s "$target" | tr / -)"
 case "$target" in
 /dir) printf 'HTTP/1.1 302 Found\r\nLocation: /dir/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' ;;
 /tcp) cat >/dev/null; printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
-/upgrade|/ws|/poll)
+/upgrade|/ws|/lost-ws|/poll)
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
   printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
   case "$target" in
   /upgrade) printf hello; cat ;;
-  /ws) printf '\201\005hello'; cat >/dev/null ;;
+  /ws|/lost-ws) printf '\201\005hello'; cat >/dev/null ;;
   /poll)
     printf '\211\001p\201\005hello'
     set -- $(dd bs=1 count=7 2>/dev/null | od -An -tu1 -v)
@@ -52,7 +52,7 @@ case "$target" in
 *) printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
 esac
 EOF
-for target in index dir dir- lost; do
+for target in index dir dir- lost lost-ws; do
   [ -e "/workspace/hits-$target" ] || : > "/workspace/hits-$target"
 done
 setsid nc -lk -p 8080 -e /bin/sh /workspace/bin/http </dev/null >/dev/null 2>&1 &
@@ -298,6 +298,11 @@ impl Cell for Ports {
                     );
                 }
                 "UpgradeOnce" => ensure!(self.hits(&context, "upgrade").await? == 1),
+                "LostUpgradeOnce" => {
+                    let hits = self.hits(&context, "lost-ws").await?;
+                    ensure!(hits == 1, "expected one lost WebSocket upgrade, saw {hits}");
+                    ensure!(self.storage.get_json("port-dial")?.is_none());
+                }
                 "InvocationPorts" => self.invocation_ports(&context).await?,
                 "RetiredPorts" => {
                     let (socket, websocket) = self
@@ -310,13 +315,16 @@ impl Cell for Ports {
                     ensure!(websocket.next(&context).await.is_err());
                     ensure!(websocket.send_text(&context, "retired").is_err());
                 }
-                "PublicUpgrade" => {
+                "PublicUpgrade" | "LostUpgrade" => {
                     let headers = cellar::application::http::Headers::new();
                     headers.set("sec-websocket-protocol", "cellar.test")?;
                     let port = self.container.port(&context, HTTP)?;
-                    let response = port
-                        .upgrade_websocket(&context, "ws://container/ws", headers)
-                        .await?;
+                    let target = if operation == "LostUpgrade" {
+                        "ws://container/lost-ws"
+                    } else {
+                        "ws://container/ws"
+                    };
+                    let response = port.upgrade_websocket(&context, target, headers).await?;
                     let cellar::application::websocket::UpgradeResponse::Upgraded(socket) =
                         response
                     else {
@@ -649,6 +657,7 @@ async fn exercise(
         "the lost fetch stayed pending after reconciliation"
     );
 
+    reconcile_lost_upgrade(cluster, profile, &mut calls).await?;
     calls.call(cluster, "PublicUpgrade").await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
         let mut sequence = 0u64;
@@ -704,6 +713,81 @@ async fn exercise(
         "docker_port_configuration {}",
         json!({"fetches":observed.count("container.port.fetch"),
             "revocations":observed.revocations.load(Ordering::Acquire),"callback_ms":CALLBACK_MS})
+    );
+    Ok(())
+}
+
+async fn reconcile_lost_upgrade(
+    cluster: &ManagedCluster,
+    profile: &Profile,
+    calls: &mut Calls,
+) -> Result<()> {
+    const OPERATION: &str = "container.port.connect_websocket";
+    let observed = &profile.observed;
+    let openings = observed.count(OPERATION);
+    *observed.lose.lock().unwrap() = Some(OPERATION);
+    let lost = calls
+        .call(cluster, "LostUpgrade")
+        .await
+        .err()
+        .context("the lost upgrade reply cut was not reached")?;
+    ensure!(
+        lost.downcast_ref::<Arc<CellCommandError>>()
+            .is_some_and(|error| error.ambiguous),
+        "a lost upgrade reply was not ambiguous: {lost:#}"
+    );
+    ensure!(observed.count(OPERATION) == openings + 1);
+    let original = observed.last_of(OPERATION)?;
+    let Some(receipt @ ExecutionOutcome::Completed(bytes)) = original.outcome.as_ref() else {
+        anyhow::bail!("the lost upgrade did not leave a completed provider receipt")
+    };
+    let head: Value = serde_json::from_slice(bytes)?;
+    ensure!(head["value"]["upgraded"] == true);
+    ensure!(head["value"]["id"] == hex::encode(original.operation.id));
+
+    let pending = profile
+        .domain
+        .run(profile.controller.pending(original.claim.clone()))
+        .await??;
+    let pending = pending
+        .iter()
+        .find(|pending| pending.operation == original.operation)
+        .cloned()
+        .context("controller did not keep the original upgrade pending")?;
+    let recovered = profile
+        .domain
+        .run(
+            profile
+                .backend
+                .clone()
+                .reconcile(original.claim.clone(), pending),
+        )
+        .await??;
+    ensure!(
+        recovered.as_ref() == Some(receipt),
+        "the backend changed the upgrade receipt"
+    );
+
+    calls.transfer_leadership(cluster).await?;
+    calls.call(cluster, "LostUpgradeOnce").await?;
+    calls.call(cluster, "RemoteFetch").await?;
+    let successor = observed.last_of("container.port.fetch")?;
+    ensure!(
+        successor.claim.sequence() > original.claim.sequence()
+            && successor.claim.checkpoint().record == original.claim.checkpoint().record,
+        "reconciliation did not reach a higher claim in the same container generation"
+    );
+    ensure!(
+        observed.count(OPERATION) == openings + 1,
+        "recovery resubmitted the upgrade"
+    );
+    let current = profile
+        .domain
+        .run(profile.controller.pending(successor.claim))
+        .await??;
+    ensure!(
+        current.is_empty(),
+        "the original upgrade stayed pending after reconciliation"
     );
     Ok(())
 }

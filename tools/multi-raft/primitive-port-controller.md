@@ -109,6 +109,14 @@ The public state read must show one abnormal close with code 1006 and the
 original ordered frames. The original relay must disappear within 90 seconds
 while the listener and the single upgrade count remain stable.
 
+Add `--leased-generation` to exercise replacing start and destroy while a
+leased WebSocket is open. It requires the previous Engine resource, listener
+and relay to be gone when each public command returns. Each retired socket
+must report one abnormal close with code 1006. The replacement must expose a
+new generation, Engine identity and socket. The voters and controller retain
+their original processes and the group keeps its term. Run both image forms
+at each durability minimum.
+
 Add `--invocation-relays` to exercise `Port::connect` and
 `Port::connect_websocket`. The first leader exchanges bytes over both SDK
 transports, then holds both open in a second invocation. The driver records

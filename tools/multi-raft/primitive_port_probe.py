@@ -574,6 +574,79 @@ def exercise_leased(lab, processes, record):
     record["destroyed"] = True
 
 
+def leased_generation(lab, leader):
+    socket = lab.action(leader, "upgrade")["id"]
+    require(type(socket) is int and socket > 0, "The generation did not return a leased socket")
+    wait_frames(lab, leader, socket, ["0"])
+    endpoint = lab.action(leader, "socket-endpoint")
+    require(endpoint["generation"] > 0 and endpoint["hits"] == 1,
+            "The generation did not perform exactly one upgrade")
+    resource = endpoint["resource"]
+    listener = lab.listener(resource)
+    relay = lab.relay(resource)
+    require(relay is not None, "The generation has no live leased provider relay")
+    return {"socket": socket, "endpoint": endpoint, "listener": listener, "relay": relay}
+
+
+def check_retired_generation(lab, leader, generation):
+    resource = generation["endpoint"]["resource"]
+    require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+    listed = lab.lab.docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"id={resource}", timeout=10)
+    require(not listed.strip(), "The public command returned before the old Engine resource was removed")
+    for label in ("listener", "relay"):
+        process = generation[label]
+        pid = process["pid"]
+        require(type(pid) is int and pid > 0, "Invalid generation process ID")
+        path = f"/proc/{pid}/stat"
+        stat = lab.lab.run(f"if test -e {path}; then cat {path} || test ! -e {path}; fi", timeout=5).strip()
+        require(not stat or listener_start(stat, pid) != process["start_ticks"],
+                f"The public command returned while the original {label} still ran")
+    deadline = time.monotonic() + PROVIDER_LEASE_SECONDS
+    while (left := deadline - time.monotonic()) > 0:
+        state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
+        if state is not None:
+            require(state["id"] == generation["socket"] and state["frames"] == ["0"],
+                    "The retired generation changed the open socket's identity or frames")
+            if state["closes"]:
+                require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
+                        "Generation retirement must commit one abnormal close")
+                return state
+        time.sleep(0.1)
+    raise RunnerError("Generation retirement did not commit the leased socket's close")
+
+
+def exercise_leased_generation(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller_state, voters = start_fixture(lab, processes, record)
+    leader, before = settled(lab, slots)
+    original = leased_generation(lab, leader)
+    record["before_replacement"] = original
+
+    replacement = lab.action(leader, "start")
+    require(replacement.get("started") is True, "The public replacing start did not finish")
+    record["replacement"] = {"receipt": replacement, "close": check_retired_generation(lab, leader, original)}
+    current = leased_generation(lab, leader)
+    require(current["endpoint"]["generation"] > original["endpoint"]["generation"]
+            and current["endpoint"]["resource"] != original["endpoint"]["resource"]
+            and current["socket"] != original["socket"],
+            "Replacing start did not allocate a new container generation and socket")
+    record["before_destroy"] = current
+
+    destroyed = lab.action(leader, "destroy")
+    require(destroyed.get("destroyed") is True, "The public container did not destroy")
+    record["destroy"] = {"receipt": destroyed, "close": check_retired_generation(lab, leader, current)}
+    final_leader, after = settled(lab, slots)
+    require(final_leader == leader and group_identity(after[leader]) == group_identity(before[leader])
+            and after[leader]["term"] == before[leader]["term"],
+            "A leadership change interfered with the generation diagnostic")
+    record["voters"] = after
+    require(lab.process_state(lab.containers["port-controller"]) == controller_state
+            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in slots),
+            "The diagnostic changed a voter or controller process")
+    lab.clean_provider()
+    record["destroyed"] = True
+
+
 def wait_relays(lab, resource, count, deadline, *, pending=None, upgrades=None):
     while (remaining := deadline - time.monotonic()) > 0:
         if pending is not None:
@@ -731,6 +804,8 @@ def main():
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--leased-websocket", action="store_const", dest="case", const="leased-websocket",
                        help="exercise public leased WebSocket leadership and socket-owner loss")
+    cases.add_argument("--leased-generation", action="store_const", dest="case", const="leased-generation",
+                       help="exercise live leased WebSocket retirement on replacing start and destroy")
     cases.add_argument("--invocation-relays", action="store_const", dest="case", const="invocation-relays",
                        help="exercise public invocation TCP and WebSocket relays across a term change")
     cases.add_argument("--outbound-interception", action="store_const", dest="case", const="outbound",
@@ -784,6 +859,7 @@ def main():
         record.update(voters=processes, rustfs=rustfs)
         record["voter_profiles"] = platform.observe_profile()
         probes = {"fetch": exercise, "leased-websocket": exercise_leased,
+                  "leased-generation": exercise_leased_generation,
                   "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
         probes[args.case](platform, processes, record)
         record["status"] = "passed"

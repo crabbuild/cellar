@@ -62,9 +62,12 @@ const CALLBACK_MS: u64 = 8000;
 /// A held process that outlives invocation custody and leader terms.
 const HEARTBEAT: &str = "while :; do printf x >> /workspace/heartbeat; sleep 0.05; done";
 
-/// Provider operations the observer records: exec openings and port
-/// fetches, the receipted calls whose replies a suite may lose.
-const RECORDED: &[&str] = &["container.exec", "container.port.fetch"];
+/// Receipted provider operations whose completed replies a suite may lose.
+const RECORDED: &[&str] = &[
+    "container.exec",
+    "container.port.fetch",
+    "container.port.connect_websocket",
+];
 
 /// One recorded operation the controller submitted, with its original receipt.
 #[derive(Clone)]
@@ -235,7 +238,7 @@ impl ExecutionControllerBackend for Observed {
                     payload,
                     outcome: outcome.as_ref().ok().cloned(),
                 });
-                if lose {
+                if lose && matches!(&outcome, Ok(ExecutionOutcome::Completed(_))) {
                     // The effect happened and its receipt is durable at the
                     // backend; only the reply into the controller is lost.
                     return std::future::pending().await;

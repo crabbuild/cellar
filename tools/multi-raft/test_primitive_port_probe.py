@@ -458,6 +458,73 @@ class LeasedWebSocketTests(unittest.TestCase):
                 probe.wait_frames(lab, 0, 77, ["0", "1", "2"])
 
 
+class FakeGenerationLab(FakeLeasedLab):
+    def __init__(self):
+        super().__init__()
+        self.lab = Mock()
+        self.lab.docker.return_value = ""
+        self.lab.run.return_value = ""
+        self.started = False
+        self.generation, self.socket, self.closed = 1, 76, False
+
+    def action(self, slot, operation):
+        if operation == "upgrade":
+            self.socket += 1
+            self.frames, self.closed = ["0"], False
+            return {"id": self.socket}
+        if operation == "socket-endpoint":
+            return {"generation": self.generation, "hits": 1,
+                    "resource": str(self.generation) * 64}
+        if operation == "start":
+            if self.started:
+                self.generation += 1
+                self.closed = True
+            self.started = True
+        if operation == "destroy":
+            self.closed = True
+        return super().action(slot, operation)
+
+    def request(self, slot, path, timeout, **kwargs):
+        if path == probe.SOCKET_STATE:
+            closes = [{"code": self.close_code, "reason": "", "was_clean": False}]
+            return 200, {"id": self.socket, "opened": True, "frames": list(self.frames),
+                         "closes": closes if self.closed else []}
+        return super().request(slot, path, timeout, **kwargs)
+
+
+class LeasedGenerationTests(unittest.TestCase):
+    def test_replacement_and_destroy_retire_each_exact_generation(self):
+        lab, record = FakeGenerationLab(), {}
+        probe.exercise_leased_generation(lab, lab.processes, record)
+        self.assertTrue(record["destroyed"])
+        self.assertEqual(record["replacement"]["close"]["id"], 77)
+        self.assertEqual(record["destroy"]["close"]["id"], 78)
+        self.assertEqual(
+            [call.args[-1] for call in lab.lab.docker.call_args_list],
+            ["id=" + "1" * 64, "id=" + "2" * 64],
+        )
+        self.assertEqual(lab.lab.run.call_count, 4)
+
+    def test_refuses_return_while_previous_generation_still_runs(self):
+        for remains in ("resource", "relay"):
+            with self.subTest(remains=remains):
+                lab, record = FakeGenerationLab(), {}
+                if remains == "resource":
+                    lab.lab.docker.return_value = "1" * 64
+                else:
+                    lab.lab.run.side_effect = ["", "60 (relay) S " + "0 " * 18 + "300 0"]
+                with self.assertRaisesRegex(RunnerError, "old Engine resource|original relay"):
+                    probe.exercise_leased_generation(lab, lab.processes, record)
+                self.assertNotIn("destroyed", record)
+
+    def test_refuses_clean_close_on_replacement(self):
+        lab, record = FakeGenerationLab(), {}
+        lab.close_code = 1000
+        with self.assertRaisesRegex(RunnerError, "one abnormal close"):
+            probe.exercise_leased_generation(lab, lab.processes, record)
+        self.assertNotIn("destroyed", record)
+
+
 class FakeInvocationRelayLab(FakeLeasedLab):
     def __init__(self, refusal=503):
         super().__init__()

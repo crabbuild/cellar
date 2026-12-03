@@ -312,10 +312,10 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
             Ok(json!({"status":response.status}))
         }
         Action::Upgrade => {
-            ensure!(
-                context.storage()?.get_json(SOCKET_STATE)?.is_none(),
-                "port socket was already opened"
-            );
+            if let Some(previous) = context.storage()?.get_json(SOCKET_STATE)? {
+                let previous: SocketState = serde_json::from_value(previous)?;
+                ensure!(!previous.closes.is_empty(), "port socket is still open");
+            }
             let headers = Headers::new();
             headers.set("sec-websocket-protocol", PROTOCOL)?;
             let response = container
