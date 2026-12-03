@@ -34,11 +34,12 @@ fn scan_operation(operation: Value) -> Result<()> {
         &RaftClass::new("Counter", 1, [4; 32])?,
         1,
         true,
+        false,
         memory.acquire(64 * 1024).unwrap(),
     );
     match result {
         Ok(scan) => {
-            assert_eq!(scan.next, CommandId::new(client, 2)?);
+            assert_eq!(scan.next, Some(CommandId::new(client, 2)?));
             assert!(scan.due.is_none());
             drop(scan);
             assert_eq!(memory.usage(), (0, 0));
@@ -162,5 +163,63 @@ fn system_allocator_rejects_malformed_or_exhausted_counter_without_reset() -> Re
         })?,
         u64::MAX.to_be_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn due_invocation_needs_no_system_command_sequence() -> Result<()> {
+    use crate::raft::execution::{CommandRequest, ExecutionLimits};
+    let database = rusqlite::Connection::open_in_memory()?;
+    receipts::install(&database)?;
+    let scope = allocator_scope()?;
+    let owner = super::super::system_client(&scope)?;
+    let parent = CommandRequest {
+        id: CommandId::new(ClientId::new([18; 16])?, 1)?,
+        operation: "Run".into(),
+        contract_digest: [19; 32],
+        request_digest: [20; 32],
+        durability: Durability::S3,
+        retry_until_ms: 2000,
+    };
+    receipts::record_rpc_step(&database, &parent, &ExecutionLimits::default(), 1, 1000)?;
+    receipts::record(
+        &database,
+        &CommandRequest {
+            id: CommandId::new(owner, u64::MAX)?,
+            operation: "__sys_existing".into(),
+            ..parent.clone()
+        },
+        Vec::new(),
+    )?;
+    database.execute(
+        "UPDATE __sys_raft_clients SET expired_through=?2 WHERE client_id=?1",
+        rusqlite::params![
+            owner.bytes().as_slice(),
+            (u64::MAX - 1).to_be_bytes().as_slice()
+        ],
+    )?;
+    assert!(next_command(&database, &scope).is_err());
+
+    let class = RaftClass::new("Counter", 1, [1; 32])?
+        .initializer([2; 32], |_, _| Ok(()))?
+        .json_cell_rpc("Run", [3; 32])?;
+    let memory = Budget::new(64 * 1024, 1);
+    for prefer_invocation in [false, true] {
+        let scan = scan_connection_fair(
+            &database,
+            &scope,
+            &class,
+            1000,
+            true,
+            prefer_invocation,
+            memory.acquire(64 * 1024).unwrap(),
+        )?;
+        let Some(DueEffect::Invocation(staged)) = scan.due else {
+            anyhow::bail!("eligible invocation was hidden by the system allocator");
+        };
+        assert!(scan.next.is_none());
+        assert_eq!(staged.original().id, parent.id);
+        assert_eq!(staged.original().durability, Durability::S3);
+    }
     Ok(())
 }

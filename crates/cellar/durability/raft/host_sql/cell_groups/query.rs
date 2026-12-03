@@ -25,6 +25,7 @@ enum Callback {
     Effects {
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
+        prefer_invocation: bool,
         reservation: crate::raft::budget::Permit,
     },
     Receipt {
@@ -38,6 +39,7 @@ enum Callback {
         source_claim: [u8; 32],
         kind: binding_seal::TargetRead,
     },
+    InvocationExpiry(crate::raft::receipts::StagedInvocationExpiry),
     BindingSource {
         request: binding::Claim,
         expected: binding::SourceDecision,
@@ -107,8 +109,8 @@ pub struct CellSqlQueryResult {
 }
 
 impl CellSqlQueryResult {
-    pub(super) fn binding_settlement(
-        proof: crate::raft::execution::CellBindingSettlement,
+    pub(super) fn receipt_settlement(
+        proof: crate::raft::execution::CellReceiptSettlement,
         mut bytes: Arc<Bytes>,
     ) -> Self {
         Bytes::retain_joined(&mut bytes);
@@ -238,6 +240,7 @@ impl CellGroupSqlPool {
         authority: CellReadAuthority,
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
+        prefer_invocation: bool,
         reservation: crate::raft::budget::Permit,
     ) -> Result<CellSqlEffectScan, ExecutionError> {
         if authority.barrier().is_none()
@@ -253,6 +256,7 @@ impl CellGroupSqlPool {
                 Callback::Effects {
                     class,
                     now,
+                    prefer_invocation,
                     reservation,
                 },
             )
@@ -284,6 +288,24 @@ impl CellGroupSqlPool {
         {
             CellSqlOutcome::Queried(output) => Ok(output),
             _ => Err(ExecutionError::Invalid("cell query reply")),
+        }
+    }
+
+    pub(crate) async fn observe_invocation_expiry(
+        &self,
+        options: CellSqlOptions,
+        authority: CellReadAuthority,
+        staged: crate::raft::receipts::StagedInvocationExpiry,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if authority.barrier().is_none() {
+            return Err(ExecutionError::Invalid("invocation expiry read authority"));
+        }
+        match self
+            .query_callback(options, authority, Callback::InvocationExpiry(staged))
+            .await?
+        {
+            CellSqlOutcome::Queried(result) => Ok(result),
+            _ => Err(ExecutionError::Invalid("invocation expiry read response")),
         }
     }
 
@@ -556,6 +578,7 @@ impl CellGroupSqlPool {
                 source_claim,
                 ..
             } => (request.operation.len() + source_claim.len(), 1),
+            Callback::InvocationExpiry(staged) => (staged.original().operation.len() + 256, 1),
             Callback::BindingSource { .. } => (
                 std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
                 1,
@@ -717,6 +740,7 @@ pub(super) fn run(
         Callback::Effects {
             class,
             now,
+            prefer_invocation,
             reservation,
         } => crate::raft::effects::scan::scan_connection_fair(
             database.connection(),
@@ -724,6 +748,7 @@ pub(super) fn run(
             &class,
             now,
             binding_ready,
+            prefer_invocation,
             reservation,
         )
         .map(Box::new)
@@ -781,6 +806,11 @@ pub(super) fn run(
                 ))
             }
         },
+        Callback::InvocationExpiry(staged) => {
+            staged.observe(database.connection()).map(|outcome| {
+                Output::Query(outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]))
+            })
+        }
         Callback::BindingSource {
             request,
             expected,

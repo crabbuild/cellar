@@ -5,7 +5,7 @@
 use super::super::cleanup_task::CleanupTask;
 use super::*;
 use crate::raft::cell_groups::CellActivationFence;
-use crate::raft::execution::{BindingSettlementReconciliation, CellPrivateRetirement};
+use crate::raft::execution::{CellPrivateRetirement, ReceiptSettlementReconciliation};
 use cellar_logic::cell_group::CellVersion;
 use std::task::{Context, Poll, Waker};
 
@@ -14,7 +14,7 @@ enum Settlement {
         receipt: Box<CellCommittedReceipt>,
         fence: Box<CellActivationFence>,
     },
-    Binding(BindingSettlementReconciliation),
+    Binding(ReceiptSettlementReconciliation),
     Reconciled {
         resolution: CellReconciliation,
         expected: Option<CellVersion>,
@@ -60,10 +60,10 @@ impl Settlement {
                     ));
                 }
                 Ok(match resolution {
-                    BindingSettlementReconciliation::Observed(proof) => CellSqlOutcome::Queried(
-                        CellSqlQueryResult::binding_settlement(*proof, prepared._bytes),
+                    ReceiptSettlementReconciliation::Observed(proof) => CellSqlOutcome::Queried(
+                        CellSqlQueryResult::receipt_settlement(*proof, prepared._bytes),
                     ),
-                    BindingSettlementReconciliation::Excluded => {
+                    ReceiptSettlementReconciliation::Excluded => {
                         CellSqlOutcome::Reconciled(CellSqlReconciliation::NotCommitted)
                     }
                 })
@@ -246,21 +246,21 @@ impl Cells {
                     retirement,
                 )
             }
-            Action::FinishBinding(authority) => {
+            Action::FinishReceiptSettlement(authority) => {
                 let (proof, retirement) = pending
                     .producer
                     .command()?
-                    .finish_binding_for_cleanup(*authority)?;
+                    .finish_receipt_settlement(*authority)?;
                 (
-                    Settlement::Binding(BindingSettlementReconciliation::Observed(Box::new(proof))),
+                    Settlement::Binding(ReceiptSettlementReconciliation::Observed(Box::new(proof))),
                     retirement,
                 )
             }
-            Action::ReconcileBinding(proposal, authority) => {
+            Action::ReconcileReceiptSettlement(proposal, authority) => {
                 let (resolution, retirement) = match pending
                     .producer
                     .command()?
-                    .reconcile_binding_for_cleanup(proposal, *authority)
+                    .reconcile_receipt_settlement(proposal, *authority)
                 {
                     Ok(Some(resolution)) => resolution,
                     Ok(None) => return Ok(Prepared::Pending),

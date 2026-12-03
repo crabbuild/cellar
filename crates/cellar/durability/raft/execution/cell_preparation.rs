@@ -22,7 +22,7 @@ pub(crate) struct CellPrivatePreparation {
     stamp: Arc<()>,
     rpc_step: Option<u64>,
     rpc_prior_steps: u64,
-    binding_settlement: Option<BindingSettlement>,
+    receipt_settlement: Option<ReceiptSettlement>,
 }
 
 pub(crate) enum CellStageCapture {
@@ -76,8 +76,8 @@ impl Drop for CellPrivatePrepared {
 }
 
 impl CellPrivatePreparation {
-    pub(super) fn binding_settlement(mut self, settlement: BindingSettlement) -> Self {
-        self.binding_settlement = Some(settlement);
+    pub(super) fn receipt_settlement(mut self, settlement: ReceiptSettlement) -> Self {
+        self.receipt_settlement = Some(settlement);
         self
     }
 
@@ -238,7 +238,7 @@ impl CellPrivateExecutor {
             stamp,
             rpc_step: None,
             rpc_prior_steps: 0,
-            binding_settlement: None,
+            receipt_settlement: None,
         })
     }
 
@@ -327,7 +327,7 @@ impl CellPrivatePrepared {
             submitted: false,
             rpc_step: input.rpc_step,
             rpc_prior_steps: input.rpc_prior_steps,
-            binding_settlement: input.binding_settlement,
+            receipt_settlement: input.receipt_settlement.clone(),
         })
     }
 }

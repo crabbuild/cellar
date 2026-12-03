@@ -23,10 +23,7 @@ pub(crate) enum DueEffect {
         minimum: Durability,
     },
     Binding(Box<crate::storage::raft_binding_recovery::Pending>),
-    Invocation {
-        selection: receipts::InvocationSettlement,
-        minimum: Durability,
-    },
+    Invocation(receipts::StagedInvocationExpiry),
     Delivery {
         selected: outbox::Selected,
         minimum: Durability,
@@ -39,7 +36,7 @@ impl DueEffect {
         match self {
             Self::Alarm(due) => Ok(due.minimum),
             Self::Work { minimum, .. } => Ok(*minimum),
-            Self::Invocation { minimum, .. } => Ok(*minimum),
+            Self::Invocation(staged) => Ok(staged.original().durability),
             Self::Binding(pending) => pending.minimum(),
             Self::Delivery { minimum, .. } => Ok(*minimum),
         }
@@ -62,10 +59,7 @@ impl DueEffect {
                     serde_json::to_vec(&pending.claim_request())?,
                 )
             }
-            Self::Invocation { selection, .. } => (
-                receipts::SETTLE_INVOCATION.into(),
-                serde_json::to_vec(selection)?,
-            ),
+            Self::Invocation(_) => anyhow::bail!(CommandFailure::UnsupportedCapability),
             Self::Delivery { selected, .. } => {
                 (outbox::CLAIM.into(), serde_json::to_vec(selected)?)
             }
@@ -74,7 +68,7 @@ impl DueEffect {
 }
 
 pub(crate) struct EffectScan {
-    pub next: CommandId,
+    pub next: Option<CommandId>,
     pub due: Option<DueEffect>,
     pub _reservation: Permit,
 }
@@ -85,10 +79,9 @@ fn scan_connection(
     class: &RaftClass,
     now: u64,
     previous: Option<&str>,
-    binding_ready: bool,
+    (binding_ready, prefer_invocation): (bool, bool),
     reservation: Permit,
 ) -> Result<EffectScan> {
-    let next = next_command(connection, scope)?;
     let delivery = || -> Result<Option<DueEffect>> {
         let Some(definition) = class.outbox_definition() else {
             return Ok(None);
@@ -145,30 +138,64 @@ fn scan_connection(
                 return Ok(Some(DueEffect::Binding(Box::new(pending))));
             }
         }
-        if class.system_contract(receipts::SETTLE_INVOCATION).is_none() {
+        Ok(None)
+    };
+    let invocation = || -> Result<Option<DueEffect>> {
+        if !binding_ready || !class.has_invocation_expiry() {
             return Ok(None);
         }
-        Ok(receipts::due_invocation(connection, now)?
-            .map(|(selection, minimum)| DueEffect::Invocation { selection, minimum }))
+        let Some((selection, minimum)) = receipts::due_invocation(connection, now)? else {
+            return Ok(None);
+        };
+        Ok(
+            receipts::stage_invocation_expiry(connection, selection, minimum, now)?
+                .map(DueEffect::Invocation),
+        )
     };
     // Alternate existing work with binding recovery. A hot binding lane cannot
     // indefinitely starve alarms/outbox work in the same cell.
     let previous_binding = previous.is_some_and(|operation| {
         crate::storage::raft_binding_recovery::uses_reserved_receipt(operation)
-            || operation == receipts::SETTLE_INVOCATION
     });
-    let other = if previous.is_some_and(|operation| {
-        operation.starts_with("__sys_raft_alarm_")
-            || operation == crate::application::consensus::native_work::OPERATION
-    }) {
-        delivery()?.or(alarm()?)
+    let mut due = if prefer_invocation {
+        invocation()?
     } else {
-        alarm()?.or(delivery()?)
+        None
     };
-    let due = if previous_binding {
-        other.or(binding()?)
+    if due.is_none() {
+        let other = if previous.is_some_and(|operation| {
+            operation.starts_with("__sys_raft_alarm_")
+                || operation == crate::application::consensus::native_work::OPERATION
+        }) {
+            delivery()?.or(alarm()?)
+        } else {
+            alarm()?.or(delivery()?)
+        };
+        due = if previous_binding {
+            other.or(binding()?)
+        } else {
+            binding()?.or(other)
+        };
+    }
+    if due.is_none() && !prefer_invocation {
+        due = invocation()?;
+    }
+    let next = if matches!(&due, Some(DueEffect::Invocation(_))) {
+        None
     } else {
-        binding()?.or(other)
+        match next_command(connection, scope) {
+            Ok(next) => Some(next),
+            Err(error)
+                if error.downcast_ref::<CommandFailure>() == Some(&CommandFailure::Overloaded) =>
+            {
+                due = invocation()?;
+                if due.is_none() {
+                    return Err(error);
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        }
     };
     ensure!(
         due.is_none() || class.has_system_commands(),
@@ -218,6 +245,7 @@ pub(crate) fn scan_connection_fair(
     class: &RaftClass,
     now: u64,
     binding_ready: bool,
+    prefer_invocation: bool,
     reservation: Permit,
 ) -> Result<EffectScan> {
     let client = super::system_client(scope)?;
@@ -231,7 +259,7 @@ pub(crate) fn scan_connection_fair(
         class,
         now,
         previous.as_deref(),
-        binding_ready,
+        (binding_ready, prefer_invocation),
         reservation,
     )
 }

@@ -39,6 +39,94 @@ impl BindingTargetProof {
 }
 
 impl CellGroupDispatcher {
+    pub(crate) async fn prove_invocation_expiry(
+        &self,
+        runtime: &CellGroupRuntime,
+        sql: &CellGroupSqlPool,
+        options: CellSqlOptions,
+        cell: &CellHistory,
+        (route, deadline): (&GroupRoute, u64),
+        staged: crate::raft::receipts::StagedInvocationExpiry,
+    ) -> Result<(), CellDispatchError> {
+        use crate::raft::receipts::BindingSettlementOutcome;
+        let namespace = self.host_binding()?.0;
+        if namespace.schema_digest != route.schema_digest
+            || !runtime.uses_domain(&self.domain)
+            || !sql.uses_domain(&self.domain)
+        {
+            return Err(CellDispatchError::Invalid("invocation expiry proof route"));
+        }
+        let minimum = staged
+            .original()
+            .durability
+            .max(namespace.minimum_durability);
+        let authority = || async {
+            let read = runtime
+                .read_authority(
+                    route.history,
+                    cell.clone(),
+                    CellReadConsistency::Linearizable,
+                    deadline,
+                )
+                .await
+                .map_err(CellDispatchError::Runtime)?;
+            if read.route() != route
+                || read.cell().version.history != *cell
+                || !read.is_local_leader_read()
+            {
+                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            }
+            Ok(read)
+        };
+        let selected = sql
+            .observe_invocation_expiry(options.clone(), authority().await?, staged.clone())
+            .await
+            .map_err(CellDispatchError::Execution)?;
+        if !BindingSettlementOutcome::accepts_invocation(selected.result()) {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        if minimum != Durability::S3 {
+            return Ok(());
+        }
+        let archive =
+            self.s3
+                .as_ref()
+                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                    CommandFailure::UnsupportedCapability,
+                )))?;
+        let covered = archive
+            .query(runtime, route.clone(), Box::new(selected), deadline)
+            .await?;
+        covered
+            .proof
+            .require_current(&self.domain, deadline)
+            .await?;
+        let current = authority().await?;
+        let observation = covered.selected.observation();
+        if !current
+            .cell()
+            .version
+            .covers(&observation.version)
+            .map_err(|_| CellDispatchError::Invalid("invocation expiry proof lineage"))?
+            || (current.cell().version.sequence == observation.version.sequence
+                && current.cell().witness != observation.witness)
+        {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        let fresh = sql
+            .observe_invocation_expiry(options, current, staged)
+            .await
+            .map_err(CellDispatchError::Execution)?;
+        if fresh.result() != covered.selected.result() {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        covered
+            .proof
+            .require_current(&self.domain, deadline)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn observe_binding_target(
         &self,
         runtime: &CellGroupRuntime,

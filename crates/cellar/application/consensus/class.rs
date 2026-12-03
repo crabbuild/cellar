@@ -2116,13 +2116,6 @@ impl RaftClass {
     /// System operations are absent from public discovery and normal command
     /// validation. Only the node's owned business-feature adapters use them.
     pub(crate) fn system_contract(&self, operation: &str) -> Option<OperationContract> {
-        if operation == crate::raft::receipts::SETTLE_INVOCATION && self.uses_cell_factory() {
-            return Some(OperationContract {
-                operation: operation.into(),
-                kind: OperationKind::Command,
-                digest: Sha256::digest(operation.as_bytes()).into(),
-            });
-        }
         if self.has_binding_maintenance() {
             if operation == crate::raft::execution::binding_seal::OPERATION {
                 return Some(crate::raft::execution::binding_seal::contract());
@@ -2264,6 +2257,10 @@ impl RaftClass {
             || self.uses_cell_factory()
     }
 
+    pub(crate) fn has_invocation_expiry(&self) -> bool {
+        self.uses_cell_factory()
+    }
+
     pub(crate) fn has_binding_maintenance(&self) -> bool {
         self.cell_binding_classes()
             .is_some_and(|classes| !classes.is_empty())
@@ -2341,19 +2338,6 @@ impl RaftClass {
             digest: request.contract_digest,
         };
         self.validate_system_operation(&contract)?;
-        if contract.operation == crate::raft::receipts::SETTLE_INVOCATION {
-            let _guard = CallbackGuard::enter()?;
-            anyhow::ensure!(input.len() <= 256, super::CommandFailure::Overloaded);
-            let key = serde_json::from_slice(input)?;
-            let connection = transaction.framework()?;
-            let settled = crate::raft::receipts::settle_invocation(
-                &connection,
-                key,
-                request.durability,
-                transaction.inputs().now_unix_millis,
-            )?;
-            return Ok(vec![u8::from(settled)]);
-        }
         if contract.operation == crate::raft::execution::binding_seal::OPERATION {
             let _guard = CallbackGuard::enter()?;
             return crate::raft::execution::binding_seal::execute(
@@ -2605,7 +2589,7 @@ impl RaftClass {
         hash.update(self.base_schema_digest);
         hash.update(b"raft-receipt-owner-reserved-due-index-1");
         if self.uses_cell_factory() {
-            hash.update(crate::raft::receipts::SETTLE_INVOCATION.as_bytes());
+            hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");
             hash.update(b"binding-recovery-receipts-1");
         }
