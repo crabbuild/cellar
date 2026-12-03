@@ -11,7 +11,7 @@
 //! `POST /capacity` returns this voter's capacity attestation for the limits
 //! the runner verified. `POST /transfer/{namespace}` requests leadership
 //! transfer in the observed term. The caller confirms the election separately.
-use crate::configuration::{Config, Namespace, PROBE, TIMEOUT};
+use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, PROBE, TIMEOUT};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -19,6 +19,7 @@ use axum::{
     Json, Router,
 };
 use cellar::sdk::consensus::*;
+use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +39,7 @@ pub struct Ingress {
     deployment: Value,
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
+    standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
 type Reply = (StatusCode, Json<Value>);
@@ -55,9 +57,18 @@ pub(crate) fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
 impl Ingress {
     pub fn new(
         config: &Config,
+        domain: &ExecutionDomain,
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
     ) -> anyhow::Result<Arc<Self>> {
+        let standby_origin = if config.mode == Mode::Managed
+            && !config.is_standby()
+            && config.voters.len() > INITIAL_VOTERS
+        {
+            Some((config.node(INITIAL_VOTERS)?, config.fleet(domain)?))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
             startup: Mutex::new(None),
@@ -69,6 +80,7 @@ impl Ingress {
             namespaces: config.target.namespaces(),
             started_at: Instant::now(),
             queue,
+            standby_origin,
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -566,6 +578,33 @@ async fn queue_observation_action(
     }
 }
 
+async fn grant_standby_origin(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some((standby, catalog)) = &ingress.standby_origin else {
+        return failure(
+            StatusCode::NOT_FOUND,
+            "No configured managed standby",
+            false,
+        );
+    };
+    let result = async {
+        let revision = catalog.read(TIMEOUT).await?.revision();
+        crate::managed::grant_origins(&service, *standby, revision, ingress.namespaces).await
+    }
+    .await;
+    match result {
+        Ok(()) => (StatusCode::OK, Json(json!({"granted": true}))),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
@@ -577,6 +616,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         .route("/observe/{namespace}", get(observe_namespace))
         .route("/membership/{namespace}", get(membership))
         .route("/transfer/{namespace}", post(transfer))
+        .route("/fixture/standby-origin", post(grant_standby_origin))
         .route("/capacity", post(capacity))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(ingress)
