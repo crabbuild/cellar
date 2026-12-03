@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![allow(clippy::disallowed_methods)]
+use super::super::raft_bindings::destination_key;
 use super::*;
 use cellar_logic::{
     cell_group::CellId,
@@ -79,16 +80,15 @@ fn fixture_on(
         ],
     )?;
     if matches!(phase, 1 | 3 | 6) {
+        let target = CellHistory {
+            cell: CellId::new(&body.cell)?,
+            incarnation: IncarnationId::new(body.candidate)?,
+            ..scope.clone()
+        };
+        let destination = destination_key(body.epoch, body.lane, &target);
         db.execute(
-            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,0,?2,?3,?4,?5,?6)",
-            params![
-                body.epoch.as_slice(),
-                body.cluster.as_slice(),
-                body.namespace.as_slice(),
-                body.cell,
-                body.candidate.as_slice(),
-                1_u64.to_be_bytes().as_slice()
-            ],
+            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2)",
+            params![destination.as_slice(), 1_u64.to_be_bytes().as_slice()],
         )?;
     }
     Ok((db, scope, origin, key))
@@ -100,15 +100,11 @@ fn open_fixture_reservation(db: &Connection, pending: &Pending) -> Result<()> {
         "UPDATE __sys_raft_binding_intents SET phase=7,selected=?1,reservation_arm=zeroblob(32)",
         [target.incarnation.bytes().as_slice()],
     )?;
+    let destination = destination_key(pending.body.epoch, pending.body.lane, &target);
     db.execute(
-        "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2)",
         params![
-            pending.body.epoch.as_slice(),
-            pending.body.lane,
-            target.cluster.bytes().as_slice(),
-            target.namespace.bytes().as_slice(),
-            target.cell.as_str(),
-            target.incarnation.bytes().as_slice(),
+            destination.as_slice(),
             (pending.body.child_sequence - 1).to_be_bytes().as_slice()
         ],
     )?;

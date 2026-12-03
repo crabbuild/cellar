@@ -2603,6 +2603,7 @@ impl RaftClass {
             hash.update(b"binding-recovery-receipts-1");
             hash.update(b"binding-source-reserved-arm-storage-1");
             hash.update(b"binding-source-compact-recovery-reference-1");
+            hash.update(b"binding-source-fixed-destination-key-1");
         }
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");

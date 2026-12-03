@@ -23,6 +23,71 @@ fn history() -> Result<CellHistory> {
 }
 
 #[test]
+fn releases_a_tentative_destination_at_the_page_ceiling() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "page_size", 512)?;
+    crate::raft::receipts::install(&db)?;
+    install(&db)?;
+    let scope = history()?;
+    let epoch = [6; 16];
+    let lane = 1;
+    let widths = [
+        16, 16, 0, 12, 27, 18, 16, 12, 18, 14, 57, 7, 27, 3, 12, 3, 1, 57, 12, 27, 180, 57, 3, 12,
+        1, 180, 1, 100, 14, 18, 27, 1, 14, 16, 14, 57, 100, 7, 27,
+    ];
+    let targets: Vec<_> = widths
+        .into_iter()
+        .enumerate()
+        .map(|(index, width)| {
+            Ok(CellHistory {
+                cell: CellId::new(format!("c{index:04}{}", "x".repeat(width)))?,
+                ..scope.clone()
+            })
+        })
+        .collect::<Result<_>>()?;
+    let unarmed = &targets[19];
+    db.execute_batch("BEGIN")?;
+    for target in &targets {
+        DestinationSequence::tentative(&db, epoch, lane, target)?.reserve(&db)?;
+        if target != unarmed {
+            DestinationSequence::read(&db, epoch, lane, target)?.advance(&db)?;
+        }
+    }
+    db.execute_batch("COMMIT")?;
+
+    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let free: u64 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    assert_eq!(free, 0);
+    db.pragma_update(None, "max_page_count", pages)?;
+
+    db.execute_batch("BEGIN")?;
+    DestinationSequence::read(&db, epoch, lane, unarmed)?.release_unarmed(&db)?;
+    assert!(DestinationSequence::read(&db, epoch, lane, unarmed)?
+        .previous
+        .is_none());
+    db.execute_batch("ROLLBACK; BEGIN")?;
+    let opened = DestinationSequence::read(&db, epoch, lane, unarmed)?;
+    assert_eq!(opened.previous, Some([0; 8]));
+    opened.release_unarmed(&db)?;
+    db.execute_batch("COMMIT")?;
+
+    assert!(DestinationSequence::read(&db, epoch, lane, unarmed)?
+        .previous
+        .is_none());
+    for target in targets.iter().filter(|target| *target != unarmed) {
+        assert_eq!(
+            DestinationSequence::tentative(&db, epoch, lane, target)?.next,
+            2
+        );
+    }
+    assert_eq!(
+        db.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))?,
+        pages
+    );
+    Ok(())
+}
+
+#[test]
 fn stale_tentative_destination_never_republishes_or_regresses_sequence() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     install(&db)?;

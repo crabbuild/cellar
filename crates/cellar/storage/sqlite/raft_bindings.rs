@@ -40,10 +40,8 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
           sequence BLOB NOT NULL,busy INTEGER NOT NULL CHECK(busy IN(0,1)),
           PRIMARY KEY(epoch,lane)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_sequences(
-          epoch BLOB NOT NULL,lane INTEGER NOT NULL,cluster BLOB NOT NULL,namespace BLOB NOT NULL,
-          cell TEXT NOT NULL,incarnation BLOB NOT NULL,
-          sequence BLOB NOT NULL CHECK(typeof(sequence)='blob' AND length(sequence)=8),
-          PRIMARY KEY(epoch,lane,cluster,namespace,cell,incarnation)) WITHOUT ROWID;",
+          destination BLOB PRIMARY KEY CHECK(typeof(destination)='blob' AND length(destination)=56),
+          sequence BLOB NOT NULL CHECK(typeof(sequence)='blob' AND length(sequence)=8)) WITHOUT ROWID;",
     ))
     })?;
     Ok(())
@@ -336,12 +334,12 @@ fn arm_reservation_in(
     })
 }
 
-fn exact_reservation_destination<'a>(
+fn exact_reservation_destination(
     connection: &Connection,
     intent: &Intent,
-    history: &'a CellHistory,
+    history: &CellHistory,
     now: u64,
-) -> Result<DestinationSequence<'a>> {
+) -> Result<DestinationSequence> {
     ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
     ensure!(
         now < intent.deadline_unix_ms.min(intent.retry_until_ms),
@@ -519,21 +517,31 @@ fn control(connection: &Connection, statement: &'static str) -> rusqlite::Result
 
 const MAX_DESTINATION_LANES: u64 = 65_536;
 
-pub(super) struct DestinationSequence<'a> {
-    epoch: [u8; 16],
-    lane: u64,
-    history: &'a CellHistory,
+/// Store the source scope and exact target history in a fixed-width key so
+/// the destination row fits on the smallest SQLite page.
+pub(super) fn destination_key(epoch: [u8; 16], lane: u64, history: &CellHistory) -> [u8; 56] {
+    let mut key = [0; 56];
+    key[..16].copy_from_slice(&epoch);
+    key[16..24].copy_from_slice(&lane.to_be_bytes());
+    key[24..].copy_from_slice(&crate::raft::cell_groups::cell_image_history_digest(
+        history,
+    ));
+    key
+}
+
+pub(super) struct DestinationSequence {
+    key: [u8; 56],
     previous: Option<[u8; 8]>,
     next: u64,
 }
 
-impl<'a> DestinationSequence<'a> {
+impl DestinationSequence {
     /// Identify the next destination sequence without publishing it.
     fn tentative(
         connection: &Connection,
         epoch: [u8; 16],
         lane: u64,
-        history: &'a CellHistory,
+        history: &CellHistory,
     ) -> Result<Self> {
         let destination = Self::read(connection, epoch, lane, history)?;
         ensure!(
@@ -547,15 +555,16 @@ impl<'a> DestinationSequence<'a> {
         connection: &Connection,
         epoch: [u8; 16],
         lane: u64,
-        history: &'a CellHistory,
+        history: &CellHistory,
     ) -> Result<Self> {
-        let previous: Option<Vec<u8>> = connection.query_row(
-            "SELECT sequence FROM __sys_raft_binding_sequences
-             WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6",
-            rusqlite::params![epoch.as_slice(), lane, history.cluster.bytes().as_slice(),
-                history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice()],
-            |row| row.get(0),
-        ).optional()?;
+        let key = destination_key(epoch, lane, history);
+        let previous: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT sequence FROM __sys_raft_binding_sequences WHERE destination=?1",
+                [key.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let previous: Option<[u8; 8]> = previous
             .map(|bytes| bytes.try_into().map_err(|_| CommandFailure::CorruptState))
             .transpose()?;
@@ -567,9 +576,7 @@ impl<'a> DestinationSequence<'a> {
             None => 1,
         };
         Ok(Self {
-            epoch,
-            lane,
-            history,
+            key,
             previous,
             next,
         })
@@ -592,18 +599,10 @@ impl<'a> DestinationSequence<'a> {
             |row| row.get(0),
         )?;
         ensure!(count < MAX_DESTINATION_LANES, CommandFailure::Overloaded);
-        let history = self.history;
         let changed = connection.execute(
-            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,zeroblob(8))
-             ON CONFLICT(epoch,lane,cluster,namespace,cell,incarnation) DO NOTHING",
-            rusqlite::params![
-                self.epoch.as_slice(),
-                self.lane,
-                history.cluster.bytes().as_slice(),
-                history.namespace.bytes().as_slice(),
-                history.cell.as_str(),
-                history.incarnation.bytes().as_slice()
-            ],
+            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,zeroblob(8))
+             ON CONFLICT(destination) DO NOTHING",
+            [self.key.as_slice()],
         )?;
         ensure!(changed == 1, CommandFailure::CommandConflict);
         Ok(())
@@ -613,13 +612,14 @@ impl<'a> DestinationSequence<'a> {
     fn advance(self, connection: &Connection) -> Result<()> {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
         let previous = self.previous.ok_or(CommandFailure::CommandConflict)?;
-        let history = self.history;
         let changed = connection.execute(
-            "UPDATE __sys_raft_binding_sequences SET sequence=?7
-             WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=?8",
-            rusqlite::params![self.epoch.as_slice(), self.lane, history.cluster.bytes().as_slice(),
-                history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice(),
-                self.next.to_be_bytes().as_slice(), previous.as_slice()],
+            "UPDATE __sys_raft_binding_sequences SET sequence=?2
+             WHERE destination=?1 AND sequence=?3",
+            rusqlite::params![
+                self.key.as_slice(),
+                self.next.to_be_bytes().as_slice(),
+                previous.as_slice()
+            ],
         )?;
         ensure!(changed == 1, CommandFailure::CommandConflict);
         Ok(())
@@ -629,25 +629,45 @@ impl<'a> DestinationSequence<'a> {
     pub(super) fn release_unarmed(self, connection: &Connection) -> Result<()> {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
         if self.previous == Some([0; 8]) {
-            let history = self.history;
-            let changed = connection.execute(
-                "DELETE FROM __sys_raft_binding_sequences
-                 WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=zeroblob(8)",
-                rusqlite::params![self.epoch.as_slice(), self.lane, history.cluster.bytes().as_slice(),
-                    history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice()],
-            )?;
+            let changed = remove_destination(connection, self.key, 0)?;
             ensure!(changed == 1, CommandFailure::CommandConflict);
         }
         Ok(())
     }
 }
 
-/// A proved reservation-open image must contain the exact funded predecessor.
-pub(super) fn reserved_destination<'a>(
+fn remove_destination(
+    connection: &Connection,
+    key: [u8; 56],
+    sequence: u64,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM __sys_raft_binding_sequences WHERE destination=?1 AND sequence=?2",
+        rusqlite::params![key.as_slice(), sequence.to_be_bytes().as_slice()],
+    )
+}
+
+pub(super) fn release_lost_candidate(
     connection: &Connection,
     body: &IntentWire,
-    history: &'a CellHistory,
-) -> Result<DestinationSequence<'a>> {
+    history: &CellHistory,
+) -> Result<()> {
+    ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+    let changed = remove_destination(
+        connection,
+        destination_key(body.epoch, body.lane, history),
+        1,
+    )?;
+    ensure!(changed == 1, CommandFailure::CorruptState);
+    Ok(())
+}
+
+/// A proved reservation-open image must contain the exact funded predecessor.
+pub(super) fn reserved_destination(
+    connection: &Connection,
+    body: &IntentWire,
+    history: &CellHistory,
+) -> Result<DestinationSequence> {
     let destination = DestinationSequence::read(connection, body.epoch, body.lane, history)?;
     ensure!(
         destination.previous.is_some() && destination.next == body.child_sequence,

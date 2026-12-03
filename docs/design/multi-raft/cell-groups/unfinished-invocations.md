@@ -432,9 +432,11 @@ reservation turn. When the source needs target enrollment, it proves the
 Prepare checkpoint before requesting enrollment and opens the reservation after
 selection. After the target reserves the child identity,
 the source verifies the exact receipt and replaces the existing fields to
-commit the arm and destination counter together. A proved pre-arm abort removes
-a zero predecessor before releasing the source lane. Previously committed
-predecessors are retained. The source schema uses the format-1 hard cutover. The
+commit the arm and destination counter together. Each predecessor key holds the
+source epoch and lane and the canonical target history digest. This fixed width
+keeps destination rows off overflow pages. A proved pre-arm abort deletes its
+exact zero predecessor before releasing the source lane, and retains any
+previously committed predecessor. The source schema uses the format-1 hard cutover. The
 target proves that arm with a fresh source read before entering the business
 operation. Both hops use the original deadline. A business request carries the
 same identity, request digest, selected history and durability across retries.

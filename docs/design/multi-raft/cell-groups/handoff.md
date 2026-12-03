@@ -40,13 +40,17 @@ JavaScript and 592 Python cells.
    removes the active due-index key. An admitted target now also preserves
    row width when entering or sealing its tentative receipt. Entry erases
    the claim, while sealing retains the exact claim and original due time
-   for private reconciliation. All 56 focused SQLite tests pass. Bundled
-   SQLite controls passed 768 capped expiry cases and 1,536 capped target
-   transition cases at 512-byte, 1 KiB and 4 KiB pages. At a full 1 MiB image
-   with 64 KiB pages, claim, settlement and confirmation retained their
-   ordinary receipts. Peak allocation for ordinary recovery receipts and
-   business results, vacant target seals and independent owner loss remain
-   due.
+   for private reconciliation. A fixed-width destination key also allows
+   pre-arm cleanup to remove a zero predecessor without relocating overflow
+   pages for a long cell name. The key retains the source epoch and lane and
+   uses the canonical target history digest. All 57 focused SQLite tests
+   pass. The destination deletion control passed 42,912 capped rollback
+   cases across supported page sizes and auto-vacuum modes. Capped expiry
+   and target entry and seal controls also pass. At a full 1 MiB image with
+   64 KiB pages, claim, settlement and confirmation retained their ordinary
+   receipts. Source intent confirmation can still require a free page.
+   Peak allocation for ordinary recovery receipts and business results,
+   vacant target seals and independent owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

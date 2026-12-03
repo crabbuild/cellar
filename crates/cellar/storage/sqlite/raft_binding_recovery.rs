@@ -655,8 +655,11 @@ pub(crate) fn settle(
                 body.enroll && pending.selected.is_none() && body.child_sequence == 1,
                 CommandFailure::CommandConflict
             );
-            let count=connection.execute("DELETE FROM __sys_raft_binding_sequences WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=?7",params![body.epoch.as_slice(),body.lane,body.cluster.as_slice(),body.namespace.as_slice(),body.cell,body.candidate.as_slice(),1_u64.to_be_bytes().as_slice()])?;
-            ensure!(count == 1, CommandFailure::CorruptState);
+            super::raft_bindings::release_lost_candidate(
+                connection,
+                body,
+                &pending.target_history()?,
+            )?;
         }
         let count=connection.execute("UPDATE __sys_raft_binding_lanes SET busy=0 WHERE epoch=?1 AND lane=?2 AND sequence=?3 AND busy=1",params![body.epoch.as_slice(),body.lane,body.serial.to_be_bytes().as_slice()])?;
         ensure!(count == 1, CommandFailure::CorruptState);
