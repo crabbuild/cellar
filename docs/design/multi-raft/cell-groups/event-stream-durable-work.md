@@ -432,6 +432,13 @@ inbox effects, and the superseded and latest Ack receipts. Physical voter
 kills, broker reply loss and in-flight readers across image reclamation
 still need dedicated runs.
 
+At `ef6931a71`, the materialized native pilot completed the transfer, lease
+replay, Ack interruption and retained prune checks. Its later subscription
+configuration returned an ambiguous deadline. The fixture now reconciles that
+operation through the catalog status within the existing confirmation window
+and requires the exact resource and operation before accepting the active
+state.
+
 Name-only selectors, operator catalog inventory/retirement proof routing,
 cross-deployment grant changes, movement/wake, sustained capacity and all-voter
 disk loss retain separate implementation or qualification gates. The

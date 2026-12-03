@@ -65,31 +65,56 @@ async fn configure(
     definition: &events::Definition,
     operation: &str,
 ) -> Result<()> {
-    let mut status = invoke(
+    let submitted = invoke(
         cluster,
         consumer,
         sequence,
         "RetentionConfigure",
         json!({"definition":definition,"operation":operation}),
     )
-    .await?;
+    .await;
+    let (mut status, ambiguous) = match submitted {
+        Ok(status) => (status, None),
+        Err(error)
+            if error
+                .downcast_ref::<Arc<CellCommandError>>()
+                .is_some_and(|error| error.ambiguous) =>
+        {
+            (Value::Null, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
+    let mut observed_intent = ambiguous.is_none();
     let reconciled = cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        if status.is_null() {
+            // The catalog may already own the original operation even when the
+            // parent receipt cannot supply a result. Use observations only.
+            status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
+        }
         loop {
             ensure!(
-                status["resource"] == definition.resource.id && status["operation"] == operation,
-                "configuration changed its original identity: {status}"
+                status["resource"] == definition.resource.id,
+                "configuration status belongs to a different resource: {status}"
             );
-            if status["state"] == "active" {
+            if status["operation"] == operation {
+                observed_intent = true;
+                if status["state"] == "active" {
+                    ensure!(
+                        status["last_error"].is_null(),
+                        "active configuration reports failure: {status}"
+                    );
+                    return Ok::<_, anyhow::Error>(());
+                }
                 ensure!(
-                    status["last_error"].is_null(),
-                    "active configuration reports failure: {status}"
+                    status["state"] == "updating",
+                    "unexpected configuration state: {status}"
                 );
-                return Ok::<_, anyhow::Error>(());
+            } else {
+                ensure!(
+                    !observed_intent,
+                    "configuration changed its original operation: {status}"
+                );
             }
-            ensure!(
-                status["state"] == "updating",
-                "unexpected configuration state: {status}"
-            );
             // The catalog records failed attempts on the pending intent while
             // maintenance retains responsibility for the same operation.
             cellar::asyncrt::sleep(Duration::from_millis(50)).await;
@@ -97,8 +122,13 @@ async fn configure(
         }
     })
     .await;
-    reconciled
-        .with_context(|| format!("catalog and broker configuration did not agree: {status}"))?
+    reconciled.with_context(|| {
+        if let Some(error) = ambiguous {
+            format!("original configuration operation was not confirmed: {status}; {error:#}")
+        } else {
+            format!("catalog and broker configuration did not agree: {status}")
+        }
+    })?
 }
 
 async fn recreate_subscription(
