@@ -10,6 +10,8 @@ mod cli;
 mod identified_put;
 #[path = "cell_group_operator_ingress.rs"]
 mod ingress;
+#[path = "cell_group_kv_payload_fault.rs"]
+mod payload_fault;
 #[path = "cell_group_kv_revisions.rs"]
 mod revisions;
 #[path = "cell_group_kv_stream.rs"]
@@ -128,9 +130,14 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
             streams::deadline(context).await?;
             streams::publication_deadline(context).await?;
         }
-        "ReadLarge" => {
+        "ReadLarge" | "ReadSideLarge" => {
+            let binding = if method == "ReadLarge" {
+                namespace
+            } else {
+                context.kv("SIDE")?
+            };
             let Some(ReadValue::Bytes(value)) =
-                namespace.get(context, "large", ReadType::Bytes).await?
+                binding.get(context, "large", ReadType::Bytes).await?
             else {
                 anyhow::bail!("large KV value absent")
             };
@@ -857,6 +864,11 @@ async fn run(
                 }
                 sequence += 1;
             }
+            let original_payload = if coverage == Coverage::PayloadRecovery {
+                Some(payload_fault::locate(&cluster).await?)
+            } else {
+                None
+            };
             if let Some(backend) = backend.filter(|_| coverage != Coverage::PayloadRecovery) {
                 let before = local_preparations(&cluster)?;
                 let _observation = StoreFault::enable(&cluster.fixtures[0].store.observe_cell_payloads);
@@ -948,7 +960,8 @@ async fn run(
                 payload_recovery_usage(&cluster, "after-denial")?;
             }
             public_ok(&cluster, 2, "ReadLarge").await?;
-            if coverage == Coverage::PayloadRecovery {
+            if let Some(original_payload) = original_payload {
+                payload_fault::qualify(&cluster, &original_payload).await?;
                 payload_recovery_usage(&cluster, "restored")?;
                 return Ok(());
             }
