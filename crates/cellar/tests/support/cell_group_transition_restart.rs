@@ -3,19 +3,10 @@
 //! Cancel a controller observation and resume solely from the rooted operation.
 //! Voter process-kill and independent-host schedules belong to CG-15.
 use super::*;
-use std::{cell::RefCell, collections::BTreeSet};
+use std::cell::RefCell;
 
-const PHASES: &[TransitionPhase] = &[
-    TransitionPhase::Planned,
-    TransitionPhase::Prepared,
-    TransitionPhase::SealAuthorized,
-    TransitionPhase::Sealed,
-    TransitionPhase::Installed,
-    TransitionPhase::Archived,
-    TransitionPhase::Published,
-    TransitionPhase::Active,
-    TransitionPhase::Retired,
-];
+#[path = "cell_group_transition_history.rs"]
+mod history;
 
 tokio::task_local! {
     static SCHEDULE: RefCell<Schedule>;
@@ -24,16 +15,18 @@ tokio::task_local! {
 #[derive(Default)]
 struct Schedule {
     children: Vec<GroupRoute>,
-    observed: Vec<TransitionPhase>,
+    observed: Vec<history::Cut>,
 }
 
 pub(crate) async fn qualify(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
     SCHEDULE
         .scope(RefCell::new(Schedule::default()), async {
             Box::pin(run_plan(rooted, store, Decision::Authorize)).await?;
-            let seen = SCHEDULE.with(|state| state.borrow().observed.clone());
-            ensure!(seen == PHASES, "incomplete phase schedule: {seen:?}");
-            Ok(())
+            SCHEDULE.with(|state| {
+                let state = state.borrow();
+                history::verify(&state.observed)?;
+                history::refuse_corruption(&state.observed)
+            })
         })
         .await
 }
@@ -55,16 +48,16 @@ pub(super) async fn checkpoint(
         return Ok(());
     };
     ensure!(
-        PHASES.get(next) == Some(&phase),
+        history::PHASES.get(next) == Some(&phase),
         "unexpected restart phase {phase:?} at {next}"
     );
     Box::pin(recover_controller(cluster, directory, transition, phase))
         .await
         .with_context(|| format!("controller loss during {phase:?}"))?;
-    Box::pin(check_writer(cluster, &children, phase, next))
+    let cut = Box::pin(observe_writers(cluster, &children, phase, next))
         .await
         .with_context(|| format!("single writer after {phase:?} restart"))?;
-    SCHEDULE.with(|state| state.borrow_mut().observed.push(phase));
+    SCHEDULE.with(|state| state.borrow_mut().observed.push(cut));
     Ok(())
 }
 
@@ -159,28 +152,71 @@ async fn recover_controller(
     Ok(())
 }
 
-async fn check_writer(
+async fn observe_writers(
     cluster: &ManagedCluster,
     children: &[GroupRoute],
     phase: TransitionPhase,
     ordinal: usize,
-) -> Result<()> {
+) -> Result<history::Cut> {
+    let mut cells = Vec::new();
     for cell_index in 0..2 {
-        Box::pin(check_cell_writer(
-            cluster, children, phase, ordinal, cell_index,
-        ))
-        .await?;
+        cells.push(
+            Box::pin(observe_cell_writer(
+                cluster, children, phase, ordinal, cell_index,
+            ))
+            .await?,
+        );
     }
-    Ok(())
+    let mut foreign_token_refusals = Vec::new();
+    for (index, probe) in cells.iter().enumerate() {
+        let Some((_, serving_node)) = probe.writers.first() else {
+            continue;
+        };
+        let sibling = cells[1 - index]
+            .mutation
+            .as_ref()
+            .context("sibling mutation for the foreign-token probe")?;
+        let host = cluster
+            .hosts
+            .iter()
+            .find(|host| host.identity() == *serving_node)
+            .context("foreign-token probe owner")?;
+        let handle = host.cell(probe.cell.clone())?;
+        let mut invocation = [140 + ordinal as u8; 16];
+        invocation[14] = index as u8;
+        invocation[15] = 4;
+        let outcome = handle
+            .query(
+                ProposalId::new(invocation)?,
+                &handle.contract("Get")?,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::AtLeast(sibling.receipt.version_token.clone()),
+                    routing: QueryRouting::Local,
+                    ..Default::default()
+                },
+            )
+            .await;
+        ensure!(
+            matches!(&outcome, Err(error) if matches!(error.as_ref(), CellDispatchError::Version(VersionError::WrongHistory))),
+            "serving owner did not reject a sibling's minimum token: {outcome:?}"
+        );
+        foreign_token_refusals.push(probe.cell.clone());
+    }
+    Ok(history::Cut {
+        phase,
+        cells,
+        foreign_token_refusals,
+    })
 }
 
-async fn check_cell_writer(
+async fn observe_cell_writer(
     cluster: &ManagedCluster,
     children: &[GroupRoute],
     phase: TransitionPhase,
     ordinal: usize,
     cell_index: u8,
-) -> Result<()> {
+) -> Result<history::Probe> {
     let invocation = |tag| {
         let mut bytes = [140 + ordinal as u8; 16];
         bytes[14] = cell_index;
@@ -199,40 +235,44 @@ async fn check_cell_writer(
         .find(|route| route.range.contains(&key))
         .context("exact destination range")?
         .history;
-    let expected = match phase {
-        TransitionPhase::Planned | TransitionPhase::Prepared | TransitionPhase::SealAuthorized => {
-            Some(cluster.history)
-        }
-        TransitionPhase::Active | TransitionPhase::Retired => Some(child),
-        _ => None,
-    };
-    let mut ready = BTreeSet::new();
+    let expected = history::writable_group(phase, cluster.history, child);
+    let mut ready = Vec::new();
     let mut writer = None;
-    for (index, host) in cluster.hosts.iter().enumerate() {
-        for history in [cluster.history, child] {
-            let group = match host.group(history) {
-                Ok(group) => group,
-                Err(RuntimeError::NotFound) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let status = match group.status().await {
-                Ok(status) => status,
-                Err(RuntimeError::NotFound) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if status.ready && status.leader == Some((index % 3 + 1) as u64) {
-                ready.insert(history);
-                if Some(history) == expected {
-                    writer = Some(host);
+    // Run the local observations together at the same controller phase.
+    // Only the observed local leader contributes a writer for its history.
+    let observations = cluster.hosts.iter().enumerate().flat_map(|(index, host)| {
+        [cluster.history, child]
+            .into_iter()
+            .map(move |history| async move {
+                let group = match host.group(history) {
+                    Ok(group) => group,
+                    Err(RuntimeError::NotFound) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                match group.status().await {
+                    Ok(status) if status.ready && status.leader == Some((index % 3 + 1) as u64) => {
+                        Ok(Some((history, host)))
+                    }
+                    Ok(_) | Err(RuntimeError::NotFound) => Ok(None),
+                    Err(error) => Err(error),
                 }
-            }
+            })
+    });
+    for (group, host) in futures_util::future::try_join_all(observations)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        ready.push((group, host.identity()));
+        if Some(group) == expected {
+            writer = Some(host);
         }
     }
     ensure!(
-        ready == expected.into_iter().collect::<BTreeSet<_>>(),
+        ready.iter().map(|(group, _)| *group).eq(expected),
         "writable histories after restart: {ready:?}, expected {expected:?}"
     );
-    if let Some(history) = expected {
+    let mutation = if expected.is_some() {
         let writer = writer.context("no serving leader after controller restart")?;
         let handle = writer.cell(cell.clone())?;
         let query = handle
@@ -246,7 +286,6 @@ async fn check_cell_writer(
                 },
             )
             .await?;
-        ensure!(query.served_by_node == writer.identity() && query.version.history == cell);
         // A zero delta is a real replicated mutation with a new receipt, while
         // retaining the original fixture's independently checked business values.
         let sequence = match phase {
@@ -268,11 +307,6 @@ async fn check_cell_writer(
                 options.clone(),
             )
             .await?;
-        ensure!(
-            receipt.result == query.result
-                && receipt.witness.group == history
-                && receipt.version.history == cell
-        );
         let before_retry = handle
             .query(
                 invocation(2)?,
@@ -284,6 +318,7 @@ async fn check_cell_writer(
                 },
             )
             .await?;
+        let requested = options.id;
         let replay = handle
             .command(
                 &handle.contract("Add")?,
@@ -302,20 +337,22 @@ async fn check_cell_writer(
                 },
             )
             .await?;
-        ensure!(
-            replay.id == receipt.id
-                && replay.result == receipt.result
-                && replay.durability == receipt.durability
-                && replay.version.history == receipt.version.history
-                && replay.version.sequence >= receipt.version.sequence
-                && replay.witness.group == history,
-            "retry changed receipt identity/result/durability: {receipt:?}, replay={replay:?}"
-        );
-        ensure!(
-            before_retry.version == after_retry.version
-                && before_retry.result == after_retry.result,
-            "duplicate command advanced the logical cell: {before_retry:?}, after={after_retry:?}"
-        );
-    }
-    Ok(())
+        Some(history::Mutation {
+            requested,
+            receipt,
+            replay,
+            before: query,
+            before_retry,
+            after_retry,
+        })
+    } else {
+        None
+    };
+    Ok(history::Probe {
+        cell,
+        parent: cluster.history,
+        child,
+        writers: ready,
+        mutation,
+    })
 }

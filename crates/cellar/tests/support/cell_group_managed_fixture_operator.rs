@@ -105,10 +105,16 @@ pub async fn prepare_transition(
             plan.to_str()
                 .context("UTF-8 transition preparation request path")?,
         ];
-        ensure!(cli.call(&command, READER).await?.code == 4);
-        Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call(&command, OWNER).await?.success()?,
-        )?)
+        let reader = cli
+            .call(&command, READER)
+            .await
+            .context("prepare transition as read-only operator")?;
+        ensure!(reader.code == 4);
+        let owner = cli
+            .call(&command, OWNER)
+            .await
+            .context("prepare transition as owner")?;
+        Ok::<_, anyhow::Error>(serde_json::from_value(owner.success()?)?)
     }
     .await;
     cli.close().await?;

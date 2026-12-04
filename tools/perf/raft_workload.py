@@ -204,6 +204,20 @@ def reconcile(path, *, resolutions=()):
     recovered = 0
     order = 0
     commands = queries = 0
+    token_scopes = {}
+
+    def check_token(reply):
+        token = reply['version_token']
+        if not isinstance(token, str) or not token:
+            raise ValueError('successful response lacks its logical version token')
+        # Tokens are opaque to this workload verifier. Retain bounded-size
+        # fingerprints, so replay cannot borrow a token already observed on
+        # another cell or a different version of the same cell.
+        fingerprint = hashlib.sha256(token.encode()).digest()
+        scope = reply['cell'], reply['incarnation'], reply['sequence']
+        if token_scopes.setdefault(fingerprint, scope) != scope:
+            raise ValueError('version token reused across logical cell versions')
+
     with open(path) as stream:
         for event in itertools.chain((json.loads(line) for line in stream), resolutions):
             order += 1
@@ -222,6 +236,7 @@ def reconcile(path, *, resolutions=()):
                 if (event['status'] != 200 or reply['state'] != expected or reply['changed'] != changed
                         or reply['cell'] != f'Workload:{cell}' or reply['sequence'] != 2):
                     raise ValueError('seed result mismatch')
+                check_token(reply)
                 states[cell] = {'state': expected, 'index': reply['index'], 'next_sequence': 2,
                                 'client': invocation['command_id'].split(':')[0], 'group': reply['group'],
                                 'incarnation': reply['incarnation'], 'group_incarnation': reply['group_incarnation'],
@@ -267,6 +282,7 @@ def reconcile(path, *, resolutions=()):
                 reply = event['response']
                 if any(reply[key] != current[key] for key in ('cell', 'group', 'group_incarnation', 'incarnation')):
                     raise ValueError('wrong history scope')
+                check_token(reply)
                 if event['operation'] == 'command':
                     expected, changed = model(current['state'], invocation['input'])
                     if (invocation['command_id'] != f"{current['client']}:{current['next_sequence']}" or

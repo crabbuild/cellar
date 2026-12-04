@@ -63,3 +63,16 @@ pub(crate) async fn namespace_host_bounds_identity_and_enrollment_deadline() -> 
     }
     Ok(())
 }
+
+pub(crate) async fn group_install_and_membership_crash(rooted: bool) -> Result<()> {
+    Box::pin(runtime_fixture::seed_crash(rooted)).await?;
+    Box::pin(runtime_fixture::membership_crash(rooted)).await
+}
+
+pub(crate) async fn group_seed_crash_child() -> Result<()> {
+    Box::pin(runtime_fixture::seed_process_fixture()).await
+}
+
+pub(crate) async fn group_membership_crash_child() -> Result<()> {
+    Box::pin(runtime_fixture::membership_process_fixture()).await
+}

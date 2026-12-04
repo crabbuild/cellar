@@ -45,10 +45,15 @@ DRIVER_LABEL = 'io.cellar.dr.run'
 
 def register_drivers():
     """Delivered drivers, imported lazily because they import this module."""
+    import cell_group_disaster_managed as managed
     import cell_group_disaster_unmanaged as unmanaged
     from cell_group_disaster_docker import DockerPlatform
-    for name in ('unmanaged-reclaimed', 'unmanaged-unpublished', 'unmanaged-published'):
-        DRIVERS[name] = unmanaged.drive(DockerPlatform)
+    from cell_group_disaster_managed_docker import ManagedDockerPlatform
+
+    factories = {'managed': managed.drive(ManagedDockerPlatform), 'unmanaged': unmanaged.drive(DockerPlatform)}
+    for spec in SCENARIOS:
+        DRIVERS[spec['name']] = factories[spec['namespace']]
+
 WRITE_FRACTION = 0.8
 OUTCOMES = {'acknowledged', 'refused', 'ambiguous', 'failed'}
 SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_reads', 'double_writers',
@@ -56,8 +61,8 @@ SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_read
           'peer_seed_bytes', 'restored_receipt_callbacks')
 MINIMUM = ('erased_voter_disks', 'restored_cells')
 MAXIMUM = ('peak_rss_limit_ratio',)
-SCOPE = ('Local containers on one Docker host. Containers do not establish independent hosts, '
-         'zones or Amazon S3 behavior; recovery time is not a service-level claim.')
+SCOPE = ('Local containers on one Docker engine for unmanaged recovery and paired engines for managed '
+         'recovery. Independent hosts, zones, Amazon S3 behavior and service-level recovery time are unmeasured.')
 EVIDENCE = ('format platform scenario namespace publication image_mode owner network executable_sha256 groups '
             'transition archive authority restore resources stops errors')
 # Only Docker deployments qualify. Development platforms simulate hosts and
@@ -89,6 +94,7 @@ def array(value, label):
 def validate_profile(profile):
     """Structural limits of this adapter; plan.py freezes the catalog itself."""
     require(profile['id'] == PROFILE, 'disaster adapter received another profile')
+    require(profile['topology'] == 'local_containers', 'Docker engines cannot prove independent failure domains')
     require(profile['voters'] == 3 and profile['nodes'] >= profile['voters'], 'disaster restore requires RF3 voters')
     require(len(profile['occupancies']) == 1 and profile['gate_occupancies'] == profile['occupancies'],
             'disaster cohorts gate exactly one frozen occupancy')
@@ -166,11 +172,14 @@ def preflight(settings, profile, engine=None):
             + '); the plan is valid and no resources were created')
     require(all(getattr(DRIVERS[spec['name']], 'platform', None) == PLATFORM for spec in SCENARIOS),
             'every campaign driver must deploy on the Docker platform; development platforms never qualify')
+    from cell_group_disaster_managed_docker import preflight as preflight_replacement, replacement_engine
+    replacement_engine(settings)  # Validate both engine identities before either Docker API is used.
     engine = engine or Engine(settings['context'], settings['engine_id'])
-    vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'],
-                              labels=('io.cellar.mr14.run', DRIVER_LABEL))
+    labels = ('io.cellar.mr14.run', DRIVER_LABEL)
+    vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'], labels=labels)
     build = campaign.image_build(settings, engine, 'cellar-perf-cell-group')
-    return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': vm,
+    replacement = preflight_replacement(settings, profile['nodes'], build, labels)
+    return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': vm, 'replacement': replacement,
             'source_manifest': campaign.source_manifest(), 'profiles_sha256': settings['profiles_sha256']}
 
 
@@ -314,8 +323,9 @@ def authority(events, cohort):
             target = old if generation == 0 else new
             require(node not in {row['node'] for row in target.values()}, 'two launches share a node slot')
             if generation == 1 and gone is None:
-                # Only writers proven absent before the first new launch are fenced in time.
-                gone = {key for key, row in fenced.items() if row['container_absent'] and row['disk_absent']}
+                # Complete the erasure and refused restart proof before admitting a replacement.
+                gone = {key for key, row in fenced.items() if row['container_absent'] and row['disk_absent']
+                        and probes.get(key) is False}
             target[event['container']] = {'volume': event['volume'], 'node': node}
         elif kind == 'inventory':
             fields(event, 'event monotonic_ns generation containers', 'inventory')
@@ -412,6 +422,8 @@ def ledger_history(events, cohort, scenario, first_new, platform):
                          'replay': 'value durability history'}[source['operation']]
                 fields(event, 'order monotonic_ns event id outcome ' + extra, 'acknowledgement')
                 count(event['value'], 'counter value')
+                if source['operation'] != 'replay':
+                    require(count(event['version'], 'counter version') > 0, 'counter version must be nonzero')
             else:
                 fields(event, 'order monotonic_ns event id outcome', 'completion')
                 require(event['outcome'] in OUTCOMES, 'unknown outcome')
@@ -429,7 +441,7 @@ def ledger_history(events, cohort, scenario, first_new, platform):
 
 
 def replicas(rows, restored, label):
-    """Return each cell's value when all of its restored voters agree."""
+    """Return each cell's value and version when all restored voters agree."""
     observed = {}
     for row in array(rows, label + ' replica observations'):
         fields(row, 'cell node history value version', label + ' replica')
@@ -443,8 +455,9 @@ def replicas(rows, restored, label):
         if any(row['history'] != history['history'] for row in rows):
             continue
         states = {(count(row['value'], 'replica value'), count(row['version'], 'replica version')) for row in rows}
+        require(all(version > 0 for _, version in states), 'replica version must be nonzero')
         if len(states) == 1:
-            values[cell] = next(iter(states))[0]
+            values[cell] = next(iter(states))
     require(not observed, f'{label} observations name an unplanned cell')
     return values
 
@@ -478,7 +491,7 @@ def restoration(record, sources, used, new):
     return restored, data, tokens
 
 
-def counters(cell, operations, invoked, completed, restored, writers, first, final):
+def counters(cell, operations, invoked, completed, restored, writers, first, final, managed):
     """Independent unit-counter oracle for one cell's ordered operations.
 
     Every write adds one, so each acknowledged result names a distinct commit.
@@ -486,7 +499,9 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
     ambiguous attempts bound it from above. A strong read must observe every
     write acknowledged before it began and nothing no attempt could produce.
     """
-    result = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)
+    result = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded', 'invalid_versions'), 0)
+    initial, terminal = first.get(cell), final.get(cell)
+    restored_base = initial[0] if initial is not None else 0
     before, after, floor, token = [], [], [], None
     ambiguous = {'load': 0, 'restored': 0}
     attempts = {'load': [], 'restored': []}  # Invocation orders of writes that may have committed.
@@ -508,6 +523,10 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             continue  # Refused attempts may be retried under the same identity.
         allowed = writers[cell] if row['phase'] == 'load' else {restored[cell]['history']}
         result['double_writers'] += reply['history'] not in allowed
+        if managed and row['operation'] != 'replay' and (row['phase'] == 'load' or initial is not None):
+            # Enrollment starts at value zero, and archive import rebases the sequence to one.
+            base = restored_base if row['phase'] == 'restored' else 0
+            result['invalid_versions'] += reply['version'] != reply['value'] - base + 1
         if row['operation'] == 'write':
             result['downgraded'] += reply['durability'] != 's3'
             (before if row['phase'] == 'load' else after).append(reply['value'])
@@ -515,7 +534,7 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             if row['phase'] == 'load':
                 token = reply['token']
         elif row['operation'] == 'read':
-            base = first.get(cell, 0) if row['phase'] == 'restored' else 0
+            base = restored_base if row['phase'] == 'restored' else 0
             reached = max((value for clock, value in floor if clock < row['monotonic_ns']), default=base)
             ceiling = base + sum(order < reply['order'] for order in attempts[row['phase']])
             if row['phase'] == 'load' or cell in first:
@@ -528,18 +547,19 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
             result['lost'] += 1  # No attempt returned the restored receipt.
         result['duplicates'] += sum(value != completed[original]['value'] for value in values)
     result['duplicates'] += len(before) - len(set(before)) + len(after) - len(set(after))
-    if cell in first:
-        restored_value = first[cell]
-        result['lost'] += sum(value > restored_value for value in before)
-        result['duplicates'] += max(0, restored_value - len(before) - ambiguous['load'])
-        if cell in final:
-            retained = final[cell]
+    if initial is not None:
+        result['invalid_versions'] += managed and initial[1] != 1
+        result['lost'] += sum(value > restored_base for value in before)
+        result['duplicates'] += max(0, restored_base - len(before) - ambiguous['load'])
+        if terminal is not None:
+            retained, version = terminal
+            result['invalid_versions'] += managed and version != retained - restored_base + 1
             # Retained restart must keep the verified restored state as well.
-            result['lost'] += max(0, restored_value - retained)
-            result['lost'] += sum(value <= restored_value or value > retained for value in after)
-            result['duplicates'] += max(0, retained - restored_value - len(after) - ambiguous['restored'])
+            result['lost'] += max(0, restored_base - retained)
+            result['lost'] += sum(value <= restored_base or value > retained for value in after)
+            result['duplicates'] += max(0, retained - restored_base - len(after) - ambiguous['restored'])
         else:
-            result['lost'] += sum(value <= restored_value for value in after)
+            result['lost'] += sum(value <= restored_base for value in after)
     fresh = any(row['operation'] == 'write' and row['phase'] == 'restored'
                 and completed[row['id']]['outcome'] == 'acknowledged' for row in operations)
     return result, token, bool(replays), fresh
@@ -590,13 +610,14 @@ def measure(directory, cohort, scenario, executable, platform):
                                                          cohort, scenario, witness['first_new'], platform)
     first = replicas(data['replicas'], restored, 'restored')
     final = replicas(data['retained'], restored, 'retained')
-    totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)
+    totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded', 'invalid_versions'), 0)
+    managed = scenario['namespace'] == 'managed'
     histories_written, by_cell = set(), {}
     for row in sorted(invoked.values(), key=lambda row: row['order']):
         by_cell.setdefault(row['cell'], []).append(row)
     for cell in restored:
         result, token, replayed, fresh = counters(cell, by_cell.get(cell, []), invoked, completed,
-                                                  restored, writers, first, final)
+                                                  restored, writers, first, final, managed)
         for key, value in result.items():
             totals[key] += value
         if token is not None:
@@ -628,7 +649,8 @@ def measure(directory, cohort, scenario, executable, platform):
     return {'lost_acknowledged_effects': totals['lost'], 'duplicate_mutations': totals['duplicates'],
             'stale_strong_reads': totals['stale'],
             'double_writers': witness['double_writers'] + totals['double_writers'],
-            'unexpected_errors': failed + totals['downgraded'] + len(errors), 'unjoined_owners': unjoined,
+            'unexpected_errors': failed + totals['downgraded'] + totals['invalid_versions'] + len(errors),
+            'unjoined_owners': unjoined,
             'old_token_acceptances': sum(row['accepted'] for row in tokens.values()),
             'old_host_restart_acceptances': witness['old_host_restart_acceptances'],
             'peer_seed_bytes': sum(data['peer_seed_bytes'].values()),
@@ -662,12 +684,21 @@ def verify(root):
     planned = plan(settings, profile)
     require(record['preflight']['cohorts'] == planned and [row['plan'] for row in record['cohorts']] == planned
             and all(row['completed'] is True for row in record['cohorts']), 'cohort identity or completion differs')
+    from cell_group_disaster_managed_docker import verify_placement
+
     executable = record['preflight']['build']['binary_sha256']
-    cohorts = []
+    cohorts, placements = [], []
     for cohort in planned:
         directory = root / f"cohort-{cohort['ordinal']:03}"
-        scenarios = {spec['name']: verify_scenario(directory / f"scenario-{spec['name']}", cohort, spec, executable)
-                     for spec in cohort['scenarios']}
+        scenarios = {}
+        for spec in cohort['scenarios']:
+            scenario = directory / f"scenario-{spec['name']}"
+            scenarios[spec['name']] = verify_scenario(scenario, cohort, spec, executable)
+            if spec['namespace'] == 'managed':
+                observed = read_json(scenario / 'evidence.json')
+                capacities = verify_placement(scenario, settings, record['preflight'], spec,
+                                              authority(observed['authority'], cohort), observed['resources'])
+                placements.append({'directory': scenario.relative_to(root).as_posix(), 'capacity': capacities})
         metrics = cohort_metrics(list(scenarios.values()))
         cohorts.append({**{key: cohort[key] for key in ('ordinal', 'repetition', 'image_mode', 'occupancy')},
                         'metrics': metrics, 'scenarios': scenarios,
@@ -676,7 +707,7 @@ def verify(root):
     release = settings['profiles_sha256'] == campaign.digest(catalog)
     qualified = release and all(gate['status'] == 'passed' for row in cohorts for gate in row['gates'].values())
     return {'verified': True, 'profile': PROFILE, 'cohorts': cohorts, 'qualified': qualified,
-            'release_profile_catalog': release, 'scope': SCOPE}
+            'managed_placements': placements, 'release_profile_catalog': release, 'scope': SCOPE}
 
 
 def aggregate(profile, rows):
@@ -732,9 +763,17 @@ def export(run, evidence, repository=campaign.ROOT):
                      'metrics': {name: verified['metrics'][name] for name in profile['checks']}})
     metrics = aggregate(profile, rows)
     measurements = put('measurements.json', {'metrics': metrics, 'cohorts': rows})
+    deployments = []
+    for placement in result['managed_placements']:
+        directory = placement['directory']
+        prefix = f'managed-topology/{directory}'
+        evidence_files = ['managed-docker.json', *placement['capacity']]
+        deployments.append({'directory': directory, 'observations': [
+            put(f'{prefix}/{name}', run / directory / name) for name in evidence_files]})
     topology = put('topology.json', {
         'kind': profile['topology'], 'engine_id_sha256': hashlib.sha256(settings['engine_id'].encode()).hexdigest(),
-        'nodes': [{'id': f'node{n}'} for n in range(1, profile['nodes'] + 1)]})
+        'nodes': [{'id': f'node{n}'} for n in range(1, profile['nodes'] + 1)],
+        'managed_deployments': deployments})
     schedule = put('fault-schedule.json', {'format': 1, 'profile_id': PROFILE, 'scenarios': list(SCENARIOS),
                                            'cohorts': preflight['cohorts']})
     verification = put('verification.json', {
@@ -744,7 +783,9 @@ def export(run, evidence, repository=campaign.ROOT):
         'scenarios': [{'cohort': row['ordinal'], 'scenario': name, 'metrics': values}
                       for row in result['cohorts'] for name, values in row['scenarios'].items()]})
     vm = preflight['vm']
-    environment = (f"{vm['os']} Docker engine with {vm['cpus']} CPUs and {vm['memory']} bytes; "
+    replacement_vm = preflight['replacement']['vm']
+    environment = (f"{vm['os']} Docker source engine with {vm['cpus']} CPUs and {vm['memory']} bytes; "
+                   f"replacement engine with {replacement_vm['cpus']} CPUs and {replacement_vm['memory']} bytes; "
                    f"RustFS {settings['rustfs_image']}; Cellar image {settings['image']}. {SCOPE}")
     report = {'format': 1, 'profile_id': PROFILE, 'source_revision': settings['source_revision'],
               'profiles_sha256': settings['profiles_sha256'],
