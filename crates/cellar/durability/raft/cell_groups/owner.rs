@@ -1135,6 +1135,7 @@ impl CellGroupOwner {
             RaftReplicaRole::Removed
         };
         let checkpoint = cache.snapshot.get_metadata();
+        let marker = self.current.marker();
         Ok(super::CellGroupObservation {
             replica,
             status: self.status_at(&cache),
@@ -1147,7 +1148,9 @@ impl CellGroupOwner {
             },
             retained_entries: cache.entries.len(),
             queued_linearizable_reads,
-            cells: self.current.marker().root().cells(),
+            cells: marker.root().cells(),
+            manifest_position: marker.position(),
+            manifest_root: marker.root().digest(),
             archive_required: cache.archive_required,
         })
     }
