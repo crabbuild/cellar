@@ -24,26 +24,13 @@ pub(super) fn application(facets: bool) -> Result<Application> {
     let initialized = Arc::new(AtomicUsize::new(0));
     let c = commands.clone();
     let i = initialized.clone();
-    let class = Arc::new(RaftClass::new("DockerCounter", 1, [if facets { 185 } else { 84 };32])?
+    let class = RaftClass::new("DockerCounter", 1, [if facets { 185 } else { 84 };32])?
         .initializer([87;32], move |_,tx| { i.fetch_add(1,Ordering::AcqRel); tx.execute_batch("CREATE TABLE value(n); INSERT INTO value VALUES(0); CREATE TABLE padding(bytes); INSERT INTO padding VALUES(zeroblob(8192));")?; Ok(()) })?
         .command("Add",[85;32],move |context,input| {
             c.fetch_add(1,Ordering::AcqRel);
-            ensure!(input == [1] || (facets && input == [3]), "bounded increment input");
+            ensure!(input == [1], "bounded increment input");
             context.sql().execute("UPDATE value SET n=n+1",[])?;
             let value:i64=context.sql().query_row("SELECT n FROM value",[],|r|r.get(0))?;
-            if facets {
-                for (path, marker) in [
-                    (&["account"][..], "balance"),
-                    (&["account", "entries/β"][..], "entries"),
-                ] {
-                    context.sql().with_facet_database(path, |child| {
-                        child.execute_batch("CREATE TABLE IF NOT EXISTS entries(seq INTEGER PRIMARY KEY, marker TEXT NOT NULL)")?;
-                        child.execute("INSERT INTO entries VALUES(?1,?2)", rusqlite::params![value, marker])?;
-                        Ok(())
-                    })?;
-                }
-                ensure!(input != [3], "facet rollback probe");
-            }
             Ok(serde_json::to_vec(&json!({"cell":context.identity().cell.as_str(),"incarnation":hex::encode(context.identity().incarnation.bytes()),"command":context.command().sequence(),"value":value}))?)
         })?
         .query("Value",[86;32],move |context,_| {
@@ -63,7 +50,12 @@ pub(super) fn application(facets: bool) -> Result<Application> {
             }
             result["facets"] = json!(children);
             Ok(serde_json::to_vec(&result)?)
-        })?);
+        })?;
+    let class = if facets {
+        super::facet_case::application(class, commands.clone())?
+    } else {
+        Arc::new(class)
+    };
     Ok(Application {
         class,
         commands,
@@ -399,8 +391,20 @@ impl Node {
                         config::cell(self.generation, &cell)?,
                         CellCommandRequest {
                             id: CommandId::new(ClientId::new([188; 16])?, sequence)?,
-                            contract: self.app.class.contract("Add").context("Add")?,
-                            input,
+                            contract: self
+                                .app
+                                .class
+                                .contract(if self.config.facets {
+                                    "FacetAdd"
+                                } else {
+                                    "Add"
+                                })
+                                .context("add contract")?,
+                            input: if self.config.facets {
+                                serde_json::to_vec(&(sequence, input))?
+                            } else {
+                                input
+                            },
                             durability: if s3 {
                                 Durability::S3
                             } else {

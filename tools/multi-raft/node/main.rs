@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 mod cg13;
 mod config;
+mod facet_case;
 mod managed_bootstrap;
 mod managed_operator;
 mod managed_recovery;

@@ -315,7 +315,8 @@ class Qualification:
             require(current['beta']['version'] == self.ledger['observations']['beta']['version']
                     and current['beta']['value'] == 1, 'refused mutation changed the parent cut')
             self.verify_facets(current['beta'], 1)
-            self.report['checks']['parent_and_child_rollback'] = True
+            self.report['checks'].update(parent_and_child_rollback=True, public_context_facets=True,
+                factory_admission=True, facet_abort_and_subtree_deletion=True)
         self.report['checks']['source_s3_ledger_verified'] = True
         self.save()
         plan = self.ok({'action': 'plan'}, 0)
@@ -404,7 +405,9 @@ class Qualification:
         require(self.counts() == {'commands':0,'initializations':0}, 'recovery replayed callbacks')
         self.report['checks'].update(source_cut_restored=True, exact_receipts_no_replay=True, s3_minimums=True, client_floors=True, old_tokens_refused=True)
         fresh = self.command('alpha', 4, 1)
-        require(fresh['result']['value']==4 and fresh['result']['incarnation']=='47'*16 and fresh['version']==2, 'fresh write not in new history')
+        fresh_incarnation = (self.observations(1)['alpha']['incarnation']
+                             if self.args.facets else fresh['result']['incarnation'])
+        require(fresh['result']['value']==4 and fresh_incarnation=='47'*16 and fresh['version']==2, 'fresh write not in new history')
         require(self.counts() == {'commands':1,'initializations':0}, 'fresh callback count mismatch')
         # Retain disks but stop every process before giving the next processes
         # new generation IDs. Removing containers is not needed for this restart.

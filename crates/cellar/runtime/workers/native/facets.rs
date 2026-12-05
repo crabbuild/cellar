@@ -11,7 +11,7 @@ use cellar_native::clone::{decode, Object, StructuredValue, Value};
 #[path = "facets_tests.rs"]
 pub(super) mod tests;
 
-pub(super) fn identity_name(id: &StructuredValue) -> Result<Option<String>> {
+pub(crate) fn identity_name(id: &StructuredValue) -> Result<Option<String>> {
     match &id.root {
         Value::String(_) => Ok(None),
         Value::Reference(index) => {

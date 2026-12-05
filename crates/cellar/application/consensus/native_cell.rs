@@ -369,6 +369,9 @@ impl LiveCell for NativeActivation {
         if let Some(loader) = self.resources.loader.get() {
             loader.retire();
         }
+        if let Some(facets) = self.resources.shared_facets.get() {
+            facets.retire();
+        }
         let instance = self
             .instance
             .lock()

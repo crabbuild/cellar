@@ -49,6 +49,9 @@ pub(crate) struct Resources {
     cleanup: Mutex<Vec<Cleanup>>,
     pub(crate) transaction: Mutex<Option<Arc<Transaction>>>,
     pub(crate) facets: Mutex<Option<Arc<super::facets::State>>>,
+    pub(crate) facet_factories: std::sync::OnceLock<Arc<super::facets::FactoryMap>>,
+    pub(crate) shared_facets: std::sync::OnceLock<Arc<super::facets::SharedState>>,
+    pub(crate) facet_owner: std::sync::OnceLock<super::facets::SharedOwner>,
     pub(crate) filesystem: super::filesystem::Registry,
     pub(crate) filesystem_policy: Mutex<Option<super::filesystem::RaftPolicy>>,
     pub(crate) event_source: std::sync::OnceLock<Arc<EventSourceConfiguration>>,
@@ -233,6 +236,7 @@ enum Owner {
 pub(crate) struct RaftStorageAuthority {
     pub(crate) resources: Arc<Resources>,
     pub(crate) invocation: Option<Arc<()>>,
+    pub(crate) facet: bool,
 }
 
 impl RaftStorageAuthority {
@@ -240,6 +244,7 @@ impl RaftStorageAuthority {
         Self {
             resources: self.resources.clone(),
             invocation: None,
+            facet: self.facet,
         }
     }
 }
@@ -298,6 +303,10 @@ impl Storage {
 
     pub(crate) fn is_raft(&self) -> bool {
         matches!(self.0, Owner::RaftCommand(_) | Owner::RaftQuery(_))
+    }
+
+    fn is_raft_facet(&self) -> bool {
+        matches!(&self.0, Owner::RaftCommand(authority) if authority.facet)
     }
 
     pub(crate) fn arm_raft_work(&self, reason: &str, at_ms: i64) -> Result<()> {
@@ -578,6 +587,10 @@ impl Storage {
             Owner::Native(_) => self.activation_scope(),
             Owner::RaftCommand(resources) => {
                 crate::storage::require_raft_command_storage(resources, true)?;
+                if resources.facet {
+                    return Ok(crate::storage::RAFT_FACET_STORAGE_SCOPE);
+                }
+                crate::storage::raft_facet_turn::root_access()?;
                 Ok(crate::storage::RAFT_STORAGE_SCOPE)
             }
             Owner::RaftQuery(resources) => {
@@ -592,6 +605,9 @@ impl Storage {
             Owner::Native(_) => self.installed_activation_scope(),
             Owner::RaftCommand(resources) => {
                 crate::storage::require_raft_command_storage(resources, false)?;
+                if resources.facet {
+                    return Ok(crate::storage::RAFT_FACET_STORAGE_SCOPE);
+                }
                 Ok(crate::storage::RAFT_STORAGE_SCOPE)
             }
             Owner::RaftQuery(_) => Err(consensus::CommandFailure::UnsupportedCapability.into()),
@@ -817,6 +833,10 @@ impl Storage {
     /// query. Live Raft statements retain their private connection; unfinished
     /// writes must be consumed or dropped before checkpoint/output publication.
     pub fn sql_cursor(&self, query: &str, bindings: &[SqlValue]) -> Result<SqlCursor> {
+        anyhow::ensure!(
+            !self.is_raft_facet(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
         SqlCursor::new(self, query, bindings)
     }
 
@@ -837,6 +857,10 @@ impl Storage {
     }
 
     pub fn get_alarm(&self) -> Result<Option<i64>> {
+        anyhow::ensure!(
+            !self.is_raft_facet(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_visible_alarm();
@@ -847,6 +871,10 @@ impl Storage {
     /// Framework scheduling distinguishes a claimed alarm from exhaustion;
     /// public get_alarm deliberately hides the currently executing generation.
     pub(crate) fn alarm_installed(&self) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_raft_facet(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_installed();
@@ -865,6 +893,10 @@ impl Storage {
     /// these counters explain late firings and carry no compatibility promise.
     #[doc(hidden)]
     pub fn alarm_diagnostics(&self) -> Result<Option<AlarmDiagnostics>> {
+        anyhow::ensure!(
+            !self.is_raft_facet(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_counters();

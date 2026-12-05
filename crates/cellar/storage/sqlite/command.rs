@@ -20,6 +20,8 @@ use std::task::{Context as TaskContext, Poll};
 
 #[path = "command_capacity.rs"]
 mod capacity;
+#[path = "command_facets.rs"]
+pub(crate) mod facets;
 
 /// Host-captured inputs for one command. Followers apply bytes, never rerun it.
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +138,7 @@ impl CommandTransaction<'_> {
         Ok(Storage::raft_command(RaftStorageAuthority {
             resources: resources.clone(),
             invocation: Some(self.frame.invocation.clone()),
+            facet: false,
         }))
     }
 }
@@ -163,6 +166,8 @@ struct CommandFrame {
     // Invocation-local, so cached constructor Storage follows the current
     // callback without hiding another command's or immutable reader's alarm.
     native_alarm: Cell<Option<[u8; 16]>>,
+    children: RefCell<Vec<Rc<facets::Child>>>,
+    facet_savepoints: Cell<usize>,
 }
 
 struct S3ReadBase {
@@ -483,7 +488,8 @@ impl ActiveCommand {
                     .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire))
             })
             .count();
-        if work.active != external
+        if facets::has_live_children(&self.frame)
+            || work.active != external
             || work.checkpoint.is_some()
             || self
                 .frame
@@ -628,6 +634,7 @@ pub(crate) fn filesystem_lifetime() -> Option<std::sync::Weak<()>> {
 /// Capture only a real ordinary RPC frame. Synchronous commands and immutable
 /// queries cannot acquire an asynchronous dispatch permit.
 pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
+    ensure!(!facets::polling(), CommandFailure::UnsupportedCapability);
     ensure!(
         !super::immutable::active(),
         crate::application::consensus::CommandFailure::UnsupportedCapability
@@ -637,6 +644,10 @@ pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
         let Some(frame) = current.as_ref() else {
             return Ok(None);
         };
+        ensure!(
+            frame.facet_savepoints.get() == 0,
+            CommandFailure::UnsupportedCapability
+        );
         let context = frame
             .dispatch
             .get()
@@ -655,6 +666,7 @@ pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
             RaftStorageAuthority {
                 resources,
                 invocation: Some(frame.invocation.clone()),
+                facet: false,
             },
             context,
         )))
@@ -696,6 +708,9 @@ pub(super) fn with_mut<T>(write: impl FnOnce(&mut Connection) -> T) -> Option<T>
 }
 
 pub(crate) fn require_storage(authority: &RaftStorageAuthority, healthy: bool) -> Result<()> {
+    if authority.facet {
+        return facets::require(authority, healthy);
+    }
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
         let frame = current
@@ -781,6 +796,7 @@ pub(crate) fn bind_storage(authority: &RaftStorageAuthority) -> Result<RaftStora
         Ok(RaftStorageAuthority {
             resources: authority.resources.clone(),
             invocation: Some(frame.invocation.clone()),
+            facet: authority.facet,
         })
     })
 }
@@ -823,6 +839,7 @@ pub(crate) fn schedule_unreferenced(
     resources: &RaftStorageAuthority,
     task: HandlerFuture<()>,
 ) -> Result<()> {
+    ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
     require_storage(resources, true)?;
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
@@ -873,6 +890,7 @@ fn schedule(
     parked_io: Arc<std::sync::atomic::AtomicBool>,
     query_only: bool,
 ) -> Result<()> {
+    ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
     require_storage(resources, true)?;
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
@@ -907,6 +925,7 @@ fn schedule(
 /// proves this exact intermediate mutation. No application future commits SQL.
 pub(crate) fn commit_work(resources: &RaftStorageAuthority) -> HandlerFuture<()> {
     let queued = (|| -> Result<_> {
+        ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
         require_storage(resources, true)?;
         CURRENT_COMMAND.with(|current| {
             let current = current.borrow();
@@ -915,6 +934,10 @@ pub(crate) fn commit_work(resources: &RaftStorageAuthority) -> HandlerFuture<()>
                 .context("storage is outside its Raft command")?;
             // A new root must prove its complete state. Do not retain a prior
             // idle verification while its replacement needs the same bank.
+            ensure!(
+                !facets::has_live_children(frame),
+                CommandFailure::UnsupportedCapability
+            );
             frame.s3_read_base.borrow_mut().take();
             let mut work = frame.work.borrow_mut();
             ensure!(
@@ -1181,6 +1204,8 @@ impl CommandDatabase {
                 quorum_read_base: Cell::new(None),
                 s3_read_base: RefCell::new(None),
                 native_alarm: Cell::new(None),
+                children: RefCell::new(Vec::new()),
+                facet_savepoints: Cell::new(0),
             }),
             inputs,
         })
@@ -1192,6 +1217,10 @@ impl CommandDatabase {
         ensure!(
             self.connection.is_none(),
             "private SQLite already belongs to capture"
+        );
+        ensure!(
+            !facets::has_live_children(&active.frame),
+            CommandFailure::UnsupportedCapability
         );
         active.frame.cursors.publishable()?;
         {
@@ -1241,6 +1270,10 @@ impl CommandDatabase {
 
     pub(crate) fn settle<T>(&mut self, active: ActiveCommand, result: Result<T>) -> Result<T> {
         let result = result.and_then(|value| {
+            ensure!(
+                !facets::has_live_children(&active.frame),
+                CommandFailure::UnsupportedCapability
+            );
             active.frame.cursors.publishable()?;
             active.frame.cursors.clear()?;
             let connection = active.frame.connection()?;

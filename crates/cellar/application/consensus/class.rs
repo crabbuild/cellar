@@ -549,6 +549,7 @@ pub struct RaftClass {
     sandbox_catalog: bool,
     sandbox_execution: bool,
     sse: bool,
+    facet_factories: Arc<crate::application::facets::FactoryMap>,
 }
 
 impl RaftClass {
@@ -685,6 +686,7 @@ impl RaftClass {
             sandbox_catalog: false,
             sandbox_execution: false,
             sse: false,
+            facet_factories: Arc::default(),
             provider_supervision: None,
         };
         class.bind_command_manifest();
@@ -1371,6 +1373,36 @@ impl RaftClass {
         Ok(self)
     }
 
+    /// Admit a named facet factory under this parent's deployment schema.
+    /// Change the digest whenever the child database's contract changes.
+    pub fn facet_class(
+        mut self,
+        name: impl Into<String>,
+        digest: [u8; 32],
+        factory: impl Fn(
+                crate::application::Context,
+                &crate::application::CellIdentity,
+            ) -> anyhow::Result<Arc<dyn crate::application::Cell>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Self, RegistrationError> {
+        let name = name.into();
+        validate_name(&name)?;
+        if crate::deploy::is_reserved_class(&name) || digest == [0; 32] {
+            return Err(RegistrationError::Invalid("facet factory"));
+        }
+        if self.facet_factories.contains_key(&name) {
+            return Err(RegistrationError::Duplicate(name));
+        }
+        if self.facet_factories.len() == crate::storage::raft_facets::CHILDREN {
+            return Err(RegistrationError::Limit);
+        }
+        Arc::make_mut(&mut self.facet_factories).insert(name, (digest, Arc::new(factory)));
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
     pub(crate) fn binding_contract(&self, operation: &str) -> Option<OperationContract> {
         if (self.name == crate::deploy::SQL_CLASS
             && operation == crate::application::sql::operator::METHOD)
@@ -1621,6 +1653,7 @@ impl RaftClass {
             sandbox_catalog: self.sandbox_catalog,
             sandbox_execution: self.sandbox_execution,
             sse: self.sse,
+            facet_factories: self.facet_factories.clone(),
         }
     }
 
@@ -1748,7 +1781,9 @@ impl RaftClass {
                 "sandbox class cannot expose business RPC or queries",
             ));
         }
-        if self.uses_cell_factory() && self.cell_factory.is_none() {
+        if (self.uses_cell_factory() || !self.facet_factories.is_empty())
+            && self.cell_factory.is_none()
+        {
             return Err(RegistrationError::UnsupportedFactory(self.name.clone()));
         }
         Ok(())
@@ -1899,6 +1934,16 @@ impl RaftClass {
             }
         }
         let storage = transaction.storage()?;
+        if !self.facet_factories.is_empty() {
+            let admitted = storage
+                .resources()
+                .facet_factories
+                .get_or_init(|| self.facet_factories.clone());
+            anyhow::ensure!(
+                Arc::ptr_eq(admitted, &self.facet_factories),
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         storage
             .resources()
             .sandbox_catalog
@@ -2700,6 +2745,15 @@ impl RaftClass {
         if self.has_native_ingress() {
             hash.update(b"native-cell-ingress-1");
             hash.update(super::sql_ingress_identity::native_digest());
+        }
+        if !self.facet_factories.is_empty() {
+            hash.update(b"native-cell-facet-factories-1");
+            hash.update((self.facet_factories.len() as u16).to_be_bytes());
+            for (name, (digest, _)) in self.facet_factories.iter() {
+                hash.update((name.len() as u16).to_be_bytes());
+                hash.update(name.as_bytes());
+                hash.update(digest);
+            }
         }
         if let Some(initializer) = &self.initializer {
             hash.update(b"initializer-1");

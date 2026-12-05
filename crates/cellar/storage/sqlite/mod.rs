@@ -25,6 +25,7 @@ pub(crate) use command::commit_work as commit_raft_work;
 pub(crate) use command::confirm_checkpoint_work as confirm_raft_checkpoint_work;
 pub(crate) use command::confirm_read_work as confirm_raft_read_work;
 pub(crate) use command::dispatch_has_writer as raft_dispatch_has_writer;
+pub(crate) use command::facets as raft_facet_turn;
 pub(crate) use command::own_resource as own_raft_resource;
 pub(crate) use command::require_dispatch_storage as require_raft_dispatch_storage;
 pub(crate) use command::require_storage as require_raft_command_storage;
@@ -77,6 +78,7 @@ pub(crate) use console::{sql_console, sql_console_in_transaction, sql_console_mi
 // Each Raft image belongs to exactly one cell. Both private writes and
 // committed reads use this persisted row scope across placement and recovery.
 pub(crate) const RAFT_STORAGE_SCOPE: &str = "\0raft-command";
+pub(crate) const RAFT_FACET_STORAGE_SCOPE: &str = "\0raft-facet";
 
 /// The admitted invocation's effective minimum, including explicit requests.
 /// Metadata only: this grants no I/O or proof authority.
@@ -1115,6 +1117,9 @@ pub(crate) fn reset_native_resources(scope: &str) {
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    if scope == RAFT_FACET_STORAGE_SCOPE {
+        return raft_facet_turn::with(f);
+    }
     if scope == RAFT_STORAGE_SCOPE {
         if immutable::active() {
             return immutable::with(f);
@@ -1133,6 +1138,9 @@ pub(crate) fn raft_filesystem_lifetime() -> Option<std::sync::Weak<()>> {
 }
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
+    if scope == RAFT_FACET_STORAGE_SCOPE {
+        return raft_facet_turn::with_mut(f);
+    }
     if scope == RAFT_STORAGE_SCOPE {
         return command::with_mut(f);
     }
@@ -4128,7 +4136,7 @@ fn sqlite_failure(database: *mut rusqlite::ffi::sqlite3, operation: &str) -> any
 }
 
 pub fn sql_critical_error(scope: &str) -> Option<String> {
-    if scope == RAFT_STORAGE_SCOPE {
+    if matches!(scope, RAFT_STORAGE_SCOPE | RAFT_FACET_STORAGE_SCOPE) {
         return command::failure();
     }
     sql_critical_errors(|errors| errors.borrow().get(scope).cloned())
@@ -4277,7 +4285,7 @@ pub(crate) fn sync_list_close(cursor_id: u64) {
 /// A transaction whose rollback failed must not serve or publish another
 /// operation through a connection whose state is unknown.
 pub(crate) fn poison_transaction(scope: &str, error: String) {
-    if scope == RAFT_STORAGE_SCOPE {
+    if matches!(scope, RAFT_STORAGE_SCOPE | RAFT_FACET_STORAGE_SCOPE) {
         command::poison(error);
         return;
     }
@@ -4495,7 +4503,7 @@ fn actor_name(connection: &Connection, scope: &str) -> anyhow::Result<Option<Str
 /// ActorCache exposes this distinction internally; compatibility flags decide
 /// which form the public JS deleteAll() operation selects.
 pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<()> {
-    if scope == RAFT_STORAGE_SCOPE {
+    if matches!(scope, RAFT_STORAGE_SCOPE | RAFT_FACET_STORAGE_SCOPE) {
         return erase::raft_delete_all(scope, delete_alarm);
     }
     let result = with_application_storage_write(scope, |c| -> anyhow::Result<()> {
