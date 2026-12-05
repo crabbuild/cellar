@@ -7,7 +7,7 @@ import re
 import unittest
 from raft_metrics import (
     BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, SETTLEMENT_COUNTERS,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
 )
 
@@ -207,10 +207,10 @@ class ReclamationVocabulary(unittest.TestCase):
                 snapshot(raw)
         # Retained evidence ends at a complete earlier vocabulary; every partial
         # truncation of the two newest counter blocks still refuses.
-        oldest = COUNTERS.index('sql_worker_queue_waits')
-        retained = {oldest, COUNTERS.index('sql_read_admission_refusals')}
-        for kept in range(oldest + 1, len(COUNTERS)):
-            raw = observation()
+        oldest = RETAINED_COUNTERS.index('sql_worker_queue_waits')
+        retained = {oldest, RETAINED_COUNTERS.index('sql_read_admission_refusals')}
+        for kept in range(oldest + 1, len(RETAINED_COUNTERS)):
+            raw = observation(counters=RETAINED_COUNTERS)
             raw['counters'] = raw['counters'][:kept]
             with self.subTest(kept=kept):
                 if kept in retained:
@@ -218,6 +218,17 @@ class ReclamationVocabulary(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         snapshot(raw)
+
+        older = observation(counters=RETAINED_COUNTERS)
+        later = observation(stamp=2, counters=RETAINED_COUNTERS)
+        self.assertEqual(tuple(delta(older, later)['counters']), RETAINED_COUNTERS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(older, observation(stamp=2))
+        for name in ('sql_invocation_writer_parks', 'sql_invocation_writer_resumes'):
+            raw = observation()
+            raw['counters'] = [counter for counter in raw['counters'] if counter['name'] != name]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                snapshot(raw)
 
     def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
         for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),
