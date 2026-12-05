@@ -206,6 +206,26 @@ ledger binds the exact signed edit to the original history and revision
 after receipt replay and changed-input refusal. The compiled export audit
 has 84 additional exports still absent from the catalog.
 
+Three further managed extent-S3 clock runs at `9a9ecb2fa` used independent
+Docker voters, RustFS and the original deadlines. Two passed. In the third,
+the readback batch took 21,637 ms with 1,344 ms left before the first original
+expiry. Native HTTP and Axum waited about 3,070 ms for archive proof. The
+SDK callback spent 6,766 ms reaching source proof, 3,760 ms on target
+reservation, 4,986 ms reaching the source arm proof and 5,026 ms obtaining
+the child result. An independent host build overlapped the slow attempt.
+The trace locates latency at the durability waits and leaves its cause
+open. The earlier deadline failures remain relevant.
+
+At `390d7b625`, three managed extent-S3 capacity probes passed on
+independent Docker voters with RustFS. The same-group, forwarded source
+loss and forwarded target loss runs preserved the original interruption
+receipts and the full 128 KiB target. Each reused exactly one receipt slot
+and refused the next admission. The runner observed the selected SIGKILL
+and both survivor exits. The target-loss run recorded one startup restart
+before the cut. The five-second command and kill budget and the 60-second
+reconciliation budget stayed in force. Reservation-reply loss,
+business-reply loss and independent S3 WAL pressure remain open.
+
 ### Priorities after #276
 
 Main `9c3fa7a43` includes the public adapter follow-up (#275) and native
