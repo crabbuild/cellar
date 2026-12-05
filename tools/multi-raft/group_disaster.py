@@ -60,7 +60,8 @@ class Qualification:
         self.owner = LABEL + '=' + self.run_id
         self.launcher = Launcher(self.root, self.run_id)
         self.containers, self.targets = [], []
-        self.config = {'rooted': args.mode == 'extents', 'endpoint': 'http://rustfs:9000',
+        self.config = {'rooted': args.mode == 'extents', 'facets': args.facets, 'endpoint': 'http://rustfs:9000',
+            'facet_minimum_s3': args.facet_minimum == 's3',
             'bucket': 'cellar-cg-dr', 'prefix': self.prefix, 'access': secrets.token_hex(10),
             'secret': secrets.token_hex(32), 'token': secrets.token_hex(32),
             'peers': [[{'host': '127.0.0.1', 'disk': list(secrets.token_bytes(16)), 'process': list(secrets.token_bytes(16))} for _ in range(3)] for _ in range(2)],
@@ -71,6 +72,8 @@ class Qualification:
                 'Trusted sole-launcher Docker controller; production requires an equivalent fencing authority.',
                 'No external effects, managed recovery, sustained-load or recovery-time SLA qualification.']}
         self.ledger = {'commands': [], 'observations': {}}
+        if args.facets:
+            self.report['facets'] = {'namespace_minimum': args.facet_minimum}
 
     def docker(self, *args):
         return command(['docker', '--context', self.args.context, *args]).stdout.strip()
@@ -231,14 +234,15 @@ class Qualification:
             return value if code == 200 else None
         return self.until(attempt)
 
-    def command(self, cell, sequence, generation, *, retry=None, s3=True, input_value=None):
+    def command(self, cell, sequence, generation, *, retry=None, s3=True, input_value=None, minimum_s3=True):
         body = {'action': 'command', 'cell': cell, 'sequence': sequence, 'input': input_value or [1],
                 'retry_until_ms': retry or int(time.time()*1000)+300000, 's3': s3}
         row = {'generation': generation, 'request': body, 'acknowledged': None}
         self.ledger['commands'].append(row)
         self.save()
         response = self.ok(body, generation)
-        require(response['s3'] and response['minimum_s3'], 'stored S3 minimum was downgraded')
+        require(response['minimum_s3'] == minimum_s3 and response['s3'] == (s3 or minimum_s3),
+                'command proof or stored durability minimum differed')
         row['acknowledged'] = response
         self.save()
         return response
@@ -255,6 +259,15 @@ class Qualification:
             else:
                 values[cell] = self.ok(action, generation)
         return values
+
+    def verify_facets(self, reply, expected):
+        if self.args.facets:
+            rows = [
+                {'generation': generation, 'ledger': '|'.join(f'{n}:{marker}' for n in range(1, expected + 1))}
+                if expected else None
+                for generation, marker in [(1, 'balance'), (2, 'entries')]
+            ]
+            require(reply['facets'] == rows, 'child generation or database ledger differs from the parent cut')
 
     def counts(self):
         result = [self.call(node, {'action': 'status'}) for node in range(3)]
@@ -283,11 +296,26 @@ class Qualification:
         source = self.command('alpha', 2, 0)
         time.sleep(max(0, (expiry-int(time.time()*1000))/1000)+.05)
         self.command('alpha', 3, 0)
-        beta = self.command('beta', 1, 0)
+        beta = self.command('beta', 1, 0, s3=not self.args.facets,
+                            minimum_s3=not self.args.facets or self.args.facet_minimum == 's3')
         require(source['result']['value'] == 2 and beta['result']['value'] == 1, 'independent source counter oracle')
         self.ledger['observations'] = self.observations(0)
         require({k:v['value'] for k,v in self.ledger['observations'].items()} == {'alpha':3,'beta':1,'gamma':0}, 'source group state mismatch')
+        for cell, expected in [('alpha', 3), ('beta', 1), ('gamma', 0)]:
+            self.verify_facets(self.ledger['observations'][cell], expected)
         require(self.counts() == {'commands':4,'initializations':3}, 'source callbacks not exact')
+        if self.args.facets:
+            node = self.ready(0)
+            # Beta has one retained receipt. Alpha has already filled the
+            # original two-receipt source limit, which would bar the callback.
+            code, reply = self.call(node, {'action':'command','cell':'beta','sequence':2,
+                'input':[3], 'retry_until_ms':int(time.time()*1000)+300000,'s3':True})
+            require(code == 503 and 'facet rollback probe' in reply['error'], 'child mutation was not refused')
+            current = self.observations(0)
+            require(current['beta']['version'] == self.ledger['observations']['beta']['version']
+                    and current['beta']['value'] == 1, 'refused mutation changed the parent cut')
+            self.verify_facets(current['beta'], 1)
+            self.report['checks']['parent_and_child_rollback'] = True
         self.report['checks']['source_s3_ledger_verified'] = True
         self.save()
         plan = self.ok({'action': 'plan'}, 0)
@@ -364,8 +392,10 @@ class Qualification:
         restored = self.observations(1)
         require({k:v['value'] for k,v in restored.items()} == {'alpha':3,'beta':1,'gamma':0}, 'cold group state mismatch')
         require(all(v['version']==1 and v['incarnation']=='47'*16 for v in restored.values()), 'fresh cell histories not reset')
+        for cell, expected in [('alpha', 3), ('beta', 1), ('gamma', 0)]:
+            self.verify_facets(restored[cell], expected)
         for cell, sequence, original in [('alpha',2,source),('beta',1,beta)]:
-            reply = self.command(cell, sequence, 1, s3=False)
+            reply = self.command(cell, sequence, 1, s3=False, minimum_s3=original['minimum_s3'])
             require(reply['result'] == original['result'] and reply['version']==1, 'original receipt result was re-executed or retagged')
         node = self.ready(1)
         for sequence, input_value, expected in [(1,[1],'CommandExpired'),(2,[2],'CommandConflict')]:
@@ -388,7 +418,7 @@ class Qualification:
         self.ready(1)
         self.ok({'action':'archive'},1)
         for cell, sequence, original in [('alpha',2,source),('beta',1,beta)]:
-            restored_retry = self.command(cell,sequence,1,s3=False)
+            restored_retry = self.command(cell,sequence,1,s3=False,minimum_s3=original['minimum_s3'])
             # The original opaque result stays fixed. Its proof observes the
             # current cell image: alpha advanced once after genesis; beta did not.
             expected_version = 2 if cell == 'alpha' else 1
@@ -400,6 +430,9 @@ class Qualification:
         after = self.command('alpha',5,1)
         require(after['result']['value']==5 and after['version']==3, 'post-restart write failed')
         self.verify_replicas({'alpha':5,'beta':1,'gamma':0}, {'alpha':3,'beta':1,'gamma':1})
+        if self.args.facets:
+            self.report['checks'].update(child_archives_restored=True, child_ledgers_match_all_voters=True,
+                namespace_minimum_preserved=True)
         self.report['checks'].update(native_shared_group=True, all_source_disks_deleted=True, source_cut_restored=True,
             fresh_quorum_activation=True, exact_receipts_no_replay=True, s3_minimums=True, client_floors=True,
             old_tokens_refused=True, fresh_writes=True, retained_restart=True)
@@ -416,6 +449,7 @@ class Qualification:
                 code, reply = self.call(node, {'action':'query','cell':cell,'token':None,'stale':True})
                 require(code == 200 and reply['value']==expected and reply['version']==expected_versions[cell]
                         and reply['incarnation']=='47'*16, 'replica state/history/version mismatch')
+                self.verify_facets(reply, expected)
         self.report['checks']['all_three_replica_images_verified'] = True
 
     def redact(self, value):
@@ -445,6 +479,8 @@ def main():
     parser.add_argument('--image',required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--mode',choices=['materialized','extents'],required=True)
+    parser.add_argument('--facets', action='store_true', help='exercise atomic child databases')
+    parser.add_argument('--facet-minimum', choices=['quorum', 's3'], default='quorum')
     parser.add_argument('--port-base',type=int,default=19800)
     parser.add_argument('--subnet', type=qualification_subnet,
                         help='unused private IPv4 /24 for the owned Docker network')

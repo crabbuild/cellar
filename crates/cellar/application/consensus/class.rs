@@ -383,6 +383,16 @@ impl QueryContext<'_> {
         self.frame.storage()
     }
 
+    /// Read the named facet database from the same committed image selected
+    /// for this query. An absent facet returns `None`.
+    pub fn read_facet_database<T>(
+        &self,
+        path: &[&str],
+        callback: impl FnOnce(&super::FacetDatabase) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        crate::storage::raft_facets::read(self.frame.database().connection(), path, callback)
+    }
+
     /// Read only bytes present in this query's pinned committed generation.
     pub fn blob(&self, reference: super::RaftBlobReference) -> anyhow::Result<Vec<u8>> {
         crate::raft::effects::get_blob(
@@ -538,6 +548,7 @@ pub struct RaftClass {
     container_adapter: Option<Arc<crate::application::containers::backend::Binding>>,
     sandbox_catalog: bool,
     sandbox_execution: bool,
+    sse: bool,
 }
 
 impl RaftClass {
@@ -673,6 +684,7 @@ impl RaftClass {
             container_adapter: None,
             sandbox_catalog: false,
             sandbox_execution: false,
+            sse: false,
             provider_supervision: None,
         };
         class.bind_command_manifest();
@@ -1346,6 +1358,19 @@ impl RaftClass {
             .is_some_and(|command| matches!(command.handler, CommandHandler::NativeWebSocket))
     }
 
+    /// Allow long-lived SSE responses to be owned by the ingress process.
+    /// Enable `cell_websockets` first to register the shared session leases.
+    pub fn cell_sse(mut self) -> Result<Self, RegistrationError> {
+        if !self.has_websockets() || self.sse {
+            return Err(RegistrationError::Invalid(
+                "SSE requires one declaration after cell_websockets",
+            ));
+        }
+        self.sse = true;
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
     pub(crate) fn binding_contract(&self, operation: &str) -> Option<OperationContract> {
         if (self.name == crate::deploy::SQL_CLASS
             && operation == crate::application::sql::operator::METHOD)
@@ -1595,6 +1620,7 @@ impl RaftClass {
             container_adapter: self.container_adapter.clone(),
             sandbox_catalog: self.sandbox_catalog,
             sandbox_execution: self.sandbox_execution,
+            sse: self.sse,
         }
     }
 
@@ -1885,6 +1911,10 @@ impl RaftClass {
             .resources()
             .websockets
             .store(self.has_websockets(), std::sync::atomic::Ordering::Release);
+        storage
+            .resources()
+            .sse
+            .store(self.sse, std::sync::atomic::Ordering::Release);
         match &self.container_adapter {
             Some(binding) => {
                 let installed = storage
@@ -2745,6 +2775,9 @@ impl RaftClass {
         }
         if self.has_websockets() {
             hash.update(b"native-cell-shared-websocket-sessions-1");
+        }
+        if self.sse {
+            hash.update(b"native-cell-shared-sse-sessions-1");
         }
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");

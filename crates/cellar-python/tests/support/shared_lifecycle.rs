@@ -14,6 +14,47 @@ pub(super) async fn exercise(cluster: &Cluster) -> Result<()> {
         .context("parked Python callback exceeded the shared handler budget")?
 }
 
+pub(super) async fn handoff(cluster: &mut Cluster) -> Result<()> {
+    use cellar::sdk::{NodeOutcome, ShutdownMode};
+
+    let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
+    let leader = cluster.leader().await?;
+    let owner = &cluster.urls[leader];
+    let peer = &cluster.urls[(leader + 1) % cluster.urls.len()];
+    let held = client.post(format!("{owner}/lifecycle/hold")).send();
+    tokio::pin!(held);
+
+    tokio::select! {
+        biased;
+        original = &mut held => bail!("held callback completed before shutdown: {original:?}"),
+        ready = wait_for_checkpoint(&client, owner) => ready?,
+    }
+    let node = cluster.nodes.remove(leader);
+    let (stopped, original) = tokio::join!(node.shutdown(ShutdownMode::Handoff), &mut held);
+    let NodeOutcome::Stopped(report) = stopped? else {
+        bail!("handoff did not stop the node");
+    };
+    ensure!(
+        report.ingress_drained
+            && report.application_work_drained
+            && report.cells_drained
+            && !report.drain_timed_out
+            && !report.deadline_elapsed
+            && report.pending_application_events == 0,
+        "handoff left accepted work active: {report:?}"
+    );
+    match original {
+        Ok(reply) => ensure!(
+            reply.status().is_server_error(),
+            "held fetch returned {reply:?}"
+        ),
+        Err(error) => ensure!(error.is_request() && !error.is_timeout(), "{error:?}"),
+    };
+    let checkpoint = response(&client, Method::POST, peer, "/lifecycle/neighbor").await?;
+    ensure!(checkpoint == "held", "handoff lost the original checkpoint");
+    check_checkpoint(&client, peer).await
+}
+
 async fn parked_writer(cluster: &Cluster) -> Result<()> {
     let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
     let leader = cluster.leader().await?;
@@ -42,6 +83,16 @@ async fn parked_writer(cluster: &Cluster) -> Result<()> {
 }
 
 pub(super) async fn publish_neighbor(client: &Client, peer: &str) -> Result<()> {
+    wait_for_checkpoint(client, peer).await?;
+    let checkpoint = response(client, Method::POST, peer, "/lifecycle/neighbor").await?;
+    ensure!(
+        checkpoint == "held",
+        "neighbor saw wrong checkpoint: {checkpoint}"
+    );
+    Ok(())
+}
+
+async fn wait_for_checkpoint(client: &Client, peer: &str) -> Result<()> {
     loop {
         let ready = response(client, Method::GET, peer, "/lifecycle/ready").await?;
         if ready == true {
@@ -50,11 +101,6 @@ pub(super) async fn publish_neighbor(client: &Client, peer: &str) -> Result<()> 
         ensure!(ready == false, "invalid guest lifecycle readiness: {ready}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let checkpoint = response(client, Method::POST, peer, "/lifecycle/neighbor").await?;
-    ensure!(
-        checkpoint == "held",
-        "neighbor saw wrong checkpoint: {checkpoint}"
-    );
     Ok(())
 }
 

@@ -605,15 +605,22 @@ impl NativeCellFactory {
         } else {
             None
         };
-        let websockets = transaction
-            .storage()?
+        let storage = transaction.storage()?;
+        let websockets = storage
             .resources()
             .websockets
+            .load(std::sync::atomic::Ordering::Acquire);
+        let sse = storage
+            .resources()
+            .sse
             .load(std::sync::atomic::Ordering::Acquire);
         // An ingress upgrade names the process that will hold its transport,
         // so any leader can accept it.
         let upgrade = match &fetch {
-            Some((_, request, _)) if websockets && super::native_fetch::is_upgrade(request) => {
+            Some((_, request, _))
+                if (websockets && super::native_fetch::is_upgrade(request))
+                    || (sse && super::native_fetch::accepts_sse(request)) =>
+            {
                 super::native_fetch::ingress_nonce(input)
                     .zip(super::native_fetch::upgrade_descriptor(input))
                     .map(
@@ -621,6 +628,7 @@ impl NativeCellFactory {
                             nonce,
                             owner: descriptor.owner,
                             token: descriptor.token,
+                            sse: super::native_fetch::accepts_sse(request),
                         },
                     )
             }

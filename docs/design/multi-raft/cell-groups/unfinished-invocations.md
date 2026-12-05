@@ -723,8 +723,12 @@ Dropping the original response waiter cancels nothing the controller admitted
 attempt in flight still completes (`cell_bindings.rs:953-974`). The owner's
 commands use their own maintenance deadline (`turn.rs:514-552`).
 
-**Shutdown and restart.** Joined shutdown aborts frames and keeps their markers
-(`suspended_rpc.rs:165-202`). Restart registers each group's effect hint and
+**Shutdown and restart.** Handoff retires idle callbacks parked at proven
+checkpoints so an admitted caller can finish draining its event. A retired
+callback returns an uncertain outcome tied to the original command. Entered
+checkpoint and host I/O keep their normal completion paths. The joined SQL
+owner aborts any remaining frames and keeps their durable markers.
+Restart registers each group's effect hint and
 discovers them again, as case
 [18](primitive-acceptance-cases.md#18-primitives_cancellation_capacity_and_joined_shutdown)
 requires.

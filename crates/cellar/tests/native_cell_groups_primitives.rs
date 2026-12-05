@@ -960,6 +960,17 @@ async fn shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_group_sse_outlives_its_fetch_and_survives_a_leader_move() -> Result<()> {
+    websocket_sessions::qualify_sse(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_group_sse_outlives_its_fetch_and_survives_a_leader_move() -> Result<()> {
+    websocket_sessions::qualify_sse(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn axum_shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
     websocket_sessions::qualify(websocket_sessions::Ingress::Axum, false).await
 }

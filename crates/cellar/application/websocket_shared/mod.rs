@@ -58,6 +58,7 @@ pub(crate) struct Upgrade {
     pub nonce: [u8; 16],
     pub owner: Owner,
     pub token: [u8; 32],
+    pub sse: bool,
 }
 
 /// The executing invocation's session scope, installed by the shared-group
@@ -111,7 +112,7 @@ pub(crate) fn is_shared(context: &Context) -> bool {
     context.raft_storage.is_some()
 }
 
-fn scope(context: &Context) -> Result<Scope> {
+pub(super) fn scope(context: &Context) -> Result<Scope> {
     context.check_binding_turn()?;
     context
         .state
@@ -185,14 +186,29 @@ pub(crate) fn accept(
     tags: Vec<String>,
     attachment: Option<Vec<u8>>,
 ) -> Result<()> {
+    accept_session(context, id, tags, attachment, false)
+}
+
+pub(super) fn accept_sse(context: &Context, id: u64, tags: Vec<String>) -> Result<()> {
+    accept_session(context, id, tags, None, true)
+}
+
+fn accept_session(
+    context: &Context,
+    id: u64,
+    tags: Vec<String>,
+    attachment: Option<Vec<u8>>,
+    sse: bool,
+) -> Result<()> {
     let scope = scope(context)?;
-    let upgrade = scope.upgrade.ok_or_else(|| {
-        anyhow::anyhow!("shared-group WebSockets are accepted only by an upgrade fetch")
-    })?;
+    let upgrade = scope
+        .upgrade
+        .filter(|upgrade| upgrade.sse == sse)
+        .ok_or(CommandFailure::UnsupportedCapability)?;
     let mut staged = context.state.shared_websocket.staged.lock().unwrap();
     ensure!(
         staged.opened.is_none_or(|opened| opened == id),
-        "an upgrade fetch accepts at most one WebSocket"
+        "a shared fetch accepts at most one session"
     );
     if staged.opened == Some(id) {
         return Ok(());
@@ -201,7 +217,11 @@ pub(crate) fn accept(
         id,
         owner: upgrade.owner,
         token: upgrade.token,
-        protocol: String::new(),
+        protocol: if sse {
+            super::http::sse::PROTOCOL.into()
+        } else {
+            String::new()
+        },
         tags,
         attachment,
         opened_ms: crate::asyncrt::wall_ms(),
@@ -241,6 +261,10 @@ pub(crate) fn set_attachment(context: &Context, id: u64, attachment: &[u8]) -> R
 /// Record the subprotocol the upgrade response negotiated.
 pub(crate) fn set_protocol(context: &Context, id: u64, protocol: &str) -> Result<()> {
     scope(context)?;
+    ensure!(
+        protocol != super::http::sse::PROTOCOL,
+        CommandFailure::UnsupportedCapability
+    );
     ensure!(
         context.state.shared_websocket.staged.lock().unwrap().opened == Some(id),
         "only the opening upgrade negotiates a WebSocket protocol"
@@ -646,6 +670,10 @@ fn stage_dial(
     tags: Vec<String>,
 ) -> Result<crate::application::websocket::UpgradeResponse> {
     rows::validate_protocol(&protocol)?;
+    ensure!(
+        protocol != super::http::sse::PROTOCOL,
+        CommandFailure::UnsupportedCapability
+    );
     let route = scope.route.ok_or(CommandFailure::UnsupportedCapability)?;
     let id = new_id(context)?;
     let expires = crate::asyncrt::mono_ms().saturating_add(EXCHANGE_MS.saturating_mul(12));
@@ -726,7 +754,15 @@ pub(crate) async fn lease(context: &Context) -> Result<Option<u64>> {
         }
     }
     index(&scope);
-    rows::next_lost()
+    let Some(id) = rows::next_lost()? else {
+        return Ok(None);
+    };
+    if rows::load(id)?.is_some_and(|row| row.protocol == super::http::sse::PROTOCOL) {
+        remove(context, id)?;
+        release(context).await?;
+        return Ok(None);
+    }
+    Ok(Some(id))
 }
 
 fn next_probe_at(started_ms: i64, now: i64, interval: i64) -> i64 {

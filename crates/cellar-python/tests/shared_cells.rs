@@ -34,6 +34,7 @@ mod shared_lifecycle;
 
 const COUNTER: &str = "python_counter_moves_leader_and_retires_cancelled_context";
 const ADMISSION: &str = "python_counter_refuses_overload_and_reuses_shared_capacity";
+const HANDOFF: &str = "python_fetch_retires_parked_callback_on_handoff";
 
 fn qualify(case: &str) -> Result<()> {
     let source = Source::new(include_str!("shared_cells.py"), "shared_cells.py")
@@ -49,6 +50,7 @@ fn qualify(case: &str) -> Result<()> {
             },
         )?;
     let admission = case == ADMISSION;
+    let handoff = case == HANDOFF;
     let mut options = Options::default();
     if admission {
         options.max_invocations = shared_admission::MAX_INVOCATIONS;
@@ -60,6 +62,22 @@ fn qualify(case: &str) -> Result<()> {
                 .worker_threads(8)
                 .enable_all()
                 .build()?;
+            if handoff {
+                return runtime.block_on(async {
+                    let deployment = shared_counter::deployment(
+                        RaftImageStorage::Materialized,
+                        Durability::Quorum,
+                    );
+                    let mut cluster =
+                        shared_cluster::start_configured(application, deployment, &[], |node| {
+                            node.config.shutdown.no_progress_ms = 6_250;
+                            Ok(())
+                        })
+                        .await?;
+                    let result = shared_lifecycle::handoff(&mut cluster).await;
+                    result.and(cluster.close().await)
+                });
+            }
             if admission {
                 return runtime.block_on(async {
                     let deployment = shared_counter::deployment(
@@ -99,5 +117,8 @@ fn qualify(case: &str) -> Result<()> {
 fn main() -> Result<()> {
     // The admission scenario uses a smaller interpreter budget and needs
     // its own process. The default scenario still runs the full counter matrix.
-    shared_cases::run_named(&[(COUNTER, false), (ADMISSION, true)], qualify)
+    shared_cases::run_named(
+        &[(COUNTER, false), (ADMISSION, true), (HANDOFF, true)],
+        qualify,
+    )
 }

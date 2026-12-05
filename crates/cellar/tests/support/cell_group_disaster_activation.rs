@@ -11,7 +11,7 @@ pub(crate) use receipts::{
     all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
     sealed_split_restores_parent,
 };
-pub(crate) use receipts::{filesystem_disaster, registered_receipts};
+pub(crate) use receipts::{facets_disaster, filesystem_disaster, registered_receipts};
 
 struct FreshVoter {
     log: ReplicaLog,

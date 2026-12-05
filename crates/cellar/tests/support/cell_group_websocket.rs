@@ -105,6 +105,25 @@ impl Cell for SocketCell {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
             match invocation {
+                Invocation::Fetch(request) if request.url.ends_with("/sse/open") => {
+                    let (session, response) = context.open_sse(vec!["room".into()])?;
+                    session.send(&context, "welcome")?;
+                    self.storage.put_json("sse-opening", &json!(session.id()))?;
+                    Ok(Output::Http(response))
+                }
+                Invocation::Fetch(request) if request.url.ends_with("/sse/send") => {
+                    let id = self
+                        .storage
+                        .get_json("sse-opening")?
+                        .and_then(|id| id.as_u64())
+                        .context("opening receipt did not commit the stream id")?;
+                    ensure!(context.websockets(Some("room"))?.is_empty());
+                    ensure!(context.sse_sessions(Some("room"))?.len() == 1);
+                    let session = context.sse_session(id)?;
+                    session.send(&context, "after\nmove")?;
+                    session.close(&context)?;
+                    Ok(Output::Http(text_response(json!(true))))
+                }
                 Invocation::Fetch(request) if request.url.ends_with("/dial") => {
                     let socket = context
                         .connect_websocket(self.echo.clone(), vec!["echo.v1".into()])
@@ -752,11 +771,48 @@ pub(super) enum Ingress {
     Axum,
 }
 
+async fn event_stream(cluster: &ManagedCluster) -> Result<()> {
+    let members = [1, 2, 3];
+    let leader = self::leader(cluster, &members).await?;
+    let ingress = (leader + 1) % members.len();
+    let next = (leader + 2) % members.len();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()?;
+    let mut stream = client
+        .get(format!(
+            "http://{}/sse/open",
+            cluster.nodes[ingress].info().public_address
+        ))
+        .header("accept", "text/event-stream")
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(stream.headers()["content-type"] == "text/event-stream");
+    ensure!(!stream.headers().contains_key("content-length"));
+    let mut data = Vec::new();
+    while !data.ends_with(b"\n\n") {
+        data.extend_from_slice(&stream.chunk().await?.context("stream ended at opening")?);
+    }
+    ensure!(data == b"data: welcome\n\n");
+
+    transfer(cluster, &members, leader, next).await?;
+    ensure!(get(cluster, next, "/sse/send").await? == json!(true));
+    data.clear();
+    while let Some(chunk) = stream.chunk().await? {
+        data.extend_from_slice(&chunk);
+    }
+    ensure!(data == b"data: after\ndata: move\n\n");
+    Ok(())
+}
+
 async fn run(
     rooted: bool,
     minimum: Durability,
     ingress: Ingress,
     store: Arc<catalog_fault::Store>,
+    sse: bool,
 ) -> Result<()> {
     let track = Arc::new(Track::default());
     let echo = echo_server().await?;
@@ -780,6 +836,7 @@ async fn run(
                 "echoed": q.storage().get_json("echoed")?,
             }))?)
         })?;
+    let class = if sse { class.cell_sse()? } else { class };
     let cell_track = track.clone();
     let application = Arc::new(
         Registry::new(|context, invocation| {
@@ -851,7 +908,11 @@ async fn run(
     let work = domain
         .run(async {
             named_service::grant(&cluster).await?;
-            sessions(&mut cluster, &track).await
+            if sse {
+                event_stream(&cluster).await
+            } else {
+                sessions(&mut cluster, &track).await
+            }
         })
         .await
         .map_err(anyhow::Error::from)
@@ -878,6 +939,15 @@ async fn run(
 /// All four image-mode and durability-minimum configurations through one
 /// ingress, against the in-memory store or an isolated real RustFS.
 pub(super) async fn qualify(ingress: Ingress, real_rustfs: bool) -> Result<()> {
+    qualify_protocol(ingress, real_rustfs, false).await
+}
+
+pub(super) async fn qualify_sse(real_rustfs: bool) -> Result<()> {
+    qualify_protocol(Ingress::Native, real_rustfs, true).await
+}
+
+async fn qualify_protocol(ingress: Ingress, real_rustfs: bool, sse: bool) -> Result<()> {
+    let protocol = if sse { "SSE" } else { "WebSocket" };
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for minimum in [Durability::Quorum, Durability::S3] {
@@ -893,13 +963,13 @@ pub(super) async fn qualify(ingress: Ingress, real_rustfs: bool) -> Result<()> {
             } else {
                 Arc::new(catalog_fault::Store::default())
             };
-            match Box::pin(run(rooted, minimum, ingress, store)).await {
+            match Box::pin(run(rooted, minimum, ingress, store, sse)).await {
                 Ok(()) => eprintln!(
-                    "shared WebSocket {ingress:?} extents={rooted} minimum={minimum:?}: PASS"
+                    "shared {protocol} {ingress:?} extents={rooted} minimum={minimum:?}: PASS"
                 ),
                 Err(error) => {
                     eprintln!(
-                        "shared WebSocket {ingress:?} extents={rooted} minimum={minimum:?}: FAILED: {error:?}"
+                        "shared {protocol} {ingress:?} extents={rooted} minimum={minimum:?}: FAILED: {error:?}"
                     );
                     failures.push(error);
                 }
@@ -910,7 +980,7 @@ pub(super) async fn qualify(ingress: Ingress, real_rustfs: bool) -> Result<()> {
     match failures.into_iter().next() {
         None => Ok(()),
         Some(error) => Err(error.context(format!(
-            "{count} of four shared WebSocket configurations failed"
+            "{count} of four shared {protocol} configurations failed"
         ))),
     }
 }

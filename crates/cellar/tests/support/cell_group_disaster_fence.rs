@@ -11,7 +11,7 @@ mod activation;
 mod seed;
 pub(crate) use activation::{
     activate_quorum, all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
-    filesystem_disaster, registered_receipts, sealed_split_activation,
+    facets_disaster, filesystem_disaster, registered_receipts, sealed_split_activation,
     sealed_split_restores_parent,
 };
 pub(super) use seed::seed_engine;
@@ -237,7 +237,7 @@ impl Scenario {
             .await?;
         let hold = coverage.hold().clone();
         drop(coverage);
-        if let Some(workload) = workload.filter(|workload| workload.has_filesystem()) {
+        if let Some(workload) = workload.filter(|workload| workload.overwrites_archived_cut()) {
             let (overwritten, overwrite_index) =
                 Box::pin(workload.overwrite_after_archive(&mut cluster)).await?;
             anyhow::ensure!(

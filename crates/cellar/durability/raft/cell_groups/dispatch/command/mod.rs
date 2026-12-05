@@ -554,11 +554,13 @@ impl CellCommandInvocation {
     fn error(&self, cause: CellDispatchError) -> CellCommandError {
         let interrupted = matches!(cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
             if *command == self.request.id);
-        let application_overloaded =
-            matches!(cause.refusal(), Some(CommandFailure::ApplicationOverloaded));
+        let requires_recovery = matches!(
+            cause.refusal(),
+            Some(CommandFailure::ApplicationOverloaded | CommandFailure::InvocationRetired)
+        );
         CellCommandError {
             command: self.request.id,
-            ambiguous: application_overloaded || (self.ambiguous && !interrupted),
+            ambiguous: requires_recovery || (self.ambiguous && !interrupted),
             cause: Box::new(cause),
         }
     }

@@ -1235,6 +1235,13 @@ complete build-input manifest; the runner refuses a source mismatch. This uses
 the unoptimized, debug-info-free Cargo development profile for correctness
 qualification. It establishes no throughput or recovery-time claim.
 
+For the shared facet database drill, run each image mode twice, with
+`--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
+fresh output directory for each run. The drill checks parent and nested child
+rollback together, compares child generations and SQL ledgers after the
+original disks are erased, and checks the ledgers again on all three fresh
+voters after retained restart. It uses the existing operation deadlines.
+
 The controller owns the complete disposable deployment and is its sole launcher.
 It persists permanent component generation revocation under a launch/restart
 lock **before** checking inventory completeness. Failed fencing leaves admission

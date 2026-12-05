@@ -104,6 +104,22 @@ impl CommandTransaction<'_> {
         super::as_user_sql(|| connection.query_row(sql, params, read)).map_err(Into::into)
     }
 
+    /// Create or edit a facet's separate SQLite database. A successful edit
+    /// joins this command's parent image and has the same durability as its
+    /// receipt. A nested path requires its parent facet to exist first.
+    pub fn with_facet_database<T>(
+        &self,
+        path: &[&str],
+        callback: impl FnOnce(&super::FacetDatabase) -> Result<T>,
+    ) -> Result<T> {
+        super::raft_facets::edit(&*self.framework()?, path, callback)
+    }
+
+    /// Delete this facet and its descendants in the parent transaction.
+    pub fn delete_facet_subtree(&self, path: &[&str]) -> Result<usize> {
+        super::raft_facets::delete(&*self.framework()?, path)
+    }
+
     /// Open an ordinary Storage view within this private transaction. Its
     /// synchronous operations share the command's commit and durability.
     pub fn storage(&self) -> Result<Storage> {
@@ -1075,30 +1091,7 @@ impl CommandDatabase {
             "command image limit is smaller than one page"
         );
         connection.pragma_update(None, "max_page_count", max_image_bytes / page_size)?;
-        if let Some(limits) = crate::application::limits::current().sql.connection {
-            // SAFETY: this live connection is exclusively owned and no statements
-            // or transaction have been exposed. Limits do not mutate the image.
-            unsafe {
-                for (category, limit) in super::sqlite_limit_categories(limits) {
-                    ffi::sqlite3_limit(connection.handle(), category, limit);
-                }
-            }
-        }
-        // SAFETY: the same exclusive, unused connection receives strict local
-        // policies before any callback. No application can lower them through SQL.
-        unsafe {
-            ffi::sqlite3_limit(connection.handle(), ffi::SQLITE_LIMIT_ATTACHED, 0);
-            ffi::sqlite3_limit(connection.handle(), ffi::SQLITE_LIMIT_WORKER_THREADS, 0);
-            ensure!(
-                ffi::sqlite3_db_config(
-                    connection.handle(),
-                    ffi::SQLITE_DBCONFIG_DEFENSIVE,
-                    1,
-                    std::ptr::null_mut::<i32>()
-                ) == ffi::SQLITE_OK,
-                "cannot enable defensive command SQLite"
-            );
-        }
+        limit_command_connection(&connection, None)?;
         super::filesystem::validate_raft_existing(&connection)?;
         super::outbox::validate_raft_existing(&connection)?;
         super::event_schema::stream_state(&connection)?;
@@ -1300,7 +1293,39 @@ impl CommandDatabase {
     }
 }
 
-fn authorize_command(context: AuthContext<'_>) -> Authorization {
+pub(super) fn limit_command_connection(
+    connection: &Connection,
+    max_value_bytes: Option<i32>,
+) -> Result<()> {
+    // SAFETY: these policies are applied to an exclusively owned connection
+    // before exposing it to application code.
+    unsafe {
+        let handle = connection.handle();
+        if let Some(limits) = crate::application::limits::current().sql.connection {
+            for (category, limit) in super::sqlite_limit_categories(limits) {
+                ffi::sqlite3_limit(handle, category, limit);
+            }
+        }
+        if let Some(limit) = max_value_bytes {
+            let current = ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_LENGTH, -1);
+            ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_LENGTH, current.min(limit));
+        }
+        ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_ATTACHED, 0);
+        ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_WORKER_THREADS, 0);
+        ensure!(
+            ffi::sqlite3_db_config(
+                handle,
+                ffi::SQLITE_DBCONFIG_DEFENSIVE,
+                1,
+                std::ptr::null_mut::<i32>()
+            ) == ffi::SQLITE_OK,
+            "cannot enable defensive command SQLite"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn authorize_command(context: AuthContext<'_>) -> Authorization {
     if super::authorize_sql(context) != Authorization::Allow {
         return Authorization::Deny;
     }

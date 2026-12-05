@@ -21,6 +21,10 @@ pub(super) struct Peer {
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub rooted: bool,
+    #[serde(default)]
+    pub facets: bool,
+    #[serde(default)]
+    pub facet_minimum_s3: bool,
     pub endpoint: String,
     pub bucket: String,
     pub prefix: String,
@@ -120,7 +124,7 @@ impl Config {
     ) -> Result<RangeDirectory> {
         let catalog = Catalog::new(self.store()?, Default::default())?;
         let namespace = domain
-            .run(catalog.existing_namespace(namespace(schema)?))
+            .run(catalog.existing_namespace(self.namespace(schema)?))
             .await??;
         Ok(RangeDirectory::new(namespace, Default::default())?)
     }
@@ -155,13 +159,19 @@ impl Config {
     }
 }
 
-pub(super) fn namespace(schema: [u8; 32]) -> Result<NamespaceConfig> {
-    Ok(NamespaceConfig::new(
-        ClusterId::new([1; 16])?,
-        NamespaceId::new([2; 16])?,
-        NamespaceMode::Raft,
-        schema,
-    ))
+impl Config {
+    pub(super) fn namespace(&self, schema: [u8; 32]) -> Result<NamespaceConfig> {
+        let mut namespace = NamespaceConfig::new(
+            ClusterId::new([1; 16])?,
+            NamespaceId::new([2; 16])?,
+            NamespaceMode::Raft,
+            schema,
+        );
+        if self.facet_minimum_s3 {
+            namespace.minimum_durability = Durability::S3;
+        }
+        Ok(namespace)
+    }
 }
 
 pub(super) fn history(generation: usize) -> Result<GroupHistory> {

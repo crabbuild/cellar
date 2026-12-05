@@ -487,6 +487,13 @@ impl WeakCellGroupSqlPool {
 }
 
 impl CellGroupSqlPool {
+    pub(crate) fn retire_parked_for_handoff(&self) {
+        self.inner.retire_parked.store(true, Ordering::Release);
+        for worker in &self.inner.workers {
+            worker.sender.wake.wake();
+        }
+    }
+
     pub(crate) fn retain_binding_bytes(
         &self,
         group: GroupHistory,
@@ -509,6 +516,7 @@ struct Handle {
     apply_cache: Arc<apply_cache::ApplyCache>,
     activations: Arc<RpcCache>,
     closing: Arc<AtomicBool>,
+    retire_parked: Arc<AtomicBool>,
     stop: Arc<Notify>,
     terminal: Arc<Terminal>,
     performance: Arc<crate::raft::performance::Registry>,
@@ -572,6 +580,7 @@ impl CellGroupSqlPool {
         let resources = pool.resource_observer();
         let activations = pool.activations.clone();
         let closing = pool.stopped.clone();
+        let retire_parked = pool.retire_parked.clone();
         let stop = Arc::new(Notify::new());
         let terminal = Arc::new(Terminal::new());
         let inner = Arc::new(Handle {
@@ -597,6 +606,7 @@ impl CellGroupSqlPool {
             apply_cache: Arc::new(apply_cache::ApplyCache::default()),
             activations,
             closing: closing.clone(),
+            retire_parked,
             stop: stop.clone(),
             terminal: terminal.clone(),
             performance: log.performance(),

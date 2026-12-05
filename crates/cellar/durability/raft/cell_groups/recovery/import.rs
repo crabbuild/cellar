@@ -212,6 +212,9 @@ impl CellGroupRecoveryPool {
                                 let pin = copy_image(
                                     images, pin, &mut leaf, &scratch, &directory, &check,
                                 )?;
+                                images
+                                    .verify_facet_images(&pin)
+                                    .map_err(CellGroupArchiveError::Replay)?;
                                 leaf.enrollment = EnrollmentRecord::new(
                                     leaf.version.history.clone(),
                                     operation,

@@ -1051,6 +1051,7 @@ impl Context {
         if super::websocket_shared::is_shared(self) {
             return Ok(super::websocket_shared::list(self, tag)?
                 .into_iter()
+                .filter(|row| row.protocol != super::http::sse::PROTOCOL)
                 .map(|row| WebSocket::restored_shared(self, row))
                 .collect());
         }
@@ -1070,6 +1071,7 @@ impl Context {
     pub fn websocket(&self, id: u64) -> Result<WebSocket> {
         if super::websocket_shared::is_shared(self) {
             return super::websocket_shared::load(self, id)?
+                .filter(|row| row.protocol != super::http::sse::PROTOCOL)
                 .map(|row| WebSocket::restored_shared(self, row))
                 .ok_or_else(|| anyhow!("socket is not registered"));
         }
