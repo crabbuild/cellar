@@ -994,9 +994,9 @@ manifest has SHA-256
    after a retained restart. The managed SQL and KV `leader` driver uses the
    exact case 14 command. It aligns both leaders on the slot to kill, loses
    each public path's successful reply, verifies the original effects and
-   observes read and write refusal with one voter. The Docker path disconnects
-   the second voter, and the development path kills it. Both paths wait for
-   catch-up before admitting the standby through the public fleet APIs. The
+   observes read and write refusal with one voter. Both platforms kill the
+   second voter, restart it on its retained disk and wait for catch-up before
+   admitting the standby through the public fleet APIs. The
    joined voter proves both memberships before and after its retained restart.
    The original SQL writes and KV puts reconcile through that voter, and SQL
    resumes the original session bookmark. Constrained Docker runs, unmanaged

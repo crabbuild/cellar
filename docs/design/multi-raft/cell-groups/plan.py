@@ -13,10 +13,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from urllib.parse import unquote, urlsplit
 
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parents[3]
+HOST_MANIFEST = "crates/cellar/Cargo.toml"
 STATUSES = {"TODO", "IN_PROGRESS", "BLOCKED", "DONE"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -166,13 +168,21 @@ def cargo(toolchain, *args):
     return ["cargo", f"+{toolchain}", *args]
 
 
-def task_commands(task, toolchain):
-    test = cargo(toolchain, "test", "-p", "cellar", "--test", task["test_target"], "--locked", "--")
-    commands = [cargo(toolchain, "check", "-p", "cellar", "-p", "cellar-logic", "--all-targets", "--locked"),
+def read_host_package(content):
+    return tomllib.loads(content.decode())["package"]["name"]
+
+
+def test_command(task, toolchain, host_package):
+    return cargo(toolchain, "test", "-p", host_package, "--test", task["test_target"], "--locked", "--")
+
+
+def task_commands(task, toolchain, host_package):
+    test = test_command(task, toolchain, host_package)
+    commands = [cargo(toolchain, "check", "-p", host_package, "-p", "cellar-logic", "--all-targets", "--locked"),
                 test + ["--list"]]
     commands.extend(test + [case["name"], "--exact", "--test-threads=1"] for case in task["test_cases"])
     commands.extend([cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
-                     cargo(toolchain, "clippy", "-p", "cellar", "-p", "cellar-logic", "--all-targets",
+                     cargo(toolchain, "clippy", "-p", host_package, "-p", "cellar-logic", "--all-targets",
                            "--locked", "--", "-D", "warnings")])
     if task["id"] == "CG-01":
         commands.append(cargo(toolchain, "test", "-p", "cellar-logic", "--lib", "--locked"))
@@ -197,9 +207,9 @@ def release_commands(toolchain):
             ["python3", "-m", "unittest", "discover", "-s", "tools/perf", "-p", "test_*.py"]]
 
 
-def commands_for(task, manifest):
+def commands_for(task, manifest, host_package):
     tasks = manifest["tasks"] if task["id"] == "CG-16" else [task]
-    commands = [command for item in tasks for command in task_commands(item, manifest["toolchain"])]
+    commands = [command for item in tasks for command in task_commands(item, manifest["toolchain"], host_package)]
     if task["id"] == "CG-16":
         commands.extend(release_commands(manifest["toolchain"]))
     return [list(command) for command in dict.fromkeys(tuple(command) for command in commands)]
@@ -447,10 +457,12 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
         require(key not in outputs, "Duplicate command evidence")
         path = artifact(root, {"path": run.get("output"), "sha256": run.get("sha256")})
         outputs[key] = path
-    expected = commands_for(task, manifest)
+    # Historical evidence uses the package selector from its source revision.
+    host_package = read_host_package(git_bytes(root, revision, HOST_MANIFEST))
+    expected = commands_for(task, manifest, host_package)
     require(all(tuple(command) in outputs for command in expected), "Missing required command evidence")
     for item in cohort:
-        prefix = cargo(manifest["toolchain"], "test", "-p", "cellar", "--test", item["test_target"], "--locked", "--")
+        prefix = test_command(item, manifest["toolchain"], host_package)
         inventory = outputs[tuple(prefix + ["--list"])].read_text()
         for case in item["test_cases"]:
             name = case["name"]
@@ -540,6 +552,7 @@ def index_text(manifest):
 
 
 def brief(task, manifest, baseline, root):
+    host_package = read_host_package((root / HOST_MANIFEST).read_bytes())
     lines = [f'# {task["id"]}: {task["title"]}', "", f'Planned at `{manifest["planned_at"]}`; reviewed source `{baseline["source_revision"]}`.',
              f'Status {task["status"]}; priority {task["priority"]}; effort {task["effort"]}; risk {task["risk"]}.',
              f'Dependencies: {", ".join(task["depends_on"]) or "none"}.', "",
@@ -567,7 +580,7 @@ def brief(task, manifest, baseline, root):
     lines.extend(["", "## Steps and verification", ""])
     target = root / f'crates/cellar/tests/{task["test_target"]}.rs'
     lines.append("Test target: " + ("present; inspect its real assertions." if target.is_file() else "PLANNED OUTPUT, currently absent. Create it; absence is not a pass."))
-    prefix = cargo(manifest["toolchain"], "test", "-p", "cellar", "--test", task["test_target"], "--locked", "--")
+    prefix = test_command(task, manifest["toolchain"], host_package)
     for n, step in enumerate(task["steps"], 1):
         lines.extend(["", f'### Step {n}', "", step["action"], "", "After implementation, verify these exact cases (each must select and pass one test):", "", "```sh"])
         lines.extend(shlex.join(prefix + [name, "--exact", "--test-threads=1"]) for name in step["tests"])
@@ -576,7 +589,7 @@ def brief(task, manifest, baseline, root):
     for case in task["test_cases"]:
         lines.append(f'- `{case["name"]}` ({", ".join(case["invariants"])}): {case["oracle"]}')
     lines.extend(["", "## Complete command/evidence gate", "", "First check inventory contains every named case; no zero-test success is accepted.", "", "```sh"])
-    lines.extend(shlex.join(command) for command in commands_for(task, manifest))
+    lines.extend(shlex.join(command) for command in commands_for(task, manifest, host_package))
     lines.extend(["```", "", "Every command must exit 0 with retained hashed output at the exact source revision.",
                   "Record environment, limitations, executable/source hashes and required deployment profiles",
                   "using qualification.md. Set DONE only after evidence validation and dependency completion.",
@@ -675,6 +688,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (PlanError, OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+    except (PlanError, OSError, KeyError, TypeError, json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)

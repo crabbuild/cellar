@@ -406,7 +406,7 @@ fn follower_completion_preserves_a_newer_due_publication() -> anyhow::Result<()>
         group: follower,
         hint_position: previous,
         cell: None,
-        invocation_first: false,
+        recovery_preference: RecoveryScanPreference::PreviousOperation,
         interval: 100,
         result: Err(Error::Runtime(RuntimeError::NotLeader)),
     };

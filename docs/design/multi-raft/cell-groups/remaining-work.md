@@ -138,6 +138,59 @@ still require the declared symbols, faults and deployment cells through their
 normal public APIs. The inventory is partial, several scenarios lack runnable
 drivers, and no complete coverage report is accepted.
 
+### Current-main audit at `5d96ef324`
+
+CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
+target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
+first six exercise scoped guest, Queue, SQL or KV paths. Case 31's
+manifest and refusal test passed on Linux. The other 25 still need named
+drivers that exercise their full oracles. The partial catalog lists 38
+entries, 2,473 classified symbols, 2,797 unclassified symbols and 6,560
+required coverage cells across 3,200 planned executions.
+
+The native macOS export audit resolves the `cellar-egress` re-exports and
+finds 85 required symbols missing from the catalog's classification. These
+include 67 container and egress exports, 12 verification and archive
+exports, five unmanaged replacement methods and the KV edit identity.
+
+The strict [TLA+ audit](qualification.md#bounded-tla-model-checking)
+completed 11 model configurations and reproduced four open obligations.
+They cover progress after a late archive update, freshness at recovery
+publication, settlement of an abandoned invocation and collection across
+a protected prefix. Resolve each obligation against the current runtime
+and retain the corresponding fault evidence. The continued archive scan
+from #312 already spans bounded turns in one live inventory. The
+cursor-enabled model passes its bounded check. The owning restart and
+real-store collection path still needs qualification.
+
+The task gate also requires CG-13 and retained evidence for completed
+dependencies. Plan validation still stops at the missing CG-01 record.
+Keep real Docker and RustFS runs source-pinned and admit case evidence
+only after the full public-path, fault and deployment requirements pass.
+
+The first [Docker and RustFS pilot](primitive-runner.md#docker-platform)
+verified 13 coverage cells across five passing executions. SQL retry
+passed at managed materialized Quorum and managed extent S3. Managed SQL
+voter replacement and Queue retry passed at materialized Quorum. Signed KV
+edit retry passed at extent S3. The managed extent-S3 KV clock execution
+failed its rewind assertion. It began the readbacks 1,663 ms before the
+original expiry and completed the observation 1,722 ms after that expiry.
+Two traced reruns failed at the initial native TTL put and at the later
+rearm assertion, respectively. The second reached the rearm after the
+before-expiry readbacks. The rearm fixture now bounds relative expiration
+using the committed expiry cutoff and the receiver's wall samples, as the
+KV implementation does. A Docker rerun at fixture-only `d84ba60c3` used the
+same voter and CLI binaries. Its extent-S3 readback batch still took 3,673 ms
+with 968 ms left before the original expiry. Two voter-side resource reads
+completed in 18 and 19 ms. The full readback batch missed the rewind window
+before reaching the rearm assertion. The managed extent-Quorum control on
+the same fixture snapshot passed the SDK, native HTTP and Axum cells,
+including the rearm and newer-generation readbacks. A second extent-S3
+rerun traced the exact SDK absent readback. The batch took 4,427 ms with
+951 ms left before expiry. The SDK command took 4,417 ms, including 3,543 ms
+in its callback. The next trace needs to account for the binding call inside
+that callback and the remainder of the command's receipt path.
+
 ### Priorities after #276
 
 Main `9c3fa7a43` includes the public adapter follow-up (#275) and native
@@ -381,9 +434,9 @@ group apply. The priorities supported by that evidence are:
    refusal before enqueue. A sealed cell RPC is
    [definite only when no root checkpoint](progress.md#sealed-cell-rpc-refusals-after-a-checkpoint-stay-ambiguous--2026-11-29)
    of its invocation committed first.
-6. **Complete formal acceptance.** Of CG-17's 32 cases, only case 31 has an
-   [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29);
-   it passes against the still partial inventory.
+6. **Complete formal acceptance.** At this checkpoint, case 31 had the
+   first [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29)
+   and passed against the partial inventory.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
    queries now follow a route superseded by a split, merge or move.

@@ -134,7 +134,7 @@ RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hi
 EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
 # Audited roots and the workspace crates whose items they re-export.
 EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
-                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx"}
+                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx", "cellar_egress": "cellar-egress"}
 EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
 TYPE_KINDS = {"struct", "enum", "union", "trait"}
 NAMESPACES = {**dict.fromkeys(("module", "extern_crate", "struct", "enum", "union", "trait", "trait_alias",

@@ -1329,7 +1329,8 @@ class ExportAuditTests(unittest.TestCase):
         "codecs": ["cellar::sdk::primitives", "cellar::sdk::primitives::web", "cellar::sdk::web",
                    "cellar::sdk::web::Request", "cellar::sdk::web::Request::new", "cellar::sdk::web::Request::url"],
         "container": ["cellar_container::ControllerProvider", "cellar_container::ControllerProvider::new",
-                      "cellar_container::controller", "cellar_container::controller::Reply"],
+                      "cellar_container::controller", "cellar_container::controller::Reply",
+                      "cellar_container::Rules", "cellar_container::Rules::new"],
     }
 
     def setUp(self):
@@ -1358,11 +1359,16 @@ class ExportAuditTests(unittest.TestCase):
         self.container.use(self.container.root, "controller::Reply", "Reply", reply, visibility="crate")
         self.provider = provider
         self.logic, self.ltx = Rustdoc("cellar_logic"), Rustdoc("cellar_ltx")
+        self.egress = Rustdoc("cellar_egress")
+        rules = self.egress.struct(self.egress.root, "Rules", methods=("new",))
+        self.container.use(self.container.root, "cellar_egress::Rules", "Rules",
+                           self.container.foreign(self.egress, rules))
         self.inventory = {"entries": [{"id": key, "symbols": list(symbols)} for key, symbols in self.SYMBOLS.items()],
                           "unclassified": []}
 
     def docs(self):
-        return {doc.crate: doc.json() for doc in (self.cellar, self.container, self.native, self.logic, self.ltx)}
+        return {doc.crate: doc.json()
+                for doc in (self.cellar, self.container, self.native, self.logic, self.ltx, self.egress)}
 
     def audit(self, inventory=None, modes=None):
         docs = self.docs()
@@ -1508,10 +1514,10 @@ class ExportAuditTests(unittest.TestCase):
         macos = Rustdoc("cellar_ltx", "aarch64-apple-darwin").json()
         with self.assertRaisesRegex(coverage.CoverageError, "Mixed rustdoc targets"):
             coverage.audit_exports(self.inventory, lambda mode: {**data, "cellar_ltx": macos})
-        egress = Rustdoc("cellar_egress")
-        self.cellar.use(self.sdk, "cellar_egress::Helper", "Helper",
-                        self.cellar.foreign(egress, egress.function(egress.root, "Helper")))
-        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_egress"):
+        other = Rustdoc("cellar_other")
+        self.cellar.use(self.sdk, "cellar_other::Helper", "Helper",
+                        self.cellar.foreign(other, other.function(other.root, "Helper")))
+        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_other"):
             self.audit()
 
     def test_generation_exposes_unstable_options_only_to_rustdoc(self):
