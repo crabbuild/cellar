@@ -214,7 +214,11 @@ SDK callback spent 6,766 ms reaching source proof, 3,760 ms on target
 reservation, 4,986 ms reaching the source arm proof and 5,026 ms obtaining
 the child result. An independent host build overlapped the slow attempt.
 The trace locates latency at the durability waits and leaves its cause
-open. The earlier deadline failures remain relevant.
+open. A fourth run on the same image, without the host build and with
+archive tracing enabled, passed all three paths. Its readback took 1,378 ms
+with 1,770 ms remaining, and the SDK source and target ran on the same
+voter. The four-run report retains the failed attempt alongside the three
+passes. The earlier deadline failures remain relevant.
 
 At `390d7b625`, three managed extent-S3 capacity probes passed on
 independent Docker voters with RustFS. The same-group, forwarded source
@@ -225,6 +229,24 @@ and both survivor exits. The target-loss run recorded one startup restart
 before the cut. The five-second command and kill budget and the 60-second
 reconciliation budget stayed in force. Reservation-reply loss,
 business-reply loss and independent S3 WAL pressure remain open.
+
+The managed disaster fixture now acquires archive holds inside its owning
+execution domain. Both seal catch-up regressions passed locally with the
+original timeout. Initial Linux Docker and RustFS diagnostics stopped at
+unobserved recovery confirmation cuts. Those test images omitted the Python
+fence controller and the cold recovery operator. With those dependencies
+restored, both cuts reached the cold operator, which rejected the lab's
+initial namespace prefix. The corrected lab uses a fresh `cell-groups/`
+prefix that satisfies the operator's isolation check. On `39f09f62c`,
+`rustfs_transition_disaster_selects_complete_closure` passed for unpublished
+parents and published child S3 tails in both image modes with the original
+deadlines. The run retained the cold operator's independent fence, replay,
+and refusal checks. An isolated published-child run returned `Unavailable`
+at source capture on materialized images. A fresh repeat of
+`rustfs_disaster_retry_and_old_token_refusal` passed in both image modes,
+including retries with the original command IDs and refusal of old tokens.
+This fixture runs its Raft hosts in one test process. The late-archive
+freshness and progress obligations remain open.
 
 ### Priorities after #276
 
@@ -244,7 +266,7 @@ exports still need classification.
 
 | Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
-| P0. Settle the exact child at capacity | Independent RustFS voters survived separate source and target leader kills with a full 128 KiB target, separate group leaders, and exhausted receipt and client quotas. Both materialized Quorum cuts returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. Hosted controls cover S3 at both ends and routed WAL pressure. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Repeat independent full-capacity and WAL cuts at S3. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
+| P0. Settle the exact child at capacity | Independent Docker voters with RustFS passed separate source and target leader kills with a full 128 KiB target and exhausted receipt and client quotas at materialized Quorum and extent S3. The extent-S3 same-group cut also passed. All returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Run the independent S3 WAL-pressure cut. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
 | P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback. Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
 | P0. Qualify provider, network and language owners | Supervised Destroy passed at materialized Quorum and extent S3. Engine runs also proved materialized Quorum provider restart, invocation relays and outbound interception after owner loss. Independent Docker and RustFS voters passed exact SQL reply loss on Node and V8 and both named Fetch reply-loss cuts on Node. All three runtimes passed hosted dependent typed RPC replay and parked context revocation. | Verify the lease callback and physical relay exit together on both Engine profiles. Review volume recovery fencing and validate capture and restore. Rerun the corrected CPython SQL, named Fetch and alarms. Close the compound S3 write deadline, prove forwarded delivery and held S3 recovery with independent guest voters, and run the 1,184 planned language cells for formal qualification. |
 | P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
