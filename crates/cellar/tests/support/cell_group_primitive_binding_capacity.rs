@@ -168,22 +168,27 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
         return Ok(());
     };
     let plan = execution.plan();
-    ensure!(plan.platform == Platform::Development);
     let deployment = Deployment::open(&execution, false, false).await?;
     let configuration = &deployment.configuration;
     ensure!(
         configuration.namespace == "managed"
             && configuration.feature == "native"
-            && configuration.image == "materialized"
-            && configuration.minimum == "quorum"
+            && matches!(configuration.image.as_str(), "materialized" | "extents")
+            && matches!(configuration.minimum.as_str(), "quorum" | "s3")
             && configuration.occupancy == 2
             && execution
                 .cells()
                 .iter()
                 .all(|cell| cell.context().entry == "sql-binding"
                     && cell.context().scenario == "leader"),
-        "capacity diagnostic did not select its exact development deployment"
+        "capacity diagnostic did not select its exact RF3 deployment"
     );
+    let materialized = configuration.image == "materialized";
+    let minimum = configuration.minimum.as_str();
+    let kill_exit = match plan.platform {
+        Platform::Docker => 137,
+        Platform::Development => -9,
+    };
     let mut lab = Lab::open(plan)?;
     deployment.enroll_probes(COMMAND).await?;
     let forwarded = loss != OwnerLoss::SameGroup;
@@ -232,7 +237,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
         )
         .await?;
         ensure!(
-            status == 200 && reply["result"] == 0 && reply["durability"] == "quorum",
+            status == 200 && reply["result"] == 0 && reply["durability"] == minimum,
             "target prefill at sequence {sequence}: {status} {reply}"
         );
         seed = reply;
@@ -288,7 +293,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
                 if status == 200 && image["state"] == full_state() {
                     ensure!(
                         report_has_identity(&image, &identities[observer])
-                            && image["materialized"] == true
+                            && image["materialized"] == materialized
                             && image["term"] == target_before.term
                             && image["sequence"] == before + 2,
                         "follower did not expose the cut's reserve and checkpoint: {image}"
@@ -364,7 +369,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
     );
     let stopped = stopped.context("owner kill within the original command budget")??;
     ensure!(
-        stopped.process == deployment.slots[killed].process && stopped.exit_code == Some(-9),
+        stopped.process == deployment.slots[killed].process && stopped.exit_code == Some(kill_exit),
         "the selected original owner was not killed"
     );
     let expected = json!({"failure":"Interrupted","ambiguous":false,"command":original,
@@ -470,7 +475,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
             && image["state"] == full_state()
             && image["sequence"] == before + 3
             && image["term"] == target_after.term
-            && image["materialized"] == true,
+            && image["materialized"] == materialized,
         "settlement did not preserve the full committed target in the new term: {status} {image}"
     );
     let (status, duplicate) = call(
@@ -506,7 +511,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
     )
     .await?;
     ensure!(
-        status == 200 && refill["result"] == 1,
+        status == 200 && refill["result"] == 1 && refill["durability"] == minimum,
         "settlement did not release exactly one receipt slot: {refill}"
     );
     let (status, refusal) = call(
@@ -529,7 +534,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
                         report_has_identity(&image, &identities[target_follower])
                             && image["state"] == full_state()
                             && image["term"] == target_after.term
-                            && image["materialized"] == true,
+                            && image["materialized"] == materialized,
                         "the surviving target follower did not expose the settled full image: {image}"
                     );
                     return Ok::<_, anyhow::Error>(());

@@ -174,11 +174,9 @@ impl Config {
             !config.binding_capacity
                 || (config.mode == Mode::Managed
                     && config.target == Target::Sql
-                    && config.minimum == "quorum"
-                    && config.image == "materialized"
                     && config.container_controller.is_none()
                     && slots == INITIAL_VOTERS),
-            "binding capacity diagnostic requires three managed materialized Quorum voters"
+            "binding capacity diagnostic requires three managed SQL voters"
         );
         for voter in &config.voters {
             id(&voter.node)?;

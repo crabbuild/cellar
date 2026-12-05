@@ -516,6 +516,17 @@ shards built from the same binaries and source.
 
 ## Capacity
 
+The dependent receipt probes accept managed native RF3 SQL leader profiles
+at occupancy two, with either image form and durability minimum. On Docker,
+select `--probe binding-capacity-forwarded-source` or
+`--probe binding-capacity-forwarded-target` and one execution such as
+`--only sql-binding-leader-mes2`. Use `--probe binding-capacity` for the
+same-group control. Each probe retains the five-second command and kill
+budget and the 60-second reconciliation budget. The test checks the
+original parent and child receipts, the full 128 KiB target, the configured
+minimum and image form, the exact SIGKILL, and the clean exit of both
+survivors. The runner records these probes as diagnostics.
+
 A lane runs one execution at a time, and needs:
 
 - one CPU and 3 GiB for each running slot;
