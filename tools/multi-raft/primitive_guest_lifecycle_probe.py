@@ -210,11 +210,17 @@ def request(platform, slot, path, *, method="GET", observer=False, payload=None,
     if observer:
         command += (f" --config - <<'END_CONFIG'\n"
                     f'header = "Authorization: Bearer {platform.secrets["token"]}"\nEND_CONFIG\n')
-    code, out, _ = platform.lab.guest(command, timeout=timeout + 2)
-    if code:
-        return code, None, None
-    body, status = out.rsplit(b"\n", 1)
-    return code, int(status), json.loads(body) if body and (status == b"200" or decode_non_200) else None
+    # Colima normalizes nonzero guest exits to one. Carry curl's exit through
+    # stdout alongside its HTTP status, including a head received before failure.
+    command += "\nprintf '\\n%s' \"$?\""
+    launcher_exit, out, _ = platform.lab.guest(command, timeout=timeout + 2)
+    if launcher_exit:
+        return 1, None, None
+    body, raw_status, raw_exit = out.rsplit(b"\n", 2)
+    transport_exit, status = int(raw_exit), int(raw_status) or None
+    if transport_exit:
+        return transport_exit, status, None
+    return 0, status, json.loads(body) if body and (status == 200 or decode_non_200) else None
 
 
 def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 2, 3)):
@@ -322,6 +328,7 @@ def kill_parked_owner(platform, processes, record, before, others, *, probe_path
                 "The observed owner did not die by SIGKILL")
         record["kill"] = {**killed, "slot": old, "term": before["term"]}
         exit_code, status, _ = held.result()
+        record["held_reply"] = {"transport_exit": exit_code, "status": status}
         require(exit_code in TRANSPORT_LOSS and status is None,
                 "The outstanding guest call did not lose its response on process death")
     record["held_transport_exit"] = exit_code
