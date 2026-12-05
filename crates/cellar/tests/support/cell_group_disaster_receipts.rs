@@ -75,7 +75,8 @@ impl ReceiptWorkload {
                             "parent and child recovered at different cuts"
                         );
                     } else {
-                        ensure!(parent == 1, "parent lost its child database");
+                        // The disaster fixture enrolls alpha and beta at 1.
+                        ensure!(parent == 2, "parent lost its child database");
                     }
                     child.execute("INSERT INTO value VALUES(?1)", [parent])?;
                     Ok(child.generation())
@@ -84,7 +85,7 @@ impl ReceiptWorkload {
                     child.execute_batch("CREATE TABLE IF NOT EXISTS evidence(value BLOB)")?;
                     let count: u64 =
                         child.query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))?;
-                    ensure!(count == parent - 1, "nested child lost its archive history");
+                    ensure!(count == parent - 2, "nested child lost its archive history");
                     child.execute("INSERT INTO evidence VALUES(?1)", [&result])?;
                     Ok(child.generation())
                 })?;
