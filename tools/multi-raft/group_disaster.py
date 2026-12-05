@@ -306,13 +306,15 @@ class Qualification:
         require(self.counts() == {'commands':4,'initializations':3}, 'source callbacks not exact')
         if self.args.facets:
             node = self.ready(0)
-            code, reply = self.call(node, {'action':'command','cell':'alpha','sequence':4,
+            # Beta has one retained receipt. Alpha has already filled the
+            # original two-receipt source limit, which would bar the callback.
+            code, reply = self.call(node, {'action':'command','cell':'beta','sequence':2,
                 'input':[3], 'retry_until_ms':int(time.time()*1000)+300000,'s3':True})
             require(code == 503 and 'facet rollback probe' in reply['error'], 'child mutation was not refused')
             current = self.observations(0)
-            require(current['alpha']['version'] == self.ledger['observations']['alpha']['version']
-                    and current['alpha']['value'] == 3, 'refused mutation changed the parent cut')
-            self.verify_facets(current['alpha'], 3)
+            require(current['beta']['version'] == self.ledger['observations']['beta']['version']
+                    and current['beta']['value'] == 1, 'refused mutation changed the parent cut')
+            self.verify_facets(current['beta'], 1)
             self.report['checks']['parent_and_child_rollback'] = True
         self.report['checks']['source_s3_ledger_verified'] = True
         self.save()
