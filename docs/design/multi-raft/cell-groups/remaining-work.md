@@ -188,8 +188,23 @@ the same fixture snapshot passed the SDK, native HTTP and Axum cells,
 including the rearm and newer-generation readbacks. A second extent-S3
 rerun traced the exact SDK absent readback. The batch took 4,427 ms with
 951 ms left before expiry. The SDK command took 4,417 ms, including 3,543 ms
-in its callback. The next trace needs to account for the binding call inside
-that callback and the remainder of the command's receipt path.
+in its callback.
+
+Two fresh managed extent-S3 runs at the same fixture revision then passed
+the SDK, native HTTP and Axum cells with binding phases enabled. The
+readback batches took 902 and 1,079 ms with 1,611 and 1,771 ms available
+before the first original expiry, respectively. The SDK callbacks spent
+777 and 888 ms across source proof, target reservation, source arm and the
+child receipt. The earlier failures remain in the report. Its six distinct
+passing cells cover the managed extent profiles at occupancy one, with
+both durability minima. The intermittent deadline and the full clock case
+remain open. The slow callback has yet to recur with its binding phases
+enabled.
+
+The signed KV edit identity is now a cataloged operator primitive. Its
+ledger binds the exact signed edit to the original history and revision
+after receipt replay and changed-input refusal. The compiled export audit
+has 84 additional exports still absent from the catalog.
 
 ### Priorities after #276
 
