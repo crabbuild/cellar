@@ -138,23 +138,24 @@ pub async fn acquire_hold(
     domain: &ExecutionDomain,
     registry: &CellGroupArchiveRegistry,
 ) -> Result<CellGroupArchiveHold> {
-    Ok(cellar::asyncrt::timeout(TIMEOUT, async {
-        let mut intent = registry.prepare_acquire(domain).await?;
-        loop {
-            match registry.acquire(domain, &intent).await {
-                Ok(hold) => return Ok(hold),
-                // A newer registry revision has fenced this exact intent.
-                Err(CellGroupArchiveError::Expired) => {
-                    intent = registry.prepare_acquire(domain).await?;
+    Ok(domain
+        .run(cellar::asyncrt::timeout(TIMEOUT, async {
+            let mut intent = registry.prepare_acquire(domain).await?;
+            loop {
+                match registry.acquire(domain, &intent).await {
+                    Ok(hold) => return Ok(hold),
+                    // A newer registry revision has fenced this exact intent.
+                    Err(CellGroupArchiveError::Expired) => {
+                        intent = registry.prepare_acquire(domain).await?;
+                    }
+                    // Reconcile the same allocation until a hold or definite
+                    // expiry is observed. The archive publisher is still live.
+                    Err(CellGroupArchiveError::Conflict | CellGroupArchiveError::Unconfirmed) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => return Err(error),
                 }
-                // Reconcile the same allocation until a hold or definite
-                // expiry is observed. The archive publisher is still live.
-                Err(CellGroupArchiveError::Conflict | CellGroupArchiveError::Unconfirmed) => {
-                    tokio::task::yield_now().await;
-                }
-                Err(error) => return Err(error),
             }
-        }
-    })
-    .await??)
+        }))
+        .await???)
 }
