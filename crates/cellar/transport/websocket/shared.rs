@@ -214,6 +214,7 @@ struct Inner {
 #[derive(Default)]
 pub(crate) struct SharedSessions {
     inner: Mutex<Inner>,
+    pub(crate) sse_draining: tokio_util::sync::CancellationToken,
 }
 
 /// An ingress upgrade reservation. Dropping it before a claim removes the
@@ -735,7 +736,10 @@ impl SharedSessions {
 
     /// Whether `key`'s cell went a full owner lease without leader contact.
     pub(crate) fn lapsed(&self, key: &SessionKey) -> bool {
-        let now = crate::asyncrt::mono_ms();
+        self.lapsed_at(key, crate::asyncrt::mono_ms())
+    }
+
+    pub(crate) fn lapsed_at(&self, key: &SessionKey, now: u64) -> bool {
         self.inner
             .lock()
             .unwrap()

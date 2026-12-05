@@ -303,7 +303,7 @@ impl NodeLifecycle {
         })
     }
 
-    pub(crate) fn quiesce(&self, budget_ms: Option<u64>) {
+    pub(crate) fn quiesce(&self, budget_ms: Option<u64>, handoff: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.sealed = true;
             if let Some(service) = state.service.clone() {
@@ -313,12 +313,15 @@ impl NodeLifecycle {
                     });
                 }
                 service.begin_node_drain();
+                if handoff {
+                    service.retire_parked_for_handoff();
+                }
             }
         }
     }
 
     pub(crate) async fn close(&self) -> Option<RaftNodeShutdownReport> {
-        self.quiesce(None);
+        self.quiesce(None, false);
         let (service, stop, deadline) = {
             let state = match self.state.lock() {
                 Ok(state) => state,

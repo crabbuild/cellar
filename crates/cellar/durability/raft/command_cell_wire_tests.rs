@@ -166,30 +166,32 @@ fn invocation_failures_bind_identity_and_cannot_claim_rejection() {
 }
 
 #[test]
-fn application_overload_preserves_unknown_disposition() {
-    let result = Err(CommandFailure::ApplicationOverloaded);
-    let mut encoded =
-        encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
-    let reply = decode(&encoded, 4096).unwrap();
-    assert_eq!(
-        reply.result.err(),
-        Some(CommandFailure::ApplicationOverloaded)
-    );
-    assert_eq!(reply.disposition, MutationDisposition::AdmittedOrUnknown);
-    encoded[8] = 1;
-    assert!(matches!(
-        decode(&encoded, 4096),
-        Err(TransportError::Protocol)
-    ));
-    assert!(matches!(
-        encode_reply(
-            &result,
-            MutationDisposition::RejectedBeforeAdmission,
-            None,
-            4096
-        ),
-        Err(TransportError::Protocol)
-    ));
+fn terminal_callback_failures_preserve_unknown_disposition() {
+    for failure in [
+        CommandFailure::ApplicationOverloaded,
+        CommandFailure::InvocationRetired,
+    ] {
+        let result = Err(failure.clone());
+        let mut encoded =
+            encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
+        let reply = decode(&encoded, 4096).unwrap();
+        assert_eq!(reply.result.err(), Some(failure));
+        assert_eq!(reply.disposition, MutationDisposition::AdmittedOrUnknown);
+        encoded[8] = 1;
+        assert!(matches!(
+            decode(&encoded, 4096),
+            Err(TransportError::Protocol)
+        ));
+        assert!(matches!(
+            encode_reply(
+                &result,
+                MutationDisposition::RejectedBeforeAdmission,
+                None,
+                4096
+            ),
+            Err(TransportError::Protocol)
+        ));
+    }
 }
 
 #[test]

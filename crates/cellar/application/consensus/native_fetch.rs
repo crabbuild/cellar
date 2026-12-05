@@ -1,8 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Buffered HTTP values retained in ordinary cell command receipts. Process-local
-//! streams, transports and Fleet positions never cross this wire. An accepted
-//! shared-group WebSocket upgrade records only its session id and headers.
+//! streams, transports and Fleet positions never cross this wire. A shared
+//! WebSocket or SSE opening records only its session id and headers.
 
 use super::CommandFailure;
 use crate::application::Request;
@@ -17,6 +17,7 @@ const UPGRADE: &[u8] = b"CHTP\x01\x04";
 /// An ingress upgrade: the nonce, then the session owner's process and the hash
 /// of its event token. Only framework code reads this descriptor.
 const SESSION: &[u8] = b"CHTP\x01\x05";
+const EVENT_STREAM: &[u8] = b"CHTP\x01\x06";
 const DESCRIPTOR_BYTES: usize = 48 + 32;
 
 /// The ingress process that will hold an upgrade's transport, and the hash of
@@ -89,6 +90,29 @@ pub(crate) fn is_upgrade(request: &Request) -> bool {
         })
 }
 
+pub(crate) fn accepts_sse(request: &Request) -> bool {
+    request.method.eq_ignore_ascii_case("GET")
+        && !is_upgrade(request)
+        && request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("accept")
+                && value.split(',').any(|item| {
+                    let mut parameters = item.split(';');
+                    parameters
+                        .next()
+                        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+                        && parameters.all(|parameter| {
+                            parameter.split_once('=').is_some_and(|(key, value)| {
+                                !key.trim().eq_ignore_ascii_case("q")
+                                    || value
+                                        .trim()
+                                        .parse::<f32>()
+                                        .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                            })
+                        })
+                })
+        })
+}
+
 pub(super) fn encode_ingress_request(
     name: Option<&str>,
     request: &Request,
@@ -104,7 +128,7 @@ pub(super) fn encode_ingress_request(
         };
     let limit = limit.checked_sub(extra).ok_or(CommandFailure::Overloaded)?;
     ensure!(
-        upgrade.is_none() || is_upgrade(request),
+        upgrade.is_none() || is_upgrade(request) || accepts_sse(request),
         CommandFailure::UnsupportedCapability
     );
     let request = encode_request(name, request, limit)?;
@@ -177,7 +201,7 @@ pub(super) fn decode_buffered_request(input: &[u8]) -> Result<Request> {
 pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<Vec<u8>> {
     if let Some(HttpResponseWebSocket::Shared(shared)) = &response.websocket {
         ensure!(
-            response.status == 101
+            matches!(response.status, 101 | 200)
                 && shared.transport.is_none()
                 && response.body.is_empty()
                 && response.stream.is_none()
@@ -185,7 +209,15 @@ pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<V
                 && response.observed_position.is_none(),
             CommandFailure::UnsupportedCapability
         );
-        let mut writer = Writer::new(UPGRADE, limit)?;
+        let kind = if response.status == 101 {
+            UPGRADE
+        } else {
+            EVENT_STREAM
+        };
+        if kind == EVENT_STREAM {
+            validate_sse_headers(&response.headers)?;
+        }
+        let mut writer = Writer::new(kind, limit)?;
         writer.append(&shared.session.to_be_bytes())?;
         writer.headers(&response.headers)?;
         return Ok(writer.output);
@@ -206,14 +238,24 @@ pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<V
 }
 
 pub(crate) fn decode_response(input: &[u8]) -> Result<HttpResponse> {
-    if input.starts_with(UPGRADE) {
-        let mut reader = Reader::new(input, UPGRADE)?;
+    let session = if input.starts_with(UPGRADE) {
+        Some((UPGRADE, 101))
+    } else if input.starts_with(EVENT_STREAM) {
+        Some((EVENT_STREAM, 200))
+    } else {
+        None
+    };
+    if let Some((marker, status)) = session {
+        let mut reader = Reader::new(input, marker)?;
         let session = u64::from_be_bytes(reader.take(8)?.try_into()?);
-        ensure!(session != 0, "invalid shared WebSocket session");
+        ensure!(session != 0, "invalid shared HTTP session");
         let headers = reader.headers()?;
+        if status == 200 {
+            validate_sse_headers(&headers)?;
+        }
         reader.finish()?;
         return Ok(HttpResponse {
-            status: 101,
+            status,
             headers,
             body: Vec::new(),
             stream: None,
@@ -247,6 +289,29 @@ fn validate_status(status: u16) -> Result<()> {
         "invalid buffered HTTP response status"
     );
     Ok(())
+}
+
+fn validate_sse_headers(headers: &[(String, String)]) -> Result<()> {
+    ensure!(
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str())
+            .eq([crate::application::http::sse::PROTOCOL])
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length")),
+        CommandFailure::UnsupportedCapability
+    );
+    Ok(())
+}
+
+pub(super) fn session_unavailable(sse: bool) -> HttpResponse {
+    let mut response = super::native_websocket::upgrade_unavailable();
+    if sse {
+        response.body = b"Event stream could not be opened; retry".to_vec();
+    }
+    response
 }
 
 fn validate_header(name: &str, value: &str) -> Result<()> {
@@ -561,6 +626,35 @@ mod tests {
             encode_ingress_request(None, &plain, 4096, [9; 16], Some(&descriptor)).is_err(),
             "only an opening handshake carries a session descriptor"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sse_receipt_names_one_session_and_requires_streaming_framing() -> Result<()> {
+        let mut response = response();
+        response.status = 200;
+        response.body.clear();
+        response.headers = vec![("content-type".into(), "text/event-stream".into())];
+        response.websocket = Some(HttpResponseWebSocket::Shared(Box::new(
+            SharedWebSocket::accepted(7),
+        )));
+        let decoded = decode_response(&encode_response(&response, 4096)?)?;
+        assert_eq!(decoded.status, 200);
+        assert!(matches!(
+            decoded.websocket,
+            Some(HttpResponseWebSocket::Shared(session))
+                if session.session == 7 && session.transport.is_none()
+        ));
+        response.headers.push(("Content-Length".into(), "0".into()));
+        assert!(encode_response(&response, 4096).is_err());
+
+        let mut request = request();
+        request.method = "GET".into();
+        request.headers = vec![("Accept".into(), "text/event-stream;q=0".into())];
+        assert!(!accepts_sse(&request));
+        request.headers[0].1 = "application/json, text/event-stream;q=0.5".into();
+        assert!(accepts_sse(&request));
+        assert!(!is_upgrade(&request));
         Ok(())
     }
 

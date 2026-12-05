@@ -332,6 +332,9 @@ pub enum CommandFailure {
     /// A guest adapter exhausted its invocation budget. A callback may have
     /// committed earlier checkpoints before propagating this refusal.
     ApplicationOverloaded,
+    /// The serving node retired a parked callback during handoff. Checkpoints
+    /// may already be durable. Recover using the original command identity.
+    InvocationRetired,
     /// SQLite refused private execution for lack of storage. No proposal was
     /// submitted; free capacity before retrying this command identity.
     StorageFull,

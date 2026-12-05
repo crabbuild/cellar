@@ -400,6 +400,12 @@ pub(in crate::raft) fn encode_reply(
             }
             body.push(16);
         }
+        Err(CommandFailure::InvocationRetired) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(17);
+        }
         Err(error) => body.push(failure_code(error)),
     }
     if body.len() > limit {
@@ -485,11 +491,15 @@ pub(in crate::raft) fn decode_reply(
                 expected.0,
             )?)
         }
-        16 => {
+        status @ (16 | 17) => {
             if disposition != MutationDisposition::AdmittedOrUnknown {
                 return Err(TransportError::Protocol);
             }
-            Err(CommandFailure::ApplicationOverloaded)
+            Err(if status == 16 {
+                CommandFailure::ApplicationOverloaded
+            } else {
+                CommandFailure::InvocationRetired
+            })
         }
         status => Err(decode_failure(status)?),
     };

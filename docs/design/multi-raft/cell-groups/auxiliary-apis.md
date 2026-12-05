@@ -153,9 +153,16 @@ collects, and here that caller is the invocation itself. A buffered response
 over the result bound already fails it. Private writes since the last proven
 checkpoint roll back, and no partial or substituted response is committed.
 
-Server-sent events and other long-lived streams remain unsupported on shared
-groups: they need a session owner that outlives the invocation, as WebSocket
-sessions have. Until that follow-up lands, such a stream fails at its deadline.
+Native shared cells with `RaftClass::cell_sse` enabled can open server-sent events
+with `Context::open_sse` on a GET that explicitly accepts `text/event-stream`.
+The cell commits the opening response's headers and session identity. The
+ingress node claims the session only after the opening receipt is proven. The
+session uses the same bounded delivery and lease protocol as shared WebSocket
+sessions, and later invocations resolve it using their current cell context.
+They release each message only after proving their own writes. A leader move
+preserves the stream while its ingress process remains live. The client starts
+a fresh stream after a disconnect or owner loss. The opening receipt carries
+no event backlog.
 
 ## Increment 3: Worker Loader
 

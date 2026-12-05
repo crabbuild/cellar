@@ -102,7 +102,7 @@ impl Drop for AdmissionFence {
     fn drop(&mut self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.raft.quiesce(None);
+        self.raft.quiesce(None, false);
     }
 }
 
@@ -539,9 +539,17 @@ where
     // Includes authenticated operator stops from shutdown_rx as well as the
     // caller/signal future. Seal and register the same original budget before
     // sampling any application work. Admission sealing consumes that budget.
+    crate::asyncrt::services().raft_lifecycle().quiesce(
+        Some(shutdown_total_ms),
+        shutdown_mode == ShutdownMode::Handoff,
+    );
+    // External HTTP ingress keeps its request admission until the body ends.
+    // The session owner closes SSE before waiting for those admissions.
     crate::asyncrt::services()
-        .raft_lifecycle()
-        .quiesce(Some(shutdown_total_ms));
+        .websockets()
+        .shared()
+        .sse_draining
+        .cancel();
     super::operations::phase("draining_ingress");
     // A donor normally spends its complete budget making safe handoff
     // progress. Reserve at most one second, and never more than ten percent of

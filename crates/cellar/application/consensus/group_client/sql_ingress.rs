@@ -105,7 +105,9 @@ impl RaftCells {
             name,
             request,
         } = admitted;
-        let upgrade = if super::super::native_fetch::is_upgrade(&request) {
+        let upgrade = if super::super::native_fetch::is_upgrade(&request)
+            || super::super::native_fetch::accepts_sse(&request)
+        {
             let mut nonce = [0; 16];
             crate::asyncrt::rng("shared-websocket-upgrade").fill_bytes(&mut nonce);
             match crate::asyncrt::services()
@@ -442,6 +444,8 @@ impl RaftCells {
             upgrade,
         } = submission;
         let fetch = matches!(payload, Input::Fetch(_));
+        let accepts_sse = matches!(&payload, Input::Fetch(request)
+            if super::super::native_fetch::accepts_sse(request));
         let websocket = matches!(payload, Input::WebSocket(_));
         let identified = call_scope.kv_put_identity.as_ref();
         // Only a reserved upgrade needs these to bind its claimed transport.
@@ -1122,6 +1126,11 @@ impl RaftCells {
                             if error.ambiguous {
                                 uncertain.store(true, Ordering::Release);
                             }
+                            // The admitted attempt already returned. The
+                            // sealed ingress cannot start another attempt.
+                            if owner.handle.admission.is_draining() {
+                                return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
+                            }
                             let retry_at = owner.handle.domain.mono_ms()?.saturating_add(
                                 owner.handle.core.controller.limits().retry_interval_ms,
                             );
@@ -1157,28 +1166,50 @@ impl RaftCells {
                 if fetch {
                     let mut response =
                         super::super::native_fetch::decode_response(&receipt.result)?;
-                    if let Some(crate::engine_api::HttpResponseWebSocket::Shared(shared)) =
-                        &mut response.websocket
+                    if let Some(crate::engine_api::HttpResponseWebSocket::Shared(mut shared)) =
+                        response.websocket.take()
                     {
-                        // The leader released this upgrade's open to this
-                        // process after its proof; only then is it claimable.
+                        // The leader released the opening capability behind
+                        // its proof. The receipt selects which transport can
+                        // consume this request's one reservation.
+                        anyhow::ensure!(
+                            accepts_sse == (response.status == 200),
+                            super::super::CommandFailure::CorruptState
+                        );
                         let key = crate::ws_shared::SessionKey {
                             cell: crate::raft::cell_groups::cell_image_history_digest(&history),
                             id: shared.session,
                         };
                         let reservation = upgrade.lock().unwrap().take();
-                        match (reservation.and_then(|r| r.claim(key)), &transport) {
-                            (Some(claimed), Some((scope, name, configuration))) => {
-                                shared.transport = Some(crate::ws_shared::Transport {
+                        match reservation.and_then(|r| r.claim(key)) {
+                            Some(claimed) if accepts_sse => {
+                                response.stream = Some(crate::application::http::sse::body(
                                     claimed,
-                                    scope: scope.clone(),
-                                    name: name.clone(),
-                                    configuration: *configuration,
-                                });
+                                    owner.handle.domain.clone(),
+                                ));
+                            }
+                            Some(claimed) => {
+                                if let Some((scope, name, configuration)) = &transport {
+                                    shared.transport = Some(crate::ws_shared::Transport {
+                                        claimed,
+                                        scope: scope.clone(),
+                                        name: name.clone(),
+                                        configuration: *configuration,
+                                    });
+                                    response.websocket = Some(
+                                        crate::engine_api::HttpResponseWebSocket::Shared(shared),
+                                    );
+                                } else {
+                                    response =
+                                        super::super::native_fetch::session_unavailable(false);
+                                }
                             }
                             // An open that was never released leaves a row
                             // that the cell's lease reports lost.
-                            _ => response = super::super::native_websocket::upgrade_unavailable(),
+                            _ => {
+                                response =
+                                    super::super::native_fetch::session_unavailable(accepts_sse)
+                            }
                         }
                     }
                     remaining()?;
@@ -1380,7 +1411,10 @@ pub(crate) fn retry_command(error: &CellCommandError) -> bool {
         CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
     ) || matches!(
         refusal,
-        Some(super::super::CommandFailure::ApplicationOverloaded)
+        Some(
+            super::super::CommandFailure::ApplicationOverloaded
+                | super::super::CommandFailure::InvocationRetired
+        )
     ) {
         return false;
     }
@@ -1497,10 +1531,12 @@ mod tests {
             )?),
             "an unknown outcome is resolved by its own identity"
         );
-        assert!(!retry_command(&error(
-            true,
-            refused(CommandFailure::ApplicationOverloaded)
-        )?));
+        for terminal in [
+            CommandFailure::ApplicationOverloaded,
+            CommandFailure::InvocationRetired,
+        ] {
+            assert!(!retry_command(&error(true, refused(terminal))?));
+        }
         Ok(())
     }
 

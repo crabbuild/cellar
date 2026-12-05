@@ -428,6 +428,10 @@ impl RaftCells {
         let _ = self.handle.admission.seal();
     }
 
+    pub(crate) fn retire_parked_for_handoff(&self) {
+        self.handle.core.resources.sql.retire_parked_for_handoff();
+    }
+
     /// Request joined closure before returning the waiter. Cancellation cannot
     /// abandon the physical close or turn unknown mutations into failed writes.
     pub fn close(

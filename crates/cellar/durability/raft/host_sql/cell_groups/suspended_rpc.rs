@@ -830,19 +830,28 @@ impl Cells {
             }
             None => {
                 let closed = rpc.turn.close_parked();
-                let retired = rpc.activation.take().map_or(Ok(()), RpcActivation::close);
-                let result = match result {
-                    Err(error) => Err(error
+                let error = match result {
+                    Err(error) => error
                         .downcast::<ExecutionError>()
-                        .unwrap_or_else(crate::raft::execution::storage)),
-                    Ok(_) => Err(ExecutionError::Invalid("parked RPC produced output")),
+                        .unwrap_or_else(crate::raft::execution::storage),
+                    Ok(_) => ExecutionError::Invalid("parked RPC produced output"),
+                };
+                let retired = if matches!(
+                    error,
+                    ExecutionError::Refused(CommandFailure::InvocationRetired)
+                ) {
+                    // The cache or another admitted callback still owns the
+                    // activation. Drop only this parked callback's reference.
+                    Ok(())
+                } else {
+                    rpc.activation.take().map_or(Ok(()), RpcActivation::close)
                 };
                 let closed = closed.and(retired);
                 let remembered = closed
                     .as_ref()
                     .err()
                     .map_or(Ok(()), |error| self.activations.record_failure(error));
-                closed.and(remembered).and(result)
+                closed.and(remembered).and(Err(error))
             }
         };
         let success = outcome.is_ok();
@@ -854,6 +863,7 @@ impl Cells {
         &mut self,
         domain: &crate::asyncrt::DomainToken,
         stopped: &Arc<AtomicBool>,
+        retire_parked: &AtomicBool,
         performance: &Arc<crate::raft::performance::Registry>,
     ) -> Result<bool, ExecutionError> {
         if self.poll_retiring()? {
@@ -880,6 +890,21 @@ impl Cells {
             } else {
                 rpc.check(now)
             };
+            // A parked frame has released its writer at a proved checkpoint.
+            // Let ready continuations and entered host I/O run as usual.
+            if admitted.is_ok()
+                && retire_parked.load(Ordering::Acquire)
+                && rpc.executor.is_none()
+                && rpc.checkpoint.is_none()
+                && rpc.opening.is_none()
+                && rpc.resuming.is_none()
+                && !rpc.retention.lease.resuming()
+                && !rpc.turn.waiting_on_owned_io()
+                && !rpc.turn.can_poll_parked_io()
+                && !rpc.ready.0.load(Ordering::Acquire)
+            {
+                admitted = Err(ExecutionError::Refused(CommandFailure::InvocationRetired));
+            }
             let mut yield_io = false;
             if admitted.is_ok()
                 && rpc.executor.is_some()

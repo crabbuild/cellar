@@ -172,6 +172,7 @@ pub(crate) struct Pool {
     slots: Vec<Arc<Semaphore>>,
     workers: Vec<crate::asyncrt::TaskHandle<Result<(), ExecutionError>>>,
     stopped: Arc<AtomicBool>,
+    retire_parked: Arc<AtomicBool>,
     running: Arc<AtomicUsize>,
     per_worker_capacity: usize,
 }
@@ -360,6 +361,7 @@ impl Pool {
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
         let stopped = Arc::new(AtomicBool::new(false));
+        let retire_parked = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicUsize::new(0));
         let mut pool = Self {
             activations: cell_groups::RpcCache::new(max_cells),
@@ -370,6 +372,7 @@ impl Pool {
             slots: vec![],
             workers: vec![],
             stopped: stopped.clone(),
+            retire_parked: retire_parked.clone(),
             running: running.clone(),
             per_worker_capacity: queue,
         };
@@ -381,6 +384,7 @@ impl Pool {
             let owner = domain.clone();
             let performance = performance.clone();
             let stopped = stopped.clone();
+            let retire_parked = retire_parked.clone();
             let running = running.clone();
             let activations = pool.activations.clone();
             let wake = Arc::new(WorkerWake(OnceLock::new()));
@@ -411,7 +415,12 @@ impl Pool {
                             if stopped.load(Ordering::Acquire) || owner.mono_ms().is_err() {
                                 break;
                             }
-                            let wait = if shared.poll_suspended(&owner, &stopped, &performance)? {
+                            let wait = if shared.poll_suspended(
+                                &owner,
+                                &stopped,
+                                &retire_parked,
+                                &performance,
+                            )? {
                                 // Give queued work its turn before trying the next
                                 // ready continuation without the idle tick delay.
                                 Duration::ZERO

@@ -1258,7 +1258,8 @@ impl State {
             result,
             Err(CommandFailure::Interrupted { .. }
                 | CommandFailure::Ambiguous { .. }
-                | CommandFailure::ApplicationOverloaded)
+                | CommandFailure::ApplicationOverloaded
+                | CommandFailure::InvocationRetired)
         ) {
             disposition = MutationDisposition::AdmittedOrUnknown;
         }
