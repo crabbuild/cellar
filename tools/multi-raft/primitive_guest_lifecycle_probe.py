@@ -210,15 +210,22 @@ def request(platform, slot, path, *, method="GET", observer=False, payload=None,
     if observer:
         command += (f" --config - <<'END_CONFIG'\n"
                     f'header = "Authorization: Bearer {platform.secrets["token"]}"\nEND_CONFIG\n')
-    code, out, _ = platform.lab.guest(command, timeout=timeout + 2)
-    if code:
-        return code, None, None
-    body, status = out.rsplit(b"\n", 1)
-    return code, int(status), json.loads(body) if body and (status == b"200" or decode_non_200) else None
+    # Colima normalizes nonzero guest exits to one. Carry curl's exit through
+    # stdout alongside its HTTP status, including a head received before failure.
+    command += "\nprintf '\\n%s' \"$?\""
+    launcher_exit, out, _ = platform.lab.guest(command, timeout=timeout + 2)
+    if launcher_exit:
+        return 1, None, None
+    body, raw_status, raw_exit = out.rsplit(b"\n", 2)
+    transport_exit, status = int(raw_exit), int(raw_status) or None
+    if transport_exit:
+        return transport_exit, status, None
+    return 0, status, json.loads(body) if body and (status == 200 or decode_non_200) else None
 
 
 def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 2, 3)):
     groups = expected
+    voters = sorted(members)
     for slot in slots:
         code, status, view = request(platform, slot, "/observe", observer=True)
         require(code == 0 and status == 200 and view["slot"] == slot
@@ -227,12 +234,13 @@ def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 
                 "A voter did not prove the selected guest deployment")
         observed = view["groups"]
         require(isinstance(observed, list) and len(observed) == 2
-                and all(coverage.matches(group["history"], GROUP_HISTORY)
+                    and all(isinstance(group, dict) and coverage.matches(group["history"], GROUP_HISTORY)
                         and group["history"].startswith(namespace + "/")
-                        and group["voters"] == list(members)
+                            and replacement.matches_voters(group["voters"], voters)
                         and type(group["cells"]) is int and group["cells"] == deployment["occupancy"]
                         for group, namespace in zip(observed, ("probe", "sql"), strict=True)),
                 "A voter did not prove both occupied RF3 groups")
+        observed = [{**group, "voters": voters} for group in observed]
         require(groups is None or observed == groups, "Guest voters reported different group histories")
         groups = observed
     return groups
@@ -322,6 +330,7 @@ def kill_parked_owner(platform, processes, record, before, others, *, probe_path
                 "The observed owner did not die by SIGKILL")
         record["kill"] = {**killed, "slot": old, "term": before["term"]}
         exit_code, status, _ = held.result()
+        record["held_reply"] = {"transport_exit": exit_code, "status": status}
         require(exit_code in TRANSPORT_LOSS and status is None,
                 "The outstanding guest call did not lose its response on process death")
     record["held_transport_exit"] = exit_code
@@ -660,12 +669,12 @@ def exercise_managed_leader(platform, processes, record, deployment):
 
     admitted = admit_empty_standby(platform, processes, record, deployment)
     movements = {}
+    record["replacements"] = movements
     for history in (probe, sql):
         source = select_guest_leader(platform, INITIAL, history, occupancy, SURVIVOR)
         initial, joined = replacement.replace(platform, history, source=source["slot"],
                                               removed=REMOVED, admitted=admitted)
         movements[history] = {"initial": initial, "joined": joined}
-    record["replacements"] = movements
     expected = [{**group, "voters": [slot + 1 for slot in RECOVERED]} for group in groups]
     observe_profiles(platform, RECOVERED, deployment, expected=expected,
                      members=tuple(slot + 1 for slot in RECOVERED))

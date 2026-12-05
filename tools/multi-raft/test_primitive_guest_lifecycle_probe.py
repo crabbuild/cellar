@@ -122,6 +122,17 @@ class GuestLifecycleProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.RunnerError, "different group histories"):
             self.exercise(probe.PARKED, bad_profile_after={"groups": changed})
 
+    def test_observes_the_same_exact_membership_in_any_voter_order(self):
+        deployment = probe.STANDBY_DEPLOYMENT
+        groups = [{"history": namespace + "/" + "a" * 32 + "/" + "b" * 32,
+                   "voters": [1, 2, 4], "cells": deployment["occupancy"]} for namespace in ("probe", "sql")]
+        view = {"mode": deployment["namespace"], "image": deployment["image"], "minimum": deployment["minimum"]}
+        views = [(0, 200, {**view, "slot": slot, "groups": [{**group, "voters": voters} for group in groups]})
+                 for slot, voters in ((0, [4, 1, 2]), (3, [2, 4, 1]))]
+        with patch.object(probe, "request", side_effect=views):
+            self.assertEqual(probe.observe_profiles(None, (0, 3), deployment, expected=groups, members=(1, 2, 4)),
+                             groups)
+
     def test_refuses_a_missing_post_checkpoint_write(self):
         with self.assertRaisesRegex(probe.RunnerError, "lost a checkpoint"):
             self.exercise({**probe.PARKED, "neighbor": None})
@@ -130,10 +141,27 @@ class GuestLifecycleProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.RunnerError, "did not lose its response"):
             self.exercise(probe.PARKED, held_exit=28)
 
+    def test_public_request_preserves_curl_exit_through_colima(self):
+        for transport, http, expected_http in ((52, "000", None), (28, "000", None), (56, "200", 200)):
+            with self.subTest(transport=transport, http=http):
+                platform = MagicMock()
+                platform.address.return_value = "127.0.0.1:8080"
+
+                def guest(command, *, timeout):
+                    fixture = f"curl() {{ printf '\\n%s' {http}; return {transport}; }}\n"
+                    result = subprocess.run(["sh", "-s"], input=(fixture + command).encode(),
+                                            capture_output=True, timeout=timeout)
+                    # Colima returns one for any nonzero guest command.
+                    return int(result.returncode != 0), result.stdout, result.stderr
+
+                platform.lab.guest.side_effect = guest
+                self.assertEqual(probe.request(platform, 0, "/lifecycle/hold", method="POST"),
+                                 (transport, expected_http, None))
+
     def test_public_request_uses_the_remaining_budget_and_refuses_expiry(self):
         platform = MagicMock()
         platform.address.return_value = "127.0.0.1:8080"
-        platform.lab.guest.return_value = (0, b"true\n200", b"")
+        platform.lab.guest.return_value = (0, b"true\n200\n0", b"")
         with patch.object(probe.time, "monotonic", return_value=10):
             self.assertEqual(probe.request(platform, 0, "/lifecycle/ready", deadline=10.125),
                              (0, 200, True))

@@ -70,6 +70,12 @@ def _process(platform, slot):
     return process
 
 
+def matches_voters(voters, expected):
+    """Raft's voter set has no wire order. Compare every exact member once."""
+    return (isinstance(voters, list) and all(type(voter) is int for voter in voters)
+            and sorted(voters) == sorted(expected))
+
+
 def membership(platform, slot, history, slots, *, deadline):
     """Read an authenticated quorum cut from the physical responder in slots."""
     identity = HISTORY.fullmatch(history) if isinstance(history, str) else None
@@ -84,8 +90,7 @@ def membership(platform, slot, history, slots, *, deadline):
             and proof.get("incarnation") == incarnation
             and proof.get("node") == platform.voters[slot]["identity"]["node"]
             and type(proof.get("member")) is int and proof["member"] == slot + 1
-            and isinstance(members, list) and all(type(member) is int for member in members)
-            and sorted(members) == [index + 1 for index in sorted(slots)]
+            and matches_voters(members, [index + 1 for index in slots])
             and all(proof.get(field) == [] for field in ("outgoing", "learners", "learners_next")),
             f"Guest membership on slot {slot} does not prove the exact settled RF3 group {history}")
     require(all(type(proof.get(field)) is int and proof[field] > 0
@@ -126,7 +131,7 @@ def _standby_attestation(platform, admitted, history, slots, *, deadline):
         scoped = group.get("history") if isinstance(group, dict) else None
         other = HISTORY.fullmatch(scoped) if isinstance(scoped, str) else None
         require(other is not None and other.group(1) != history.split("/", 1)[0]
-                and group.get("voters") == [index + 1 for index in sorted(slots)],
+                and matches_voters(group.get("voters"), [index + 1 for index in slots]),
                 "Standby occupancy does not match the prior guest replacement")
     require(type(capacity.get("profile_revision")) is int and capacity["profile_revision"] > 0
             and all(type(capacity.get(field)) is int and capacity[field] > 0

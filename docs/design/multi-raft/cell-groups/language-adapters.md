@@ -360,11 +360,13 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
 | Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
 
-A streamed response has one invocation-owned slot. A pending chunk read
-keeps that slot charged. Cancelling the response retires its forwarding
-capability and wakes the reader. A completed read returns its stream to
-the invocation only if the slot still exists. A failed or dropped read
-releases its slot and consumer.
+A streamed Fetch or object read reserves one invocation-owned response slot
+before it calls the backend. The reservation counts against the same limit as
+published responses and releases on failure, cancellation or a missing object.
+A pending chunk read keeps the published slot charged. Cancelling the
+response retires its forwarding capability and wakes the reader. A completed
+read returns its stream to the invocation only if the slot still exists.
+A failed or dropped read releases its slot and consumer.
 
 ### Alarms, queues and cron
 
@@ -949,8 +951,11 @@ read verify the checkpoint and unchanged original enrollment. The Docker
 journal must record the clean stop, retained restart and final joins. Use
 `tools/multi-raft/primitive_guest_lifecycle_probe.py --named-shutdown`
 with the runtime and an image built with `QUALIFICATION_SQL_REPLY_LOSS=1`.
-Physical runs remain due. Canonical shutdown still needs coverage of the
-remaining declared budgets.
+The CPython unmanaged materialized Quorum run at `56ba4c1e3` observed the
+parked child on Docker and RustFS. Native shutdown reached its 6,250 ms
+pre-drain limit with one public request and three application events still
+active. The owner exited with status 1 before the retained restart. The
+clean-stop and receipt checks remain open.
 
 The packaged `--standby-admission` diagnostic measures a fourth managed
 voter with the same read-only guest package as the initial voters. It starts
@@ -959,7 +964,8 @@ qualifies and activates the host through the fleet CLI with measured disk
 and cgroup usage. It reads back the original guest state in both groups
 and checks that all four voter processes join shutdown. Use
 `tools/multi-raft/primitive_guest_lifecycle_probe.py --standby-admission`
-with a packaged storage voter image.
+with a packaged storage voter image. CPython passed on four independent
+Docker voters with RustFS at `8d6cf7f42`, in managed materialized Quorum.
 
 The separate `--managed-leader` diagnostic adds the five-fault schedule
 for Node, V8 and CPython. It commits a parked guest checkpoint and a
@@ -974,8 +980,11 @@ then stops and restarts the same standby container and disk. It requires
 a fresh authenticated boot, unchanged membership, both committed states,
 and replay of the original peer write. The Docker journal verifies both
 SIGKILLs, retained boots and final joins. Use the same storage voter
-image and runtime options as the standby diagnostic. Physical validation
-and the full language matrix remain separate.
+image and runtime options as the standby diagnostic. CPython passed all five
+cuts at `8d6cf7f42` in both managed materialized Quorum and managed extent S3,
+within the original deadlines. Both runs verified the exact membership of
+each group after replacement and restart. The full language matrix remains
+open.
 
 ## Qualification
 
