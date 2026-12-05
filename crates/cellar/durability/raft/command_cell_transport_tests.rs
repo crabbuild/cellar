@@ -178,7 +178,7 @@ async fn stale_command(cut: Cut) -> anyhow::Result<()> {
                 };
                 let (reply, received) = oneshot::channel();
                 let (_cancel, cancelled) = watch::channel(false);
-                let call = WriteCall::Command(call, CommandAdmission::Public);
+                let call = WriteCall::Command(Box::new(call), CommandAdmission::Public);
                 let charge = queries::reservation(call.input_bytes() + 8192, &state.options)?;
                 let request = SendCellWrite {
                     route: captured,
