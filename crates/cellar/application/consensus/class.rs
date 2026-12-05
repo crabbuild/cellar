@@ -1610,6 +1610,7 @@ impl RaftClass {
             container_adapter: self.container_adapter.clone(),
             sandbox_catalog: self.sandbox_catalog,
             sandbox_execution: self.sandbox_execution,
+            sse: self.sse,
         }
     }
 
