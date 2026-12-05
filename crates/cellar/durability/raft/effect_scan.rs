@@ -190,7 +190,7 @@ fn scan_connection(
     let previous_binding = previous.is_some_and(|operation| {
         crate::storage::raft_binding_recovery::uses_reserved_receipt(operation)
     });
-    let mut due = preference.first_due(&invocation, &binding)?;
+    let mut due = preference.first_due(invocation, binding)?;
     if due.is_none() {
         let other = if previous.is_some_and(|operation| {
             operation.starts_with("__sys_raft_alarm_")

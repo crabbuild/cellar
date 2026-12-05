@@ -360,6 +360,12 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
 | Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
 
+A streamed response has one invocation-owned slot. A pending chunk read
+keeps that slot charged. Cancelling the response retires its forwarding
+capability and wakes the reader. A completed read returns its stream to
+the invocation only if the slot still exists. A failed or dropped read
+releases its slot and consumer.
+
 ### Alarms, queues and cron
 
 | API | Shared-group behavior |
@@ -739,8 +745,13 @@ Node passed both cuts at the
 one-cell materialized profile on Docker and RustFS at `a3f603f2b`.
 The 19.9-second attempt joined all three voters with exit zero. The
 source-pinned independent verifier checked two ledger records, two groups
-and four fault events for that JavaScript inventory cell. CPython and the
-additional namespace, image and occupancy combinations remain due.
+and four fault events for that JavaScript inventory cell. CPython passed
+both cuts across all 16 profiles at `56ba4c1e3`. Each run checked two
+ledger records, two groups and four fault events. Every voter exited zero
+without restarting. The first one-cell unmanaged materialized Quorum
+attempt stopped before voter startup after Docker reported a metadata I/O
+error. A fresh execution after the lab restarted verified both receipts
+in 23.1 seconds. The remaining JavaScript combinations still need evidence.
 
 #### Exact guest SQL retry
 
@@ -773,7 +784,11 @@ runtime layer now installs the missing library. Inventory capture passed at
 `a3f603f2b`, but the SQL and named Fetch runs stopped at provisioning because
 the captured `StorageProbe` descriptor omitted its registered alarm handler.
 The descriptor now declares both Fetch and Alarm in voter registration order.
-The CPython reruns remain due.
+At `56ba4c1e3`, the pinned Linux/aarch64 Docker image captured 1,564
+CPython package files. All 16 CPython SQL retry profiles passed on
+three independent Docker voters with RustFS. Each run verified one exact
+child result, two fault events and two groups. Every voter exited zero
+without restarting.
 
 For SQL and named Fetch at S3, the qualification transport records the
 held archive cut at the dropped command reply and at the flushed receipt
@@ -782,8 +797,11 @@ matches it to the target's receipt. A third voter holds and restores a
 covering archive in fresh local storage. It uses the receipt reader to
 check the original child identity, S3 minimum, input and exact result from
 the restored SQLite image. The report verifier checks both witnesses and
-the restored cut against the original cell and RF3 deployment. Physical S3
-runs remain due.
+the restored cut against the original cell and RF3 deployment. At
+`56ba4c1e3`, both CPython drivers passed this check in all eight S3 profiles
+per binding. The full CPython retry matrix kept the original public
+deadlines. The reports cover 32 retry cells in the partial inventory.
+Formal CG-17 acceptance still requires the complete source-bound matrix.
 
 #### Packaged alarm owner loss
 
@@ -798,13 +816,21 @@ using the development store and a host based on `21d729087`.
 For independent voters, run
 `tools/multi-raft/primitive_guest_lifecycle_probe.py --alarm-leader`
 with `--runtime Node`, `V8` or `CPython` and the verified image and lab
-paths. This diagnostic uses unmanaged materialized Quorum and two cells per
-group. It kills the ready owner before the due time and verifies the process
-cut in Docker's timestamped journal. An authenticated observer identifies the
-successor by TCP peer address and records the exact expected callback before
-the driver resumes public ingress. The diagnostic also checks cancellation,
-both occupied groups and joined shutdown. Independent RustFS evidence remains
-due.
+paths. Build that image with `QUALIFICATION_SQL_REPLY_LOSS=0`, the default
+for the alarm probe. This diagnostic uses unmanaged materialized Quorum and
+two cells per group. It kills the ready owner before the due time and verifies
+the process cut in Docker's timestamped journal. An authenticated observer
+identifies the successor by TCP peer address and records the exact expected
+callback before the driver resumes public ingress. The diagnostic also checks
+cancellation, both occupied groups and joined shutdown.
+
+CPython passed the independent Docker and RustFS alarm probe at `56ba4c1e3`.
+Docker confirmed the original owner's SIGKILL 8,752 ms before the due time.
+The higher-term successor retained the original prefix and was ready
+7,156 ms before the due time. The independent observer recorded exactly
+one callback, 599 ms after the original due time. The deleted occurrence
+stayed absent, both peer histories matched, and the surviving voters
+exited zero. The Node and V8 physical runs remain due.
 
 `node_shared_queue_isolated_extents_s3`,
 `javascript_shared_queue_isolated_extents_s3` and

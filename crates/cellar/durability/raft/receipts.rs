@@ -53,7 +53,7 @@ struct ReceiptMetadata {
 }
 
 enum InvocationObservation {
-    Retained(ReceiptMetadata),
+    Retained(Box<ReceiptMetadata>),
     Expired,
     Absent,
 }
@@ -73,6 +73,7 @@ fn observe_invocation(
         return Ok(InvocationObservation::Absent);
     }
     read_receipt_metadata(connection, id)?
+        .map(Box::new)
         .map(InvocationObservation::Retained)
         .ok_or_else(corrupt)
 }
