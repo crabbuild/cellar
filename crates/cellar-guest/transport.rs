@@ -277,7 +277,8 @@ impl Session {
             .take()
             .context("response read already pending")?;
         // The initial prefix was already returned to the language reader.
-        response.body.clear();
+        // Free it before another response can reuse its byte allowance.
+        response.body = Vec::new();
         Ok((
             ResponseRead {
                 session: self,
@@ -763,7 +764,7 @@ mod tests {
         let (reading, _) = session.start_response_read("1")?;
         reading.restore()?;
         let (reading, cancelled) = session.start_response_read("1")?;
-        assert!(reading.response.as_ref().unwrap().body.is_empty());
+        assert_eq!(reading.response.as_ref().unwrap().body.capacity(), 0);
         drop(reading);
         assert!(cancelled.has_changed().is_err());
         assert!(session.responses.lock().unwrap().is_empty());
