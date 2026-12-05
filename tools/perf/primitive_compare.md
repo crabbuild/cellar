@@ -235,6 +235,51 @@ value hashes, then reconciles producer counts and every readback observation.
 Missing, duplicated or inconsistent evidence refuses qualification. Historical
 artifacts retain their original matching client and verifier scope.
 
+### Replica convergence, ambiguity resolution and history
+
+In Raft modes the load client also polls each node's authenticated
+`GET /convergence` on its admin port. For every group the node reports
+`CellGroupObservation`: term, leader, applied, committed and persisted
+positions, membership revision, and the selected manifest's position, cell
+count and authenticated root. The root binds every cell's image commitment,
+version, witness and receipt table, and each follower verified its replayed
+images against it when it applied them. A group is quiescent when all three
+voters report one term and leader, the same applied position, and applied and
+persisted equal to committed. No proposal can then still commit, so the voters'
+selected manifests must be identical. Any difference fails the window at once
+as divergence. A group that does not quiesce within 60 seconds fails the window
+too. Every warmup, write and history window, and the Queue enqueue window
+after settlement, must converge; the controller rechecks the retained
+observations. The root is a sampled per-voter value, not a quorum
+certificate or a re-read of image bytes.
+
+An HTTP 503 reply carries the first ambiguous `CellBindingCallError`'s command
+identity (client and sequence) and target, so each unconfirmed write keeps it.
+After quiescence the client reads every key the window wrote. A worker's
+unconfirmed write is its last to that key and carries a value no other write
+uses, so the read resolves it as `committed` when it returns that value,
+`not_committed` when it returns the key's previous acknowledged value, and
+`unresolved` otherwise. Resolution never retries or replays the request. The
+row records `ambiguity_resolution`, `resolved_history_mismatches` and
+`resolved_history_verified`; the window itself still fails, because its request
+failures remain. Cellar has no public receipt lookup for binding commands, so
+this resolution is by value, not by receipt.
+
+SQL and KV add a `history` window after the read window. Worker `w` alone writes
+register `w` on cell `w mod cells`, with a unique value per write, and
+alternately reads the next worker's register. Every operation keeps its client
+invocation and completion times on one monotonic clock. With one writer per
+register and unique values, the history is linearizable exactly when no read
+returns a value that was never written or was resolved as not committed, no
+read completes before its value's write starts, no read starts after the next
+write completed, and no read observes an older write than a read that completed
+before it began. Refused writes follow the refusal rule above; a write still
+refused when the window ends cannot have committed. An unconfirmed write is
+resolved as above before the check, and an unresolved one is itself a
+violation. The row keeps the operations, the first 64 violations and their
+count; the controller reruns the checker on the retained operations. SQL reads
+use the read-only path's quorum barrier; a KV get runs as a cell command.
+
 Queue rows retain acknowledged message hashes and every attempted batch before
 verification starts. Delivery and per-queue metrics observations carry probe
 rounds and completion flags, preserving partial replies if a later probe fails.
@@ -271,6 +316,11 @@ untraced measurements. A started CAS without a completed store trace does not
 distinguish transport loss from cancellation; retain its ambiguity and actual
 readback outcome. This switch changes no lease, deadline, admission or resource
 limit.
+
+`--node-cpus N` (1 or 2) and `--node-memory-gib N` (2–4) size the three node
+containers; the store and load client keep one CPU each. The runner requires
+the Docker VM to hold three nodes plus two CPUs and five GiB, and records the
+limits in the run profile. Unset keeps one CPU and 2 GiB.
 
 For matched callback-concurrency experiments, `--max-callbacks N` (1–7) sets
 the Raft nodes' native-callback slots, which carry Queue deliveries, on the same

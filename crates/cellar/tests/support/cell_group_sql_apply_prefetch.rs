@@ -27,7 +27,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
     let cluster = if matches!(check, Check::ItemPressure | Check::ItemPressureReadFailure) {
         Cluster::with_store_log_limits(
             RaftRuntimeOptions {
-                max_groups: 2,
+                max_groups: 1,
                 ..Default::default()
             },
             root,
@@ -36,7 +36,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
             Arc::new(object_store::memory::InMemory::new()),
             Durability::Quorum,
             ClusterLogLimits {
-                max_groups: Some(2),
+                max_groups: Some(1),
                 ..Default::default()
             },
         )

@@ -30,6 +30,14 @@ pub struct CellGroupObservation {
     pub queued_linearizable_reads: usize,
     /// Logical cells in the currently applied manifest, including sealed cells.
     pub cells: u32,
+    /// Position of the selected applied manifest. Protocol-only entries can
+    /// advance `status.applied` past it without changing any cell image.
+    pub manifest_position: LogPosition,
+    /// Authenticated root of the selected applied manifest, binding every
+    /// cell's image commitment, version and witness; `None` when it has no
+    /// cells. Replicas selecting the same position must report the same root.
+    /// A sampled value, not a quorum certificate or a re-read of image bytes.
+    pub manifest_root: Option<[u8; 32]>,
     /// Compaction requires independently verified archive coverage on this log.
     pub archive_required: bool,
 }

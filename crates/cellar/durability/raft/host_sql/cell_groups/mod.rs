@@ -584,7 +584,16 @@ impl CellGroupSqlPool {
                 log.limits().max_groups,
                 log.performance(),
             ),
-            apply_admission: Budget::new(limits.node_bytes, log.limits().max_groups),
+            // Each group applies serially, but its next committed entry's
+            // prefetch takes a second item beside the active apply. Bytes
+            // remain the memory bound.
+            apply_admission: Budget::new(
+                limits.node_bytes,
+                log.limits()
+                    .max_groups
+                    .checked_mul(2)
+                    .ok_or(ExecutionError::Invalid("apply admission items"))?,
+            ),
             apply_cache: Arc::new(apply_cache::ApplyCache::default()),
             activations,
             closing: closing.clone(),
