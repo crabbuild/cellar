@@ -300,6 +300,9 @@ pub(super) fn replay(
                     ))
                 }
             }
+            images
+                .verify_facet_images(&pin)
+                .map_err(|e| super::super::ManifestError::Io(std::io::Error::other(e)))?;
             Ok(pin)
         })
         .map_err(CellGroupCheckpointError::from)?

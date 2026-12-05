@@ -44,6 +44,58 @@ pub(super) struct ImageApply<'a> {
 }
 
 impl CellGroupApplyImages {
+    pub(in crate::raft::cell_groups) fn verify_facet_images(
+        &self,
+        pin: &CellImagePin,
+    ) -> Result<(), ExecutionError> {
+        if let Some(database) = self.open_image(pin)? {
+            crate::storage::raft_facets::verify(database.connection()).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn open_image(
+        &self,
+        pin: &CellImagePin,
+    ) -> Result<Option<crate::storage::ImmutableQuery>, ExecutionError> {
+        let database = match (self, pin) {
+            (_, CellImagePin::Empty) => return Ok(None),
+            (Self::Materialized { services, .. }, CellImagePin::Materialized(pin)) => {
+                crate::storage::open_immutable_generation(
+                    pin.clone(),
+                    crate::storage::ImmutableQueryOptions {
+                        services: services.clone(),
+                        sqlite_vec: false,
+                    },
+                )
+            }
+            (
+                Self::Extents {
+                    services,
+                    cache_directory,
+                    cache_pool,
+                    cache,
+                    ..
+                },
+                CellImagePin::Extents(pin),
+            ) => {
+                let image = pin
+                    .view()
+                    .image(cache_directory.clone(), cache_pool.clone(), *cache)
+                    .map_err(storage)?;
+                crate::storage::open_immutable_extent_image(
+                    image,
+                    crate::storage::ImmutableQueryOptions {
+                        services: services.clone(),
+                        sqlite_vec: false,
+                    },
+                )
+            }
+            _ => return Err(ExecutionError::Invalid("cell image representation")),
+        };
+        database.map(Some).map_err(storage)
+    }
+
     pub(crate) fn memory_bound(&self) -> usize {
         let limits = match self {
             Self::Materialized { images, .. } => images.apply_limits(),
@@ -291,44 +343,11 @@ impl CellGroupApplyImages {
             })?;
         let effects =
             observations.measure(crate::raft::performance::Operation::SqlImageInspect, || {
-                let database = match (self, &pin) {
-                    (Self::Materialized { services, .. }, CellImagePin::Materialized(pin)) => {
-                        crate::storage::open_immutable_generation(
-                            pin.clone(),
-                            crate::storage::ImmutableQueryOptions {
-                                services: services.clone(),
-                                sqlite_vec: false,
-                            },
-                        )
-                    }
-                    (
-                        Self::Extents {
-                            services,
-                            cache_directory,
-                            cache_pool,
-                            cache,
-                            ..
-                        },
-                        CellImagePin::Extents(pin),
-                    ) => {
-                        let image = pin
-                            .view()
-                            .image(cache_directory.clone(), cache_pool.clone(), *cache)
-                            .map_err(storage)?;
-                        crate::storage::open_immutable_extent_image(
-                            image,
-                            crate::storage::ImmutableQueryOptions {
-                                services: services.clone(),
-                                sqlite_vec: false,
-                            },
-                        )
-                    }
-                    _ => return Err(ExecutionError::Invalid("apply image query")),
-                }
-                .map_err(storage)?;
-                let effects = summary::read(database.connection(), max_effect_rows)?;
-                drop(database);
-                Ok(effects)
+                let database = self
+                    .open_image(&pin)?
+                    .ok_or(ExecutionError::Invalid("apply image query"))?;
+                crate::storage::raft_facets::verify(database.connection()).map_err(storage)?;
+                summary::read(database.connection(), max_effect_rows)
             })?;
         Ok(EnrollmentImage {
             pin,

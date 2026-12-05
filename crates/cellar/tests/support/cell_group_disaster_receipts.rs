@@ -29,20 +29,27 @@ pub(in super::super) struct ReceiptWorkload {
     old: BTreeMap<String, CellVersionObservation>,
     results: BTreeMap<(String, u64), Vec<u8>>,
     filesystem: bool,
+    facets: bool,
 }
 
 impl ReceiptWorkload {
     fn new() -> Result<Self> {
-        Self::with_filesystem(false)
+        Self::with_primitives(false, false)
     }
 
-    fn with_filesystem(filesystem: bool) -> Result<Self> {
+    fn with_primitives(filesystem: bool, facets: bool) -> Result<Self> {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let mut class = RaftClass::new(
             "RecoveryCounter",
             1,
-            [if filesystem { 184 } else { 84 }; 32],
+            [if facets {
+                185
+            } else if filesystem {
+                184
+            } else {
+                84
+            }; 32],
         )?;
         if filesystem {
             class = class.filesystem(cellar::sdk::filesystem::Policy::default())?;
@@ -55,6 +62,40 @@ impl ReceiptWorkload {
             let mut result = context.identity().cell.as_str().as_bytes().to_vec();
             result.extend_from_slice(&context.identity().incarnation.bytes());
             result.extend_from_slice(input);
+            if facets {
+                let sql = context.sql();
+                let parent: u64 = sql.query_row("SELECT n FROM value", [], |row| row.get(0))?;
+                let root = sql.with_facet_database(&["account"], |child| {
+                    child.execute_batch("CREATE TABLE IF NOT EXISTS value(n)")?;
+                    let previous: Option<u64> =
+                        child.query_row("SELECT max(n) FROM value", [], |row| row.get(0))?;
+                    if let Some(previous) = previous {
+                        ensure!(
+                            previous == parent - 1,
+                            "parent and child recovered at different cuts"
+                        );
+                    } else {
+                        ensure!(parent == 1, "parent lost its child database");
+                    }
+                    child.execute("INSERT INTO value VALUES(?1)", [parent])?;
+                    Ok(child.generation())
+                })?;
+                let nested = sql.with_facet_database(&["account", "entries/β"], |child| {
+                    child.execute_batch("CREATE TABLE IF NOT EXISTS evidence(value BLOB)")?;
+                    let count: u64 =
+                        child.query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))?;
+                    ensure!(count == parent - 1, "nested child lost its archive history");
+                    child.execute("INSERT INTO evidence VALUES(?1)", [&result])?;
+                    Ok(child.generation())
+                })?;
+                ensure!(nested > root);
+                if input == [0xb7] {
+                    ensure!(sql.delete_facet_subtree(&["account"])? == 2);
+                    let generation =
+                        sql.with_facet_database(&["account"], |child| Ok(child.generation()))?;
+                    ensure!(generation > nested, "deleted facet generation was reused");
+                }
+            }
             if filesystem {
                 let storage = context.storage()?;
                 let fs = storage.fs()?;
@@ -105,6 +146,7 @@ impl ReceiptWorkload {
             old: BTreeMap::new(),
             results: BTreeMap::new(),
             filesystem,
+            facets,
         })
     }
 
@@ -286,8 +328,8 @@ impl ReceiptWorkload {
         Ok((receipt.receipt.result().to_vec(), receipt.observation()))
     }
 
-    pub(in super::super) fn has_filesystem(&self) -> bool {
-        self.filesystem
+    pub(in super::super) fn overwrites_archived_cut(&self) -> bool {
+        self.filesystem || self.facets
     }
 
     pub(in super::super) async fn overwrite_after_archive(
@@ -302,7 +344,7 @@ impl ReceiptWorkload {
                 && result != self.results[&("alpha".into(), 3)]
                 && observed.version.history == self.old["alpha"].version.history
                 && observed.version.sequence > self.old["alpha"].version.sequence,
-            "the source did not replace the archived filesystem version"
+            "the source did not replace the archived primitive version"
         );
         let manifest = cluster.voters[0]
             .owner
@@ -658,19 +700,24 @@ fn fresh_cell(_s: &Scenario, quorum: &FreshQuorum, name: &str) -> Result<CellHis
 }
 
 pub(crate) async fn registered_receipts(rooted: bool, store: Arc<dyn ObjectStore>) -> Result<()> {
-    registered_workload(rooted, store, false).await
+    registered_workload(rooted, store, false, false).await
 }
 
 pub(crate) async fn filesystem_disaster(rooted: bool, store: Arc<dyn ObjectStore>) -> Result<()> {
-    registered_workload(rooted, store, true).await
+    registered_workload(rooted, store, true, false).await
+}
+
+pub(crate) async fn facets_disaster(rooted: bool, store: Arc<dyn ObjectStore>) -> Result<()> {
+    registered_workload(rooted, store, false, true).await
 }
 
 async fn registered_workload(
     rooted: bool,
     store: Arc<dyn ObjectStore>,
     filesystem: bool,
+    facets: bool,
 ) -> Result<()> {
-    let mut workload = ReceiptWorkload::with_filesystem(filesystem)?;
+    let mut workload = ReceiptWorkload::with_primitives(filesystem, facets)?;
     let mut s =
         Box::new(Box::pin(Scenario::with_workload(rooted, store, Some(&mut workload))).await?);
     let seeds = seed_voters(&mut s, rooted).await?;
@@ -801,7 +848,7 @@ fn serving_phase<'a>(
                     .observation()
             );
         }
-        let source_calls = 4 + usize::from(w.has_filesystem());
+        let source_calls = 4 + usize::from(w.overwrites_archived_cut());
         assert_eq!(
             w.calls.load(Ordering::Acquire),
             source_calls + usize::from(ordinal != 0)

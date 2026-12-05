@@ -33,6 +33,8 @@ pub(crate) use command::schedule_unreferenced as schedule_raft_unreferenced;
 pub(crate) use command::schedule_work as schedule_raft_work;
 pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};
+pub(crate) mod raft_facets;
+pub use raft_facets::FacetDatabase;
 mod console;
 pub(crate) mod container_bindings;
 pub(crate) mod container_execution;

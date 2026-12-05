@@ -383,6 +383,16 @@ impl QueryContext<'_> {
         self.frame.storage()
     }
 
+    /// Read the named facet database from the same committed image selected
+    /// for this query. An absent facet returns `None`.
+    pub fn read_facet_database<T>(
+        &self,
+        path: &[&str],
+        callback: impl FnOnce(&super::FacetDatabase) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        crate::storage::raft_facets::read(self.frame.database().connection(), path, callback)
+    }
+
     /// Read only bytes present in this query's pinned committed generation.
     pub fn blob(&self, reference: super::RaftBlobReference) -> anyhow::Result<Vec<u8>> {
         crate::raft::effects::get_blob(

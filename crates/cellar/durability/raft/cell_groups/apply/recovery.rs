@@ -172,6 +172,7 @@ impl CellGroupApplyImages {
             }
         };
         pin.check(leaf, schema).map_err(storage)?;
+        self.verify_facet_images(&pin)?;
         Ok(pin)
     }
 }

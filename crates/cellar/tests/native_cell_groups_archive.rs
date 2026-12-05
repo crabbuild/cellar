@@ -165,6 +165,31 @@ async fn rustfs_filesystem_survives_fenced_all_voter_disk_loss() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn facets_survive_fenced_all_voter_disk_loss() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(disaster_fixture::facets_disaster(
+            rooted,
+            Arc::new(object_store::memory::InMemory::new()),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires isolated local RustFS"]
+async fn rustfs_facets_survive_fenced_all_voter_disk_loss() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(disaster_fixture::facets_disaster(
+            rooted,
+            rustfs::store("facet-disk-loss", rooted)?,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn archive_cancelled_waiter_keeps_physical_checkpoint() -> Result<()> {
     for rooted in [false, true] {
         owner_fixture::cancelled_checkpoint_read(

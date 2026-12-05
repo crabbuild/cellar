@@ -13,7 +13,7 @@ pub(super) async fn run(
     step: &Step,
     data: &std::path::Path,
 ) -> Result<()> {
-    let app = service::application()?;
+    let app = service::application(false)?;
     let schema = app.class.schema_digest();
     let name = step.input["step"].as_str().context("operator step name")?;
     if name == "init" {
