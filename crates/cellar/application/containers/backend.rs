@@ -572,6 +572,7 @@ impl Observation for ObservedInvocation {
         crate::storage::require_raft_dispatch_storage(&RaftStorageAuthority {
             resources,
             invocation: Some(invocation),
+            facet: false,
         })?;
         crate::storage::capture_raft_dispatch()?
             .ok_or(CommandFailure::Unavailable)?

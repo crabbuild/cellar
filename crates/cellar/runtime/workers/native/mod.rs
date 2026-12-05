@@ -34,6 +34,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 
 mod facets;
+pub(crate) use facets::identity_name as facet_identity_name;
 mod gate;
 #[cfg(test)]
 mod tests;

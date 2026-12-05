@@ -24,11 +24,14 @@ const ALLOCATOR: &str = "__sys_raft_facet_allocator";
 const ALLOCATOR_SCHEMA: &str = "CREATE TABLE __sys_raft_facet_allocator(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation>0))";
+const FACTORY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __sys_raft_facet_factory(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL
+            )";
 const DEPTH: usize = 3;
 const NAME_BYTES: usize = 256;
 const IMAGE_BYTES: u64 = 1024 * 1024;
 const TOTAL_BYTES: u64 = 8 * IMAGE_BYTES;
-const CHILDREN: usize = 64;
+pub(crate) const CHILDREN: usize = 64;
 const APPLICATION_ID: u32 = 0x43464143;
 
 thread_local! {
@@ -313,11 +316,30 @@ pub(super) fn edit<T>(
     callback: impl FnOnce(&FacetDatabase) -> Result<T>,
 ) -> Result<T> {
     let _editing = Edit::enter()?;
+    let (pending, child) = begin(parent, path)?;
+    let value = callback(&child)?;
+    finish(parent, pending, child)?;
+    Ok(value)
+}
+
+pub(super) struct PendingEdit {
+    path: Vec<u8>,
+    member: Option<Member>,
+    generation: u64,
+}
+
+impl FacetDatabase {
+    pub(super) fn into_connection(self) -> Connection {
+        self.database
+    }
+}
+
+pub(super) fn begin(parent: &Connection, path: &[&str]) -> Result<(PendingEdit, FacetDatabase)> {
     let path = path_bytes(path)?;
     let ancestor = parent_length(&path)?;
-    let (existing, generation, member, count, total) = as_framework_sql(|| -> Result<_> {
+    let (generation, member) = as_framework_sql(|| -> Result<_> {
         let existing = directory_exists(parent)?;
-        let (member, count, total, allocator) = if existing {
+        let (member, count, allocator) = if existing {
             if ancestor != 0 {
                 let found: bool = parent.query_row(
                     "SELECT EXISTS(SELECT 1 FROM __sys_raft_facet_databases WHERE path=?1)",
@@ -326,15 +348,15 @@ pub(super) fn edit<T>(
                 )?;
                 ensure!(found, "facet parent does not exist");
             }
-            let (count, total): (usize, u64) = parent.query_row(
-                "SELECT count(*),coalesce(sum(length(image)),0) FROM __sys_raft_facet_databases",
+            let count: usize = parent.query_row(
+                "SELECT count(*) FROM __sys_raft_facet_databases",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )?;
-            (load(parent, &path)?, count, total, allocation(parent)?)
+            (load(parent, &path)?, count, allocation(parent)?)
         } else {
             ensure!(ancestor == 0, "facet parent does not exist");
-            (None, 0, 0, 0)
+            (None, 0, 0)
         };
         let generation = match &member {
             Some(member) => member.generation,
@@ -346,7 +368,7 @@ pub(super) fn edit<T>(
                     .ok_or(CommandFailure::Overloaded)?
             }
         };
-        Ok((existing, generation, member, count, total))
+        Ok((generation, member))
     })?;
     let child = FacetDatabase {
         generation,
@@ -356,66 +378,158 @@ pub(super) fn edit<T>(
         .database
         .authorizer(Some(super::command::authorize_command))?;
     as_framework_sql(|| super::as_storage_transaction(|| child.database.execute_batch("BEGIN")))?;
-    let value = callback(&child)?;
-    as_framework_sql(|| super::as_storage_transaction(|| child.database.execute_batch("COMMIT")))?;
-    let image = child.database.serialize(MAIN_DB)?;
-    ensure!(
-        image.len() as u64 <= IMAGE_BYTES,
-        CommandFailure::Overloaded
-    );
-    image_header(&image)?;
-    let old_size = member.as_ref().map_or(0, |member| member.image.len()) as u64;
-    ensure!(
-        count <= CHILDREN
-            && total
-                .checked_sub(old_size)
-                .and_then(|n| n.checked_add(image.len() as u64))
-                .is_some_and(|n| n <= TOTAL_BYTES),
-        CommandFailure::Overloaded
-    );
-    if member
-        .as_ref()
-        .is_some_and(|member| member.image.as_slice() == &*image)
-    {
-        return Ok(value);
-    }
-    let digest = digest(&path, generation, &image);
-    // The callback never runs inside the savepoint. A caller may catch a
-    // failed edit and commit its other work without committing half a directory.
+    Ok((
+        PendingEdit {
+            path,
+            member,
+            generation,
+        },
+        child,
+    ))
+}
+
+pub(super) fn generation(parent: &Connection, path: &[&str]) -> Result<Option<u64>> {
+    use rusqlite::OptionalExtension;
+
+    let path = path_bytes(path)?;
     as_framework_sql(|| {
-        super::as_storage_transaction(|| -> Result<()> {
-            ensure!(!parent.is_autocommit(), CommandFailure::CorruptState);
-            parent.execute_batch("SAVEPOINT cellar_facet_edit")?;
-            let mut savepoint = Savepoint {
-                connection: parent,
-                released: false,
-            };
+        if !directory_exists(parent)? {
+            return Ok(None);
+        }
+        Ok(parent
+            .query_row(
+                "SELECT generation FROM __sys_raft_facet_databases WHERE path=?1",
+                [&path],
+                |row| row.get(0),
+            )
+            .optional()?)
+    })
+}
+
+pub(super) fn bind_factory(parent: &Connection, path: &[&str], binding: &[u8; 32]) -> Result<u64> {
+    edit(parent, path, |child| {
+        as_framework_sql(|| {
+            child.database.execute_batch(FACTORY_SCHEMA)?;
+            child.database.execute(
+            "INSERT INTO __sys_raft_facet_factory VALUES(1,?1) ON CONFLICT(singleton) DO NOTHING",
+            [binding.as_slice()],
+        )?;
+            let installed: Vec<u8> = child.database.query_row(
+                "SELECT digest FROM __sys_raft_facet_factory WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(installed == binding, CommandFailure::UnsupportedCapability);
+            Ok(child.generation())
+        })
+    })
+}
+
+pub(super) fn finish(
+    parent: &Connection,
+    pending: PendingEdit,
+    child: FacetDatabase,
+) -> Result<()> {
+    pending.finish(parent, child.into_connection()).map(drop)
+}
+
+impl PendingEdit {
+    pub(super) fn finish(self, parent: &Connection, child: Connection) -> Result<bool> {
+        let Self {
+            path,
+            member,
+            generation,
+        } = self;
+        as_framework_sql(|| super::as_storage_transaction(|| child.execute_batch("COMMIT")))?;
+        let image = child.serialize(MAIN_DB)?;
+        ensure!(
+            image.len() as u64 <= IMAGE_BYTES,
+            CommandFailure::Overloaded
+        );
+        image_header(&image)?;
+        let (existing, count, total): (bool, usize, u64) = as_framework_sql(|| {
+            let existing = directory_exists(parent)?;
             if !existing {
-                parent.execute_batch(SCHEMA)?;
-                parent.execute_batch(ALLOCATOR_SCHEMA)?;
+                ensure!(
+                    member.is_none() && generation == 1,
+                    CommandFailure::CorruptState
+                );
+                return Ok((false, 0, 0));
             }
-            if member.is_some() {
-                parent.execute(
-                    "UPDATE __sys_raft_facet_databases SET image=?2,digest=?3 WHERE path=?1",
-                    rusqlite::params![path, &*image, digest],
+            if let Some(member) = &member {
+                let current: u64 = parent.query_row(
+                    "SELECT generation FROM __sys_raft_facet_databases WHERE path=?1",
+                    [&path],
+                    |row| row.get(0),
                 )?;
+                ensure!(current == member.generation, CommandFailure::Unavailable);
             } else {
-                parent.execute(
+                ensure!(
+                    allocation(parent)?.checked_add(1) == Some(generation),
+                    CommandFailure::Unavailable
+                );
+            }
+            let (count, total) = parent.query_row(
+                "SELECT count(*),coalesce(sum(length(image)),0) FROM __sys_raft_facet_databases",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((true, count, total))
+        })?;
+        let old_size = member.as_ref().map_or(0, |member| member.image.len()) as u64;
+        ensure!(
+            count <= CHILDREN
+                && (member.is_some() || count < CHILDREN)
+                && total
+                    .checked_sub(old_size)
+                    .and_then(|n| n.checked_add(image.len() as u64))
+                    .is_some_and(|n| n <= TOTAL_BYTES),
+            CommandFailure::Overloaded
+        );
+        if member
+            .as_ref()
+            .is_some_and(|member| member.image.as_slice() == &*image)
+        {
+            return Ok(false);
+        }
+        let digest = digest(&path, generation, &image);
+        // The callback never runs inside the savepoint. A caller may catch a
+        // failed edit and commit its other work without committing half a directory.
+        as_framework_sql(|| {
+            super::as_storage_transaction(|| -> Result<()> {
+                ensure!(!parent.is_autocommit(), CommandFailure::CorruptState);
+                parent.execute_batch("SAVEPOINT cellar_facet_edit")?;
+                let mut savepoint = Savepoint {
+                    connection: parent,
+                    released: false,
+                };
+                if !existing {
+                    parent.execute_batch(SCHEMA)?;
+                    parent.execute_batch(ALLOCATOR_SCHEMA)?;
+                }
+                if member.is_some() {
+                    parent.execute(
+                        "UPDATE __sys_raft_facet_databases SET image=?2,digest=?3 WHERE path=?1",
+                        rusqlite::params![path, &*image, digest],
+                    )?;
+                } else {
+                    parent.execute(
                 "INSERT INTO __sys_raft_facet_databases(generation,path,image,digest) VALUES(?1,?2,?3,?4)",
                 rusqlite::params![generation, path, &*image, digest],
             )?;
-                parent.execute(
-                    "INSERT INTO __sys_raft_facet_allocator(singleton,generation) VALUES(1,?1)
+                    parent.execute(
+                        "INSERT INTO __sys_raft_facet_allocator(singleton,generation) VALUES(1,?1)
                  ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
-                    [generation],
-                )?;
-            }
-            parent.execute_batch("RELEASE cellar_facet_edit")?;
-            savepoint.released = true;
-            Ok(())
-        })
-    })?;
-    Ok(value)
+                        [generation],
+                    )?;
+                }
+                parent.execute_batch("RELEASE cellar_facet_edit")?;
+                savepoint.released = true;
+                Ok(())
+            })
+        })?;
+        Ok(true)
+    }
 }
 
 pub(super) fn delete(parent: &Connection, path: &[&str]) -> Result<usize> {

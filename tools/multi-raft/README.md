@@ -1237,10 +1237,13 @@ qualification. It establishes no throughput or recovery-time claim.
 
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
-fresh output directory for each run. The drill checks parent and nested child
-rollback together, compares child generations and SQL ledgers after the
-original disks are erased, and checks the ledgers again on all three fresh
-voters after retained restart. It uses the existing operation deadlines.
+fresh output directory for each run. The workload uses public
+`Context::facets` with a factory declared on its Raft class. It checks
+factory and startup binding admission, buffered Fetch, nested RPC,
+abort, subtree deletion, and parent and child rollback. It compares the
+child generations and SQL ledgers after the original disks are erased,
+then checks the ledgers on all three fresh voters after retained restart.
+It uses the existing operation deadlines.
 
 The controller owns the complete disposable deployment and is its sole launcher.
 It persists permanent component generation revocation under a launch/restart
