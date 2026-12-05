@@ -122,6 +122,17 @@ class GuestLifecycleProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.RunnerError, "different group histories"):
             self.exercise(probe.PARKED, bad_profile_after={"groups": changed})
 
+    def test_observes_the_same_exact_membership_in_any_voter_order(self):
+        deployment = probe.STANDBY_DEPLOYMENT
+        groups = [{"history": namespace + "/" + "a" * 32 + "/" + "b" * 32,
+                   "voters": [1, 2, 4], "cells": deployment["occupancy"]} for namespace in ("probe", "sql")]
+        view = {"mode": deployment["namespace"], "image": deployment["image"], "minimum": deployment["minimum"]}
+        views = [(0, 200, {**view, "slot": slot, "groups": [{**group, "voters": voters} for group in groups]})
+                 for slot, voters in ((0, [4, 1, 2]), (3, [2, 4, 1]))]
+        with patch.object(probe, "request", side_effect=views):
+            self.assertEqual(probe.observe_profiles(None, (0, 3), deployment, expected=groups, members=(1, 2, 4)),
+                             groups)
+
     def test_refuses_a_missing_post_checkpoint_write(self):
         with self.assertRaisesRegex(probe.RunnerError, "lost a checkpoint"):
             self.exercise({**probe.PARKED, "neighbor": None})

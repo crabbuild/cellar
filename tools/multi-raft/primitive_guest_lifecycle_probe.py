@@ -225,6 +225,7 @@ def request(platform, slot, path, *, method="GET", observer=False, payload=None,
 
 def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 2, 3)):
     groups = expected
+    voters = sorted(members)
     for slot in slots:
         code, status, view = request(platform, slot, "/observe", observer=True)
         require(code == 0 and status == 200 and view["slot"] == slot
@@ -233,12 +234,13 @@ def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 
                 "A voter did not prove the selected guest deployment")
         observed = view["groups"]
         require(isinstance(observed, list) and len(observed) == 2
-                and all(coverage.matches(group["history"], GROUP_HISTORY)
+                    and all(isinstance(group, dict) and coverage.matches(group["history"], GROUP_HISTORY)
                         and group["history"].startswith(namespace + "/")
-                        and group["voters"] == list(members)
+                            and replacement.matches_voters(group["voters"], voters)
                         and type(group["cells"]) is int and group["cells"] == deployment["occupancy"]
                         for group, namespace in zip(observed, ("probe", "sql"), strict=True)),
                 "A voter did not prove both occupied RF3 groups")
+        observed = [{**group, "voters": voters} for group in observed]
         require(groups is None or observed == groups, "Guest voters reported different group histories")
         groups = observed
     return groups
@@ -667,12 +669,12 @@ def exercise_managed_leader(platform, processes, record, deployment):
 
     admitted = admit_empty_standby(platform, processes, record, deployment)
     movements = {}
+    record["replacements"] = movements
     for history in (probe, sql):
         source = select_guest_leader(platform, INITIAL, history, occupancy, SURVIVOR)
         initial, joined = replacement.replace(platform, history, source=source["slot"],
                                               removed=REMOVED, admitted=admitted)
         movements[history] = {"initial": initial, "joined": joined}
-    record["replacements"] = movements
     expected = [{**group, "voters": [slot + 1 for slot in RECOVERED]} for group in groups]
     observe_profiles(platform, RECOVERED, deployment, expected=expected,
                      members=tuple(slot + 1 for slot in RECOVERED))

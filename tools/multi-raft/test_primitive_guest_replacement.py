@@ -39,6 +39,7 @@ class GuestReplacementTests(unittest.TestCase):
 
     def test_replays_the_same_reservation_and_requires_a_newer_quorum_cut(self):
         calls = []
+        self.standby["groups"][0]["voters"] = [4, 1, 2]
         moves = iter(({"phase": "Seeding", "settled": False, "observed_revision": 12},
                       {"phase": "Complete", "settled": True, "observed_revision": 14}))
 
@@ -76,6 +77,14 @@ class GuestReplacementTests(unittest.TestCase):
         advances = [payload for _, endpoint, payload, _ in calls if endpoint.endswith("/advance")]
         self.assertEqual(advances, [{"reservation": reserves[0]["reservation"],
                                      "attestation": reserves[0]["attestation"], "from_s3": False}] * 2)
+
+    def test_rejects_wrong_or_duplicate_prior_voters(self):
+        for voters in ([1, 3, 4], [1, 1, 4], [True, 2, 4]):
+            with self.subTest(voters=voters):
+                self.standby["groups"][0]["voters"] = voters
+                with patch.object(replacement, "_available", side_effect=[self.proof(0, [1, 2, 3]), self.standby]):
+                    with self.assertRaisesRegex(replacement.RunnerError, "prior guest replacement"):
+                        replacement.replace(self.platform, self.SQL, source=0, removed=2, admitted=self.admitted)
 
     def test_rejects_unrelated_standby_capacity_and_regressed_retained_membership(self):
         deadline = time.monotonic() + 3
