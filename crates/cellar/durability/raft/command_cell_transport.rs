@@ -171,7 +171,7 @@ impl CellRemoteReceiptResponse {
 }
 
 enum WriteCall {
-    Command(CellCommandCall, CommandAdmission),
+    Command(Box<CellCommandCall>, CommandAdmission),
     Binding(wire::binding::TargetCall),
     Probe(CellCommandProbe),
     Enrollment(CellEnrollmentCall),
@@ -348,7 +348,7 @@ impl RaftTransport {
                 route,
                 cell,
                 member,
-                WriteCall::Command(call, admission),
+                WriteCall::Command(Box::new(call), admission),
                 Some(keys),
                 deadline,
             )

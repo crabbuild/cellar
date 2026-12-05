@@ -77,13 +77,11 @@ pub(super) fn decode_name(stored: &str) -> Result<Vec<u16>> {
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| error("invalid Workflow journal step name"))?;
-    let pairs = bytes.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(error("invalid Workflow journal step name"));
     }
-    let units: Vec<_> = pairs
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-        .collect();
+    let units: Vec<_> = pairs.iter().copied().map(u16::from_be_bytes).collect();
     if JournalName::new(&units).exact != stored {
         return Err(error("invalid Workflow journal step name"));
     }

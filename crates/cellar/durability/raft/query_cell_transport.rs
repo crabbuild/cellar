@@ -446,7 +446,7 @@ impl State {
 
 pub(super) enum IncomingCall {
     Shared(CellQueryCall),
-    Command(wire::command::CellCommandCall, CommandAdmission),
+    Command(Box<wire::command::CellCommandCall>, CommandAdmission),
     Binding(wire::binding::TargetCall),
     CommandProbe(crate::raft::query_wire::command::CellCommandProbe),
     Enrollment(crate::raft::query_wire::enrollment::CellEnrollmentCall),
@@ -510,7 +510,9 @@ impl IncomingCall {
         }
         if let Some(admission) = route.command_admission() {
             return Ok(Self::Command(
-                wire::command::CellCommandCall::decode_admitted(bytes, limit, admission)?,
+                Box::new(wire::command::CellCommandCall::decode_admitted(
+                    bytes, limit, admission,
+                )?),
                 admission,
             ));
         }
@@ -561,7 +563,7 @@ impl IncomingCall {
                 Self::Name(call) => state.execute_cell_name(route, call, deadline).await,
                 Self::Command(call, admission) => {
                     state
-                        .execute_cell_command(route, call, deadline, admission)
+                        .execute_cell_command(route, *call, deadline, admission)
                         .await
                 }
                 Self::CommandProbe(call) => {

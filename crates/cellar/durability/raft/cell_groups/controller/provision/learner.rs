@@ -172,7 +172,7 @@ impl UnmanagedAdmission {
 
 #[derive(Clone)]
 enum SeedReceipt {
-    Managed(Admission),
+    Managed(Box<Admission>),
     Unmanaged(UnmanagedRepairSeed),
 }
 
@@ -256,7 +256,7 @@ pub(super) enum Selection<'a> {
 impl Selection<'_> {
     fn receipt(&self) -> SeedReceipt {
         match self {
-            Self::Managed { admission, .. } => SeedReceipt::Managed((*admission).clone()),
+            Self::Managed { admission, .. } => SeedReceipt::Managed(Box::new((*admission).clone())),
             Self::Unmanaged(admission) => SeedReceipt::Unmanaged(admission.seed.clone()),
         }
     }
