@@ -27,26 +27,37 @@ function snapshotResponse(value) {
 async function snapshot(ctx) {
   const fs = ctx.fs;
   const metadata = await fs.stat(PUBLISHED);
-  check(metadataJson(await fs.lstat(PUBLISHED)) === metadataJson(metadata), "lstat changed the file");
+  check(
+    metadataJson(await fs.lstat(PUBLISHED)) === metadataJson(metadata),
+    "lstat changed the file",
+  );
   try {
     await fs.stat(STAGED);
     throw new Error("renamed file remains reachable under its old name");
   } catch (error) {
-    if (error.code !== "Filesystem" ||
-        error.errno !== "ENOENT" ||
-        error.outcome !== "not_committed") {
+    if (
+      error.code !== "Filesystem" ||
+      error.errno !== "ENOENT" ||
+      error.outcome !== "not_committed"
+    ) {
       throw error;
     }
   }
   const file = await fs.open(PUBLISHED);
   let payload;
   try {
-    check(metadataJson(await file.fstat()) === metadataJson(metadata), "descriptor selected a different inode");
+    check(
+      metadataJson(await file.fstat()) === metadataJson(metadata),
+      "descriptor selected a different inode",
+    );
     payload = bytesToBase64(await file.readExact(PAYLOAD.length));
   } finally {
     await file.close();
   }
-  check(payload === bytesToBase64(await fs.readFile(PUBLISHED)), "file APIs disagree");
+  check(
+    payload === bytesToBase64(await fs.readFile(PUBLISHED)),
+    "file APIs disagree",
+  );
   return {
     scope: ctx.identity.scope,
     file: metadata,
@@ -64,7 +75,11 @@ class Files {
       await ctx.storage.apply({
         filesystem_checks: [{ path: STAGED, present: false }],
         filesystem_mutations: [
-          { op: "write_file", path: STAGED, data_base64: bytesToBase64(PAYLOAD) },
+          {
+            op: "write_file",
+            path: STAGED,
+            data_base64: bytesToBase64(PAYLOAD),
+          },
         ],
         puts: { business: { published: true, bytes: PAYLOAD.length } },
       });
@@ -76,14 +91,21 @@ class Files {
       await fs.rename(STAGED, PUBLISHED);
       await fs.utimens(PUBLISHED, MTIME_NS);
       check(
-        metadataJson(await retiredFile.fstat()) === metadataJson(await fs.stat(PUBLISHED)),
+        metadataJson(await retiredFile.fstat()) ===
+          metadataJson(await fs.stat(PUBLISHED)),
         "rename changed the file behind its open descriptor",
       );
       await fs.sync();
-      return snapshotResponse({ original_inode: inode, snapshot: await snapshot(ctx) });
+      return snapshotResponse({
+        original_inode: inode,
+        snapshot: await snapshot(ctx),
+      });
     }
     if (incoming.method === "GET" && incoming.url.endsWith("/recover")) {
-      check(retiredFile !== undefined, "original descriptor was never captured");
+      check(
+        retiredFile !== undefined,
+        "original descriptor was never captured",
+      );
       const old = retiredFile;
       retiredFile = undefined;
       let retired;
@@ -112,7 +134,10 @@ const app = {
     const nested = await ctx
       .cell("FILES", "document")
       .fetch(request(incoming.url, { method: incoming.method }));
-    return response(nested.body, { status: nested.status, headers: nested.headers });
+    return response(nested.body, {
+      status: nested.status,
+      headers: nested.headers,
+    });
   },
   cells: { Files },
 };

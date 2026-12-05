@@ -134,7 +134,7 @@ RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hi
 EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
 # Audited roots and the workspace crates whose items they re-export.
 EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
-                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx"}
+                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx", "cellar_egress": "cellar-egress"}
 EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
 TYPE_KINDS = {"struct", "enum", "union", "trait"}
 NAMESPACES = {**dict.fromkeys(("module", "extern_crate", "struct", "enum", "union", "trait", "trait_alias",
@@ -1166,19 +1166,17 @@ def check_kv_operator_recovery(ledger, observations, entry, scenario, config):
     require(original[1:] == recovered[1:] == [expected_value],
             "KV operator recovery must preserve the expected external value bytes")
     require(subjects["kv-edit-receipt-replayed"] == cuts[0], "KV operator recovery must replay the original receipt")
-    identity = revision
-    if scenario == "retry":
-        lost = subjects["commit-reply-lost"]
-        require(len(lost) == 1 and subjects["same-id-reconciled"] == subjects["kv-edit-conflict-refused"] == lost,
-                "KV operator retry must replay the original signed edit and refuse changed input under it")
-        identity = lost[0]
-        history = revision.split(":")[1]
-        require(re.fullmatch(rf"kv-edit/{history}/[0-9a-f]{{24}}/[1-9][0-9]*/{re.escape(revision)}", identity),
-                "KV operator retry identity must bind the signed request to its committed revision")
-    records = [row for row in ledger["records"] if row["identity"] == identity]
-    require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
-            and records[0]["expected"]["outcome"] == "committed",
+    records = [row for row in ledger["records"] if row["symbol"] == "cellar::sdk::kv::EditIdentity"]
+    require(len(records) == 1 and records[0]["expected"]["outcome"] == "committed",
             "Recovered KV revision lacks a committed edit in its original ledger")
+    identity = records[0]["identity"]
+    history = revision.split(":")[1]
+    require(re.fullmatch(rf"kv-edit/{history}/[0-9a-f]{{24}}/[1-9][0-9]*/{re.escape(revision)}", identity),
+            "KV operator identity must bind the signed request to its committed revision")
+    if scenario == "retry":
+        require(subjects["commit-reply-lost"] == subjects["same-id-reconciled"]
+                == subjects["kv-edit-conflict-refused"] == [identity],
+                "KV operator retry must replay the original signed edit and refuse changed input under it")
 
 
 def check_kv_retained_readback(ledger, observations, entry, scenario):

@@ -138,6 +138,116 @@ still require the declared symbols, faults and deployment cells through their
 normal public APIs. The inventory is partial, several scenarios lack runnable
 drivers, and no complete coverage report is accepted.
 
+### Current-main audit at `5d96ef324`
+
+CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
+target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
+first six exercise scoped guest, Queue, SQL or KV paths. Case 31's
+manifest and refusal test passed on Linux. The other 25 still need named
+drivers that exercise their full oracles. The partial catalog lists 38
+entries, 2,473 classified symbols, 2,797 unclassified symbols and 6,560
+required coverage cells across 3,200 planned executions.
+
+The native macOS export audit resolves the `cellar-egress` re-exports and
+finds 85 required symbols missing from the catalog's classification. These
+include 67 container and egress exports, 12 verification and archive
+exports, five unmanaged replacement methods and the KV edit identity.
+
+The strict [TLA+ audit](qualification.md#bounded-tla-model-checking)
+completed 11 model configurations and reproduced four open obligations.
+They cover progress after a late archive update, freshness at recovery
+publication, settlement of an abandoned invocation and collection across
+a protected prefix. Resolve each obligation against the current runtime
+and retain the corresponding fault evidence. The continued archive scan
+from #312 already spans bounded turns in one live inventory. The
+cursor-enabled model passes its bounded check. The owning restart and
+real-store collection path still needs qualification.
+
+The task gate also requires CG-13 and retained evidence for completed
+dependencies. Plan validation still stops at the missing CG-01 record.
+Keep real Docker and RustFS runs source-pinned and admit case evidence
+only after the full public-path, fault and deployment requirements pass.
+
+The first [Docker and RustFS pilot](primitive-runner.md#docker-platform)
+verified 13 coverage cells across five passing executions. SQL retry
+passed at managed materialized Quorum and managed extent S3. Managed SQL
+voter replacement and Queue retry passed at materialized Quorum. Signed KV
+edit retry passed at extent S3. The managed extent-S3 KV clock execution
+failed its rewind assertion. It began the readbacks 1,663 ms before the
+original expiry and completed the observation 1,722 ms after that expiry.
+Two traced reruns failed at the initial native TTL put and at the later
+rearm assertion, respectively. The second reached the rearm after the
+before-expiry readbacks. The rearm fixture now bounds relative expiration
+using the committed expiry cutoff and the receiver's wall samples, as the
+KV implementation does. A Docker rerun at fixture-only `d84ba60c3` used the
+same voter and CLI binaries. Its extent-S3 readback batch still took 3,673 ms
+with 968 ms left before the original expiry. Two voter-side resource reads
+completed in 18 and 19 ms. The full readback batch missed the rewind window
+before reaching the rearm assertion. The managed extent-Quorum control on
+the same fixture snapshot passed the SDK, native HTTP and Axum cells,
+including the rearm and newer-generation readbacks. A second extent-S3
+rerun traced the exact SDK absent readback. The batch took 4,427 ms with
+951 ms left before expiry. The SDK command took 4,417 ms, including 3,543 ms
+in its callback.
+
+Two fresh managed extent-S3 runs at the same fixture revision then passed
+the SDK, native HTTP and Axum cells with binding phases enabled. The
+readback batches took 902 and 1,079 ms with 1,611 and 1,771 ms available
+before the first original expiry, respectively. The SDK callbacks spent
+777 and 888 ms across source proof, target reservation, source arm and the
+child receipt. The earlier failures remain in the report. Its six distinct
+passing cells cover the managed extent profiles at occupancy one, with
+both durability minima. The intermittent deadline and the full clock case
+remain open. The slow callback has yet to recur with its binding phases
+enabled.
+
+The signed KV edit identity is now a cataloged operator primitive. Its
+ledger binds the exact signed edit to the original history and revision
+after receipt replay and changed-input refusal. The compiled export audit
+has 84 additional exports still absent from the catalog.
+
+Three further managed extent-S3 clock runs at `9a9ecb2fa` used independent
+Docker voters, RustFS and the original deadlines. Two passed. In the third,
+the readback batch took 21,637 ms with 1,344 ms left before the first original
+expiry. Native HTTP and Axum waited about 3,070 ms for archive proof. The
+SDK callback spent 6,766 ms reaching source proof, 3,760 ms on target
+reservation, 4,986 ms reaching the source arm proof and 5,026 ms obtaining
+the child result. An independent host build overlapped the slow attempt.
+The trace locates latency at the durability waits and leaves its cause
+open. A fourth run on the same image, without the host build and with
+archive tracing enabled, passed all three paths. Its readback took 1,378 ms
+with 1,770 ms remaining, and the SDK source and target ran on the same
+voter. The four-run report retains the failed attempt alongside the three
+passes. The earlier deadline failures remain relevant.
+
+At `390d7b625`, three managed extent-S3 capacity probes passed on
+independent Docker voters with RustFS. The same-group, forwarded source
+loss and forwarded target loss runs preserved the original interruption
+receipts and the full 128 KiB target. Each reused exactly one receipt slot
+and refused the next admission. The runner observed the selected SIGKILL
+and both survivor exits. The target-loss run recorded one startup restart
+before the cut. The five-second command and kill budget and the 60-second
+reconciliation budget stayed in force. Reservation-reply loss,
+business-reply loss and independent S3 WAL pressure remain open.
+
+The managed disaster fixture now acquires archive holds inside its owning
+execution domain. Both seal catch-up regressions passed locally with the
+original timeout. Initial Linux Docker and RustFS diagnostics stopped at
+unobserved recovery confirmation cuts. Those test images omitted the Python
+fence controller and the cold recovery operator. With those dependencies
+restored, both cuts reached the cold operator, which rejected the lab's
+initial namespace prefix. The corrected lab uses a fresh `cell-groups/`
+prefix that satisfies the operator's isolation check. On `39f09f62c`,
+`rustfs_transition_disaster_selects_complete_closure` passed for unpublished
+parents and published child S3 tails in both image modes with the original
+deadlines. The run retained the cold operator's independent fence, replay,
+and refusal checks. An isolated published-child run returned `Unavailable`
+at source capture on materialized images. A fresh repeat of
+`rustfs_disaster_retry_and_old_token_refusal` passed in both image modes,
+including retries with the original command IDs and refusal of old tokens.
+This fixture runs its Raft hosts in one test process. The late-archive
+freshness and progress obligations remain open.
+
 ### Priorities after #276
 
 Main `9c3fa7a43` includes the public adapter follow-up (#275) and native
@@ -156,7 +266,7 @@ exports still need classification.
 
 | Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
-| P0. Settle the exact child at capacity | Independent RustFS voters survived separate source and target leader kills with a full 128 KiB target, separate group leaders, and exhausted receipt and client quotas. Both materialized Quorum cuts returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. Hosted controls cover S3 at both ends and routed WAL pressure. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Repeat independent full-capacity and WAL cuts at S3. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
+| P0. Settle the exact child at capacity | Independent Docker voters with RustFS passed separate source and target leader kills with a full 128 KiB target and exhausted receipt and client quotas at materialized Quorum and extent S3. The extent-S3 same-group cut also passed. All returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Run the independent S3 WAL-pressure cut. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
 | P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback. Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
 | P0. Qualify provider, network and language owners | Supervised Destroy passed at materialized Quorum and extent S3. Engine runs also proved materialized Quorum provider restart, invocation relays and outbound interception after owner loss. Independent Docker and RustFS voters passed exact SQL reply loss on Node and V8 and both named Fetch reply-loss cuts on Node. All three runtimes passed hosted dependent typed RPC replay and parked context revocation. | Verify the lease callback and physical relay exit together on both Engine profiles. Review volume recovery fencing and validate capture and restore. Rerun the corrected CPython SQL, named Fetch and alarms. Close the compound S3 write deadline, prove forwarded delivery and held S3 recovery with independent guest voters, and run the 1,184 planned language cells for formal qualification. |
 | P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
@@ -381,9 +491,9 @@ group apply. The priorities supported by that evidence are:
    refusal before enqueue. A sealed cell RPC is
    [definite only when no root checkpoint](progress.md#sealed-cell-rpc-refusals-after-a-checkpoint-stay-ambiguous--2026-11-29)
    of its invocation committed first.
-6. **Complete formal acceptance.** Of CG-17's 32 cases, only case 31 has an
-   [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29);
-   it passes against the still partial inventory.
+6. **Complete formal acceptance.** At this checkpoint, case 31 had the
+   first [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29)
+   and passed against the partial inventory.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
    queries now follow a route superseded by a split, merge or move.

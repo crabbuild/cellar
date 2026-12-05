@@ -803,10 +803,11 @@ class CoverageTests(unittest.TestCase):
                 revision = f"cg1:{'a' * 64}:2"
                 size = coverage.KV_OPERATOR_VALUE_BYTES
                 cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
-                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}" if scenario == "retry" else revision
+                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}"
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
-                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
+                records = [row for row in records if row["symbol"] != "cellar::sdk::kv::EditIdentity"]
+                records.append({"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
                                 "expected": outcome, "observed": outcome,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
@@ -1329,7 +1330,8 @@ class ExportAuditTests(unittest.TestCase):
         "codecs": ["cellar::sdk::primitives", "cellar::sdk::primitives::web", "cellar::sdk::web",
                    "cellar::sdk::web::Request", "cellar::sdk::web::Request::new", "cellar::sdk::web::Request::url"],
         "container": ["cellar_container::ControllerProvider", "cellar_container::ControllerProvider::new",
-                      "cellar_container::controller", "cellar_container::controller::Reply"],
+                      "cellar_container::controller", "cellar_container::controller::Reply",
+                      "cellar_container::Rules", "cellar_container::Rules::new"],
     }
 
     def setUp(self):
@@ -1358,11 +1360,16 @@ class ExportAuditTests(unittest.TestCase):
         self.container.use(self.container.root, "controller::Reply", "Reply", reply, visibility="crate")
         self.provider = provider
         self.logic, self.ltx = Rustdoc("cellar_logic"), Rustdoc("cellar_ltx")
+        self.egress = Rustdoc("cellar_egress")
+        rules = self.egress.struct(self.egress.root, "Rules", methods=("new",))
+        self.container.use(self.container.root, "cellar_egress::Rules", "Rules",
+                           self.container.foreign(self.egress, rules))
         self.inventory = {"entries": [{"id": key, "symbols": list(symbols)} for key, symbols in self.SYMBOLS.items()],
                           "unclassified": []}
 
     def docs(self):
-        return {doc.crate: doc.json() for doc in (self.cellar, self.container, self.native, self.logic, self.ltx)}
+        return {doc.crate: doc.json()
+                for doc in (self.cellar, self.container, self.native, self.logic, self.ltx, self.egress)}
 
     def audit(self, inventory=None, modes=None):
         docs = self.docs()
@@ -1508,10 +1515,10 @@ class ExportAuditTests(unittest.TestCase):
         macos = Rustdoc("cellar_ltx", "aarch64-apple-darwin").json()
         with self.assertRaisesRegex(coverage.CoverageError, "Mixed rustdoc targets"):
             coverage.audit_exports(self.inventory, lambda mode: {**data, "cellar_ltx": macos})
-        egress = Rustdoc("cellar_egress")
-        self.cellar.use(self.sdk, "cellar_egress::Helper", "Helper",
-                        self.cellar.foreign(egress, egress.function(egress.root, "Helper")))
-        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_egress"):
+        other = Rustdoc("cellar_other")
+        self.cellar.use(self.sdk, "cellar_other::Helper", "Helper",
+                        self.cellar.foreign(other, other.function(other.root, "Helper")))
+        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_other"):
             self.audit()
 
     def test_generation_exposes_unstable_options_only_to_rustdoc(self):
@@ -1778,7 +1785,8 @@ class RunCheckTests(unittest.TestCase):
         size = coverage.KV_OPERATOR_VALUE_BYTES
         payload = f"{size}/{coverage.sha(b'v' * size)}"
         cut = f"{revision}/{payload}"
-        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+        record = {"symbol": "cellar::sdk::kv::EditIdentity",
+                  "identity": f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}",
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
             ("kv-edit-reply-lost", [cut]), ("leader-killed", ["old"]),
@@ -1805,6 +1813,11 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "original receipt"):
             check()
         events[-2]["subjects"] = [cut]
+        signed = record["identity"]
+        record["identity"] = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
+            check()
+        record["identity"] = signed
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()
@@ -1815,7 +1828,7 @@ class RunCheckTests(unittest.TestCase):
         identity = f"kv-edit/{history}/{'b' * 24}/1/{revision}"
         size = coverage.KV_OPERATOR_VALUE_BYTES
         cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
-        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
+        record = {"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
             ("commit-reply-lost", identity), ("kv-edit-reply-lost", cut),
@@ -1834,12 +1847,13 @@ class RunCheckTests(unittest.TestCase):
         swapped = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
         for index in (0, 3, 5):
             events[index]["subjects"] = [swapped]
+        record["identity"] = swapped
         with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
         for index in (0, 3, 5):
             events[index]["subjects"] = [identity]
         record["identity"] = revision
-        with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
 
     def test_kv_readback_requires_original_reads_and_the_restarted_voter(self):

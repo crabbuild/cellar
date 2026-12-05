@@ -24,7 +24,10 @@ const CellarApp = {
         if (error.code === "ContextExpired" && error.outcome === "unknown") {
           service.cancelled++;
         } else {
-          service.failure = { code: error.code ?? null, outcome: error.outcome ?? null };
+          service.failure = {
+            code: error.code ?? null,
+            outcome: error.outcome ?? null,
+          };
         }
       } finally {
         service.exited++;
@@ -32,10 +35,14 @@ const CellarApp = {
       return response("held handler returned", { status: 500 });
     }
     if (incoming.url.endsWith("/recover")) {
-      if (incoming.method !== "PATCH" ||
-          !incoming.headers.some(([name, value]) => name === "x-service" && value === "ordinary") ||
-          incoming.body.length !== 4 ||
-          ![0, 255, 128, 42].every((byte, index) => incoming.body[index] === byte)) {
+      if (
+        incoming.method !== "PATCH" ||
+        !incoming.headers.some(
+          ([name, value]) => name === "x-service" && value === "ordinary",
+        ) ||
+        incoming.body.length !== 4 ||
+        ![0, 255, 128, 42].every((byte, index) => incoming.body[index] === byte)
+      ) {
         throw new Error("invalid recovered request");
       }
       service.recovered++;

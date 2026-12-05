@@ -10,8 +10,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine as _;
-use cellar::management::EditIdentity;
-use cellar::sdk::kv::{EditExpiration, RevisionCondition};
+use cellar::sdk::kv::{EditExpiration, EditIdentity, RevisionCondition};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -22,6 +21,7 @@ const KEY: &str = "case26/operator-revision";
 const CONDITION: &str = "cellar::sdk::kv::RevisionCondition";
 const VALIDATE: &str = "cellar::sdk::kv::RevisionCondition::validate";
 const EXPIRATION: &str = "cellar::sdk::kv::EditExpiration";
+const EDIT_IDENTITY: &str = "cellar::sdk::kv::EditIdentity";
 const ORIGINAL: &str = "original";
 const COMMITTED: &str = "committed";
 
@@ -336,14 +336,10 @@ impl KvOperator {
             identity.sequence,
             after.revision,
         );
-        let record_identity = if leader.is_none() {
+        if leader.is_none() {
             faults.push(Path::Admin, "commit-reply-lost", &receipt_identity);
-            &receipt_identity
-        } else {
-            &after.revision
-        };
+        }
         faults.push(Path::Admin, "kv-edit-reply-lost", &after.proof_identity());
-        self.committed_record(deployment, EXPIRATION, &after, record_identity)?;
         self.committed = Some(after);
         self.edit = Some(PendingEdit {
             request,
@@ -426,8 +422,10 @@ impl KvOperator {
                 &edit_request.receipt_identity,
             );
         }
+        let receipt_identity = edit_request.receipt_identity.clone();
+        self.committed_record(deployment, EDIT_IDENTITY, &retained, &receipt_identity)?;
         let clear = edit(
-            Some(&committed.revision),
+            Some(&retained.revision),
             "unexpiring",
             EditExpiration::Never,
         );
@@ -438,7 +436,7 @@ impl KvOperator {
             b"unexpiring",
             None,
         )?;
-        ensure!(cleared.history == committed.history && cleared.number == committed.number + 1);
+        ensure!(cleared.history == retained.history && cleared.number == retained.number + 1);
         self.committed_record(deployment, EXPIRATION, &cleared, &cleared.revision)
     }
 }
@@ -449,7 +447,7 @@ impl FamilyDriver for KvOperator {
     }
 
     fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
-        [CONDITION, VALIDATE, EXPIRATION]
+        [CONDITION, VALIDATE, EXPIRATION, EDIT_IDENTITY]
             .into_iter()
             .map(|symbol| (symbol, vec![Path::Admin]))
             .collect()

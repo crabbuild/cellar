@@ -110,6 +110,7 @@ impl ExpiringKey {
         leader: &Slot,
         path: Path,
         text: &str,
+        committed_cutoff_ms: Option<i64>,
     ) -> Result<Self> {
         let key = format!("case30/clock/{}", path.name());
         let command = Command::new(client_id()?, 1)?;
@@ -121,6 +122,12 @@ impl ExpiringKey {
             .await
             .with_context(|| format!("{} KV TTL put on voter {}", path.name(), leader.index))?;
         let after = observe_clock(deployment, leader).await?.wall_ms;
+        // Raft binds a relative TTL to the receiver's wall clock floored by
+        // its committed expiry cutoff, even when the clock was rewound.
+        let (before, after) = match committed_cutoff_ms {
+            Some(cutoff) => (before.max(cutoff), after.max(cutoff)),
+            None => (before, after),
+        };
         ensure!(reply.is_null(), "{key} put: {reply}");
         let peer = &deployment.slots[(leader.index + 2) % 3].public;
         let state = observe(deployment, peer, &key).await?;
@@ -136,7 +143,7 @@ impl ExpiringKey {
                     == json!({"value":{"text":text},"list":listing(&[
                         json!({"name":key,"metadata":metadata,"expiration":expiry})
                     ])}),
-            "{key} TTL or committed state differs: {state}"
+            "{key} TTL or committed state differs for clock interval [{before}, {after}]: {state}"
         );
         Ok(Self {
             path,
@@ -218,7 +225,7 @@ pub(super) async fn exercise(
     let keys = try_join_all(
         Path::APPLICATION
             .into_iter()
-            .map(|path| ExpiringKey::create(deployment, old, path, TEXT)),
+            .map(|path| ExpiringKey::create(deployment, old, path, TEXT, None)),
     )
     .await?;
     let writer = view(deployment, old.index, GROUP).await?;
@@ -443,9 +450,15 @@ pub(super) async fn exercise(
     // A later value at the same key has its own expiry. Move past every old
     // expiry again while the new values are still inside their own lifetimes.
     let rearmed = try_join_all(keys.iter().map(|key| async {
-        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED)
-            .await
-            .with_context(|| format!("rearming KV TTL for {}", key.key))?;
+        let fresh = ExpiringKey::create(
+            deployment,
+            successor,
+            key.path,
+            REARMED,
+            committed_expiry.witness.cutoff_ms,
+        )
+        .await
+        .with_context(|| format!("rearming KV TTL for {}", key.key))?;
         ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
         Ok::<_, anyhow::Error>((key.expiry_floor_ms, fresh))
     }))
@@ -552,7 +565,7 @@ pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
     let mut lab = Lab::open(execution.plan())?;
     let owner = &deployment.slots[0];
     let original = select_leader(&deployment, VOTERS, GROUP, owner.index).await?;
-    let key = ExpiringKey::create(&deployment, owner, Path::Sdk, TEXT).await?;
+    let key = ExpiringKey::create(&deployment, owner, Path::Sdk, TEXT, None).await?;
     let still_live = observe(&deployment, &deployment.slots[1].public, &key.key).await?;
     ensure!(still_live == key.state);
 

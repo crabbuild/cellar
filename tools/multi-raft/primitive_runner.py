@@ -68,7 +68,11 @@ BINDING_CAPACITY_OPTIONS = {
     "binding-capacity-forwarded-source": BINDING_CAPACITY_FORWARD_SOURCE,
     "binding-capacity-forwarded-target": BINDING_CAPACITY_FORWARD_TARGET,
 }
-BINDING_CAPACITY_FORWARD_KILLS = {BINDING_CAPACITY_FORWARD_SOURCE: 2, BINDING_CAPACITY_FORWARD_TARGET: 1}
+BINDING_CAPACITY_KILLS = {
+    BINDING_CAPACITY_PROBE: 2,
+    BINDING_CAPACITY_FORWARD_SOURCE: 2,
+    BINDING_CAPACITY_FORWARD_TARGET: 1,
+}
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
@@ -203,7 +207,7 @@ def voter_deployment(planned):
     case = planned.get("case")
     if case in BINDING_CAPACITY_OPTIONS.values():
         deployment.update(binding_capacity=True, physical_controls=True)
-        if case in BINDING_CAPACITY_FORWARD_KILLS:
+        if case != BINDING_CAPACITY_PROBE:
             deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     if queue_retry:
@@ -325,9 +329,9 @@ def binding_capacity_probe(execution, option="binding-capacity"):
     require((execution["entry"], execution["scenario"]) == ("sql-binding", "leader"),
             "The dependent capacity probe needs a SQL leader deployment")
     deployment = execution["deployment"]
-    require((deployment["namespace"], deployment["feature"], deployment["image"],
-             deployment["minimum"], deployment["occupancy"]) == ("managed", "native", "materialized", "quorum", 2),
-            "The dependent capacity probe requires managed native materialized Quorum occupancy two")
+    require((deployment["namespace"], deployment["feature"], deployment["occupancy"]) == ("managed", "native", 2)
+            and deployment["image"] in ("materialized", "extents") and deployment["minimum"] in ("quorum", "s3"),
+            "The dependent capacity probe requires managed native RF3 occupancy two")
     return {**execution, "case": BINDING_CAPACITY_OPTIONS[option], "diagnostic": True}
 
 
@@ -532,8 +536,6 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     sql_retry = planned.get("guest_sql_retry")
     named_retry = planned.get("guest_named_retry")
     binding_capacity = planned["case"] in BINDING_CAPACITY_OPTIONS.values()
-    if binding_capacity:
-        require(platform.name == "development", "The dependent capacity probe requires the development platform")
     if guest_retry:
         require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
         guest_storage_retry(planned, guest_retry)
@@ -592,11 +594,12 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                 if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES):
                     require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
                             "The guest probe's voters did not exit cleanly")
-                killed = BINDING_CAPACITY_FORWARD_KILLS.get(planned["case"])
+                killed = BINDING_CAPACITY_KILLS.get(planned["case"])
                 if killed is not None:
-                    expected_exits = {slot: -signal.SIGKILL if slot == killed else 0 for slot in range(slots)}
+                    kill_exit = 128 + signal.SIGKILL if platform.name == "docker" else -signal.SIGKILL
+                    expected_exits = {slot: kill_exit if slot == killed else 0 for slot in range(slots)}
                     require(attempt["voter_exits"] == expected_exits,
-                            f"The forwarded capacity probe requires SIGKILL of slot {killed} and clean survivor exits")
+                            f"The capacity probe requires SIGKILL of slot {killed} and clean survivor exits")
                 completion = output if binding_capacity else (directory / "stderr.log").read_text()
                 require(PROBE_COMPLETION[planned["case"]] in completion.splitlines(),
                         "The probe did not exercise its deployment")
@@ -832,7 +835,6 @@ def main():
                 require(args.platform == "docker", "The KV lease-expiry probe requires Docker")
                 executions = [kv_lease_expiry_probe(executions[0])]
             elif args.probe in BINDING_CAPACITY_OPTIONS:
-                require(args.platform == "development", "The dependent capacity probe requires the development platform")
                 executions = [binding_capacity_probe(executions[0], args.probe)]
             elif guest_sql:
                 require(args.platform == "docker", f"The {runtime} SQL probe requires Docker")
