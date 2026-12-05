@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::engine_api::HttpResponse;
 use cellar::sdk::{
     streams::{ByteReadable, ByteWriter, IdentityTransformStream},
     websocket::{Message, SocketEvent, Upgrade, WebSocket},
@@ -40,9 +41,44 @@ pub struct Session {
     body_finished: AtomicBool,
     sockets: Mutex<HashMap<u64, WebSocket>>,
     upgrades: Mutex<HashMap<u64, Upgrade>>,
-    responses: Mutex<HashMap<String, cellar::engine_api::HttpResponse>>,
-    cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    responses: Mutex<HashMap<String, ResponseSlot>>,
     sequence: std::sync::atomic::AtomicU64,
+}
+
+struct ResponseSlot {
+    response: Option<HttpResponse>,
+    cancelled: watch::Sender<()>,
+}
+
+/// A pending read keeps its slot charged while polling the body outside the lock.
+struct ResponseRead<'a> {
+    session: &'a Session,
+    id: &'a str,
+    response: Option<HttpResponse>,
+}
+
+impl ResponseRead<'_> {
+    fn restore(mut self) -> Result<()> {
+        // The caller may have cancelled the capability after the pull returned.
+        // Only an existing slot can receive the stream back.
+        let mut responses = self.session.responses.lock().unwrap();
+        let slot = responses
+            .get_mut(self.id)
+            .context("response reader cancelled")?;
+        slot.response = self.response.take();
+        Ok(())
+    }
+}
+
+impl Drop for ResponseRead<'_> {
+    fn drop(&mut self) {
+        if self.response.is_some() {
+            // A dropped or failed read cannot resume its stream. Release both
+            // the body and its admission, even if the caller never cancels it.
+            let retired = self.session.responses.lock().unwrap().remove(self.id);
+            drop(retired);
+        }
+    }
 }
 
 /// Retain the language driver after an early response head. The native event
@@ -179,7 +215,7 @@ impl Session {
     pub(crate) fn response_capacity(&self, context: &Context, limits: &Limits) -> Result<()> {
         self.check(context)?;
         ensure!(
-            self.cancellations.lock().unwrap().len() < limits.max_batch_operations,
+            self.responses.lock().unwrap().len() < limits.max_batch_operations,
             Validation
         );
         Ok(())
@@ -188,7 +224,7 @@ impl Session {
     pub(crate) fn retain_response(
         &self,
         context: &Context,
-        mut response: cellar::engine_api::HttpResponse,
+        mut response: HttpResponse,
         limits: &Limits,
     ) -> Result<Value> {
         self.check(context)?;
@@ -196,14 +232,18 @@ impl Session {
         if let Some(source) = response.stream.take() {
             response.stream = Some(crate::chunk_stream::bounded(source, limits.max_body_bytes)?);
         }
-        let mut cancellations = self.cancellations.lock().unwrap();
         let mut responses = self.responses.lock().unwrap();
         ensure!(
-            cancellations.len() < limits.max_batch_operations,
+            responses.len() < limits.max_batch_operations,
             "response capability limit"
         );
         let retained = responses.values().fold(0usize, |total, response| {
-            total.saturating_add(response.body.len())
+            total.saturating_add(
+                response
+                    .response
+                    .as_ref()
+                    .map_or(0, |value| value.body.len()),
+            )
         });
         ensure!(
             retained.saturating_add(response.body.len()) <= limits.max_body_bytes,
@@ -214,9 +254,44 @@ impl Session {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .to_string();
         let metadata = json!({"forward":id,"status":response.status,"headers":response.headers,"body":STANDARD.encode(&response.body),"stream":response.stream.is_some(),"websocket":response.websocket.is_some()});
-        cancellations.insert(id.clone(), watch::channel(false).0);
-        responses.insert(id, response);
+        responses.insert(
+            id,
+            ResponseSlot {
+                response: Some(response),
+                cancelled: watch::channel(()).0,
+            },
+        );
         Ok(metadata)
+    }
+
+    fn start_response_read<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Result<(ResponseRead<'a>, watch::Receiver<()>)> {
+        let mut responses = self.responses.lock().unwrap();
+        let slot = responses
+            .get_mut(id)
+            .context("unknown response capability")?;
+        let mut response = slot
+            .response
+            .take()
+            .context("response read already pending")?;
+        // The initial prefix was already returned to the language reader.
+        response.body.clear();
+        Ok((
+            ResponseRead {
+                session: self,
+                id,
+                response: Some(response),
+            },
+            slot.cancelled.subscribe(),
+        ))
+    }
+
+    fn take_response(&self, id: &str) -> Result<HttpResponse> {
+        let slot = self.responses.lock().unwrap().remove(id);
+        slot.and_then(|slot| slot.response)
+            .context("unknown response capability")
     }
 
     /// Publish a completed response while the original driver drains background
@@ -257,13 +332,7 @@ impl Session {
             if let Some(headers) = &headers {
                 values::headers(headers)?;
             }
-            self.cancellations.lock().unwrap().remove(id);
-            let mut response = self
-                .responses
-                .lock()
-                .unwrap()
-                .remove(id)
-                .context("unknown response capability")?;
+            let mut response = self.take_response(id)?;
             if let Some(headers) = headers {
                 response.headers = headers;
             }
@@ -360,25 +429,11 @@ impl Session {
             }
             "response.read" => {
                 let id = field(&value, "id")?;
-                let mut cancelled = self
-                    .cancellations
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .context("unknown response capability")?
-                    .subscribe();
-                let mut response = self
-                    .responses
-                    .lock()
-                    .unwrap()
-                    .remove(id)
-                    .context("unknown response capability")?;
-                // The initial prefix was already returned to the language reader.
-                response.body.clear();
+                let (mut reading, mut cancelled) = self.start_response_read(id)?;
                 let bytes = cellar::asyncrt::select_biased! { "response cancellation wins a pending read";
                     _ = cancelled.changed() => bail!("response reader cancelled"),
                     result = async {
-                        match response.stream.as_mut() {
+                        match reading.response.as_mut().and_then(|value| value.stream.as_mut()) {
                             Some(stream) => stream.next().await.transpose().map_err(anyhow::Error::msg),
                             None => Ok(None),
                         }
@@ -390,17 +445,15 @@ impl Session {
                         "stream chunk exceeds body limit"
                     );
                 }
-                self.responses.lock().unwrap().insert(id.into(), response);
+                reading.restore()?;
                 Ok(
                     json!({"done":bytes.is_none(),"body":STANDARD.encode(bytes.unwrap_or_default())}),
                 )
             }
             "response.cancel" => {
                 let id = field(&value, "id")?;
-                if let Some(cancelled) = self.cancellations.lock().unwrap().remove(id) {
-                    let _ = cancelled.send(true);
-                }
-                self.responses.lock().unwrap().remove(id);
+                let cancelled = self.responses.lock().unwrap().remove(id);
+                drop(cancelled);
                 Ok(Value::Null)
             }
             "response.upgrade" => {
@@ -482,13 +535,7 @@ impl Session {
                     Validation
                 );
                 let response_id = field(&value, "response")?;
-                self.cancellations.lock().unwrap().remove(response_id);
-                let mut response = self
-                    .responses
-                    .lock()
-                    .unwrap()
-                    .remove(response_id)
-                    .context("unknown response capability")?;
+                let mut response = self.take_response(response_id)?;
                 let socket = context.accept_websocket(&mut response).await?;
                 let id = socket.id();
                 self.sockets.lock().unwrap().insert(id, socket);
@@ -673,6 +720,55 @@ fn frame_limit(bytes: usize, limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response_session() -> Session {
+        let session = Session::default();
+        session.responses.lock().unwrap().insert(
+            "1".into(),
+            ResponseSlot {
+                response: Some(HttpResponse {
+                    status: 200,
+                    body: vec![1, 2, 3],
+                    stream: None,
+                    headers: Vec::new(),
+                    websocket: None,
+                    write_position: None,
+                    observed_position: None,
+                }),
+                cancelled: watch::channel(()).0,
+            },
+        );
+        session
+    }
+
+    #[tokio::test]
+    async fn cancelled_response_read_cannot_restore_a_capability() -> Result<()> {
+        let session = response_session();
+        let (reading, mut cancelled) = session.start_response_read("1")?;
+        assert_eq!(session.responses.lock().unwrap().len(), 1);
+        assert!(session.start_response_read("1").is_err());
+
+        let slot = session.responses.lock().unwrap().remove("1");
+        drop(slot);
+        assert!(cancelled.changed().await.is_err());
+        assert!(reading.restore().is_err());
+        assert!(session.take_response("1").is_err());
+        assert!(session.responses.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_response_read_releases_admission() -> Result<()> {
+        let session = response_session();
+        let (reading, _) = session.start_response_read("1")?;
+        reading.restore()?;
+        let (reading, cancelled) = session.start_response_read("1")?;
+        assert!(reading.response.as_ref().unwrap().body.is_empty());
+        drop(reading);
+        assert!(cancelled.has_changed().is_err());
+        assert!(session.responses.lock().unwrap().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn inbound_frames_use_raw_byte_limits_before_language_encoding() {

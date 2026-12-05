@@ -360,6 +360,12 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
 | Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
 
+A streamed response has one invocation-owned slot. A pending chunk read
+keeps that slot charged. Cancelling the response retires its forwarding
+capability and wakes the reader. A completed read returns its stream to
+the invocation only if the slot still exists. A failed or dropped read
+releases its slot and consumer.
+
 ### Alarms, queues and cron
 
 | API | Shared-group behavior |
