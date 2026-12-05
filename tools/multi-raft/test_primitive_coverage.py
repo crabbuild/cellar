@@ -803,10 +803,11 @@ class CoverageTests(unittest.TestCase):
                 revision = f"cg1:{'a' * 64}:2"
                 size = coverage.KV_OPERATOR_VALUE_BYTES
                 cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
-                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}" if scenario == "retry" else revision
+                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}"
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
-                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
+                records = [row for row in records if row["symbol"] != "cellar::sdk::kv::EditIdentity"]
+                records.append({"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
                                 "expected": outcome, "observed": outcome,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
@@ -1784,7 +1785,8 @@ class RunCheckTests(unittest.TestCase):
         size = coverage.KV_OPERATOR_VALUE_BYTES
         payload = f"{size}/{coverage.sha(b'v' * size)}"
         cut = f"{revision}/{payload}"
-        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+        record = {"symbol": "cellar::sdk::kv::EditIdentity",
+                  "identity": f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}",
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
             ("kv-edit-reply-lost", [cut]), ("leader-killed", ["old"]),
@@ -1811,6 +1813,11 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "original receipt"):
             check()
         events[-2]["subjects"] = [cut]
+        signed = record["identity"]
+        record["identity"] = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
+            check()
+        record["identity"] = signed
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()
@@ -1821,7 +1828,7 @@ class RunCheckTests(unittest.TestCase):
         identity = f"kv-edit/{history}/{'b' * 24}/1/{revision}"
         size = coverage.KV_OPERATOR_VALUE_BYTES
         cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
-        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
+        record = {"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
             ("commit-reply-lost", identity), ("kv-edit-reply-lost", cut),
@@ -1840,12 +1847,13 @@ class RunCheckTests(unittest.TestCase):
         swapped = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
         for index in (0, 3, 5):
             events[index]["subjects"] = [swapped]
+        record["identity"] = swapped
         with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
         for index in (0, 3, 5):
             events[index]["subjects"] = [identity]
         record["identity"] = revision
-        with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
 
     def test_kv_readback_requires_original_reads_and_the_restarted_voter(self):

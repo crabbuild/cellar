@@ -250,7 +250,8 @@
       "symbols": [
         "cellar::sdk::kv::RevisionCondition",
         "cellar::sdk::kv::RevisionCondition::validate",
-        "cellar::sdk::kv::EditExpiration"
+        "cellar::sdk::kv::EditExpiration",
+        "cellar::sdk::kv::EditIdentity"
       ],
       "owners": [
         "crates/cellar/application/kv/mod.rs",
@@ -265,7 +266,7 @@
       "paths": ["admin"],
       "permission": "Peer-authenticated operator with the exact namespace",
       "proof": "Evaluate the conditional edit at the current namespace owner under its configured minimum",
-      "ordering": "Full logical history-qualified conditional revisions in Raft; Fleet decimal conditions remain supported",
+      "ordering": "Raft revisions and signed edit identities carry the full history. Fleet accepts decimal conditions",
       "recovery": "Preserve revision and expiry through movement and retained restart",
       "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions",
       "refusals": {}
