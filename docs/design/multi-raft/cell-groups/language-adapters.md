@@ -987,6 +987,33 @@ within the original deadlines. Both runs verified the exact membership of
 each group after replacement and restart. The full language matrix remains
 open.
 
+### Increment 6 status
+
+On main `2b2b9a7`, the inventory lists nine entries per language and
+`check-catalog` counts 592 JavaScript and 592 Python cells, as decision 6
+requires. The runner plans every one of them, and it stages packaged Node,
+V8 and CPython voters. Runnable drivers cover only the `retry` scenario of
+`cell-storage`, `sql-binding` and `named-cell-bindings` in each language:
+96 cells, about 8 percent. The other 1,088 cells have no driver.
+
+| Scenario | Cells | Entries | Driven |
+| --- | --- | --- | --- |
+| `retry` | 288 | All nine | 96 |
+| `leader` | 288 | All nine | 0 |
+| `shutdown` | 288 | All nine | 0 |
+| `movement` | 128 | Cell storage, alarms and cron, filesystem, WebSocket | 0 |
+| `archive` | 96 | Cell storage, alarms and cron, filesystem | 0 |
+| `disaster` | 96 | Cell storage, alarms and cron, filesystem | 0 |
+
+The `leader` drivers come first. Their five faults match the
+`--managed-leader` guest diagnostic in
+[the lifecycle probe](../../../../tools/multi-raft/primitive_guest_lifecycle_probe.py),
+and case 14's [fault schedule](../../../../crates/cellar/tests/support/cell_group_primitive_leader.rs)
+is independent of the family driver. Guest executions therefore join that
+schedule, as case 26 already dispatches guest SQL. The `shutdown` drivers
+follow from the packaged named-shutdown diagnostic. No driver result is
+evidence until it runs on the Docker platform.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per
