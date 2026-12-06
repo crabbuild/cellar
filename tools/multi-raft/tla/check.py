@@ -20,9 +20,10 @@ MODELS = {
     "ManagedFrozenRecovery": "CellGroupRecovery",
     "ArchiveCollection": "ArchiveCollection",
     "CursorCollection": "ArchiveCollection",
+    "RestartCollection": "ArchiveCollection",
     "ReadAuthority": "ReadAuthority",
     "InvocationSettlement": "InvocationSettlement",
-    "ReceiptOwner": "InvocationSettlement",
+    "PreOwnerSettlement": "InvocationSettlement",
     "BindingReservation": "BindingReservation",
 }
 MUTATIONS = {
@@ -34,13 +35,18 @@ MUTATIONS = {
         "InterruptWithoutChild": "TerminalAccountsForOriginalChild",
         "AllocateSeparateSeal": "SettlementStaysInBudget",
     },
-    "ReceiptOwner": {
+    "InvocationSettlement": {
         "LateFinal": "UniqueOutcome",
         "InterruptBeforeChild": "TerminalAccountsForChild",
         "NewRetryIdentity": "ChildAppliesOnce",
     },
     "FrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
     "ManagedFrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
+    "ArchiveCollection": {
+        "IgnoreHold": "LiveObjectsSurvive",
+        "IgnorePendingParent": "LiveObjectsSurvive",
+        "IgnoreWatermark": "LiveObjectsSurvive",
+    },
     "CursorCollection": {
         "IgnoreHold": "LiveObjectsSurvive",
         "IgnorePendingParent": "LiveObjectsSurvive",
@@ -89,9 +95,10 @@ WITNESSES = {
         "ReceiptBudgetSealUnreachable", "ClientBudgetSealUnreachable",
         "ByteBudgetSealUnreachable", "AbortRaceUnreachable",
     ),
-    "ReceiptOwner": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
+    "InvocationSettlement": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
     "FrozenRecovery": ("FrozenRaceUnreachable", "ChildrenRecoveryUnreachable"),
     "ManagedFrozenRecovery": ("FrozenRaceUnreachable", "AdvancedCutUnreachable"),
+    "ArchiveCollection": ("HeldPrefixDrainedUnreachable", "ContinuedListingUnreachable"),
     "CursorCollection": ("HeldPrefixDrainedUnreachable",),
     "ReadAuthority": ("JointReadUnreachable", "ConcurrentWriteUnreachable"),
     "CellGroupDurability": ("EndToEndUnreachable", "SecondGroupIndependentUnreachable"),
@@ -105,18 +112,19 @@ WITNESSES = {
 }
 
 
-# Keep the previous recovery policy as a regression control.
+# Keep each previous policy as a regression control.
 HISTORICAL = {
     "LateArchiveProgress": ("CellGroupRecovery", "temporal", "EveryLockedRecoveryServes"),
     "LateArchiveCAS": ("CellGroupRecovery", "invariant", "PublicationUsesCurrentHead"),
+    # Before the receipt owner, nothing settled an abandoned parent.
+    "UnfinishedParent": ("PreOwnerSettlement", "temporal", "AbandonedInvocationSettles"),
+    # Rereading only the first page starves behind a protected prefix.
+    "StarvedCollection": ("RestartCollection", "temporal", "GarbageDrains"),
 }
 
 
 # These counterexamples use the current-policy models.
-GAPS = {
-    "UnfinishedParent": ("InvocationSettlement", "temporal", "AbandonedInvocationSettles"),
-    "StarvedCollection": ("ArchiveCollection", "temporal", "GarbageDrains"),
-}
+GAPS = {}
 
 
 def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=None):

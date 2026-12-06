@@ -155,12 +155,15 @@ exports, five unmanaged replacement methods and the KV edit identity.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
-controls. The managed recovery freeze addresses both schedules. Two current
-model obligations cover settlement of an abandoned invocation and collection
-across a protected prefix. The continued archive scan
-from #312 already spans bounded turns in one live inventory. The
-cursor-enabled model passes its bounded check. The owning restart and
-real-store collection path still needs qualification.
+controls. The managed recovery freeze addresses both schedules. On 2026-12-06,
+both remaining progress gaps closed against the implemented rules, and strict
+mode passed with no open gap. The receipt owner settles an abandoned invocation
+exactly once. The continued archive inventory from #312 drains garbage behind a
+protected prefix. Their previous policies remain historical controls; see the
+[closed gaps](qualification.md#closed-progress-gaps). The owner's physical
+fault runs remain required, and so does a production owner for archive
+collection with its restart and real-store qualification. No model result
+accepts a formal CG-17 case.
 
 The task gate also requires CG-13 and retained evidence for completed
 dependencies. Plan validation still stops at the missing CG-01 record.
