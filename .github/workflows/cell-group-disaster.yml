@@ -60,7 +60,7 @@ jobs:
           for line in (root/'build.log').read_text().splitlines():
               m=re.search(r'Executable .* \(([^()]+)\)$',line)
               if not m: continue
-              path=pathlib.Path(m.group(1)); name=path.name.rsplit('-',1)[0]
+              path=pathlib.Path(m.group(1)).resolve(); name=path.name.rsplit('-',1)[0]
               if name not in wanted: continue
               # Run from the build tree so CARGO_BIN_EXE helpers and the
               # source-relative fence controller keep their original paths.
