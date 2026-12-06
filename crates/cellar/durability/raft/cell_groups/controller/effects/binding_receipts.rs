@@ -187,6 +187,12 @@ pub(super) async fn resume(
         .await;
     }
     turn::check_result(stored.result())?;
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    if minimum == Durability::S3 {
+        if let Some(parent) = qualification_parent(pending) {
+            crate::binding_settlement_probe::receipt_proved(cell, parent, id);
+        }
+    }
     let proven = Proven(Confirmation {
         key: pending.key.clone(),
         digest: pending.digest,
@@ -378,6 +384,15 @@ pub(super) async fn retire_claim(
         (receipt, candidate_lost, outcome),
     )
     .await
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+fn qualification_parent(pending: &Pending) -> Option<CommandId> {
+    CommandId::new(
+        ClientId::new(pending.key.client).ok()?,
+        pending.key.sequence,
+    )
+    .ok()
 }
 
 async fn finish(

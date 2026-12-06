@@ -48,6 +48,8 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(argv[0], "cargo")
                 self.assertEqual(argv[argv.index("--test") + 1], target)
                 package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar-main", None))
+                if suite in ("binding-settlement", "binding-settlement-output-loss"):
+                    features = "qualification-sql-reply-loss"
                 self.assertEqual(argv[argv.index("-p") + 1], package)
                 self.assertEqual(argv[argv.index("--features") + 1] if features else None,
                                  features)

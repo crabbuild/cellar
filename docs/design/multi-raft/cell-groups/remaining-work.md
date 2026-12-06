@@ -219,6 +219,29 @@ with 1,770 ms remaining, and the SDK source and target ran on the same
 voter. The four-run report retains the failed attempt alongside the three
 passes. The earlier deadline failures remain relevant.
 
+On main `42d509387`, five real RustFS runs of the ordinary provider SDK
+matrix passed in both image modes and at both minima. Extent/S3 Create
+took 556–828 ms across those runs. Twelve additional isolated extent/S3
+Create runs took 547–702 ms. These runs kept the original five-second
+deadline. The earlier intermittent latency remains open.
+The managed extent/S3 KV clock rerun on the same revision built and
+provisioned independent Docker voters. The runner stopped before the
+workload because the KV driver's declared coverage omits the six
+expiry-witness symbols now in the inventory.
+
+The private S3 settlement output-loss fixture now arms the archive write
+fault at the committed command's typed output handoff. The old fixture
+searched for an operation name inside uploaded bytes and missed the cut
+even as RustFS published later archive positions. The replacement passed
+with the development store and real RustFS in both image modes. It keeps
+the original deadlines and checks that the maintenance receipt is
+reconciled under the original ID before application traffic. The original
+parent and child return `Interrupted` and the child's committed state advances
+only on the next invocation. Separate RustFS controls exercised receipt,
+client and full-image capacity. Those controls used in-process voters.
+The independent Docker extent/S3 capacity probe also passed on main
+`42d509387` with a voter process kill and the original deadlines.
+
 At `390d7b625`, three managed extent-S3 capacity probes passed on
 independent Docker voters with RustFS. The same-group, forwarded source
 loss and forwarded target loss runs preserved the original interruption
