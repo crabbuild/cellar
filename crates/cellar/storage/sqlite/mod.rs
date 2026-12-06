@@ -4940,6 +4940,14 @@ pub(crate) fn raft_visible_alarm() -> anyhow::Result<Option<i64>> {
     .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
 }
 
+/// Read the cron schedule from the same immutable image as its history.
+pub(crate) fn raft_cron_alarm_time() -> anyhow::Result<Option<i64>> {
+    with(RAFT_STORAGE_SCOPE, |connection| {
+        as_framework_sql(|| crate::application::consensus::native_work::cron_alarm_time(connection))
+    })
+    .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
+}
+
 /// Diagnostic alarm counters in the admitted command or immutable query,
 /// including a claim held by the running handler.
 pub(crate) fn raft_alarm_counters(

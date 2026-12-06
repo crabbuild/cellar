@@ -277,6 +277,20 @@ pub(crate) fn visible_alarm(db: &Connection, active: Option<[u8; 16]>) -> Result
         .optional()?)
 }
 
+/// Report the armed calendar or retry time independently of the claim lease.
+pub(crate) fn cron_alarm_time(db: &Connection) -> Result<Option<i64>> {
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT scheduled_ms FROM __sys_raft_native_work WHERE reason='alarm'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn facet_alarm(
     db: &Connection,
     facet: u64,

@@ -190,11 +190,14 @@ async fn exercise(cluster: &mut Cluster, original: i64) -> Result<()> {
                             && row["ended_at"].is_number(),
                         "cron did not settle without a retry: {observed}"
                     );
-                    // The terminal history and the next installation can be
-                    // observed at separate committed checkpoints.
-                    if observed["active_alarm"].is_number() {
+                    // The terminal row can commit while this occurrence's
+                    // original installation is still claimed.
+                    if let Some(alarm) = observed["active_alarm"]
+                        .as_i64()
+                        .filter(|at| *at != original)
+                    {
                         ensure!(
-                            observed["active_alarm"] == original + i64::try_from(MINUTE_MS)?,
+                            alarm == original + i64::try_from(MINUTE_MS)?,
                             "cron rearmed the wrong occurrence: {observed}"
                         );
                         break;

@@ -215,6 +215,7 @@ fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
     // Other callback reasons never appear as the alarm's counters.
     arm(&db, "queue", 50_000)?;
     assert_eq!(alarm_counters(&db)?, None);
+    assert_eq!(cron_alarm_time(&db)?, None);
     arm(&db, "alarm", 10)?;
     assert_eq!(alarm_counters(&db)?, counters(10, 0, 0, 0, false));
     let first = due(&db, 10)?.unwrap();
@@ -226,13 +227,16 @@ fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
         alarm_counters(&db)?,
         counters(i64::try_from(leased_until)?, 1, 0, 0, true)
     );
+    assert_eq!(cron_alarm_time(&db)?, Some(10));
     assert_eq!(visible_alarm(&db, Some(first.generation))?, None);
     assert!(retry_failed(&db, &first, leased_until, 10, true)?);
     assert_eq!(alarm_counters(&db)?, counters(2_010, 1, 1, 1, false));
+    assert_eq!(cron_alarm_time(&db)?, Some(2_010));
     let second = due(&db, 2_010)?.unwrap();
     assert!(claim(&db, &second, 2_010)?);
     complete(&db, &second, 2_010 + second.lease_ms)?;
     assert_eq!(alarm_counters(&db)?, None);
+    assert_eq!(cron_alarm_time(&db)?, None);
     Ok(())
 }
 

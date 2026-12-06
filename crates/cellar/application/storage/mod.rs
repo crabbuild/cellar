@@ -895,6 +895,14 @@ impl Storage {
             .is_empty())
     }
 
+    pub(super) fn cron_alarm_time(&self) -> Result<Option<i64>> {
+        if self.is_raft() {
+            self.data_scope()?;
+            return crate::storage::raft_cron_alarm_time();
+        }
+        self.get_alarm()
+    }
+
     /// Unstable scheduling diagnostics for the installed alarm, including one
     /// whose handler is running. Applications schedule through `get_alarm`;
     /// these counters explain late firings and carry no compatibility promise.

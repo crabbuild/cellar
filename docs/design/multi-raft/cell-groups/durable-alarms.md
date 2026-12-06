@@ -167,7 +167,9 @@ External side effects remain at least
 once and require their own idempotency contract.
 
 Signed cron history inspection resolves the configured namespace and reads a
-linearizable pinned image within the original request budget. Trusted framework
+linearizable pinned image within the original request budget. Its
+`active_alarm` reports the armed calendar or retry time, including while a
+claimed occurrence finishes. The work lease expiry is internal. Trusted framework
 reads use read authority and reject non-read-only statements before stepping;
 ordinary SQL still cannot access framework tables or mutate through query Storage.
 
