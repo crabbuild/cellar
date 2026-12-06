@@ -179,6 +179,74 @@ async fn auxiliary_sdk(deployment: &Deployment, cell: u64) -> Result<()> {
         final_read.invoke(deployment, 0).await?["result"] == 1,
         "replay duplicated the child update"
     );
+    let sessions = Call::new(AUXILIARY, cell, json!({"step": "facet-session"}))?;
+    ensure!(sessions.invoke(deployment, 1).await?["result"] == true);
+    facet_lifecycle(deployment, cell).await?;
+    Ok(())
+}
+
+async fn facet_lifecycle(deployment: &Deployment, cell: u64) -> Result<()> {
+    let status = Call::new(AUXILIARY, cell, json!({"step": "checkpoint-status"}))?;
+    ensure!(
+        status.invoke(deployment, 0).await?["result"] == json!({"child": null, "parent": null})
+    );
+    for step in ["checkpoint-dirty", "checkpoint-fail"] {
+        let call = Call::new(AUXILIARY, cell, json!({"step": step}))?;
+        let failed = call
+            .request(deployment, &deployment.slots[0].command)
+            .bearer_auth(&deployment.token)
+            .send()
+            .await?;
+        ensure!(
+            !failed.status().is_success(),
+            "{step} unexpectedly succeeded"
+        );
+        let status = Call::new(AUXILIARY, cell, json!({"step": "checkpoint-status"}))?;
+        let child = if step == "checkpoint-dirty" {
+            Value::Null
+        } else {
+            json!("proven")
+        };
+        ensure!(
+            status.invoke(deployment, 1).await?["result"]
+                == json!({"child": child, "parent": null})
+        );
+    }
+    let due = cellar::asyncrt::wall_ms() + 1_500;
+    let arm = Call::new(AUXILIARY, cell, json!({"step": "alarm-arm", "due": due}))?;
+    ensure!(arm.invoke(deployment, 1).await?["result"] == due);
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let query = Call::new(AUXILIARY, cell, Value::Null)?;
+        let id = query.identity.split_once(':').context("query identity")?.0;
+        let endpoint = format!(
+            "{}/sdk/p{cell}/case12-facet-state",
+            deployment.slots[2].command
+        );
+        let response = deployment
+            .client
+            .get(endpoint)
+            .bearer_auth(&deployment.token)
+            .header("x-query-id", id)
+            .send()
+            .await?;
+        ensure!(response.status().is_success());
+        let count: u64 = response.json().await?;
+        ensure!(count <= 2, "facet alarm replayed after completion");
+        if count == 2 {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "scheduled facet did not rearm and complete"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let status = Call::new(AUXILIARY, cell, json!({"step": "alarm-status"}))?;
+    ensure!(
+        status.invoke(deployment, 1).await?["result"]
+            == json!({"count":2,"due":null,"prop":"from-factory"})
+    );
     Ok(())
 }
 

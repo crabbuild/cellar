@@ -260,6 +260,18 @@ def sse_event(data: str, *, event: str | None = None, id: str | None = None, ret
     return result + "".join(f"data: {line}\n" for line in str(data).replace("\r\n", "\n").replace("\r", "\n").split("\n")) + "\n"
 
 
+class SseSession:
+    """An invocation-bound handle for an ingress-owned event stream."""
+    def __init__(self, context, id):
+        self._context, self.id = context, id
+
+    async def send(self, data: str) -> None:
+        await self._context._call("sse.send", id=self.id, data=data)
+
+    async def close(self) -> None:
+        await self._context._call("sse.close", id=self.id)
+
+
 class WebSocket:
     """Invocation-bound facade; obtain a fresh facade in each cell event."""
     def __init__(self, context, id):
@@ -1488,6 +1500,19 @@ class Context:
 
     async def websockets(self, tag=None) -> list[WebSocket]:
         return [self.websocket(id) for id in await self._call("websocket.list", tag=tag)]
+
+    async def open_sse(self, tags=()) -> tuple[SseSession, Response]:
+        value = await self._call("sse.open", tags=list(tags))
+        metadata = value["response"]
+        response = Response(status=metadata["status"], headers=metadata["headers"])
+        response._forward = metadata["forward"]
+        return self.sse_session(value["id"]), response
+
+    def sse_session(self, id: str) -> SseSession:
+        return SseSession(self, id)
+
+    async def sse_sessions(self, tag: str | None = None) -> list[SseSession]:
+        return [self.sse_session(id) for id in await self._call("sse.list", tag=tag)]
 
     async def get_websocket_auto_response(self):
         return await self._call("websocket.auto_response.get")

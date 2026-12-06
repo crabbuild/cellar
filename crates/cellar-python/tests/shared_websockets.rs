@@ -63,7 +63,8 @@ fn qualify(case: &str) -> Result<()> {
                 schema_digest: [44; 32],
                 initializer: String::new(),
             },
-        )?;
+        )?
+        .shared_cell_sse("Room")?;
     // SAFETY: this standalone test initializes CPython once on its main thread.
     let report = unsafe {
         PythonRuntime::run(Options::default(), source, move |application, _| {
@@ -89,7 +90,11 @@ fn qualify(case: &str) -> Result<()> {
                 runtime.block_on(async {
                     let mut cluster =
                         shared_cluster::start(application.clone(), deployment).await?;
-                    let exercised = shared_sessions::sessions(&mut cluster).await;
+                    let exercised = async {
+                        shared_sessions::event_stream(&cluster).await?;
+                        shared_sessions::sessions(&mut cluster).await
+                    }
+                    .await;
                     let closed = cluster.close().await;
                     exercised.and(closed)
                 })

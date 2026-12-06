@@ -27,6 +27,19 @@ pub struct LeaseClosed(watch::Receiver<bool>);
 /// the result. Keeping this guard does not keep an ownership alias alive.
 pub struct LeaseRevocation(LeaseControl);
 
+impl LeaseRevocation {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0
+             .0
+            .upgrade()
+            .is_some_and(|inner| !*inner.closed.borrow())
+    }
+
+    pub(crate) fn owns(&self, lease: &Lease) -> bool {
+        self.0 .0.ptr_eq(&Arc::downgrade(&lease.0))
+    }
+}
+
 impl Drop for LeaseRevocation {
     fn drop(&mut self) {
         self.0.close();
@@ -50,9 +63,10 @@ impl Lease {
         }))
     }
 
-    /// Retain the original native event until this result closes. Retirement,
-    /// cancellation or the event deadline drops its guard and closes the lease;
-    /// aliases cannot extend that native authority.
+    /// Bind the result to the original event's authority. On Fleet, the event
+    /// retains residency until this result closes. A shared facet lease is
+    /// scoped to its parent's current invocation. Retirement, cancellation or
+    /// the event deadline can close all aliases.
     ///
     /// ```no_run
     /// use cellar::sdk::{Context, Output, rpc::Lease};
@@ -64,6 +78,15 @@ impl Lease {
     /// ```
     pub fn for_context(context: &crate::application::Context) -> anyhow::Result<Self> {
         let lease = Self::new();
+        if let Some(authority) = context
+            .raft_storage
+            .as_ref()
+            .filter(|authority| authority.facet)
+        {
+            crate::storage::raft_facet_turn::available(authority)?;
+            crate::storage::raft_facet_turn::retain_lease(&lease)?;
+            return Ok(lease);
+        }
         let closed = lease.closed();
         let revocation = lease.control().revoke_on_drop();
         context.wait_until(async move {

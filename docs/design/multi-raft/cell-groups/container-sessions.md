@@ -278,15 +278,12 @@ On a shared-group `Container`, after the handle's ownership check:
 - No Fleet engine, native activation or local network is consulted.
 - `exec_output` remains the bounded command path.
 
-Named provider sessions, which the language facades use, refuse in the same way,
-including `exec` and port calls: they have no session-call path. `ControllerProvider` does not
-advertise these operations, so `Session::execute` refuses them with `Validation`
-before authority or effects.
-
-These are missing adapters, not documented unsupported methods. The `container`
-entry of [`primitive-inventory.json`](primitive-inventory.json) lists them with
-an empty `refusals` map. The acceptance validator therefore cannot accept a
-refusal as their final behavior, and CG-17 stays open.
+Named Docker bindings use the same native session path. Shared classes pin the
+provider name and configuration digest for each slot. A selected binding
+exposes invocation-owned process, TCP, and WebSocket operations. Port HTTP
+returns a bounded, receipt-backed response. Every follow-up uses the slot and
+opening invocation that issued the handle. Other providers advertise only the
+operations they implement.
 
 ## Increments
 

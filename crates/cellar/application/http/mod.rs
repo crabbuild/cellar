@@ -16,7 +16,7 @@ mod body;
 mod buffer;
 pub mod sse;
 pub(crate) use body::drain_receipt;
-pub(in crate::application) use body::materialize;
+pub(in crate::application) use body::{materialize, materialize_stream};
 pub(in crate::application) use buffer::buffer;
 
 #[derive(Clone, Copy, Default)]

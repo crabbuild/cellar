@@ -17,7 +17,9 @@ use tokio::sync::watch;
 
 #[path = "facets_shared.rs"]
 mod shared;
-pub(crate) use shared::{FactoryMap, Owner as SharedOwner, State as SharedState};
+pub(crate) use shared::{
+    deliver_alarm as deliver_shared_alarm, FactoryMap, Owner as SharedOwner, State as SharedState,
+};
 
 /// An exported cell class and its copied startup properties. A class with a
 /// storage migration must be addressed through its namespace instead.

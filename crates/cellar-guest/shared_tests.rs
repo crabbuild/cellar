@@ -11,6 +11,7 @@ const FETCH: Events = Events {
     websocket_message: false,
     websocket_close: false,
     rpc: false,
+    sse: false,
 };
 
 const SESSIONS: Events = Events {
@@ -263,6 +264,22 @@ fn typed_rpc_classes_receive_generated_commands() {
     assert!(unbound
         .validate_configuration(&options(&["Counter"], &[]))
         .is_err());
+}
+
+#[test]
+fn sse_requires_fetch_and_close_and_changes_the_deployment_contract() {
+    let declared = declaration();
+    let backend = Backend::JavaScriptV8;
+    assert!(definition(&class(&declared, Events { sse: true, ..FETCH }), backend).is_err());
+    let sessions = class(&declared, SESSIONS);
+    let sse = class(
+        &declared,
+        Events {
+            sse: true,
+            ..SESSIONS
+        },
+    );
+    assert_ne!(digest(&sessions, backend), digest(&sse, backend));
 }
 
 #[test]

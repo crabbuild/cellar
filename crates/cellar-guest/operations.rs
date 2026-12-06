@@ -331,6 +331,7 @@ pub async fn execute(
         || name.starts_with("response.")
         || name.starts_with("request.body.")
         || name.starts_with("websocket.")
+        || name.starts_with("sse.")
     {
         return state.transport.execute(context, name, value, options).await;
     }

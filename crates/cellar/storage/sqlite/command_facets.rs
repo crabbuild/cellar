@@ -3,15 +3,22 @@
 //! Detached child writers owned by one parent command's SQL worker.
 
 use super::{CommandFrame, CURRENT_COMMAND};
-use crate::application::{consensus::CommandFailure, storage::RaftStorageAuthority};
-use crate::storage::raft_facets::{self, PendingEdit};
+use crate::application::{
+    consensus::{native_work, CommandFailure},
+    rpc::{Lease, LeaseRevocation},
+    storage::RaftStorageAuthority,
+    HandlerFuture,
+};
+use crate::storage::raft_facets::{self, Checkpoint, FactoryStartup, PendingEdit};
 use anyhow::{ensure, Result};
 use rusqlite::Connection;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
     sync::{Arc, Weak},
-    task::Poll,
+    task::{Context, Poll},
+    time::Duration,
 };
 
 const MAX_DEPTH: usize = 3;
@@ -19,9 +26,12 @@ const MAX_DEPTH: usize = 3;
 pub(super) struct Child {
     owner: Weak<()>,
     path: Vec<String>,
+    generation: u64,
     resources: Arc<crate::application::storage::Resources>,
     connection: RefCell<Option<Connection>>,
     edit: RefCell<Option<PendingEdit>>,
+    work: RefCell<VecDeque<HandlerFuture<()>>>,
+    running: Cell<usize>,
 }
 
 thread_local! {
@@ -52,6 +62,22 @@ pub(crate) fn available(authority: &RaftStorageAuthority) -> Result<()> {
     admitted(authority).map(drop)
 }
 
+pub(crate) fn retain_lease(lease: &Lease) -> Result<()> {
+    ensure!(!lease.is_closed(), CommandFailure::Unavailable);
+    let frame = frame()?;
+    let mut leases = frame.facet_leases.borrow_mut();
+    leases.retain(LeaseRevocation::is_live);
+    if leases.iter().any(|held| held.owns(lease)) {
+        return Ok(());
+    }
+    ensure!(
+        leases.len() < raft_facets::CHILDREN,
+        CommandFailure::Overloaded
+    );
+    leases.push(lease.control().revoke_on_drop());
+    Ok(())
+}
+
 pub(crate) fn result_limit(authority: &RaftStorageAuthority) -> Result<usize> {
     let frame = admitted(authority)?;
     Ok(frame
@@ -59,6 +85,13 @@ pub(crate) fn result_limit(authority: &RaftStorageAuthority) -> Result<usize> {
         .get()
         .ok_or(CommandFailure::Unavailable)?
         .result_limit)
+}
+
+pub(crate) fn remaining_timeout(authority: &RaftStorageAuthority) -> Result<Duration> {
+    let frame = admitted(authority)?;
+    let dispatch = frame.dispatch.get().ok_or(CommandFailure::Unavailable)?;
+    let remaining = dispatch.deadline.saturating_sub(dispatch.domain.mono_ms()?);
+    Ok(Duration::from_millis(remaining))
 }
 
 impl Child {
@@ -69,6 +102,126 @@ impl Child {
 
 pub(super) fn has_live_children(frame: &CommandFrame) -> bool {
     frame.facet_savepoints.get() != 0 || frame.children.borrow().iter().any(|child| child.live())
+}
+
+pub(crate) fn sync(authority: &RaftStorageAuthority) -> HandlerFuture<()> {
+    // Request the proof when the child actually awaits sync. A dropped or
+    // never-polled future publishes nothing.
+    let authority = authority.clone();
+    Box::pin(async move {
+        let receive = request_checkpoint(&authority)?;
+        receive
+            .await
+            .map_err(|_| anyhow::anyhow!("facet checkpoint owner stopped"))?
+            .map_err(anyhow::Error::msg)
+    })
+}
+
+fn request_checkpoint(
+    authority: &RaftStorageAuthority,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+    let frame = admitted(authority)?;
+    let child = active().ok_or(CommandFailure::Unavailable)?;
+    let work = frame.work.borrow();
+    ensure!(
+        work.limit != 0 && work.active == 0 && work.checkpoint.is_none(),
+        CommandFailure::UnsupportedCapability
+    );
+    drop(work);
+    ensure!(
+        frame.storage.get().is_some_and(|root| root.raft_can_park()),
+        CommandFailure::UnsupportedCapability
+    );
+    frame.cursors.publishable()?;
+    let children = frame.children.borrow();
+    ensure!(
+        children.len() == frame.facet_savepoints.get()
+            && children.last().is_some_and(|leaf| Rc::ptr_eq(leaf, &child))
+            && children.iter().all(|child| child.resources.raft_can_park()
+                && child.running.get() == 0
+                && child.work.borrow().is_empty()),
+        CommandFailure::UnsupportedCapability
+    );
+    drop(children);
+    let db = child.connection.try_borrow()?;
+    ensure!(
+        db.as_ref().is_some_and(|db| !db.is_autocommit()),
+        CommandFailure::Unavailable
+    );
+    let parent = frame.connection()?;
+    // A clean root can be suspended by dropping its empty transaction. The
+    // child-only image then commits from that exact durable base. A dirty
+    // root would require replaying an arbitrary private writer after capture.
+    ensure!(
+        super::command_marker(&parent)? == frame.continuation_base.get()
+            && super::without_application_temps(&parent)?,
+        CommandFailure::UnsupportedCapability
+    );
+    let db = db.as_ref().ok_or(CommandFailure::Unavailable)?;
+    let minimum = frame
+        .dispatch
+        .get()
+        .ok_or(CommandFailure::Unavailable)?
+        .minimum;
+    let image = child
+        .edit
+        .borrow()
+        .as_ref()
+        .ok_or(CommandFailure::Unavailable)?
+        .checkpoint(db, minimum)
+        .inspect_err(|error| {
+            if !matches!(
+                error.downcast_ref::<CommandFailure>(),
+                Some(CommandFailure::UnsupportedCapability)
+            ) || db.is_autocommit()
+            {
+                super::poison(format!("facet checkpoint snapshot failed: {error}"));
+            }
+        })?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    *frame.facet_checkpoint.borrow_mut() = Some(image);
+    frame.work.borrow_mut().checkpoint = Some(send);
+    frame.s3_read_base.borrow_mut().take();
+    Ok(receive)
+}
+
+pub(super) fn suspend_for_checkpoint(frame: &CommandFrame, checkpoint: &Checkpoint) -> Result<()> {
+    let connection = frame.connection()?;
+    ensure!(
+        frame.facet_savepoints.get() != 0
+            && frame.children.borrow().len() == frame.facet_savepoints.get()
+            && super::command_marker(&connection)? == frame.continuation_base.get(),
+        CommandFailure::UnsupportedCapability
+    );
+    transaction(&connection, "ROLLBACK; BEGIN IMMEDIATE")?;
+    checkpoint.apply(&connection)
+}
+
+pub(super) fn resume_after_checkpoint(
+    frame: &CommandFrame,
+    db: &Connection,
+    checkpoint: Checkpoint,
+) -> Result<()> {
+    let children = frame.children.borrow();
+    ensure!(
+        children.len() == frame.facet_savepoints.get(),
+        CommandFailure::CorruptState
+    );
+    let child = children.last().ok_or(CommandFailure::CorruptState)?;
+    let connection = child.connection.try_borrow()?;
+    child
+        .edit
+        .borrow_mut()
+        .as_mut()
+        .ok_or(CommandFailure::CorruptState)?
+        .adopt_checkpoint(
+            connection.as_ref().ok_or(CommandFailure::CorruptState)?,
+            checkpoint,
+        )?;
+    for depth in 0..children.len() {
+        transaction(db, &format!("SAVEPOINT cellar_facet_call_{depth}"))?;
+    }
+    Ok(())
 }
 
 fn frame() -> Result<Rc<CommandFrame>> {
@@ -106,15 +259,74 @@ pub(crate) fn generation(authority: &RaftStorageAuthority, path: &[&str]) -> Res
 pub(crate) fn enroll(
     authority: &RaftStorageAuthority,
     path: &[&str],
+    startup: &FactoryStartup,
     binding: &[u8; 32],
 ) -> Result<u64> {
     let frame = admitted(authority)?;
     let connection = frame.connection()?;
-    raft_facets::bind_factory(&connection, path, binding)
+    raft_facets::bind_factory(&connection, path, startup, binding)
+}
+
+pub(crate) fn alarm_path(authority: &RaftStorageAuthority, generation: u64) -> Result<Vec<String>> {
+    let frame = admitted(authority)?;
+    let connection = frame.connection()?;
+    raft_facets::path_for_generation(&connection, generation)
+}
+
+pub(crate) fn startup(
+    authority: &RaftStorageAuthority,
+    path: &[&str],
+    generation: u64,
+) -> Result<(FactoryStartup, [u8; 32])> {
+    let frame = admitted(authority)?;
+    let connection = frame.connection()?;
+    raft_facets::read_startup(&connection, path, generation)
+}
+
+pub(crate) fn alarm_diagnostics(
+    authority: &RaftStorageAuthority,
+    hide_active: bool,
+) -> Result<Option<crate::application::storage::AlarmDiagnostics>> {
+    let frame = admitted(authority)?;
+    let child = active().ok_or(CommandFailure::Unavailable)?;
+    let edit = super::super::as_framework_sql(|| with(raft_facets::alarm_edit))
+        .ok_or(CommandFailure::Unavailable)??;
+    if let Some(due) = edit {
+        return Ok(
+            due.map(|due_ms| crate::application::storage::AlarmDiagnostics {
+                due_ms,
+                attempts: Some(0),
+                retry: 0,
+                counted_retry: 0,
+                claimed: Some(false),
+            }),
+        );
+    }
+    let parent = frame.connection()?;
+    let alarm =
+        super::super::as_framework_sql(|| native_work::facet_alarm(&parent, child.generation))?;
+    Ok(alarm.and_then(|(alarm, value)| {
+        (!hide_active || frame.facet_alarm.get() != Some((child.generation, alarm)))
+            .then_some(value)
+    }))
+}
+
+pub(crate) fn set_alarm(authority: &RaftStorageAuthority, due: Option<i64>) -> Result<()> {
+    let frame = admitted(authority)?;
+    ensure!(
+        frame.storage.get().is_some_and(|root| root
+            .durable_callbacks
+            .load(std::sync::atomic::Ordering::Acquire)),
+        CommandFailure::UnsupportedCapability
+    );
+    super::super::with_application_storage_write(super::super::RAFT_FACET_STORAGE_SCOPE, |db| {
+        super::super::as_framework_sql(|| raft_facets::stage_alarm(db, due))
+    })
 }
 
 pub(crate) fn delete(authority: &RaftStorageAuthority, path: &[&str]) -> Result<()> {
     let frame = admitted(authority)?;
+    writable()?;
     ensure!(
         !frame.children.borrow().iter().any(|child| {
             child.live()
@@ -139,13 +351,12 @@ pub(crate) struct Savepoint {
 
 pub(crate) fn savepoint(authority: &RaftStorageAuthority) -> Result<Savepoint> {
     let frame = admitted(authority)?;
-    let depth = authority
-        .resources
-        .facet_owner
-        .get()
-        .map_or(0, |owner| owner.depth());
+    writable()?;
+    let mut children = frame.children.borrow_mut();
+    children.retain(|child| child.live());
+    let depth = children.len();
     ensure!(
-        frame.facet_savepoints.get() == depth,
+        frame.facet_savepoints.get() == depth && authority.facet == (depth != 0),
         CommandFailure::Overloaded
     );
     let name = format!("cellar_facet_call_{depth}");
@@ -265,9 +476,12 @@ pub(crate) fn start(
     children.push(Rc::new(Child {
         owner: Arc::downgrade(&owner),
         path,
+        generation,
         resources: authority.resources.clone(),
         connection: RefCell::new(Some(connection)),
         edit: RefCell::new(Some(edit)),
+        work: RefCell::default(),
+        running: Cell::new(0),
     }));
     Ok(Permit(owner))
 }
@@ -297,7 +511,56 @@ pub(crate) fn poll<T>(permit: &Permit, run: impl FnOnce() -> Poll<Result<T>>) ->
     in_child(permit, run)?
 }
 
+/// Join a local stream producer with the child savepoint. The root work
+/// queue has no child connection installed when it polls its tasks.
+pub(crate) fn schedule_stream(
+    authority: &RaftStorageAuthority,
+    task: HandlerFuture<()>,
+) -> Result<()> {
+    super::require_storage(authority, true)?;
+    let frame = frame()?;
+    ensure!(
+        frame.facet_checkpoint.borrow().is_none(),
+        CommandFailure::Unavailable
+    );
+    let child = active().ok_or(CommandFailure::Unavailable)?;
+    let mut work = child.work.borrow_mut();
+    ensure!(
+        work.len() + child.running.get() < frame.work.borrow().limit,
+        CommandFailure::Overloaded
+    );
+    work.push_back(task);
+    Ok(())
+}
+
+pub(crate) fn poll_streams(cx: &mut Context<'_>) -> Result<bool> {
+    let child = active().ok_or(CommandFailure::Unavailable)?;
+    let count = child.work.borrow().len();
+    let mut remaining = count;
+    for _ in 0..count {
+        let Some(mut task) = child.work.borrow_mut().pop_front() else {
+            break;
+        };
+        child.running.set(1);
+        let polled = task.as_mut().poll(cx);
+        child.running.set(0);
+        match polled {
+            Poll::Pending => child.work.borrow_mut().push_back(task),
+            Poll::Ready(result) => {
+                remaining -= 1;
+                result?;
+            }
+        }
+    }
+    let pending = child.work.borrow().len();
+    if pending > remaining {
+        cx.waker().wake_by_ref();
+    }
+    Ok(pending != 0)
+}
+
 pub(crate) fn finish(permit: &Permit) -> Result<()> {
+    writable()?;
     let frame = frame()?;
     let child = child_for(&frame, permit)?;
     {
@@ -322,7 +585,21 @@ pub(crate) fn finish(permit: &Permit) -> Result<()> {
         .take()
         .ok_or(CommandFailure::CorruptState)?;
     let parent = frame.connection()?;
-    edit.finish(&parent, connection).map(drop)
+    let minimum = frame
+        .dispatch
+        .get()
+        .ok_or(CommandFailure::Unavailable)?
+        .minimum;
+    edit.finish(&parent, connection, Some(minimum)).map(drop)
+}
+
+pub(in super::super) fn writable() -> Result<()> {
+    ensure!(!checkpoint_pending()?, CommandFailure::Unavailable);
+    Ok(())
+}
+
+pub(crate) fn checkpoint_pending() -> Result<bool> {
+    Ok(frame()?.facet_checkpoint.borrow().is_some())
 }
 
 pub(super) fn require(authority: &RaftStorageAuthority, healthy: bool) -> Result<()> {

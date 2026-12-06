@@ -7,9 +7,9 @@
 mod tests;
 
 use super::{as_framework_sql, as_user_sql, check_sql_rename};
-use crate::application::consensus::CommandFailure;
+use crate::application::consensus::{native_work, CommandFailure, Durability};
 use anyhow::{ensure, Result};
-use rusqlite::{Connection, Params, Row, MAIN_DB};
+use rusqlite::{Connection, OptionalExtension, Params, Row, MAIN_DB};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -27,6 +27,14 @@ const ALLOCATOR_SCHEMA: &str = "CREATE TABLE __sys_raft_facet_allocator(
 const FACTORY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __sys_raft_facet_factory(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL
             )";
+const STARTUP_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __sys_raft_facet_startup(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    class TEXT NOT NULL CHECK(length(CAST(class AS BLOB)) BETWEEN 1 AND 128),
+    identity BLOB NOT NULL, props BLOB NOT NULL
+) STRICT";
+const ALARM_EDIT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __sys_raft_facet_alarm_edit(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), due INTEGER CHECK(due>=0)
+) STRICT";
 const DEPTH: usize = 3;
 const NAME_BYTES: usize = 256;
 const IMAGE_BYTES: u64 = 1024 * 1024;
@@ -144,6 +152,129 @@ fn parent_length(path: &[u8]) -> Result<usize> {
         ensure!(depth + 1 < DEPTH, CommandFailure::CorruptState);
     }
     Err(CommandFailure::CorruptState.into())
+}
+
+pub(super) fn path_for_generation(parent: &Connection, generation: u64) -> Result<Vec<String>> {
+    let encoded: Vec<u8> = as_framework_sql(|| {
+        parent.query_row(
+            "SELECT path FROM __sys_raft_facet_databases WHERE generation=?1",
+            [generation],
+            |row| row.get(0),
+        )
+    })?;
+    parent_length(&encoded)?;
+    let mut remaining = encoded.as_slice();
+    let mut path = Vec::new();
+    while !remaining.is_empty() {
+        let size = usize::from(u16::from_be_bytes(remaining[..2].try_into()?));
+        path.push(std::str::from_utf8(&remaining[2..2 + size])?.to_owned());
+        remaining = &remaining[2 + size..];
+    }
+    Ok(path)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct FactoryStartup {
+    pub class: String,
+    pub identity: Vec<u8>,
+    pub props: Vec<u8>,
+}
+
+impl FactoryStartup {
+    pub(crate) fn digest(&self, schema: &[u8; 32]) -> [u8; 32] {
+        // Preserve the original identity binding for existing children.
+        let mut hash = Sha256::new();
+        hash.update(b"shared-facet-factory-1");
+        hash.update((self.class.len() as u16).to_be_bytes());
+        hash.update(self.class.as_bytes());
+        hash.update(schema);
+        hash.update((self.identity.len() as u64).to_be_bytes());
+        hash.update(&self.identity);
+        hash.update(&self.props);
+        hash.finalize().into()
+    }
+}
+
+fn has_table(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
+fn startup(db: &Connection) -> Result<Option<FactoryStartup>> {
+    if !has_table(db, "__sys_raft_facet_startup")? {
+        return Ok(None);
+    }
+    Ok(Some(db.query_row(
+        "SELECT class,identity,props FROM __sys_raft_facet_startup WHERE singleton=1",
+        [],
+        |r| {
+            Ok(FactoryStartup {
+                class: r.get(0)?,
+                identity: r.get(1)?,
+                props: r.get(2)?,
+            })
+        },
+    )?))
+}
+
+pub(super) fn read_startup(
+    parent: &Connection,
+    path: &[&str],
+    generation: u64,
+) -> Result<(FactoryStartup, [u8; 32])> {
+    read(parent, path, |child| {
+        ensure!(
+            child.generation() == generation,
+            CommandFailure::Unavailable
+        );
+        as_framework_sql(|| {
+            let startup = startup(&child.database)?.ok_or(CommandFailure::CorruptState)?;
+            let digest: Vec<u8> = child.database.query_row(
+                "SELECT digest FROM __sys_raft_facet_factory WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                startup,
+                digest
+                    .try_into()
+                    .map_err(|_| CommandFailure::CorruptState)?,
+            ))
+        })
+    })?
+    .ok_or_else(|| CommandFailure::CorruptState.into())
+}
+
+pub(super) fn stage_alarm(db: &Connection, due: Option<i64>) -> Result<()> {
+    ensure!(
+        due.is_none_or(|at| at >= 0),
+        CommandFailure::UnsupportedCapability
+    );
+    // Keep this edit in the private child transaction. Storage::tx rollback
+    // must discard it just as it discards the child's SQL writes.
+    db.execute_batch(ALARM_EDIT_SCHEMA)?;
+    db.execute(
+        "INSERT INTO __sys_raft_facet_alarm_edit VALUES(1,?1)
+        ON CONFLICT(singleton) DO UPDATE SET due=excluded.due",
+        [due],
+    )?;
+    Ok(())
+}
+
+pub(super) fn alarm_edit(db: &Connection) -> Result<Option<Option<i64>>> {
+    if !has_table(db, "__sys_raft_facet_alarm_edit")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT due FROM __sys_raft_facet_alarm_edit WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn directory_exists(parent: &Connection) -> Result<bool> {
@@ -271,6 +402,7 @@ fn verify_member<'row>(
 
 pub(crate) fn verify(parent: &Connection) -> Result<()> {
     as_framework_sql(|| {
+        native_work::verify_facet_alarms(parent)?;
         if !directory_exists(parent)? {
             return Ok(());
         }
@@ -303,7 +435,10 @@ pub(crate) fn verify(parent: &Connection) -> Result<()> {
             );
             let child = open(Some(image), true)?;
             let status: String = child.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-            ensure!(status == "ok", CommandFailure::CorruptState);
+            ensure!(
+                status == "ok" && alarm_edit(&child)?.is_none(),
+                CommandFailure::CorruptState
+            );
             ensure!(seen.insert(path.to_vec()), CommandFailure::CorruptState);
         }
         Ok(())
@@ -326,6 +461,33 @@ pub(super) struct PendingEdit {
     path: Vec<u8>,
     member: Option<Member>,
     generation: u64,
+}
+
+pub(super) struct Checkpoint {
+    path: Vec<u8>,
+    generation: u64,
+    before: [u8; 32],
+    image: Vec<u8>,
+    alarm: Option<Option<i64>>,
+    minimum: Durability,
+}
+
+impl Checkpoint {
+    pub(super) fn apply(&self, parent: &Connection) -> Result<()> {
+        as_framework_sql(|| {
+            let next = digest(&self.path, self.generation, &self.image);
+            let changed = parent.execute(
+                "UPDATE __sys_raft_facet_databases SET image=?1,digest=?2 WHERE generation=?3 AND path=?4 AND digest=?5
+                 AND (SELECT coalesce(sum(length(image)),0) FROM __sys_raft_facet_databases)-length(image)+length(?1)<=?6",
+                rusqlite::params![self.image, next, self.generation, self.path, self.before, TOTAL_BYTES],
+            )?;
+            ensure!(changed == 1, CommandFailure::Unavailable);
+            if let Some(due) = self.alarm {
+                native_work::set_facet_alarm(parent, self.generation, due, self.minimum)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl FacetDatabase {
@@ -406,7 +568,12 @@ pub(super) fn generation(parent: &Connection, path: &[&str]) -> Result<Option<u6
     })
 }
 
-pub(super) fn bind_factory(parent: &Connection, path: &[&str], binding: &[u8; 32]) -> Result<u64> {
+pub(super) fn bind_factory(
+    parent: &Connection,
+    path: &[&str],
+    values: &FactoryStartup,
+    binding: &[u8; 32],
+) -> Result<u64> {
     edit(parent, path, |child| {
         as_framework_sql(|| {
             child.database.execute_batch(FACTORY_SCHEMA)?;
@@ -420,6 +587,16 @@ pub(super) fn bind_factory(parent: &Connection, path: &[&str], binding: &[u8; 32
                 |row| row.get(0),
             )?;
             ensure!(installed == binding, CommandFailure::UnsupportedCapability);
+            child.database.execute_batch(STARTUP_SCHEMA)?;
+            child.database.execute(
+                "INSERT INTO __sys_raft_facet_startup VALUES(1,?1,?2,?3)
+                ON CONFLICT(singleton) DO NOTHING",
+                rusqlite::params![values.class, values.identity, values.props],
+            )?;
+            ensure!(
+                startup(&child.database)?.as_ref() == Some(values),
+                CommandFailure::CorruptState
+            );
             Ok(child.generation())
         })
     })
@@ -430,17 +607,89 @@ pub(super) fn finish(
     pending: PendingEdit,
     child: FacetDatabase,
 ) -> Result<()> {
-    pending.finish(parent, child.into_connection()).map(drop)
+    pending
+        .finish(parent, child.into_connection(), None)
+        .map(drop)
 }
 
 impl PendingEdit {
-    pub(super) fn finish(self, parent: &Connection, child: Connection) -> Result<bool> {
+    /// Snapshot the currently installed child without changing its open SQL
+    /// transaction. The working owner proves this exact image before allowing
+    /// the callback to resume. Child writes never enter the parent savepoint.
+    pub(super) fn checkpoint(&self, child: &Connection, minimum: Durability) -> Result<Checkpoint> {
+        let member = self
+            .member
+            .as_ref()
+            .ok_or(CommandFailure::UnsupportedCapability)?;
+        let before = digest(&self.path, self.generation, &member.image);
+        let (image, alarm) = as_framework_sql(|| -> Result<_> {
+            let alarm = alarm_edit(child)?;
+            // Freeze a complete SQLite transaction before serializing. The
+            // savepoint admission excludes public child storage transactions.
+            super::as_storage_transaction(|| child.execute_batch("COMMIT"))?;
+            let snapshot = child.serialize(MAIN_DB).map(|image| image.to_vec());
+            super::as_storage_transaction(|| child.execute_batch("BEGIN"))?;
+            let snapshot = snapshot?;
+            let image = if alarm.is_some() {
+                // Keep the running transaction unchanged if the proof is
+                // abandoned. Only its detached checkpoint clears this edit.
+                let copy = open(Some(&snapshot), false)?;
+                copy.execute("DELETE FROM __sys_raft_facet_alarm_edit", [])?;
+                let serialized = copy.serialize(MAIN_DB)?;
+                serialized.to_vec()
+            } else {
+                snapshot
+            };
+            image_header(&image)?;
+            Ok((image, alarm))
+        })?;
+        Ok(Checkpoint {
+            path: self.path.clone(),
+            generation: self.generation,
+            before,
+            image,
+            alarm,
+            minimum,
+        })
+    }
+
+    pub(super) fn adopt_checkpoint(
+        &mut self,
+        child: &Connection,
+        checkpoint: Checkpoint,
+    ) -> Result<()> {
+        let member = self.member.as_mut().ok_or(CommandFailure::CorruptState)?;
+        ensure!(
+            self.generation == checkpoint.generation && self.path == checkpoint.path,
+            CommandFailure::CorruptState
+        );
+        if checkpoint.alarm.is_some() {
+            as_framework_sql(|| child.execute("DELETE FROM __sys_raft_facet_alarm_edit", []))?;
+        }
+        member.image = checkpoint.image;
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        parent: &Connection,
+        child: Connection,
+        minimum: Option<Durability>,
+    ) -> Result<bool> {
         let Self {
             path,
             member,
             generation,
         } = self;
-        as_framework_sql(|| super::as_storage_transaction(|| child.execute_batch("COMMIT")))?;
+        let alarm = as_framework_sql(|| -> Result<_> {
+            let change = alarm_edit(&child)?;
+            if change.is_some() {
+                ensure!(minimum.is_some(), CommandFailure::CorruptState);
+                child.execute("DELETE FROM __sys_raft_facet_alarm_edit", [])?;
+            }
+            super::as_storage_transaction(|| child.execute_batch("COMMIT"))?;
+            Ok(change)
+        })?;
         let image = child.serialize(MAIN_DB)?;
         ensure!(
             image.len() as u64 <= IMAGE_BYTES,
@@ -486,10 +735,10 @@ impl PendingEdit {
                     .is_some_and(|n| n <= TOTAL_BYTES),
             CommandFailure::Overloaded
         );
-        if member
+        let unchanged = member
             .as_ref()
-            .is_some_and(|member| member.image.as_slice() == &*image)
-        {
+            .is_some_and(|member| member.image.as_slice() == &*image);
+        if unchanged && alarm.is_none() {
             return Ok(false);
         }
         let digest = digest(&path, generation, &image);
@@ -507,12 +756,12 @@ impl PendingEdit {
                     parent.execute_batch(SCHEMA)?;
                     parent.execute_batch(ALLOCATOR_SCHEMA)?;
                 }
-                if member.is_some() {
+                if member.is_some() && !unchanged {
                     parent.execute(
                         "UPDATE __sys_raft_facet_databases SET image=?2,digest=?3 WHERE path=?1",
                         rusqlite::params![path, &*image, digest],
                     )?;
-                } else {
+                } else if member.is_none() {
                     parent.execute(
                 "INSERT INTO __sys_raft_facet_databases(generation,path,image,digest) VALUES(?1,?2,?3,?4)",
                 rusqlite::params![generation, path, &*image, digest],
@@ -521,6 +770,14 @@ impl PendingEdit {
                         "INSERT INTO __sys_raft_facet_allocator(singleton,generation) VALUES(1,?1)
                  ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
                         [generation],
+                    )?;
+                }
+                if let Some(due) = alarm {
+                    native_work::set_facet_alarm(
+                        parent,
+                        generation,
+                        due,
+                        minimum.ok_or(CommandFailure::CorruptState)?,
                     )?;
                 }
                 parent.execute_batch("RELEASE cellar_facet_edit")?;
@@ -540,10 +797,21 @@ pub(super) fn delete(parent: &Connection, path: &[&str]) -> Result<usize> {
         if !directory_exists(parent)? {
             return Ok(0);
         }
-        Ok(parent.execute(
-            "DELETE FROM __sys_raft_facet_databases WHERE substr(path,1,length(?1))=?1",
-            [&path],
-        )?)
+        super::as_storage_transaction(|| -> Result<_> {
+            parent.execute_batch("SAVEPOINT cellar_facet_edit")?;
+            let mut savepoint = Savepoint {
+                connection: parent,
+                released: false,
+            };
+            native_work::remove_facet_alarms(parent, &path)?;
+            let removed = parent.execute(
+                "DELETE FROM __sys_raft_facet_databases WHERE substr(path,1,length(?1))=?1",
+                [&path],
+            )?;
+            parent.execute_batch("RELEASE cellar_facet_edit")?;
+            savepoint.released = true;
+            Ok(removed)
+        })
     })
 }
 

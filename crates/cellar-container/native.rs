@@ -324,6 +324,17 @@ pub(crate) async fn execute(
     // Root-cell, class declaration, current turn and activation authority are
     // resolved afresh on every call, including reads of invocation resources.
     let container = context.container()?;
+    execute_on(context, &container, resources, name, value, limits).await
+}
+
+pub(crate) async fn execute_on(
+    context: &Context,
+    container: &containers::Container,
+    resources: &Resources,
+    name: &str,
+    value: Value,
+    limits: &Limits,
+) -> Result<Value> {
     match name {
         "container.running" => Ok(json!(container.running(context)?)),
         "container.reconcile" => {

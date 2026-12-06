@@ -301,13 +301,16 @@ async fn workflow(
             })
             .await;
     }
-    if event.instance_id == "recovery" {
+    if matches!(event.instance_id.as_str(), "recovery" | "cutover-waiting") {
         let first = signals.clone();
         let context = ctx.clone();
+        let record_effect = event.instance_id == "recovery";
         steps
             .run("durable", move |_| async move {
                 first.first.fetch_add(1, Ordering::SeqCst);
-                contract::note(&context, "recovery-first").await?;
+                if record_effect {
+                    contract::note(&context, "recovery-first").await?;
+                }
                 StructuredValue::from_json(json!("saved"))
             })
             .await?;
@@ -841,7 +844,15 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 let provider = provider
                     .as_ref()
                     .context("Workflow compensation provider")?;
-                compensation::exercise(&mut cluster, &signals, group, cut, provider).await?;
+                compensation::exercise(
+                    &mut cluster,
+                    &signals,
+                    group,
+                    cut,
+                    provider,
+                    (extents, real),
+                )
+                .await?;
                 return Ok(());
             }
             if matches!(scenario, Scenario::Status) {

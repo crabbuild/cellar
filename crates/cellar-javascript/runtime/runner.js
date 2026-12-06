@@ -1585,6 +1585,13 @@
       });
     };
 
+    const sseSession = (id) =>
+      freeze({
+        id,
+        send: (data) => call("sse.send", { id, data }),
+        close: () => call("sse.close", { id }),
+      });
+
     return freeze({
       [rpcKey]: freeze({
         check: () => host(id, "$check", "{}"),
@@ -1889,6 +1896,16 @@
         socket((await call("websocket.connect", { url, protocols })).id),
       websockets: async (tag = null) =>
         (await call("websocket.list", { tag })).map(socket),
+      openSse: async (tags = []) => {
+        const { id, response } = await call("sse.open", { tags });
+        return freeze({
+          session: sseSession(id),
+          response: freeze({ forward: response.forward }),
+        });
+      },
+      sseSession,
+      sseSessions: async (tag = null) =>
+        (await call("sse.list", { tag })).map(sseSession),
       getWebSocketAutoResponse: () => call("websocket.auto_response.get"),
       setWebSocketAutoResponse: (pair) =>
         call("websocket.auto_response", { pair }),

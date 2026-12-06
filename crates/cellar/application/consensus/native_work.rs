@@ -4,7 +4,7 @@
 //! earliest deadline; only a command against the selected image claims work.
 
 use anyhow::{ensure, Result};
-use cellar_logic::consensus::CommandFailure;
+use cellar_logic::consensus::{CommandFailure, Durability};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,9 @@ pub(crate) const OPERATION: &str = "__sys_raft_native_work";
 // fresh claim from racing the former owner before its execution deadline.
 const LEASE_MS: u64 = 61_000;
 const MAX_REASONS: usize = 16;
+const FACET_PREFIX: &str = "facet-alarm:";
+const ORDINARY: &str = "__sys_raft_native_work";
+pub(crate) const FACET_ALARMS: &str = "__sys_raft_facet_alarms";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +31,36 @@ pub(crate) struct Work {
     pub installed_ms: u64,
     pub attempts: u32,
     pub lease_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub facet_s3: bool,
+}
+
+impl Work {
+    pub(crate) fn facet_generation(&self) -> Option<u64> {
+        facet_generation(&self.reason)
+    }
+
+    pub(crate) fn minimum(&self) -> Durability {
+        if self.facet_s3 {
+            Durability::S3
+        } else {
+            Durability::Quorum
+        }
+    }
+}
+
+fn facet_generation(reason: &str) -> Option<u64> {
+    let suffix = reason.strip_prefix(FACET_PREFIX)?;
+    let generation = suffix.parse::<i64>().ok()?;
+    (generation > 0 && generation.to_string() == suffix).then_some(generation as u64)
+}
+
+fn table(reason: &str) -> Result<&'static str> {
+    if facet_generation(reason).is_some() {
+        return Ok(FACET_ALARMS);
+    }
+    validate(reason)?;
+    Ok(ORDINARY)
 }
 
 /// Provider cleanup cannot make progress while a foreground lifecycle owner
@@ -53,7 +86,15 @@ pub(crate) fn is_provider_reconciliation(
 }
 
 fn exists(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_native_work')", [], |r| r.get(0))?)
+    table_exists(db, ORDINARY)
+}
+
+fn table_exists(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?)
 }
 
 fn install(db: &Connection) -> Result<()> {
@@ -102,6 +143,77 @@ pub(crate) fn arm(db: &Connection, reason: &str, due: i64) -> Result<()> {
          installed_ms=excluded.installed_ms,attempts=0,retry=0,counted_retry=0,claimed=0",
         params![reason, generation.as_slice(), due],
     )?;
+    Ok(())
+}
+
+pub(crate) fn set_facet_alarm(
+    db: &Connection,
+    facet: u64,
+    due: Option<i64>,
+    minimum: Durability,
+) -> Result<()> {
+    let reason = format!("{FACET_PREFIX}{facet}");
+    let Some(due) = due else {
+        return cancel(db, &reason);
+    };
+    ensure!(due >= 0, CommandFailure::UnsupportedCapability);
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS __sys_raft_facet_alarms (
+        reason TEXT PRIMARY KEY,
+        facet INTEGER NOT NULL UNIQUE CHECK(facet>0),
+        generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=16),
+        due INTEGER NOT NULL CHECK(due>=0),
+        scheduled_ms INTEGER NOT NULL CHECK(scheduled_ms>=0),
+        installed_ms INTEGER NOT NULL CHECK(installed_ms>=0),
+        attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 4294967295),
+        retry INTEGER NOT NULL CHECK(retry BETWEEN 0 AND 4294967295),
+        counted_retry INTEGER NOT NULL CHECK(counted_retry BETWEEN 0 AND 4294967295),
+        claimed INTEGER NOT NULL CHECK(claimed IN (0,1)),
+        s3 INTEGER NOT NULL CHECK(s3 IN (0,1))
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS __sys_raft_facet_alarms_due ON __sys_raft_facet_alarms(due,reason);",
+    )?;
+    let mut generation = [0; 16];
+    cellar_native::crypto::random_values(&mut generation)?;
+    db.execute(
+        "INSERT INTO __sys_raft_facet_alarms VALUES(?1,?2,?3,?4,?4,?4,0,0,0,0,?5)
+         ON CONFLICT(reason) DO UPDATE SET generation=excluded.generation,due=excluded.due,
+         scheduled_ms=excluded.scheduled_ms,installed_ms=excluded.installed_ms,
+         attempts=0,retry=0,counted_retry=0,claimed=0,s3=excluded.s3",
+        params![
+            reason,
+            facet,
+            generation.as_slice(),
+            due,
+            minimum == Durability::S3
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn remove_facet_alarms(db: &Connection, path: &[u8]) -> Result<()> {
+    if table_exists(db, FACET_ALARMS)? {
+        db.execute(
+            "DELETE FROM __sys_raft_facet_alarms WHERE facet IN (
+            SELECT generation FROM __sys_raft_facet_databases WHERE substr(path,1,length(?1))=?1
+        )",
+            [path],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_facet_alarms(db: &Connection) -> Result<()> {
+    if table_exists(db, FACET_ALARMS)? {
+        let invalid: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_raft_facet_alarms a
+            LEFT JOIN __sys_raft_facet_databases f ON a.facet=f.generation
+            WHERE f.generation IS NULL OR a.reason!=('facet-alarm:' || a.facet))",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(!invalid, CommandFailure::CorruptState);
+    }
     Ok(())
 }
 
@@ -165,6 +277,33 @@ pub(crate) fn visible_alarm(db: &Connection, active: Option<[u8; 16]>) -> Result
         .optional()?)
 }
 
+pub(crate) fn facet_alarm(
+    db: &Connection,
+    facet: u64,
+) -> Result<Option<([u8; 16], crate::application::storage::AlarmDiagnostics)>> {
+    if !table_exists(db, FACET_ALARMS)? {
+        return Ok(None);
+    }
+    let alarm = db.query_row(
+        "SELECT generation,due,attempts,retry,counted_retry,claimed FROM __sys_raft_facet_alarms WHERE facet=?1",
+        [facet],
+        |row| Ok((row.get::<_, Vec<u8>>(0)?, crate::application::storage::AlarmDiagnostics {
+            due_ms: row.get(1)?, attempts: Some(row.get(2)?), retry: row.get(3)?,
+            counted_retry: row.get(4)?, claimed: Some(row.get(5)?),
+        })),
+    ).optional()?;
+    alarm
+        .map(|(generation, diagnostics)| {
+            Ok((
+                generation
+                    .try_into()
+                    .map_err(|_| CommandFailure::CorruptState)?,
+                diagnostics,
+            ))
+        })
+        .transpose()
+}
+
 /// The installed ordinary alarm with its counters, including a claim the
 /// running handler holds. Diagnostic only; scheduling reads `due` and claims
 /// through `claim`.
@@ -192,28 +331,46 @@ pub(crate) fn alarm_counters(
 }
 
 pub(crate) fn cancel(db: &Connection, reason: &str) -> Result<()> {
-    validate(reason)?;
-    if exists(db)? {
-        db.execute(
-            "DELETE FROM __sys_raft_native_work WHERE reason=?1",
-            [reason],
-        )?;
+    let table = table(reason)?;
+    if table_exists(db, table)? {
+        db.execute(&format!("DELETE FROM {table} WHERE reason=?1"), [reason])?;
     }
     Ok(())
 }
 
 pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
-    if !exists(db)? {
+    let ordinary = first_due(db, now, ORDINARY, MAX_REASONS, "0")?;
+    let facet = first_due(
+        db,
+        now,
+        FACET_ALARMS,
+        crate::storage::raft_facets::CHILDREN,
+        "s3",
+    )?;
+    Ok(ordinary
+        .into_iter()
+        .chain(facet)
+        .min_by_key(|work| work.due))
+}
+
+fn first_due(
+    db: &Connection,
+    now: u64,
+    source: &str,
+    limit: usize,
+    minimum: &str,
+) -> Result<Option<Work>> {
+    if !table_exists(db, source)? {
         return Ok(None);
     }
-    let count: usize = db.query_row("SELECT count(*) FROM __sys_raft_native_work", [], |r| {
-        r.get(0)
-    })?;
-    ensure!(count <= MAX_REASONS, CommandFailure::CorruptState);
+    let count: usize = db.query_row(&format!("SELECT count(*) FROM {source}"), [], |r| r.get(0))?;
+    ensure!(count <= limit, CommandFailure::CorruptState);
     let row = db
         .query_row(
-            "SELECT reason,generation,due,scheduled_ms,installed_ms,attempts
-         FROM __sys_raft_native_work WHERE due<=?1 ORDER BY due,reason LIMIT 1",
+            &format!(
+                "SELECT reason,generation,due,scheduled_ms,installed_ms,attempts,{minimum}
+         FROM {source} WHERE due<=?1 ORDER BY due,reason LIMIT 1"
+            ),
             [i64::try_from(now)?],
             |r| {
                 Ok((
@@ -223,13 +380,14 @@ pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(reason, generation, due, scheduled_ms, installed_ms, attempts)| {
-            validate(&reason)?;
+        |(reason, generation, due, scheduled_ms, installed_ms, attempts, facet_s3)| {
+            ensure!(table(&reason)? == source, CommandFailure::CorruptState);
             Ok(Work {
                 reason,
                 generation: generation
@@ -240,6 +398,7 @@ pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
                 installed_ms,
                 attempts,
                 lease_ms: LEASE_MS,
+                facet_s3,
             })
         },
     )
@@ -249,14 +408,15 @@ pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
 /// Compare the full observed installation. A delayed command cannot claim a
 /// replacement, nor a lease already renewed by another callback attempt.
 pub(crate) fn claim(db: &Connection, work: &Work, now: u64) -> Result<bool> {
-    validate(&work.reason)?;
+    let table = table(&work.reason)?;
     ensure!(
         (1001..=301_000).contains(&work.lease_ms),
         CommandFailure::UnsupportedCapability
     );
-    if !exists(db)? || work.due > now {
+    if !table_exists(db, table)? || work.due > now {
         return Ok(false);
     }
+    let minimum = if table == FACET_ALARMS { "s3" } else { "0" };
     let next = i64::try_from(
         now.checked_add(work.lease_ms)
             .ok_or(CommandFailure::Overloaded)?,
@@ -266,9 +426,11 @@ pub(crate) fn claim(db: &Connection, work: &Work, now: u64) -> Result<bool> {
         .checked_add(1)
         .ok_or(CommandFailure::Overloaded)?;
     Ok(db.execute(
-        "UPDATE __sys_raft_native_work SET due=?5,attempts=?6,claimed=1
+        &format!(
+            "UPDATE {table} SET due=?5,attempts=?6,claimed=1
          WHERE reason=?1 AND generation=?2 AND due=?3 AND attempts=?4
-         AND scheduled_ms=?7 AND installed_ms=?8",
+         AND scheduled_ms=?7 AND installed_ms=?8 AND {minimum}=?9"
+        ),
         params![
             work.reason,
             work.generation.as_slice(),
@@ -277,14 +439,16 @@ pub(crate) fn claim(db: &Connection, work: &Work, now: u64) -> Result<bool> {
             next,
             attempts,
             work.scheduled_ms,
-            work.installed_ms
+            work.installed_ms,
+            work.facet_s3,
         ],
     )? == 1)
 }
 
 pub(crate) fn complete(db: &Connection, work: &Work, leased_until: u64) -> Result<()> {
+    let table = table(&work.reason)?;
     db.execute(
-        "DELETE FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1",
+        &format!("DELETE FROM {table} WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1"),
         params![
             work.reason,
             work.generation.as_slice(),
@@ -350,12 +514,13 @@ pub(crate) fn retry_failed(
     counts_against_limit: bool,
 ) -> Result<bool> {
     ensure!(
-        work.reason == "alarm" && now >= 0,
+        (work.reason == "alarm" || work.facet_generation().is_some()) && now >= 0,
         CommandFailure::UnsupportedCapability
     );
+    let table = table(&work.reason)?;
     let attempt = u64::from(work.attempts) + 1;
     let counters: Option<(u32, u32)> = db.query_row(
-        "SELECT retry,counted_retry FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1",
+        &format!("SELECT retry,counted_retry FROM {table} WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1"),
         params![work.reason, work.generation.as_slice(), attempt, leased_until],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
@@ -376,12 +541,12 @@ pub(crate) fn retry_failed(
             .checked_add(u32::from(counts_against_limit))
             .ok_or(CommandFailure::Overloaded)?;
         db.execute(
-            "UPDATE __sys_raft_native_work SET due=?5,scheduled_ms=?5,retry=?6,counted_retry=?7,claimed=0 WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?8 AND counted_retry=?9",
+            &format!("UPDATE {table} SET due=?5,scheduled_ms=?5,retry=?6,counted_retry=?7,claimed=0 WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?8 AND counted_retry=?9"),
             params![work.reason, work.generation.as_slice(), attempt, leased_until, next, next_retry, next_counted, retry, counted],
         )?
     } else {
         db.execute(
-            "DELETE FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?5 AND counted_retry=?6",
+            &format!("DELETE FROM {table} WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?5 AND counted_retry=?6"),
             params![work.reason, work.generation.as_slice(), attempt, leased_until, retry, counted],
         )?
     };

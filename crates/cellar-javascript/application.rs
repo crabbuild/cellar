@@ -89,6 +89,7 @@ pub struct Source {
     /// Registry so that both catalogs hold the same contracts.
     rpc_registrations: Vec<RpcRegistration>,
     shared: std::collections::BTreeMap<String, SharedCell>,
+    shared_sse: std::collections::BTreeSet<String>,
     raft_primitives: bool,
 }
 
@@ -117,6 +118,7 @@ impl Source {
             rpc: Catalog::new(),
             rpc_registrations: Vec::new(),
             shared: Default::default(),
+            shared_sse: Default::default(),
             raft_primitives: false,
         }
     }
@@ -219,6 +221,19 @@ impl Source {
         Ok(self)
     }
 
+    /// Enable ingress-owned SSE on a shared class with fetch and close handlers.
+    pub fn shared_cell_sse(mut self, class: &str) -> Result<Self> {
+        ensure!(
+            self.shared.contains_key(class),
+            "shared SSE class must be registered first"
+        );
+        ensure!(
+            self.shared_sse.insert(class.into()),
+            "duplicate shared SSE declaration"
+        );
+        Ok(self)
+    }
+
     /// The declared shared classes with the events each registered.
     fn shared_classes(&self) -> Result<Vec<shared::Class<'_>>> {
         self.shared
@@ -226,6 +241,7 @@ impl Source {
             .map(|(name, declaration)| {
                 let mut events = shared::Events {
                     rpc: self.rpc.classes().any(|class| class == name),
+                    sse: self.shared_sse.contains(name),
                     ..Default::default()
                 };
                 for event in self.cell_events.get(name).into_iter().flatten() {
@@ -442,12 +458,13 @@ impl JavaScriptApplication {
             let factory: shared::Factory =
                 Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
             let handler = proxy.clone();
-            let registry = shared::registry(
+            let registry = shared::registry_with_bindings(
                 backend,
                 proxy.source.shared_classes()?,
                 &proxy.source.rpc_registrations,
                 move |context, invocation| handler.clone().invoke(context, invocation),
                 factory,
+                &proxy.source.container_bindings,
             )?
             .raft_primitives()?;
             Some(Arc::new(registry))
@@ -764,7 +781,7 @@ impl JavaScriptApplication {
                     synchronous,
                     ..
                 } if state.shared
-                    && (shared::refuses(&name)
+                    && (shared::refuses_with_bindings(&name, &self.source.container_bindings)
                         || (name == "websocket.connect"
                             && !self.source.supports(class.as_deref(), "websocket_open"))) =>
                 {

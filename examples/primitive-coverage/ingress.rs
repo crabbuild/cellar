@@ -361,13 +361,30 @@ async fn container_socket_state(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Reply {
+    probe_query(ingress, name, headers, crate::container_port::SOCKET_STATE).await
+}
+
+async fn facet_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::case12::FACET_STATE).await
+}
+
+async fn probe_query(
+    ingress: Arc<Ingress>,
+    name: String,
+    headers: HeaderMap,
+    operation: &str,
+) -> Reply {
     let service = match ingress.service(&headers) {
         Ok(service) => service,
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
         let cell = service.cell(probe(&name)?)?;
-        let contract = cell.contract(crate::container_port::SOCKET_STATE)?;
+        let contract = cell.contract(operation)?;
         let id = header(&headers, "x-query-id").context("x-query-id")?;
         let invocation = ProposalId::new(crate::configuration::id(id)?)?;
         Ok((cell, contract, invocation))
@@ -850,6 +867,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
     }
     router
         .route("/sdk/{cell}/{operation}", post(command))
+        .route("/sdk/{cell}/case12-facet-state", get(facet_state))
         .route(
             "/sdk/{cell}/container-port-socket-state",
             get(container_socket_state),

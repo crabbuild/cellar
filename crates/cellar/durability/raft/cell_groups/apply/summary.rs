@@ -36,7 +36,11 @@ pub(super) fn read(
     };
     let (_, alarm) = scan("__sys_raft_alarms", "due")?;
     let (_, callback) = scan("__sys_raft_native_work", "due")?;
-    let next_alarm_unix_millis = alarm.into_iter().chain(callback).min();
+    let (_, facet) = scan(
+        crate::application::consensus::native_work::FACET_ALARMS,
+        "due",
+    )?;
+    let next_alarm_unix_millis = alarm.into_iter().chain(callback).chain(facet).min();
     let (pending_outbox, _) = scan("__sys_raft_outbox", "next_at")?;
     let (calls, _) = scan("__sys_raft_binding_intents", "next_at")?;
     let (pending_calls, next_call) = if calls == 0 {

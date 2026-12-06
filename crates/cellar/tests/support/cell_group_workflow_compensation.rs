@@ -6,6 +6,7 @@ use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
 use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";
+const WAITING: &str = "cutover-waiting";
 const DEFINITION_VERSION: &str = "cancel-restart-v1";
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +124,86 @@ async fn qualify_redeployment(
         fixture.configuration = Some(configuration.clone());
     }
     Ok(())
+}
+
+async fn qualify_fresh_root(rooted: bool, real_rustfs: bool) -> Result<()> {
+    let store = Arc::new(if real_rustfs {
+        catalog_fault::Store::around(rustfs::store("workflow-replacement-root", rooted)?)
+    } else {
+        catalog_fault::Store::default()
+    });
+    let replacement = definition("replacement");
+    let (application, config) = application_with_sink(
+        Arc::default(),
+        true,
+        [95; 32],
+        Some(cellar::sdk::workflow::BindingSettings {
+            definition: Some(replacement.clone()),
+            ..Default::default()
+        }),
+    )?;
+    let mut fixture = Fixture::with_namespaces(
+        rooted,
+        &["Sink", &cellar::deploy::workflow_class(contract::SCRIPT)],
+        application,
+        store,
+    )
+    .await?;
+    fixture.configuration = Some(config);
+    fixture.effects = Some(RaftEffectOptions {
+        callback_timeout_ms: CALLBACK_TIMEOUT_MS,
+        ..Default::default()
+    });
+    let domain = fixture.domain.clone();
+    let started = Box::pin(ManagedCluster::start_with_applications(
+        fixture,
+        &[],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
+    .await;
+    let cluster = match started {
+        Ok(cluster) => cluster,
+        Err(error) => {
+            domain.shutdown().await;
+            return Err(error);
+        }
+    };
+    let (result, groups) = domain
+        .run(Box::pin(async {
+            let mut groups = 1;
+            let result = async {
+                let group = named_service::activate(&cluster, "workflow").await?;
+                groups = 2;
+                managed_fixture::leader(&cluster.hosts, group).await?;
+                call(&cluster, "create", "archive-outage").await?;
+                state(&cluster, "archive-outage", "complete").await?;
+                let (status, body) = operator(
+                    &cluster,
+                    "archive-outage",
+                    json!({"operation":"status"}),
+                    None,
+                    true,
+                )
+                .await?;
+                ensure!(
+                    status.is_success()
+                        && body["result"]["output"] == true
+                        && body["result"]["definitionSnapshot"]["revision"]
+                            == replacement.revision()?
+                );
+                Ok(())
+            }
+            .await;
+            (result, groups)
+        }))
+        .await?;
+    let closed =
+        managed_fixture::close_group_nodes_with_groups(cluster.nodes, &cluster.hosts, groups).await;
+    domain.shutdown().await;
+    result.and(closed)
 }
 
 async fn generation(cluster: &ManagedCluster) -> Result<String> {
@@ -265,7 +346,18 @@ pub(super) async fn exercise(
     group: GroupHistory,
     cut: Cut,
     provider: &Bucket,
+    profile: (bool, bool),
 ) -> Result<()> {
+    let fresh_root = matches!(cut, Cut::RetainedRestart);
+    if fresh_root {
+        call(cluster, "create", WAITING).await?;
+        state(cluster, WAITING, "waiting").await?;
+        // Qualify the replacement while the old root still owns a waiting
+        // step. Provisioning a fresh group must not consume an already
+        // claimed compensation attempt's recovery budget.
+        Box::pin(qualify_fresh_root(profile.0, profile.1)).await?;
+        state(cluster, WAITING, "waiting").await?;
+    }
     call(cluster, "create", INSTANCE).await?;
     state(cluster, INSTANCE, "waiting").await?;
     let original = generation(cluster).await?;
@@ -475,5 +567,15 @@ pub(super) async fn exercise(
     );
     state(cluster, INSTANCE, "waiting").await?;
     ensure!(sink_effects(cluster, 152).await? == json!(["undo-charge", "undo-reserve"]));
+    if fresh_root {
+        call(cluster, "event", WAITING).await?;
+        state(cluster, WAITING, "complete").await?;
+        let (status, body) =
+            operator(cluster, WAITING, json!({"operation":"status"}), None, true).await?;
+        ensure!(status.is_success() && body["result"]["output"] == "recovered");
+        ensure!(
+            signals.first.load(Ordering::SeqCst) == 1 && signals.last.load(Ordering::SeqCst) == 1
+        );
+    }
     Ok(())
 }
