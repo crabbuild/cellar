@@ -193,11 +193,11 @@ impl Cell for FacetCell {
                     let due = json_rpc(args)?.as_i64().context("alarm deadline")?;
                     storage.set_alarm(due)?;
                     ensure!(storage.get_alarm()? == Some(due));
-                    let rollback = storage.tx(|tx| {
+                    let rollback = storage.tx::<()>(|tx| {
                         tx.set_alarm(due + 100_000)?;
                         bail!("roll back replacement")
                     });
-                    ensure!(matches!(rollback, Err::<(), _>(_)));
+                    ensure!(rollback.is_err());
                     ensure!(storage.get_alarm()? == Some(due));
                     return Ok(Output::Rpc(rpc(&json!(due))));
                 }

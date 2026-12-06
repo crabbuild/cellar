@@ -365,7 +365,9 @@ async fn main() -> Result<()> {
                             outbound.as_ref(),
                         )?;
                     }
-                    println!("Docker port controller listening on {}", server.address());
+                    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                        format_args!("Docker port controller listening on {}", server.address()),
+                    )?;
                     cellar::asyncrt::select_biased! {
                         "stop the Docker port controller on a process shutdown signal";
                         _ = terminate.recv() => Ok(()),
