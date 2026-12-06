@@ -12,6 +12,7 @@ mod preparation;
 mod protocol;
 pub mod remote;
 mod session;
+pub mod volume;
 use crate::{
     Environment, Fencing, Limits, Operation, PreparedProviderCall, Provider, ProviderFuture,
     ProviderSession,
