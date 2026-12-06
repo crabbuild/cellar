@@ -25,6 +25,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cell_group_docker_custody.rs"]
+pub(super) mod custody;
 #[path = "cell_group_docker_receipts.rs"]
 pub(super) mod receipts;
 

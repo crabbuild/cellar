@@ -42,6 +42,13 @@ async fn docker_backend_shutdown_fences_processes_when_journal_fails() -> anyhow
 async fn docker_backend_seals_expired_unsubmitted_deletes_without_replay() -> anyhow::Result<()> {
     docker_backend::receipts::qualify().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, a pinned local scaffold image, root and a volume plugin spec directory"]
+async fn docker_custody_volume_excludes_offline_writers_and_restores_checkpoints(
+) -> anyhow::Result<()> {
+    docker_backend::custody::qualify().await
+}
 #[path = "support/cell_group_managed_fixture.rs"]
 pub mod managed_fixture;
 #[path = "support/cell_group_named_service.rs"]
