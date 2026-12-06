@@ -261,7 +261,8 @@ async fn qualify_collection_budget(
     faults.store.put(&late_path, late_body.into()).await?;
     let report = payloads.collect(limits, TIMEOUT).await?;
     ensure!(report.deleted_objects == 1 && report.deleted_bytes == 1);
-    ensure!(std::mem::take(&mut *faults.deletes.lock().unwrap()) == [late_path.clone()]);
+    let attempts = std::mem::take(&mut *faults.deletes.lock().unwrap());
+    ensure!(attempts.as_slice() == std::slice::from_ref(&late_path));
     ensure!(matches!(
         faults.store.head(&late_path).await,
         Err(object_store::Error::NotFound { .. })

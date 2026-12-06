@@ -2,7 +2,7 @@
 
 //! Common native RF3 HTTP and leader-transfer checks for guest storage.
 
-use super::shared_cluster;
+use super::{relay, shared_cluster};
 use anyhow::{bail, ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::{Durability, RaftImageStorage},
@@ -12,8 +12,6 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
-#[path = "../../../cellar/tests/support/cell_group_primitive_relay.rs"]
-mod primitive_relay;
 #[path = "../../../cellar/tests/support/cell_group_primitive_python_readback.rs"]
 mod readback;
 
@@ -86,8 +84,8 @@ pub(super) async fn exercise_writer_parking(
         json!("resumed"),
     );
     tokio::pin!(held);
-    let while_parked = tokio::select! {
-        biased;
+    let while_parked = cellar::asyncrt::select_biased! {
+        "reject an invocation reply before releasing the profile gate";
         result = &mut held => bail!("profile invocation returned before release: {result:?}"),
         sampled = async {
             loop {
@@ -170,7 +168,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
         .strip_prefix("http://")
         .context("expected the fixture's loopback HTTP listener")?
         .parse()?;
-    let relay = primitive_relay::Relay::start(upstream).await?;
+    let relay = relay::Relay::start(upstream).await?;
     relay.arm();
     let lost = write(
         format!("http://{}/{primary}", relay.address()),
