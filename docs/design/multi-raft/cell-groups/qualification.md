@@ -62,6 +62,14 @@ configuration and remove its expected failure from `GAPS`.
 
 ### Audit results
 
+On 2026-12-06, TLC 2.19 under Java 21 checked thirteen configurations at
+`5491807` and explored 175,941 distinct states, again excluding
+counterexample searches. Strict mode passed with no open gaps. The two
+former gaps now hold on their current-policy configurations, and their
+previous policies remain historical controls. TLC detected 43 weakened rules,
+reached 24 requested states and reproduced four historical counterexamples.
+The [closed gaps](#closed-progress-gaps) record what the models now assume.
+
 On 2026-12-02, TLC 2.19 explored 163,459 distinct states summed across ten
 separate configurations of the design at `f10a22fbf`. All configured baseline
 and candidate properties passed. Four additional current-policy properties
@@ -73,9 +81,9 @@ The counts below exclude counterexample searches.
 | [Durability](../../../../tools/multi-raft/tla/CellGroupDurability.tla), I02–04, I06 | 133,773 | Two independent RF3 logs, two sibling cells and one outside cell. Out-of-order image sync and remote object upload, crash before publication, contiguous root and persisted majority. The S3 oracle independently reconstructs membership in the selected prefix and checks every dependency. It catches a missing sibling and a borrowed index from the other group. |
 | [Transfer](../../../../tools/multi-raft/tla/CellGroupTransfer.tla), I03, I07, I09 | Split 288, merge 368 | Two range slices, stale source addresses, independent seals, one route switch, child activation and preserved receipts. Reclamation now waits for each child's own archive through activation as well as transfer coverage and released reader pins. |
 | [Recovery](../../../../tools/multi-raft/tla/CellGroupRecovery.tla), I06, I11 | Current 376, frozen registry 254 | One resolved publication side, one possible late child tail, three old lineages and launch revocation. Distinct admission, versioned storage request, last verification and directory publication. Both policies preserve S3 effects under the fencing premise. An unarchived Quorum tail can be lost. |
-| [Archive collection](../../../../tools/multi-raft/tla/ArchiveCollection.tla), I07 | Current 81, cursor 388 | Five ordered keys, two scans and one deletion per call. Holds, pending parent, upload completion or abort and generation watermark interleave with mark, list and delayed delete. |
+| [Archive collection](../../../../tools/multi-raft/tla/ArchiveCollection.tla), I07 | Continued inventory 982, cursor 388, first page 81 | Five ordered keys and two-key listing turns. The implemented collector marks once, lists the whole inventory across turns, caps candidates and deletes after the listing ends. Up to two cancellations discard the listing. Holds, pending parent, upload completion or abort and generation watermark interleave with every step. |
 | [Strong reads](../../../../tools/multi-raft/tla/ReadAuthority.tla), I03, I05, I08, I10 | 27,852 | One delayed read across a term change, joint configuration, source seal or park/wake. Check the pinned prefix, exact target minimum and intersection with every old and incoming majority during joint consensus. A sibling update cannot satisfy the minimum. |
-| [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Current 37, proposed owner 42 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
+| [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Receipt owner 42, previous policy 37 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
 
 ### Binding reservation under saturation
 
@@ -142,25 +150,41 @@ original request deadlines applied throughout the run. The accompanying
 transition regression passed for unpublished parents and published children
 in both image modes on the same backend.
 
-### Other progress failures
+### Closed progress gaps
 
-**P0 · Unfinished parent.** `InvocationSettlement-UnfinishedParent` can remain
-unfinished after continuation loss, deadline and child settlement. Development
-runs already observed ambiguous resends. The proposed receipt owner passes
-conditional progress and uniqueness when the final transaction and interruption
-both check the durable row in apply order. Test leader loss with an outstanding
-final proposal, then retry the original ID and verify checkpoints survive and
-the handler never replays. [Approved design and implementation status](unfinished-invocations.md)
+Both former open gaps close against the implemented rules. Strict mode
+fails again if either property stops holding on its current configuration.
 
-**P1 · Collection starvation.** `ArchiveCollection-StarvedCollection` repeatedly
-lists a protected prefix while later unreachable objects remain. The
+**Unfinished parent.** `InvocationSettlement` now enables the receipt owner.
+Under fairness, an invocation whose continuation is lost after its deadline
+reaches exactly one terminal outcome. The settle command interrupts only an
+*Unfinished* row at its exact step after the pinned due time, and only once
+every child intent has settled in phase 3. It compares and swaps the original
+identity. Later checkpoint and completion writes require the *Unfinished*
+step, so a final proposal that applies after interruption changes nothing
+([settlement](../../../../crates/cellar/durability/raft/receipts.rs),
+[dispatch](../../../../crates/cellar/durability/raft/cell_groups/controller/binding_settlement.rs)).
+The model takes the leader's frame exclusion as the boundary of a live
+continuation. A continuation on a deposed leader is lost, and its in-flight
+final proposal can still race. `PreOwnerSettlement-UnfinishedParent` keeps the
+earlier policy's counterexample. The physical leader-loss, deadline, park and
+retained-restart runs in the [owner design](unfinished-invocations.md#qualification)
+remain required.
+
+**Collection starvation.** The current `ArchiveCollection` configuration
+models the continued inventory from #312. One verified mark fixes the
+protected set and generation watermark. The
 [collector](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs)
-starts each call at the same prefix and defaults to 4,096 scans. A stable
-listing suffices. The candidate cursor wraps and re-marks on each pass,
-preserving live dependencies and eventually deleting permanently unreachable
-keys. Test with more protected keys than the scan limit, a lost DELETE reply
-and a collector restart. Real listing order, cursor persistence and unbounded
-concurrent creation need separate qualification.
+then lists the whole inventory in bounded turns and caps its candidates. It
+issues `DELETE` only after the listing ends, so a protected prefix cannot hide
+later garbage. Safety holds while holds drop and uploads start, complete or
+abort during a multi-turn listing. Every permanently unreachable key is
+eventually deleted if cancellations are finite and the owner keeps starting
+collections. Ad hoc runs at caps of one to three deletions, with up to three
+cancellations, also passed. `RestartCollection-StarvedCollection` keeps the
+first-page counterexample. Production has no owner that drives collection
+yet. The owning restart and real RustFS listing order, a lost `DELETE` reply
+and concurrent creation at the scan limit still need qualification.
 
 ### Bounds and use in design review
 

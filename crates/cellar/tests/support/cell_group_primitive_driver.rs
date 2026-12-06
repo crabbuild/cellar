@@ -92,6 +92,19 @@ struct Fault {
 }
 
 impl Faults {
+    /// Write the physical events and those of `path` into one cell, in order.
+    pub(super) fn write(&self, cell: &mut evidence::Evidence, path: Path) -> Result<()> {
+        for event in self
+            .events
+            .iter()
+            .filter(|event| event.path.is_none_or(|other| other == path))
+        {
+            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
+            cell.event_with_evidence(event.kind, &subjects, event.evidence.clone())?;
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, path: Path, kind: &'static str, subject: &str) {
         self.events.push(Fault {
             path: Some(path),
@@ -830,14 +843,7 @@ pub(super) async fn run_execution(
             cell.replacement(replacement)?;
         }
         let path = Path::parse(&cell.configuration().path)?;
-        for event in faults
-            .events
-            .iter()
-            .filter(|event| event.path.is_none_or(|other| other == path))
-        {
-            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
-            cell.event_with_evidence(event.kind, &subjects, event.evidence.clone())?;
-        }
+        faults.write(cell, path)?;
         let entry = cell.context().entry.clone();
         let driver = drivers
             .iter_mut()

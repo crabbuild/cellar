@@ -572,6 +572,42 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
             self.assertEqual(selected, expected)
 
+    def test_guest_storage_leader_selects_managed_profiles(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            entry = f"{feature}-cell-storage"
+            plans = runner.plan(self.inventory, [entry], ["leader"])
+            self.assertEqual(len(plans), 16)
+            selected = set()
+            for plan in plans:
+                with self.subTest(runtime=runtime, profile=plan["name"]):
+                    if plan["deployment"]["namespace"] != "managed":
+                        with self.assertRaisesRegex(lab.RunnerError, "one managed SDK storage leader cell"):
+                            runner.guest_storage_leader(plan, runtime)
+                        continue
+                    compiled = runner.guest_storage_leader(plan, runtime)
+                    selected.add(compiled["name"])
+                    self.assertEqual(compiled["case"], "primitives_leader_loss_quorum_refusal_and_restart")
+                    self.assertEqual(compiled["guest_storage_leader"], runtime)
+                    self.assertEqual(runner.execution_slots(compiled), (4, 3))
+                    self.assertNotIn("diagnostic", compiled)
+                    deployment = runner.voter_deployment(compiled)
+                    self.assertTrue(deployment["guest_storage_retry"])
+                    self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
+            self.assertEqual(selected, {f"{entry}-leader-m{image}{minimum}{occupancy}"
+                                        for image, minimum, occupancy in product("me", "qs", (1, 2))})
+        retry = runner.plan(self.inventory, ["javascript-cell-storage"], ["retry"])[0]
+        with self.assertRaisesRegex(lab.RunnerError, "one managed SDK storage leader cell"):
+            runner.guest_storage_leader(retry, "Node")
+        python = runner.plan(self.inventory, ["python-cell-storage"], ["leader"])[0]
+        with self.assertRaisesRegex(lab.RunnerError, "one managed SDK storage leader cell"):
+            runner.guest_storage_leader(python, "V8")
+
+    def test_guest_storage_leader_without_selection_has_no_standby_driver(self):
+        plan = next(plan for plan in runner.plan(self.inventory, ["javascript-cell-storage"], ["leader"])
+                    if plan["deployment"]["namespace"] == "managed")
+        with self.assertRaisesRegex(lab.RunnerError, "still needs a fault driver"):
+            runner.execution_slots(plan)
+
     def test_guest_storage_retry_reuses_one_package_for_serial_profiles(self):
         for runtime, option, live in (("Node", "node", False), ("V8", "v8", False),
                                       ("CPython", "python", False), ("Node", "node", True)):

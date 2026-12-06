@@ -402,6 +402,23 @@ the cell's private image. As on Fleet, use checked writes to detect changes
 after the capture. See the
 [design](../../docs/design/multi-raft/cell-groups/language-adapters.md).
 
+Shared classes can also open child cells through `ctx.facets`; declare each
+child with `Source::shared_facet(parent, child, schema_digest)` after
+registering its `Fetch` handler:
+
+```python
+ledger = ctx.facets.get("ledger", {"class": "Ledger", "id": "account"})
+response = await ledger.fetch(Request("http://facet/add", method="POST"))
+await ctx.facets.abort("ledger", "reset")  # keeps the child's database
+await ctx.facets.delete("ledger")  # deletes the child's subtree
+```
+
+The child's database lives inside the parent's replicated image and its writes
+commit with the parent's command. The
+[JavaScript adapter](../cellar-javascript/README.md#facets) describes the
+handle and failure rules, which Python shares; a stale handle raises
+`SDKError` with code `FacetAborted`.
+
 ## Read snapshots with fewer bridge calls
 
 Choose reads based on when the handler needs the data:

@@ -71,6 +71,15 @@ impl Events {
     }
 }
 
+/// A child class that a shared parent may open as a facet. The child's
+/// database lives inside the parent image; change `schema_digest` whenever
+/// the child's SQL schema or stored formats change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacetClass {
+    pub class: String,
+    pub schema_digest: [u8; 32],
+}
+
 /// One declared shared class with its registrations.
 #[derive(Clone, Copy, Debug)]
 pub struct Class<'a> {
@@ -78,6 +87,8 @@ pub struct Class<'a> {
     pub declaration: &'a SharedCell,
     pub events: Events,
     pub filesystem: Option<filesystem::Policy>,
+    /// The facet classes this parent may open, in declaration order.
+    pub facets: &'a [FacetClass],
 }
 
 /// One typed RPC registration, replayed into the Registry in the adapter's
@@ -100,6 +111,7 @@ pub type Factory = Arc<dyn Fn(Context, &CellIdentity) -> Result<Arc<dyn Cell>> +
 const CONTRACT: &[u8] = b"cellar-language-shared-class-1";
 const INITIALIZER: &[u8] = b"cellar-language-initializer-1";
 const FETCH: &[u8] = b"cellar-language-cell-fetch-1";
+const FACET: &[u8] = b"cellar-language-facet-1";
 const BRIDGE_FORMAT: u32 = 1;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -140,6 +152,22 @@ pub fn validate(class: &Class<'_>) -> Result<()> {
         "shared cell {} needs fetch and websocket_close for SSE",
         class.name
     );
+    for (index, facet) in class.facets.iter().enumerate() {
+        ensure!(
+            facet.schema_digest != [0; 32] && facet.class != class.name,
+            "shared cell {} declares an invalid facet class {}",
+            class.name,
+            facet.class
+        );
+        ensure!(
+            !class.facets[..index]
+                .iter()
+                .any(|other| other.class == facet.class),
+            "shared cell {} declares facet class {} twice",
+            class.name,
+            facet.class
+        );
+    }
     Ok(())
 }
 
@@ -206,7 +234,23 @@ pub fn registry_with_bindings<'a>(
     let mut registry = Registry::new(handler);
     for class in classes {
         let factory = factory.clone();
-        let definition = bindings.declare_shared(definition(&class, backend)?)?;
+        let mut definition = bindings.declare_shared(definition(&class, backend)?)?;
+        for facet in class.facets {
+            // The factory receives the child's identity, whose class is the
+            // facet class, so the adapter constructs the child's own handlers.
+            let factory = factory.clone();
+            let digest = sha256(&[
+                FACET,
+                backend.name().as_bytes(),
+                &BRIDGE_FORMAT.to_be_bytes(),
+                facet.class.as_bytes(),
+                &facet.schema_digest,
+            ]);
+            definition =
+                definition.facet_class(&facet.class, digest, move |context, identity| {
+                    factory(context, identity)
+                })?;
+        }
         registry = registry.raft_cell(definition, move |context, identity| {
             factory(context, identity)
         })?;

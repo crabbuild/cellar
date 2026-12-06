@@ -87,6 +87,17 @@ pub(crate) fn result_limit(authority: &RaftStorageAuthority) -> Result<usize> {
         .result_limit)
 }
 
+/// The parent's original dispatch deadline, in the domain's monotonic ms.
+/// A child inherits it; reading it grants no dispatch permit.
+pub(crate) fn deadline(authority: &RaftStorageAuthority) -> Result<u64> {
+    let frame = admitted(authority)?;
+    Ok(frame
+        .dispatch
+        .get()
+        .ok_or(CommandFailure::Unavailable)?
+        .deadline)
+}
+
 pub(crate) fn remaining_timeout(authority: &RaftStorageAuthority) -> Result<Duration> {
     let frame = admitted(authority)?;
     let dispatch = frame.dispatch.get().ok_or(CommandFailure::Unavailable)?;

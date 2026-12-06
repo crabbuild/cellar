@@ -1123,6 +1123,58 @@ class _Cell:
         return Response._from_parts(value, body)
 
 
+class _Facet:
+    """A facet handle. It opens the child on its first fetch, belongs to the
+    invocation that created it, and refuses with FacetAborted after abort or
+    delete. Call ``facets.get`` again to reopen the child."""
+
+    def __init__(self, context: Context, name: str, startup) -> None:
+        self._context, self._name, self._startup = context, name, startup
+        self._handle = None
+
+    async def _open(self) -> int:
+        if self._handle is None:
+            startup = self._startup
+            if callable(startup):
+                startup = startup()
+                if hasattr(startup, "__await__"):
+                    startup = await startup
+            if not isinstance(startup, Mapping):
+                raise TypeError("facet startup must be a mapping with a class")
+            value = await self._context._call(
+                "facet.get", name=self._name, **{"class": startup.get("class")},
+                id=startup.get("id"), props=startup.get("props"))
+            self._handle = value["handle"]
+        return self._handle
+
+    async def fetch(self, request: Request) -> Response:
+        handle = await self._open()
+        value = await self._context._call("facet.fetch", handle=handle, request=request._wire())
+        return Response(base64.b64decode(value["body"]), value["status"], value["headers"])
+
+
+class _Facets:
+    """Child cells of a shared parent, declared with ``Source::shared_facet``.
+    A child's database lives inside the parent's replicated image and its
+    writes commit with the parent's invocation. Shared cells only."""
+
+    def __init__(self, context: Context) -> None:
+        self._context = context
+
+    def get(self, name: str, startup) -> _Facet:
+        """``startup`` is ``{"class": ..., "id"?: str, "props"?: dict}`` or a
+        callable (sync or async) returning one; it runs at most once."""
+        return _Facet(self._context, name, startup)
+
+    async def abort(self, name: str, reason: JSON = None) -> None:
+        """Retire the running child and keep its database."""
+        await self._context._call("facet.abort", name=name, reason=reason)
+
+    async def delete(self, name: str) -> None:
+        """Retire the running child and delete its database subtree."""
+        await self._context._call("facet.delete", name=name)
+
+
 class _Namespace:
     def __init__(self, context: Context, binding: str) -> None:
         self._context, self._binding = context, binding
@@ -1528,6 +1580,10 @@ class Context:
 
     def namespace(self, binding: str) -> _Namespace:
         return _Namespace(self, binding)
+
+    @property
+    def facets(self) -> _Facets:
+        return _Facets(self)
 
     def kv(self, binding: str) -> _KV:
         return _KV(self, binding)

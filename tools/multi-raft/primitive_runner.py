@@ -203,7 +203,7 @@ def voter_deployment(planned):
         deployment["clock_control"] = True
     if planned.get("case") == CASE12_RETRY_PROBE:
         deployment["case12"] = True
-    if planned.get("guest_storage_retry"):
+    if planned.get("guest_storage_retry") or planned.get("guest_storage_leader"):
         deployment["guest_storage_retry"] = True
     if planned.get("case") in GUEST_SQL_PROBES or planned.get("guest_sql_retry"):
         deployment["guest_sql_binding"] = True
@@ -276,6 +276,22 @@ def guest_storage_retry(execution, runtime="V8"):
             f"The {runtime} storage retry driver needs a managed or unmanaged Quorum or S3 deployment "
             "with one or two cells per group")
     return {**execution, "guest_storage_retry": runtime}
+
+
+def guest_storage_leader(execution, runtime):
+    """Select a managed guest storage cell for case 14's leader schedule."""
+    require(runtime in GUEST_FEATURES, "Unknown guest storage leader runtime")
+    entry = coverage.PYTHON_STORAGE_ENTRY if runtime == "CPython" else coverage.NODE_STORAGE_ENTRY
+    cells, deployment = execution["cells"], execution["deployment"]
+    require(execution["entry"] == entry and execution["scenario"] == "leader"
+            and execution["case"] == "primitives_leader_loss_quorum_refusal_and_restart"
+            and deployment["feature"] == GUEST_FEATURES[runtime] and deployment["namespace"] == "managed"
+            and deployment["image"] in {"materialized", "extents"} and deployment["minimum"] in {"quorum", "s3"}
+            and deployment["occupancy"] in {1, 2} and len(cells) == 1
+            and cells[0]["configuration"]["path"] == "sdk"
+            and all(deployment[key] == cells[0]["configuration"][key] for key in SHARED),
+            f"The {runtime} storage leader driver needs one managed SDK storage leader cell")
+    return {**execution, "guest_storage_leader": runtime}
 
 
 def require_guest_sql_retry_profile(execution, runtime, *, diagnostic=False):
@@ -355,7 +371,7 @@ def execution_slots(planned):
         return initial, initial
     managed_leader = (planned["scenario"] == "leader"
                       and planned["deployment"]["namespace"] == "managed"
-                      and planned["entry"] in MANAGED_LEADER_ENTRIES)
+                      and (planned["entry"] in MANAGED_LEADER_ENTRIES or planned.get("guest_storage_leader")))
     require(slots == initial or managed_leader or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
             f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     return slots, initial
@@ -543,7 +559,8 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     diagnostic = planned.get("diagnostic", False)
     entry, scenario = planned["entry"], planned["scenario"]
     retry = scenario == "retry" and entry in RETRY_ENTRIES
-    leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
+    guest_leader = planned.get("guest_storage_leader")
+    leader = scenario == "leader" and slots == 4 and (entry in MANAGED_LEADER_ENTRIES or guest_leader)
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
     guest_retry = planned.get("guest_storage_retry")
     sql_retry = planned.get("guest_sql_retry")
@@ -552,6 +569,9 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     if guest_retry:
         require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
         guest_storage_retry(planned, guest_retry)
+    if guest_leader:
+        require(platform.name == "docker", f"The {guest_leader} storage leader driver requires Docker")
+        guest_storage_leader(planned, guest_leader)
     if sql_retry:
         require(platform.name == "docker", f"The {sql_retry} SQL retry driver requires Docker")
         require_guest_sql_retry_profile(planned, sql_retry)
@@ -774,6 +794,8 @@ def main():
                        help="run: exercise selected packaged SQL profiles with exact child reply loss")
     retry.add_argument("--guest-named-retry", choices=GUEST_FEATURES,
                        help="run: exercise selected packaged named Fetch profiles with exact child reply loss")
+    retry.add_argument("--guest-storage-leader", choices=GUEST_FEATURES,
+                       help="run: drive selected managed packaged storage profiles through case 14's leader faults")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -803,6 +825,9 @@ def main():
                 "The compiled guest SQL retry driver requires a Docker run without --probe")
         require(args.guest_named_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
                 "The compiled guest named retry driver requires a Docker run without --probe")
+        require(args.guest_storage_leader is None
+                or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled guest storage leader driver requires a Docker run without --probe")
         if args.command == "stage-guest":
             require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
                     f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
@@ -829,7 +854,8 @@ def main():
         require(executions, "No planned execution selected")
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
-        guest_batch = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry))
+        guest_batch = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry,
+                           args.guest_storage_leader))
         compiled_guest = guest_batch or guest_sql or guest_named
         if args.guest_retry_runtime is not None:
             runtime = args.guest_retry_runtime
@@ -840,6 +866,9 @@ def main():
         if args.guest_named_retry is not None:
             runtime = args.guest_named_retry
             executions = [guest_named_retry(execution, runtime) for execution in executions]
+        if args.guest_storage_leader is not None:
+            runtime = args.guest_storage_leader
+            executions = [guest_storage_leader(execution, runtime) for execution in executions]
         if args.probe == CASE12_RETRY_OPTION:
             require(args.platform == "docker", "The case 12 retry probe uses an isolated Docker bridge")
             executions = [case12_retry_probe(execution) for execution in executions]

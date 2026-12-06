@@ -87,6 +87,51 @@ To prove the entire image, call parent
 `Storage::sync()` after the facet returns. An interrupted parent follows the
 same [receipt and settlement contract](unfinished-invocations.md).
 
+## JavaScript and Python cells
+
+The user decided on 2026-12-06 that JavaScript and Python cells get facets
+rather than a typed refusal. Language facets reuse the native manager above;
+the adapters add a declaration, three guest operations and a facade.
+
+- **Declaration.** `Source::shared_facet(parent, child, schema_digest)` lets a
+  shared class open a registered class as a facet. The child registers only a
+  fetch handler and is not itself shared, so it has no namespace, alarms,
+  sessions, filesystem or typed RPC. `cellar-guest` turns each declaration
+  into `RaftClass::facet_class`, with a digest that binds the runtime, bridge
+  format, child class name and schema digest into the parent's deployment
+  contract. The adapter's ordinary cell factory constructs the child from its
+  facet identity.
+- **Operations.** `facet.get` validates the name, class, optional literal id
+  and optional object props, then calls `Facets::get` with a startup callback
+  that resolves `exported_cell_class` and applies the props. It returns an
+  invocation-scoped handle, at most 64 per invocation. `facet.fetch` sends a
+  buffered request through the handle's native `Facet::fetch`. `facet.abort`
+  and `facet.delete` call the native lifecycle by name. All four are
+  mutations. A handle opened before an abort or delete refuses with
+  `FacetAborted`, as a native stub does. A Fleet language cell refuses every
+  facet operation with `UnsupportedCapability`.
+- **Child turns.** An adapter binds each operation to its invocation through
+  `Context::invocation_authority`, which captures the command's dispatch
+  permit. A child runs inside its parent's poll and cannot capture one, so
+  for a facet authority the check instead requires the polled child of that
+  invocation, the parent's current fence and its unexpired original
+  deadline. A child's RPC budget inherits that deadline. Neither path grants
+  the child a dispatch permit.
+- **Facades.** JavaScript exposes `ctx.facets.get(name, startup)`,
+  `abort(name, reason)` and `delete(name)`, and Python exposes the same through
+  `ctx.facets`. `startup` is `{class, id?, props?}` or a function returning
+  one. The facade opens the child on the first fetch, so `get` needs no await.
+- **Not offered.** Language children do not receive untyped facet RPC, child
+  alarms, `Storage::sync()` checkpoints or streamed facet responses. Those
+  remain native-only until a guest contract is designed.
+
+`crates/cellar-javascript/tests/shared_facets.rs` and
+`crates/cellar-python/tests/shared_facets.rs` exercise nested children,
+rollback of a failed child, abort with a stale handle, delete and recreate,
+an undeclared class and a leader move on native RF3 voters, through the
+[shared facet scenario](../../../../crates/cellar-javascript/tests/support/shared_facets.rs).
+These in-process runs do not qualify the acceptance steps below.
+
 ## Movement, recovery and acceptance
 
 Snapshot transfer and archive recovery carry the child set in the exact

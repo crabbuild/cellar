@@ -317,6 +317,14 @@ export interface Container {
   };
 }
 
+/** How a facet child starts: its declared class, identity and properties. */
+export interface FacetStartup {
+  class: string;
+  /** A literal child id; omission inherits the parent's identity. */
+  id?: string;
+  props?: { [key: string]: Json };
+}
+
 /**
  * Invocation-scoped authority supplied by the Rust host.
  *
@@ -398,6 +406,30 @@ export interface Context {
 
     /** Fetch a live cell response that can be forwarded or consumed in chunks. */
     fetchStream(request: RequestData): Promise<LiveResponse>;
+  };
+
+  /**
+   * Child cells of a shared parent, declared with `Source::shared_facet`.
+   * A child's database lives inside the parent's replicated image, and its
+   * writes commit with the parent's invocation. Shared cells only.
+   */
+  readonly facets: {
+    /**
+     * Address a named child. It opens on the first fetch, so `startup` runs
+     * at most once per handle. `class` names a declared facet class; `id`
+     * defaults to the parent's identity. A handle belongs to this invocation
+     * and refuses with FacetAborted after abort() or delete().
+     */
+    get(
+      name: string,
+      startup: FacetStartup | (() => FacetStartup | Promise<FacetStartup>),
+    ): { fetch(request: RequestData): Promise<Response> };
+
+    /** Retire the running child and keep its database. */
+    abort(name: string, reason?: Json): Promise<null>;
+
+    /** Retire the running child and delete its database subtree. */
+    delete(name: string): Promise<null>;
   };
 
   /** JSON operations on a configured shared KV binding. */

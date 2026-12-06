@@ -172,6 +172,8 @@ async fn observe_guest_admission(
 
 #[derive(Serialize)]
 struct Group {
+    /// The deployment namespace, which the shared leader schedule selects by.
+    namespace: &'static str,
     history: String,
     voters: Vec<u64>,
     cells: u32,
@@ -217,6 +219,7 @@ async fn observe(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         groups.push(Group {
+            namespace: namespace.name(),
             history: format!(
                 "{}/{}/{}",
                 namespace.name(),

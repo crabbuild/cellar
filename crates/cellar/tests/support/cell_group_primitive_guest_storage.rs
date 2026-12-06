@@ -38,6 +38,8 @@ const GET: &str = "cellar.Storage.get_json";
 const PUT: &str = "cellar.Storage.put_json";
 const DELETE: &str = "cellar.Storage.delete";
 
+#[path = "cell_group_primitive_guest_storage_leader.rs"]
+pub(super) mod leader;
 #[path = "cell_group_primitive_python_readback.rs"]
 mod readback;
 
