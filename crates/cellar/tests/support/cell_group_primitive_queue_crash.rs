@@ -199,8 +199,7 @@ pub(super) async fn exercise(
             &[symbol],
             &format!("crash-batch/{}", message.identity),
             OutcomeKind::Observed,
-            &expected,
-            &outcome,
+            (&expected, &outcome),
             "none",
         )?;
         faults.push(Path::Sdk, "queue-crash-recovered", &message.identity);

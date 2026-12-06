@@ -8,7 +8,7 @@ fn invocation_preference_wraps_in_manifest_routing_order() -> anyhow::Result<()>
     use cellar_logic::consensus::IncarnationId;
     let namespace = NamespaceId::new([13; 16])?;
     let mut cells = (0..16)
-        .map(|index| CellId::new(&format!("Counter:{index:02}")))
+        .map(|index| CellId::new(format!("Counter:{index:02}")))
         .collect::<Result<Vec<_>, _>>()?;
     cells.sort_by_key(|cell| cell_routing_key(namespace, cell));
     let history = |cell: &CellId| -> anyhow::Result<CellHistory> {
