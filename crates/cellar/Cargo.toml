@@ -110,7 +110,7 @@ name = "python-fastapi-deployment"
 path = "../../examples/python-fastapi/deploy.rs"
 
 [features]
-# Enables the one-shot SQL child reply-loss witness only in qualification voters.
+# Enables exact reply-loss and archive-settlement probes for qualification.
 qualification-sql-reply-loss = []
 
 [dependencies]

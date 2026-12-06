@@ -4,6 +4,15 @@
 
 Status: proposed for [case 25](primitive-acceptance-cases.md#25-primitives_payload_reference_publication_and_gc).
 
+The Docker local volume driver remains ineligible for checkpointed volumes.
+In the Docker lab, a separately started container mounted and modified a volume
+while its controller was absent. Deleting and recreating that volume under the
+same name, driver and labels also returned the same mountpoint, options and
+scope, while the original data was absent. The checkpointed profile requires a
+separate provider authority that prevents such writes and verifies the original
+instance across controller restarts. Until one is integrated, the supported
+policy is recovery of a retained provider volume.
+
 The Docker execution profile mounts a generation-owned volume at `/workspace`.
 The independent controller fences and reconciles operations on that volume.
 Quorum and S3 proofs for the cell cover its SQLite state and provider-operation

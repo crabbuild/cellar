@@ -334,11 +334,11 @@ SUITES = {
         "native_cell_groups_primitives",
         ("rustfs_binding_settlement_recovers_after_lost_s3_output",),
         "controlled loss of a private S3 binding-settlement output",
-        "Actual settlement-image archive writes are denied beyond the admitted "
-        "maintenance operation window, then restored without application traffic. "
-        "Both images must settle the original parent as Interrupted, retire the "
-        "exact target sequence and confirm autonomous source settlement. No original deadline "
-        "or proof is weakened; voters share one process.",
+        "The committed source settlement arms a real archive write outage that "
+        "lasts beyond its original maintenance window. Both images must reconcile "
+        "that same private receipt without application traffic, then prove Interrupted "
+        "for the original parent and child and advance the exact child sequence. "
+        "Voters share one process.",
     ),
     "binding-settlement-diagnostic": (
         "native_cell_groups_primitives",
@@ -1772,6 +1772,8 @@ def main():
                 "CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
                 "CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "CARGO_PROFILE_TEST_DEBUG")}
         package, features = ADAPTER_PACKAGES.get(args.suite, ("cellar-main", None))
+        if args.suite in ("binding-settlement", "binding-settlement-output-loss"):
+            features = "qualification-sql-reply-loss"
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]

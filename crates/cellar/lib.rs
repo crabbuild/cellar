@@ -146,6 +146,11 @@ pub mod host_turn;
 pub(crate) mod host_websocket;
 #[path = "application/html_rewriter/backend.rs"]
 pub(crate) mod html_rewriter;
+#[cfg(feature = "qualification-sql-reply-loss")]
+/// Process-local fault control for the private binding settlement qualification.
+#[doc(hidden)]
+#[path = "durability/raft/binding_settlement_probe.rs"]
+pub mod binding_settlement_probe;
 // Retain host interfaces while their remaining native frontends are ported.
 #[allow(dead_code)]
 #[path = "transport/http/streams.rs"]

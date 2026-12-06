@@ -26,7 +26,7 @@ struct SettlementCut(Arc<catalog_fault::Store>);
 impl Drop for SettlementCut {
     fn drop(&mut self) {
         self.0
-            .deny_binding_settlement_writes
+            .deny_group_archive_writes
             .store(false, Ordering::Release);
     }
 }
@@ -84,7 +84,15 @@ async fn run_case(
                 ),
             };
             let contract = source.contract(method)?;
-            observed_store.deny_binding_settlement_writes.store(lose_settlement, Ordering::Release);
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            let settlement = lose_settlement.then(|| {
+                let store = observed_store.clone();
+                cellar::binding_settlement_probe::Arm::new(
+                    source.history().clone(),
+                    original.id,
+                    Box::new(move || store.deny_group_archive_writes.store(true, Ordering::Release)),
+                )
+            });
             let rejected_before_recovery = match cut {
                 Cut::Checkpoint => {
                     let call = source
@@ -138,7 +146,7 @@ async fn run_case(
             let recovery_deadline = cellar::asyncrt::mono_ms() + 60_000;
             if lose_settlement {
                 cellar::asyncrt::timeout(Duration::from_secs(20), async {
-                    while observed_store.denied_binding_settlement_writes.load(Ordering::Acquire) == 0 {
+                    while observed_store.denied_group_archive_writes.load(Ordering::Acquire) == 0 {
                         cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                     }
                 }).await.context("actual settlement archive output cut was not reached")?;
@@ -146,7 +154,7 @@ async fn run_case(
                 // to expire. Only the store fault is released; no request is
                 // retried, no deadline changed and no application probe sent.
                 cellar::asyncrt::sleep(Duration::from_millis(RaftEffectOptions::default().operation_timeout_ms + 250)).await;
-                observed_store.deny_binding_settlement_writes.store(false, Ordering::Release);
+                observed_store.deny_group_archive_writes.store(false, Ordering::Release);
             }
             cellar::asyncrt::sleep(Duration::from_secs(2)).await;
             let end = if lose_settlement { recovery_deadline } else { cellar::asyncrt::mono_ms() + 60_000 };
@@ -172,6 +180,11 @@ async fn run_case(
                     "live recovery did not confirm settlement without application traffic"
                 );
                 cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+            }
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            if let Some(settlement) = settlement {
+                let (submitted, recovered) = settlement.snapshot();
+                ensure!(submitted.is_some() && submitted == recovered, "private S3 settlement must reconcile the original command");
             }
             // The metric is a historical observation, never serving authority.
             // Now check the real committed obligation guard and business state.
@@ -205,7 +218,27 @@ async fn run_case(
                 "recovery executed or repeated the child business mutation"
             );
             match cut {
-                Cut::Checkpoint => binding_recovery::interrupted(&source, &contract, b"{}".to_vec(), original).await?,
+                Cut::Checkpoint => {
+                    if lose_settlement {
+                        // A JSON RPC registered for a named binding uses its
+                        // compiled binary operation, even though the callback
+                        // sees the ordinary method name.
+                        use sha2::{Digest as _, Sha256};
+                        let method = Sha256::digest(b"Hold");
+                        let operation = format!("__cellar_rpc_{}", hex::encode(&method[..16]));
+                        let request = binding_recovery::first_binding_receipt(
+                            &target, source.history(), target_name, &operation, minimum,
+                        )?;
+                        let id = request.id;
+                        ensure!(
+                            binding_recovery::interrupted_receipt(&target, &request)
+                                .await.context("original child receipt after S3 settlement output loss")?
+                                == (CommandFailure::Interrupted { command: id, checkpoints: 1 }),
+                            "the original child must keep exactly its first checkpoint"
+                        );
+                    }
+                    binding_recovery::interrupted(&source, &contract, b"{}".to_vec(), original).await?;
+                }
                 Cut::Unused => ensure!(
                     source.command(&contract, b"{}".to_vec(), original).await?.result == b"true",
                     "recovery changed the completed parent receipt"
@@ -428,6 +461,7 @@ pub(super) async fn trace_checkpoint_s3() -> Result<()> {
 
 /// Force loss of the maintenance response after a real S3 settlement-image
 /// upload has entered. Recovery still needs its original proof and identities.
+#[cfg(feature = "qualification-sql-reply-loss")]
 pub(super) async fn lost_settlement(real: bool) -> Result<()> {
     for rooted in [false, true] {
         let store = Arc::new(if real {

@@ -4327,12 +4327,14 @@ async fn rustfs_trace_interrupted_s3_binding_settlement() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "qualification-sql-reply-loss")]
 async fn binding_settlement_recovers_after_lost_s3_output() -> Result<()> {
     live_binding_recovery::lost_settlement(false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated real RustFS"]
+#[cfg(feature = "qualification-sql-reply-loss")]
 async fn rustfs_binding_settlement_recovers_after_lost_s3_output() -> Result<()> {
     live_binding_recovery::lost_settlement(true).await
 }
