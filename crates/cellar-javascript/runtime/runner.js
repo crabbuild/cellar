@@ -1943,6 +1943,39 @@
             ),
         }),
 
+      // Facets of a shared parent. get() opens the child lazily, on the
+      // first fetch; startup may be an object or a function returning one.
+      // A handle belongs to this invocation and refuses after abort/delete.
+      facets: freeze({
+        get: (name, startup) => {
+          let opened;
+          const open = () =>
+            (opened ??= (async () => {
+              const value =
+                typeof startup === "function" ? await startup() : startup;
+              return (
+                await call("facet.get", {
+                  name,
+                  class: value?.class,
+                  id: value?.id ?? null,
+                  props: value?.props ?? null,
+                })
+              ).handle;
+            })());
+          return freeze({
+            fetch: async (value) =>
+              request(
+                await call("facet.fetch", {
+                  handle: await open(),
+                  request: value,
+                }),
+              ),
+          });
+        },
+        abort: (name, reason = null) => call("facet.abort", { name, reason }),
+        delete: (name) => call("facet.delete", { name }),
+      }),
+
       kv: (binding) =>
         freeze({
           get: (key) => call("kv.get", { binding, key }),

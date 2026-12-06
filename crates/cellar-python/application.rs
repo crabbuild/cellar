@@ -73,6 +73,8 @@ pub struct Source {
     rpc_registrations: Vec<RpcRegistration>,
     shared: std::collections::BTreeMap<String, SharedCell>,
     shared_sse: std::collections::BTreeSet<String>,
+    /// Facet classes each shared parent may open, in declaration order.
+    shared_facets: std::collections::BTreeMap<String, Vec<shared::FacetClass>>,
     raft_primitives: bool,
 }
 
@@ -94,6 +96,7 @@ impl Source {
             rpc_registrations: Vec::new(),
             shared: Default::default(),
             shared_sse: Default::default(),
+            shared_facets: Default::default(),
             raft_primitives: false,
         }
     }
@@ -193,6 +196,41 @@ impl Source {
         Ok(self)
     }
 
+    /// Let shared class `parent` open registered class `child` as a facet. The
+    /// child must register only a fetch handler and is not itself shared: its
+    /// database lives inside each parent's replicated image. Change
+    /// `schema_digest` whenever the child's SQL schema or stored formats change.
+    pub fn shared_facet(
+        mut self,
+        parent: &str,
+        child: &str,
+        schema_digest: [u8; 32],
+    ) -> Result<Self> {
+        ensure!(
+            self.shared.contains_key(parent),
+            "shared facet parent must be registered first"
+        );
+        ensure!(
+            self.classes.iter().any(|name| name == child),
+            "facet class must be registered first"
+        );
+        self.shared_facets
+            .entry(parent.into())
+            .or_default()
+            .push(shared::FacetClass {
+                class: child.into(),
+                schema_digest,
+            });
+        Ok(self)
+    }
+
+    fn is_facet(&self, class: &str) -> bool {
+        self.shared_facets
+            .values()
+            .flatten()
+            .any(|facet| facet.class == class)
+    }
+
     /// Enable ingress-owned SSE on a shared class with fetch and close handlers.
     pub fn shared_cell_sse(mut self, class: &str) -> Result<Self> {
         ensure!(
@@ -234,6 +272,7 @@ impl Source {
                     declaration,
                     events,
                     filesystem: self.filesystems.get(name).copied(),
+                    facets: self.shared_facets.get(name).map_or(&[], Vec::as_slice),
                 })
             })
             .collect()
@@ -251,8 +290,21 @@ impl Source {
         // class, so a Fleet class beside a shared one could never serve.
         for class in &self.classes {
             ensure!(
-                self.shared.contains_key(class),
+                self.shared.contains_key(class) || self.is_facet(class),
                 "a source in shared-group mode cannot declare Fleet class {class}"
+            );
+        }
+        // A facet child runs only through its parent's fetch: it has no
+        // namespace, so it cannot receive alarms, sessions or typed RPC.
+        for facet in self.shared_facets.values().flatten() {
+            ensure!(
+                !self.shared.contains_key(&facet.class)
+                    && !self.filesystems.contains_key(&facet.class)
+                    && !self.rpc.classes().any(|class| class == facet.class)
+                    && self.cell_events.get(&facet.class).map(Vec::as_slice)
+                        == Some(&[EventKind::Fetch][..]),
+                "facet class {} must register only a fetch handler",
+                facet.class
             );
         }
         for class in self.shared_classes()? {
@@ -469,7 +521,9 @@ impl PythonApplication {
     ) -> Result<Arc<dyn Cell>> {
         ensure!(
             application.source.classes.contains(&identity.class)
-                && application.source.shared.contains_key(&identity.class) == shared,
+                && (application.source.shared.contains_key(&identity.class)
+                    || application.source.is_facet(&identity.class))
+                    == shared,
             "unknown Python cell class"
         );
         Ok(Arc::new(PythonCell {
@@ -977,6 +1031,7 @@ impl Application for PythonApplication {
     fn supports_cell(&self, class: &str) -> bool {
         self.source.classes.iter().any(|name| name == class)
             && !self.source.shared.contains_key(class)
+            && !self.source.is_facet(class)
     }
 
     fn create_cell(&self, _context: Context, identity: &CellIdentity) -> Result<Arc<dyn Cell>> {
