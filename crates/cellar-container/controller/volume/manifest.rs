@@ -244,6 +244,8 @@ pub struct CheckpointReceipt {
     pub instance: [u8; 32],
     /// The custody journal position at which write admission was sealed.
     pub sealed: u64,
+    /// The source binding recorded in the manifest. A restore names it.
+    pub scope: CheckpointScope,
     pub manifest: ManifestReference,
     pub entries: u32,
     pub chunks: u32,

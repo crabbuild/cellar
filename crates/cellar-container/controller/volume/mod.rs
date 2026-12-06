@@ -787,6 +787,7 @@ impl VolumeCustody {
             volume,
             instance,
             sealed,
+            scope: manifest.scope.clone(),
             manifest: reference,
             entries: u32::try_from(manifest.entries.len())?,
             chunks: u32::try_from(manifest.chunk_count())?,
