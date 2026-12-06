@@ -112,8 +112,12 @@ async fn topology(
     // A local sample is available even without a quorum. It grants no authority.
     let observed = observe_group(&observer, &group, local, TIMEOUT).await?;
     let history = group.history();
+    // The shared leader schedule reads the history's parts by name.
     Ok(Json(json!({
         "slot": observer.config.slot,
+        "namespace": namespace.name(),
+        "group": hex::encode(history.group.bytes()),
+        "incarnation": hex::encode(history.incarnation.bytes()),
         "history": format!(
             "{}/{}/{}",
             namespace.name(),

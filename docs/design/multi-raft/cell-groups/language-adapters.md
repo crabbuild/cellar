@@ -1014,6 +1014,26 @@ schedule, as case 26 already dispatches guest SQL. The `shutdown` drivers
 follow from the packaged named-shutdown diagnostic. No driver result is
 evidence until it runs on the Docker platform.
 
+The first leader driver serves `javascript-cell-storage` and
+`python-cell-storage` on managed deployments, 16 cells across both
+languages. `primitive_runner.py run --guest-storage-leader {Node,V8,CPython}`
+selects it on Docker. Case 14 sends those executions to the
+[guest storage leader driver](../../../../crates/cellar/tests/support/cell_group_primitive_guest_storage_leader.rs),
+which runs the shared schedule unchanged. Guest voters already serve its
+group transfer, membership, origin grant and replacement controls. Their
+observations now also name each group's namespace, group and incarnation.
+The driver loses the original write's reply at the scheduled leader and reads
+the commit through another voter. It requires the typed `Ambiguous`
+refusal from the minority for both a read and a mutation. After the retained
+restart it writes, replays the original identity and checks a changed-input
+conflict through the joined standby. The final state shows that the
+minority's mutation never applied. Python cells also record the initial,
+batch, marker, put and delete readbacks.
+
+The 16 unmanaged storage leader cells remain open: the shared schedule
+replaces voters through the managed operator, and native SQL and KV leader
+cells have the same gap. This driver has not yet run on the Docker platform.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per

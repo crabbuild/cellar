@@ -491,17 +491,30 @@ async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> 
     .await
 }
 
-/// CG-17 case 14 currently delivers the managed SQL and KV leader slice.
+/// CG-17 case 14 delivers the managed SQL and KV leader slice and guest cell
+/// storage on packaged Node, V8 and CPython voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
-    primitive_driver::run_case(
-        "primitives_leader_loss_quorum_refusal_and_restart",
+    let case = "primitives_leader_loss_quorum_refusal_and_restart";
+    let execution = match evidence::Execution::from_env(case)? {
+        Some(execution) if primitive_guest_storage::leader::targets(&execution) => {
+            return primitive_guest_storage::leader::run(execution).await;
+        }
+        None => {
+            primitive_guest_storage::leader::check()?;
+            None
+        }
+        execution => execution,
+    };
+    primitive_driver::run_execution(
+        case,
         vec![
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
+        execution,
     )
     .await
 }
