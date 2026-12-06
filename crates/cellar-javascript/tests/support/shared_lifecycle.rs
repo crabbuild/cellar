@@ -45,8 +45,8 @@ async fn parked_writer(app: &JavaScriptApplication, cluster: &Cluster) -> Result
         );
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {
-        biased;
+    cellar::asyncrt::select_biased! {
+        "reject a completed Fetch before observing the neighbor commit";
         original = &mut held => bail!("held callback finished before the neighbor committed: {original:?}"),
         neighbor = publish_neighbor => neighbor?,
     }

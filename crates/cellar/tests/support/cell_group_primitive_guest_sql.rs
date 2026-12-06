@@ -99,9 +99,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let secrets =
-        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
-    let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?;
+    let token = evidence::read_runner_token()?;
     let endpoint = |slot: usize| slots[slot].endpoints.public.as_str();
     let write = |base: &str, id: &str, delta: i32| {
         client

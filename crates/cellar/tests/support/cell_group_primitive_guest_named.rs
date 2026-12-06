@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[path = "cell_group_primitive_guest_named_acceptance.rs"]
 mod acceptance;
@@ -67,9 +67,7 @@ pub async fn run() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let secrets =
-        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
-    let token = std::fs::read_to_string(Path::new(&secrets).join("token"))?;
+    let token = evidence::read_runner_token()?;
     let token = token.trim();
     let public = |slot: usize| &slots[slot].endpoints.public;
     let get = |slot, path: &str| client.get(format!("{}{path}", public(slot)));
