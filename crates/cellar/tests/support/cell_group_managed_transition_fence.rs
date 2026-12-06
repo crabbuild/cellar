@@ -295,7 +295,10 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
     // Poll startup and its error capture outside the split/merge scenario stack.
     let boot = fixture.domain.spawn(Box::pin(async move {
         let attempted = match config {
-            Ok((config, services)) => Ok(Box::pin(node.start_raft_cells(config, services)).await),
+            Ok((mut config, services)) => {
+                crate::managed_fixture::archives::configure(&mut config);
+                Ok(Box::pin(node.start_raft_cells(config, services)).await)
+            }
             Err(error) => Err(error),
         };
         ensure!(matches!(

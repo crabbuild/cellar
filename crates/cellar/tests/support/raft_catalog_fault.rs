@@ -87,6 +87,9 @@ fn is_managed_recovery_record(path: &Path) -> bool {
             .contains("/fleet/managed-transition-recovery-fences/")
         || path
             .as_ref()
+            .contains("/fleet/managed-transition-recovery-cuts/")
+        || path
+            .as_ref()
             .contains("/fleet/managed-transition-recovery-replacements/")
         || path
             .as_ref()

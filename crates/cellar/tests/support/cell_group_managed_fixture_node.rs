@@ -109,10 +109,32 @@ impl Fixture {
         class: RaftClass,
         store: Arc<fault::Store>,
     ) -> Result<Self> {
+        Box::pin(Self::with_store_policy(
+            rooted,
+            class,
+            Durability::Quorum,
+            store,
+        ))
+        .await
+    }
+
+    pub async fn with_store_policy(
+        rooted: bool,
+        class: RaftClass,
+        minimum: Durability,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
         let name = class.name().to_owned();
         let application: Arc<dyn Application> =
             Arc::new(Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(class)?);
-        Box::pin(Self::with_application(rooted, &name, application, store)).await
+        let class = application.resolve_raft_class(&name)?;
+        Box::pin(Self::with_definition_policies(
+            rooted,
+            vec![(class, minimum)],
+            application,
+            store,
+        ))
+        .await
     }
 
     pub async fn with_application(

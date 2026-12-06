@@ -153,12 +153,11 @@ finds 85 required symbols missing from the catalog's classification. These
 include 67 container and egress exports, 12 verification and archive
 exports, five unmanaged replacement methods and the KV edit identity.
 
-The strict [TLA+ audit](qualification.md#bounded-tla-model-checking)
-completed 11 model configurations and reproduced four open obligations.
-They cover progress after a late archive update, freshness at recovery
-publication, settlement of an abandoned invocation and collection across
-a protected prefix. Resolve each obligation against the current runtime
-and retain the corresponding fault evidence. The continued archive scan
+The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
+previous late-archive progress and publication counterexamples as historical
+controls. The managed recovery freeze addresses both schedules. Two current
+model obligations cover settlement of an abandoned invocation and collection
+across a protected prefix. The continued archive scan
 from #312 already spans bounded turns in one live inventory. The
 cursor-enabled model passes its bounded check. The owning restart and
 real-store collection path still needs qualification.
@@ -245,8 +244,9 @@ and refusal checks. An isolated published-child run returned `Unavailable`
 at source capture on materialized images. A fresh repeat of
 `rustfs_disaster_retry_and_old_token_refusal` passed in both image modes,
 including retries with the original command IDs and refusal of old tokens.
-This fixture runs its Raft hosts in one test process. The late-archive
-freshness and progress obligations remain open.
+This fixture runs its Raft hosts in one test process. The later
+[managed recovery freeze](qualification.md#recovery-progress-when-the-archive-advances)
+adds a late acknowledged write and confirmation-loss checks to that harness.
 
 ### Priorities after #276
 

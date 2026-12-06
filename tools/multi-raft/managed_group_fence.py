@@ -66,11 +66,12 @@ def challenge(expected, encoded):
             'managed fence challenge exceeds its bound')
     value = decode_json(encoded)
     require(isinstance(value, dict) and set(value) == {
-        'format', 'request_digest', 'directory_digest', 'intent'}
+        'format', 'request_digest', 'directory_digest', 'cuts_digest', 'intent'}
         and type(value['format']) is int and value['format'] == 1,
         'invalid managed fence challenge format')
     require(value['request_digest'] == expected, 'different managed fence request')
     directory = bytes.fromhex(identifier(value['directory_digest'], 32))
+    cuts = bytes.fromhex(identifier(value['cuts_digest'], 32))
     wire = value['intent']
     require(isinstance(wire, str) and len(wire) <= 2 * INTENT_LIMIT
             and len(wire) % 2 == 0 and re.fullmatch('[0-9a-f]+', wire),
@@ -81,8 +82,8 @@ def challenge(expected, encoded):
             and hashlib.sha256(wire[:-32]).digest() == wire[-32:],
             'invalid managed intent framing or checksum')
     intent_digest = hashlib.sha256(wire).digest()
-    require(hashlib.sha256(FENCE_DOMAIN + intent_digest + directory).hexdigest() == expected,
-            'managed intent or directory does not bind the request')
+    require(hashlib.sha256(FENCE_DOMAIN + intent_digest + directory + cuts).hexdigest() == expected,
+            'managed intent, directory or frozen cuts do not bind the request')
     intent = decode_json(wire[13:-32])
     require(isinstance(intent, dict) and set(intent) == {
         'catalog', 'namespace', 'operation', 'principal', 'basis', 'holds', 'lineages'},

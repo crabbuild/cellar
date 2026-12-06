@@ -1644,6 +1644,29 @@ pub(crate) async fn recover_selected(
     ensure!(confirmed.intent_digest() == parent_intent.digest());
     let locked = domain.run(directory.observe()).await??;
     ensure!(locked.digest() == confirmed.directory_digest());
+    fixture
+        .store
+        .fail_recovery_record_confirmation
+        .store(true, Ordering::Release);
+    let unconfirmed = Box::pin(recovery_control.transition_recovery_challenge(
+        principal,
+        &namespace,
+        &parent_intent,
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(
+        matches!(&unconfirmed, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery cuts confirmation loss was not observed: {:?}",
+        unconfirmed.as_ref().err()
+    );
+    let recovery_control = fresh
+        .clone()
+        .with_transition_preparer(recovery_verifier.clone(), preparation::recovery_pool()?);
     let (portable, challenge) = Box::pin(recovery_control.transition_recovery_challenge(
         principal,
         &namespace,
@@ -1737,8 +1760,17 @@ pub(crate) async fn recover_selected(
     ensure!(fenced
         .archives()
         .iter()
-        .map(|cut| cut.hold())
-        .eq(parent_holds.iter()));
+        .map(|cut| cut.marker().route())
+        .eq(parent_holds.iter().map(|hold| hold.marker().route())));
+    if let Some(tail) = &tail {
+        let selected = fenced.archives().iter().find_map(|archive| {
+            archive
+                .recovery()
+                .manifest()
+                .pin_cell(&tail.version.history.cell)
+        });
+        ensure!(selected.is_some_and(|(cell, _)| cell.version == tail.version));
+    }
     ensure!(authority.fences.load(Ordering::Acquire) == 1);
     ensure!(authority.verifications.load(Ordering::Acquire) == 2);
     if let Some(store) = crate::rustfs_operator::config() {
@@ -2641,6 +2673,8 @@ async fn check_recovered_sql(
                     && restored.observation().version == query.version
                     && restored.observation().witness.group == history
             );
+            // A receipt holds its output permit until the caller releases it.
+            drop(restored);
             // The read-only lookup confirms this command committed before the
             // disaster. Its normal SDK replay must consume the restored receipt,
             // return the old result and prove it under the fresh cell history.
@@ -2678,7 +2712,9 @@ async fn check_recovered_sql(
                 ensure!(
                     restored.observation().version == query.version
                         && restored.observation().witness.group == history
+                        && restored.durability() == Durability::S3
                 );
+                drop(restored);
                 let replayed = handle
                     .command(
                         &add,

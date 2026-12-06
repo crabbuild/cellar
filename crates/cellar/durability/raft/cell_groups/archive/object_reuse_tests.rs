@@ -15,12 +15,16 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Counts GETs per path; every other call goes straight to memory.
 #[derive(Debug, Default)]
 struct Counted {
     inner: InMemory,
     gets: Mutex<BTreeMap<Path, usize>>,
+    pause_registry_update: AtomicBool,
+    registry_update_ready: tokio::sync::Notify,
+    resume_registry_update: tokio::sync::Notify,
 }
 
 impl Counted {
@@ -43,6 +47,13 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if location.filename() == Some("registry")
+            && matches!(options.mode, object_store::PutMode::Update(_))
+            && self.pause_registry_update.swap(false, Ordering::AcqRel)
+        {
+            self.registry_update_ready.notify_one();
+            self.resume_registry_update.notified().await;
+        }
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -250,6 +261,58 @@ impl Fixture {
     async fn finish(self) {
         self.domain.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn recovery_freeze_wins_against_a_registry_cas_already_in_flight() -> anyhow::Result<()> {
+    let fixture = Fixture::new(CellGroupArchiveLimits::default()).await?;
+    let before = fixture.publish(&[]).await?;
+
+    // Prepare a publication before arming the pause for its final registry write.
+    let intent = fixture.registry.prepare_upload(&fixture.domain).await?;
+    let ticket = fixture.registry.reserve(&fixture.domain, &intent).await?;
+    let object = fixture
+        .write(Kind::Roots, ticket.generation(), b"late root")
+        .await?;
+    let descriptor = Descriptor {
+        object,
+        marker: before.hold.marker().clone(),
+    };
+    let publish = fixture
+        .within(fixture.registry.prepare_publish(ticket, descriptor))
+        .await?;
+    fixture
+        .store
+        .pause_registry_update
+        .store(true, Ordering::Release);
+
+    let owner = [29; 32];
+    let (publication, freeze) = fixture
+        .within(crate::asyncrt::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                tokio::join!(fixture.registry.commit(&publish), async {
+                    fixture.store.registry_update_ready.notified().await;
+                    let result = fixture
+                        .registry
+                        .freeze_recovery(&fixture.domain, owner)
+                        .await;
+                    fixture.store.resume_registry_update.notify_one();
+                    result
+                })
+            },
+        ))
+        .await?;
+    let frozen = freeze?;
+    assert!(matches!(publication, Err(CellGroupArchiveError::Conflict)));
+    assert_eq!(frozen.marker(), before.hold.marker());
+    assert!(fixture.held(&frozen, Some(&before.hold)).await?);
+    fixture
+        .registry
+        .require_recovery_hold(&fixture.domain, owner, &frozen)
+        .await?;
+    fixture.finish().await;
+    Ok(())
 }
 
 struct Published {

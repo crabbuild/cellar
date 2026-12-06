@@ -47,6 +47,60 @@ fn selected() -> (State, CellGroupArchiveIntent) {
 }
 
 #[test]
+fn recovery_freeze_keeps_the_head_that_won_before_it_and_fences_pending_publishers() {
+    let (mut state, acquire) = selected();
+    let Allocation::Hold(old) = state.allocate(&acquire).unwrap() else {
+        panic!("acquire did not allocate a hold");
+    };
+    let reserve = |state: &State, nonce| CellGroupArchiveIntent {
+        revision: state.revision + 1,
+        nonce: [nonce; 32],
+        action: Action::Reserve {
+            parent: state.selected.clone(),
+        },
+        ..acquire.clone()
+    };
+    let prepare = |state: &mut State, nonce| {
+        let Allocation::Upload(ticket) = state.allocate(&reserve(state, nonce)).unwrap() else {
+            panic!("reservation did not allocate a ticket");
+        };
+        let mut root = state.selected.clone().unwrap();
+        root.object.generation = ticket.generation;
+        root.object.digest = [nonce; 32];
+        CellGroupArchiveIntent {
+            revision: state.revision + 1,
+            nonce: [nonce + 1; 32],
+            action: Action::Publish { ticket, root },
+            ..acquire.clone()
+        }
+    };
+    let winner = prepare(&mut state, 20);
+    let Allocation::Hold(published) = state.allocate(&winner).unwrap() else {
+        panic!("publication did not allocate a hold");
+    };
+    let pending = prepare(&mut state, 22);
+    let owner = [24; 32];
+    let frozen = state.freeze_recovery(owner).unwrap();
+    assert_ne!(frozen.root, old.root);
+    assert_eq!(frozen.root, published.root);
+    assert!(state.pending.is_empty());
+
+    let mut reopened: State =
+        serde_json::from_slice(&encode(&state, MAX_CONTROL_BYTES).unwrap()).unwrap();
+    reopened.check(&state.identity).unwrap();
+    let revision = reopened.revision;
+    assert_eq!(reopened.freeze_recovery(owner).unwrap(), frozen);
+    assert_eq!(reopened.revision, revision);
+    assert!(reopened.freeze_recovery([25; 32]).is_err());
+    assert!(reopened.allocate(&pending).is_err());
+    assert!(reopened.allocate(&reserve(&reopened, 26)).is_err());
+    assert!(matches!(reopened.allocate(&winner), Ok(Allocation::Hold(hold)) if hold == published));
+    assert!(reopened.retire(Some(&frozen), None).is_err());
+    assert!(reopened.retire(Some(&old), None).unwrap());
+    assert_eq!(reopened.recovery_hold(owner).unwrap(), Some(frozen));
+}
+
+#[test]
 fn acquire_outcome_reconciles_a_lost_response_after_unrelated_allocations() {
     let (mut state, intent) = selected();
     assert!(matches!(

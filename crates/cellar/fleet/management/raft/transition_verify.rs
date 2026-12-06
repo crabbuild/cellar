@@ -288,7 +288,6 @@ impl RaftFleetControl {
                 operation,
                 principal,
                 expected_intent,
-                &self.archive_pool,
                 timeout,
             )
             .await?)
@@ -325,7 +324,7 @@ impl RaftFleetControl {
                 directory,
                 operation,
                 principal,
-                barrier,
+                (barrier, None),
                 &services.verifier,
                 turn.remaining()?,
             )
