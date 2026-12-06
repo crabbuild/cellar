@@ -42,6 +42,37 @@ pub(super) struct Slot {
     pub operations: BTreeMap<String, PhysicalOperation>,
 }
 
+/// One original custody operation that owns a volume's write admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VolumeHold {
+    pub operation: [u8; 16],
+    /// The canonical request digest; a reused ID with other bytes refuses.
+    pub digest: [u8; 32],
+}
+
+/// A custody-managed workspace volume. The instance identity comes from the
+/// custody authority and is checked against it whenever the volume is used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VolumeRecord {
+    /// The resource key of the binding that owns the volume.
+    pub key: String,
+    /// The creation token Docker's driver call must present.
+    pub token: [u8; 16],
+    /// Absent until custody reserves a restored instance.
+    pub instance: Option<[u8; 32]>,
+    pub checkpoint: Option<VolumeHold>,
+    /// The restore that installed this instance, until it is activated.
+    pub restore: Option<VolumeHold>,
+}
+
+impl VolumeRecord {
+    pub fn held(&self) -> bool {
+        self.checkpoint.is_some() || self.restore.is_some()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
@@ -52,6 +83,9 @@ pub(super) struct State {
     pub revoked: BTreeSet<String>,
     pub incarnations: BTreeMap<String, String>,
     pub recoveries: BTreeMap<String, String>,
+    /// Custody-managed workspace volumes by Docker volume name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, VolumeRecord>,
 }
 
 impl State {
@@ -116,7 +150,26 @@ impl State {
         let slot = self.current_slot(claim)?;
         ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
         ensure!(slot.active, ExecutionControllerFailure::RecoveryPending);
+        // A volume checkpoint or an unactivated restore suspends every
+        // provider effect of the binding until its operation settles.
+        ensure!(
+            !self.volume_held(&key(claim)),
+            ExecutionControllerFailure::RecoveryPending
+        );
         Ok(())
+    }
+
+    /// The claim is the binding's current one, whether or not it is active.
+    pub fn check_current(&self, claim: &ExecutionClaim) -> Result<()> {
+        let slot = self.current_slot(claim)?;
+        ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
+        Ok(())
+    }
+
+    pub fn volume_held(&self, key: &str) -> bool {
+        self.volumes
+            .values()
+            .any(|record| record.key == key && record.held())
     }
 
     pub fn check_generation(&self, claim: &ExecutionClaim) -> Result<()> {
@@ -126,6 +179,10 @@ impl State {
             ExecutionControllerFailure::StaleClaim
         );
         ensure!(slot.active, ExecutionControllerFailure::Busy);
+        ensure!(
+            !self.volume_held(&key(claim)),
+            ExecutionControllerFailure::RecoveryPending
+        );
         Ok(())
     }
 
@@ -137,6 +194,10 @@ impl State {
         let slot = self.current_slot(claim)?;
         ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
         ensure!(slot.active, ExecutionControllerFailure::RecoveryPending);
+        ensure!(
+            !self.volume_held(&key(claim)),
+            ExecutionControllerFailure::RecoveryPending
+        );
         let operation = slot
             .operations
             .get(&super::hex(&opening))
@@ -257,6 +318,7 @@ impl Journal {
             revoked: BTreeSet::new(),
             incarnations: BTreeMap::new(),
             recoveries: BTreeMap::new(),
+            volumes: BTreeMap::new(),
         };
         let journal = Arc::new(Self {
             options,
@@ -294,8 +356,13 @@ impl Journal {
         );
         ensure!(
             state.incarnations.len() <= options.max_resources
-                && state.recoveries.len() <= options.max_resources,
+                && state.recoveries.len() <= options.max_resources
+                && state.volumes.len() <= options.max_resources,
             "Docker backend history inventory exceeds bound"
+        );
+        ensure!(
+            options.custody.is_some() || state.volumes.is_empty(),
+            "Docker backend records custody volumes without a custody authority"
         );
         for (key, slot) in &state.slots {
             ensure!(

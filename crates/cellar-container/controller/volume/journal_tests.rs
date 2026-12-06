@@ -232,6 +232,7 @@ fn a_checkpoint_closes_admission_until_release_or_abandonment() {
         volume: "vol".into(),
         instance,
         sealed,
+        scope: self::request(1, instance).scope,
         manifest: super::super::ManifestReference {
             sha256: [5; 32],
             length: 100,

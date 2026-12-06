@@ -20,6 +20,32 @@ receipts. Docker volume contents require their own recovery proof. An
 application process can modify files after an `exec` receipt returns, including
 after the originating invocation or leader term ends.
 
+## Implementation status
+
+The provider side of this design is implemented, without a qualification run:
+
+- An independent custody authority,
+  [`controller::volume`](../../../../crates/cellar-container/controller/volume/mod.rs),
+  enforces exclusive writes while the controller is offline and verifies the
+  exact volume instance after a restart.
+- It captures quiesced bytes into content-addressed manifests and installs a
+  selected manifest into a fresh, isolated instance. It reconciles lost
+  replies under the original operation IDs.
+- The Docker backend's typed operator boundary for these steps is described
+  in [checkpointed workspace volumes](../../../../crates/cellar-container/docker.md#checkpointed-workspace-volumes).
+
+Still open:
+
+- Cell-side binding of the manifest to the exact archive cut. This covers
+  steps 4 and 5 of [capturing a cut](#capturing-a-cut) and
+  [transferring the retention hold](#transferring-the-retention-hold).
+  `release_volume` currently trusts the operator's publication evidence.
+- Managed Sandbox recovery into a fresh cell history.
+- Advertising the checkpointed profile in the class provider declaration.
+- A real-Engine plugin qualification. The authority's chunk and manifest
+  writes go to its own object-store prefix and are not yet recorded as scoped
+  allocations in the payload ownership catalog.
+
 ## Recovery policy
 
 Keep recovery limited to a retained provider volume by default. Add an explicit

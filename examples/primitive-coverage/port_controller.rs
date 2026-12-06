@@ -82,6 +82,7 @@ impl Config {
 
     fn policy(&self, limits: ExecutionControllerLimits) -> DockerOptions {
         DockerOptions {
+            custody: None,
             directory: self.state_dir.join("backend"),
             socket: self.socket.clone(),
             image: self.image.clone(),

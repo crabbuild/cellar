@@ -210,6 +210,7 @@ async fn reopening_keeps_scaffold_stopped_until_a_fresh_activation() -> Result<(
     let server = serve(&domain, &socket, engine.clone())?;
     let result = async {
         let options = DockerOptions {
+            custody: None,
             directory: directory.path().join("backend"),
             socket,
             image: IMAGE.into(),

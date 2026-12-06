@@ -304,6 +304,7 @@ struct Profile {
 fn docker_policy(root: &std::path::Path) -> Result<DockerOptions> {
     let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
     Ok(DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
