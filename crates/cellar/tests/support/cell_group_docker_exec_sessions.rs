@@ -38,12 +38,13 @@ mod port_controller;
 pub(super) mod ports;
 
 type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type SuiteCell = fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>;
 
 /// One RF3 suite on this profile: its deployment script, its cell and the
 /// exercise that drives it through normal SDK calls.
 struct Suite {
     script: &'static str,
-    cell: Option<fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>>,
+    cell: Option<SuiteCell>,
     exercise: for<'a> fn(&'a mut ManagedCluster, &'a Profile, Durability) -> Exercised<'a>,
 }
 
