@@ -336,6 +336,17 @@ label is `HEAD` and its embedded source manifest matches the checkout; and each
 executable's digest inside it. The runner copies the executables into the
 report and into the guest, checking each digest.
 
+To run the native case 12 retry probe, use the same Docker image and replace
+the entry and scenario arguments with
+`--entry auxiliary --entry codecs --scenario retry --probe case12-retry`.
+The probe checks the public SDK, native and Axum paths where applicable. It
+checks authorization, Cache disposal, HTML rewriting, byte streams, Assets
+from RustFS, Worker Loader disposal, TCP closure, a durable facet update after
+a lost reply, and stateless codec results. Its 32 executions cover both namespace types, both
+occupancies, both image modes, and both durability minima. The runner keeps
+these results out of the formal report because the probe exercises a subset of
+the inventory and the retry scenario alone.
+
 For each execution the runner records `docker events` for the execution's
 label, from before its first resource exists, as `journal.jsonl`. It creates
 two bridge networks on free `10.231.N.0/24` subnets. Voters bind their public

@@ -13,6 +13,7 @@
 #![allow(clippy::disallowed_methods)]
 mod application;
 mod binding_capacity;
+mod case12;
 mod container_outbound;
 mod container_port;
 mod ingress;
@@ -83,9 +84,18 @@ fn provision(directory: PathBuf) -> Result<()> {
                     config.binding_capacity_forwarded,
                 ))
             });
-            let application =
-                application::application(config.token()?.into(), config.target, ports, cut)?;
-            application.validate_deployment(&application::deployment(&config, outbound).primary)?;
+            let application = application::application(
+                config.token()?.into(),
+                config.target,
+                ports,
+                cut,
+                config.case12_peer,
+            )?;
+            if config.case12_peer.is_some() {
+                case12::publish_assets(&config.bucket()?).await?;
+            }
+            application
+                .validate_deployment(&application::deployment(&config, outbound, None).primary)?;
             match config.mode {
                 Mode::Managed => managed::provision(&config, application).await,
                 Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
@@ -144,10 +154,24 @@ fn serve() -> Result<()> {
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let target = config.target;
-    let mut host = Host::local(application::deployment(&config, outbound)).register(
+    let case12_peer = config.case12_peer;
+    let assets = if case12_peer.is_some() {
+        Some(runtime.block_on(case12::load_assets(&config))?)
+    } else {
+        None
+    };
+    let mut host = Host::local(application::deployment(&config, outbound, assets)).register(
         SCRIPT,
         VERSION,
-        move || application::application(factory.clone(), target, ports.clone(), cut.clone()),
+        move || {
+            application::application(
+                factory.clone(),
+                target,
+                ports.clone(),
+                cut.clone(),
+                case12_peer,
+            )
+        },
     )?;
     if outbound {
         host = host.register(container_outbound::SERVICE, VERSION, || {

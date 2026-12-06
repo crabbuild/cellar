@@ -30,6 +30,8 @@ mod acceptance;
 mod evidence;
 #[path = "support/cell_group_primitive_binding_capacity.rs"]
 mod primitive_binding_capacity;
+#[path = "support/cell_group_primitive_case12.rs"]
+mod primitive_case12;
 #[path = "support/cell_group_primitive_docker_lab.rs"]
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
@@ -447,6 +449,13 @@ async fn primitive_guest_sql_child_reply_probe() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primitive_guest_named_retry_probe() -> Result<()> {
     primitive_guest_named::run().await
+}
+
+/// Run the native case 12 workloads without claiming symbols or cuts that
+/// this probe has yet to exercise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_case12_retry_probe() -> Result<()> {
+    primitive_case12::run_retry_probe().await
 }
 
 /// Named guest fetch retries through the inventory's HTTP and RPC case.
