@@ -17,6 +17,10 @@ Increment 3, the Worker Loader, is delivered in
 Increment 4, TCP sockets, is delivered in
 [#270](https://github.com/crabbuild/cellar/pull/270); see its
 [checkpoint](progress.md#cg-17-shared-group-tcp-sockets-auxiliary-increment-4).
+Server-sent events are delivered in [#321](https://github.com/crabbuild/cellar/pull/321)
+and, for JavaScript and Python, [#325](https://github.com/crabbuild/cellar/pull/325).
+Native facets are delivered in [#322](https://github.com/crabbuild/cellar/pull/322)
+and [#325](https://github.com/crabbuild/cellar/pull/325) under the [facets design](facets.md).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
@@ -54,9 +58,10 @@ path:
 | `Response::into_http` with a streamed body | Admitted. A fetch invocation drains the body into its receipt, within the result bound and the original deadline. | 2 |
 | `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. Loaded workers retire with their activation. | 3 |
 | `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. A provider-backed byte stream can sit behind the same `Socket` later. | 4 |
-| `Context::facets` | Facets own separate SQLite databases. Shared groups need a reviewed layout for child databases inside the replicated cell image, its archive and its recovery closure. Refused until that design is accepted. | Design |
+| `Context::facets` | Native shared cells only. Child databases live inside the replicated parent image and commit atomically with it ([layout](facets.md), [#322](https://github.com/crabbuild/cellar/pull/322), [#325](https://github.com/crabbuild/cellar/pull/325)). The JavaScript and Python adapters expose no facet API; whether they gain one or a typed refusal is undecided. Acceptance steps remain in [facets](facets.md#movement-recovery-and-acceptance). | Facets |
 | `Context::assets` | Delivered in [#220](https://github.com/crabbuild/cellar/pull/220) by the shared Assets owner. | — |
-| Server-sent events and other long-lived streams | Unsupported: no response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
+| `Context::open_sse` (server-sent events) | Native cells declare `RaftClass::cell_sse`; JavaScript `openSse` and Python SSE sessions use the same owner ([#321](https://github.com/crabbuild/cellar/pull/321), [#325](https://github.com/crabbuild/cellar/pull/325)). Sessions follow the shared WebSocket lease protocol, described [below](#streamed-responses). A stream survives a leader move while its ingress lives; the client reconnects after owner loss. | SSE |
+| Other long-lived response streams | Unsupported: no other response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
 
 An API whose increment has not landed keeps refusing with
 `UnsupportedCapability` before any effect.
