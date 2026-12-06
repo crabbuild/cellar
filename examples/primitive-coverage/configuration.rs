@@ -7,7 +7,7 @@ use cellar::bucket::{Bucket, StaticCredentials};
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -118,6 +118,9 @@ pub struct Config {
     pub target: Target,
     pub image: String,
     pub minimum: String,
+    /// Enable the case 12 workload and restrict its socket to the runner's bridge address.
+    #[serde(default)]
+    pub case12_peer: Option<Ipv4Addr>,
     /// Opt-in to the separate-process dependent-call capacity diagnostic.
     #[serde(default)]
     pub binding_capacity: bool,

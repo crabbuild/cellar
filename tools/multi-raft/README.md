@@ -336,6 +336,17 @@ label is `HEAD` and its embedded source manifest matches the checkout; and each
 executable's digest inside it. The runner copies the executables into the
 report and into the guest, checking each digest.
 
+To run the native case 12 retry probe, use the same Docker image and replace
+the entry and scenario arguments with
+`--entry auxiliary --entry codecs --scenario retry --probe case12-retry`.
+The probe checks the public SDK, native and Axum paths where applicable. It
+checks authorization, Cache disposal, HTML rewriting, byte streams, Assets
+from RustFS, Worker Loader disposal, TCP closure, a durable facet update after
+a lost reply, and stateless codec results. Its 32 executions cover both namespace types, both
+occupancies, both image modes, and both durability minima. The runner keeps
+these results out of the formal report because the probe exercises a subset of
+the inventory and the retry scenario alone.
+
 For each execution the runner records `docker events` for the execution's
 label, from before its first resource exists, as `journal.jsonl`. It creates
 two bridge networks on free `10.231.N.0/24` subnets. Voters bind their public
@@ -1237,10 +1248,13 @@ qualification. It establishes no throughput or recovery-time claim.
 
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
-fresh output directory for each run. The drill checks parent and nested child
-rollback together, compares child generations and SQL ledgers after the
-original disks are erased, and checks the ledgers again on all three fresh
-voters after retained restart. It uses the existing operation deadlines.
+fresh output directory for each run. The workload uses public
+`Context::facets` with a factory declared on its Raft class. It checks
+factory and startup binding admission, buffered Fetch, nested RPC,
+abort, subtree deletion, and parent and child rollback. It compares the
+child generations and SQL ledgers after the original disks are erased,
+then checks the ledgers on all three fresh voters after retained restart.
+It uses the existing operation deadlines.
 
 The controller owns the complete disposable deployment and is its sole launcher.
 It persists permanent component generation revocation under a launch/restart

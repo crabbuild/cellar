@@ -310,6 +310,8 @@ class Docker:
             config = slot_configuration(voter["slot"], self.mode, self.deployment, paths, store,
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
+            if self.deployment.get("case12"):
+                config["case12_peer"] = f"{self.prefix}.1"
             prefix = f"slot-{voter['slot']}"
             if self.deployment.get("clock_control"):
                 clock = f"clock-{voter['slot']}"

@@ -2,10 +2,9 @@
 
 # Facet images on shared groups
 
-The image layer covers separate child databases for registered shared-group
-commands and committed queries. The activation and lifecycle work for
-[`Context::facets` in case 12](primitive-acceptance-cases.md#12-primitives_stateless_bindings_and_ephemeral_resources)
-is still pending.
+Registered commands, committed queries and native shared-group
+[`Context::facets`](primitive-acceptance-cases.md#12-primitives_stateless_bindings_and_ephemeral_resources)
+use the same durable child databases.
 
 Fleet facets use separate SQLite databases, have nested names and own their
 activation lifecycle. The shared-group command selects one durable cell image
@@ -40,23 +39,26 @@ primary changes and the invocation receipt through one Raft data entry.
 `QueryContext::read_facet_database` reads the exact child generation from the
 same pinned committed image as the parent query.
 
-The ordinary facet API also needs factory admission by deployment schema and
-its existing activation, abort and deletion semantics.
-`abort` retires live child handles and drains their owned work while keeping
-the durable child image. `delete` additionally commits the subtree tombstone.
-A replacement generation waits for that barrier. On leadership or deployment
-change, invalidate old handles and join child continuations before a new owner
-can execute against their images. Admission bounds cover total staged bytes,
-children, SQLite workspaces, readers and effect owners per parent and group.
-Child code inherits the parent authority limits and cannot mutate a different
-cell under this writer.
+Declare factories on the parent `RaftClass` with `facet_class`. Factory
+names and schema digests enter the parent deployment digest. A child
+generation durably binds its factory, startup identity and encoded props.
+The current parent activation owns the in-memory child instances and their
+handles. A new leader reconstructs instances through the same admitted
+factory and must match the persisted startup binding.
 
-Child callbacks and asynchronous work need stable identities under the parent.
-An interrupted invocation follows the
-[same receipt and settlement contract](unfinished-invocations.md). For timers
-or other due work, project the child path and generation into the parent effect
-summary. On discovery the current parent owner checks that generation before
-invoking the child. A retired child's work cannot reach a recreated name.
+The parent polls buffered Fetch and RPC callbacks under its original
+deadline. One active child branch may descend through three levels. Each
+child has a separate private SQLite connection and a parent savepoint that
+covers its subtree's writes. A failed child discards its private copy and
+rolls back staged descendant changes. The parent can observe the error and
+continue within the same command. `abort` retires the runtime subtree while
+keeping its durable images. `delete` stages the subtree tombstone in the
+parent transaction and refuses while that subtree has an active call.
+
+Child SQL, KV and synchronous storage transactions use the child database.
+Independent child checkpoints, scheduled alarms, leased RPC and streamed
+Fetch are currently refused. An interrupted parent follows the same
+[receipt and settlement contract](unfinished-invocations.md).
 
 ## Movement, recovery and acceptance
 
@@ -67,11 +69,9 @@ their child bytes after a later deletion.
 
 1. Qualify the image layer's atomic primary/child mutations and tombstones in
    both image modes, including fresh recovery from the selected archive.
-2. Enable parent-owned facet invocation and lifecycle through the ordinary
-   Rust APIs. Exercise nested names, repeated factory calls, abort, concurrent
-   delete, delete/recreate, fenced old handles and deployment changes.
-3. Run those workloads on independent RF3 voters under both durability minima.
-   Inject loss during child mutation, move and park the parent, corrupt one
-   archived member, and restore a prior child generation from RustFS with all
-   original voters erased. Compare child bytes and canonical receipts with an
-   independent ledger before serving again.
+2. Exercise nested native calls, factory admission, rollback, abort and
+   delete/recreate on independent RF3 voters under both durability minima.
+   Erase the original disks, compare child state and exact receipts from
+   RustFS, and verify all three recovered voters again after retained restart.
+3. Case 12 also tracks the complete public primitive inventory, cutover and
+   other ephemeral adapter regressions.

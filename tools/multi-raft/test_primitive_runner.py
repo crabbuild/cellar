@@ -26,6 +26,24 @@ import primitive_node_inventory as node_inventory
 import primitive_runner as runner
 
 
+class Case12ProbeTests(unittest.TestCase):
+    def test_retry_probe_keeps_matrix_axes_and_refuses_other_scenarios(self):
+        inventory = runner.load_inventory()
+        executions = runner.plan(inventory, entries={"auxiliary", "codecs"}, scenarios={"retry"})
+        self.assertEqual(len(executions), 32)
+        self.assertEqual(sum(len(execution["cells"]) for execution in executions), 64)
+        for planned in executions:
+            probe = runner.case12_retry_probe(planned)
+            self.assertTrue(probe["diagnostic"])
+            self.assertEqual(probe["cells"], planned["cells"])
+            self.assertEqual(probe["deployment"], planned["deployment"])
+            self.assertTrue(runner.voter_deployment(probe)["case12"])
+            self.assertNotIn("case12", runner.voter_deployment(planned))
+        for planned in runner.plan(inventory, entries={"auxiliary", "codecs"}, scenarios={"compatibility"}):
+            with self.assertRaisesRegex(lab.RunnerError, "needs a native auxiliary or codecs retry deployment"):
+                runner.case12_retry_probe(planned)
+
+
 class SourceManifestTests(unittest.TestCase):
     def test_manifest_hashes_archived_sources_and_follows_tracked_links(self):
         with tempfile.TemporaryDirectory() as directory:

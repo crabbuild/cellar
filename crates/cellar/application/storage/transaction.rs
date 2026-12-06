@@ -420,6 +420,10 @@ impl Storage {
             let Owner::RaftCommand(authority) = &self.0 else {
                 anyhow::bail!(consensus::CommandFailure::UnsupportedCapability);
             };
+            anyhow::ensure!(
+                !authority.facet,
+                consensus::CommandFailure::UnsupportedCapability
+            );
             let resources = &authority.resources;
             anyhow::ensure!(
                 self.1.is_none()
@@ -482,6 +486,10 @@ impl Storage {
     {
         let prepared = (|| -> Result<_> {
             let raft = if let Owner::RaftCommand(resources) = &self.0 {
+                anyhow::ensure!(
+                    !resources.facet,
+                    consensus::CommandFailure::UnsupportedCapability
+                );
                 let contextual = context
                     .raft_storage
                     .as_ref()

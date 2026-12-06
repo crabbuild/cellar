@@ -45,6 +45,8 @@ ROOT = coverage.ROOT
 TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
 KV_LEASE_EXPIRY_PROBE = "primitive_kv_lease_expiry_probe"
+CASE12_RETRY_OPTION = "case12-retry"
+CASE12_RETRY_PROBE = "primitive_case12_retry_probe"
 NODE_STORAGE_PROBE = "primitive_node_storage_probe"
 V8_STORAGE_PROBE = "primitive_v8_storage_probe"
 PYTHON_STORAGE_PROBE = "primitive_python_storage_probe"
@@ -77,6 +79,7 @@ SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
     KV_LEASE_EXPIRY_PROBE: "KV probe observed physical lease expiry and preserved the original state",
+    CASE12_RETRY_PROBE: "Case 12 probe checked public results, authorization, and exact SDK receipt replay",
     **{case: f"{runtime} storage checked writes, independent cells and original results across voters"
        for runtime, case in STORAGE_PROBES.items()},
     GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups",
@@ -198,6 +201,8 @@ def voter_deployment(planned):
         deployment["target"] = "queue"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
+    if planned.get("case") == CASE12_RETRY_PROBE:
+        deployment["case12"] = True
     if planned.get("guest_storage_retry"):
         deployment["guest_storage_retry"] = True
     if planned.get("case") in GUEST_SQL_PROBES or planned.get("guest_sql_retry"):
@@ -216,6 +221,14 @@ def voter_deployment(planned):
             or (planned["entry"], planned["scenario"]) == ("queue", "clock")):
         deployment["operator_credentials"] = True
     return deployment
+
+
+def case12_retry_probe(execution):
+    config = execution["deployment"]
+    require(execution["entry"] in {"auxiliary", "codecs"} and execution["scenario"] == "retry"
+            and config["backend"] == "cell-group-raft" and config["feature"] == "native",
+            "The case 12 probe needs a native auxiliary or codecs retry deployment")
+    return {**execution, "case": CASE12_RETRY_PROBE, "diagnostic": True}
 
 
 def kv_probe(execution):
@@ -591,9 +604,9 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                     require(output.splitlines() == [planned["case"]], "The storage driver did not complete its exact probe")
                 else:
                     coverage.exact_test(output, planned["case"], None)
-                if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES):
+                if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES, CASE12_RETRY_PROBE):
                     require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
-                            "The guest probe's voters did not exit cleanly")
+                            "The probe's voters did not exit cleanly")
                 killed = BINDING_CAPACITY_KILLS.get(planned["case"])
                 if killed is not None:
                     kill_exit = 128 + signal.SIGKILL if platform.name == "docker" else -signal.SIGKILL
@@ -746,8 +759,8 @@ def main():
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
     parser.add_argument("--probe", choices=("kv-public-binding", "kv-lease-expiry", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
                                           *GUEST_RUNTIME_OPTIONS, "sql-minority", "sql-managed-replacement",
-                                          *BINDING_CAPACITY_OPTIONS),
-                        help="run: diagnose one selected execution without recording acceptance evidence")
+                                          *BINDING_CAPACITY_OPTIONS, CASE12_RETRY_OPTION),
+                        help="run: diagnose selected executions without recording acceptance evidence")
     parser.add_argument("--runtime", choices=GUEST_FEATURES,
                         help="select the packaged runtime for the SQL child reply or named retry probe")
     retry = parser.add_mutually_exclusive_group()
@@ -827,7 +840,10 @@ def main():
         if args.guest_named_retry is not None:
             runtime = args.guest_named_retry
             executions = [guest_named_retry(execution, runtime) for execution in executions]
-        if args.probe is not None:
+        if args.probe == CASE12_RETRY_OPTION:
+            require(args.platform == "docker", "The case 12 retry probe uses an isolated Docker bridge")
+            executions = [case12_retry_probe(execution) for execution in executions]
+        elif args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]

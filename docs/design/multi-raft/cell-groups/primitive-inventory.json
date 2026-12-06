@@ -4252,6 +4252,7 @@
     "cellar::sdk::PressureConfig::walk_metric",
     "cellar::sdk::QueryContext::read_facet_database",
     "cellar::sdk::RaftClass::cell_sse",
+    "cellar::sdk::RaftClass::facet_class",
     "cellar::sdk::ReplicaRangeReaderFactory",
     "cellar::sdk::ReplicaRangeReaderFactory::create",
     "cellar::sdk::ReplicaStorage",
