@@ -1,12 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::asyncrt::TaskHandle;
 use cellar::sdk::consensus::{CellId, ClusterId, IncarnationId, NamespaceId};
 use http_body_util::Full;
 use hyper::{body::Bytes, Request as HttpRequest, Response};
 use serde_json::{json, Value};
 use std::{convert::Infallible, path::Path};
-use tokio::{net::UnixListener, task::JoinHandle};
+use tokio::net::UnixListener;
 
 const RESOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -96,9 +97,13 @@ impl FakeEngine {
     }
 }
 
-fn serve(socket: &Path, engine: Arc<Mutex<FakeEngine>>) -> Result<JoinHandle<()>> {
+fn serve(
+    domain: &ExecutionDomain,
+    socket: &Path,
+    engine: Arc<Mutex<FakeEngine>>,
+) -> Result<TaskHandle<()>> {
     let listener = UnixListener::bind(socket)?;
-    Ok(tokio::spawn(async move {
+    let task = domain.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let handler = hyper::service::service_fn(|request: HttpRequest<_>| {
                 let engine = engine.clone();
@@ -120,7 +125,8 @@ fn serve(socket: &Path, engine: Arc<Mutex<FakeEngine>>) -> Result<JoinHandle<()>
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), handler)
                 .await;
         }
-    }))
+    })?;
+    Ok(task)
 }
 
 struct RefuseHistory;
@@ -200,8 +206,8 @@ async fn reopening_keeps_scaffold_stopped_until_a_fresh_activation() -> Result<(
         .tempdir_in("/tmp")?;
     let engine = Arc::new(Mutex::new(FakeEngine::default()));
     let socket = directory.path().join("engine.sock");
-    let server = serve(&socket, engine.clone())?;
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    let server = serve(&domain, &socket, engine.clone())?;
     let result = async {
         let options = DockerOptions {
             directory: directory.path().join("backend"),
@@ -313,8 +319,8 @@ async fn reopening_keeps_scaffold_stopped_until_a_fresh_activation() -> Result<(
         reopened.shutdown().await
     }
     .await;
-    domain.shutdown().await;
     server.abort();
     let _ = server.await;
+    domain.shutdown().await;
     result
 }
