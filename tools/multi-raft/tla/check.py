@@ -17,6 +17,7 @@ MODELS = {
     "Merge": "CellGroupTransfer",
     "CellGroupRecovery": "CellGroupRecovery",
     "FrozenRecovery": "CellGroupRecovery",
+    "ManagedFrozenRecovery": "CellGroupRecovery",
     "ArchiveCollection": "ArchiveCollection",
     "CursorCollection": "ArchiveCollection",
     "ReadAuthority": "ReadAuthority",
@@ -39,6 +40,7 @@ MUTATIONS = {
         "NewRetryIdentity": "ChildAppliesOnce",
     },
     "FrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
+    "ManagedFrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
     "CursorCollection": {
         "IgnoreHold": "LiveObjectsSurvive",
         "IgnorePendingParent": "LiveObjectsSurvive",
@@ -89,6 +91,7 @@ WITNESSES = {
     ),
     "ReceiptOwner": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
     "FrozenRecovery": ("FrozenRaceUnreachable", "ChildrenRecoveryUnreachable"),
+    "ManagedFrozenRecovery": ("FrozenRaceUnreachable", "AdvancedCutUnreachable"),
     "CursorCollection": ("HeldPrefixDrainedUnreachable",),
     "ReadAuthority": ("JointReadUnreachable", "ConcurrentWriteUnreachable"),
     "CellGroupDurability": ("EndToEndUnreachable", "SecondGroupIndependentUnreachable"),
@@ -102,10 +105,15 @@ WITNESSES = {
 }
 
 
-# These counterexamples use the unmodified current-policy models.
-GAPS = {
+# Keep the previous recovery policy as a regression control.
+HISTORICAL = {
     "LateArchiveProgress": ("CellGroupRecovery", "temporal", "EveryLockedRecoveryServes"),
     "LateArchiveCAS": ("CellGroupRecovery", "invariant", "PublicationUsesCurrentHead"),
+}
+
+
+# These counterexamples use the current-policy models.
+GAPS = {
     "UnfinishedParent": ("InvocationSettlement", "temporal", "AbandonedInvocationSettles"),
     "StarvedCollection": ("ArchiveCollection", "temporal", "GarbageDrains"),
 }
@@ -160,6 +168,8 @@ def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=N
     label = "CHECK"
     if case in GAPS:
         label = "OPEN GAP"
+    elif case in HISTORICAL:
+        label = "HISTORICAL"
     elif fault:
         label = "MUTATION"
     elif invariant:
@@ -174,7 +184,7 @@ def check(output, jar):
             run(output, jar, model, fault, fault=fault, invariant=invariant)
         for invariant in WITNESSES.get(model, ()):
             run(output, jar, model, invariant, invariant=invariant)
-    for case, (model, kind, property_name) in GAPS.items():
+    for case, (model, kind, property_name) in (HISTORICAL | GAPS).items():
         run(output, jar, model, case, **{kind: property_name})
 
 

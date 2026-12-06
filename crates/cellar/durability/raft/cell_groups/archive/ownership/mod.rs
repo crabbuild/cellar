@@ -801,22 +801,17 @@ impl CellGroupArchiveRegistry {
             return Err(CellGroupArchiveError::Conflict);
         }
         let state = self.load().await?.0;
-        let root = state
-            .holds
-            .iter()
-            .find(|h| *h == hold)
-            .map(|h| h.root.clone())
-            .ok_or(CellGroupArchiveError::Expired)?;
-        Ok((root, self.holds(&state, anchor)))
+        if !state.retains(hold) {
+            return Err(CellGroupArchiveError::Expired);
+        }
+        Ok((hold.root.clone(), self.holds(&state, anchor)))
     }
 
     /// Whether this registry state still holds `anchor`. Hold identities are
     /// fresh registry revisions and are never reissued after retirement, so a
     /// hold present in two observations was present at every moment between.
     fn holds(&self, state: &State, anchor: Option<&CellGroupArchiveHold>) -> bool {
-        anchor.is_some_and(|anchor| {
-            anchor.registry == self.identity.id && state.holds.contains(anchor)
-        })
+        anchor.is_some_and(|anchor| anchor.registry == self.identity.id && state.retains(anchor))
     }
 
     /// Per-group reuse of objects that this binding's completed verifications
@@ -842,8 +837,73 @@ impl CellGroupArchiveRegistry {
                 if state.selected.as_ref() != Some(&hold.root) {
                     return Err(CellGroupArchiveError::Conflict);
                 }
-                if !state.holds.contains(hold) {
+                if !state.retains(hold) {
                     return Err(CellGroupArchiveError::Expired);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
+    /// Freeze the latest head in the same CAS used by every archive publisher.
+    /// Only the directory's already-selected recovery intent may call this.
+    pub(crate) async fn freeze_recovery(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        owner: [u8; 32],
+    ) -> Result<CellGroupArchiveHold> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                for _ in 0..8 {
+                    let (mut state, version) = self.load().await?;
+                    if let Some(hold) = state.recovery_hold(owner)? {
+                        return Ok(hold);
+                    }
+                    state.freeze_recovery(owner)?;
+                    state.check(&self.identity)?;
+                    let outcome = self
+                        .write(
+                            "registry",
+                            encode(&state, MAX_CONTROL_BYTES)?,
+                            PutMode::Update(version),
+                        )
+                        .await;
+                    let (observed, _) = self
+                        .load()
+                        .await
+                        .map_err(|_| CellGroupArchiveError::Unconfirmed)?;
+                    if let Some(hold) = observed.recovery_hold(owner)? {
+                        return Ok(hold);
+                    }
+                    if !matches!(
+                        outcome,
+                        Err(CellGroupArchiveError::Storage(
+                            object_store::Error::Precondition { .. }
+                                | object_store::Error::AlreadyExists { .. }
+                        ))
+                    ) {
+                        return Err(CellGroupArchiveError::Unconfirmed);
+                    }
+                }
+                Err(CellGroupArchiveError::Conflict)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
+    pub(crate) async fn require_recovery_hold(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        owner: [u8; 32],
+        hold: &CellGroupArchiveHold,
+    ) -> Result<()> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                if self.load().await?.0.recovery_hold(owner)?.as_ref() != Some(hold) {
+                    return Err(CellGroupArchiveError::Conflict);
                 }
                 Ok(())
             })

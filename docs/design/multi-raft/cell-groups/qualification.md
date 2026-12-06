@@ -55,9 +55,10 @@ failure while open gaps reproduce. Without `--strict`, success means the
 regression suite matched expectations, **including the known failures**.
 Both modes fail on unexpected TLC results. `CHECK` requires complete exploration.
 `OPEN GAP` checks a stronger obligation with the current rules and no injected
-fault. `MUTATION` removes a guard to test an oracle. `WITNESS` negates a desired
-state to obtain a trace reaching it. When closing a gap, move its property to
-the current-policy configuration and remove its expected failure from `GAPS`.
+fault. `HISTORICAL` replays a failure with the previous policy. `MUTATION`
+removes a guard to test an oracle. `WITNESS` negates a desired state to obtain a
+trace reaching it. When closing a gap, move its property to the current-policy
+configuration and remove its expected failure from `GAPS`.
 
 ### Audit results
 
@@ -99,16 +100,16 @@ the original histories at Quorum and S3.
 
 ### Recovery progress when the archive advances
 
-**P0 · Locked recovery.** `CellGroupRecovery-LateArchiveProgress` pins the child
-seed, locks recovery and admits a newer archive head before the last check.
-All old writers can be fenced while the original request remains locked
-indefinitely. The source retains the fence receipt before checking the exact
-hold again. Exact retry cannot choose a new cut. Dropping stale-cut checks
+The historical `CellGroupRecovery-LateArchiveProgress` pinned the child
+seed, locked recovery and admitted a newer archive head before the last check.
+All old writers could be fenced while the original request remained locked
+indefinitely. The source retained the fence receipt before checking the exact
+hold again. Exact retry could not choose a new cut. Dropping stale-cut checks
 loses an acknowledged child effect in the separate `IgnoreLateArchive` mutation.
 [Protocol](protocols.md#zero-quorum-recovery-and-transition-closure) ·
 [Fence confirmation](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_fence.rs)
 
-**P0 · Publication race.** The previous model made the head check and directory
+The earlier model made the head check and directory
 publication atomic. `CellGroupRecovery-LateArchiveCAS` completes a registry
 update between those steps. The model invalidates an earlier write version
 when taking the hold and permits a pending publication to send against the
@@ -121,20 +122,25 @@ operations. [Registry retry](../../../../crates/cellar/durability/raft/cell_grou
 [Final checks](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_quorum.rs) ·
 [Directory CAS](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/managed_publication.rs)
 
-The candidate `FrozenRecovery` serializes a durable freeze with publication
-in the archive registry **before** taking the recovery hold. Publication
-retries must respect that freeze. TLC checks freshness and eventual serving
-from the freeze, including a pending upload and an already advanced head.
-Freezing only new senders fails. This candidate needs a protocol for acquiring
-multiple freezes, abandoning or resuming partial acquisition and binding it
-to a durable operator request. Existing stale requests would still need a
-separately authorized successor with reverified cuts and fence evidence.
+`ManagedFrozenRecovery` models the implemented order. The directory first
+selects the operation. Each registry then freezes and retains its current
+head in one CAS. TLC checks freshness, preservation of acknowledged S3 effects,
+permanent fencing and eventual serving from the selected directory lock. The
+search reaches both a freeze that includes a newly acknowledged effect and a
+freeze that prevents a pending write from landing. The `FreezeOnlySender`
+mutation still fails freshness. This model abstracts one selected registry.
 
-Reproduce both schedules in the [native disaster harness](../../../../crates/cellar/tests/native_cell_groups_disaster.rs).
-Pause a registry update before fence confirmation and again after the last
-hold check. Record registry versions, directory selection, externally issued
-successes and the restored receipt ledger. Retry after controller restart and
-verify permanent launch refusal and eventual recovery.
+The [native disaster harness](../../../../crates/cellar/tests/native_cell_groups_disaster.rs)
+issues a new S3 acknowledgement after intent staging, loses confirmation of
+the directory lock and frozen cut record, and reopens the original operation
+on a fresh controller. It checks the recovered receipt, fresh identity and
+refusal of old tokens. `rustfs_stable_disaster_preserves_late_archive_write`
+passed using Docker-hosted RustFS with materialized and extent images at both
+Quorum and S3 namespace minima. The Raft voters ran in one host process. A
+separate cold operator process reverified the cut and the signed fence. The
+original request deadlines applied throughout the run. The accompanying
+transition regression passed for unpublished parents and published children
+in both image modes on the same backend.
 
 ### Other progress failures
 

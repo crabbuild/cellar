@@ -1695,23 +1695,35 @@ The trusted recovery verifier independently replays the retained head for
 each selected range and checks the Fleet and directory roots again. A retained
 older hold cannot cover a newer S3 acknowledgement. The verified result
 includes required lineages from both sides of the transition, including initial
-members, retained membership bindings and permanent movement admissions. Fencing
-must revalidate the exact cuts and account for the platform's launch history
-before changing authority. `stage_transition_recovery_intent` saves the exact
-roots, holds and required lineages under a separate recovery operation ID.
+members, retained membership bindings and permanent movement admissions.
+`stage_transition_recovery_intent` saves the exact roots, initial holds and
+required lineages under a separate recovery operation ID.
 A restarted controller can reopen that selection even after a topology change.
 The recovery barrier selects the intent in the same directory CAS that orders
 transfer publication. It closes startup for both sides of the transfer and
 retains the Fleet disruption slot. Infrastructure fencing still has to revoke
 launch authority and stop all old writers before replacement publication.
-The managed fence request binds the intent digest and the selected directory
-barrier. Before contacting the authority, the controller reconstructs the
-locked transition scope and independently replays every selected cut. A
-conditional create retains the independently verified authority receipt.
-A retry reopens that receipt and verifies it with the authority again.
-The controller checks the barrier and cuts again before returning proof.
-If a late archive write advanced a cut, the receipt survives but that
-selection cannot authorize restoration.
+While that intent owns the directory, the controller freezes each selected
+registry at its current head using the same conditional write as archive
+publication. A publication that wins first becomes part of the recovery cut.
+The freeze prevents pending and future publications from changing the head.
+The initial holds give the controller the source routes and a lower bound for
+each cut. All freezes carry the same intent and barrier binding, so a retry
+after partial acquisition reopens the frozen heads and freezes the remaining
+registries under the original operation. The controller independently replays
+all frozen cuts and checks their topology and writer lineages before it records
+the cut set in Fleet.
+
+The managed fencing challenge binds the intent, directory barrier and frozen
+cut set. The authority uses its historical launch inventory to revoke old
+writers permanently. A conditional create retains its independently verified
+receipt. A retry reopens the same cuts and verifies the same receipt with the
+authority again. Replacement publication requires that proof and the frozen
+registries, so the later directory CAS can only publish from the selected heads.
+An operation left at the earlier protocol's fencing step can obtain the new
+challenge under the same operation ID. Its earlier receipt remains durable, and
+the authority must attest the new challenge and confirm permanent revocation
+again.
 The replacement plan retains a fresh birth and placement for each selected
 range, bound to that receipt and the exact directory mutation. A controller
 can reopen the plan after losing the write confirmation. Each source image

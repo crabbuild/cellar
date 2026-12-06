@@ -69,15 +69,9 @@ impl RaftFleetTransitionRecoverySelection {
     }
 
     fn barrier(&self) -> Result<FleetTransitionRecoveryBarrier> {
-        let digest = |value: &str| {
-            let mut bytes = [0; 32];
-            hex::decode_to_slice(value, &mut bytes)
-                .map_err(|_| RaftFleetFailure::invalid("managed recovery digest"))?;
-            Ok::<_, RaftFleetFailure>(bytes)
-        };
         Ok(FleetTransitionRecoveryBarrier::from_selection(
-            digest(&self.intent_digest)?,
-            digest(&self.directory_digest)?,
+            decode_digest(&self.intent_digest)?,
+            decode_digest(&self.directory_digest)?,
         ))
     }
 
@@ -88,11 +82,18 @@ impl RaftFleetTransitionRecoverySelection {
     }
 }
 
+fn decode_digest(value: &str) -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| RaftFleetFailure::invalid("managed recovery digest"))?;
+    Ok(bytes)
+}
+
 impl RaftFleetControl {
     /// Select the exact durable intent's directory barrier and export a
-    /// controller challenge after independent archive replay. This closes old
-    /// catalog startup; the controller must still permanently fence old hosts.
-    /// It never invokes a fencing authority or publishes a replacement.
+    /// controller challenge after freezing and independently replaying the
+    /// source archive heads. This closes old catalog startup and archive
+    /// publication. The controller must still permanently fence old hosts.
     pub async fn transition_recovery_challenge(
         &self,
         principal: &str,
@@ -123,7 +124,7 @@ impl RaftFleetControl {
                 ProposalId::new(intent.operation())
                     .map_err(|_| RaftFleetFailure::invalid("recovery operation ID"))?,
                 principal,
-                barrier,
+                (barrier, None),
                 &services.verifier,
                 turn.remaining()?,
             )
@@ -216,7 +217,10 @@ impl RaftFleetControl {
                 ProposalId::new(records::id(&selected.operation_id)?)
                     .map_err(|_| RaftFleetFailure::invalid("recovery operation ID"))?,
                 principal,
-                selected.barrier()?,
+                (
+                    selected.barrier()?,
+                    Some(decode_digest(&selected.fence_digest)?),
+                ),
                 &services.verifier,
                 timeout,
             )
