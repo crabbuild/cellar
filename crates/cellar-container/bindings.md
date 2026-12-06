@@ -38,8 +38,9 @@ without application traffic or granting the resource a new lifetime. A changed
 policy changes the class schema; an existing namespace refuses an incompatible
 definition rather than accepting a node-local override.
 
-The native Docker container and sandbox catalog still need shared-group adapters.
-Real provider execution fencing and volume recovery remain independent requirements
+Named controller-backed Docker slots use the shared group's durable execution
+fence for [interactive exec and port sessions](../../docs/design/multi-raft/cell-groups/container-sessions.md).
+The sandbox catalog and provider-volume recovery remain separate requirements
 of [CG-17](../../docs/design/multi-raft/cell-groups/qualification.md#full-primitive-compatibility-cg-17).
 
 When an execution-fenced operation prepares or checkpoints a binding change, its
@@ -70,8 +71,8 @@ resource generation; every provider request and retained stream still requires
 independent remote fencing. A local guard or ownership claim is not a remote lease.
 Native/Fleet events refuse shared execution fencing before reserving a claim.
 The [durable controller core](controller.md) supplies independent high-water and
-original-operation persistence. Its transport/provider integration, normal native
-Container/sandbox adapters and provider-volume recovery remain CG-17 requirements.
+original-operation persistence. Named Docker sessions use the same controller
+as the native `Context::container` path.
 
 Shared-group background maintenance declines a busy lifecycle slot without
 parking its writer or publishing its private work claim. The committed obligation

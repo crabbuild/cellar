@@ -120,6 +120,51 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for Capture {
 }
 
 #[tokio::test]
+async fn stale_cas_returns_while_a_new_writer_holds_sqlite() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let store = LocalStore::open(directory.path().join("objects.sqlite"))?;
+            let key = Path::from("private-node/lease.json");
+            let initial = store
+                .put(&key, Bytes::from_static(b"initial").into())
+                .await?;
+            let update = PutMode::Update(object_store::UpdateVersion {
+                e_tag: initial.e_tag,
+                version: None,
+            });
+            let committed = store
+                .put_opts(
+                    &key,
+                    Bytes::from_static(b"renewed").into(),
+                    update.clone().into(),
+                )
+                .await?;
+            let blocker = store.connect()?;
+            blocker.execute_batch("BEGIN IMMEDIATE")?;
+            let rejected = crate::asyncrt::timeout(
+                Duration::from_millis(123),
+                store.put_opts(&key, Bytes::from_static(b"retry").into(), update.into()),
+            )
+            .await;
+            blocker.execute_batch("ROLLBACK")?;
+            ensure!(
+                matches!(rejected, Ok(Err(Error::Precondition { .. }))),
+                "stale lease retry waited on a write lock: {rejected:?}"
+            );
+            let observed = store.get(&key).await?;
+            ensure!(observed.meta.e_tag.as_deref() == committed.e_tag.as_deref());
+            ensure!(observed.bytes().await?.as_ref() == b"renewed");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn sqlite_wait_survives_caller_timeout_and_records_native_completion() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());

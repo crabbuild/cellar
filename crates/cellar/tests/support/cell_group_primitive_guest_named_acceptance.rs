@@ -100,9 +100,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let secrets =
-        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
-    let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?;
+    let token = evidence::read_runner_token()?;
     let token = token.trim();
     let public = |slot: usize, path: &str| format!("{}{path}", slots[slot].endpoints.public);
     let receipt = |slot: usize, stage: &str| {

@@ -18,6 +18,32 @@ missing handlers, mismatched namespaces and duplicate ownership refuse admission
 Changing a definition requires a fresh compatible namespace until an explicit
 deployment transition protocol exists. Format markers stay at 1.
 
+### Controlled fresh-root cutover
+
+1. Keep the original deployment available under its original namespace,
+   handler digest, storage roots and binding configuration. Pause its schedule
+   producers and route new starts to a separate deployment with its own
+   namespace and archive prefix. Keep a durable routing record for each existing
+   instance so events, history lookups and operator controls still reach its
+   original namespace and generation.
+2. Provision and admit the replacement with the new definition and code digest.
+   Check a newly created instance's definition snapshot using the existing
+   operator status API. Use the new namespace only for new starts. Pending
+   steps, wakes and compensation continue to run with the original definition.
+3. Keep the original deployment serving existing instances until its complete
+   inventory has been inspected after old creation and scheduling stop. Follow
+   all inventory pages, including empty pages with a continuation. Resolve
+   unavailable pages and keep paused or waiting runs, pending compensation and
+   retention work under the original owner. Retire the old deployment only
+   once those obligations have settled and only after retaining any history
+   still required by the application.
+
+The retained compensation drill brings up a replacement on a separate root
+while the original deployment holds a waiting step. It then restarts the
+original deployment with that step and a pending compensation. The drill
+checks the replacement's definition and the retained deployment's original
+history, attempt identity and provider receipt.
+
 Mutating SDK calls from a stateful cell retain source intents and independent
 child receipts. Stateless native/Axum mutations use the same managed enrollment
 and nonce-bearing persistent command stream as other named cells. The authenticated

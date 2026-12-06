@@ -198,6 +198,8 @@ fn probe(
                     )?)
                 },
             )?;
+    } else if case12 {
+        class = class.durable_callbacks()?;
     }
     Ok(class)
 }

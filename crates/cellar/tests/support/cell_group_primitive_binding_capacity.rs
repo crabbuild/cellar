@@ -543,6 +543,8 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
             }
         }).await.context("the final target image never reached the independent follower")??;
     }
-    println!("original dependent receipts settled after an RF3 process kill at all target limits");
+    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+        "original dependent receipts settled after an RF3 process kill at all target limits"
+    ))?;
     Ok(())
 }

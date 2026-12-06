@@ -41,12 +41,14 @@ same pinned committed image as the parent query.
 
 Declare factories on the parent `RaftClass` with `facet_class`. Factory
 names and schema digests enter the parent deployment digest. A child
-generation durably binds its factory, startup identity and encoded props.
+generation stores its factory name, startup identity and encoded props with a
+digest that binds all three to the registered factory schema. Existing
+digest-only children acquire the values when next opened with matching startup.
 The current parent activation owns the in-memory child instances and their
 handles. A new leader reconstructs instances through the same admitted
 factory and must match the persisted startup binding.
 
-The parent polls buffered Fetch and RPC callbacks under its original
+The parent polls Fetch and RPC callbacks under its original
 deadline. One active child branch may descend through three levels. Each
 child has a separate private SQLite connection and a parent savepoint that
 covers its subtree's writes. A failed child discards its private copy and
@@ -56,9 +58,34 @@ keeping its durable images. `delete` stages the subtree tombstone in the
 parent transaction and refuses while that subtree has an active call.
 
 Child SQL, KV and synchronous storage transactions use the child database.
-Independent child checkpoints, scheduled alarms, leased RPC and streamed
-Fetch are currently refused. An interrupted parent follows the same
-[receipt and settlement contract](unfinished-invocations.md).
+Fetch consumes owned request streams before entering the child savepoint.
+The child drains response streams inside its savepoint before returning. Both
+directions share the invocation's original deadline and result byte bound.
+Stream failure rolls back the child and its descendants. A local RPC lease
+stays usable within the original parent invocation and is revoked when that
+invocation ends or the child retires. The shared network RPC receipt still
+requires an owned, serializable value.
+
+Declare `durable_callbacks` on the parent to enable child alarms. The child
+stages alarm edits in its private SQL transaction. The parent stores the
+installation, exact child generation and original durability minimum beside
+the child image. The Raft scheduler discovers the earliest alarm from the
+image, proves its claim, and reopens the child with the saved factory identity
+and props. Deleting a subtree removes its pending alarms in the same
+transaction. Aborting an activation preserves the alarms. A replacement alarm
+has its own installation identity, so completing an older claim leaves the
+replacement in place.
+
+`Storage::sync()` inside an existing facet can prove a child-only
+checkpoint under the original invocation ID, deadline and durability minimum.
+The parent writer must be clean since the start of its current transaction.
+The checkpoint commits the exact child generation and its alarm edit with an
+unfinished parent receipt. Later failure leaves this checkpoint durable and
+rolls back later child and parent writes. Initial creation, open storage
+transactions and pending stream producers still join the parent transaction.
+To prove the entire image, call parent
+`Storage::sync()` after the facet returns. An interrupted parent follows the
+same [receipt and settlement contract](unfinished-invocations.md).
 
 ## Movement, recovery and acceptance
 

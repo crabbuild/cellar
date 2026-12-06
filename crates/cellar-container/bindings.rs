@@ -71,6 +71,31 @@ impl Bindings {
                 .collect(),
         )
     }
+
+    /// Admit the opted-in named providers into the shared class manifest.
+    #[doc(hidden)]
+    pub fn declare_shared(
+        &self,
+        mut class: cellar::sdk::RaftClass,
+    ) -> Result<cellar::sdk::RaftClass> {
+        for (name, adapter) in &self.0 {
+            if let Some(identity) = adapter.provider().shared_binding() {
+                ensure!(
+                    &identity.binding == name,
+                    "shared provider binding identity differs"
+                );
+                class = class.provider_binding_identity(identity)?;
+            }
+        }
+        Ok(class)
+    }
+
+    #[doc(hidden)]
+    pub fn has_shared_binding(&self) -> bool {
+        self.0
+            .values()
+            .any(|adapter| adapter.provider().shared_binding().is_some())
+    }
 }
 
 /// Each slot owns separate resource handles and exact-event authority.

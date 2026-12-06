@@ -80,6 +80,21 @@ async function forward(request, ctx) {
 class Room {
   async fetch(request, ctx) {
     const path = route(request.url);
+    if (path.endsWith("/sse-open")) {
+      const { session, response } = await ctx.openSse(["room"]);
+      await store(ctx, { sse: session.id });
+      await session.send("welcome");
+      return response;
+    }
+    if (path.endsWith("/sse-send")) {
+      const id = await load(ctx, "sse", null);
+      const sessions = await ctx.sseSessions("room");
+      if (sessions.length !== 1 || sessions[0].id !== id) throw new Error("wrong SSE owner");
+      const session = ctx.sseSession(id);
+      await session.send("after\nmove");
+      await session.close();
+      return json(ctx, true);
+    }
     if (path.endsWith("/state")) {
       return json(ctx, {
         messages: await load(ctx, "messages", 0),
@@ -216,7 +231,8 @@ fn registrations(source: Source) -> Result<Source> {
                 schema_digest: [43; 32],
                 initializer: String::new(),
             },
-        )
+        )?
+        .shared_cell_sse("Room")
 }
 
 fn options() -> Options {
@@ -236,7 +252,11 @@ fn run(backend: Backend, deployment: Deployment) -> Result<()> {
             .build()?
             .block_on(async move {
                 let mut cluster = shared_cluster::start(application, deployment).await?;
-                let exercised = shared_sessions::sessions(&mut cluster).await;
+                let exercised = async {
+                    shared_sessions::event_stream(&cluster).await?;
+                    shared_sessions::sessions(&mut cluster).await
+                }
+                .await;
                 let closed = cluster.close().await;
                 exercised.and(closed)
             })

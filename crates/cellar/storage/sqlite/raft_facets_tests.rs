@@ -3,6 +3,62 @@
 use super::*;
 
 #[test]
+fn facet_alarm_and_checkpoint_follow_the_exact_generation() -> Result<()> {
+    let parent = Connection::open_in_memory()?;
+    parent.execute_batch("BEGIN")?;
+    let startup = FactoryStartup {
+        class: "Child".into(),
+        identity: vec![1, 2],
+        props: vec![3, 4],
+    };
+    let binding = startup.digest(&[7; 32]);
+    let generation = bind_factory(&parent, &["child"], &startup, &binding)?;
+    let (edit, child) = begin(&parent, &["child"])?;
+    child.execute_batch("CREATE TABLE data(n); INSERT INTO data VALUES(1)")?;
+    stage_alarm(&child.database, Some(20))?;
+    edit.finish(&parent, child.into_connection(), Some(Durability::S3))?;
+    parent.execute_batch("COMMIT; BEGIN")?;
+    assert_eq!(path_for_generation(&parent, generation)?, ["child"]);
+    let (stored, digest) = read_startup(&parent, &["child"], generation)?;
+    assert!(stored == startup && digest == binding);
+    let work = native_work::due(&parent, 20)?.ok_or(CommandFailure::CorruptState)?;
+    assert_eq!(work.minimum(), Durability::S3);
+    assert!(native_work::claim(&parent, &work, 20)?);
+    let (mut edit, child) = begin(&parent, &["child"])?;
+    child.execute("UPDATE data SET n=2", [])?;
+    stage_alarm(&child.database, Some(40))?;
+    let checkpoint = edit.checkpoint(&child.database, Durability::S3)?;
+    checkpoint.apply(&parent)?;
+    native_work::complete(&parent, &work, 20 + work.lease_ms)?;
+    parent.execute_batch("COMMIT; BEGIN")?;
+    edit.adopt_checkpoint(&child.database, checkpoint)?;
+    child.execute("UPDATE data SET n=3", [])?;
+    edit.finish(&parent, child.into_connection(), Some(Durability::S3))?;
+    parent.execute_batch("ROLLBACK; BEGIN")?;
+    assert_eq!(
+        read(&parent, &["child"], |child| child.query_row(
+            "SELECT n FROM data",
+            [],
+            |r| r.get::<_, i64>(0)
+        ))?,
+        Some(2)
+    );
+    assert_eq!(
+        native_work::due(&parent, 40)?
+            .ok_or(CommandFailure::CorruptState)?
+            .scheduled_ms,
+        40
+    );
+    verify(&parent)?;
+    delete(&parent, &["child"])?;
+    assert!(native_work::due(&parent, 40)?.is_none());
+    let replacement = bind_factory(&parent, &["child"], &startup, &binding)?;
+    assert!(replacement > generation);
+    assert!(!native_work::claim(&parent, &work, 40)?);
+    verify(&parent)
+}
+
+#[test]
 fn child_databases_and_tombstones_follow_the_parent_transaction() -> Result<()> {
     let parent = Connection::open_in_memory()?;
     parent.execute_batch("CREATE TABLE business(n); BEGIN; INSERT INTO business VALUES(1)")?;

@@ -97,6 +97,35 @@ impl Context {
         }
         Ok(Container(Owner::Native(native::Container::open(self)?)))
     }
+
+    /// Resolve a host-selected named adapter against the current shared
+    /// class's provider declaration. Used by the language provider bridge.
+    #[doc(hidden)]
+    pub fn named_container(&self, adapter: Arc<dyn ContainerAdapter>) -> Result<Container> {
+        let binding = backend::Binding::new(adapter)?;
+        Ok(Container(Owner::Shared(backend::Handle::named(
+            self, binding,
+        )?)))
+    }
+
+    /// Check the full provider declaration before a named bridge operation.
+    #[doc(hidden)]
+    pub fn check_named_container_binding(&self, identity: &BackendIdentity) -> Result<()> {
+        self.check_binding_turn()?;
+        if let Some(storage) = &self.raft_storage {
+            anyhow::ensure!(
+                storage
+                    .resources
+                    .provider_bindings
+                    .get()
+                    .and_then(|bindings| bindings.get(&identity.binding))
+                    .is_some_and(|declaration| declaration.provider == identity.provider
+                        && declaration.configuration_digest == identity.configuration_digest),
+                CommandFailure::UnsupportedCapability
+            );
+        }
+        Ok(())
+    }
 }
 
 impl ProviderAuthority {

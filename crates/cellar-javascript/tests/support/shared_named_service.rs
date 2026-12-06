@@ -260,8 +260,8 @@ async fn exercise(
 
     let pending = client.post(format!("{ingress}/source/hold")).send();
     tokio::pin!(pending);
-    tokio::select! {
-        biased;
+    cellar::asyncrt::select_biased! {
+        "reject a service reply that is ready before the abort";
         early = &mut pending => {
             let early = early?;
             anyhow::bail!("service answered before abort: {}: {}", early.status(), early.text().await?);

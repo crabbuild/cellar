@@ -165,6 +165,9 @@ impl CellRpcTurn {
         if self.output.as_ref().is_some_and(Result::is_err) {
             return Poll::Ready(self.output.take().expect("terminal RPC output"));
         }
+        if self.transaction.has_facet_checkpoint() {
+            return Poll::Pending;
+        }
         match self.transaction.poll_work(cx) {
             Ok(true) => Poll::Pending,
             Ok(false) => self.output.take().map_or(Poll::Pending, Poll::Ready),
@@ -264,6 +267,7 @@ impl CellPrivateExecutor {
                     result_limit: self.options.limits.max_result_bytes,
                     checkpoint_limit: self.options.limits.envelope.max_payload_bytes,
                     fence: self.authority.activation_fence(),
+                    minimum: attempt.request.durability,
                     binding_source: bindings.and_then(|host| {
                         class.cell_configuration_digest().map(|configuration| {
                             crate::application::cell_bindings::Source {
@@ -465,6 +469,9 @@ impl CellPrivateExecutor {
             .due
             .ok_or(ExecutionError::Invalid("RPC checkpoint deadline"))?;
         let owner = self.invocation_owner()?;
+        turn.transaction
+            .prepare_checkpoint()
+            .map_err(private_failure)?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;

@@ -338,6 +338,7 @@ pub(super) struct Handle {
     resources: Weak<crate::application::storage::Resources>,
     scope: Arc<str>,
     epoch: u64,
+    named: bool,
 }
 
 impl Handle {
@@ -364,6 +365,16 @@ impl Handle {
     }
 
     pub(super) fn new(context: &Context, binding: Arc<Binding>) -> Result<Self> {
+        Self::open(context, binding, false)
+    }
+
+    pub(super) fn named(context: &Context, binding: Arc<Binding>) -> Result<Self> {
+        let handle = Self::open(context, binding, true)?;
+        handle.check(context)?;
+        Ok(handle)
+    }
+
+    fn open(context: &Context, binding: Arc<Binding>, named: bool) -> Result<Self> {
         context.check_binding_turn()?;
         let storage = context
             .raft_storage
@@ -382,6 +393,7 @@ impl Handle {
             resources: Arc::downgrade(&storage.resources),
             scope: identity.scope.clone().into(),
             epoch: identity.epoch,
+            named,
         })
     }
 
@@ -396,15 +408,21 @@ impl Handle {
             .raft_storage
             .as_ref()
             .ok_or(CommandFailure::UnsupportedCapability)?;
+        let installed = if self.named {
+            context.check_named_container_binding(&self.binding.identity)?;
+            true
+        } else {
+            storage
+                .resources
+                .container_adapter
+                .get()
+                .is_some_and(|installed| Arc::ptr_eq(installed, &self.binding))
+        };
         ensure!(
             self.resources
                 .upgrade()
                 .is_some_and(|original| Arc::ptr_eq(&original, &storage.resources))
-                && storage
-                    .resources
-                    .container_adapter
-                    .get()
-                    .is_some_and(|installed| Arc::ptr_eq(installed, &self.binding))
+                && installed
                 && context.facet().is_none()
                 && context
                     .identity()
@@ -470,7 +488,7 @@ impl Handle {
                 .adapter
                 .prepare(&context, request, lifecycle.as_ref())?;
             authority.check(&context)?;
-            if changes_running {
+            if changes_running && !owner.named {
                 if let Some(prepared) = context.state.container_observation.get() {
                     prepared.check(&context)?;
                     prepared.state().store(2, Ordering::Release);
@@ -481,7 +499,12 @@ impl Handle {
             let result = call().await;
             authority.check(&context)?;
             owner.check(&context)?;
-            if let Some(prepared) = context.state.container_observation.get() {
+            if let Some(prepared) = context
+                .state
+                .container_observation
+                .get()
+                .filter(|_| !owner.named)
+            {
                 let running = match &result {
                     Ok(ContainerReply::Started(_)) => Some(true),
                     Ok(ContainerReply::Done) if destroys => Some(false),
@@ -499,6 +522,7 @@ impl Handle {
 
     pub(super) fn running(&self, context: &Context) -> Result<bool> {
         self.check(context)?;
+        ensure!(!self.named, CommandFailure::UnsupportedCapability);
         let prepared = context
             .state
             .container_observation

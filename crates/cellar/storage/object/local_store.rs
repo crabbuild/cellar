@@ -445,6 +445,13 @@ impl LocalStore {
                 gate.wait();
             }
         }
+        if matches!(options.mode, PutMode::Update(_)) {
+            // A cancelled lease renewal may commit before its retry arrives.
+            // A WAL read can reject that retry's obsolete ETag even while a
+            // different transaction holds the writer lock. A matching read
+            // grants no permission to write; check again in the transaction.
+            check_put_mode(&connection, &key, &options.mode)?;
+        }
         let staged = if body.len() > READ_CHUNK_BYTES {
             timing.mark("body_staging");
             let id = self.stage_body(&mut connection, &key, &body)?;
@@ -460,27 +467,7 @@ impl LocalStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
             timing.mark("transaction_started");
-            let current = transaction
-                .query_row(
-                    "SELECT etag FROM __sys_local_objects WHERE key = ?1",
-                    [&key],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            match options.mode {
-                PutMode::Overwrite => {}
-                PutMode::Create if current.is_some() => return Err(already_exists(&key)),
-                PutMode::Create => {}
-                PutMode::Update(version) => {
-                    let current = current.map(|etag| etag.to_string());
-                    if current.as_deref().is_none()
-                        || version.e_tag.as_deref() != current.as_deref()
-                    {
-                        return Err(precondition(&key));
-                    }
-                }
-            }
+            check_put_mode(&transaction, &key, &options.mode)?;
             let retired = Self::retire_body_for_key(&transaction, &key)?;
             if let Some(id) = staged {
                 Self::publish_body(&transaction, id)?;
@@ -577,6 +564,31 @@ impl LocalStore {
             },
         )?;
         Ok(())
+    }
+}
+
+fn check_put_mode(connection: &Connection, key: &str, mode: &PutMode) -> object_store::Result<()> {
+    if matches!(mode, PutMode::Overwrite) {
+        return Ok(());
+    }
+    let current = connection
+        .query_row(
+            "SELECT etag FROM __sys_local_objects WHERE key = ?1",
+            [key],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    match mode {
+        PutMode::Create if current.is_some() => Err(already_exists(key)),
+        PutMode::Update(version)
+            if !current.is_some_and(|etag| {
+                version.e_tag.as_deref() == Some(etag.to_string().as_str())
+            }) =>
+        {
+            Err(precondition(key))
+        }
+        _ => Ok(()),
     }
 }
 

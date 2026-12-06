@@ -2,6 +2,8 @@
 
 //! Case 14's managed RF3 fault schedule. The runner owns the processes and
 //! the group and family APIs independently report the effects of each fault.
+#![allow(clippy::disallowed_methods)] // Runner polling is outside the voters' execution domains.
+
 use super::{
     evidence::{MembershipCut, Plan, Platform, Replacement},
     primitive_driver::{phase, Deployment, FamilyDriver, Faults, Phase},

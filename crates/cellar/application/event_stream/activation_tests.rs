@@ -650,7 +650,14 @@ async fn proved_catalog_rejects_revoked_binding_capabilities() -> Result<()> {
                     .is_some_and(|error| error.code == super::super::ErrorCode::Forbidden),
                 "{error:?}"
             );
-            assert!(host.0.replies.lock().unwrap().is_empty());
+            // A cold activation proves the configuration intent before it
+            // validates the binding. That refusal ends the concurrent
+            // preparation before the first catalog status poll. The retained
+            // path reads current catalog status before returning the refusal.
+            let remaining = host.0.replies.lock().unwrap();
+            let remaining: Vec<_> = remaining.iter().map(|(method, _)| *method).collect();
+            let expected = if known { &[][..] } else { &["__catalogStatus"] };
+            assert_eq!(remaining, expected, "{capability}, known={known}");
         }
     }
     Ok(())

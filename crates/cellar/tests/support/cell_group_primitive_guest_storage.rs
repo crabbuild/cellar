@@ -235,9 +235,7 @@ pub async fn run() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let secrets =
-        std::env::var_os(evidence::SECRETS_ENV).context("missing primitive secrets directory")?;
-    let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?;
+    let token = evidence::read_runner_token()?;
     let token = token.trim();
     let url = |slot: usize, path: &str| format!("{}{path}", slots[slot].endpoints.public);
     let write = |address, id, delta| {

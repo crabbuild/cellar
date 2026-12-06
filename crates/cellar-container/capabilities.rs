@@ -62,7 +62,7 @@ impl Capabilities {
             environment: provider.environment(),
             fencing: provider.fencing(),
             operations,
-            max_body_bytes: limits.max_body_bytes,
+            max_body_bytes: limits.max_body_bytes.min(provider.max_body_bytes()),
             max_resources: provider.max_resources(),
             synchronous_running: provider.synchronous_running()
                 && provider.operations().contains(&Operation::Running),

@@ -39,8 +39,8 @@ async fn expired_writer(application: &PythonApplication, cluster: &Cluster) -> R
     let started = Instant::now();
     let held = client.post(format!("{owner}/lifecycle/hold")).send();
     tokio::pin!(held);
-    tokio::select! {
-        biased;
+    cellar::asyncrt::select_biased! {
+        "reject a completed Fetch before observing the neighbor commit";
         original = &mut held => bail!("held callback finished before the neighbor committed: {original:?}"),
         neighbor = publish_neighbor(&client, peer) => neighbor?,
     }

@@ -2,7 +2,7 @@
 
 //! Exercise both public named fetch forms against a separate guest cell group.
 
-use super::{shared_cluster, storage_fixture};
+use super::{relay, shared_cluster, storage_fixture};
 use anyhow::{bail, ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::{GroupHistory, MemberId, Term},
@@ -11,9 +11,6 @@ use cellar::sdk::{
 use reqwest::StatusCode;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-
-#[path = "../../../cellar/tests/support/cell_group_primitive_relay.rs"]
-mod relay;
 
 async fn leader(cluster: &shared_cluster::Cluster, history: GroupHistory) -> Result<(usize, Term)> {
     tokio::time::timeout(shared_cluster::TIMEOUT, async {

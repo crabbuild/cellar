@@ -141,7 +141,7 @@ fn scan_connection(
                     } else if work.reason == "sandbox-cleanup" {
                         crate::storage::sandbox_shared::next_minimum(connection)?
                     } else {
-                        Durability::Quorum
+                        work.minimum()
                     };
                     Ok::<_, anyhow::Error>(DueEffect::Work { work, minimum })
                 })

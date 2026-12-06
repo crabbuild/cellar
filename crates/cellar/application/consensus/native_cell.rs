@@ -651,8 +651,10 @@ impl NativeCellFactory {
             );
             anyhow::ensure!(input.len() <= 1024, CommandFailure::Overloaded);
             let work: super::native_work::Work = serde_json::from_slice(input)?;
+            let facet = work.facet_generation();
             anyhow::ensure!(
                 work.reason == "alarm"
+                    || (facet.is_some() && storage.resources().facet_factories.get().is_some())
                     || work.reason == "filesystem"
                     || work.reason == "outbox"
                     || (work.reason == "stream-maintenance"
@@ -670,6 +672,12 @@ impl NativeCellFactory {
                         && websockets),
                 CommandFailure::UnsupportedCapability
             );
+            if facet.is_some() {
+                anyhow::ensure!(
+                    transaction.rpc_minimum()? >= work.minimum(),
+                    CommandFailure::UnsupportedCapability
+                );
+            }
             if work.reason == "sandbox-cleanup" {
                 let admitted = crate::storage::raft_invocation_minimum()?;
                 crate::storage::sandbox_shared::check_work_minimum(
@@ -686,6 +694,9 @@ impl NativeCellFactory {
             }
             if work.reason == "alarm" {
                 transaction.begin_native_alarm(work.generation)?;
+            }
+            if let Some(facet) = facet {
+                transaction.begin_facet_alarm(facet, work.generation)?;
             }
             let leased_until = transaction
                 .inputs()
@@ -1104,6 +1115,33 @@ impl NativeCellFactory {
                 }
             }
             if let Some((work, leased_until)) = work {
+                if let Some(generation) = work.facet_generation() {
+                    storage.sync().await?;
+                    let scheduled = i64::try_from(work.scheduled_ms)?;
+                    use futures_util::FutureExt as _;
+                    let delivered = std::panic::AssertUnwindSafe(
+                        crate::application::facets::deliver_shared_alarm(
+                            context, generation, scheduled,
+                        ),
+                    )
+                    .catch_unwind()
+                    .await
+                    .map_err(crate::native_worker::panic_error)
+                    .and_then(std::convert::identity);
+                    if let Err(cause) = delivered {
+                        return Err(super::native_work::Failure {
+                            work,
+                            leased_until,
+                            at_ms: crate::asyncrt::wall_ms(),
+                            cause,
+                        }
+                        .into());
+                    }
+                    crate::storage::raft_native_work(|db| {
+                        super::native_work::complete(db, &work, leased_until)
+                    })?;
+                    return Ok(vec![1]);
+                }
                 // The sealed KV constructor supplies this synchronous hook.
                 // It acquires the actual namespace protocol without waiting,
                 // performs only SQL expiry, and cannot enter provider I/O.

@@ -326,11 +326,7 @@ impl Deployment {
         use_operator: bool,
     ) -> Result<Self> {
         let plan = execution.plan();
-        let secrets =
-            std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
-        let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?
-            .trim()
-            .to_owned();
+        let token = evidence::read_runner_token()?.trim().to_owned();
         let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(

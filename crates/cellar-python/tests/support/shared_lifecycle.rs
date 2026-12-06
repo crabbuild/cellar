@@ -24,8 +24,8 @@ pub(super) async fn handoff(cluster: &mut Cluster) -> Result<()> {
     let held = client.post(format!("{owner}/lifecycle/hold")).send();
     tokio::pin!(held);
 
-    tokio::select! {
-        biased;
+    cellar::asyncrt::select_biased! {
+        "reject a completed Fetch before starting the shutdown handoff";
         original = &mut held => bail!("held callback completed before shutdown: {original:?}"),
         ready = wait_for_checkpoint(&client, owner) => ready?,
     }
@@ -63,8 +63,8 @@ async fn parked_writer(cluster: &Cluster) -> Result<()> {
     let held = client.post(format!("{owner}/lifecycle/hold")).send();
     tokio::pin!(held);
 
-    tokio::select! {
-        biased;
+    cellar::asyncrt::select_biased! {
+        "reject a completed Fetch before observing the neighbor commit";
         original = &mut held => bail!("held callback finished before the neighbor committed: {original:?}"),
         neighbor = publish_neighbor(&client, peer) => neighbor?,
     }

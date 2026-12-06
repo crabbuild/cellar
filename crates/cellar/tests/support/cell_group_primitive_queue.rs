@@ -340,8 +340,7 @@ impl Queue {
         symbols: &[&'static str],
         step: &str,
         kind: OutcomeKind,
-        expected: &Value,
-        actual: &Value,
+        (expected, actual): (&Value, &Value),
         proof: &str,
     ) -> Result<()> {
         ensure!(expected == actual, "{} Queue {step}: {actual}", path.name());
@@ -398,8 +397,7 @@ impl Queue {
                 symbols,
                 name,
                 OutcomeKind::Committed,
-                &json!("primitive-q0"),
-                &reply["queue"],
+                (&json!("primitive-q0"), &reply["queue"]),
                 &deployment.configuration.minimum,
             )?;
             let expected_dead = (slot + usize::from(name == "send-batch")) as f64;
@@ -418,8 +416,7 @@ impl Queue {
             METRICS,
             "metrics",
             OutcomeKind::Observed,
-            &expected,
-            &observed,
+            (&expected, &observed),
             "none",
         )?;
         self.record(
@@ -427,8 +424,7 @@ impl Queue {
             DELIVERY,
             "delivery",
             OutcomeKind::Observed,
-            &expected,
-            &backlog(deployment, observer, "Q0").await?,
+            (&expected, &backlog(deployment, observer, "Q0").await?),
             "none",
         )
     }
@@ -508,8 +504,7 @@ impl Queue {
             &["cellar::sdk::queue::Producer::metrics"],
             identity,
             OutcomeKind::Observed,
-            &json!(before),
-            &json!(after),
+            (&json!(before), &json!(after)),
             "none",
         )
     }

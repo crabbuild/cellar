@@ -100,6 +100,12 @@ async fn docker_container_sessions_refuse_before_physical_execution() -> anyhow:
 mod docker_exec_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, BusyBox and real RustFS"]
+async fn rustfs_named_docker_exec_and_ports_use_fenced_sessions() -> anyhow::Result<()> {
+    docker_exec_sessions::qualify_named().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated Linux Docker and a pinned local scaffold image with /bin/sh"]
 async fn docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::Result<()> {
     docker_exec_sessions::qualify(false).await

@@ -8,6 +8,7 @@
 //! port suite in `ports` reuses this profile, observer and driver.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -37,24 +38,31 @@ mod port_controller;
 pub(super) mod ports;
 
 type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type SuiteCell = fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>;
 
 /// One RF3 suite on this profile: its deployment script, its cell and the
 /// exercise that drives it through normal SDK calls.
 struct Suite {
     script: &'static str,
-    cell: fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>,
+    cell: Option<SuiteCell>,
     exercise: for<'a> fn(&'a mut ManagedCluster, &'a Profile, Durability) -> Exercised<'a>,
 }
 
+const NAMED: Suite = Suite {
+    script: "named-container-sessions",
+    cell: None,
+    exercise: |cluster, profile, minimum| Box::pin(named_exercise(cluster, profile, minimum)),
+};
+
 const EXEC: Suite = Suite {
     script: "container-exec-sessions",
-    cell: |context, _| {
+    cell: Some(|context, _| {
         Ok(Arc::new(Root {
             storage: Some(context.storage()?),
             container: Some(context.container()?),
             held: Mutex::new(None),
         }))
-    },
+    }),
     exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
 };
 /// Invocation and so session-custody budget. The Docker profile admits it.
@@ -632,6 +640,7 @@ async fn start(
     rooted: bool,
     minimum: Durability,
     adapter: Arc<NativeContainerAdapter>,
+    provider: Option<Arc<ControllerProvider>>,
     suite: &Suite,
     real_rustfs: bool,
 ) -> Result<ManagedCluster> {
@@ -650,8 +659,14 @@ async fn start(
     });
     let class = RaftClass::new("Counter", 1, [221; 32])?
         .initializer([222; 32], |_, _| Ok(()))?
-        .json_cell_rpc("Run", [224; 32])?
-        .container_adapter(adapter)?;
+        .json_cell_rpc("Run", [224; 32])?;
+    let mut bindings = cellar_container::Bindings::default();
+    let class = if let Some(provider) = provider {
+        bindings.insert("DOCKER", provider)?;
+        bindings.declare_shared(class)?
+    } else {
+        class.container_adapter(adapter)?
+    };
     let class = if matches!(suite.script, "container-ports" | "container-port-archive") {
         class
             .cell_fetch([231; 32])?
@@ -675,10 +690,16 @@ async fn start(
     let cell = suite.cell;
     let callback_store = store.clone();
     let application = Arc::new(
-        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
-            .raft_cell(class, move |context, _| {
-                cell(context, callback_store.clone())
-            })?,
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
+            class,
+            move |context, _| {
+                if let Some(cell) = cell {
+                    cell(context, callback_store.clone())
+                } else {
+                    Ok(Arc::new(Named(bindings.clone())))
+                }
+            },
+        )?,
     );
     let mut options = configuration::options(suite.script);
     options.do_classes = vec!["Counter".into()];
@@ -1002,23 +1023,144 @@ async fn exercise(
     Ok(())
 }
 
+struct Named(cellar_container::Bindings);
+
+impl Cell for Named {
+    fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
+        let bindings = self.0.sessions();
+        Box::pin(async move {
+            use cellar_container::Operation::*;
+            let Invocation::CellRpc {
+                args: RpcData::Json(args),
+                ..
+            } = invocation
+            else {
+                anyhow::bail!("expected JSON command");
+            };
+            let session = bindings.get("DOCKER")?;
+            let limits = Limits {
+                max_body_bytes: 4096,
+            };
+            let call = |operation, input| session.execute(&context, operation, input, &limits);
+            match serde_json::from_str::<String>(&args)?.as_str() {
+                "Start" => {
+                    call(Start, json!({"options": {}})).await?;
+                }
+                "Interactive" => {
+                    let id = call(Exec, json!({"options": {"cmd": ["/bin/cat"]}}))
+                        .await
+                        .context("open exec")?;
+                    call(WriteStdin, json!({"id": id, "data": "Y2VsbGFy"})).await?;
+                    call(CloseStdin, json!({"id": id})).await?;
+                    ensure!(call(ReadStdout, json!({"id": id})).await? == json!("Y2VsbGFy"));
+                    ensure!(call(WaitExec, json!({"id": id})).await? == 0);
+                    call(Release, json!({"id": id})).await?;
+                }
+                "Serve" => {
+                    let output = call(ExecOutput, json!({"options": {"cmd": ["/bin/sh", "-c", ports::SERVE]}, "max_bytes": 256})).await?;
+                    ensure!(output["exit_code"] == 0, "server startup failed: {output}");
+                }
+                "Ports" => {
+                    call(WaitPort, json!({"port": 8080, "timeout_ms": 3000}))
+                        .await
+                        .context("wait for named port")?;
+                    let response = call(Fetch, json!({"port": 8080, "request": {"url": "http://container/index", "method": "GET", "headers": [], "body": ""}})).await?;
+                    ensure!(
+                        response["status"] == 200 && response["body"] == "aGVsbG8=",
+                        "invalid response: {response}"
+                    );
+                    let id = call(Connect, json!({"port": 8080}))
+                        .await
+                        .context("open TCP relay")?;
+                    call(
+                        WriteSocket,
+                        json!({"id": id, "data": STANDARD.encode(b"GET /tcp HTTP/1.1\r\nHost: container\r\n\r\n")}),
+                    )
+                    .await?;
+                    call(CloseWrite, json!({"id": id})).await?;
+                    let mut response = Vec::new();
+                    loop {
+                        let bytes = call(ReadSocket, json!({"id": id})).await?;
+                        let bytes =
+                            STANDARD.decode(bytes.as_str().context("expected socket bytes")?)?;
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        response.extend(bytes);
+                    }
+                    ensure!(
+                        response.starts_with(b"HTTP/1.1 200 OK\r\n")
+                            && response.ends_with(b"hello"),
+                        "invalid socket reply: {response:?}"
+                    );
+                    call(CloseSocket, json!({"id": id})).await?;
+                }
+                "Destroy" => {
+                    call(Destroy, json!({})).await?;
+                }
+                _ => anyhow::bail!("unknown named container command"),
+            }
+            Ok(Output::Rpc(RpcData::Json("true".into())))
+        })
+    }
+}
+
+async fn named_exercise(
+    cluster: &mut ManagedCluster,
+    profile: &Profile,
+    minimum: Durability,
+) -> Result<()> {
+    let history = CellHistory {
+        cluster: cluster.history.cluster,
+        namespace: cluster.history.namespace,
+        cell: CellId::new("Counter:named-sessions")?,
+        incarnation: IncarnationId::new([226; 16])?,
+    };
+    let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    cluster.hosts[leader]
+        .cell(history.clone())?
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([227; 16])?,
+                durability: minimum,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    let mut calls = Calls {
+        history,
+        minimum,
+        sequence: 0,
+        members: (1..=cluster.hosts.len() as u64).collect(),
+    };
+    for operation in ["Start", "Interactive", "Serve", "Ports", "Destroy"] {
+        calls.call(cluster, operation).await?;
+    }
+    ensure!(profile.observed.count("container.exec") == 1);
+    ensure!(profile.observed.count("container.port.fetch") == 1);
+    ensure!(docker_execution::physical_resources(&profile.domain, &profile.policy).await? == 0);
+    Ok(())
+}
+
 async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool) -> Result<()> {
     let profile = Profile::create().await?;
     let adapter = match ControllerProvider::new(profile.controller.clone()).and_then(|provider| {
-        NativeContainerAdapter::new(
-            Arc::new(provider),
+        let provider = Arc::new(provider);
+        let adapter = NativeContainerAdapter::new(
+            provider.clone(),
             Limits {
                 max_body_bytes: 4096,
             },
-        )
+        )?;
+        Ok((Arc::new(adapter), suite.cell.is_none().then_some(provider)))
     }) {
-        Ok(adapter) => Arc::new(adapter),
+        Ok(config) => config,
         Err(error) => {
             profile.shutdown().await?;
             return Err(error);
         }
     };
-    let mut cluster = match start(rooted, minimum, adapter, suite, real_rustfs).await {
+    let mut cluster = match start(rooted, minimum, adapter.0, adapter.1, suite, real_rustfs).await {
         Ok(cluster) => cluster,
         Err(error) => {
             profile.shutdown().await?;
@@ -1043,6 +1185,10 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool
 /// Both image modes and both durability minima, through normal SDK calls.
 pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_suite(&EXEC, "CG17_CONTAINER_EXEC_SESSION_PASS", real_rustfs).await
+}
+
+pub(super) async fn qualify_named() -> Result<()> {
+    qualify_suite(&NAMED, "CG17_NAMED_CONTAINER_SESSION_PASS", true).await
 }
 
 async fn qualify_suite(suite: &Suite, marker: &str, real_rustfs: bool) -> Result<()> {

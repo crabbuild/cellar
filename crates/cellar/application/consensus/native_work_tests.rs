@@ -385,6 +385,7 @@ fn resource_cleanup_admission_requires_framework_provenance_and_exact_work() -> 
         installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
+        facet_s3: false,
     };
     let input = serde_json::to_vec(&work)?;
     assert!(is_provider_reconciliation(
@@ -438,6 +439,7 @@ fn event_catalog_cleanup_keeps_dependency_progress_admission() -> Result<()> {
         installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
+        facet_s3: false,
     })?;
     assert!(!is_provider_reconciliation(
         super::super::CommandAdmission::System,
