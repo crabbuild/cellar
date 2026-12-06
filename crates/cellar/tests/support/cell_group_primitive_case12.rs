@@ -254,13 +254,16 @@ pub async fn run_retry_probe() -> Result<()> {
     deployment.enroll_probes(BUDGET).await?;
     for cell in 0..deployment.configuration.occupancy {
         // The runner provisions the SQL namespace before starting the voters.
-        // Its binding creates the database cell on first access.
+        // An actual SQL mutation enrolls the database cell. A migration
+        // ledger read can succeed against an absent database.
         let before = Instant::now();
         loop {
-            let (status, body) = deployment.post(
-                &format!("{}/native/sql/migrations", deployment.slots[0].public),
-                &json!({"path":"native", "database":format!("d{cell}"), "operation":"migrations"}),
-            ).await?;
+            let (status, body) = deployment
+                .post(
+                    &format!("{}/native/sql/migrate", deployment.slots[0].public),
+                    &json!({"path":"native", "database":format!("d{cell}"), "operation":"migrate"}),
+                )
+                .await?;
             if status == 200 && body.get("ok").is_some() {
                 break;
             }
