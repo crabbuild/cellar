@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [adapters, examples, packages]
+        profile: [adapters, node-only, examples, packages]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -108,16 +108,16 @@ jobs:
         # Independent native fixtures own short leases and concurrent runtimes.
         run: cargo test --locked -p cellar-container -p cellar-guest -p cellar-javascript --features cellar-javascript/embed,cellar-javascript/node -- --test-threads=1
       - name: Node-only feature
-        if: matrix.profile == 'adapters'
+        if: matrix.profile == 'node-only'
         env:
           CELLAR_FS_JS_PROOF_REPORT_DIR: ${{ runner.temp }}/filesystem-proof-node
           CELLAR_FS_CONCURRENCY_REPORT_DIR: ${{ runner.temp }}/filesystem-concurrency-node
         run: cargo test --locked -p cellar-javascript --no-default-features --features node -- --test-threads=1
       - name: Preserve filesystem proof and shutdown ledgers
-        if: always() && matrix.profile == 'adapters'
+        if: always() && (matrix.profile == 'adapters' || matrix.profile == 'node-only')
         uses: actions/upload-artifact@v4
         with:
-          name: javascript-filesystem-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: javascript-filesystem-proof-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/filesystem-proof-combined/*.json
             ${{ runner.temp }}/filesystem-proof-node/*.json

@@ -63,6 +63,26 @@ impl CommandTransaction<'_> {
         Ok(())
     }
 
+    pub(crate) fn begin_facet_alarm(&self, facet: u64, alarm: [u8; 16]) -> Result<()> {
+        ensure!(
+            self.frame
+                .facet_alarm
+                .replace(Some((facet, alarm)))
+                .is_none(),
+            CommandFailure::CorruptState
+        );
+        Ok(())
+    }
+
+    pub(crate) fn rpc_minimum(&self) -> Result<cellar_logic::consensus::Durability> {
+        Ok(self
+            .frame
+            .dispatch
+            .get()
+            .ok_or(CommandFailure::UnsupportedCapability)?
+            .minimum)
+    }
+
     pub(crate) fn framework(&self) -> Result<Ref<'_, Connection>> {
         self.frame.connection()
     }
@@ -166,8 +186,13 @@ struct CommandFrame {
     // Invocation-local, so cached constructor Storage follows the current
     // callback without hiding another command's or immutable reader's alarm.
     native_alarm: Cell<Option<[u8; 16]>>,
+    facet_alarm: Cell<Option<(u64, [u8; 16])>>,
     children: RefCell<Vec<Rc<facets::Child>>>,
     facet_savepoints: Cell<usize>,
+    continuation_base: Cell<(u64, i64)>,
+    facet_checkpoint: RefCell<Option<super::raft_facets::Checkpoint>>,
+    facet_suspended: RefCell<Option<super::raft_facets::Checkpoint>>,
+    facet_leases: RefCell<Vec<crate::application::rpc::LeaseRevocation>>,
 }
 
 struct S3ReadBase {
@@ -532,6 +557,22 @@ impl ActiveCommand {
         &self,
     ) -> Option<tokio::sync::oneshot::Sender<Result<(), String>>> {
         self.frame.work.borrow_mut().checkpoint.take()
+    }
+
+    pub(crate) fn prepare_checkpoint(&self) -> Result<()> {
+        let Some(checkpoint) = self.frame.facet_checkpoint.borrow_mut().take() else {
+            return Ok(());
+        };
+        // The next writes are the framework's unfinished invocation receipt.
+        // Publish it with the child image under the original invocation ID.
+        self.frame.cursors.publishable()?;
+        facets::suspend_for_checkpoint(&self.frame, &checkpoint)?;
+        *self.frame.facet_suspended.borrow_mut() = Some(checkpoint);
+        Ok(())
+    }
+
+    pub(crate) fn has_facet_checkpoint(&self) -> bool {
+        self.frame.facet_checkpoint.borrow().is_some()
     }
 
     pub(crate) fn cancel_work(&self) -> Result<()> {
@@ -1173,7 +1214,8 @@ impl CommandDatabase {
             .as_ref()
             .context("private SQLite is unavailable")?;
         super::as_storage_transaction(|| connection.execute_batch("BEGIN IMMEDIATE"))?;
-        let baseline = RefCell::new(command_marker(connection)?);
+        let marker = command_marker(connection)?;
+        let baseline = RefCell::new(marker);
         Ok(ActiveCommand {
             baseline,
             frame: Rc::new(CommandFrame {
@@ -1204,8 +1246,13 @@ impl CommandDatabase {
                 quorum_read_base: Cell::new(None),
                 s3_read_base: RefCell::new(None),
                 native_alarm: Cell::new(None),
+                facet_alarm: Cell::new(None),
                 children: RefCell::new(Vec::new()),
                 facet_savepoints: Cell::new(0),
+                continuation_base: Cell::new(marker),
+                facet_checkpoint: RefCell::new(None),
+                facet_suspended: RefCell::new(None),
+                facet_leases: RefCell::default(),
             }),
             inputs,
         })
@@ -1219,7 +1266,8 @@ impl CommandDatabase {
             "private SQLite already belongs to capture"
         );
         ensure!(
-            !facets::has_live_children(&active.frame),
+            !facets::has_live_children(&active.frame)
+                || active.frame.facet_suspended.borrow().is_some(),
             CommandFailure::UnsupportedCapability
         );
         active.frame.cursors.publishable()?;
@@ -1243,7 +1291,12 @@ impl CommandDatabase {
             .as_ref()
             .context("checkpoint writer missing")?;
         super::as_storage_transaction(|| connection.execute_batch("BEGIN IMMEDIATE"))?;
-        *active.baseline.borrow_mut() = command_marker(connection)?;
+        let marker = command_marker(connection)?;
+        *active.baseline.borrow_mut() = marker;
+        active.frame.continuation_base.set(marker);
+        if let Some(checkpoint) = active.frame.facet_suspended.borrow_mut().take() {
+            facets::resume_after_checkpoint(&active.frame, connection, checkpoint)?;
+        }
         *active.frame.connection.borrow_mut() = self.connection.take();
         Ok(())
     }

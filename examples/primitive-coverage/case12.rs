@@ -16,6 +16,7 @@ use cellar::sdk::{
     html_rewriter::{ElementHandlers, HtmlRewriter},
     http::{Headers, Response},
     loader::WorkerCode,
+    rpc::Lease,
     sockets::SocketOptions,
     streams::FixedLengthStream,
     AssetCache, AssetCacheOptions, AssetResolver, Cell, Context, HandlerFuture, Invocation, Output,
@@ -32,6 +33,7 @@ use std::{
 mod codecs;
 
 pub const AUXILIARY: &str = "case12-auxiliary";
+pub const FACET_STATE: &str = "case12-facet-state";
 pub const CODECS: &str = "case12-codecs";
 pub const ASSETS: &str = "CASE12_ASSETS";
 pub const LOADER: &str = "CASE12_LOADER";
@@ -95,11 +97,18 @@ pub fn register(class: RaftClass) -> Result<RaftClass, cellar::sdk::Registration
     class
         .json_cell_rpc(AUXILIARY, Sha256::digest(AUXILIARY).into())?
         .json_cell_rpc(CODECS, Sha256::digest(CODECS).into())?
+        .query(FACET_STATE, Sha256::digest(FACET_STATE).into(), |query, _| {
+            let count = query.read_facet_database(&["lifecycle"], |child| {
+                child.query_row("SELECT coalesce((SELECT n FROM alarm_firings WHERE id=1),0)", [], |row| row.get::<_, u64>(0))
+            })?;
+            Ok(serde_json::to_vec(&count)?)
+        })?
         .facet_class(FACET, Sha256::digest(FACET).into(), |context, _| {
             context.storage()?.sql(
                 "CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
                 &[],
             )?;
+            context.storage()?.sql("CREATE TABLE IF NOT EXISTS alarm_firings (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", &[])?;
             Ok(Arc::new(FacetCell))
         })
 }
@@ -122,10 +131,100 @@ impl Cell for FacetCell {
         Box::pin(async move {
             let facet = context.facet().context("missing facet activation")?;
             ensure!(facet.depth == 1 && facet.id.to_json()? == "case12");
-            let Invocation::CellRpc { method, .. } = invocation else {
+            let storage = context.storage()?;
+            if let Invocation::Alarm { scheduled_ms } = invocation {
+                ensure!(storage.get_alarm()?.is_none());
+                let props = facet.props.to_json()?;
+                ensure!(props["alarm_fixture"] == "from-factory");
+                let count = storage
+                    .get_json("alarm-count")?
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                storage.put_json("alarm-count", &json!(count))?;
+                storage.sql(
+                    "INSERT INTO alarm_firings VALUES(1, 1) ON CONFLICT(id) DO UPDATE SET n=n+1",
+                    &[],
+                )?;
+                storage.put_json("alarm-prop", &props["alarm_fixture"])?;
+                if count == 1 {
+                    storage.set_alarm(scheduled_ms + 100)?;
+                }
+                return Ok(Output::Done);
+            }
+            if let Invocation::Fetch(request) = invocation {
+                ensure!(request.body.bytes() == b"request");
+                storage.put_json("stream", &json!("entered"))?;
+                let pipe = FixedLengthStream::new(5.0)?;
+                let writer = pipe.writable.get_writer()?;
+                let producer = context.clone();
+                context.wait_until_byte_stream(&pipe.readable, async move {
+                    producer
+                        .write_stream_chunk(&writer, b"reply".to_vec())
+                        .await?;
+                    if request.url.ends_with("/failure") {
+                        bail!("facet producer failed");
+                    }
+                    producer.storage()?.put_json("stream", &json!("complete"))?;
+                    producer.finish_stream(&writer).await
+                })?;
+                let response = Response::from_byte_stream(200, &pipe.readable, &Headers::new())?;
+                return Ok(Output::Http(response.into_http(&context)?));
+            }
+            let Invocation::CellRpc { method, args } = invocation else {
                 bail!("expected facet RPC");
             };
-            let storage = context.storage()?;
+            if method == "lease" {
+                let RpcData::Leased { value, lease } = args else {
+                    bail!("expected leased RPC input")
+                };
+                ensure!(!lease.is_closed() && json_rpc(*value)? == "input");
+                return Ok(Output::Rpc(
+                    rpc(&json!("leased")).with_lease(Lease::for_context(&context)?)?,
+                ));
+            }
+            if method == "stream-status" {
+                return Ok(Output::Rpc(rpc(&storage
+                    .get_json("stream")?
+                    .unwrap_or(Value::Null))));
+            }
+            match method.as_str() {
+                "alarm-arm" => {
+                    let due = json_rpc(args)?.as_i64().context("alarm deadline")?;
+                    storage.set_alarm(due)?;
+                    ensure!(storage.get_alarm()? == Some(due));
+                    let rollback = storage.tx::<()>(|tx| {
+                        tx.set_alarm(due + 100_000)?;
+                        bail!("roll back replacement")
+                    });
+                    ensure!(rollback.is_err());
+                    ensure!(storage.get_alarm()? == Some(due));
+                    return Ok(Output::Rpc(rpc(&json!(due))));
+                }
+                "alarm-status" => {
+                    return Ok(Output::Rpc(rpc(&json!({
+                        "due": storage.get_alarm()?, "count": storage.get_json("alarm-count")?,
+                        "prop": storage.get_json("alarm-prop")?,
+                    }))))
+                }
+                "checkpoint-fail" => {
+                    storage.put_json("checkpoint-marker", &json!("proven"))?;
+                    storage.sync().await?;
+                    storage.put_json("checkpoint-marker", &json!("discarded"))?;
+                    bail!("roll back only the unproven child tail");
+                }
+                "checkpoint-status" => {
+                    return Ok(Output::Rpc(rpc(&storage
+                        .get_json("checkpoint-marker")?
+                        .unwrap_or(Value::Null))))
+                }
+                "checkpoint-dirty" => {
+                    storage.put_json("checkpoint-marker", &json!("private"))?;
+                    ensure!(storage.sync().await.is_err());
+                    bail!("roll back private child with dirty parent");
+                }
+                _ => (),
+            }
             if method == "increment" {
                 storage.sql(
                     "INSERT INTO counter VALUES(1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1",
@@ -144,15 +243,123 @@ impl Cell for FacetCell {
     }
 }
 
+async fn facet_session(context: &Context) -> Result<Value> {
+    let child = facet_handle(context)?;
+    let input = Lease::new();
+    let output = child
+        .rpc(
+            context,
+            "lease",
+            rpc(&json!("input")).with_lease(input.clone())?,
+        )
+        .await?;
+    let RpcData::Leased { value, lease } = output else {
+        bail!("expected leased RPC output")
+    };
+    ensure!(json_rpc(*value)? == "leased" && !lease.is_closed() && !input.is_closed());
+    context
+        .facets()?
+        .abort(context, "counter", StructuredValue::undefined())
+        .await?;
+    ensure!(lease.is_closed() && input.is_closed());
+    let child = facet_handle(context)?;
+    for route in ["/success", "/failure"] {
+        let pipe = FixedLengthStream::new(7.0)?;
+        let writer = pipe.writable.get_writer()?;
+        let producer = context.clone();
+        context.wait_until_byte_stream(&pipe.readable, async move {
+            producer
+                .write_stream_chunk(&writer, b"request".to_vec())
+                .await?;
+            producer.finish_stream(&writer).await
+        })?;
+        let request = Request::with_byte_stream(
+            context,
+            &format!("https://facet.invalid{route}"),
+            "POST",
+            &Headers::new(),
+            &pipe.readable,
+        )?;
+        let response = child.fetch(context, request).await;
+        if route == "/success" {
+            ensure!(response?.body == b"reply");
+        } else {
+            ensure!(response.is_err(), "failed child stream committed");
+        }
+    }
+    let child = facet_handle(context)?;
+    let status = json_rpc(
+        child
+            .rpc(context, "stream-status", rpc(&Value::Null))
+            .await?,
+    )?;
+    ensure!(
+        status == "complete",
+        "failed stream changed durable child: {status}"
+    );
+    Ok(json!(true))
+}
+
 fn facet_handle(context: &Context) -> Result<cellar::sdk::facets::Facet> {
-    context.facets()?.get(context, "counter", |context| {
+    facet_handle_named(context, "counter", false)
+}
+
+fn facet_handle_named(
+    context: &Context,
+    name: &str,
+    alarm: bool,
+) -> Result<cellar::sdk::facets::Facet> {
+    context.facets()?.get(context, name, move |context| {
         Box::pin(async move {
+            let mut class = context.exported_cell_class(FACET)?;
+            if alarm {
+                class = class.with_props(&StructuredValue::from_json(
+                    json!({"alarm_fixture": "from-factory"}),
+                )?)?;
+            }
             Ok(Startup {
-                class: context.exported_cell_class(FACET)?,
+                class,
                 id: Some(StructuredValue::from_json(json!("case12"))?),
             })
         })
     })
+}
+
+async fn facet_lifecycle(context: &Context, operation: &str, input: &Value) -> Result<Value> {
+    let child = facet_handle_named(context, "lifecycle", true)?;
+    let storage = context.storage()?;
+    match operation {
+        "checkpoint-fail" | "checkpoint-dirty" => {
+            if operation == "checkpoint-dirty" {
+                storage.put_json("facet-parent-marker", &json!("private"))?;
+            }
+            let error = child
+                .rpc(context, operation, rpc(&Value::Null))
+                .await
+                .err()
+                .context("expected child to fail")?;
+            ensure!(
+                error
+                    .to_string()
+                    .contains(if operation == "checkpoint-fail" {
+                        "roll back only the unproven child tail"
+                    } else {
+                        "roll back private child with dirty parent"
+                    }),
+                "unexpected child failure: {error:#}"
+            );
+            bail!("roll back enclosing parent");
+        }
+        "checkpoint-status" => Ok(json!({
+            "child": json_rpc(child.rpc(context, operation, rpc(&Value::Null)).await?)?,
+            "parent": storage.get_json("facet-parent-marker")?,
+        })),
+        "alarm-delete" => {
+            context.facets()?.delete(context, "lifecycle").await?;
+            Ok(json!(true))
+        }
+        _ => json_rpc(child.rpc(context, operation, rpc(&input["due"])).await?),
+    }
 }
 
 async fn facet(context: &Context, operation: &str) -> Result<Value> {
@@ -346,6 +553,11 @@ pub async fn invoke(
             Some("loader") => loader(context).await?,
             Some("socket") => socket(context, peer, &input).await?,
             Some(operation @ ("facet-write" | "facet-read")) => facet(context, operation).await?,
+            Some("facet-session") => facet_session(context).await?,
+            Some(
+                operation @ ("alarm-arm" | "alarm-status" | "alarm-delete" | "checkpoint-fail"
+                | "checkpoint-dirty" | "checkpoint-status"),
+            ) => facet_lifecycle(context, operation, &input).await?,
             _ => bail!("unknown auxiliary operation"),
         }
     };

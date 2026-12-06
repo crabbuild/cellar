@@ -168,6 +168,16 @@ impl Context {
             readable: readable.clone(),
             finished: false,
         };
+        if let Some(authority) = self
+            .raft_storage
+            .as_ref()
+            .filter(|authority| authority.facet)
+        {
+            return crate::storage::raft_facet_turn::schedule_stream(
+                authority,
+                Box::pin(async move { guard.finish(future.await) }),
+            );
+        }
         if self.raft_storage.is_some() {
             return super::concurrency_shared::schedule_joined(
                 self,

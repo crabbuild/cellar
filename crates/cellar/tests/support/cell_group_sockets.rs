@@ -61,10 +61,7 @@ async fn serve(listener: tokio::net::TcpListener, peer: Arc<Peer>) -> Result<()>
         let connection_task = cellar::asyncrt::spawn(async move {
             let mut buffer = [0; 1024];
             loop {
-                let count = match stream.read(&mut buffer).await {
-                    Ok(count) => count,
-                    Err(_) => 0,
-                };
+                let count = stream.read(&mut buffer).await.unwrap_or_default();
                 if count == 0 {
                     peer.closed.lock().unwrap().push(connection);
                     peer.changed.notify_waiters();

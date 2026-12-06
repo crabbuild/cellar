@@ -34,6 +34,7 @@ pub const PLAN_ENV: &str = "CELLAR_PRIMITIVE_PLAN";
 pub const REPORT_ENV: &str = "CELLAR_PRIMITIVE_REPORT";
 /// Private directory of the execution's credentials, outside the report root.
 pub const SECRETS_ENV: &str = "CELLAR_PRIMITIVE_SECRETS";
+
 /// Prefix of the provenance line the independent verifier reads.
 pub const MARKER: &str = "cellar_primitive_evidence";
 
@@ -41,6 +42,13 @@ const OBSERVATIONS: &str = "observations.json";
 const LEDGER: &str = "ledger.json";
 const ROLES: [&str; 4] = ["application", "cli", "test", "voter"];
 const PROOFS: [&str; 6] = ["none", "quorum", "s3", "fleet", "bucket", "provider"];
+
+/// Read the private token written by the runner outside Cellar node storage.
+pub(super) fn read_runner_token() -> Result<String> {
+    let secrets = std::env::var_os(SECRETS_ENV).context("missing primitive secrets directory")?;
+    std::fs::read_to_string(Path::new(&secrets).join("token"))
+        .context("read primitive runner token")
+}
 
 /// Where the voters ran. Only constrained Docker voters are evidence; the
 /// development platform checks a driver's flow and artifact shape.

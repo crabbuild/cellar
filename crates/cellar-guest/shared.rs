@@ -61,6 +61,8 @@ pub struct Events {
     pub websocket_close: bool,
     /// The class provides typed RPC methods from the adapter's catalog.
     pub rpc: bool,
+    /// The host admits ingress-owned server-sent event sessions.
+    pub sse: bool,
 }
 
 impl Events {
@@ -133,6 +135,11 @@ pub fn validate(class: &Class<'_>) -> Result<()> {
         "shared cell {} declares WebSocket events but no websocket_close handler",
         class.name
     );
+    ensure!(
+        !events.sse || (events.fetch && events.websocket_close),
+        "shared cell {} needs fetch and websocket_close for SSE",
+        class.name
+    );
     Ok(())
 }
 
@@ -165,6 +172,9 @@ pub fn definition(class: &Class<'_>, backend: Backend) -> Result<RaftClass> {
     if events.websockets() {
         definition = definition.cell_websockets()?;
     }
+    if events.sse {
+        definition = definition.cell_sse()?;
+    }
     if let Some(policy) = class.filesystem {
         definition = definition.filesystem(policy)?;
     }
@@ -181,10 +191,23 @@ pub fn registry<'a>(
     handler: impl Fn(Context, Invocation) -> HandlerFuture<Output> + Send + Sync + 'static,
     factory: Factory,
 ) -> Result<Registry> {
+    registry_with_bindings(backend, classes, rpc, handler, factory, &Default::default())
+}
+
+#[doc(hidden)]
+pub fn registry_with_bindings<'a>(
+    backend: Backend,
+    classes: impl IntoIterator<Item = Class<'a>>,
+    rpc: &[RpcRegistration],
+    handler: impl Fn(Context, Invocation) -> HandlerFuture<Output> + Send + Sync + 'static,
+    factory: Factory,
+    bindings: &crate::containers::Bindings,
+) -> Result<Registry> {
     let mut registry = Registry::new(handler);
     for class in classes {
         let factory = factory.clone();
-        registry = registry.raft_cell(definition(&class, backend)?, move |context, identity| {
+        let definition = bindings.declare_shared(definition(&class, backend)?)?;
+        registry = registry.raft_cell(definition, move |context, identity| {
             factory(context, identity)
         })?;
     }
@@ -199,6 +222,10 @@ pub fn registry<'a>(
         };
     }
     Ok(registry)
+}
+
+pub fn refuses_with_bindings(operation: &str, bindings: &crate::containers::Bindings) -> bool {
+    refuses(operation) && !(operation.starts_with("container.") && bindings.has_shared_binding())
 }
 
 /// Whether a shared cell must refuse a guest operation before any effect.

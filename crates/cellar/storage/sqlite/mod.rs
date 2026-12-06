@@ -1670,6 +1670,9 @@ type SqlExec = (Vec<String>, Vec<Vec<serde_json::Value>>, u64);
 /// parameter-free input as a batch. Queries and parameterized statements still
 /// use a prepared statement so their cursor rows are returned.
 pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result<SqlExec, String> {
+    if scope == RAFT_FACET_STORAGE_SCOPE {
+        raft_facet_turn::writable().map_err(|error| error.to_string())?;
+    }
     check_sql_rename(query)?;
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
@@ -3801,6 +3804,9 @@ fn with_application_storage_write<T>(
     scope: &str,
     write: impl FnOnce(&mut Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    if scope == RAFT_FACET_STORAGE_SCOPE {
+        raft_facet_turn::writable()?;
+    }
     require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
     with_mut(scope, |connection| {
         let started_in_transaction = !connection.is_autocommit();
@@ -4930,6 +4936,14 @@ pub(crate) fn raft_visible_alarm() -> anyhow::Result<Option<i64>> {
         as_framework_sql(|| {
             crate::application::consensus::native_work::visible_alarm(connection, active)
         })
+    })
+    .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
+}
+
+/// Read the cron schedule from the same immutable image as its history.
+pub(crate) fn raft_cron_alarm_time() -> anyhow::Result<Option<i64>> {
+    with(RAFT_STORAGE_SCOPE, |connection| {
+        as_framework_sql(|| crate::application::consensus::native_work::cron_alarm_time(connection))
     })
     .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
 }

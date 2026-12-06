@@ -815,6 +815,9 @@ impl Storage {
     /// Wait for the current cell's write durability. In an ordinary Raft RPC,
     /// this owns a checkpoint after preceding root transactions and follows the
     /// invocation's quorum/S3 minimum. Call it outside transaction callbacks.
+    /// On a shared facet, a checkpoint publishes only that existing child
+    /// generation. The parent SQLite transaction must have no pending writes.
+    /// The enclosing invocation can still roll back work after the checkpoint.
     pub fn sync(&self) -> HandlerFuture<()> {
         if matches!(&self.0, Owner::RaftCommand(_)) {
             return self.raft_sync();
@@ -857,10 +860,15 @@ impl Storage {
     }
 
     pub fn get_alarm(&self) -> Result<Option<i64>> {
-        anyhow::ensure!(
-            !self.is_raft_facet(),
-            consensus::CommandFailure::UnsupportedCapability
-        );
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.data_scope()?;
+                return Ok(
+                    crate::storage::raft_facet_turn::alarm_diagnostics(authority, true)?
+                        .map(|alarm| alarm.due_ms),
+                );
+            }
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_visible_alarm();
@@ -871,10 +879,9 @@ impl Storage {
     /// Framework scheduling distinguishes a claimed alarm from exhaustion;
     /// public get_alarm deliberately hides the currently executing generation.
     pub(crate) fn alarm_installed(&self) -> Result<bool> {
-        anyhow::ensure!(
-            !self.is_raft_facet(),
-            consensus::CommandFailure::UnsupportedCapability
-        );
+        if self.is_raft_facet() {
+            return Ok(self.alarm_diagnostics()?.is_some());
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_installed();
@@ -888,15 +895,25 @@ impl Storage {
             .is_empty())
     }
 
+    pub(super) fn cron_alarm_time(&self) -> Result<Option<i64>> {
+        if self.is_raft() {
+            self.data_scope()?;
+            return crate::storage::raft_cron_alarm_time();
+        }
+        self.get_alarm()
+    }
+
     /// Unstable scheduling diagnostics for the installed alarm, including one
     /// whose handler is running. Applications schedule through `get_alarm`;
     /// these counters explain late firings and carry no compatibility promise.
     #[doc(hidden)]
     pub fn alarm_diagnostics(&self) -> Result<Option<AlarmDiagnostics>> {
-        anyhow::ensure!(
-            !self.is_raft_facet(),
-            consensus::CommandFailure::UnsupportedCapability
-        );
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.data_scope()?;
+                return crate::storage::raft_facet_turn::alarm_diagnostics(authority, false);
+            }
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_counters();
@@ -905,6 +922,12 @@ impl Storage {
     }
 
     pub fn set_alarm(&self, at_ms: i64) -> Result<()> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.write_scope()?;
+                return crate::storage::raft_facet_turn::set_alarm(authority, Some(at_ms));
+            }
+        }
         if self.is_raft() {
             return self.arm_raft_work("alarm", at_ms);
         }
@@ -912,6 +935,12 @@ impl Storage {
     }
 
     pub fn delete_alarm(&self) -> Result<()> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.write_scope()?;
+                return crate::storage::raft_facet_turn::set_alarm(authority, None);
+            }
+        }
         if self.is_raft() {
             return self.cancel_raft_work("alarm");
         }

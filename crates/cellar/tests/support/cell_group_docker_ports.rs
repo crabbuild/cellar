@@ -6,7 +6,6 @@
 //! both image modes and both minima. The scaffold has busybox but no HTTP
 //! server, so `nc -lk -e` serves a script that records every request.
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::application::{
     http::{Headers, OutboundRequest},
     sockets::{Socket, SocketOptions},
@@ -18,7 +17,7 @@ const CLOSED: u16 = 8099;
 
 /// Each request appends to a file named after its target, then answers:
 /// `/dir` with a redirect, anything else with `hello`.
-const SERVE: &str = r#"set -e
+pub(super) const SERVE: &str = r#"set -e
 mkdir -p /workspace/bin
 cat > /workspace/bin/http <<'EOF'
 set -e
@@ -68,13 +67,13 @@ setsid nc -lk -p 8080 -e /bin/sh /workspace/bin/http </dev/null >/dev/null 2>&1 
 
 const PORTS: Suite = Suite {
     script: "container-ports",
-    cell: port_cell,
+    cell: Some(port_cell),
     exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
 };
 
 const PORT_ARCHIVE: Suite = Suite {
     script: "container-port-archive",
-    cell: port_cell,
+    cell: Some(port_cell),
     exercise: |cluster, profile, _| Box::pin(exercise_archive(cluster, profile)),
 };
 
@@ -1013,7 +1012,7 @@ pub(crate) async fn qualify_remote() -> Result<()> {
             },
         )?);
         let minimum = Durability::Quorum;
-        let mut cluster = start(false, minimum, adapter, &PORTS, true).await?;
+        let mut cluster = start(false, minimum, adapter, None, &PORTS, true).await?;
         let domain = cluster.fixtures[0].domain.clone();
         let result = domain
             .run(async {

@@ -83,6 +83,9 @@ fn erase(connection: &Connection, scope: &str, delete_alarm: bool) -> anyhow::Re
             if delete_alarm && tables.iter().any(|table| table == "__sys_cell_alarm") {
                 connection.execute("DELETE FROM __sys_cell_alarm WHERE scope=?1", [scope])?;
             }
+            if delete_alarm && scope == RAFT_FACET_STORAGE_SCOPE {
+                raft_facets::stage_alarm(connection, None)?;
+            }
             if delete_alarm && tables.iter().any(|table| table == "__sys_raft_native_work") {
                 connection.execute(
                     "DELETE FROM __sys_raft_native_work WHERE reason='alarm'",

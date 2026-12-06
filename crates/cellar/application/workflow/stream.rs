@@ -582,13 +582,13 @@ mod tests {
                     assert_eq!(batch % chunk, 0);
                 }
                 observed.extend(std::iter::repeat_n(chunk, batch / chunk));
-                if batch % chunk != 0 {
+                if !batch.is_multiple_of(chunk) {
                     observed.push(batch % chunk);
                 }
                 remaining -= batch;
             }
             let mut expected = vec![chunk; length / chunk];
-            if length % chunk != 0 {
+            if !length.is_multiple_of(chunk) {
                 expected.push(length % chunk);
             }
             assert_eq!(observed, expected);

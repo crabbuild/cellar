@@ -855,6 +855,22 @@ impl RaftClass {
         Ok(self)
     }
 
+    /// Admit the canonical identity supplied by a host-configured provider.
+    #[doc(hidden)]
+    pub fn provider_binding_identity(
+        self,
+        identity: crate::application::containers::BackendIdentity,
+    ) -> Result<Self, RegistrationError> {
+        let digest = hex::decode(&identity.configuration_digest)
+            .map_err(|_| RegistrationError::Invalid("provider binding digest"))?
+            .try_into()
+            .map_err(|_| RegistrationError::Invalid("provider binding digest"))?;
+        if identity.configuration_digest != hex::encode(digest) {
+            return Err(RegistrationError::Invalid("provider binding digest"));
+        }
+        self.provider_binding(identity.binding, identity.provider, digest)
+    }
+
     /// Attach the ordinary Context.container API to a host-selected adapter.
     /// The adapter's identity and bounds participate in the namespace schema.
     /// Preparation and execution retain the original invocation's durability,

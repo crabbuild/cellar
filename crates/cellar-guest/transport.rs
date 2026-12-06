@@ -54,6 +54,7 @@ struct ResponseSlots {
 struct ResponseSlot {
     response: Option<HttpResponse>,
     cancelled: watch::Sender<()>,
+    sse: bool,
 }
 
 /// Holds response admission while a backend call is in flight.
@@ -71,10 +72,10 @@ impl ResponseReservation<'_> {
         limits: &Limits,
     ) -> Result<Value> {
         self.session.check(context)?;
-        self.retain(response, limits.max_body_bytes)
+        self.retain(response, limits.max_body_bytes, false)
     }
 
-    fn retain(mut self, mut response: HttpResponse, byte_limit: usize) -> Result<Value> {
+    fn retain(mut self, mut response: HttpResponse, byte_limit: usize, sse: bool) -> Result<Value> {
         values::headers(&response.headers)?;
         if let Some(source) = response.stream.take() {
             response.stream = Some(crate::chunk_stream::bounded(source, byte_limit)?);
@@ -92,13 +93,14 @@ impl ResponseReservation<'_> {
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .to_string();
-        let metadata = json!({"forward":id,"status":response.status,"headers":response.headers,"body":STANDARD.encode(&response.body),"stream":response.stream.is_some(),"websocket":response.websocket.is_some()});
+        let metadata = json!({"forward":id,"status":response.status,"headers":response.headers,"body":STANDARD.encode(&response.body),"stream":response.stream.is_some(),"websocket":!sse && response.websocket.is_some()});
         // Publish the live slot and retire the pending charge under the same lock.
         slots.live.insert(
             id,
             ResponseSlot {
                 response: Some(response),
                 cancelled: watch::channel(()).0,
+                sse,
             },
         );
         slots.pending -= 1;
@@ -309,6 +311,7 @@ impl Session {
             .live
             .get_mut(id)
             .context("unknown response capability")?;
+        ensure!(!slot.sse, Validation);
         let mut response = slot
             .response
             .take()
@@ -326,10 +329,18 @@ impl Session {
         ))
     }
 
-    fn take_response(&self, id: &str) -> Result<HttpResponse> {
-        let slot = self.responses.lock().unwrap().live.remove(id);
-        slot.and_then(|slot| slot.response)
-            .context("unknown response capability")
+    fn take_response(&self, id: &str, forward: bool) -> Result<(HttpResponse, bool)> {
+        let mut responses = self.responses.lock().unwrap();
+        let slot = responses
+            .live
+            .get(id)
+            .context("unknown response capability")?;
+        ensure!(forward || !slot.sse, Validation);
+        let slot = responses.live.remove(id).unwrap();
+        Ok((
+            slot.response.context("response read already pending")?,
+            slot.sse,
+        ))
     }
 
     /// Publish a completed response while the original driver drains background
@@ -370,8 +381,9 @@ impl Session {
             if let Some(headers) = &headers {
                 values::headers(headers)?;
             }
-            let mut response = self.take_response(id)?;
+            let (mut response, sse) = self.take_response(id, true)?;
             if let Some(headers) = headers {
+                ensure!(!sse || headers == response.headers, Validation);
                 response.headers = headers;
             }
             return Ok(Some(Output::Http(response)));
@@ -490,11 +502,30 @@ impl Session {
             }
             "response.cancel" => {
                 let id = field(&value, "id")?;
-                let cancelled = self.responses.lock().unwrap().live.remove(id);
+                let cancelled = {
+                    let mut responses = self.responses.lock().unwrap();
+                    ensure!(
+                        !responses.live.get(id).is_some_and(|slot| slot.sse),
+                        Validation
+                    );
+                    responses.live.remove(id)
+                };
                 drop(cancelled);
                 Ok(Value::Null)
             }
             "response.upgrade" => {
+                if let Some(id) = value["forward"].as_str() {
+                    ensure!(
+                        !self
+                            .responses
+                            .lock()
+                            .unwrap()
+                            .live
+                            .get(id)
+                            .is_some_and(|slot| slot.sse),
+                        Validation
+                    );
+                }
                 let Output::Http(response) =
                     self.output(context, &value)?.context("upgrade required")?
                 else {
@@ -573,7 +604,7 @@ impl Session {
                     Validation
                 );
                 let response_id = field(&value, "response")?;
-                let mut response = self.take_response(response_id)?;
+                let (mut response, _) = self.take_response(response_id, false)?;
                 let socket = context.accept_websocket(&mut response).await?;
                 let id = socket.id();
                 self.sockets.lock().unwrap().insert(id, socket);
@@ -604,17 +635,46 @@ impl Session {
                 self.sockets.lock().unwrap().insert(id, socket);
                 Ok(json!({"id":id.to_string()}))
             }
-            "websocket.list" => {
+            "sse.open" => {
+                ensure!(self.pipe.is_some() && !self.streaming(), Validation);
+                let tags = serde_json::from_value(value["tags"].clone()).context(Validation)?;
+                let reservation = self.reserve_response(context, limits)?;
+                let (session, response) = context.open_sse(tags)?;
+                let response = reservation.retain(response, limits.max_body_bytes, true)?;
+                Ok(json!({"id": session.id().to_string(), "response": response}))
+            }
+            "sse.send" | "sse.close" => {
+                let id = field(&value, "id")?.parse().context(Validation)?;
+                let session = context.sse_session(id)?;
+                if name == "sse.send" {
+                    let data = field(&value, "data")?;
+                    ensure!(data.len() <= limits.max_body_bytes, Validation);
+                    session.send(context, data)?;
+                } else {
+                    session.close(context)?;
+                }
+                Ok(Value::Null)
+            }
+            "websocket.list" | "sse.list" => {
                 let tag = value
                     .get("tag")
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_str().context("invalid tag"))
                     .transpose()?;
-                Ok(json!(context
-                    .websockets(tag)?
-                    .iter()
-                    .map(|s| s.id().to_string())
-                    .collect::<Vec<_>>()))
+                let ids = if name == "sse.list" {
+                    context
+                        .sse_sessions(tag)?
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect::<Vec<_>>()
+                } else {
+                    context
+                        .websockets(tag)?
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect::<Vec<_>>()
+                };
+                Ok(json!(ids))
             }
             "websocket.auto_response.get" => Ok(json!(context.websocket_auto_response()?)),
             "websocket.auto_response" => {
@@ -773,7 +833,9 @@ mod tests {
 
     fn response_session() -> Result<(Session, String)> {
         let session = Session::default();
-        let metadata = session.reserve_response_slot(1)?.retain(response(), 3)?;
+        let metadata = session
+            .reserve_response_slot(1)?
+            .retain(response(), 3, false)?;
         Ok((session, field(&metadata, "forward")?.into()))
     }
 
@@ -785,12 +847,12 @@ mod tests {
         drop(first);
 
         let oversized = session.reserve_response_slot(1)?;
-        assert!(oversized.retain(response(), 2).is_err());
+        assert!(oversized.retain(response(), 2, false).is_err());
 
         let accepted = session.reserve_response_slot(1)?;
-        let metadata = accepted.retain(response(), 3)?;
+        let metadata = accepted.retain(response(), 3, false)?;
         assert!(session.reserve_response_slot(1).is_err());
-        let forwarded = session.take_response(field(&metadata, "forward")?)?;
+        let (forwarded, _) = session.take_response(field(&metadata, "forward")?, true)?;
         assert_eq!(forwarded.body, [1, 2, 3]);
         assert!(session.reserve_response_slot(1).is_ok());
         Ok(())
@@ -807,7 +869,7 @@ mod tests {
         drop(slot);
         assert!(cancelled.changed().await.is_err());
         assert!(reading.restore().is_err());
-        assert!(session.take_response(&id).is_err());
+        assert!(session.take_response(&id, true).is_err());
         assert!(session.responses.lock().unwrap().live.is_empty());
         Ok(())
     }

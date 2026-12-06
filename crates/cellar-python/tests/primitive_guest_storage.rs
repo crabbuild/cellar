@@ -14,6 +14,8 @@ mod alarm;
 mod named_fetch;
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
+#[path = "../../cellar/tests/support/cell_group_primitive_relay.rs"]
+mod relay;
 #[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
 #[allow(dead_code)]
 mod rustfs;

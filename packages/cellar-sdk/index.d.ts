@@ -353,6 +353,15 @@ export interface Context {
   /** List accepted cell sockets, optionally filtered by tag. */
   websockets(tag?: string | null): Promise<WebSocket[]>;
 
+  /** Open an ingress-owned SSE session. Return its response from the opening Fetch. */
+  openSse(tags?: string[]): Promise<{ session: SseSession; response: SseResponse }>;
+
+  /** Reacquire a session by ID in the current invocation. */
+  sseSession(id: string): SseSession;
+
+  /** List this cell's live SSE sessions, optionally filtered by tag. */
+  sseSessions(tag?: string | null): Promise<SseSession[]>;
+
   /** Read the cell's automatic text request/response pair, or null. */
   getWebSocketAutoResponse(): Promise<[string, string] | null>;
 
@@ -569,9 +578,19 @@ export interface LiveResponse {
   cancel(): Promise<null>;
 }
 
+export interface SseSession {
+  readonly id: string;
+  send(data: string): Promise<null>;
+  close(): Promise<null>;
+}
+
+export interface SseResponse {
+  readonly forward: string;
+}
+
 /** Supported buffered, streaming, upgrade, and forwarded fetch results. */
 export type FetchOutput =
-  ResponseData | StreamingResponseData | WebSocketResponseData | LiveResponse;
+  ResponseData | StreamingResponseData | WebSocketResponseData | LiveResponse | SseResponse;
 
 /** Native cell callback identifying a newly opened socket. */
 export interface WebSocketOpen {

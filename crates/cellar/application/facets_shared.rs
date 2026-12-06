@@ -5,11 +5,12 @@
 use super::*;
 use crate::application::{
     consensus::CommandFailure,
+    rpc::{Lease, LeaseRevocation},
     storage::{RaftStorageAuthority, Resources},
 };
 use crate::storage::raft_facet_turn as sql;
+use crate::storage::raft_facets::FactoryStartup;
 use anyhow::ensure;
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, future::poll_fn, sync::atomic::AtomicBool, task::Waker};
 
 pub(crate) type FactoryMap = BTreeMap<String, ([u8; 32], Factory)>;
@@ -43,10 +44,12 @@ struct Entry {
     state: Mutex<EntryState>,
     busy: AtomicBool,
     wake: Mutex<Option<Waker>>,
+    leases: Mutex<Vec<LeaseRevocation>>,
 }
 
 enum EntryState {
     Unopened(Option<Callback>),
+    Recover,
     Started(Arc<Opened>),
     Aborted(Arc<StructuredValue>),
 }
@@ -55,6 +58,7 @@ struct Opened {
     generation: u64,
     class: String,
     identity: FacetContext,
+    scope: String,
     cell: Arc<dyn Cell>,
 }
 
@@ -82,6 +86,20 @@ impl Entry {
         Ok(())
     }
 
+    fn retain_lease(&self, lease: &Lease) -> Result<()> {
+        sql::retain_lease(lease)?;
+        let mut leases = self.leases.lock().unwrap();
+        leases.retain(LeaseRevocation::is_live);
+        if !leases.iter().any(|held| held.owns(lease)) {
+            ensure!(
+                leases.len() < crate::storage::raft_facets::CHILDREN,
+                CommandFailure::Overloaded
+            );
+            leases.push(lease.control().revoke_on_drop());
+        }
+        Ok(())
+    }
+
     fn retire(&self, reason: Arc<StructuredValue>) {
         self.resources.retired.store(true, Ordering::Release);
         if let Some(loader) = self.resources.loader.get() {
@@ -91,6 +109,8 @@ impl Entry {
             &mut *self.state.lock().unwrap(),
             EntryState::Aborted(reason),
         );
+        let leases = std::mem::take(&mut *self.leases.lock().unwrap());
+        drop(leases);
         if let Some(wake) = self.wake.lock().unwrap().take() {
             wake.wake();
         }
@@ -226,6 +246,15 @@ impl Manager {
     ) -> Result<Handle> {
         let (_, root) = self.authority(context)?;
         let path = self.path(name)?;
+        self.entry(&root, path, EntryState::Unopened(Some(callback)))
+    }
+
+    fn entry(
+        &self,
+        root: &Arc<Resources>,
+        path: Vec<String>,
+        initial: EntryState,
+    ) -> Result<Handle> {
         let state = root.shared_facets.get_or_init(Arc::default);
         let mut entries = state.entries.lock().unwrap();
         if let Some(entry) = entries
@@ -260,11 +289,16 @@ impl Manager {
                 path: path.clone(),
             })
             .map_err(|_| CommandFailure::CorruptState)?;
+        resources.delete_all_deletes_alarm.store(
+            root.delete_all_deletes_alarm.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         let entry = Arc::new(Entry {
             resources,
-            state: Mutex::new(EntryState::Unopened(Some(callback))),
+            state: Mutex::new(initial),
             busy: AtomicBool::new(false),
             wake: Mutex::new(None),
+            leases: Mutex::new(Vec::new()),
         });
         entries.insert(path.clone(), entry.clone());
         Ok(Handle {
@@ -318,6 +352,22 @@ impl Manager {
     }
 }
 
+pub(crate) async fn deliver_alarm(
+    context: Context,
+    generation: u64,
+    scheduled_ms: i64,
+) -> Result<()> {
+    let manager = Manager::new(&context)?;
+    let (authority, root) = manager.authority(&context)?;
+    let path = sql::alarm_path(authority, generation)?;
+    let handle = manager.entry(&root, path, EntryState::Recover)?;
+    let output = handle
+        .invocation(&context, Invocation::Alarm { scheduled_ms }, false)
+        .await?;
+    ensure!(matches!(output, Output::Done), CommandFailure::CorruptState);
+    Ok(())
+}
+
 impl State {
     pub(crate) fn retire(&self) {
         let entries = std::mem::take(&mut *self.entries.lock().unwrap());
@@ -332,11 +382,18 @@ impl State {
 }
 
 impl Handle {
-    fn invocation(&self, context: &Context, invocation: Invocation) -> HandlerFuture<Output> {
+    fn invocation(
+        &self,
+        context: &Context,
+        invocation: Invocation,
+        charge: bool,
+    ) -> HandlerFuture<Output> {
         let prepared = (|| -> Result<()> {
             self.manager.authority(context)?;
             self.entry.check()?;
-            context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            if charge {
+                context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            }
             let authority = context
                 .raft_storage
                 .as_ref()
@@ -370,6 +427,13 @@ impl Handle {
             entry: self.entry.clone(),
             complete: false,
         };
+        if let Invocation::CellRpc {
+            args: RpcData::Leased { lease, .. },
+            ..
+        } = &invocation
+        {
+            self.entry.retain_lease(lease)?;
+        }
         let result = self.run_child(parent, invocation).await;
         savepoint.close(result.is_err())?;
         if result.is_ok() {
@@ -380,6 +444,7 @@ impl Handle {
 
     async fn run_child(&self, parent: Context, invocation: Invocation) -> Result<Output> {
         let fetch = matches!(&invocation, Invocation::Fetch(_));
+        let alarm = matches!(&invocation, Invocation::Alarm { .. });
         let (authority, root) = self.manager.authority(&parent)?;
         let names: Vec<_> = self.path.iter().map(String::as_str).collect();
         self.entry.check()?;
@@ -388,9 +453,11 @@ impl Handle {
             let mut state = self.entry.state.lock().unwrap();
             match &mut *state {
                 EntryState::Started(opened) => Ok(opened.clone()),
+                EntryState::Unopened(_) if alarm => Err(None),
                 EntryState::Unopened(callback) => {
-                    Err(callback.take().ok_or(CommandFailure::Unavailable)?)
+                    Err(Some(callback.take().ok_or(CommandFailure::Unavailable)?))
                 }
+                EntryState::Recover => Err(None),
                 EntryState::Aborted(reason) => {
                     return Err(AbortError {
                         reason: reason.clone(),
@@ -401,71 +468,54 @@ impl Handle {
         };
         let (opened, permit, new) = match active {
             Ok(opened) => {
-                ensure!(
-                    sql::generation(authority, &names)? == Some(opened.generation),
-                    CommandFailure::Unavailable
-                );
+                if sql::generation(authority, &names)? != Some(opened.generation) {
+                    return Err(CommandFailure::Unavailable.into());
+                }
                 let permit = sql::start(authority, &child_authority, &names, opened.generation)?;
                 (opened, permit, false)
             }
             Err(start) => {
-                let mut startup = start(parent.clone());
-                let startup = poll_fn(|cx| {
-                    self.entry.check()?;
-                    self.manager.authority(&parent)?;
-                    *self.entry.wake.lock().unwrap() = Some(cx.waker().clone());
-                    startup.as_mut().poll(cx)
-                })
-                .await?;
-                self.entry.check()?;
-                self.manager.authority(&parent)?;
                 let factories = root
                     .facet_factories
                     .get()
                     .ok_or(CommandFailure::UnsupportedCapability)?;
-                let class = startup.class;
-                ensure!(
-                    class
-                        .shared
-                        .as_ref()
-                        .is_some_and(|token| token.0.ptr_eq(&Arc::downgrade(factories))),
-                    CommandFailure::UnsupportedCapability
-                );
-                let (schema, factory) = factories
-                    .get(&class.name)
-                    .ok_or(CommandFailure::UnsupportedCapability)?;
-                let id = match startup.id {
-                    Some(id) => id,
-                    None => startup_id(&parent)?,
+                let (startup, generation) = if let Some(start) = start {
+                    let startup = self.startup(&parent, factories, start).await?;
+                    let (schema, _) = factories
+                        .get(&startup.class)
+                        .ok_or(CommandFailure::UnsupportedCapability)?;
+                    let generation =
+                        sql::enroll(authority, &names, &startup, &startup.digest(schema))?;
+                    (startup, generation)
+                } else {
+                    let generation =
+                        sql::generation(authority, &names)?.ok_or(CommandFailure::Unavailable)?;
+                    let (startup, digest) = sql::startup(authority, &names, generation)?;
+                    let (schema, _) = factories
+                        .get(&startup.class)
+                        .ok_or(CommandFailure::UnsupportedCapability)?;
+                    ensure!(
+                        startup.digest(schema) == digest,
+                        CommandFailure::CorruptState
+                    );
+                    (startup, generation)
                 };
-                crate::native_worker::facet_identity_name(&id)?;
-                let id_bytes = encode(&id)?;
-                ensure!(
-                    id_bytes.len() <= class.props_limit,
-                    CommandFailure::Overloaded
-                );
-                let props = cellar_native::clone::decode(&class.props)?;
-                let mut hash = Sha256::new();
-                hash.update(b"shared-facet-factory-1");
-                hash.update((class.name.len() as u16).to_be_bytes());
-                hash.update(class.name.as_bytes());
-                hash.update(schema);
-                hash.update((id_bytes.len() as u64).to_be_bytes());
-                hash.update(&id_bytes);
-                hash.update(&*class.props);
-                let generation = sql::enroll(authority, &names, &hash.finalize().into())?;
+                let (_, factory) = factories
+                    .get(&startup.class)
+                    .ok_or(CommandFailure::UnsupportedCapability)?;
+                let scope = self.scope(&parent, authority, &names, generation)?;
                 let permit = sql::start(authority, &child_authority, &names, generation)?;
                 let facet = FacetContext {
-                    id,
-                    props,
+                    id: cellar_native::clone::decode(&startup.identity)?,
+                    props: cellar_native::clone::decode(&startup.props)?,
                     depth: self.path.len(),
                 };
                 let constructor = self.context(
                     &parent,
                     child_authority.activation(),
-                    &class.name,
+                    &startup.class,
                     &facet,
-                    generation,
+                    &scope,
                 )?;
                 let identity = constructor
                     .identity
@@ -474,8 +524,9 @@ impl Handle {
                 let cell = sql::construct(&permit, || factory(constructor, &identity))?;
                 let opened = Arc::new(Opened {
                     generation,
-                    class: class.name,
+                    class: startup.class,
                     identity: facet,
+                    scope,
                     cell,
                 });
                 (opened, permit, true)
@@ -486,31 +537,57 @@ impl Handle {
             child_authority,
             &opened.class,
             &opened.identity,
-            opened.generation,
+            &opened.scope,
         )?;
         let mut input = Some((context, invocation));
-        let mut future = None;
+        let mut future: Option<HandlerFuture<Output>> = None;
+        let mut output = None;
+        let limit = sql::result_limit(authority)?;
         let result = poll_fn(|cx| {
             self.entry.check()?;
             self.manager.authority(&parent)?;
             *self.entry.wake.lock().unwrap() = Some(cx.waker().clone());
             sql::poll(&permit, || {
                 if let Some((context, invocation)) = input.take() {
-                    future = Some(opened.cell.clone().invoke(context, invocation));
+                    let cell = opened.cell.clone();
+                    future = Some(
+                        async move {
+                            match cell.invoke(context, invocation).await? {
+                                Output::Http(response) if fetch && response.stream.is_some() => {
+                                    super::super::http::buffer(response, Some(limit))
+                                        .await
+                                        .map(Output::Http)
+                                }
+                                output => Ok(output),
+                            }
+                        }
+                        .boxed(),
+                    );
                 }
-                future
-                    .as_mut()
-                    .ok_or(CommandFailure::CorruptState)?
-                    .as_mut()
-                    .poll(cx)
+                // A nested facet can request a checkpoint during this poll.
+                // Let its owning SQL turn service that request even when this
+                // facet has already raised a stream producer or returned.
+                if output.is_none() {
+                    let callback = future.as_mut().ok_or(CommandFailure::CorruptState)?;
+                    if let std::task::Poll::Ready(value) = callback.as_mut().poll(cx) {
+                        output = Some(value?);
+                        future = None;
+                    }
+                }
+                if sql::checkpoint_pending()? || sql::poll_streams(cx)? {
+                    return std::task::Poll::Pending;
+                }
+                match output.take() {
+                    Some(output) => std::task::Poll::Ready(Ok(output)),
+                    None => std::task::Poll::Pending,
+                }
             })
         })
         .await;
         let output = result?;
         let size = match &output {
-            Output::Rpc(data @ (RpcData::Json(_) | RpcData::Structured(_))) if !fetch => {
-                data.payload_bytes()
-            }
+            Output::Done if alarm => 0,
+            Output::Rpc(data) if !fetch && !alarm => rpc_bytes(data)?,
             Output::Http(response)
                 if fetch && response.websocket.is_none() && response.stream.is_none() =>
             {
@@ -518,15 +595,78 @@ impl Handle {
             }
             _ => return Err(CommandFailure::UnsupportedCapability.into()),
         };
-        ensure!(
-            size <= sql::result_limit(authority)?,
-            CommandFailure::Overloaded
-        );
+        ensure!(size <= limit, CommandFailure::Overloaded);
+        if let Output::Rpc(RpcData::Leased { lease, .. }) = &output {
+            self.entry.retain_lease(lease)?;
+        }
         sql::finish(&permit)?;
         if new {
             *self.entry.state.lock().unwrap() = EntryState::Started(opened);
         }
         Ok(output)
+    }
+
+    async fn startup(
+        &self,
+        parent: &Context,
+        factories: &Arc<FactoryMap>,
+        start: Callback,
+    ) -> Result<FactoryStartup> {
+        let mut startup = start(parent.clone());
+        let startup = poll_fn(|cx| {
+            self.entry.check()?;
+            self.manager.authority(parent)?;
+            *self.entry.wake.lock().unwrap() = Some(cx.waker().clone());
+            startup.as_mut().poll(cx)
+        })
+        .await?;
+        self.entry.check()?;
+        self.manager.authority(parent)?;
+        let class = startup.class;
+        ensure!(
+            class
+                .shared
+                .as_ref()
+                .is_some_and(|token| token.0.ptr_eq(&Arc::downgrade(factories))),
+            CommandFailure::UnsupportedCapability
+        );
+        let id = match startup.id {
+            Some(id) => id,
+            None => startup_id(parent)?,
+        };
+        crate::native_worker::facet_identity_name(&id)?;
+        let identity = encode(&id)?;
+        ensure!(
+            identity.len() <= class.props_limit,
+            CommandFailure::Overloaded
+        );
+        Ok(FactoryStartup {
+            class: class.name,
+            identity,
+            props: (*class.props).clone(),
+        })
+    }
+
+    fn scope(
+        &self,
+        parent: &Context,
+        authority: &RaftStorageAuthority,
+        names: &[&str],
+        generation: u64,
+    ) -> Result<String> {
+        use std::fmt::Write;
+        let mut scope = parent
+            .identity()
+            .ok_or(CommandFailure::Unavailable)?
+            .scope
+            .clone();
+        for length in self.manager.0.depth() + 1..names.len() {
+            let ancestor = sql::generation(authority, &names[..length])?
+                .ok_or(CommandFailure::CorruptState)?;
+            write!(scope, ":facet:{ancestor}")?;
+        }
+        write!(scope, ":facet:{generation}")?;
+        Ok(scope)
     }
 
     fn context(
@@ -535,14 +675,14 @@ impl Handle {
         authority: RaftStorageAuthority,
         class: &str,
         facet: &FacetContext,
-        generation: u64,
+        scope: &str,
     ) -> Result<Context> {
         let identity = parent.identity().ok_or(CommandFailure::Unavailable)?;
         let mut context = parent.clone();
         context.raft_storage = Some(authority);
         context.identity = Some(CellIdentity {
             class: class.into(),
-            scope: format!("{}:facet:{generation}", identity.scope),
+            scope: scope.into(),
             name: crate::native_worker::facet_identity_name(&facet.id)?,
             epoch: identity.epoch,
         });
@@ -570,7 +710,7 @@ impl Handle {
         method: String,
         args: RpcData,
     ) -> HandlerFuture<RpcData> {
-        let call = self.invocation(context, Invocation::CellRpc { method, args });
+        let call = self.invocation(context, Invocation::CellRpc { method, args }, true);
         Box::pin(async move {
             match call.await? {
                 Output::Rpc(value) => Ok(value),
@@ -579,10 +719,44 @@ impl Handle {
         })
     }
 
-    pub(super) fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
-        let call = self.invocation(context, Invocation::Fetch(request));
+    pub(super) fn fetch(
+        &self,
+        context: &Context,
+        mut request: Request,
+    ) -> HandlerFuture<HttpResponse> {
+        let prepared = (|| -> Result<_> {
+            let (authority, _) = self.manager.authority(context)?;
+            self.entry.check()?;
+            ensure!(
+                request.entrypoint.is_none(),
+                CommandFailure::UnsupportedCapability
+            );
+            context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            sql::result_limit(authority)
+        })();
+        let context = context.clone();
+        let handle = self.clone();
         Box::pin(async move {
-            match call.await? {
+            let limit = prepared?;
+            if let Some(id) = request.body.stream_id() {
+                let (authority, _) = handle.manager.authority(&context)?;
+                handle.entry.check()?;
+                let overhead = header_bytes(
+                    request.method.len().saturating_add(request.url.len()),
+                    &request.headers,
+                );
+                let body_limit = limit
+                    .checked_sub(overhead)
+                    .ok_or(CommandFailure::Overloaded)?;
+                let remaining = sql::remaining_timeout(authority)?;
+                request.body =
+                    super::super::http::materialize_stream(&context, id, body_limit, remaining)
+                        .await?;
+            }
+            match handle
+                .invocation(&context, Invocation::Fetch(request), false)
+                .await?
+            {
                 Output::Http(response)
                     if response.websocket.is_none() && response.stream.is_none() =>
                 {
@@ -602,10 +776,8 @@ fn header_bytes(bytes: usize, headers: &[(String, String)]) -> usize {
 
 fn invocation_bytes(invocation: &Invocation) -> Result<usize> {
     match invocation {
-        Invocation::CellRpc {
-            method,
-            args: args @ (RpcData::Json(_) | RpcData::Structured(_)),
-        } => Ok(method.len().saturating_add(args.payload_bytes())),
+        Invocation::Alarm { .. } => Ok(0),
+        Invocation::CellRpc { method, args } => Ok(method.len().saturating_add(rpc_bytes(args)?)),
         Invocation::Fetch(request)
             if request.entrypoint.is_none() && request.body.stream_id().is_none() =>
         {
@@ -617,6 +789,18 @@ fn invocation_bytes(invocation: &Invocation) -> Result<usize> {
             Ok(header_bytes(bytes, &request.headers))
         }
         _ => Err(CommandFailure::UnsupportedCapability.into()),
+    }
+}
+
+fn rpc_bytes(data: &RpcData) -> Result<usize> {
+    let value = match data {
+        RpcData::Leased { value, .. } => value.as_ref(),
+        value => value,
+    };
+    match value {
+        RpcData::Json(value) => Ok(value.len()),
+        RpcData::Structured(value) => Ok(value.len()),
+        RpcData::Leased { .. } => Err(CommandFailure::UnsupportedCapability.into()),
     }
 }
 

@@ -354,7 +354,8 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | API | Guest operation | Shared-group behavior |
 | --- | --- | --- |
 | A buffered fetch handler | `cell_fetch` command | The response is part of the receipt. The result limit bounds its size, 64 KiB by default (`crates/cellar/durability/raft/execution/mod.rs:81`), rather than the bridge's 1 MiB `max_body_bytes`. A larger body fails with `Overloaded`. |
-| `streamResponse`; `StreamingResponse` | `response.start`, `response.write`, `response.finish` | The producer stays inside the shared invocation. The host drains the finite body into the command receipt within the result bound and original deadline. Public response bytes wait for the selected durability proof. Continuous SSE stays a follow-up. |
+| `streamResponse`; `StreamingResponse` | `response.start`, `response.write`, `response.finish` | The producer stays inside the shared invocation. The host drains the finite body into the command receipt within the result bound and original deadline. Public response bytes wait for the selected durability proof. |
+| `ctx.openSse(tags)`; `ctx.open_sse(tags)` | `sse.open`, `sse.list`, `sse.send`, `sse.close` | Enable `Source::shared_cell_sse` on a shared class with Fetch and `websocket_close`. Return the response from a GET that accepts `text/event-stream`. The native ingress owns the transport. Later invocations can reacquire a session ID or list by tag, then send or close after their own proof. |
 | `ctx.fetchStream(req)`; `fetch_stream` | `http.fetch_stream` | Outbound I/O after the invocation's source checkpoint ([shared execution facts](auxiliary-apis.md#shared-execution-facts)). Read the body inside the invocation; returning it is a streamed response. |
 | `ctx.cell(b, n).fetch(req)`; `fetchStream(req)`; Python `get_by_name(n).fetch(req)` and `fetch_stream(req)` | `cell.fetch`, `cell.fetch_stream` | Both forms use the shared binding identity and receive the proof-backed child response. The streamed reader consumes the finite response inside the parent invocation. |
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
@@ -397,7 +398,7 @@ with `UnsupportedCapability` before any effect:
 | API | Reason |
 | --- | --- |
 | The Workers profile: `workers.callback.*`, `workers.rpc*`, `workers.r2.*`, `workers.container.*` and result-session delegates | Built on `wait_until` and Fleet lifetimes. `workers.callback.begin` schedules the block or transaction before it calls `wait_until` (`crates/cellar-javascript/callbacks/mod.rs:189-193`), so on a shared context the joined work already exists when the call fails. The synchronous pump blocks its polling thread inside `transaction_sync` for up to `turn_timeout` (`crates/cellar-javascript/callbacks/synchronous.rs:142-158`); on a shared group, that thread is a shared SQL worker. |
-| `ctx.container`, `ctx.sandboxes` | The adapter-level provider has no shared-group design. The Registry refuses deployment containers in shared mode (`mod.rs:729-742`). |
+| `ctx.container`, `ctx.sandboxes` | Shared guest classes use explicitly registered named Docker slots through `ctx.containers`. The default Container and sandbox facades require their own shared owners. |
 | Untyped cell RPC and capability-bearing RPC values | Leased capabilities need their own session adapter (`class.rs:1221-1222`) |
 
 Variables, the clock and other stateless reads work unchanged.

@@ -56,6 +56,15 @@ pub(in crate::application) async fn materialize(
     let remaining = crate::storage::capture_raft_dispatch()?
         .ok_or(consensus::CommandFailure::UnsupportedCapability)?
         .remaining_timeout()?;
+    materialize_stream(context, id, limit, remaining).await
+}
+
+pub(in crate::application) async fn materialize_stream(
+    context: &Context,
+    id: u64,
+    limit: usize,
+    remaining: std::time::Duration,
+) -> Result<RequestBody> {
     let stream = context
         .io
         .transfer_body_stream(id)
