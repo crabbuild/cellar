@@ -505,15 +505,19 @@ impl CellGroupCellHandle {
             limits,
             routing,
             crate::application::consensus::QueryAdmission::Public,
+            false,
         )
     }
 
+    /// `source_proven` admits a leaf read issued by an admitted command for its
+    /// proven source in the controller's independent source-read lane.
     pub(crate) fn query_routed_admitted(
         &self,
         request: CellQueryRequest,
         limits: CellRoutingLimits,
         routing: CellQueryRouting,
         admission: crate::application::consensus::QueryAdmission,
+        source_proven: bool,
     ) -> Result<CellQueryCall, CellDispatchError> {
         self.host.check_open()?;
         let invocation = self.binding.dispatcher.query_routed_admitted(
@@ -523,6 +527,7 @@ impl CellGroupCellHandle {
             None,
             routing,
             admission,
+            source_proven,
         )?;
         self.host
             .controller

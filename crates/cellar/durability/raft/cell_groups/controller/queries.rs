@@ -52,6 +52,8 @@ impl CellGroupController {
             QueryLane::Ordinary => &shared.commands,
             QueryLane::BindingProof => &shared.binding_proofs,
             QueryLane::ForwardedBindingProof => &shared.forwarded_binding_proofs,
+            QueryLane::SourceRead => &shared.source_reads,
+            QueryLane::ForwardedSourceRead => &shared.forwarded_source_reads,
         };
         let permit = budget.acquire(bytes).ok_or_else(|| {
             tracing::debug!(

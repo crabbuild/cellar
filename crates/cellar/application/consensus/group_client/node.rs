@@ -452,8 +452,14 @@ pub(super) fn startup_bounds(
     let r = runtime.limits();
     let l = log.limits();
     let bytes = [
+        // Ordinary, S3 settlement and native callback banks.
         c.max_command_bytes,
         c.max_command_bytes,
+        c.max_command_bytes,
+        // Local and forwarded binding proof banks.
+        c.max_command_bytes,
+        c.max_command_bytes,
+        // Local and forwarded source read banks.
         c.max_command_bytes,
         c.max_command_bytes,
         options.max_control_bytes,

@@ -67,27 +67,47 @@ impl BindingDispatchBudgets {
         ordinary: &'a Arc<Budget>,
     ) -> &'a Arc<Budget> {
         match lane {
-            QueryLane::Ordinary => ordinary,
+            // A source read keeps this namespace's ordinary invocation bank;
+            // only the node controller admits it in an independent lane.
+            QueryLane::Ordinary | QueryLane::SourceRead | QueryLane::ForwardedSourceRead => {
+                ordinary
+            }
             QueryLane::BindingProof => &self.local,
             QueryLane::ForwardedBindingProof => &self.forwarded,
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::raft::cell_groups) enum QueryLane {
     Ordinary,
     BindingProof,
     ForwardedBindingProof,
+    /// A leaf resource read that an admitted command issues for its proven
+    /// source. That command and its ancestors can hold every ordinary slot.
+    SourceRead,
+    ForwardedSourceRead,
 }
 
 impl QueryLane {
-    pub(super) fn for_request(admission: QueryAdmission, forwarded: bool) -> Self {
+    pub(super) fn for_request(
+        admission: QueryAdmission,
+        forwarded: bool,
+        source_proven: bool,
+    ) -> Self {
         match admission {
             QueryAdmission::BindingPrepare(_) if forwarded => Self::ForwardedBindingProof,
             QueryAdmission::BindingPrepare(_) => Self::BindingProof,
+            _ if source_proven && forwarded => Self::ForwardedSourceRead,
+            _ if source_proven => Self::SourceRead,
             _ => Self::Ordinary,
         }
+    }
+
+    /// A remote attempt carries this marker, so the receiving controller also
+    /// admits the read outside its ordinary lane.
+    pub(super) fn is_source_read(self) -> bool {
+        matches!(self, Self::SourceRead | Self::ForwardedSourceRead)
     }
 
     pub(in crate::raft::cell_groups) fn label(self) -> &'static str {
@@ -95,6 +115,8 @@ impl QueryLane {
             Self::Ordinary => "ordinary",
             Self::BindingProof => "binding-proof",
             Self::ForwardedBindingProof => "forwarded-binding-proof",
+            Self::SourceRead => "source-read",
+            Self::ForwardedSourceRead => "forwarded-source-read",
         }
     }
 }
@@ -113,7 +135,7 @@ mod tests {
         let _two = ordinary
             .acquire(MAX_PROOF_BYTES - QUERY_BASE_BYTES)
             .unwrap();
-        let forwarded_public = QueryLane::for_request(QueryAdmission::Public, true);
+        let forwarded_public = QueryLane::for_request(QueryAdmission::Public, true, false);
         assert!(proofs
             .select(forwarded_public, &ordinary)
             .acquire(0)
@@ -124,8 +146,8 @@ mod tests {
         );
 
         let prepare = QueryAdmission::BindingPrepare(Durability::Quorum);
-        let local = proofs.select(QueryLane::for_request(prepare, false), &ordinary);
-        let forwarded = proofs.select(QueryLane::for_request(prepare, true), &ordinary);
+        let local = proofs.select(QueryLane::for_request(prepare, false, false), &ordinary);
+        let forwarded = proofs.select(QueryLane::for_request(prepare, true, false), &ordinary);
         let waiter = Arc::new(local.acquire(MAX_PROOF_BYTES).unwrap());
         let physical = waiter.clone();
         assert!(local.acquire(1).is_none());
@@ -153,7 +175,8 @@ mod tests {
     fn binding_proof_dispatch_keeps_the_item_limit_and_skips_disabled_classes() {
         let bytes = MAX_PROOF_BYTES * 16;
         let ordinary = Budget::new(bytes, 2);
-        let proof = QueryLane::for_request(QueryAdmission::BindingPrepare(Durability::S3), false);
+        let proof =
+            QueryLane::for_request(QueryAdmission::BindingPrepare(Durability::S3), false, false);
         let enabled = BindingDispatchBudgets::new(bytes, 2, true);
         assert_eq!(
             enabled.add_capacity(bytes),
@@ -177,5 +200,43 @@ mod tests {
             .acquire(QUERY_BASE_BYTES)
             .is_none());
         assert!(disabled.acquire_target_route().is_none());
+    }
+
+    #[test]
+    fn source_reads_take_controller_lanes_but_keep_the_namespace_bank() {
+        let ordinary = Budget::new(MAX_PROOF_BYTES, 2);
+        let banks = BindingDispatchBudgets::new(ordinary.capacity().0, 2, true);
+        for admission in [
+            QueryAdmission::Public,
+            QueryAdmission::Event(Durability::Quorum),
+            QueryAdmission::QueueOperator(Durability::S3),
+            QueryAdmission::QueueMetrics(Durability::Quorum),
+        ] {
+            for forwarded in [false, true] {
+                let caller = QueryLane::for_request(admission, forwarded, false);
+                assert_eq!(caller, QueryLane::Ordinary);
+                assert!(!caller.is_source_read());
+            }
+            let local = QueryLane::for_request(admission, false, true);
+            let forwarded = QueryLane::for_request(admission, true, true);
+            assert_eq!(
+                (local, forwarded),
+                (QueryLane::SourceRead, QueryLane::ForwardedSourceRead)
+            );
+            assert!(local.is_source_read() && forwarded.is_source_read());
+            assert!(Arc::ptr_eq(banks.select(local, &ordinary), &ordinary));
+            assert!(Arc::ptr_eq(banks.select(forwarded, &ordinary), &ordinary));
+        }
+        // A binding source decision read keeps its own lanes and marker.
+        let prepare = QueryAdmission::BindingPrepare(Durability::Quorum);
+        for source_proven in [false, true] {
+            let local = QueryLane::for_request(prepare, false, source_proven);
+            let forwarded = QueryLane::for_request(prepare, true, source_proven);
+            assert_eq!(
+                (local, forwarded),
+                (QueryLane::BindingProof, QueryLane::ForwardedBindingProof)
+            );
+            assert!(!local.is_source_read() && !forwarded.is_source_read());
+        }
     }
 }

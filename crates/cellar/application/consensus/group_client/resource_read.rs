@@ -255,6 +255,7 @@ impl RaftCells {
                                 },
                                 CellQueryRouting::Automatic,
                                 admission,
+                                source_proven,
                             )?
                             .response()
                             .await?;

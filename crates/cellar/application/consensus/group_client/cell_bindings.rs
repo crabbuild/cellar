@@ -302,6 +302,7 @@ impl Host for BindingHost {
                     },
                     CellQueryRouting::Automatic,
                     super::super::QueryAdmission::BindingPrepare(minimum),
+                    false,
                 )?
                 .response()
                 .await?;
