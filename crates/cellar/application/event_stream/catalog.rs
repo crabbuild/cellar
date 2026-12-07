@@ -223,7 +223,7 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
         if let Some(SqlValue::Text(result)) = prior.get("result") {
             return Ok(serde_json::from_str(result)?);
         }
-        return reconcile(context, &caller.resource.id).await;
+        return reconcile(context, &caller.resource.id, Driver::Ingress).await;
     }
     if store::text(&row, "lifecycle")? != "active" {
         return Err(error(
@@ -277,7 +277,7 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
             &[serde_json::to_string(&request)?.into(),serde_json::to_string(&caller)?.into(),request.operation.clone().into(),digest.into(),serde_json::to_string(&caller)?.into(),crate::asyncrt::wall_ms().into(),caller.resource.id.clone().into()])?;
         schedule(tx)
     })?;
-    reconcile(context, &caller.resource.id).await
+    reconcile(context, &caller.resource.id, Driver::Ingress).await
 }
 
 fn retirement_status(context: &Context, body: &Value) -> Result<Value> {
@@ -431,7 +431,16 @@ fn schedule(db: &Storage) -> Result<()> {
     }
 }
 
-async fn reconcile(context: &Context, id: &str) -> Result<Value> {
+/// The invocation that drives one reconciliation attempt.
+#[derive(Clone, Copy)]
+enum Driver {
+    /// Configuration or retirement ingress makes one eager attempt.
+    Ingress,
+    /// The durable reconciliation obligation retains the operation.
+    Maintenance,
+}
+
+async fn reconcile(context: &Context, id: &str, driver: Driver) -> Result<Value> {
     let db = context.storage()?;
     let row = db
         .system_sql("SELECT * FROM __sys_event_catalog WHERE id=?", &[id.into()])?
@@ -514,13 +523,24 @@ async fn reconcile(context: &Context, id: &str) -> Result<Value> {
             json!([{"operation":operation,"definition":encoded}]),
         )
     };
-    let result = super::call_authorized(
+    // Ingress usually runs as a binding child. Its caller and this command can
+    // hold every ordinary slot on this node, so a broker child waiting there
+    // for admission would wait on its own chain until the caller's deadline.
+    // Record that refusal instead: maintenance retains this pending operation
+    // and its callback is admitted independently of the ordinary lane.
+    let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    let call_scope = match driver {
+        Driver::Ingress => call_scope.refusing_unadmitted(),
+        Driver::Maintenance => call_scope,
+    };
+    let result = super::call_authorized_scoped(
         context,
         authority,
         super::cell_scope(&definition.resource)?,
         Some(super::cell_name(&definition.resource)?),
         method,
         args,
+        call_scope,
     )
     .await;
     context.check_binding_turn()?;
@@ -755,7 +775,7 @@ async fn configure(
         return if prepare_only {
             operation_result(&db, &desired.resource.id, operation)
         } else {
-            reconcile(context, &desired.resource.id).await
+            reconcile(context, &desired.resource.id, Driver::Ingress).await
         };
     }
     db.tx(|tx| {
@@ -791,7 +811,7 @@ async fn configure(
     if prepare_only {
         operation_result(&db, &desired.resource.id, operation)
     } else {
-        reconcile(context, &desired.resource.id).await
+        reconcile(context, &desired.resource.id, Driver::Ingress).await
     }
 }
 
@@ -839,7 +859,7 @@ pub(crate) async fn maintain(
     let rows=db.system_sql("SELECT id FROM __sys_event_catalog WHERE (pending_definition IS NOT NULL OR pending_retirement IS NOT NULL) AND retry_at_ms<=? ORDER BY retry_at_ms,id LIMIT 1",
         &[crate::asyncrt::wall_ms().into()])?;
     if let Some(row) = rows.first() {
-        reconcile(&context, &store::text(row, "id")?).await?;
+        reconcile(&context, &store::text(row, "id")?, Driver::Maintenance).await?;
     }
     db.tx(schedule)?;
     Ok(Output::Done)

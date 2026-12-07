@@ -114,14 +114,28 @@ pub(crate) async fn call_authorized(
     method: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    call_authorized_scoped(context, authority, scope, name, method, args, call_scope).await
+}
+
+pub(crate) async fn call_authorized_scoped(
+    context: &Context,
+    authority: Authority,
+    scope: String,
+    name: Option<String>,
+    method: &str,
+    args: serde_json::Value,
+    call_scope: crate::host_rpc::CallScope,
+) -> Result<serde_json::Value> {
     let args = cellar_native::clone::StructuredValue::from_json(args)?;
-    let result = crate::native_worker::event_rpc(
+    let result = crate::native_worker::event_rpc_scoped(
         context,
         scope,
         name,
         method.into(),
         super::encode_rpc(&args)?,
         authority,
+        call_scope,
     )
     .await?;
     error::decode_reply(&result)

@@ -304,6 +304,19 @@ reservation is an optimization. SQLite obligations, original operation identitie
 current execution fences and independent destination proof remain authoritative
 after cancellation, ownership loss or restart.
 
+Configuration and retirement ingress usually arrive as a consumer's binding
+child. When the consumer's group and the catalog are led from one node, the
+consumer's command and that child can hold every ordinary slot there; the
+qualification fixtures configure `max_commands` as two. The catalog's broker
+command would then wait for capacity held by its own call chain until the
+consumer's deadline. Ingress therefore makes one admission attempt: a full
+source-node ordinary lane returns a known refusal, the catalog records it on
+the pending operation and answers with the pending state. Maintenance,
+admitted in the independent callback lane, keeps waiting for ordinary
+admission within its own deadline and completes the same operation. A
+receiver's lane refusal was already definite. No deadline, operation identity
+or capacity bound changes.
+
 Catalog enrollment installs its schema, trusted desired definition, operation
 receipt and reconciliation work in the same creation transaction. Failed creation
 rolls them back together; later factory activation preserves the existing intent
