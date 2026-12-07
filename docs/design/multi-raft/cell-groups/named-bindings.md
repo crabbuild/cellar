@@ -329,6 +329,9 @@ ambiguous result or a transient leadership or availability refusal. The task
 keeps its target history, input and minimum durability. It stops retrying at the
 parent's original deadline, on fence loss or on abort. An earlier ambiguous
 attempt keeps the outcome ambiguous until the original receipt proves it.
+A child callback that fails before staging any root checkpoint, such as a
+response over the result bound, rolled back every write it made. Its refusal is
+known, so the parent receives it without a retry.
 
 The child's fresh source proof can run while the parent and child hold the
 ordinary controller and namespace invocation slots. Authenticated binding

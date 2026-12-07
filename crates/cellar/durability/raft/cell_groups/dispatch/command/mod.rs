@@ -907,8 +907,12 @@ impl CellCommandInvocation {
                 }
                 // Clear only the uncertainty this attempt added. A generic
                 // worker error may follow application entry, including an
-                // overload returned after a committed checkpoint.
-                if failure.before_enqueue || failure.refused_before_rpc_entry {
+                // overload returned after a committed checkpoint. A callback
+                // that failed before staging any checkpoint committed nothing.
+                if failure.before_enqueue
+                    || failure.refused_before_rpc_entry
+                    || failure.failed_before_checkpoint
+                {
                     self.ambiguous = prior_ambiguity;
                 }
                 Err(CellDispatchError::Execution(failure.error))

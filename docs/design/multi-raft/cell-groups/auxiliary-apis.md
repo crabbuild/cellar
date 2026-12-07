@@ -157,6 +157,8 @@ collectors from [#211](https://github.com/crabbuild/cellar/pull/211) and
 collects, and here that caller is the invocation itself. A buffered response
 over the result bound already fails it. Private writes since the last proven
 checkpoint roll back, and no partial or substituted response is committed.
+Before the invocation stages any checkpoint, that rollback is complete: the
+failure is a known non-commit, and a calling cell receives it without a retry.
 
 Native shared cells with `RaftClass::cell_sse` enabled can open server-sent events
 with `Context::open_sse` on a GET that explicitly accepts `text/event-stream`.

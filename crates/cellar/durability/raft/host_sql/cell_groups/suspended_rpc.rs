@@ -787,6 +787,10 @@ impl Cells {
             opening.close(&Waker::from(rpc.ready.clone()))
         });
         let result = joined.map_err(anyhow::Error::new).and(result);
+        // Until a root checkpoint is staged, nothing this attempt ran can
+        // commit. Parking requires one, so only a running callback fails here.
+        let checkpointed = rpc.turn.staged_checkpoint();
+        let mut rolled_back = false;
         let outcome = match rpc.executor.take() {
             Some(mut executor) => {
                 let failed_callback = result.as_ref().err().is_some_and(|error| {
@@ -818,14 +822,17 @@ impl Cells {
                         });
                         return true;
                     }
-                    Err(error) => self.publish_stage(
-                        rpc.cell,
-                        executor,
-                        Err(error),
-                        rpc.retention,
-                        rpc.activation,
-                        now,
-                    ),
+                    Err(error) => {
+                        rolled_back = !checkpointed;
+                        self.publish_stage(
+                            rpc.cell,
+                            executor,
+                            Err(error),
+                            rpc.retention,
+                            rpc.activation,
+                            now,
+                        )
+                    }
                 }
             }
             None => {
@@ -855,6 +862,10 @@ impl Cells {
             }
         };
         let success = outcome.is_ok();
+        let outcome = match outcome {
+            Err(error) if rolled_back => Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)),
+            outcome => outcome,
+        };
         rpc.reply.send(outcome);
         success
     }
