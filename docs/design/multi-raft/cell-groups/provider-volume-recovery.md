@@ -4,10 +4,11 @@
 
 Status: approved by the user on 2026-12-06 for
 [case 25](primitive-acceptance-cases.md#25-primitives_payload_reference_publication_and_gc).
-Implementation has not started. Approval accepts the policy, operation
-states and qualification below. It does not admit any provider: the Docker
-local volume driver stays ineligible until a provider proves exclusive
-physical custody, as stated below.
+Approval accepts the policy, operation states and qualification below. It
+does not admit any provider: the Docker local volume driver stays ineligible
+until a provider proves exclusive physical custody, as stated below. The
+provider side is implemented without a qualification run; see
+[implementation status](#implementation-status).
 
 The Docker local volume driver remains ineligible for checkpointed volumes.
 In the Docker lab, a separately started container mounted and modified a volume
