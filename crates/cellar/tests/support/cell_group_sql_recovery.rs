@@ -317,9 +317,13 @@ async fn run(
                 .checked_sub(hints_before)
                 .context("SQL hints regressed")?;
             ensure!(hints <= 1);
+            // Enrollment, the binding intent and the armed target reservation
+            // proven before dispatch. A hinted target opens its reservation in
+            // the intent checkpoint; an enrolled one proves it separately.
             ensure!(
-                observed.version.sequence.get() == if hints == 1 { 2 } else { 3 },
-                "parent published an extra completion/resolution checkpoint before interruption"
+                observed.version.sequence.get() == if hints == 1 { 3 } else { 4 },
+                "parent published an extra completion/resolution checkpoint before interruption: sequence={} applied_hints={hints}",
+                observed.version.sequence.get()
             );
             let history = source.history().clone();
             eprintln!(
