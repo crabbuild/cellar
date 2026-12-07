@@ -19,6 +19,10 @@ mod restart_tests;
 mod session;
 mod submission;
 mod upgrade;
+#[cfg(test)]
+#[path = "volume_tests.rs"]
+mod volume_tests;
+mod volumes;
 mod work;
 use super::{Reply, Request};
 use admission::Admission;
@@ -42,6 +46,7 @@ use std::{
     },
 };
 use tokio::sync::{Notify, Semaphore};
+pub use volumes::{DockerVolumeCheckpoint, DockerVolumeCustody, DockerVolumeRestore};
 
 pub(super) const PROVIDER: &str = "docker-exec";
 pub(super) const OPERATIONS: &[crate::Operation] = &[
@@ -139,12 +144,19 @@ pub struct DockerOptions {
     /// routes through the provider's fenced proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<DockerOutboundOptions>,
+    /// Serve the workspace volume through an independent custody authority,
+    /// for checkpointed volumes. Without it, only a retained volume recovers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<DockerVolumeCustody>,
 }
 
 impl DockerOptions {
     fn validate(&self) -> Result<()> {
         if let Some(outbound) = &self.outbound {
             outbound.validate()?;
+        }
+        if let Some(custody) = &self.custody {
+            custody.validate()?;
         }
         ensure!(
             self.directory.is_absolute() && self.socket.is_absolute(),
@@ -292,8 +304,11 @@ impl DockerBackend {
         create: bool,
     ) -> Result<Arc<Self>> {
         let identity = options.identity()?;
-        let engine = Engine::new(&options);
+        let engine = Engine::new(&options)?;
         let id = domain.run(engine.check()).await??;
+        if let Some(custody) = &options.custody {
+            domain.run(custody.verify()).await??;
+        }
         if create {
             ensure!(
                 domain.run(engine.resources(None)).await??.is_empty()
@@ -316,6 +331,10 @@ impl DockerBackend {
                 }
             })?
             .await??;
+        engine
+            .records
+            .set(journal.clone())
+            .map_err(|_| anyhow::anyhow!("Docker custody journal already established"))?;
         if !create {
             // Journal::open has made every slot durably inactive under the
             // original store lock. Join the old processes even if an unresolved

@@ -399,9 +399,16 @@ impl CellGroupDispatcher {
             cached,
             routing,
             QueryAdmission::Public,
+            false,
         )
     }
 
+    /// `source_proven` marks a leaf read issued by an admitted command for
+    /// its proven source; the controller admits it outside the ordinary lane.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the invocation captures its route, retry limits, admission and source lane"
+    )]
     pub(crate) fn query_routed_admitted(
         &self,
         cell: CellHistory,
@@ -410,6 +417,7 @@ impl CellGroupDispatcher {
         cached: Option<ResolvedCellRoute>,
         routing: CellQueryRouting,
         admission: QueryAdmission,
+        source_proven: bool,
     ) -> Result<CellQueryInvocation, CellDispatchError> {
         self.query_with_origin(
             cell,
@@ -417,7 +425,7 @@ impl CellGroupDispatcher {
             limits,
             cached,
             QueryOrigin::Initiated(routing),
-            admission,
+            (admission, source_proven),
         )
     }
 
@@ -426,7 +434,7 @@ impl CellGroupDispatcher {
         cell: CellHistory,
         request: CellQueryRequest,
         limits: CellRoutingLimits,
-        admission: QueryAdmission,
+        (admission, source_proven): (QueryAdmission, bool),
         route: RemoteMutationRoute,
         deadline: u64,
     ) -> Result<CellQueryInvocation, CellDispatchError> {
@@ -436,7 +444,7 @@ impl CellGroupDispatcher {
             limits,
             None,
             QueryOrigin::Forwarded { route, deadline },
-            admission,
+            (admission, source_proven),
         )
     }
 
@@ -447,7 +455,7 @@ impl CellGroupDispatcher {
         limits: CellRoutingLimits,
         cached: Option<ResolvedCellRoute>,
         origin: QueryOrigin,
-        admission: QueryAdmission,
+        (admission, source_proven): (QueryAdmission, bool),
     ) -> Result<CellQueryInvocation, CellDispatchError> {
         let started_at = self.domain.mono_ms().map_err(|_| closed())?;
         let (mut routing, remote) = match origin {
@@ -532,7 +540,7 @@ impl CellGroupDispatcher {
             .checked_mul(2)
             .and_then(|n| n.checked_add(QUERY_BASE_BYTES + metadata_bytes))
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let lane = QueryLane::for_request(admission, remote.is_some());
+        let lane = QueryLane::for_request(admission, remote.is_some(), source_proven);
         let budget = self.binding_budgets.select(lane, &self.budget);
         let permit = budget.acquire(bytes).ok_or_else(|| {
             tracing::debug!(

@@ -630,6 +630,19 @@ pub(crate) fn event_rpc(
     authority: super::consensus::native_event_rpc::Authority,
 ) -> HandlerFuture<RpcData> {
     let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    event_rpc_scoped(context, scope, name, method, args, authority, call_scope)
+}
+
+/// The scope governs the admitted command; a receipt probe keeps its own.
+pub(crate) fn event_rpc_scoped(
+    context: &Context,
+    scope: String,
+    name: Option<String>,
+    method: String,
+    args: RpcData,
+    authority: super::consensus::native_event_rpc::Authority,
+    call_scope: crate::host_rpc::CallScope,
+) -> HandlerFuture<RpcData> {
     if method == "__streamConfigure"
         && matches!(&authority, super::consensus::native_event_rpc::Authority::Event(caller)
             if caller.require_provisioning().is_ok())
@@ -845,6 +858,7 @@ fn admitted<T: Send + 'static>(
 ) -> HandlerFuture<T> {
     let signal = call_scope.signal.clone();
     let abort = signal.clone();
+    let refuse_unadmitted = call_scope.refuse_unadmitted;
     let prepared = (|| -> Result<_> {
         context.check_binding_turn()?;
         context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
@@ -994,6 +1008,7 @@ fn admitted<T: Send + 'static>(
                         observed,
                         observed_command,
                         abort,
+                        refuse_unadmitted,
                     )
                     .await
                     .and_then(|bytes| decode(&bytes))
@@ -1066,9 +1081,27 @@ async fn admitted_wait<T>(
     wait.await
 }
 
+/// Whether a submission error permits another attempt under the same child
+/// identity. A source-node ordinary-lane refusal is retried within the deadline
+/// unless the caller refuses unadmitted work.
+fn retry_submission(error: &CellCommandError, refuse_unadmitted: bool) -> bool {
+    // An entered callback can refuse its capability while its exact
+    // outcome still requires retirement. Return that refusal to the
+    // caller and leave the source intent pinned for recovery.
+    !matches!(
+        error.cause.refusal(),
+        Some(CommandFailure::UnsupportedCapability)
+    ) && (group_client::retry_command(error)
+        || (!refuse_unadmitted
+            && matches!(
+                error.cause.as_ref(),
+                CellDispatchError::Runtime(RuntimeError::Overloaded)
+            )))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "the binding task owns its source, intent, I/O authority, observers and signal"
+    reason = "the binding task owns its source, intent, I/O authority, observers, signal and admission policy"
 )]
 async fn run(
     source: Source,
@@ -1080,6 +1113,7 @@ async fn run(
     selected: Arc<Mutex<Option<CellHistory>>>,
     command: Arc<Mutex<Option<CommandId>>>,
     signal: Option<cellar_native::web::AbortSignal>,
+    refuse_unadmitted: bool,
 ) -> Result<Vec<u8>> {
     let signal = signal.as_ref();
     let mut released = false;
@@ -1250,17 +1284,7 @@ async fn run(
                 break result;
             };
             uncertain |= error.ambiguous;
-            // An entered callback can refuse its capability while its exact
-            // outcome still requires retirement. Return that refusal to the
-            // caller and leave the source intent pinned for recovery.
-            let retry = !matches!(
-                error.cause.refusal(),
-                Some(CommandFailure::UnsupportedCapability)
-            ) && (group_client::retry_command(error)
-                || matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::Overloaded)
-                ));
+            let retry = retry_submission(error, refuse_unadmitted);
             if !retry || released || signal.is_some_and(|signal| signal.aborted()) {
                 break result;
             }
@@ -1330,4 +1354,51 @@ fn log_phase(phase: &'static str, intent: &Intent) {
     tracing::debug!(target: "cellar::raft::binding", phase,
         parent = ?intent.parent, ordinal = intent.ordinal, child = ?intent.child,
         enroll = intent.enroll, at_ms = crate::asyncrt::mono_ms());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::execution::ExecutionError;
+    use crate::raft::transport::TransportError;
+
+    fn error(ambiguous: bool, cause: CellDispatchError) -> CellCommandError {
+        CellCommandError {
+            command: CommandId::new(ClientId::new([7; 16]).unwrap(), 1).unwrap(),
+            ambiguous,
+            cause: Box::new(cause),
+        }
+    }
+
+    #[test]
+    fn only_the_source_node_lane_refusal_follows_the_admission_policy() {
+        let local = error(false, CellDispatchError::Runtime(RuntimeError::Overloaded));
+        assert!(retry_submission(&local, false));
+        assert!(!retry_submission(&local, true));
+        // A receiver's lane refusal is already definite under either policy.
+        let remote = error(
+            false,
+            CellDispatchError::Transport(TransportError::CommandNotSent(
+                CommandFailure::Overloaded,
+            )),
+        );
+        // Leadership changes and lost replies keep the same identity.
+        let not_leader = error(false, CellDispatchError::Runtime(RuntimeError::NotLeader));
+        let unknown = error(
+            true,
+            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+        );
+        let refused = error(
+            true,
+            CellDispatchError::Execution(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability,
+            )),
+        );
+        for refuse_unadmitted in [false, true] {
+            assert!(!retry_submission(&remote, refuse_unadmitted));
+            assert!(retry_submission(&not_leader, refuse_unadmitted));
+            assert!(retry_submission(&unknown, refuse_unadmitted));
+            assert!(!retry_submission(&refused, refuse_unadmitted));
+        }
+    }
 }

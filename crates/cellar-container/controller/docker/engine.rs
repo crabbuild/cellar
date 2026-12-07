@@ -6,7 +6,7 @@ use super::{
     session::{self, Reservation},
     upgrade, DockerBackend, DockerOptions, FencePurpose, Reply, Request,
 };
-use crate::Operation;
+use crate::{controller::volume::CustodyClient, Operation};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
@@ -43,16 +43,26 @@ pub(super) struct Engine {
     pub(super) options: DockerOptions,
     identity: OnceLock<String>,
     pub(super) networks: Mutex<BTreeMap<String, Arc<network::Run>>>,
+    /// The pinned custody authority of checkpointed workspace volumes.
+    pub(super) custody: Option<CustodyClient>,
+    /// The backend journal that records each custody instance.
+    pub(super) records: OnceLock<Arc<journal::Journal>>,
 }
 
 impl Engine {
-    pub fn new(options: &DockerOptions) -> Self {
-        Self {
+    pub fn new(options: &DockerOptions) -> Result<Self> {
+        Ok(Self {
             docker: Docker::new(options.socket.clone()),
             options: options.clone(),
             identity: OnceLock::new(),
             networks: Mutex::new(BTreeMap::new()),
-        }
+            custody: options
+                .custody
+                .as_ref()
+                .map(|custody| custody.client())
+                .transpose()?,
+            records: OnceLock::new(),
+        })
     }
 
     pub(super) async fn call(
@@ -208,7 +218,7 @@ impl Engine {
             .collect()
     }
 
-    fn volume_name(&self, claim: &ExecutionClaim) -> String {
+    pub(super) fn volume_name(&self, claim: &ExecutionClaim) -> String {
         format!(
             "cellar-{}-{}-{}",
             self.options.owner,
@@ -236,7 +246,7 @@ impl Engine {
         let record = &claim.checkpoint().record;
         ensure!(
             value["Name"].as_str() == Some(&name)
-                && value["Driver"].as_str() == Some("local")
+                && value["Driver"].as_str() == Some(self.driver())
                 && value["Labels"][OWNER].as_str() == Some(&self.options.owner)
                 && value["Labels"][KEY].as_str() == Some(journal::key(claim).as_str())
                 && value["Labels"][GENERATION].as_str()
@@ -244,6 +254,7 @@ impl Engine {
                 && value["Labels"][REQUEST].as_str() == Some(&record.request_id),
             "Docker volume ownership differs"
         );
+        self.verify_custody(&name).await?;
         Ok(Some(value))
     }
 
@@ -398,15 +409,18 @@ impl Engine {
         if !running && matches!(purpose, FencePurpose::Restore) {
             return Ok(());
         }
+        // A volume checkpoint or unactivated restore keeps the scaffold
+        // stopped; the binding's next process operation starts it.
+        if !running && self.volume_held(claim)? {
+            return Ok(());
+        }
         if self.options.outbound.is_some() {
             self.resume_network(claim, &id, &state, running).await?;
         }
         if running {
             return Ok(());
         }
-        self.call("POST", &format!("/containers/{id}/start"), None)
-            .await?;
-        Ok(())
+        self.start_container(claim, &id).await
     }
 
     fn before(
@@ -497,12 +511,8 @@ impl Engine {
             "Docker workspace volume already exists or capacity is exhausted"
         );
         self.before(backend, claim, operation)?;
-        self.call(
-            "POST",
-            "/volumes/create",
-            Some(json!({"Name":volume,"Driver":"local","Labels":labels})),
-        )
-        .await?;
+        self.create_volume(backend, claim, operation, &volume, &labels)
+            .await?;
         self.before(backend, claim, operation)?;
         let run = if self.options.outbound.is_some() {
             Some(self.create_network(claim, &volume).await?)
@@ -536,8 +546,7 @@ impl Engine {
             self.activate_network(&id, &run).await?;
         }
         self.before(backend, claim, operation)?;
-        self.call("POST", &format!("/containers/{id}/start"), None)
-            .await?;
+        self.start_container(claim, &id).await?;
         Ok(Reply {
             format: 1,
             resource_id: id.to_string(),
@@ -558,14 +567,8 @@ impl Engine {
         options: &Value,
         interactive: bool,
     ) -> Result<ContainerId> {
-        if state["State"]["Running"].as_bool() != Some(true) {
-            self.before(backend, claim, operation)?;
-            if self.options.outbound.is_some() {
-                self.require_network(claim, state).await?;
-            }
-            self.call("POST", &format!("/containers/{id}/start"), None)
-                .await?;
-        }
+        self.ensure_running(backend, claim, operation, id, state)
+            .await?;
         self.before(backend, claim, operation)?;
         let terminal = &options["pty"];
         ensure!(
@@ -614,6 +617,25 @@ impl Engine {
             .call("POST", &format!("/containers/{id}/exec"), Some(body))
             .await?;
         ContainerId::new(created["Id"].as_str().context("Docker exec ID missing")?)
+    }
+
+    /// Restart only the fixed idle scaffold of a joined, stopped resource.
+    async fn ensure_running(
+        &self,
+        backend: &DockerBackend,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        id: &ContainerId,
+        state: &Value,
+    ) -> Result<()> {
+        if state["State"]["Running"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        self.before(backend, claim, operation)?;
+        if self.options.outbound.is_some() {
+            self.require_network(claim, state).await?;
+        }
+        self.start_container(claim, id).await
     }
 
     async fn exec(
@@ -1075,19 +1097,21 @@ impl Engine {
                 "Docker deletion not confirmed"
             );
             self.delete_network(claim).await?;
+            let volume = self.volume_name(claim);
             if self.volume(claim).await?.is_some() {
                 self.before(backend, claim, operation)?;
-                self.call(
-                    "DELETE",
-                    &format!("/volumes/{}", self.volume_name(claim)),
-                    None,
-                )
-                .await?;
+                // Custody's driver refuses to forget a volume it retains.
+                self.remove_custody_volume(&volume).await?;
+                self.call("DELETE", &format!("/volumes/{volume}"), None)
+                    .await?;
+            } else {
+                self.remove_custody_volume(&volume).await?;
             }
             ensure!(
                 self.volume(claim).await?.is_none(),
                 "Docker workspace deletion not confirmed"
             );
+            self.forget_volume(backend, &volume).await?;
             return Ok(Reply {
                 format: 1,
                 resource_id: id.to_string(),
@@ -1096,6 +1120,20 @@ impl Engine {
         }
         let resource = self.resource(claim).await?;
         let (id, state) = &resource;
+        if self.custody.is_some()
+            && matches!(
+                method,
+                Operation::ReadFile
+                    | Operation::WriteFile
+                    | Operation::StatFile
+                    | Operation::ListFiles
+            )
+        {
+            // Docker serves a stopped container's archive request through a
+            // fresh attachment, which custody admits only by lease.
+            self.ensure_running(backend, claim, operation, id, state)
+                .await?;
+        }
         self.before(backend, claim, operation)?;
         let files = EngineFiles::new(self.docker.clone(), id.clone());
         let input = &request.input;

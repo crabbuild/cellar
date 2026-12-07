@@ -102,6 +102,12 @@ impl CellRpcTurn {
             .map_err(private_failure)
     }
 
+    /// Whether this invocation staged a root checkpoint. Until it does, none
+    /// of its work can commit: a failure rolls back the whole attempt.
+    pub(crate) fn staged_checkpoint(&self) -> bool {
+        self.step != 0
+    }
+
     pub(crate) fn can_park(&self) -> Result<bool, ExecutionError> {
         Ok(self.step != 0
             && self.output.as_ref().is_none_or(Result::is_ok)

@@ -12,7 +12,7 @@ use crate::raft::execution::binding_seal;
 use crate::raft::receipts::BindingReservationDecision;
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
-    consensus::{ClientId, CommandFailure, CommandId, Term},
+    consensus::{ClientId, CommandFailure, CommandId, Durability, Term},
 };
 
 impl CellGroupController {
@@ -328,6 +328,10 @@ impl CellGroupController {
 
     /// A receiver proves the live source prepare while holding a bounded
     /// target turn. Admission moves that turn to the node's command owner.
+    /// The target cell's own effect commands share its private system
+    /// allocator. A reservation that loses its allocated sequence to one of
+    /// them is refused at stage, before any proposal, so it reserves again
+    /// under a fresh turn, observation and sequence within the same deadline.
     pub(crate) async fn binding_reserve_local(
         &self,
         dispatcher: &CellGroupDispatcher,
@@ -352,10 +356,55 @@ impl CellGroupController {
         {
             return Err(CellDispatchError::Invalid("binding reservation route"));
         }
-        let (turn, fence, term) =
-            authorize_target_binding(shared, dispatcher, &cell, (&route, deadline), &source)
-                .await?;
-        let request = source.request;
+        let mut lost = false;
+        loop {
+            let authorized =
+                authorize_target_binding(shared, dispatcher, &cell, (&route, deadline), &source)
+                    .await;
+            let authorized = match authorized {
+                Ok(authorized) => authorized,
+                // The refused attempt's command can still hold this cell's turn
+                // until its owner joins it. Wait for it within the deadline.
+                Err(CellDispatchError::Runtime(RuntimeError::Overloaded)) if lost => {
+                    pause_before(shared, deadline).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match self
+                .reserve_once(
+                    dispatcher,
+                    options.clone(),
+                    &cell,
+                    (&route, deadline),
+                    (&source.request, namespace.minimum_durability),
+                    authorized,
+                )
+                .await?
+            {
+                Reservation::Proven(proof) => return Ok(proof),
+                Reservation::LostSequence(id) => {
+                    tracing::debug!(
+                        target: "cellar::raft::binding",
+                        phase = "target-reservation-sequence-lost",
+                        command = ?id,
+                    );
+                    lost = true;
+                }
+            }
+        }
+    }
+
+    async fn reserve_once(
+        &self,
+        dispatcher: &CellGroupDispatcher,
+        options: CellSqlOptions,
+        cell: &CellHistory,
+        (route, deadline): (&GroupRoute, u64),
+        (request, namespace_minimum): (&binding_seal::PrepareRead, Durability),
+        (turn, fence, term): (admission::CallbackCell, CellEffectAuthority, Term),
+    ) -> Result<Reservation, CellDispatchError> {
+        let shared = &self.handle.0;
         let now = u64::try_from(crate::asyncrt::wall_ms())
             .map_err(|_| CellDispatchError::Invalid("binding reservation clock"))?;
         let business_remaining = request
@@ -382,19 +431,19 @@ impl CellGroupController {
                 &shared.runtime,
                 &sql,
                 options.clone(),
-                &cell,
-                (&route, deadline),
+                cell,
+                (route, deadline),
                 (&request.target, binding_seal::TargetRead::Reservation),
             )
             .await?
         {
             fence.check().map_err(CellDispatchError::Runtime)?;
-            return Ok(proof);
+            return Ok(Reservation::Proven(proof));
         }
 
         let minimum = crate::storage::raft_binding_recovery::durability(request.target.durability)
             .map_err(|_| CellDispatchError::Invalid("binding reservation policy"))?
-            .max(namespace.minimum_durability);
+            .max(namespace_minimum);
         let id = next_system(
             shared,
             dispatcher,
@@ -411,12 +460,12 @@ impl CellGroupController {
             ))?;
         let mut invocation = dispatcher
             .system_command(
-                cell,
+                cell.clone(),
                 CellCommandRequest {
                     id,
                     contract: binding_seal::reservation_contract(),
                     input: serde_json::to_vec(&binding_seal::ReservationRequest {
-                        target: request.target,
+                        target: request.target.clone(),
                         deadline_unix_ms: request.deadline_unix_ms,
                     })
                     .map_err(|_| CellDispatchError::Invalid("binding reservation request"))?,
@@ -443,33 +492,59 @@ impl CellGroupController {
                 deadline,
             )
             .map_err(|error| *error.cause)?;
-        let call =
-            super::commands::admit_with_binding_turn(shared, invocation, options, Some(turn))
-                .map_err(|error| *error.error.cause)?;
-        let response = call.response().await.map_err(|error| {
-            let cause = match error.cause.as_ref() {
-                CellDispatchError::Archive(_) => "archive",
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => "deadline",
-                cause if cause.refusal().is_some() => "refusal",
-                _ => "execution",
-            };
-            tracing::debug!(
-                target: "cellar::raft::binding",
-                phase = "target-reservation-response",
-                command = ?id,
-                ?minimum,
-                cause,
-                ambiguous = error.ambiguous,
-            );
-            error.cause.refusal().cloned().map_or(
-                CellDispatchError::Execution(ExecutionError::Uncertain),
-                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
-            )
-        })?;
+        let call = super::commands::admit_with_binding_turn(
+            shared,
+            invocation,
+            options.clone(),
+            Some(turn),
+        )
+        .map_err(|error| *error.error.cause)?;
+        let response = match call.response().await {
+            Ok(response) => response,
+            Err(error) => {
+                let cause = match error.cause.as_ref() {
+                    CellDispatchError::Archive(_) => "archive",
+                    CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => "deadline",
+                    cause if cause.refusal().is_some() => "refusal",
+                    _ => "execution",
+                };
+                tracing::debug!(
+                    target: "cellar::raft::binding",
+                    phase = "target-reservation-response",
+                    command = ?id,
+                    ?minimum,
+                    cause,
+                    ambiguous = error.ambiguous,
+                );
+                let refusal = error.cause.refusal().cloned();
+                // Identity inspection refuses a sequence that another request
+                // already committed. Only an allocator that has advanced past
+                // this sequence attributes the conflict to that loss; any other
+                // conflict keeps its typed refusal.
+                if refusal == Some(CommandFailure::CommandConflict)
+                    && next_system(
+                        shared,
+                        dispatcher,
+                        options,
+                        cell.clone(),
+                        route.clone(),
+                        deadline,
+                    )
+                    .await
+                    .is_ok_and(|next| sequence_lost(id, next))
+                {
+                    return Ok(Reservation::LostSequence(id));
+                }
+                return Err(refusal.map_or(
+                    CellDispatchError::Execution(ExecutionError::Uncertain),
+                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                ));
+            }
+        };
         if !matches!(response.result(), [0 | 1]) || response.durability() < minimum {
             return Err(CellDispatchError::Invalid("binding reservation proof"));
         }
-        Ok(BindingTargetProof::Command(response))
+        Ok(Reservation::Proven(BindingTargetProof::Command(response)))
     }
 
     /// Authenticate pre-arm cleanup under the target's current term before
@@ -632,6 +707,39 @@ impl CellGroupController {
     }
 }
 
+/// One reservation attempt either proves the target or lost its allocated
+/// system sequence to another committed request before any proposal.
+enum Reservation {
+    Proven(BindingTargetProof),
+    LostSequence(CommandId),
+}
+
+/// The allocator issues one past the last committed sequence. A fresh read
+/// beyond `allocated` proves that another request committed it first.
+fn sequence_lost(allocated: CommandId, next: CommandId) -> bool {
+    next.client == allocated.client && next.sequence() > allocated.sequence()
+}
+
+/// Wait one retry interval, bounded by the original deadline.
+async fn pause_before(shared: &Shared, deadline: u64) -> Result<(), CellDispatchError> {
+    let now = shared
+        .domain
+        .mono_ms()
+        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+    if now >= deadline {
+        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+    }
+    shared
+        .domain
+        .sleep_until(
+            now.saturating_add(shared.limits.retry_interval_ms)
+                .min(deadline),
+        )
+        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .await;
+    Ok(())
+}
+
 fn binding_target_remaining(
     shared: &Shared,
     deadline: u64,
@@ -785,5 +893,31 @@ async fn next_local_client(
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_advanced_allocator_attributes_a_conflict_to_a_lost_sequence() {
+        let client = ClientId::new([7; 16]).unwrap();
+        let allocated = CommandId::new(client, 20).unwrap();
+        // Another request committed the allocated sequence first.
+        assert!(sequence_lost(
+            allocated,
+            CommandId::new(client, 21).unwrap()
+        ));
+        // Nothing committed it, so the conflict came from the reservation.
+        assert!(!sequence_lost(
+            allocated,
+            CommandId::new(client, 20).unwrap()
+        ));
+        // A different client's counter proves nothing about this sequence.
+        assert!(!sequence_lost(
+            allocated,
+            CommandId::new(ClientId::new([8; 16]).unwrap(), 30).unwrap()
+        ));
     }
 }

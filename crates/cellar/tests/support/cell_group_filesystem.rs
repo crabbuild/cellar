@@ -81,6 +81,10 @@ fn erase_quiescent_filesystem(storage: &Storage, fs: &Filesystem) -> Result<()> 
 
 fn leave_unlinked_file(fs: &Filesystem) -> Result<()> {
     const CHUNK: usize = 64 * 1024;
+    // Finish reclamation that earlier commands left for scheduled maintenance,
+    // such as the range a truncating write discarded. Each collection below
+    // then measures only this file.
+    while fs.collect_garbage()? > 0 {}
     fs.write_file("/garbage", &vec![7; 3 * CHUNK])?;
     let held = fs.open("/garbage", OpenOptions::read_write())?;
     fs.rename("/garbage", "/rewritten")?;

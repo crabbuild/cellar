@@ -548,17 +548,19 @@ async fn run(
             eprintln!("SQL binding {method}: elapsed_ms={} completed={}", cellar::asyncrt::mono_ms()-started, result.is_ok());
             let result = result.with_context(|| format!("SQL binding {method}"))?;
             ensure!(serde_json::from_slice::<serde_json::Value>(&result.result)? == *expected, "SQL binding {method}: {:?}", result.result);
-            // Eligible local metadata supplies only a locator: one source
-            // checkpoint and one final result remain required. A cold locator
-            // retains ordinary enrollment/selection; an undeclared call emits
-            // no child. Observe actual eligibility, not follower catchup timing.
+            // Eligible local metadata supplies only a locator. The source still
+            // proves its reservation request, then the armed target
+            // reservation before dispatch, then the final result. A cold
+            // locator retains ordinary enrollment/selection; an undeclared call
+            // emits no child. Observe actual eligibility, not follower catchup
+            // timing.
             let hints = applied_hints(&cluster)?.checked_sub(hints_before)
                 .context("binding observations regressed")?;
             ensure!(hints <= 1, "SQL binding {method}: duplicated locator selection");
             let mutations = if *method == "Undeclared" { ensure!(hints == 0); 1 }
-                else if hints == 1 { 2 } else { 3 };
+                else if hints == 1 { 3 } else { 4 };
             ensure!(result.version.sequence.get() == source_sequence + mutations,
-                "SQL binding {method}: redundant source mutations: {} -> {}",
+                "SQL binding {method}: redundant source mutations: {} -> {} applied_hints={hints}",
                 source_sequence, result.version.sequence.get());
             eprintln!("SQL binding {method}: applied_hints={hints} source_mutations={mutations}");
             source_sequence = result.version.sequence.get();

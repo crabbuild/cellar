@@ -46,18 +46,29 @@ fn recovery_count(snapshot: &RaftPerformanceSnapshot, name: &str) -> u64 {
         .map_or(0, |counter| counter.value)
 }
 
+/// `closed` holds the final counters of the processes a retained restart
+/// closed. Their recovery can settle the obligation before they join the
+/// close, and no restarted process inherits that count.
 pub(super) async fn wait_for_settlement(
     cluster: &ManagedCluster,
     initial: &[RaftPerformanceSnapshot],
-    retained: bool,
+    closed: Option<&[RaftPerformanceSnapshot]>,
 ) -> Result<()> {
     const CLAIMS: &str = "cell_binding_recovery_claims";
     const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
     ensure!(initial.len() == cluster.hosts.len());
+    ensure!(closed.is_none_or(|closed| closed.len() == initial.len()));
+    let retained = closed.is_some();
+    let settled_before_restart = closed.is_some_and(|closed| {
+        closed.iter().zip(initial).any(|(closed, before)| {
+            closed.source == before.source
+                && recovery_count(closed, SETTLEMENTS) > recovery_count(before, SETTLEMENTS)
+        })
+    });
     // No application request or receipt lookup may drive recovery here.
     cellar::asyncrt::timeout(Duration::from_secs(60), async {
         loop {
-            let mut settled = false;
+            let mut settled = settled_before_restart;
             for (host, before) in cluster.hosts.iter().zip(initial) {
                 let after = host.performance();
                 ensure!(
@@ -87,8 +98,18 @@ pub(super) async fn wait_for_settlement(
             .enumerate()
             .map(|(voter, (host, before))| {
                 let after = host.performance();
+                let closed = closed.and_then(|closed| closed.get(voter)).map_or_else(
+                    String::new,
+                    |closed| {
+                        format!(
+                            ", closed claims {}, closed settlements {}",
+                            recovery_count(closed, CLAIMS),
+                            recovery_count(closed, SETTLEMENTS),
+                        )
+                    },
+                );
                 format!(
-                    "voter {voter}: claims {} to {}, settlements {} to {}, restarted {}",
+                    "voter {voter}: claims {} to {}, settlements {} to {}, restarted {}{closed}",
                     recovery_count(before, CLAIMS),
                     recovery_count(&after, CLAIMS),
                     recovery_count(before, SETTLEMENTS),
@@ -298,16 +319,16 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                 .command(&contract, input.clone(), original.clone())
                 .boxed();
             let call = cut.hold(call).await?;
-            let result = if retained {
+            let (result, closed) = if retained {
                 let (joined, result) = futures_util::future::join(
-                    Box::pin(named_service::restart(&mut cluster)),
+                    Box::pin(named_service::restart_reporting(&mut cluster)),
                     call,
                 )
                 .await;
-                joined.context("joined retained restart after committed Ack")?;
-                result
+                let closed = joined.context("joined retained restart after committed Ack")?;
+                (result, Some(closed))
             } else {
-                call.await
+                (call.await, None)
             };
             ensure!(
                 result
@@ -321,7 +342,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                 .unwrap()
                 .clone()
                 .context("actual committed Ack receipt")?;
-            wait_for_settlement(&cluster, &initial, retained).await?;
+            wait_for_settlement(&cluster, &initial, closed.as_deref()).await?;
             let ready = invoke(&cluster, &sink, 2, minimum, "RecoveryReady", json!(null)).await?;
             ensure!(
                 ready.result == b"true",

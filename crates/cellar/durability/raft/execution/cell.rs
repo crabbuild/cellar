@@ -856,6 +856,16 @@ impl CellPrivateExecutor {
             .map(|pending| pending.result.clone())
     }
 
+    /// The pending final command only reserves or retires a binding sequence,
+    /// so a parked native instance still matches the image it commits.
+    pub(crate) fn pending_binding_maintenance(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.rpc_step.is_none()
+                && pending.receipt_settlement.is_none()
+                && binding_seal::maintains_bindings(&pending.request.operation)
+        })
+    }
+
     /// Resolve the original request without requiring the original log entry.
     /// Missing receipts cannot retire an ambiguous same-term proposal. The
     /// caller must close this disposable producer after successful resolution.

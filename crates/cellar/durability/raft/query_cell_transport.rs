@@ -634,7 +634,7 @@ impl Gateway {
                     timeout: Duration::from_millis(call.timeout_ms),
                     max_attempts: 1,
                 },
-                call.admission,
+                (call.admission, call.source_proven),
                 crate::raft::cell_groups::RemoteMutationRoute {
                     group,
                     schema,

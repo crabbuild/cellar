@@ -311,6 +311,11 @@ Ordinary Storage and application continuations still require a healthy writer;
 the I/O scope grants neither SQL access nor additional dispatch authority. The
 same owned task, buffer admission, cancellation and original deadlines cover
 both phases, without a detached task or another command admission slot.
+A call to the parent's own cell commits its target sequence reservation on that
+cell while the parent is parked. Reservation and sequence retirement write only
+framework rows, so their settlement advances the parked native instance's fence
+to the committed image under the same leader. Any other commit to the cell
+retires that instance.
 
 A successful call verifies the target receipt's identity, history and durability
 before marking its private source intent resolved. The next source effect or final
@@ -324,6 +329,9 @@ ambiguous result or a transient leadership or availability refusal. The task
 keeps its target history, input and minimum durability. It stops retrying at the
 parent's original deadline, on fence loss or on abort. An earlier ambiguous
 attempt keeps the outcome ambiguous until the original receipt proves it.
+A child callback that fails before staging any root checkpoint, such as a
+response over the result bound, rolled back every write it made. Its refusal is
+known, so the parent receives it without a retry.
 
 The child's fresh source proof can run while the parent and child hold the
 ordinary controller and namespace invocation slots. Authenticated binding
@@ -446,6 +454,14 @@ schema and incarnation still apply. The target allocates its own private system
 sequence; its response binds the immutable retirement request and proves the
 original target minimum. Source and target response admission are released before
 loopback work needs the same SQL/archive slot.
+
+A target reservation takes the next sequence of the same private system client
+that the target cell's own effect commands use. One of those commands, such as a
+claim for the target's own finished callback, can commit that sequence first.
+Identity inspection then refuses the reservation at stage, before any proposal.
+When a fresh allocator read is past the refused sequence, the target takes a new
+turn, repeats the source proof and reservation observation, and allocates again
+within the original deadline. Any other conflict keeps its typed refusal.
 
 A final source command settles only the claimed metadata digest and exact lane
 serial at the original source minimum. It releases that lane, discards the

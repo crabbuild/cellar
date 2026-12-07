@@ -363,6 +363,9 @@ pub(crate) struct CellSqlStageFailure {
     pub before_enqueue: bool,
     /// The SQL worker proved this RPC was refused before application entry.
     pub refused_before_rpc_entry: bool,
+    /// The SQL worker proved this RPC's callback failed before it staged any
+    /// root checkpoint, so the attempt's private writes all rolled back.
+    pub failed_before_checkpoint: bool,
     /// The writer lease refused before enqueue or application callback entry.
     pub writer_busy: bool,
     /// Only a received, fitting node/group reservation refusal grants this.
@@ -376,6 +379,7 @@ impl CellSqlStageFailure {
             unresolved: false,
             before_enqueue: false,
             refused_before_rpc_entry: false,
+            failed_before_checkpoint: false,
             writer_busy: false,
             capacity_wait: None,
         }
@@ -397,6 +401,8 @@ pub enum CellSqlOutcome {
     Receipt(Box<CellSqlReceipt>),
     /// A received overload before starting the application RPC.
     OverloadedBeforeRpcEntry,
+    /// A received callback failure before any staged root checkpoint.
+    FailedBeforeCheckpoint(ExecutionError),
     Submitted,
     Reconciled(CellSqlReconciliation),
     /// The exact producer is retained, with no receipt or non-commit proof.
@@ -1089,12 +1095,18 @@ impl CellGroupSqlPool {
             unresolved: true,
             before_enqueue: false,
             refused_before_rpc_entry: false,
+            failed_before_checkpoint: false,
             writer_busy: false,
             capacity_wait: None,
         })? {
             Ok(CellSqlOutcome::OverloadedBeforeRpcEntry) => {
                 let mut failure = self.stage_failure(overloaded(), false);
                 failure.refused_before_rpc_entry = true;
+                Err(failure)
+            }
+            Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)) => {
+                let mut failure = self.stage_failure(error, false);
+                failure.failed_before_checkpoint = true;
                 Err(failure)
             }
             result => result.map_err(|error| self.stage_failure(error, false)),
@@ -1280,6 +1292,7 @@ impl CellGroupSqlPool {
                 unresolved: true,
                 before_enqueue: false,
                 refused_before_rpc_entry: false,
+                failed_before_checkpoint: false,
                 writer_busy: false,
                 capacity_wait: None,
             })?

@@ -10,6 +10,7 @@ pub(in crate::raft::cell_groups) struct CellQueryExecution {
     dispatcher: CellGroupDispatcher,
     request: Arc<CellQueryRequest>,
     admission: QueryAdmission,
+    source_proven: bool,
     local_registration_error: Option<RegistrationError>,
     attempt: CellRouteAttempt,
     leader_hint: Option<cellar_logic::consensus::MemberId>,
@@ -36,6 +37,7 @@ impl CellQueryInvocation {
             dispatcher: self.dispatcher.clone(),
             request: self.request.clone(),
             admission: self.admission,
+            source_proven: self.lane.is_source_read(),
             local_registration_error: self.local_registration_error.clone(),
             attempt: attempt.clone(),
             leader_hint: None,
@@ -113,6 +115,7 @@ impl CellQueryExecution {
         let call = crate::raft::query_wire::cell::CellQueryCall {
             request: (*self.request).clone(),
             admission: self.admission,
+            source_proven: self.source_proven,
             timeout_ms,
             route_epoch: attempt.route().epoch.get(),
             birth_digest: attempt.route().birth_digest,

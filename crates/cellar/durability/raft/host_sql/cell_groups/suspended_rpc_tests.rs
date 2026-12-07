@@ -76,3 +76,27 @@ fn primed_checkpoint_submission_keeps_pending_owner_and_its_wake() {
     ));
     assert_eq!(polls.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn contended_yield_keeps_a_completed_wake() {
+    // Owned I/O completed before a pass that observes writer contention.
+    let ready = AtomicBool::new(true);
+    // The yield parks without polling; the completed wake must survive it.
+    assert!(take_poll(&ready, true, true));
+    assert!(
+        ready.load(Ordering::Acquire),
+        "contended yield consumed the wake"
+    );
+    // The next pass polls the parked frame and consumes that wake.
+    assert!(take_poll(&ready, true, false));
+    assert!(!ready.load(Ordering::Acquire));
+    // Without a wake, an admitted frame that need not yield stays queued.
+    assert!(!take_poll(&ready, true, false));
+    // A yield without a prior wake still parks, and leaves no wake behind.
+    assert!(take_poll(&ready, true, true));
+    assert!(!ready.load(Ordering::Acquire));
+    // A refused frame is taken to deliver its failure, keeping any wake.
+    ready.store(true, Ordering::Release);
+    assert!(take_poll(&ready, false, false));
+    assert!(ready.load(Ordering::Acquire));
+}

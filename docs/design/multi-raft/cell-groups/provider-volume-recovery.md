@@ -4,10 +4,11 @@
 
 Status: approved by the user on 2026-12-06 for
 [case 25](primitive-acceptance-cases.md#25-primitives_payload_reference_publication_and_gc).
-Implementation has not started. Approval accepts the policy, operation
-states and qualification below. It does not admit any provider: the Docker
-local volume driver stays ineligible until a provider proves exclusive
-physical custody, as stated below.
+Approval accepts the policy, operation states and qualification below. It
+does not admit any provider: the Docker local volume driver stays ineligible
+until a provider proves exclusive physical custody, as stated below. The
+provider side is implemented without a qualification run; see
+[implementation status](#implementation-status).
 
 The Docker local volume driver remains ineligible for checkpointed volumes.
 In the Docker lab, a separately started container mounted and modified a volume
@@ -24,6 +25,34 @@ Quorum and S3 proofs for the cell cover its SQLite state and provider-operation
 receipts. Docker volume contents require their own recovery proof. An
 application process can modify files after an `exec` receipt returns, including
 after the originating invocation or leader term ends.
+
+## Implementation status
+
+The provider side of this design is implemented, without a qualification run:
+
+- An independent custody authority,
+  [`controller::volume`](../../../../crates/cellar-container/controller/volume/mod.rs),
+  enforces exclusive writes while the controller is offline and verifies the
+  exact volume instance after a restart.
+- It captures quiesced bytes into content-addressed manifests and installs a
+  selected manifest into a fresh, isolated instance. It reconciles lost
+  replies under the original operation IDs.
+- The Docker backend's typed operator boundary for these steps is described
+  in [checkpointed workspace volumes](../../../../crates/cellar-container/docker.md#checkpointed-workspace-volumes).
+
+Still open:
+
+- Cell-side binding of the manifest to the exact archive cut. This covers
+  steps 4 and 5 of [capturing a cut](#capturing-a-cut) and
+  [transferring the retention hold](#transferring-the-retention-hold).
+  `release_volume` currently trusts the operator's publication evidence.
+- Restore into a fresh incarnation of the same cell, which needs the
+  controller's history recovery, and managed Sandbox recovery into a fresh
+  cell history. Restore into another cell's fresh binding is implemented.
+- Advertising the checkpointed profile in the class provider declaration.
+- Payload catalog accounting. The authority's chunk and manifest writes go to
+  its own object-store prefix and are not yet recorded as scoped allocations
+  in the payload ownership catalog.
 
 ## Recovery policy
 

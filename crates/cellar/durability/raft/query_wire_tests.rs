@@ -433,6 +433,7 @@ fn cell_observation() -> crate::raft::version::CellVersionObservation {
 fn cell_call(consistency: crate::raft::cell_groups::CellQueryConsistency) -> cell::CellQueryCall {
     cell::CellQueryCall {
         admission: crate::application::consensus::QueryAdmission::Public,
+        source_proven: false,
         request: crate::raft::cell_groups::CellQueryRequest {
             invocation: ProposalId::new([91; 16]).unwrap(),
             contract: OperationContract {
@@ -888,6 +889,66 @@ fn binding_commands_authenticate_distinct_peer_purposes_and_bodies() {
             assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
         }
     }
+}
+
+#[test]
+fn source_read_marker_survives_forwarding_and_never_marks_a_proof() {
+    use crate::application::consensus::QueryAdmission;
+    use crate::raft::cell_groups::CellQueryConsistency;
+
+    type Decode = fn(&[u8], usize) -> Result<cell::CellQueryCall, TransportError>;
+    let mut call = cell_call(CellQueryConsistency::Linearizable);
+    for (admission, decode, marker) in [
+        (
+            QueryAdmission::Public,
+            cell::CellQueryCall::decode as Decode,
+            8,
+        ),
+        (
+            QueryAdmission::Event(Durability::Quorum),
+            cell::CellQueryCall::decode_event,
+            9,
+        ),
+        (
+            QueryAdmission::QueueOperator(Durability::S3),
+            cell::CellQueryCall::decode_queue,
+            9,
+        ),
+    ] {
+        call.admission = admission;
+        for source_proven in [false, true] {
+            call.source_proven = source_proven;
+            let bytes = call.encode(4096).unwrap();
+            assert_eq!(bytes[marker], u8::from(source_proven));
+            let decoded = decode(&bytes, 4096).unwrap();
+            assert_eq!(decoded.source_proven, source_proven);
+            assert_eq!(decoded.encode(4096).unwrap(), bytes);
+            let mut malformed = bytes;
+            malformed[marker] = 2;
+            assert!(matches!(
+                decode(&malformed, 4096),
+                Err(TransportError::Protocol)
+            ));
+        }
+    }
+    // A binding source decision read keeps its own proof lane: neither side
+    // accepts the source-read marker on it.
+    call.admission = QueryAdmission::BindingPrepare(Durability::Quorum);
+    call.request.contract = crate::raft::execution::binding_seal::prepare_query_contract();
+    call.source_proven = true;
+    assert!(matches!(call.encode(4096), Err(TransportError::Protocol)));
+    call.source_proven = false;
+    let mut bytes = call.encode(4096).unwrap();
+    assert!(
+        !cell::CellQueryCall::decode_binding_prepare(&bytes, 4096)
+            .unwrap()
+            .source_proven
+    );
+    bytes[9] = 1;
+    assert!(matches!(
+        cell::CellQueryCall::decode_binding_prepare(&bytes, 4096),
+        Err(TransportError::Protocol)
+    ));
 }
 
 #[test]

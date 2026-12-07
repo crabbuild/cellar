@@ -142,7 +142,9 @@ pub(super) fn start(
             let usage = core.controller.usage();
             let retained = usage.retained_commands
                 + usage.binding_proofs.items
-                + usage.forwarded_binding_proofs.items;
+                + usage.forwarded_binding_proofs.items
+                + usage.source_reads.items
+                + usage.forwarded_source_reads.items;
             let report = capture(&core, retained, quiesced && retained == 0);
             let log = core.log.close().await.err().map(Arc::new);
             let result = match (controller, log, report) {

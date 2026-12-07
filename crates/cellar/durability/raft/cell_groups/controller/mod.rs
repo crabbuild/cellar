@@ -74,12 +74,13 @@ pub struct CellGroupControllerLimits {
     pub retry_interval_ms: u64,
     /// Ordinary commands, queries, enrollments and registrations, including
     /// queued work and unconsumed responses. Also bounds each independent
-    /// S3 settlement and binding proof lane.
+    /// S3 settlement, binding proof and source read lane.
     pub max_commands: usize,
     /// Invocation, input and option retention. Ordinary calls, S3 settlement,
-    /// native callbacks, and each of the two binding proof lanes have this
-    /// byte ceiling. Reserve five times this value. SQL captures, apply and
-    /// query results retain separate SQL pool admission.
+    /// native callbacks, and each of the two binding proof and two source
+    /// read lanes have this byte ceiling. Reserve seven times this value.
+    /// SQL captures, apply and query results retain separate SQL pool
+    /// admission.
     pub max_command_bytes: usize,
     /// Native callbacks (Queue deliveries, alarms, outbox and other leader-side
     /// work) admitted concurrently on this node, each on a distinct cell, within
@@ -127,6 +128,10 @@ pub struct CellGroupControllerUsage {
     pub archive_settlement: super::CellGroupAdmissionUsage,
     pub binding_proofs: super::CellGroupAdmissionUsage,
     pub forwarded_binding_proofs: super::CellGroupAdmissionUsage,
+    /// Leaf reads that admitted commands issue for their proven sources,
+    /// initiated on this node or received from another replica.
+    pub source_reads: super::CellGroupAdmissionUsage,
+    pub forwarded_source_reads: super::CellGroupAdmissionUsage,
     /// `max_callbacks` bounded internal callbacks can wait for ordinary child commands independently.
     pub callbacks: super::CellGroupAdmissionUsage,
     pub groups: usize,
@@ -183,6 +188,8 @@ struct Shared {
     commands: Arc<crate::raft::budget::Budget>,
     binding_proofs: Arc<crate::raft::budget::Budget>,
     forwarded_binding_proofs: Arc<crate::raft::budget::Budget>,
+    source_reads: Arc<crate::raft::budget::Budget>,
+    forwarded_source_reads: Arc<crate::raft::budget::Budget>,
     callbacks: Arc<crate::raft::budget::Budget>,
     callback_cells: Arc<admission::CallbackCells>,
     binding_turns: Arc<admission::CallbackCells>,
@@ -355,11 +362,12 @@ impl CellGroupController {
         }
         runtime.admit()?;
         let domain = runtime.log().domain();
-        // Both proof lanes can queue while ordinary commands and callbacks
-        // retain their slots. Forwarded proofs cannot wait on other forwarding
-        // requests to release the receiving node's admission.
+        // Both proof and both source read lanes can queue while ordinary
+        // commands and callbacks retain their slots. Forwarded reads cannot
+        // wait on other forwarding requests to release the receiving node's
+        // admission.
         let (requests, receiver) =
-            tokio::sync::mpsc::channel(3 * limits.max_commands + limits.max_callbacks);
+            tokio::sync::mpsc::channel(5 * limits.max_commands + limits.max_callbacks);
         let shared = Arc::new(Shared {
             admission_configuration: Mutex::new(()),
             public: OnceLock::new(),
@@ -372,6 +380,8 @@ impl CellGroupController {
             commands: commands::budget(limits),
             binding_proofs: commands::budget(limits),
             forwarded_binding_proofs: commands::budget(limits),
+            source_reads: commands::budget(limits),
+            forwarded_source_reads: commands::budget(limits),
             callbacks: crate::raft::budget::Budget::new(
                 limits.max_command_bytes,
                 limits.max_callbacks,
@@ -510,6 +520,10 @@ impl CellGroupController {
             binding_proofs: super::CellGroupAdmissionUsage::read(&shared.binding_proofs),
             forwarded_binding_proofs: super::CellGroupAdmissionUsage::read(
                 &shared.forwarded_binding_proofs,
+            ),
+            source_reads: super::CellGroupAdmissionUsage::read(&shared.source_reads),
+            forwarded_source_reads: super::CellGroupAdmissionUsage::read(
+                &shared.forwarded_source_reads,
             ),
             callbacks: super::CellGroupAdmissionUsage::read(&shared.callbacks),
             active_effects: shared.active_effects.load(Ordering::Acquire),

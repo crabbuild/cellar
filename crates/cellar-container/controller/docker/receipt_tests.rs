@@ -41,6 +41,7 @@ async fn fixture_with_outbound(
     eprintln!("retained Docker receipt concurrency: {}", root.display());
     let resource = outbound.as_ref().map(|_| "a".repeat(64));
     let options = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: root.join("unopened-engine.sock"),
         binding: "DOCKER".into(),
@@ -85,7 +86,7 @@ async fn fixture_with_outbound(
         .blocking(move || Journal::create(policy, fs, "receipt-fixture-engine".into()))?
         .await??;
     let backend = Arc::new(DockerBackend {
-        engine: Engine::new(&options),
+        engine: Engine::new(&options).unwrap(),
         identity,
         domain,
         journal,

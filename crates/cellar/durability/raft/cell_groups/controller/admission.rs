@@ -216,6 +216,8 @@ impl CellGroupController {
             || shared.commands.usage().1 != 0
             || shared.binding_proofs.usage().1 != 0
             || shared.forwarded_binding_proofs.usage().1 != 0
+            || shared.source_reads.usage().1 != 0
+            || shared.forwarded_source_reads.usage().1 != 0
             || shared.callbacks.usage().1 != 0
             || shared.active_effects.load(Ordering::Acquire) != 0
             || !shared.groups.shutdown_states_valid()
@@ -253,6 +255,8 @@ impl CellGroupController {
             || shared.commands.usage().1 != 0
             || shared.binding_proofs.usage().1 != 0
             || shared.forwarded_binding_proofs.usage().1 != 0
+            || shared.source_reads.usage().1 != 0
+            || shared.forwarded_source_reads.usage().1 != 0
             || shared.callbacks.usage().1 != 0
             || shared.active_effects.load(Ordering::Acquire) != 0
         {

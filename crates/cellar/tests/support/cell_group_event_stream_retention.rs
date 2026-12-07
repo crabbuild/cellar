@@ -318,22 +318,66 @@ async fn recreate_subscription(
 
 async fn move_service(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
     let old = managed_fixture::leader(&cluster.hosts, group).await?;
-    let successor = (old + 1) % cluster.hosts.len();
+    transfer_service(cluster, group, (old + 1) % cluster.hosts.len()).await
+}
+
+/// Lead `group` from the node that leads `with`.
+async fn colocate_service(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    with: GroupHistory,
+) -> Result<()> {
+    let node = managed_fixture::leader(&cluster.hosts, with).await?;
+    if managed_fixture::leader(&cluster.hosts, group).await? != node {
+        transfer_service(cluster, group, node).await?;
+    }
+    ensure!(
+        managed_fixture::leader(&cluster.hosts, with).await? == node,
+        "the colocated service's peer changed leaders"
+    );
+    Ok(())
+}
+
+async fn transfer_service(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    successor: usize,
+) -> Result<()> {
+    let old = managed_fixture::leader(&cluster.hosts, group).await?;
     let member = MemberId::new(u64::try_from(successor)? + 1)?;
     let source = cluster.hosts[old].group(group)?;
     let target = cluster.hosts[successor].group(group)?;
     let previous = source.replication_status(TIMEOUT).await?;
-    source
-        .transfer_leadership(
-            LeadershipTransfer {
-                target: member,
-                expected_term: previous.term,
-                expected_revision: previous.membership_revision,
-            },
-            TIMEOUT,
-        )
-        .await
-        .context("transfer the EventStream service leader")?;
+    let transfer = LeadershipTransfer {
+        target: member,
+        expected_term: previous.term,
+        expected_revision: previous.membership_revision,
+    };
+    let deadline = cellar::asyncrt::mono_ms().saturating_add(u64::try_from(TIMEOUT.as_millis())?);
+    let remaining = || -> Result<Duration> {
+        Ok(Duration::from_millis(
+            deadline
+                .checked_sub(cellar::asyncrt::mono_ms())
+                .filter(|ms| *ms != 0)
+                .context("EventStream service leader transfer admission deadline")?,
+        ))
+    };
+    loop {
+        match source.transfer_leadership(transfer, remaining()?).await {
+            Ok(()) => break,
+            // The owner refuses before any handoff starts while it applies,
+            // repairs membership or waits for the target to catch up. Keep
+            // the same fences and budget; never retry an unknown outcome.
+            Err(RuntimeError::NotReady) => {
+                cellar::asyncrt::sleep(Duration::from_millis(20).min(remaining()?)).await;
+            }
+            Err(error) => {
+                return Err(
+                    anyhow::Error::from(error).context("transfer the EventStream service leader")
+                );
+            }
+        }
+    }
     let membership = cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
             let current = target.status().await?;
@@ -387,13 +431,14 @@ async fn restart_after_committed_ack(
         "committed Ack changed the original leased receipt"
     );
     let (joined, result) =
-        futures_util::future::join(Box::pin(named_service::restart(cluster)), parent).await;
-    joined.context("restart after the committed retention Ack")?;
+        futures_util::future::join(Box::pin(named_service::restart_reporting(cluster)), parent)
+            .await;
+    let closed = joined.context("restart after the committed retention Ack")?;
     let error = result
         .err()
         .context("held Ack parent returned business output")?;
     ensure!(error.command == original.id && error.ambiguous);
-    ack_recovery::wait_for_settlement(cluster, &initial, true).await?;
+    ack_recovery::wait_for_settlement(cluster, &initial, Some(&closed)).await?;
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let recovered = cluster.hosts[leader].cell(consumer.clone())?;
     binding_recovery::interrupted(&recovered, &recovered.contract("HoldAck")?, input, original)
@@ -637,6 +682,21 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &Arc<ack_recovery::AckCut>)
         "99999999999999999999999999999999",
     )
     .await?;
+    // The consumer's command and the catalog's ingress child then hold both of
+    // that node's ordinary slots when ingress submits its broker command. A
+    // remote broker reserves that child first, so the submission meets the full
+    // source-node lane. Retirement must still answer within the consumer's
+    // deadline.
+    colocate_service(cluster, catalog, cluster.history).await?;
+    let consumer_node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    if managed_fixture::leader(&cluster.hosts, broker).await? == consumer_node {
+        move_service(cluster, broker).await?;
+    }
+    ensure!(
+        managed_fixture::leader(&cluster.hosts, catalog).await? == consumer_node
+            && managed_fixture::leader(&cluster.hosts, broker).await? != consumer_node,
+        "retirement placement changed before the forced call"
+    );
     retirement::qualify(
         cluster,
         (broker, catalog),

@@ -615,6 +615,11 @@ event (`crates/cellar/application/consensus/group_client/sql_ingress.rs:924-941`
 - with sticky ambiguity: the intent is recorded as refused, and `CallError`
   reports a known outcome, only if no attempt was ambiguous.
 
+A callback that fails before it stages any root checkpoint leaves no attempt
+ambiguous. Its SQL worker proves that every private write rolled back, so the
+task returns the refusal at once. Retrying would only rerun the failure, as a
+response over the result bound does, until the parent's deadline.
+
 Stateless ingress gets the same rule for every origin, not only WebSocket
 events, and keeps its proof that another request consumed the sequence
 (`sql_ingress.rs:896-924`).

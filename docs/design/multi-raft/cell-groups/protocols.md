@@ -1024,6 +1024,43 @@ still requires the original deadline, exact source identity and route,
 linearizable selection, and the declared durability proof. A positive S3
 decision also requires the independently archived cut and a fresh source check.
 
+### Source-proven read admission
+
+A handler running under framework dispatch can read a resource through its
+read binding. For example, an EventStream catalog retirement reads its broker's
+metadata before it commits. The handler's command and its binding parent can
+already occupy every ordinary controller slot on that node. Such a source-proven
+leaf read therefore uses an independent controller byte and item budget. A read
+received from another replica uses a second budget. Each uses `max_commands`
+and `max_command_bytes` as its ceiling, so a node reserves seven times
+`max_command_bytes` across its ordinary, S3, callback, proof and source-read
+lanes. Both budgets retain admission through physical read completion and
+response delivery. A read refused by a full lane is overloaded and retries
+only within its original deadline.
+
+A remote attempt carries an authenticated source-read marker after the
+durability minimum. The receiver admits a marked read only in its forwarded
+source-read lane. A binding source decision read never carries the marker: the
+sender refuses to encode it and the receiver refuses to decode it, so proofs
+stay in their own lanes. Public and operator reads stay in the ordinary lane.
+The per-namespace dispatcher bank still admits source reads with ordinary
+calls. Size `max_invocations` above the deepest same-namespace call chain.
+
+### Nested binding command admission
+
+A binding child takes an ordinary slot on its source's node; a remote target
+takes another on its receiver. A receiver's refusal is definite. A source-node
+refusal retries the same child identity within the original deadline, so a third
+command led from one node can wait for slots that its own parent and grandparent
+hold. Size `max_commands` above the deepest same-node chain of application
+calls. A framework caller whose durable obligation retains the operation makes
+one admission attempt instead and records the known refusal: EventStream
+catalog ingress leaves its broker command to maintenance this way. A target led
+from the source's node also admits the child's reservation in that node's
+ordinary lane. When the lane stays full, the reservation's bounded routing
+attempts end the eager attempt with an ambiguous failure. The catalog records
+that failure the same way, and maintenance resumes the same child identity.
+
 ### Local command S3 response gate
 
 `CellGroupDispatcher::with_s3` binds local command settlement to a controller in
