@@ -582,6 +582,46 @@ async fn control_and_plugin_sockets_serve_the_same_authority() -> Result<()> {
     .await?;
     assert_eq!(seen["Err"], "");
     assert_eq!(seen["Volume"]["Name"], "workspace-vol");
+
+    // Docker looks a name up before removing it, and drops its record
+    // without calling the driver if the lookup fails. A retired instance's
+    // name therefore stays visible until Docker removes it.
+    let detached = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Unmount",
+        r#"{"Name":"workspace-vol","ID":"scaffold-1"}"#,
+    )
+    .await?;
+    assert_eq!(detached["Err"], "");
+    client.remove_volume("workspace-vol", instance).await?;
+    let retired = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Get",
+        r#"{"Name":"workspace-vol"}"#,
+    )
+    .await?;
+    assert_eq!(retired["Err"], "");
+    assert_eq!(retired["Volume"]["Name"], "workspace-vol");
+    assert_eq!(retired["Volume"]["Mountpoint"], "");
+    assert!(retired["Volume"]["Status"]["instance"].is_null());
+    let listed = plugin_call(&plugin_socket, "/VolumeDriver.List", "{}").await?;
+    assert_eq!(listed["Volumes"][0]["Name"], "workspace-vol");
+    let removed = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Remove",
+        r#"{"Name":"workspace-vol"}"#,
+    )
+    .await?;
+    assert_eq!(removed["Err"], "");
+    let forgotten = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Get",
+        r#"{"Name":"workspace-vol"}"#,
+    )
+    .await?;
+    assert!(!forgotten["Err"].as_str().unwrap_or_default().is_empty());
+    let listed = plugin_call(&plugin_socket, "/VolumeDriver.List", "{}").await?;
+    assert_eq!(listed["Volumes"], serde_json::json!([]));
     server.shutdown().await;
     assert!(CustodyClient::discover(&control_socket).await.is_err());
     Ok(())

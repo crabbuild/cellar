@@ -115,6 +115,11 @@ which are part of the backend's configuration digest.
   reports a name to Docker's lookups only after the backend presents it, once
   Docker has created the name through the driver under the Start's token. A
   restored or interrupted instance stays invisible to Docker until then.
+- Docker also looks a stored name up through the driver before it removes it,
+  and a failed lookup drops Docker's record and refuses the removal. Deletion
+  retires the instance first, so the authority keeps reporting a presented
+  name, with or without an instance, until Docker removes it through the
+  driver.
 - Docker attaches the volume only by consuming a single-use lease that the
   backend arms for one scaffold start. Attachments therefore refuse while the
   controller is offline, and the authority journals every refusal.
@@ -150,7 +155,8 @@ first, so these operations restore into another cell's fresh binding today.
 
 The backend tests drive the real authority through a fake Engine that
 forwards volume and container calls to the plugin socket and, like Docker,
-looks a volume up through the driver before it creates the volume. The
+looks a volume up through the driver before it creates or removes the
+volume. The
 `docker_custody_volume_excludes_offline_writers_and_restores_checkpoints`
 case in `native_cell_groups_docker` runs the same authority against a real
 Engine, which discovers it through a plugin spec file in

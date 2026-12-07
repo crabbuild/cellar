@@ -10,7 +10,12 @@
 //! returns that volume without calling the driver. The driver therefore
 //! reports only names the controller presented after Docker created them
 //! through this driver with the controller's token.
-use super::{journal::MountDecision, unix_now, CustodyFailure, VolumeCustody};
+//!
+//! Docker also looks a stored name up through its driver before removing it.
+//! A failed lookup makes it drop its own record and refuse the removal, so it
+//! never calls the driver's remove. A presented name therefore stays visible,
+//! with or without an instance, until Docker removes it through this driver.
+use super::{journal, journal::MountDecision, unix_now, CustodyFailure, VolumeCustody};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -175,27 +180,21 @@ impl VolumeCustody {
         })
     }
 
+    /// A presented name, whether or not an instance holds it now: Docker
+    /// removes a stored name only after its lookup still finds it.
     pub(super) fn plugin_volume(&self, name: &str) -> Result<Value> {
         self.journal.view(|state| {
             ensure!(
                 state.presented.contains(name),
                 CustodyFailure::UnknownVolume
             );
-            let volume = state
-                .volumes
-                .get(name)
-                .context(CustodyFailure::UnknownVolume)?;
-            let mountpoint = if volume.mounts.is_empty() {
-                PathBuf::new()
-            } else {
-                self.mountpoint(&volume.instance)
-            };
+            let volume = state.volumes.get(name);
             Ok(json!({
                 "Name": name,
-                "Mountpoint": mountpoint,
+                "Mountpoint": self.presented_mountpoint(volume),
                 "Status": {
                     "authority": hex::encode(state.authority),
-                    "instance": hex::encode(volume.instance),
+                    "instance": volume.map(|volume| hex::encode(volume.instance)),
                 },
             }))
         })
@@ -204,21 +203,24 @@ impl VolumeCustody {
     pub(super) fn plugin_volumes(&self) -> Result<Vec<Value>> {
         self.journal.view(|state| {
             Ok(state
-                .volumes
+                .presented
                 .iter()
-                .filter(|(name, _)| state.presented.contains(*name))
-                .map(|(name, volume)| {
+                .map(|name| {
                     json!({
                         "Name": name,
-                        "Mountpoint": if volume.mounts.is_empty() {
-                            PathBuf::new()
-                        } else {
-                            self.mountpoint(&volume.instance)
-                        },
+                        "Mountpoint": self.presented_mountpoint(state.volumes.get(name)),
                     })
                 })
                 .collect())
         })
+    }
+
+    /// Only an attached instance has a mountpoint.
+    fn presented_mountpoint(&self, volume: Option<&journal::Volume>) -> PathBuf {
+        match volume {
+            Some(volume) if !volume.mounts.is_empty() => self.mountpoint(&volume.instance),
+            _ => PathBuf::new(),
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 //! attached, detached or removed. Like Docker, it remembers a volume that a
 //! lookup finds through the driver without labels, creates through the
 //! driver only a name the driver does not report, and forgets a stored name
-//! that the driver no longer reports.
+//! that the driver no longer reports, refusing its removal.
 use super::*;
 use crate::controller::volume::{
     CheckpointStatus, CustodyFailure, CustodyLimits, CustodyOptions, CustodyServer, RestoreStatus,
@@ -198,6 +198,16 @@ impl FakeEngine {
                 self.container = None;
                 (204, Value::Null, Plugin::None)
             }
+            // A stored name the driver no longer reports is dropped, and its
+            // removal refused, without calling the driver's remove.
+            ("DELETE", _) if named("/volumes/") && !found => {
+                self.volume = None;
+                (
+                    404,
+                    json!({"message": format!("get {}: no such volume", volume.unwrap_or_default())}),
+                    Plugin::None,
+                )
+            }
             ("DELETE", _) if named("/volumes/") && self.container.is_none() => (
                 204,
                 Value::Null,
@@ -278,10 +288,12 @@ fn serve(
                             .unwrap_or_default();
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                         // Docker asks its drivers about a volume it looks up
-                        // by name or creates.
+                        // by name, creates or removes.
                         let lookup = match (method.as_str(), path.as_str()) {
                             ("POST", "/volumes/create") => body["Name"].as_str().map(str::to_owned),
-                            ("GET", path) => path.strip_prefix("/volumes/").map(str::to_owned),
+                            ("GET" | "DELETE", path) => {
+                                path.strip_prefix("/volumes/").map(str::to_owned)
+                            }
                             _ => None,
                         };
                         let mut found = false;
@@ -698,6 +710,8 @@ async fn custody_volume_checkpoint_holds_the_binding_until_release() -> Result<(
         );
 
         // Deletion retires the custody instance before Docker forgets it.
+        // Docker still finds the name when it removes it, and its removal
+        // through the driver withdraws the name from later lookups.
         let deleting = deleting(&identity, 4)?;
         controller.clone().activate(deleting.clone()).await?;
         execute(
@@ -710,6 +724,9 @@ async fn custody_volume_checkpoint_holds_the_binding_until_release() -> Result<(
         )
         .await?;
         assert!(fixture.engine.lock().unwrap().volume.is_none());
+        let plugin = fixture.engine.lock().unwrap().plugin.clone();
+        let lookup = driver(&plugin, "/VolumeDriver.Get", json!({"Name": volume})).await?;
+        assert!(!lookup["Err"].as_str().unwrap_or_default().is_empty());
         assert!(fixture.custody.inspect(volume).await.is_err());
         controller.shutdown().await?;
         backend.shutdown().await
