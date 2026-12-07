@@ -60,12 +60,18 @@ fn expired(error: &CellDispatchError) -> bool {
     }
 }
 
-async fn retired(host: &RaftCells) -> Result<()> {
+/// Wait until no SQL cell holds a writer. With `proofs`, exactly that many S3
+/// outputs must remain, and with none, every ordinary admission has drained.
+async fn retired(host: &RaftCells, proofs: Option<usize>) -> Result<()> {
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
             let usage = host.resource_usage();
+            let controller = &usage.host.controller;
             if usage.sql.as_ref().is_some_and(|sql| sql.active_cells == 0)
-                && usage.host.controller.archive_settlement.items == 1
+                && proofs.is_none_or(|proofs| {
+                    controller.archive_settlement.items == proofs
+                        && (proofs > 0 || controller.ordinary.items == 0)
+                })
             {
                 break;
             }
@@ -180,6 +186,8 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
         let request = options(1)?;
         let checkpoint = source.contract("Checkpoint")?;
         let mut pending = Box::pin(source.command(&checkpoint, b"{}".to_vec(), request.clone()));
+        // Issuing the command fixed its original deadline.
+        let deadline = cellar::asyncrt::mono_ms() + u64::try_from(request.timeout.as_millis())?;
         let observed = async {
             cellar::asyncrt::timeout(TIMEOUT, entered.notified()).await?;
             loop {
@@ -223,13 +231,18 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 ensure!(expired(error.cause.as_ref()), "checkpoint lost its typed original deadline: {error}");
                 ensure!(continued.load(Ordering::Acquire) == 0);
                 drop(first);
-                retired(host).await?;
-                ensure!(continued.load(Ordering::Acquire) == 0, "expired checkpoint resumed after healing");
+                retired(host, None).await?;
             }
             End::Cancel => {
                 drop(pending);
                 drop(first);
-                retired(host).await?;
+                // Dropping the response cancels nothing the controller
+                // admitted. The callback may take the released slot, but the
+                // held lease keeps its checkpoint unproven until the original
+                // deadline ends it.
+                let remaining = deadline.saturating_sub(cellar::asyncrt::mono_ms());
+                cellar::asyncrt::sleep(Duration::from_millis(remaining)).await;
+                retired(host, None).await?;
                 ensure!(continued.load(Ordering::Acquire) == 0, "cancelled callback resumed");
             }
             End::Close => {
@@ -248,7 +261,36 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 return Ok(());
             }
         }
+        // Past the original deadline, the effect owner settles the invocation
+        // in its receipt slot. The S3 proof of that settlement needs a new
+        // cut, which the shared verification lease holds back until its last
+        // consumer releases.
         drop(second);
+        let original = CellReceiptRequest {
+            id: request.id,
+            contract: checkpoint.clone(),
+            input: b"{}".to_vec(),
+            durability: Durability::S3,
+        };
+        let settled = binding_recovery::interrupted_receipt(&source, &original).await?;
+        ensure!(
+            settled == CommandFailure::Interrupted { command: request.id, checkpoints: 1 },
+            "expired checkpoint settled without its one committed root: {settled:?}"
+        );
+        let replay = source
+            .command(&checkpoint, b"{}".to_vec(), request)
+            .await
+            .err()
+            .context("expired checkpoint replayed as a completed invocation")?;
+        ensure!(
+            !replay.ambiguous && replay.cause.refusal() == Some(&settled),
+            "resend lost the settled interruption: {replay}"
+        );
+        ensure!(
+            calls.load(Ordering::Acquire) == 1 && continued.load(Ordering::Acquire) == 0,
+            "expired checkpoint resumed after healing"
+        );
+        retired(host, Some(0)).await?;
         Ok::<_, anyhow::Error>(())
     }).await.map_err(anyhow::Error::from).and_then(std::convert::identity);
     let joined =
