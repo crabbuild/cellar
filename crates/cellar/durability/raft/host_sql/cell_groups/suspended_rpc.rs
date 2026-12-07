@@ -549,6 +549,15 @@ impl Suspended {
     }
 }
 
+// Whether this pass takes a suspended frame, consuming its wake only when it
+// will poll the frame. A contended yield parks the writer without polling, so
+// a wake from owned I/O that has already completed must survive it: that I/O
+// will not wake the parked frame again, and consuming its wake would strand
+// the frame until its deadline.
+fn take_poll(ready: &AtomicBool, admitted: bool, yield_io: bool) -> bool {
+    !admitted || yield_io || ready.swap(false, Ordering::AcqRel)
+}
+
 fn check_waiter(mode: CellSqlStageMode, closed: bool, now: u64) -> Result<(), ExecutionError> {
     if mode.expired(now) {
         return Err(crate::raft::execution::authority_failure(
@@ -928,7 +937,7 @@ impl Cells {
                     Err(error) => admitted = Err(error),
                 }
             }
-            if admitted.is_ok() && !rpc.ready.0.swap(false, Ordering::AcqRel) && !yield_io {
+            if !take_poll(&rpc.ready.0, admitted.is_ok(), yield_io) {
                 self.suspended.push_back(rpc);
                 continue;
             }
