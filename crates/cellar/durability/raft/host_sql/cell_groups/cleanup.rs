@@ -13,11 +13,15 @@ enum Settlement {
     Finished {
         receipt: Box<CellCommittedReceipt>,
         fence: Box<CellActivationFence>,
+        started: Box<CellActivationFence>,
+        maintenance: bool,
     },
     Binding(ReceiptSettlementReconciliation),
     Reconciled {
         resolution: CellReconciliation,
         expected: Option<CellVersion>,
+        started: Box<CellActivationFence>,
+        maintenance: bool,
     },
 }
 
@@ -39,11 +43,19 @@ impl Settlement {
         at: u64,
     ) -> SqlReply {
         match self {
-            Self::Finished { receipt, fence } => {
+            Self::Finished {
+                receipt,
+                fence,
+                started,
+                maintenance,
+            } => {
                 if let Some(mut activation) = activation {
                     activation.fence = *fence;
                     activation.committed(&receipt.receipt);
                     cache.put(cell, activation, at)?;
+                } else {
+                    let committed = maintenance.then_some(&receipt.version);
+                    cache.settle_maintenance(&cell, &started, committed)?;
                 }
                 Ok(CellSqlOutcome::Receipt(Box::new(CellSqlReceipt {
                     receipt: *receipt,
@@ -71,7 +83,20 @@ impl Settlement {
             Self::Reconciled {
                 resolution,
                 expected,
+                started,
+                maintenance,
             } => {
+                if activation.is_none() {
+                    let committed = match &resolution {
+                        CellReconciliation::Committed(receipt)
+                            if maintenance && expected.as_ref() == Some(&receipt.version) =>
+                        {
+                            Some(&receipt.version)
+                        }
+                        _ => None,
+                    };
+                    cache.settle_maintenance(&cell, &started, committed)?;
+                }
                 if let Some(mut activation) = activation {
                     // A later image/term cannot show this native instance still
                     // matches. Cache admission rechecks its current live fence.
@@ -236,12 +261,16 @@ impl Cells {
         let (settlement, retirement) = match action {
             Action::Finish(authority) => {
                 let fence = Box::new(authority.activation_fence());
-                let (receipt, retirement) =
-                    pending.producer.command()?.finish_for_cleanup(*authority)?;
+                let executor = pending.producer.command()?;
+                let started = Box::new(executor.rpc_activation_fence());
+                let maintenance = executor.pending_binding_maintenance();
+                let (receipt, retirement) = executor.finish_for_cleanup(*authority)?;
                 (
                     Settlement::Finished {
                         receipt: Box::new(receipt),
                         fence,
+                        started,
+                        maintenance,
                     },
                     retirement,
                 )
@@ -273,6 +302,8 @@ impl Cells {
             }
             Action::Reconcile(proposal, authority) => {
                 let expected = pending.producer.command()?.prepared_final_version();
+                let started = Box::new(pending.producer.command()?.rpc_activation_fence());
+                let maintenance = pending.producer.command()?.pending_binding_maintenance();
                 let (resolution, retirement) = match pending
                     .producer
                     .command()?
@@ -289,6 +320,8 @@ impl Cells {
                     Settlement::Reconciled {
                         resolution,
                         expected,
+                        started,
+                        maintenance,
                     },
                     retirement,
                 )

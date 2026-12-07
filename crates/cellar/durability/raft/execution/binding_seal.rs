@@ -14,6 +14,12 @@ const MAX_INPUT: usize = 4096;
 pub(crate) const MAX_PREPARE_READ: usize = 2048;
 pub(crate) const MAX_PREPARE_WAIT_MS: u64 = 60_000;
 
+/// Whether a system command only reserves or retires binding sequences. Its
+/// rows are framework state that no application code reads.
+pub(crate) fn maintains_bindings(operation: &str) -> bool {
+    operation == OPERATION || operation == RESERVE
+}
+
 pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),

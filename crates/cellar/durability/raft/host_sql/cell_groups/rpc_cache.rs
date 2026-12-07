@@ -49,6 +49,9 @@ struct Idle {
     value: RpcActivation,
     at: u64,
     serial: u64,
+    // A binding maintenance command started on this shared instance's exact
+    // image and holds the cell's writer until its settlement.
+    maintenance: bool,
 }
 
 #[derive(Default)]
@@ -218,8 +221,52 @@ impl RpcCache {
                 value,
                 at: now,
                 serial,
+                maintenance: false,
             },
         );
+        Ok(())
+    }
+
+    /// A binding reservation or retirement started on this cell's writer
+    /// while a parked invocation shares the cached instance, as a re-entrant
+    /// call to its own cell does. Keep that instance until the command
+    /// settles, though its commit leaves the instance's fence behind.
+    pub(super) fn hold_for_maintenance(
+        &self,
+        cell: &CellHistory,
+        started: &CellActivationFence,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if let Some(idle) = state.idle.get_mut(cell) {
+            if idle.value.shared() && idle.value.fence.same_image(started) {
+                idle.maintenance = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// A command without a native activation settled on this cell. Only a
+    /// binding reservation or retirement held from the exact image the
+    /// shared instance last saw advances its fence: those rows are framework
+    /// state, so the instance's native state still matches the new image.
+    /// Any other commit keeps the retirement rule.
+    pub(super) fn settle_maintenance(
+        &self,
+        cell: &CellHistory,
+        started: &CellActivationFence,
+        committed: Option<&cellar_logic::cell_group::CellVersion>,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if let Some(idle) = state.idle.get_mut(cell) {
+            let held = std::mem::take(&mut idle.maintenance);
+            if let Some(version) = committed
+                .filter(|_| held && idle.value.shared() && idle.value.fence.same_image(started))
+            {
+                if let Some(fence) = idle.value.fence.advanced(version) {
+                    idle.value.fence = fence;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -249,22 +296,28 @@ impl RpcCache {
         };
         for (cell, serial, at, fence) in observations {
             // Never take a group/cache lock while holding the node cache lock.
-            let (shared, live) = self
+            let (shared, live, maintenance) = self
                 .state
                 .lock()
                 .map_err(|_| unavailable())?
                 .idle
                 .get(&cell)
-                .map_or((false, false), |idle| {
+                .map_or((false, false, false), |idle| {
                     (
                         idle.serial == serial && idle.value.shared(),
                         idle.value
                             .activation
                             .as_ref()
                             .is_some_and(CellRpcActivation::live),
+                        idle.maintenance,
                     )
                 });
             if live && (shared || now.saturating_sub(at) < IDLE_MILLIS) && fence.current() {
+                continue;
+            }
+            // A held binding maintenance command may have committed before
+            // its settlement advances this fence under the same leader.
+            if live && shared && maintenance && fence.continuation_current() {
                 continue;
             }
             let expired = {

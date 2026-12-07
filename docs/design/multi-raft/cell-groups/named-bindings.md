@@ -311,6 +311,11 @@ Ordinary Storage and application continuations still require a healthy writer;
 the I/O scope grants neither SQL access nor additional dispatch authority. The
 same owned task, buffer admission, cancellation and original deadlines cover
 both phases, without a detached task or another command admission slot.
+A call to the parent's own cell commits its target sequence reservation on that
+cell while the parent is parked. Reservation and sequence retirement write only
+framework rows, so their settlement advances the parked native instance's fence
+to the committed image under the same leader. Any other commit to the cell
+retires that instance.
 
 A successful call verifies the target receipt's identity, history and durability
 before marking its private source intent resolved. The next source effect or final
