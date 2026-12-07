@@ -1,8 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! A fake Engine that, like Docker, consults the custody volume driver
-//! through its plugin socket whenever a volume is created, attached,
-//! detached or removed.
+//! through its plugin socket whenever a volume is looked up, created,
+//! attached, detached or removed. Like Docker, it remembers a volume that a
+//! lookup finds through the driver without labels, creates through the
+//! driver only a name the driver does not report, and forgets a stored name
+//! that the driver no longer reports.
 use super::*;
 use crate::controller::volume::{
     CheckpointStatus, CustodyFailure, CustodyLimits, CustodyOptions, CustodyServer, RestoreStatus,
@@ -67,12 +70,15 @@ impl FakeEngine {
     }
 
     /// Decide a request; plugin calls run outside the lock, then `finish`.
+    /// `found` is whether the driver reports the volume a lookup or create
+    /// names.
     fn plan(
         &mut self,
         method: &str,
         path: &str,
         query: &str,
         body: &Value,
+        found: bool,
     ) -> (u16, Value, Plugin) {
         let volume = self.volume_name();
         let named = |prefix: &str| {
@@ -97,23 +103,56 @@ impl FakeEngine {
             },
             ("GET", "/volumes") => (
                 200,
-                json!({"Volumes": self.volume.iter().collect::<Vec<_>>()}),
+                json!({"Volumes": self
+                    .volume
+                    .iter()
+                    .filter(|volume| labelled(&volume["Labels"], query))
+                    .collect::<Vec<_>>()}),
                 Plugin::None,
             ),
             ("GET", path) if path == format!("/images/{IMAGE}/json") => {
                 (200, json!({"Id": IMAGE}), Plugin::None)
             }
             ("GET", _) if named("/volumes/") => {
-                (200, self.volume.clone().unwrap_or_default(), Plugin::None)
+                if found {
+                    (200, self.volume.clone().unwrap_or_default(), Plugin::None)
+                } else {
+                    self.volume = None;
+                    (404, json!({"message": "no such volume"}), Plugin::None)
+                }
             }
-            ("POST", "/volumes/create") => (
-                201,
-                json!({"Name": body["Name"], "Driver": body["Driver"], "Labels": body["Labels"]}),
-                Plugin::Call(
-                    "/VolumeDriver.Create",
-                    json!({"Name": body["Name"], "Opts": body["DriverOpts"]}),
-                ),
-            ),
+            ("GET", path) if path.starts_with("/volumes/") && found => {
+                let discovered = json!({
+                    "Name": &path["/volumes/".len()..], "Driver": DRIVER, "Labels": null,
+                });
+                if self.volume.is_none() {
+                    self.volume = Some(discovered.clone());
+                }
+                (200, discovered, Plugin::None)
+            }
+            ("POST", "/volumes/create") => {
+                if found && volume.as_deref() == body["Name"].as_str() {
+                    return (201, self.volume.clone().unwrap_or_default(), Plugin::None);
+                }
+                if volume.as_deref() == body["Name"].as_str() {
+                    self.volume = None;
+                }
+                let created = json!({
+                    "Name": body["Name"], "Driver": body["Driver"], "Labels": body["Labels"],
+                });
+                if found {
+                    self.volume = Some(created.clone());
+                    return (201, created, Plugin::None);
+                }
+                (
+                    201,
+                    created,
+                    Plugin::Call(
+                        "/VolumeDriver.Create",
+                        json!({"Name": body["Name"], "Opts": body["DriverOpts"]}),
+                    ),
+                )
+            }
             ("POST", "/containers/create") => {
                 self.container = Some(body.clone());
                 (201, json!({"Id": RESOURCE}), Plugin::None)
@@ -237,9 +276,27 @@ fn serve(
                             .await
                             .map(|body| body.to_bytes())
                             .unwrap_or_default();
-                        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                        let (mut status, mut reply, plugin) =
-                            engine.lock().unwrap().plan(&method, &path, &query, &body);
+                        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        // Docker asks its drivers about a volume it looks up
+                        // by name or creates.
+                        let lookup = match (method.as_str(), path.as_str()) {
+                            ("POST", "/volumes/create") => body["Name"].as_str().map(str::to_owned),
+                            ("GET", path) => path.strip_prefix("/volumes/").map(str::to_owned),
+                            _ => None,
+                        };
+                        let mut found = false;
+                        if let Some(name) = lookup {
+                            let socket = engine.lock().unwrap().plugin.clone();
+                            found = driver(&socket, "/VolumeDriver.Get", json!({"Name": name}))
+                                .await
+                                .is_ok_and(|reply| {
+                                    reply["Err"].as_str().unwrap_or_default().is_empty()
+                                });
+                        }
+                        let (mut status, mut reply, plugin) = engine
+                            .lock()
+                            .unwrap()
+                            .plan(&method, &path, &query, &body, found);
                         if let Plugin::Call(call, request) = plugin {
                             let socket = engine.lock().unwrap().plugin.clone();
                             let answered = driver(&socket, call, request).await;

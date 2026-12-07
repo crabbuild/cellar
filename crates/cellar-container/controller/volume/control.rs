@@ -191,6 +191,11 @@ async fn dispatch(
                 .await?;
             Value::Null
         }
+        "present" => {
+            let request: VolumeInstance = parse(body)?;
+            custody.present(request.volume, request.instance).await?;
+            Value::Null
+        }
         "arm" => {
             let request: Arm = parse(body)?;
             custody
@@ -327,6 +332,20 @@ impl CustodyClient {
     pub async fn remove_volume(&self, volume: &str, instance: [u8; 32]) -> Result<()> {
         self.call::<Value>(
             "remove",
+            &VolumeInstance {
+                volume: volume.to_owned(),
+                instance,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Show the Engine's lookups a name it now stores with this
+    /// controller's labels.
+    pub async fn present(&self, volume: &str, instance: [u8; 32]) -> Result<()> {
+        self.call::<Value>(
+            "present",
             &VolumeInstance {
                 volume: volume.to_owned(),
                 instance,

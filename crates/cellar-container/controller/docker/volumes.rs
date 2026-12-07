@@ -187,7 +187,9 @@ impl Engine {
 
     /// Create the workspace volume. With custody, the instance is journaled
     /// under the start operation before Docker can name it, and an activated
-    /// restore for this binding supplies its instance instead.
+    /// restore for this binding supplies its instance instead. The authority
+    /// shows the name to Docker's lookups only once Docker stores it with this
+    /// binding's labels; a lookup before then cannot name it without them.
     pub(super) async fn create_volume(
         &self,
         backend: &DockerBackend,
@@ -275,6 +277,11 @@ impl Engine {
             })),
         )
         .await?;
+        let instance = self
+            .record(volume)?
+            .and_then(|record| record.instance)
+            .context(CustodyFailure::UnknownVolume)?;
+        custody.present(volume, instance).await?;
         self.verify_custody(volume).await
     }
 

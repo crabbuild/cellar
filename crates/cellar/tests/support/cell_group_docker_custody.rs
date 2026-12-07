@@ -4,12 +4,17 @@
 //! authority as a legacy volume plugin through a spec file, so every
 //! attachment it makes consults the authority. The fixture runs as root: the
 //! authority owns each fresh mount on behalf of the scaffold's user.
+//!
+//! The Engine keeps a legacy plugin it has used registered until the daemon
+//! restarts. After this case stops its authority, volume lookups on that
+//! Engine wait on the absent socket, so run it last on a shared Engine or
+//! restart the daemon after it.
 use super::{operation, payload, process_state, read, result, RefuseHistory};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     application::consensus::verification::cell_groups::cell_image_history_digest,
-    sdk::{consensus::*, containers::*, ExecutionDomain},
+    sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture},
 };
 use cellar_container::{
     controller::{
@@ -36,6 +41,120 @@ const PLUGINS: &str = "CELLAR_DOCKER_CUSTODY_PLUGINS";
 const OWNER_LABEL: &str = "cellar.execution.owner";
 const SOURCE: &str = "Counter:custody";
 const DESTINATION: &str = "Counter:restored";
+
+/// The controller reports any backend failure as an unknown operation. Keep
+/// the backend's own cause in the case log; every call is forwarded as is.
+struct Logged(Arc<DockerBackend>);
+
+fn logged<T: Send + 'static>(call: String, future: HandlerFuture<T>) -> HandlerFuture<T> {
+    Box::pin(async move {
+        let result = future.await;
+        if let Err(error) = &result {
+            eprintln!("Docker backend {call} failed: {error:#}");
+        }
+        result
+    })
+}
+
+impl ExecutionControllerBackend for Logged {
+    fn supports_outbound(&self, protocol: ContainerOutboundProtocol) -> bool {
+        self.0.supports_outbound(protocol)
+    }
+
+    fn identity(&self) -> BackendIdentity {
+        self.0.identity()
+    }
+
+    fn revoke(
+        self: Arc<Self>,
+        previous: Option<ExecutionClaim>,
+        successor: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> HandlerFuture<()> {
+        let future = self.0.clone().revoke(previous, successor, unresolved);
+        logged("revoke".into(), future)
+    }
+
+    fn restore_fence(
+        self: Arc<Self>,
+        previous: Option<ExecutionClaim>,
+        successor: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> HandlerFuture<()> {
+        let future = self
+            .0
+            .clone()
+            .restore_fence(previous, successor, unresolved);
+        logged("fence restoration".into(), future)
+    }
+
+    fn revoke_history(
+        self: Arc<Self>,
+        old: CellHistory,
+        successor: CellHistory,
+        previous: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> HandlerFuture<()> {
+        let future = self
+            .0
+            .clone()
+            .revoke_history(old, successor, previous, unresolved);
+        logged("history revocation".into(), future)
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        operation: ExecutionOperation,
+        payload: Vec<u8>,
+    ) -> HandlerFuture<ExecutionOutcome> {
+        let name = serde_json::from_slice::<Value>(&payload)
+            .ok()
+            .and_then(|request| request["operation"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let call = format!("{name} {}", hex::encode(operation.id));
+        logged(call, self.0.clone().execute(claim, operation, payload))
+    }
+
+    fn reconcile(
+        self: Arc<Self>,
+        current: ExecutionClaim,
+        original: ExecutionPendingOperation,
+    ) -> HandlerFuture<Option<ExecutionOutcome>> {
+        let call = format!("reconciliation {}", hex::encode(original.operation.id));
+        logged(call, self.0.clone().reconcile(current, original))
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.0.clone().session(claim, opening, payload)
+    }
+
+    fn leased_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.0
+            .clone()
+            .leased_session(claim, opening, token, payload)
+    }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.0.clone().configured_session(claim, opening, payload)
+    }
+}
 
 fn claim(
     identity: &BackendIdentity,
@@ -290,6 +409,11 @@ pub async fn qualify() -> Result<()> {
         .blocking(move || cellar::asyncrt::fs().remove_file(&spec))?
         .await?;
     domain.shutdown().await;
+    if let (Err(_), Err(error)) = (&outcome, &cleaned) {
+        // The scenario's failure is the result. Fixture volumes left on the
+        // shared Engine also affect the cases that follow.
+        eprintln!("Docker custody cleanup failed: {error:#}");
+    }
     outcome?;
     cleaned?;
     Ok(removed?)
@@ -311,7 +435,7 @@ async fn scenario(
             backend: backend.identity(),
             limits: ExecutionControllerLimits::default(),
         },
-        backend.clone(),
+        Arc::new(Logged(backend.clone())),
         [33; 32],
     )
     .await?;
@@ -344,7 +468,7 @@ async fn scenario(
     let volume = volume_of(domain, options, &resource).await?;
     let started = custody.inspect(volume.clone()).await?;
     ensure!(
-        started.verified && started.mounts.len() == 1 && started.refusals == 0,
+        started.verified && started.presented && started.mounts.len() == 1 && started.refusals == 0,
         "unexpected custody state after the scaffold started: {started:?}"
     );
     let (status, described) = engine(
@@ -386,8 +510,12 @@ async fn scenario(
     // scaffold under a fresh lease.
     let backend =
         DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
-    let controller =
-        ExecutionController::open(domain.clone(), configuration.clone(), backend.clone()).await?;
+    let controller = ExecutionController::open(
+        domain.clone(),
+        configuration.clone(),
+        Arc::new(Logged(backend.clone())),
+    )
+    .await?;
     let successor = claim(&identity, SOURCE, 3, Some(&resource), &parameters)?;
     controller.clone().activate(successor.clone()).await?;
     ensure!(read(&controller, domain, &successor, 3, "/workspace/state").await? == b"original");
@@ -484,6 +612,7 @@ async fn scenario(
         restored_volume == installed.volume
             && restored_volume != volume
             && attached.instance == installed.instance
+            && attached.presented
             && attached.mounts.len() == 1,
         "the restored scaffold did not attach the installed instance: {attached:?}"
     );
@@ -536,11 +665,14 @@ async fn scenario(
     let refused =
         match DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await {
             Ok(backend) => {
-                let refused =
-                    ExecutionController::open(domain.clone(), configuration, backend.clone())
-                        .await
-                        .err()
-                        .context("a replaced custody instance must refuse reopening");
+                let refused = ExecutionController::open(
+                    domain.clone(),
+                    configuration,
+                    Arc::new(Logged(backend.clone())),
+                )
+                .await
+                .err()
+                .context("a replaced custody instance must refuse reopening");
                 backend.shutdown().await?;
                 refused?
             }

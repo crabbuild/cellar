@@ -256,6 +256,8 @@ pub struct VolumeInspection {
     /// The restore operation that installed this instance, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_by: Option<String>,
+    /// The Engine's lookups see this name.
+    pub presented: bool,
     /// Active Docker mount IDs.
     pub mounts: Vec<String>,
     pub leases: usize,
@@ -572,6 +574,14 @@ impl VolumeCustody {
             .await
     }
 
+    /// The Engine now stores this name with the controller's labels: show it
+    /// to the Engine's lookups. Repeating it changes nothing.
+    pub async fn present(self: &Arc<Self>, volume: String, instance: [u8; 32]) -> Result<()> {
+        let limits = self.options.limits;
+        self.change(move |state| state.present(&limits, &volume, instance))
+            .await
+    }
+
     pub async fn inspect(self: &Arc<Self>, volume: String) -> Result<VolumeInspection> {
         let (inspection, instance) = self.journal.view(|state| {
             let record = state
@@ -591,6 +601,7 @@ impl VolumeCustody {
                     Origin::Restored { operation, .. } => Some(hex::encode(operation)),
                     Origin::Created { .. } => None,
                 },
+                presented: state.presented.contains(&volume),
                 mounts: record.mounts.keys().cloned().collect(),
                 leases: record.leases.len(),
                 attachments: record.attachments,

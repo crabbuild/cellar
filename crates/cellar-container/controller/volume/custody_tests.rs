@@ -169,25 +169,35 @@ async fn attachments_refuse_without_a_controller_lease_across_restarts() -> Resu
     assert_eq!((inspection.attachments, inspection.refusals), (1, 2));
     assert!(inspection.mounts.is_empty());
 
-    // Docker cannot create or delete a managed instance on its own.
+    // Docker cannot create or delete a managed instance on its own, and it
+    // names one only under the original create's token.
     assert!(custody
         .plugin_create("unknown".into(), BTreeMap::new())
         .await
         .is_err());
-    assert!(custody.plugin_remove("workspace-vol").is_err());
+    assert!(custody.plugin_remove("workspace-vol".into()).await.is_err());
+    assert!(custody
+        .plugin_create("workspace-vol".into(), BTreeMap::new())
+        .await
+        .is_err());
     let mut options = BTreeMap::new();
     options.insert(plugin::TOKEN_OPTION.to_owned(), hex::encode([2u8; 16]));
     assert!(custody
         .plugin_create("workspace-vol".into(), options)
         .await
         .is_err());
+    let mut options = BTreeMap::new();
+    options.insert(plugin::TOKEN_OPTION.to_owned(), hex::encode([1u8; 16]));
+    custody
+        .plugin_create("workspace-vol".into(), options)
+        .await?;
 
     // Deleting and recreating the same name yields a different instance;
     // the old identity can no longer arm an attachment.
     custody
         .remove_volume("workspace-vol".into(), instance)
         .await?;
-    custody.plugin_remove("workspace-vol")?;
+    custody.plugin_remove("workspace-vol".into()).await?;
     let recreated = custody
         .create_volume("workspace-vol".into(), [1; 16])
         .await?;
@@ -539,8 +549,39 @@ async fn control_and_plugin_sockets_serve_the_same_authority() -> Result<()> {
     );
     let activated = plugin_call(&plugin_socket, "/Plugin.Activate", "{}").await?;
     assert_eq!(activated["Implements"][0], "VolumeDriver");
+    // Docker's lookups see a name only once the controller presents it.
+    let listed = plugin_call(&plugin_socket, "/VolumeDriver.List", "{}").await?;
+    assert_eq!(listed["Volumes"], serde_json::json!([]));
+    let unseen = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Get",
+        r#"{"Name":"workspace-vol"}"#,
+    )
+    .await?;
+    assert!(!unseen["Err"].as_str().unwrap_or_default().is_empty());
+    assert!(!client.inspect("workspace-vol").await?.presented);
+    assert_eq!(
+        failure(
+            &client
+                .present("workspace-vol", [0xaa; 32])
+                .await
+                .unwrap_err()
+        ),
+        Some(CustodyFailure::InstanceChanged)
+    );
+    client.present("workspace-vol", instance).await?;
+    client.present("workspace-vol", instance).await?;
+    assert!(client.inspect("workspace-vol").await?.presented);
     let listed = plugin_call(&plugin_socket, "/VolumeDriver.List", "{}").await?;
     assert_eq!(listed["Volumes"][0]["Name"], "workspace-vol");
+    let seen = plugin_call(
+        &plugin_socket,
+        "/VolumeDriver.Get",
+        r#"{"Name":"workspace-vol"}"#,
+    )
+    .await?;
+    assert_eq!(seen["Err"], "");
+    assert_eq!(seen["Volume"]["Name"], "workspace-vol");
     server.shutdown().await;
     assert!(CustodyClient::discover(&control_socket).await.is_err());
     Ok(())

@@ -220,6 +220,11 @@ pub(super) struct State {
     /// Retired instances by their retirement position.
     pub retired: BTreeMap<u64, Retired>,
     pub restores: BTreeMap<String, Restore>,
+    /// Names the controller confirmed the Engine stores, each created through
+    /// this driver with the controller's token. The plugin protocol shows the
+    /// Engine only these names: the Engine remembers any volume its lookup
+    /// finds, without the controller's labels, and never creates it after.
+    pub presented: BTreeSet<String>,
 }
 
 /// The decision for one Docker attachment request.
@@ -258,6 +263,7 @@ impl State {
             volumes: BTreeMap::new(),
             retired: BTreeMap::new(),
             restores: BTreeMap::new(),
+            presented: BTreeSet::new(),
         }
     }
 
@@ -409,6 +415,49 @@ impl State {
                 operations: volume.checkpoints.into_keys().collect(),
             },
         );
+        Ok(())
+    }
+
+    /// Show the Engine a name it now stores with the controller's labels.
+    /// The name stays shown, whatever instance holds it, until the Engine
+    /// removes it; the controller verifies the instance on every use.
+    pub fn present(
+        &mut self,
+        limits: &CustodyLimits,
+        name: &str,
+        instance: [u8; 32],
+    ) -> Result<()> {
+        let volume = self
+            .volumes
+            .get(name)
+            .context(CustodyFailure::UnknownVolume)?;
+        ensure!(volume.instance == instance, CustodyFailure::InstanceChanged);
+        if self.presented.contains(name) {
+            return Ok(());
+        }
+        if self.presented.len() >= limits.max_volumes {
+            // A name without an instance was left by an interrupted deletion.
+            let volumes = &self.volumes;
+            self.presented.retain(|name| volumes.contains_key(name));
+        }
+        ensure!(
+            self.presented.len() < limits.max_volumes,
+            CustodyFailure::Capacity
+        );
+        self.next()?;
+        self.presented.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// The Engine removes a name only once no instance holds it.
+    pub fn withdraw(&mut self, name: &str) -> Result<()> {
+        ensure!(
+            !self.volumes.contains_key(name),
+            "provider volume {name} is retained by its custody authority; delete it through its controller"
+        );
+        if self.presented.remove(name) {
+            self.next()?;
+        }
         Ok(())
     }
 
@@ -973,9 +1022,13 @@ impl State {
                 && self.authority != [0; 16]
                 && self.volumes.len() <= limits.max_volumes
                 && self.retired.len() <= limits.max_retired
-                && self.restores.len() <= limits.max_restores,
+                && self.restores.len() <= limits.max_restores
+                && self.presented.len() <= limits.max_volumes,
             "invalid custody journal inventory"
         );
+        for name in &self.presented {
+            validate_volume_name(name)?;
+        }
         let mut instances = BTreeSet::new();
         for (name, volume) in &self.volumes {
             validate_volume_name(name)?;

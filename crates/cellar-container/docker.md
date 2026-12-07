@@ -109,10 +109,17 @@ which are part of the backend's configuration digest.
 - The backend journals the instance under its Start operation before Docker
   can name it. Each later use checks that the authority's live instance is the
   recorded one and that its storage verifies.
+- Docker asks every volume driver about a name it does not store and keeps a
+  volume that a driver reports, without the backend's labels. Its create then
+  returns that volume without calling the driver. The authority therefore
+  reports a name to Docker's lookups only after the backend presents it, once
+  Docker has created the name through the driver under the Start's token. A
+  restored or interrupted instance stays invisible to Docker until then.
 - Docker attaches the volume only by consuming a single-use lease that the
   backend arms for one scaffold start. Attachments therefore refuse while the
   controller is offline, and the authority journals every refusal.
-- Docker's own create and remove calls cannot make or discard an instance.
+- Docker's own create and remove calls cannot make or discard an instance,
+  and Docker names an instance only under its original create's token.
 
 Checkpoint and restore are typed operator operations, not provider
 operations. Each journals a hold under its original operation ID before any
@@ -130,16 +137,32 @@ operation settles, across restarts and owner changes.
    publication. The scaffold restarts with the binding's next process
    operation.
 3. `restore_volume` reserves a fresh instance for a binding before its first
-   start, then installs and verifies the selected manifest in isolation.
-   `activate_restored_volume` opens that instance once the fresh binding is
-   committed, and the binding's Start attaches it.
-   `abandon_volume_restore` discards an instance that was never activated.
+   start, then installs and verifies the selected manifest in isolation. The
+   request names the manifest, the checkpoint operation and the source scope
+   from the checkpoint receipt. The binding's Start refuses with
+   `RecoveryPending` until `activate_restored_volume` opens the instance once
+   the fresh binding is committed; the Start then attaches it.
+   `abandon_volume_restore` discards an instance that was never activated,
+   and its operation refuses from then on.
+
+A fresh incarnation of the same cell needs the controller's history recovery
+first, so these operations restore into another cell's fresh binding today.
 
 The backend tests drive the real authority through a fake Engine that
-forwards volume and container calls to the plugin socket. Binding the
-manifest to the exact cell archive cut (the archive hold, the catalog winner
-and the payload-catalog upload holds), the managed Sandbox recovery into a
-fresh history and a real-Engine plugin qualification remain open; see the
+forwards volume and container calls to the plugin socket and, like Docker,
+looks a volume up through the driver before it creates the volume. The
+`docker_custody_volume_excludes_offline_writers_and_restores_checkpoints`
+case in `native_cell_groups_docker` runs the same authority against a real
+Engine, which discovers it through a plugin spec file in
+`CELLAR_DOCKER_CUSTODY_PLUGINS`. The case runs as root, because the authority
+owns each fresh mount for the scaffold's user. The Engine keeps a legacy
+plugin it has used registered until the daemon restarts, so once the case
+stops its authority, volume lookups on that Engine wait on the absent socket.
+Run the case last on a shared Engine, or restart the daemon after it.
+
+Binding the manifest to the exact cell archive cut (the archive hold, the
+catalog winner and the payload-catalog upload holds) and the managed Sandbox
+recovery into a fresh history remain open; see the
 [provider-volume design](../../docs/design/multi-raft/cell-groups/provider-volume-recovery.md#implementation-status).
 
 Keep both controller and backend stores outside voter disks. Reopen with the

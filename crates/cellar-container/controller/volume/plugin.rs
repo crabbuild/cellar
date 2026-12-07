@@ -4,6 +4,12 @@
 //! volume and an opaque mount ID; the authority decides from its journal.
 //! Only the controller creates or deletes instances: Docker's own create and
 //! remove calls can name an existing instance but never make or discard one.
+//!
+//! Docker asks every driver for a name it does not store, and remembers a
+//! volume the driver reports without the controller's labels; its create then
+//! returns that volume without calling the driver. The driver therefore
+//! reports only names the controller presented after Docker created them
+//! through this driver with the controller's token.
 use super::{journal::MountDecision, unix_now, CustodyFailure, VolumeCustody};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde::Deserialize;
@@ -61,7 +67,7 @@ async fn dispatch(custody: &Arc<VolumeCustody>, path: &str, body: &[u8]) -> Resu
         }
         "/VolumeDriver.Remove" => {
             let request: Named = parse(body)?;
-            custody.plugin_remove(&request.name)?;
+            custody.plugin_remove(request.name).await?;
             Ok(json!({ "Err": "" }))
         }
         "/VolumeDriver.Mount" => {
@@ -89,8 +95,8 @@ async fn dispatch(custody: &Arc<VolumeCustody>, path: &str, body: &[u8]) -> Resu
 }
 
 impl VolumeCustody {
-    /// Name an instance that the controller already created. A token, when
-    /// present, must be the original create's token.
+    /// Name an instance that the controller already created, under that
+    /// create's token. Docker calls this only for a name it does not see.
     pub(super) async fn plugin_create(
         self: &Arc<Self>,
         name: String,
@@ -100,36 +106,29 @@ impl VolumeCustody {
             options.keys().all(|key| key == TOKEN_OPTION),
             "unsupported provider-volume driver option"
         );
-        let token = options
-            .get(TOKEN_OPTION)
-            .map(|token| {
-                let mut bytes = [0u8; 16];
-                hex::decode_to_slice(token, &mut bytes).context("invalid creation token")?;
-                Ok::<_, anyhow::Error>(bytes)
-            })
-            .transpose()?;
+        let mut token = [0u8; 16];
+        hex::decode_to_slice(
+            options
+                .get(TOKEN_OPTION)
+                .context("provider-volume naming requires the controller's creation token")?,
+            &mut token,
+        )
+        .context("invalid creation token")?;
         let instance = self.journal.view(|state| {
             let volume = state
                 .volumes
                 .get(&name)
                 .context("provider volume was not created by its controller")?;
-            if let Some(token) = token {
-                ensure!(volume.origin.token() == token, CustodyFailure::Conflict);
-            }
+            ensure!(volume.origin.token() == token, CustodyFailure::Conflict);
             Ok(volume.instance)
         })?;
         self.physical(move |custody| custody.open_instance(&name, &instance).map(drop))
             .await
     }
 
-    pub(super) fn plugin_remove(&self, name: &str) -> Result<()> {
-        self.journal.view(|state| {
-            ensure!(
-                !state.volumes.contains_key(name),
-                "provider volume {name} is retained by its custody authority; delete it through its controller"
-            );
-            Ok(())
-        })
+    /// Docker forgets a name only after the controller retired its instance.
+    pub(super) async fn plugin_remove(&self, name: String) -> Result<()> {
+        self.change(move |state| state.withdraw(&name)).await
     }
 
     pub(super) async fn plugin_mount(
@@ -178,6 +177,10 @@ impl VolumeCustody {
 
     pub(super) fn plugin_volume(&self, name: &str) -> Result<Value> {
         self.journal.view(|state| {
+            ensure!(
+                state.presented.contains(name),
+                CustodyFailure::UnknownVolume
+            );
             let volume = state
                 .volumes
                 .get(name)
@@ -203,6 +206,7 @@ impl VolumeCustody {
             Ok(state
                 .volumes
                 .iter()
+                .filter(|(name, _)| state.presented.contains(*name))
                 .map(|(name, volume)| {
                     json!({
                         "Name": name,

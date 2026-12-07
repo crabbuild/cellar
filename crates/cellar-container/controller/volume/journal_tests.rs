@@ -73,6 +73,68 @@ fn creation_is_idempotent_only_for_the_original_token() {
 }
 
 #[test]
+fn the_engine_sees_a_name_until_it_removes_the_name() {
+    let mut state = state();
+    let instance = created(&mut state);
+    assert_eq!(
+        failure(state.present(&limits(), "vol", [4; 32]).unwrap_err()),
+        Some(CustodyFailure::InstanceChanged)
+    );
+    assert_eq!(
+        failure(state.present(&limits(), "other", instance).unwrap_err()),
+        Some(CustodyFailure::UnknownVolume)
+    );
+    state.present(&limits(), "vol", instance).unwrap();
+    let position = state.sequence;
+    state.present(&limits(), "vol", instance).unwrap();
+    assert_eq!(state.sequence, position);
+    assert!(state.presented.contains("vol"));
+    // The Engine cannot forget a name whose instance is retained.
+    assert!(state.withdraw("vol").is_err());
+    // A replacement under the same name stays visible to the Engine, whose
+    // controller then refuses the changed instance.
+    state.remove_volume(&limits(), "vol", instance).unwrap();
+    state
+        .create_volume(&limits(), "vol", [5; 16], [6; 32])
+        .unwrap();
+    assert!(state.presented.contains("vol"));
+    state.remove_volume(&limits(), "vol", [6; 32]).unwrap();
+    state.withdraw("vol").unwrap();
+    assert!(!state.presented.contains("vol"));
+    state.validate(&limits()).unwrap();
+}
+
+#[test]
+fn presented_names_left_by_interrupted_deletions_yield_to_live_ones() {
+    let limits = CustodyLimits {
+        max_volumes: 2,
+        ..limits()
+    };
+    let mut state = state();
+    for (name, candidate) in [("a-vol", [2; 32]), ("b-vol", [3; 32])] {
+        let instance = state
+            .create_volume(&limits, name, [1; 16], candidate)
+            .unwrap();
+        state.present(&limits, name, instance).unwrap();
+    }
+    // The Engine forgot one name without removing it through the driver.
+    state.remove_volume(&limits, "a-vol", [2; 32]).unwrap();
+    let instance = state
+        .create_volume(&limits, "c-vol", [1; 16], [4; 32])
+        .unwrap();
+    state.present(&limits, "c-vol", instance).unwrap();
+    assert_eq!(
+        state
+            .presented
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["b-vol", "c-vol"]
+    );
+    state.validate(&limits).unwrap();
+}
+
+#[test]
 fn attachments_require_a_live_lease_and_count_refusals() {
     let mut state = state();
     let instance = created(&mut state);

@@ -45,11 +45,13 @@ Still open:
   steps 4 and 5 of [capturing a cut](#capturing-a-cut) and
   [transferring the retention hold](#transferring-the-retention-hold).
   `release_volume` currently trusts the operator's publication evidence.
-- Managed Sandbox recovery into a fresh cell history.
+- Restore into a fresh incarnation of the same cell, which needs the
+  controller's history recovery, and managed Sandbox recovery into a fresh
+  cell history. Restore into another cell's fresh binding is implemented.
 - Advertising the checkpointed profile in the class provider declaration.
-- A real-Engine plugin qualification. The authority's chunk and manifest
-  writes go to its own object-store prefix and are not yet recorded as scoped
-  allocations in the payload ownership catalog.
+- Payload catalog accounting. The authority's chunk and manifest writes go to
+  its own object-store prefix and are not yet recorded as scoped allocations
+  in the payload ownership catalog.
 
 ## Recovery policy
 
