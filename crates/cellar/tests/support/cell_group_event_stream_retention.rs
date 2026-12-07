@@ -431,13 +431,14 @@ async fn restart_after_committed_ack(
         "committed Ack changed the original leased receipt"
     );
     let (joined, result) =
-        futures_util::future::join(Box::pin(named_service::restart(cluster)), parent).await;
-    joined.context("restart after the committed retention Ack")?;
+        futures_util::future::join(Box::pin(named_service::restart_reporting(cluster)), parent)
+            .await;
+    let closed = joined.context("restart after the committed retention Ack")?;
     let error = result
         .err()
         .context("held Ack parent returned business output")?;
     ensure!(error.command == original.id && error.ambiguous);
-    ack_recovery::wait_for_settlement(cluster, &initial, true).await?;
+    ack_recovery::wait_for_settlement(cluster, &initial, Some(&closed)).await?;
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let recovered = cluster.hosts[leader].cell(consumer.clone())?;
     binding_recovery::interrupted(&recovered, &recovered.contract("HoldAck")?, input, original)

@@ -449,7 +449,9 @@ at the exact new floor, and the earlier continuation must still return the
 second record byte for byte. For the second acknowledgement, the broker must
 prove the original lease receipt at S3 while the parent response is withheld.
 After retained restart, the original parent must settle as `Interrupted`
-without replaying the callback. The same run checks the pruned frontier, both
+without replaying the callback. Recovery can settle the Ack obligation before
+the voters finish their joined close, so the fixture also counts the closed
+processes' final settlements. The same run checks the pruned frontier, both
 inbox effects, and the superseded and latest Ack receipts. Physical voter
 kills, broker reply loss and in-flight readers across image reclamation
 still need dedicated runs.
