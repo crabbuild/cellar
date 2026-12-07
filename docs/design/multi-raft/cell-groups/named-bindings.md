@@ -455,6 +455,14 @@ sequence; its response binds the immutable retirement request and proves the
 original target minimum. Source and target response admission are released before
 loopback work needs the same SQL/archive slot.
 
+A target reservation takes the next sequence of the same private system client
+that the target cell's own effect commands use. One of those commands, such as a
+claim for the target's own finished callback, can commit that sequence first.
+Identity inspection then refuses the reservation at stage, before any proposal.
+When a fresh allocator read is past the refused sequence, the target takes a new
+turn, repeats the source proof and reservation observation, and allocates again
+within the original deadline. Any other conflict keeps its typed refusal.
+
 A final source command settles only the claimed metadata digest and exact lane
 serial at the original source minimum. It releases that lane, discards the
 expired business argument bytes and retains bounded confirmation metadata.
