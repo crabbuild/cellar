@@ -226,11 +226,26 @@ impl ExecutionControllerBackend for Observed {
         Box::pin(async move {
             let request: Value = serde_json::from_slice(&payload)?;
             let name = request["operation"].as_str().unwrap_or_default().to_owned();
+            let started = cellar::asyncrt::mono_ms();
             let outcome = self
                 .backend
                 .clone()
                 .execute(claim.clone(), operation.clone(), payload.clone())
                 .await;
+            let elapsed = cellar::asyncrt::mono_ms().saturating_sub(started);
+            if outcome.is_err() || elapsed >= 1000 {
+                // The controller reports a backend failure, or a reply after
+                // its own deadline, as an unknown operation. Keep the
+                // backend's view of the call in the case log.
+                eprintln!(
+                    "Docker backend {name} {} after {elapsed} ms: {}",
+                    hex::encode(operation.id),
+                    match &outcome {
+                        Ok(_) => "completed".to_owned(),
+                        Err(error) => format!("failed: {error:#}"),
+                    }
+                );
+            }
             if RECORDED.contains(&name.as_str()) {
                 let lose = {
                     let mut lose = self.lose.lock().unwrap();
@@ -262,7 +277,14 @@ impl ExecutionControllerBackend for Observed {
         current: ExecutionClaim,
         original: ExecutionPendingOperation,
     ) -> HandlerFuture<Option<ExecutionOutcome>> {
-        self.backend.clone().reconcile(current, original)
+        Box::pin(async move {
+            let id = hex::encode(original.operation.id);
+            let result = self.backend.clone().reconcile(current, original).await;
+            if let Err(error) = &result {
+                eprintln!("Docker backend reconcile {id} failed: {error:#}");
+            }
+            result
+        })
     }
 
     fn session(

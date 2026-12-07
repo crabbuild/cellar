@@ -236,6 +236,7 @@ impl Ports {
             .connect_websocket(context, "ws://container/dir", Headers::new())
             .await?;
         ensure!(matches!(declined, UpgradeResponse::Declined(response) if response.status == 302));
+        eprintln!("invocation WebSocket upgrade declined");
         let headers = Headers::new();
         headers.set("sec-websocket-protocol", "cellar.test")?;
         let UpgradeResponse::Upgraded(websocket) = port
