@@ -461,7 +461,7 @@ no delivered driver is ignored with its blocker and fails when run. `plan.py`
 therefore refuses it, and CI shows it as not passing. A case with a delivered
 driver checks its drivers' coverage without a plan. Under a plan it runs
 them, and refuses entries without a driver. The gaps come from the
-[current audit](remaining-work.md#current-main-audit-at-5d96ef324), the
+[current audit](remaining-work.md#current-main-audit-at-f73830937), the
 [priorities](remaining-work.md#priorities-after-276) and the
 [handoff](handoff.md#remaining-work-in-the-users-order).
 
