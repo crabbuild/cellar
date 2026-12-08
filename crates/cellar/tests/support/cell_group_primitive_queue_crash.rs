@@ -6,7 +6,7 @@ use crate::{
     evidence::{OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path},
     primitive_lab::{Action, Lab},
-    primitive_leader::{select_leader, settled},
+    primitive_leader::{select_leader, settled, Group},
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine as _;
@@ -86,14 +86,26 @@ async fn wait_delivery(
     .with_context(|| format!("Queue owner {owner} never entered held attempt {attempt}"))?
 }
 
-pub(super) async fn exercise(
-    driver: &mut Queue,
-    plan: &Plan,
+/// The crash batch's first delivery, held by the consumer on its lease owner.
+pub(super) struct Held {
+    initial: Group,
+    members: Vec<(String, i64)>,
+    expires: i64,
+}
+
+/// The successor's settlement of the held batch, for retained-state checks.
+pub(super) struct Recovered {
+    retry: Value,
+    cuts: [(&'static str, Group); 2],
+}
+
+/// Send the crash batch through `owner` as the Queue leader and hold its
+/// first delivery there after the callback has made both decisions.
+pub(super) async fn hold(
     deployment: &Deployment,
+    owner: usize,
     faults: &mut Faults,
-) -> Result<()> {
-    let mut lab = Lab::open(plan)?;
-    let owner = 2;
+) -> Result<Held> {
     let initial = select_leader(deployment, &[0, 1, 2], GROUP, owner).await?;
     let request = Operation::new(Path::Sdk, "send-batch", "Q0", json!([ACK, RETRY]), None)?;
     let accepted = request
@@ -113,17 +125,36 @@ pub(super) async fn exercise(
             && current.history() == initial.history()
     })
     .await?;
-
     ensure!(
         expires > cellar::asyncrt::wall_ms(),
         "the original Queue lease expired before the owner kill"
     );
-    let killed = match plan.platform {
-        Platform::Docker => 137,
-        Platform::Development => -9,
-    };
-    ensure!(lab.action(Action::Kill, owner as u64).await?.exit_code == Some(killed));
-    faults.physical("leader-killed", &[&deployment.slots[owner]]);
+    let members = original
+        .messages
+        .iter()
+        .map(|message| (message.identity.clone(), message.timestamp_ms))
+        .collect();
+    Ok(Held {
+        initial,
+        members,
+        expires,
+    })
+}
+
+/// After the owner's kill, a successor redelivers the same members only after
+/// the original lease, under the next generation, and the retired event's
+/// settlement is refused.
+pub(super) async fn recover(
+    driver: &mut Queue,
+    deployment: &Deployment,
+    held: Held,
+    faults: &mut Faults,
+) -> Result<Recovered> {
+    let Held {
+        initial,
+        members,
+        expires,
+    } = held;
     let next = settled(deployment, &[0, 1], GROUP, |_, leader| {
         leader.term > initial.term && leader.history() == initial.history()
     })
@@ -137,9 +168,9 @@ pub(super) async fn exercise(
             && recovered
                 .messages
                 .iter()
-                .zip(&original.messages)
-                .all(|(new, old)| {
-                    new.identity == old.identity && new.timestamp_ms == old.timestamp_ms
+                .zip(&members)
+                .all(|(new, (identity, timestamp))| {
+                    &new.identity == identity && new.timestamp_ms == *timestamp
                 }),
         "a successor redelivered early or changed an original Queue member"
     );
@@ -164,8 +195,8 @@ pub(super) async fn exercise(
             && finished
                 .messages
                 .iter()
-                .zip(&original.messages)
-                .all(|(settled, old)| settled.identity == old.identity),
+                .zip(&members)
+                .all(|(settled, (identity, _))| &settled.identity == identity),
         "successor did not settle the same two messages or allowed a retired SDK event"
     );
     let dead = peek(deployment, observer, DLQ, 20).await?;
@@ -174,7 +205,7 @@ pub(super) async fn exercise(
     ensure!(
         dead.len() == 7
             && dead.iter().all(|row| row["bodyBase64"] != discarded)
-            && retry["id"] == original.messages[1].identity
+            && retry["id"] == members[1].0
             && retry["deadLetterSource"] == QUEUE
             && retry["provenance"]["transferId"]
                 .as_str()
@@ -210,9 +241,45 @@ pub(super) async fn exercise(
     .await?;
     let dead_cut = settled(deployment, &[0, 1], "dlq", |_, _| true).await?;
     faults.physical("queue-crash-successor", &[&deployment.slots[successor]]);
+    Ok(Recovered {
+        retry: retry.clone(),
+        cuts: [(GROUP, source_cut), ("dlq", dead_cut)],
+    })
+}
+
+impl Recovered {
+    /// A voter that joins or restarts after the settlement must serve it
+    /// without reopening the original source batch.
+    pub(super) async fn retained(&self, deployment: &Deployment, slot: usize) -> Result<()> {
+        let retained = peek(deployment, slot, DLQ, 20).await?;
+        ensure!(
+            message_row(&retained, RETRY)? == &self.retry
+                && peek(deployment, slot, QUEUE, 8).await?.is_empty(),
+            "voter {slot} lost the settlement or reopened the original source batch"
+        );
+        Ok(())
+    }
+}
+
+pub(super) async fn exercise(
+    driver: &mut Queue,
+    plan: &Plan,
+    deployment: &Deployment,
+    faults: &mut Faults,
+) -> Result<()> {
+    let mut lab = Lab::open(plan)?;
+    let owner = 2;
+    let held = hold(deployment, owner, faults).await?;
+    let killed = match plan.platform {
+        Platform::Docker => 137,
+        Platform::Development => -9,
+    };
+    ensure!(lab.action(Action::Kill, owner as u64).await?.exit_code == Some(killed));
+    faults.physical("leader-killed", &[&deployment.slots[owner]]);
+    let recovered = recover(driver, deployment, held, faults).await?;
     let restored = lab.action(Action::Start, owner as u64).await?;
     ensure!(restored.process == deployment.slots[owner].process && restored.exit_code.is_none());
-    for (namespace, cut) in [(GROUP, source_cut), ("dlq", dead_cut)] {
+    for (namespace, cut) in &recovered.cuts {
         settled(deployment, &[0, 1, 2], namespace, |replicas, leader| {
             leader.history() == cut.history()
                 && replicas
@@ -221,12 +288,7 @@ pub(super) async fn exercise(
         })
         .await?;
     }
-    let retained = peek(deployment, owner, DLQ, 20).await?;
-    ensure!(
-        message_row(&retained, RETRY)? == retry
-            && peek(deployment, owner, QUEUE, 8).await?.is_empty(),
-        "retained voter lost the settlement or reopened the original source batch"
-    );
+    recovered.retained(deployment, owner).await?;
     faults.physical("retained-restart", &[&deployment.slots[owner]]);
     Ok(())
 }

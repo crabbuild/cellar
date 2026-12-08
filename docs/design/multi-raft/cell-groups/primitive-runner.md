@@ -445,7 +445,217 @@ Without a plan, a case function checks that each of its drivers covers every
 symbol of the entries that driver serves, then returns. CI therefore fails when
 a new export joins an entry without driver coverage. That pass emits no marker,
 so it is not evidence. A plan that names an entry with no driver in its case is
-refused.
+refused. A case with no delivered driver is ignored with its blocker and fails
+when run; the [case driver map](#case-driver-map) lists them.
+
+## Case driver map
+
+This map records each formal case's entry point, planned cells, delivered
+drivers and blockers at main `f73830937` plus the Queue leader driver. The
+counts come from `primitive_runner.py plan` over the partial
+inventory. A cell is driver-backed when the runner can deploy a driver for
+its execution. It still needs a passing source-pinned Docker and RustFS run.
+
+Every case is a named test in `native_cell_groups_primitives`. A case with
+no delivered driver is ignored with its blocker and fails when run. `plan.py`
+therefore refuses it, and CI shows it as not passing. A case with a delivered
+driver checks its drivers' coverage without a plan. Under a plan it runs
+them, and refuses entries without a driver. The gaps come from the
+[current audit](remaining-work.md#current-main-audit-at-5d96ef324), the
+[priorities](remaining-work.md#priorities-after-276) and the
+[handoff](handoff.md#remaining-work-in-the-users-order).
+
+| Case | Cells (executions) | Driver-backed | Delivered drivers | Open drivers and gaps |
+| --- | --- | --- | --- | --- |
+| 1 `capability_inventory_and_deployment_bounds` | 0 | 0 | None. Ignored. | No required cells ([specification](#cells-for-cases-without-cells)). Deployment-bounds driver. |
+| 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
+| 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
+| 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 48 | Native Queue retry with owner-loss lease recovery | JavaScript and Python Queue drivers. Lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. |
+| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 0 | None. Ignored. | EventStream and outbox/inbox drivers. Cold EventStream activation misses its 3-second deadline. |
+| 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
+| 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
+| 8 `blob_filesystem_recovery_closure` | 0 | 0 | None. Ignored. | No required cells. Payload closure driver. |
+| 9 `http_rpc_and_cross_cell_effects` | 160 (96) | 32 | Node, V8 and CPython named-cell retry | Native HTTP/RPC and named-binding drivers, and guest HTTP/RPC drivers. |
+| 10 `websocket_reconnect_and_stale_owner` | 80 (48) | 0 | None. Ignored. | Native and guest WebSocket drivers. |
+| 11 `container_restart_and_fencing` | 48 (16) | 0 | None. Ignored. | Container provider driver. Volume recovery fencing is designed but unimplemented. |
+| 12 `stateless_bindings_and_ephemeral_resources` | 64 (32) | 0 | None. Ignored. | Acceptance driver for auxiliary APIs and codecs. `primitive_case12_retry_probe` is diagnostic. |
+| 13 `public_sdk_native_axum_cli_admin` | 80 (16) | 0 | None. Ignored. | Public ingress driver across the SDK, native HTTP, Axum, CLI and admin paths. |
+| 14 `leader_loss_quorum_refusal_and_restart` | 1,184 (592) | 112 | Managed SQL, KV, KV operator, identified KV and Queue. Node, V8 and CPython managed storage. | Unmanaged replacement for every entry, and leader phases for the other 30 entries. |
+| 15 `split_merge_placement_and_wakeup` | 1,024 (432) | 0 | None. Ignored. | Movement fault driver: split, merge, placement, park, wake and controller restart. |
+| 16 `archive_outage_reclaim_and_recovery` | 768 (336) | 0 | None. Ignored. | Archive outage fault driver. |
+| 17 `zero_quorum_fresh_incarnation` | 768 (336) | 0 | None. Ignored. | Zero-quorum disaster driver. CG-13's `rustfs_disaster` profile has no run. |
+| 18 `cancellation_capacity_and_joined_shutdown` | 1,184 (592) | 0 | None. Ignored. | Shutdown fault driver. |
+| 19 `feature_modes_and_cutover` | 200 (200) | 0 | None. Ignored. | Drivers for the RF3 `native-no-default` and `mixed` cells, and slot plans for the Fleet and bucket cells, which the runner refuses today. |
+| 20 `complete_coverage_evidence` | 0 | 0 | None. Ignored. | The validator's own case. It needs every required cell to pass on one source. |
+| 21 `activation_storage_backend_bridge` | 48 (16) | 0 | None. Ignored. | `raft-sql-effects` driver. |
+| 22 `async_nested_transactions_and_output_gates` | 0 | 0 | None. Ignored. | No required cells. Nested transaction driver. |
+| 23 `external_execution_fence_and_reconciliation` | 0 | 0 | None. Ignored. | No required cells. External fence driver. |
+| 24 `due_work_recovery_without_requests` | 0 | 0 | None. Ignored. | No required cells. Due-work driver. |
+| 25 `payload_reference_publication_and_gc` | 48 (16) | 0 | None. Ignored. | Blob payload driver. |
+| 26 `sql_sessions_kv_ttl_and_revision_conditions` | 208 (128) | 176 | Native SQL, KV, KV operator and identified KV retry. Node, V8 and CPython SQL retry. | JavaScript and Python KV binding drivers. |
+| 27 `filesystem_descriptors_transactions_and_gc` | 80 (48) | 0 | None. Ignored. | Native and guest filesystem drivers. |
+| 28 `receipt_retention_pruning_and_recreation` | 0 | 0 | None. Ignored. | No required cells. Receipt horizon driver. |
+| 29 `schema_definition_and_deployment_changes` | 0 | 0 | None. Ignored. | No required cells. Schema change driver. |
+| 30 `clock_discontinuities_and_timer_generations` | 192 (64) | 96 | KV and Queue clock drivers, on Docker only | Alarm, cron and Workflow clock drivers. The extent-S3 KV clock deadline stays open. |
+| 31 `coverage_manifest_and_rejection` | 0 | 0 | The catalog check, rejection suite and `plan.py` refusals | The reviewed inventory and a passing catalog and export audit. |
+| 32 `fleet_bucket_regression_and_no_fallback` | 40 (40) | 0 | None. Ignored. | Fleet and bucket slot plans. |
+
+Each case name omits its `primitives_` prefix. Of the 6,560 planned cells,
+496 are driver-backed. The next drivers reuse the delivered ones. The guest
+KV and Queue retry drivers complete cases 26 and 4. The native storage retry
+driver completes case 2. Leader phases for the remaining stateful entries
+extend case 14.
+
+Two inventory gaps at `f73830937` fail entry points before any deployment.
+The `kv-binding` entry lists six `KvExpiry*` witness symbols that the native
+KV binding driver doesn't cover. Its coverage check therefore refuses every
+`kv-binding` plan in cases 14, 26 and 30, and those cases fail without a
+plan. Case 31 fails the catalog check because the inventory's digest for
+`packages/cellar-sdk/index.d.ts` predates that file's last change.
+
+### Cells for cases without cells
+
+Cases 1, 3, 8, 22, 23, 24, 28 and 29 have no required cells. Each needs a
+case-level scenario that names the case, its ordered fault kinds and its
+entries, as `clock` does today. Every scenario below keeps the full RF3
+axes: both image modes, both namespace kinds, both minima, occupancies one
+and two, and every public path of each listed entry. A listed native entry
+also covers its JavaScript and Python entries on their SDK path. Ledger
+rows keep the current contract: symbol, original identity, expected and
+observed outcome, durability proof and duplicate commits counted from
+independent state. Each fault kind is an observed event whose subjects
+the verifier binds, as it does for the leader and Queue crash events.
+
+**Case 1, `bounds`.** Cells come from every entry.
+
+- Faults: `bounds-refused`, `fallback-absent`, `bounds-admitted` and
+  `provenance-refused`. The CLI or admin path first deploys the
+  representative application with an insufficient explicit budget, such as
+  the 1 KiB SQL envelope against a 60 KiB signed inbox envelope. That
+  deployment must refuse before activation. No group, cell or provider
+  resource may exist, and no Fleet or bucket backend may serve it. The same
+  application then deploys with a valid bounded profile and serves every
+  path. Requests that carry caller-supplied internal provenance fields
+  must refuse.
+- Checks: the refusal names the deployment revision and the violated bound:
+  envelope, result or receipt, image, staging or scheduler. No group history
+  for that revision precedes the admission. The admitted rows carry the
+  minimum's proof. The refused rows carry the typed deployment error.
+
+**Case 3, `callback`.** Cells come from every replicated entry that a cell
+or callback calls. This excludes the admin-only `kv-operator-revisions`.
+
+- Faults: `callback-held`, `await-unlocked`, `callback-reentered`,
+  `callback-cancelled`, `commit-reply-lost`, `leader-killed` and
+  `same-id-reconciled`. A callback holds after its first private write
+  while it awaits external I/O. A concurrent request to the same cell must
+  complete during the await. The callback reenters its cell, the client
+  cancels another invocation, and the leader is replaced while a callback
+  is held.
+- Checks: each transaction's row uses its invocation identity and
+  transaction ordinal. Success is never observed before that transaction's
+  commit cut. A cancelled transaction is absent or committed once in
+  independent state. A retry under the original identity returns the
+  original outcome without replaying a committed mutation.
+
+**Case 8, `closure`.** Cells come from `blob`, `filesystem` and the guest
+filesystem entries.
+
+- Faults: `payload-acknowledged`, `log-reclaimed`, `payload-missing`,
+  `admission-refused`, `voter-disk-erased`, `fresh-incarnation` and
+  `closure-restored`. The workload acknowledges conditional, ranged,
+  checksummed writes with metadata at the requested durability. The lab
+  reclaims logs and older cuts, then removes or corrupts the payload behind
+  a reference that is not yet admitted. That reference must refuse
+  admission. Fresh voters then restore from the closure alone.
+- Checks: the ledger's payload rows must hash the restored bytes and
+  metadata. Condition, range and checksum rows keep exact results. A
+  payload commit carries an S3 or provider proof, never Quorum metadata
+  alone. Restoration follows the reclamation.
+
+**Case 22, `nested`.** Cells come from `cell-storage`, `sql-binding`,
+`raft-sql-effects` and `filesystem`, with their guest entries.
+
+- Faults: `transaction-held`, `leader-killed`, `continuation-released`,
+  `stale-settlement-refused`, `output-gated`, `submitted-ambiguous`,
+  `rejection-proven` and `same-id-reconciled`. The workload runs
+  synchronous and asynchronous transactions, nested children,
+  read-your-writes, rollback, panic, reentrancy and dropped futures. It
+  holds one callback after its first private write, replaces the leader
+  and then releases the old continuation.
+- Checks: rows keep the invocation, transaction and command identities.
+  Their outcomes distinguish local return, Quorum commit, output release
+  and sync. Independent state shows each atomic transaction whole or
+  absent. An uncertain row may resolve only to its own proven outcome, and
+  a later rejection cannot remove it. The stale settlement refuses.
+
+**Case 23, `fence`.** Cells come from `workflow`, `container` and the
+native and guest `http-rpc` entries, with their providers.
+
+- Faults: `intent-committed`, `callback-held`, `leader-killed`, `split`,
+  `merge`, `stale-result-refused`, `generation-fenced`,
+  `provider-unavailable-refused`, `commit-reply-lost` and
+  `same-id-reconciled`. The workload commits the external intent before
+  dispatch. It holds the callback past its timeout across leadership
+  replacement and movement. It also tests provider lookup and idempotency
+  retention.
+- Checks: one external identity survives every retry, timeout, leader
+  change, movement and recovery. The provider's own execution ledger shows
+  that it rejected the superseded generation and that the work remained
+  owned. No superseded result write commits. An arbitrary HTTP target may
+  keep an unresolved row only under its documented at-least-once or unknown
+  contract. An adapter that needs fencing refuses when fencing is
+  unavailable.
+
+**Case 24, `due-work`.** Cells come from `alarms-cron`, `outbox-inbox`,
+`event-stream`, `filesystem`, `container`, `queue` and `workflow`, with
+their guest entries.
+
+- Faults: `work-due`, `leader-killed`, `parked`, `woken`, `work-resumed`,
+  `generation-isolated` and `undeployed`. Each work reason persists an
+  obligation with its generation. Leaders are then killed or parked and
+  woken with no client traffic. Completing one installation must leave
+  every other reason and generation pending. Undeploying the code keeps
+  recovery-only obligations and refuses fresh business work.
+- Checks: no client request events fall between `work-due` and
+  `work-resumed`. Each reason and generation completes exactly once in
+  independent state. Each voter's timer, task and connection counts stay
+  independent of the idle cell count at both occupancies. Fresh work after
+  the undeploy carries the typed refusal.
+
+**Case 28, `horizon`.** Cells come from `sql-binding`,
+`kv-stateless-identity`, `named-cell-bindings`, `outbox-inbox`, `queue`,
+`event-stream` and `workflow`, with their guest entries.
+
+- Faults: `receipt-retained`, `receipt-pruned`, `retention-expired`,
+  `stale-refused`, `purged`, `recreated`, `cell-moved`, `archive-restored`
+  and `partial-transfer-settled`. The schedule drives command, inbox,
+  Queue transfer, stream acknowledgement and Workflow receipt horizons.
+  It includes explicit pruning, retention expiry, purge, deletion and
+  recreation, movement and recovery from an archived cut.
+- Checks: a retry before expiry returns the exact original outcome. After
+  expiry, each API returns its documented stale, unknown or ended
+  deduplication result. High-water marks reject old identities after
+  recreation. Partial batch and DLQ transfers settle once per original
+  identity. Collection leaves outstanding deliveries and other families'
+  tables unchanged in independent state.
+
+**Case 29, `redeploy`.** Cells come from every replicated entry with a
+framework schema: `cell-storage`, `sql-binding`, `queue`, `event-stream`,
+`outbox-inbox`, `workflow`, `alarms-cron`, `filesystem`, `blob`,
+`container`, `named-cell-bindings` and `raft-sql-effects`, with their guest
+entries.
+
+- Faults: `obligations-pending`, `schema-changed`, `change-refused`,
+  `mixed-refused`, `stale-executor-refused`, `undeployed`, `redeployed`
+  and `obligations-resumed`. Pending Queue messages, Workflow steps, streams
+  and cleanup work cross the supported change path. An unsupported or
+  incompatible change must refuse before activation.
+- Checks: each pending obligation keeps its identity and completes once
+  after the change and after the redeploy. The refused change records the
+  existing contract. Voting members never hold mixed incompatible contract
+  digests. Stale executors and client contracts carry typed refusals. The
+  namespace's existing Fleet data and backend stay unchanged.
 
 ## Public paths
 
@@ -1003,8 +1213,8 @@ manifest has SHA-256
    caller-retained request. A RustFS development drill confirmed that the
    joining voter held both groups and could replay the original KV receipt
    after a retained restart. The managed SQL and KV `leader` driver uses the
-   exact case 14 command. It aligns both leaders on the slot to kill, loses
-   each public path's successful reply, verifies the original effects and
+   exact case 14 command. It aligns every group leader on the slot to kill,
+   loses each public path's successful reply, verifies the original effects and
    observes read and write refusal with one voter. Both platforms kill the
    second voter, restart it on its retained disk and wait for catch-up before
    admitting the standby through the public fleet APIs. The
@@ -1024,5 +1234,12 @@ manifest has SHA-256
    partial settlement, batch retries, retired callback handles and normal
    delivery to the DLQ. It loses a test client's successful transfer reply
    and uses the original transfer ID to reconcile against the independent
-   destination. Constrained runs, lost replies during broker-owned transfer,
-   physical lease failover and the full receipt-retention schedule remain open.
+   destination. Its owner-loss step holds a partially settled batch on the
+   killed leader and checks redelivery under the next lease generation. The
+   case 14 driver runs the same Queue workload under the managed leader
+   schedule across the probe, source and dead-letter groups. It loses each
+   path's transfer reply at the leader and holds the batch there across the
+   kill. A minority must refuse a transfer and a backlog read. The joined
+   voter must serve the settlement, and the lost transfers reconcile through
+   it. Constrained runs, lost replies during broker-owned transfer and the
+   full receipt-retention schedule remain open.
