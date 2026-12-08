@@ -62,11 +62,21 @@ Source: [#329](https://github.com/crabbuild/cellar/pull/329) on main `f73830937`
   still passes. The reviewed synthetic fixture plans without those eight
   cases, and a new refusal fixture covers an entry moved off its only case and
   a planned case without cells.
+- #318 placed six expiry-witness instruments in `kv-binding`: `KvExpiryRow`,
+  its three variants, `KvExpiryWitness` and `kv_expiry_witness`. They live in
+  the hidden `consensus::verification` module, and the coverage app's ingress
+  calls them to read each voter's KV expiry rows. They are not KV binding
+  operations, so the KV driver cannot truthfully claim them, and
+  `check_coverage` stopped every `kv-binding` execution before its workload.
+  `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` join the other
+  1,534 verification exports in `unclassified`, pending an owner decision. The
+  variants leave the catalog: the audit requires an enum's variants only once
+  one of them is classified.
 
 | Check | Result |
 | --- | --- |
-| `audit-exports --rustdoc` with rustdoc JSON of `native`, `native-no-default` and `mixed` on `aarch64-apple-darwin` | **PASS**; 9,726 compiled symbols per mode, 5,302 required, 2,427 classified, 2,875 unclassified |
-| `check-catalog` | **PASS**; partial, 38 entries, 2,625 symbols, 6,560 required cells, eight cases without cells |
+| `audit-exports --rustdoc` with rustdoc JSON of `native`, `native-no-default` and `mixed` on `aarch64-apple-darwin` | **PASS**; 9,726 compiled symbols per mode, 5,299 required, 2,421 classified, 2,878 unclassified |
+| `check-catalog` | **PASS**; partial, 38 entries, 2,619 symbols, 6,560 required cells, eight cases without cells |
 | `primitive_runner.py plan` | 3,200 executions for 6,560 cells, 1,184 of them guest executions |
 | `test_primitive_coverage.py` and `test_plan.py` | **PASS**; 92 and 45 tests |
 

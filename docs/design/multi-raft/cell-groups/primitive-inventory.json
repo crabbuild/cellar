@@ -206,13 +206,7 @@
         "cellar::sdk::kv::ReadType",
         "cellar::sdk::kv::ReadValue",
         "cellar::sdk::kv::WithMetadata",
-        "cellar::sdk::limits::KvLimits",
-        "cellar::sdk::consensus::verification::cell_groups::KvExpiryRow",
-        "cellar::sdk::consensus::verification::cell_groups::KvExpiryRow::Absent",
-        "cellar::sdk::consensus::verification::cell_groups::KvExpiryRow::ExpiresAt",
-        "cellar::sdk::consensus::verification::cell_groups::KvExpiryRow::Permanent",
-        "cellar::sdk::consensus::verification::cell_groups::KvExpiryWitness",
-        "cellar::sdk::consensus::verification::cell_groups::kv_expiry_witness"
+        "cellar::sdk::limits::KvLimits"
       ],
       "owners": [
         "crates/cellar/application/kv/mod.rs",
@@ -6536,6 +6530,8 @@
     "cellar::sdk::consensus::verification::cell_groups::GroupTransferOrigin::plan",
     "cellar::sdk::consensus::verification::cell_groups::GroupTransferOrigin::sealed_sources",
     "cellar::sdk::consensus::verification::cell_groups::InstalledTransferVoter",
+    "cellar::sdk::consensus::verification::cell_groups::KvExpiryRow",
+    "cellar::sdk::consensus::verification::cell_groups::KvExpiryWitness",
     "cellar::sdk::consensus::verification::cell_groups::ManifestError",
     "cellar::sdk::consensus::verification::cell_groups::ManifestLimits",
     "cellar::sdk::consensus::verification::cell_groups::ManifestPageStore",
@@ -6740,6 +6736,7 @@
     "cellar::sdk::consensus::verification::cell_groups::cell_image_history_digest",
     "cellar::sdk::consensus::verification::cell_groups::cell_routing_key",
     "cellar::sdk::consensus::verification::cell_groups::decide_enrollment",
+    "cellar::sdk::consensus::verification::cell_groups::kv_expiry_witness",
     "cellar::sdk::consensus::verification::query_registered",
     "cellar::sdk::consensus::verification::query_registered_rooted",
     "cellar::sdk::fleet_operations",
