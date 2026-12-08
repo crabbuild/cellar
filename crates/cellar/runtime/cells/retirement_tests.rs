@@ -121,3 +121,49 @@ async fn sandbox_retirement_discovery_is_bounded_unordered_and_skips_corrupt_rec
     assert!(store.scans[0].lock().await.stream.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn empty_pending_scans_back_off_and_a_local_request_wakes_them() -> Result<()> {
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let store = Store::new(
+        Some((objects.clone(), String::new())),
+        std::path::Path::new("unused"),
+    );
+    // Each exhausted empty scan doubles the wait, up to the idle cap.
+    let mut now = 0;
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        assert!(store.discover(false, 8, now).await?.is_empty());
+        let resume = store.scans[0].lock().await.resume_at_ms;
+        waits.push(resume - now);
+        // Inside the wait, discovery lists nothing.
+        assert!(store.discover(false, 8, resume - 1).await?.is_empty());
+        now = resume;
+    }
+    assert_eq!(
+        waits,
+        [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+    );
+    // A local request is discovered at once, even mid-wait.
+    let record = Record::new(Evidence::Parent {
+        scope: "Parent:woken".into(),
+        incarnation: "a".repeat(32),
+    })?;
+    store.begin(&record).await?;
+    let found = store.discover(false, 8, now + 1).await?;
+    assert_eq!(found.len(), 1);
+    // A listing that found a request rescans after the short wait.
+    assert!(store.discover(false, 8, now + 1).await?.is_empty());
+    assert_eq!(store.scans[0].lock().await.resume_at_ms, now + 1 + 1_000);
+    // A request published while a scan holds the lock still wakes it.
+    let held = store.scans[0].lock().await;
+    let other = Record::new(Evidence::Parent {
+        scope: "Parent:raced".into(),
+        incarnation: "b".repeat(32),
+    })?;
+    futures_util::FutureExt::now_or_never(store.begin(&other))
+        .expect("inventory must not block publication")?;
+    drop(held);
+    assert!(!store.discover(false, 8, now + 2).await?.is_empty());
+    Ok(())
+}

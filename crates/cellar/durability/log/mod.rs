@@ -298,6 +298,15 @@ where
 /// `maintain` grows it back to this width when peers allow.
 const RECRUIT_FOLLOWERS: usize = 2;
 
+/// The posture watch's retry interval while a repair can still make progress.
+const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest the posture watch waits between ensemble passes that found no
+/// peer to recruit. Equal to the maintenance tick, which also runs a pass, and
+/// far below the default eviction quarantine.
+const SHORTFALL_RETRY_CAP: std::time::Duration =
+    std::time::Duration::from_millis(LOG_MAINTENANCE_TICK_MS);
+
 /// Concurrent per-cell upload lanes during node-log recovery. The
 /// sequential version cost ~47 s for 180 entries on the lab fleet; more
 /// than a few lanes multiplied across RACING recoverers (self-recovery
@@ -4194,6 +4203,12 @@ pub struct NodeLogManager {
     /// it did. A single node then paid the bucket for every write with no
     /// line anywhere saying why, or that a second node changes it.
     shortfall_logged_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Set by an ensemble pass that read the peers and found none that
+    /// would improve the ensemble. The posture watch then widens its retry
+    /// interval, because every pass costs a `nodes/` listing and one GET per
+    /// live lease, and an idle node with fewer than two eligible peers would
+    /// otherwise pay that every second for as long as it runs.
+    peer_shortfall: std::sync::atomic::AtomicBool,
     /// The shutdown latch: once set, the bundle sink refuses new flushes
     /// so the graceful seal's uncovered-scan cannot go stale between the
     /// LIST and the seal CAS.
@@ -4749,6 +4764,7 @@ impl NodeLogManager {
             options,
             suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            peer_shortfall: std::sync::atomic::AtomicBool::new(false),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, cellar_internal_tests))]
@@ -6079,6 +6095,7 @@ impl NodeLogManager {
         // Avoid every remote read after local ownership has ended. Shutdown
         // can still race a pass after this check, so publication has a second
         // check under the lifecycle transition below.
+        self.peer_shortfall.store(false, Ordering::SeqCst);
         if self.task_stop.is_stopped() {
             return Ok(());
         }
@@ -6136,6 +6153,7 @@ impl NodeLogManager {
             if let Some(current) = inner {
                 // Same strength available: nothing to improve.
                 if current.is_active() && members.len() <= current.members.len() {
+                    self.peer_shortfall.store(true, Ordering::SeqCst);
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
@@ -6155,6 +6173,7 @@ impl NodeLogManager {
             }
         }
         if members.is_empty() {
+            self.peer_shortfall.store(true, Ordering::SeqCst);
             self.report_fleet_shortfall(live_peers, mono);
             return Ok(());
         }
@@ -7272,7 +7291,7 @@ fn spawn_maintenance(
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         let mut repair_since: Option<u64> = None;
         let mut last_repair_try = mono_ms().saturating_sub(2_000);
-        let mut repair_interval = std::time::Duration::from_secs(1);
+        let mut repair_interval = REPAIR_RETRY;
         loop {
             crate::asyncrt::select_biased! {
                 "a stop signal that ties the posture tick prevents another repair attempt";
@@ -7297,16 +7316,20 @@ fn spawn_maintenance(
                         degraded_ms = mono_ms().saturating_sub(since),
                         "fleet posture repaired"
                     );
+                    repair_interval = REPAIR_RETRY;
                 }
-                repair_interval = std::time::Duration::from_secs(1);
                 // One follower satisfies the serving floor. A later peer
                 // still needs recruitment to reach the requested two-follower
                 // target; otherwise it waits for the 30-second maintenance pass.
                 if watcher.ensemble_width() >= RECRUIT_FOLLOWERS {
                     continue;
                 }
-            } else {
-                repair_since.get_or_insert_with(mono_ms);
+            } else if repair_since.is_none() {
+                // A fresh degrade repairs at once, whatever wait an earlier
+                // peer shortfall had grown to.
+                repair_since = Some(mono_ms());
+                repair_interval = REPAIR_RETRY;
+                last_repair_try = 0;
             }
             // The first repair after a degrade is immediate — that is the
             // 0.7s swap — but successive failed repairs back off to the
@@ -7319,12 +7342,19 @@ fn spawn_maintenance(
                     warn!(%error, "posture repair failed");
                 }
                 let stepped = crate::ltx_repl::Shipper::epoch(&*watcher) != epoch_before;
-                repair_interval = if watcher.healthy() {
-                    std::time::Duration::from_secs(1)
+                repair_interval = if watcher.peer_shortfall.load(Ordering::SeqCst) {
+                    // No live peer would improve the ensemble: a lone node,
+                    // a two-node fleet, or every peer quarantined. Each pass
+                    // lists `nodes/` and reads every lease, so widen the wait
+                    // up to the maintenance tick instead of paying that every
+                    // second. A peer that starts is recruited within the cap.
+                    (repair_interval * 2).min(SHORTFALL_RETRY_CAP)
+                } else if watcher.healthy() {
+                    REPAIR_RETRY
                 } else if stepped {
                     (repair_interval * 2).min(std::time::Duration::from_secs(10))
                 } else {
-                    std::time::Duration::from_secs(1)
+                    REPAIR_RETRY
                 };
             }
         }
