@@ -78,7 +78,7 @@ Queue acknowledgement latency is per eight-message batch. Verified throughput be
 
 The matched SQL C16 write observation is +8.7% throughput with about 9% lower pooled p99; most other SQL bins are slower. KV throughput is 16–41% lower across matched bins, with worse p99. Neither direction is accepted as an isolated effect of the LTX change. Later reverse-order windows slow down and unchanged engine-sync timings also vary. A crossover repeat and timestamped I/O/profile diagnosis are required.
 
-Fleet can acknowledge peer replication or a bucket proof; bucket, quorum and quorum+S3 have different durability contracts. Shared-group public SQL reads currently use the durable command path. Fleet/bucket read rates therefore do not establish equivalent read algorithms or justify bypassing admission for writable SQL. A public read-only route must preserve fresh ReadIndex authority, exact source/image pins and mutation refusal; KV reads can also mutate TTL/metrics state.
+Fleet can acknowledge peer replication or a bucket proof; bucket, quorum and quorum+S3 have different durability contracts. Shared-group public SQL reads currently use the durable command path. Fleet/bucket read rates therefore do not establish equivalent read algorithms or justify bypassing admission for writable SQL. A public read-only route must preserve fresh ReadIndex authority, exact source/image pins and mutation refusal. Correction (2026-12-08): KV reads do not mutate TTL or metrics state. At this source and on current main, get, list and metrics on an initialized namespace only select rows, and expiry deletes rows only in the alarm sweep, `try_expire` and `__kvSweep`; see [source-proven KV reads](named-bindings.md#source-proven-kv-reads).
 
 ## Failure evidence
 

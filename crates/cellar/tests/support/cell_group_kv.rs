@@ -331,6 +331,45 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
                 options.cursor = page.cursor;
             }
         }
+        "ReadMetadata" => {
+            let read = namespace
+                .get_with_metadata(context, "page/α", ReadType::Text)
+                .await?;
+            ensure!(
+                matches!(&read.value, Some(ReadValue::Text(value)) if value == "value")
+                    && read.metadata == Some(json!({"key": "page/α"})),
+                "unexpected KV value or metadata: {:?}",
+                read.metadata
+            );
+        }
+        "WriteRead" => {
+            for value in ["one", "two"] {
+                namespace
+                    .put_text(context, "read-your-writes", value, PutOptions::default())
+                    .await?;
+                ensure!(
+                    matches!(namespace.get(context, "read-your-writes", ReadType::Text).await?, Some(ReadValue::Text(read)) if read == value),
+                    "a read missed its own callback's write of {value}"
+                );
+            }
+        }
+        "ReadBoundary" => {
+            let Some(ReadValue::Bytes(actual)) = namespace
+                .get(context, "inline-boundary", ReadType::Bytes)
+                .await?
+            else {
+                anyhow::bail!("inline boundary value absent")
+            };
+            ensure!(actual == vec![127; cellar_logic::kv::MAX_INLINE_VALUE_BYTES]);
+        }
+        "ReadColdSide" => {
+            ensure!(context
+                .kv("SIDE")?
+                .get(context, "cold", ReadType::Text)
+                .await?
+                .is_none());
+        }
+        "ClockRead" => return revisions::clock_read(context, &namespace).await,
         "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
         "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,
         "RevisionReadPrimary" => return revisions::read(context, &namespace).await,
@@ -443,6 +482,13 @@ fn application(
         "Aggregate",
         "ProofGuard",
         "PublicLarge",
+        "List",
+        "ListPages",
+        "ReadMetadata",
+        "WriteRead",
+        "ReadBoundary",
+        "ReadColdSide",
+        "ClockRead",
     ]
     .into_iter()
     .enumerate()
@@ -519,6 +565,76 @@ async fn public_ok(cluster: &ManagedCluster, node: usize, method: &str) -> Resul
         "public KV {method}: {status}: {body}"
     );
     Ok(())
+}
+
+/// A stateful Counter cell: its SDK KV calls take the stateful binding paths.
+struct StatefulSource {
+    history: CellHistory,
+    sequence: u64,
+}
+
+impl StatefulSource {
+    async fn enroll(cluster: &ManagedCluster, name: &str, tag: u8) -> Result<Self> {
+        let group = cluster.history;
+        let namespace = cellar_native::cell_id::Namespace::new(
+            "Counter",
+            format!("cells:v1:{}:{SCRIPT}:Counter", SCRIPT.len()),
+        );
+        let history = CellHistory {
+            cluster: group.cluster,
+            namespace: group.namespace,
+            cell: CellId::new(namespace.id_from_name(name).scope())?,
+            incarnation: IncarnationId::new([tag; 16])?,
+        };
+        let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+        cluster.hosts[leader]
+            .cell(history.clone())?
+            .enroll(
+                CellEnrollmentRequest {
+                    creation: ProposalId::new([tag; 16])?,
+                    durability: Durability::Quorum,
+                },
+                TIMEOUT,
+            )
+            .await
+            .with_context(|| format!("enroll stateful KV source {name}"))?;
+        Ok(Self {
+            history,
+            sequence: 0,
+        })
+    }
+
+    async fn call(&mut self, cluster: &ManagedCluster, method: &str) -> Result<Vec<u8>> {
+        self.sequence += 1;
+        let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+        let source = cluster.hosts[leader].cell(self.history.clone())?;
+        let start = cellar::asyncrt::mono_ms();
+        let reply = source
+            .command(
+                &source.contract(method)?,
+                b"null".to_vec(),
+                bindings::options(self.sequence, Durability::Quorum)?,
+            )
+            .await;
+        eprintln!(
+            "stateful KV {method}: elapsed_ms={} success={}",
+            cellar::asyncrt::mono_ms() - start,
+            reply.is_ok()
+        );
+        Ok(reply
+            .with_context(|| format!("stateful KV {method}"))?
+            .result)
+    }
+
+    async fn ok(&mut self, cluster: &ManagedCluster, method: &str) -> Result<()> {
+        let result = self.call(cluster, method).await?;
+        ensure!(
+            result == b"true",
+            "stateful KV {method}: {}",
+            String::from_utf8_lossy(&result)
+        );
+        Ok(())
+    }
 }
 
 async fn admin(cluster: &ManagedCluster, body: serde_json::Value) -> Result<serde_json::Value> {
