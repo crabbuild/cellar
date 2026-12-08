@@ -282,9 +282,12 @@ async fn replace(
     Ok((original, replaced))
 }
 
+/// Run the schedule over exactly the deployment's `namespaces`, each one
+/// group whose leader moves to the voter that the schedule kills.
 pub(super) async fn run(
     plan: &Plan,
     deployment: &Deployment,
+    namespaces: &[&str],
     drivers: &mut [Box<dyn FamilyDriver>],
     faults: &mut Faults,
 ) -> Result<Vec<Replacement>> {
@@ -299,7 +302,17 @@ pub(super) async fn run(
         let namespace = group["namespace"].as_str().context("group namespace")?;
         leaders.push(select_leader(deployment, INITIAL, namespace, REMOVED).await?);
     }
-    ensure!(leaders.len() == 2);
+    let mut observed: Vec<_> = leaders
+        .iter()
+        .map(|leader| leader.namespace.as_str())
+        .collect();
+    let mut expected = namespaces.to_vec();
+    observed.sort_unstable();
+    expected.sort_unstable();
+    ensure!(
+        observed == expected,
+        "the leader schedule expected groups {expected:?}, observed {observed:?}"
+    );
     phase(
         drivers,
         Phase::LoseReplies {

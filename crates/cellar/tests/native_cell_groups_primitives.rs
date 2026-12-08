@@ -491,8 +491,8 @@ async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> 
     .await
 }
 
-/// CG-17 case 14 delivers the managed SQL and KV leader slice and guest cell
-/// storage on packaged Node, V8 and CPython voters.
+/// CG-17 case 14 delivers the managed SQL, KV and Queue leader slice and guest
+/// cell storage on packaged Node, V8 and CPython voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
     let case = "primitives_leader_loss_quorum_refusal_and_restart";
@@ -513,10 +513,138 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
+            Box::new(primitive_queue::Queue::default()),
         ],
         execution,
     )
     .await
+}
+
+/// Formal CG-17 cases with no delivered driver for any of their cells. Each
+/// is ignored with its blocker, so test output never shows it passing, and it
+/// fails when run. The case driver map in primitive-runner.md lists the gaps.
+macro_rules! blocked_cases {
+    ($($case:ident => $blocker:literal,)+) => {
+        const BLOCKED_CASES: &[&str] = &[$(stringify!($case)),+];
+        $(
+            #[test]
+            #[ignore = $blocker]
+            fn $case() -> Result<()> {
+                anyhow::bail!("{} is {}", stringify!($case), $blocker)
+            }
+        )+
+    };
+}
+
+blocked_cases! {
+    primitives_capability_inventory_and_deployment_bounds =>
+        "blocked: no required cells or deployment-bounds driver",
+    primitives_async_callbacks_commit_and_retry =>
+        "blocked: no required cells or async callback driver",
+    primitives_event_stream_outbox_inbox_replay =>
+        "blocked: no EventStream or outbox driver; cold activation misses its deadline",
+    primitives_workflow_steps_waits_retries_and_cancel =>
+        "blocked: no Workflow driver",
+    primitives_alarms_cron_occurrence_identity =>
+        "blocked: no alarm or cron driver",
+    primitives_blob_filesystem_recovery_closure =>
+        "blocked: no required cells or payload closure driver",
+    primitives_websocket_reconnect_and_stale_owner =>
+        "blocked: no WebSocket driver",
+    primitives_container_restart_and_fencing =>
+        "blocked: no container provider driver",
+    primitives_stateless_bindings_and_ephemeral_resources =>
+        "blocked: no stateless binding acceptance driver; the retry probe is diagnostic",
+    primitives_public_sdk_native_axum_cli_admin =>
+        "blocked: no public ingress driver for the CLI and admin paths",
+    primitives_split_merge_placement_and_wakeup =>
+        "blocked: no movement fault driver",
+    primitives_archive_outage_reclaim_and_recovery =>
+        "blocked: no archive outage fault driver",
+    primitives_zero_quorum_fresh_incarnation =>
+        "blocked: no zero-quorum disaster driver",
+    primitives_cancellation_capacity_and_joined_shutdown =>
+        "blocked: no shutdown fault driver",
+    primitives_feature_modes_and_cutover =>
+        "blocked: no feature-mode or compatibility slot plan",
+    primitives_complete_coverage_evidence =>
+        "blocked: the complete report needs every required cell to pass",
+    primitives_activation_storage_backend_bridge =>
+        "blocked: no SQL effect bridge driver",
+    primitives_async_nested_transactions_and_output_gates =>
+        "blocked: no required cells or nested transaction driver",
+    primitives_external_execution_fence_and_reconciliation =>
+        "blocked: no required cells or external fence driver",
+    primitives_due_work_recovery_without_requests =>
+        "blocked: no required cells or due-work driver",
+    primitives_payload_reference_publication_and_gc =>
+        "blocked: no Blob payload driver",
+    primitives_filesystem_descriptors_transactions_and_gc =>
+        "blocked: no filesystem driver",
+    primitives_receipt_retention_pruning_and_recreation =>
+        "blocked: no required cells or receipt horizon driver",
+    primitives_schema_definition_and_deployment_changes =>
+        "blocked: no required cells or schema change driver",
+    primitives_fleet_bucket_regression_and_no_fallback =>
+        "blocked: no Fleet or bucket compatibility slot plan",
+}
+
+/// Every formal CG-17 case in tasks.json is a named entry point of this
+/// binary, and exactly the blocked cases are ignored.
+#[test]
+#[allow(clippy::disallowed_methods)] // The Docker image omits the task list; read the checkout's.
+fn primitive_formal_cases_are_named_entry_points() -> Result<()> {
+    use std::collections::BTreeSet;
+    let tasks: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        acceptance::repository().join("docs/design/multi-raft/cell-groups/tasks.json"),
+    )?)?;
+    let task = tasks["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"] == "CG-17"))
+        .context("the CG-17 task")?;
+    let cases = task["test_cases"]
+        .as_array()
+        .context("the CG-17 cases")?
+        .iter()
+        .map(|case| case["name"].as_str().context("a CG-17 case name"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let listed = |ignored: bool| -> Result<BTreeSet<String>> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.arg("--list");
+        if ignored {
+            command.arg("--ignored");
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "the test listing failed: {output:?}"
+        );
+        Ok(String::from_utf8(output.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test"))
+            .map(str::to_owned)
+            .collect())
+    };
+    let (named, ignored) = (listed(false)?, listed(true)?);
+    let missing: Vec<_> = cases
+        .iter()
+        .filter(|case| !named.contains(**case))
+        .collect();
+    ensure!(
+        !cases.is_empty() && missing.is_empty(),
+        "CG-17 cases without an entry point: {missing:?}"
+    );
+    let skipped: BTreeSet<_> = cases
+        .iter()
+        .copied()
+        .filter(|case| ignored.contains(*case))
+        .collect();
+    let blocked: BTreeSet<_> = BLOCKED_CASES.iter().copied().collect();
+    ensure!(
+        skipped == blocked && blocked.is_subset(&cases),
+        "ignored CG-17 cases {skipped:?} differ from the blocked cases {blocked:?}"
+    );
+    Ok(())
 }
 
 /// Check the KV binding and provider on the selected deployment without emitting evidence.
