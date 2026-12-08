@@ -138,20 +138,29 @@ still require the declared symbols, faults and deployment cells through their
 normal public APIs. The inventory is partial, several scenarios lack runnable
 drivers, and no complete coverage report is accepted.
 
-### Current-main audit at `5d96ef324`
+### Current-main audit at `f73830937`
 
 CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
 target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
-first six exercise scoped guest, Queue, SQL or KV paths. Case 31's
-manifest and refusal test passed on Linux. The other 25 still need named
-drivers that exercise their full oracles. The partial catalog lists 38
-entries, 2,473 classified symbols, 2,797 unclassified symbols and 6,560
-required coverage cells across 3,200 planned executions.
+first six exercise scoped guest, Queue, SQL or KV paths. The other 25 still
+need named drivers that exercise their full oracles. With the
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody),
+the partial catalog lists 38 entries, 2,619 classified symbols, 2,878
+unclassified symbols and 6,560 required coverage cells across 3,200 planned
+executions.
 
-The native macOS export audit resolves the `cellar-egress` re-exports and
-finds 85 required symbols missing from the catalog's classification. These
-include 67 container and egress exports, 12 verification and archive
-exports, five unmanaged replacement methods and the KV edit identity.
+No required cell names eight CG-17 cases: 1, 3, 8, 22, 23, 24, 28 and 29.
+`check-catalog` lists them as `cases_without_cells`, and a reviewed catalog
+refuses until each has cells. Only the verifier's own cases, 20 and 31, need
+none.
+
+The export audit passes in all three feature modes on macOS: 9,726 compiled
+symbols, 5,299 of them required. The `unclassified` list still holds 64
+exports outside the four groups that await an
+[owner decision](sdk-export-classification.md#unclassified-exports-and-options):
+46 from the Cloudflare, Daytona, Modal and Runloop provider modules, nine
+native SSE session exports and nine shared-facet database interfaces. They
+need entries under the classification rules.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
@@ -229,8 +238,20 @@ Create runs took 547–702 ms. These runs kept the original five-second
 deadline. The earlier intermittent latency remains open.
 The managed extent/S3 KV clock rerun on the same revision built and
 provisioned independent Docker voters. The runner stopped before the
-workload because the KV driver's declared coverage omits the six
-expiry-witness symbols now in the inventory.
+workload because the KV driver's declared coverage omitted six
+expiry-witness symbols that #318 had placed in the `kv-binding` entry.
+Every `kv-binding` execution stopped there, and the KV binding probe failed
+without a deployment. The symbols are harness instruments, not KV binding
+operations: the coverage app's ingress calls them to read each voter's KV
+expiry rows, and they live in the hidden `consensus::verification` module of
+unstable verification interfaces. A driver claim on its SDK, native and Axum
+paths would be false. The
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody)
+moves `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
+`unclassified` with the other verification exports, which await an owner
+decision. The enum's three variants leave the catalog, because the audit
+requires an enum's variants only when one of them is classified. The probe
+now passes without a deployment; the Docker rerun is pending.
 
 The private S3 settlement output-loss fixture now arms the archive write
 fault at the committed command's typed output handoff. The old fixture
@@ -338,7 +359,7 @@ visible while reproducing them within their original deadlines.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
-| 0. Close current combined failures | Close the three open native failures from current-main reruns: EventStream initial activation past its 3 s deadline, Axum SQL managed startup failing with `Raft storage: Closed`, and a loaded public SQL read without a response ([record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30)). Each of the seven original native gates passes alone on a lightly loaded host, and retained EventStream activation no longer loses 1.5 s to a stale vote hint. Then close managed stop ownership and rerun the original RustFS gates. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
+| 0. Close current combined failures | Close the three open native failures from current-main reruns: EventStream initial activation past its 3 s deadline, Axum SQL managed startup failing with `Raft storage: Closed`, and a loaded public SQL read without a response ([record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30)). None recurred on `f73830937`; one Axum SQL run that overlapped a host build failed its first operator call after a 2.4 s enrollment instead ([reruns](progress.md#cg-17-p0-blocker-reruns--2026-12-07)). Each of the seven original native gates passes alone on a lightly loaded host, and retained EventStream activation no longer loses 1.5 s to a stale vote hint. Then close managed stop ownership and rerun the original RustFS gates. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
 | 1. Finish public adapters | Complete [container port sessions](container-port-sessions.md#increments) and interception, and implement the approved volume recovery design. Implement the [unfinished-invocation owner](unfinished-invocations.md#increments), finish [language adapters](language-adapters.md#increments), and design SSE and facets. Close the adapter qualification gaps in the audit table. | Reuse public conformance workloads on shared groups and preserve ordinary Fleet/bucket behavior. Qualify provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |

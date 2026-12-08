@@ -75,6 +75,9 @@ LANGUAGE_SCENARIOS = {
     "http-rpc": FORWARDED_SCENARIOS,
     "named-cell-bindings": FORWARDED_SCENARIOS,
 }
+# The verifier itself proves these cases. Every other CG-17 case needs a
+# required cell, or plan.py would accept its named test's ordinary pass alone.
+VALIDATOR_CASES = frozenset({"primitives_complete_coverage_evidence", "primitives_coverage_manifest_and_rejection"})
 LEADER_FAULT_ORDER = ("leader-killed", "quorum-refused", "follower-caught-up", "voter-replaced", "retained-restart")
 ROLES = {"application", "voter", "cli", "test"}
 # Only constrained Docker voters are evidence. Development runs execute the same
@@ -459,6 +462,9 @@ def load_contracts(contract_bytes, cases):
     require(isinstance(schema, dict) and schema.get("$id") == "urn:cellar:primitive-coverage:1",
             "Invalid primitive coverage schema")
     require(sum(1 for _ in cells(inventory)) <= MAX_CELLS, "Primitive coverage matrix exceeds report bound")
+    missing = cases_without_cells(inventory, cases)
+    require(inventory["status"] == "partial" or not missing,
+            f"Reviewed inventory leaves CG-17 cases without required cells: {', '.join(missing)}")
     return inventory
 
 
@@ -499,6 +505,11 @@ def cells(inventory):
                       "path": entry["paths"][0], "provider": entry["provider"]}
             case = "primitives_feature_modes_and_cutover"
             yield cell_id(entry, "compatibility", config), (entry, "compatibility", case, config, set())
+
+
+def cases_without_cells(inventory, cases):
+    """CG-17 cases, other than the verifier's own, that no required cell names."""
+    return sorted(cases - VALIDATOR_CASES - {case for _, (_, _, case, _, _) in cells(inventory)})
 
 
 def cell_id(entry, scenario, config):
@@ -1747,7 +1758,8 @@ def check_catalog(root):
     contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
     tasks = read_json((package / "tasks.json").read_bytes())["tasks"]
     task = next(task for task in tasks if task["id"] == "CG-17")
-    inventory = load_contracts(contracts, {case["name"] for case in task["test_cases"]})
+    cases = {case["name"] for case in task["test_cases"]}
+    inventory = load_contracts(contracts, cases)
     for path, digest in inventory["sdk_roots"].items():
         require(sha((root / path).read_bytes()) == digest, f"SDK root changed; update primitive inventory: {path}")
     for entry in inventory["entries"]:
@@ -1761,7 +1773,8 @@ def check_catalog(root):
     return {"inventory_status": inventory["status"], "entries": len(inventory["entries"]),
             "public_symbols": sum(len(entry["symbols"]) for entry in inventory["entries"]),
             "unclassified_exports": len(inventory["unclassified"]),
-            "required_cells_for_listed_entries": len(required_cells), "language_raft_cells": language_cells}
+            "required_cells_for_listed_entries": len(required_cells), "language_raft_cells": language_cells,
+            "cases_without_cells": cases_without_cells(inventory, cases)}
 
 
 def item_kind(item):
