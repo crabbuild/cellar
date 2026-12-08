@@ -27,10 +27,11 @@ mod recovery;
 mod retained_disk;
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
-    CatalogOptions, CellGroupBirthSpec, CellRange, InitialMember, LogOpenMode, NodeRaftConfig,
-    NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
-    RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
-    ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+    CatalogOptions, CellGroupBirthSpec, CellRange, HostRaft, InitialMember, LogOpenMode,
+    NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, RuntimeError,
+    TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use public_node::graph;
@@ -86,8 +87,10 @@ fn child(root: PathBuf, mode: String) -> Result<()> {
     let binding_root = root.clone();
     let verify_directory = root.join("disk/raft");
     let factories = AtomicUsize::new(0);
-    let result = Host::local(graph::graph("raft-cli", "", vec![]))
-        .register("raft-cli", "test", move || {
+    let result = HostRaft::new(Host::local(graph::graph("raft-cli", "", vec![])).register(
+        "raft-cli",
+        "test",
+        move || {
             // Exactly one application instance must serve HTTP and register Raft.
             ensure!(
                 factories.fetch_add(1, Ordering::SeqCst) == 0,
@@ -95,153 +98,153 @@ fn child(root: PathBuf, mode: String) -> Result<()> {
             );
             std::fs::write(root.join("factory-called"), b"1")?;
             counter::application(serving.clone(), counter::definition()?)
-        })?
-        .raft_cells_with_startup(
-            if mode == "missing-app" {
-                "absent"
-            } else {
-                "raft-cli"
-            },
-            move |node| async move {
-                std::fs::write(
-                    prepared_root.join("prepared"),
-                    node.data_dir.as_os_str().as_encoded_bytes(),
-                )?;
-                if mode == "cancel-prepare" {
-                    std::future::pending::<()>().await;
-                }
-                let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let data = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let query = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let id = NodeId::new([3; 16])?;
-                let disk = DiskLineage::new([4; 16])?;
-                let mut process = [0; 16];
-                process[..4].copy_from_slice(&std::process::id().to_be_bytes());
-                let process = ProcessGeneration::new(process)?;
-                let peer = RaftPeerNode {
-                    node: id,
-                    disk,
-                    process,
-                    label: node.node,
-                    server_name: "localhost".into(),
-                    control_address: control.local_addr()?,
-                    data_address: data.local_addr()?,
-                    query_address: query.local_addr()?,
-                };
-                let mut peers = vec![peer];
-                if mode == "missing-peer-auth" {
-                    let mut remote = peers[0].clone();
-                    remote.node = NodeId::new([42; 16])?;
-                    remote.label = "unreachable-fixture-peer".into();
-                    peers.push(remote);
-                }
-                let mut namespace = NamespaceConfig::new(
-                    cluster,
-                    namespace,
-                    NamespaceMode::Raft,
-                    if mode == "bad-schema" {
-                        [99; 32]
-                    } else {
-                        class.schema_digest()
-                    },
-                );
-                namespace.voters = VoterPolicy::SingleVoterDevelopment;
-                let log_mode =
-                    if mode == "create" || mode == "bad-schema" || bind_fail || cancel_bind {
-                        LogOpenMode::Create
-                    } else {
-                        LogOpenMode::Resume
-                    };
-                let initialize = if log_mode == LogOpenMode::Create {
-                    Some(RaftNamespaceInitialization {
-                        operation: ProposalId::new([11; 16])?,
-                        groups: vec![CellGroupBirthSpec {
-                            history,
-                            range: CellRange::all(),
-                            epoch: RouteEpoch::new(1)?,
-                            creation: ProposalId::new([12; 16])?,
-                            voters: peers
-                                .iter()
-                                .enumerate()
-                                .map(|(i, peer)| {
-                                    Ok(InitialMember {
-                                        node: peer.node,
-                                        member: MemberId::new(i as u64 + 1)?,
-                                    })
-                                })
-                                .collect::<Result<Vec<_>>>()?,
-                            learners: vec![],
-                        }],
-                    })
+        },
+    )?)
+    .raft_cells_with_startup(
+        if mode == "missing-app" {
+            "absent"
+        } else {
+            "raft-cli"
+        },
+        move |node| async move {
+            std::fs::write(
+                prepared_root.join("prepared"),
+                node.data_dir.as_os_str().as_encoded_bytes(),
+            )?;
+            if mode == "cancel-prepare" {
+                std::future::pending::<()>().await;
+            }
+            let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let data = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let query = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let id = NodeId::new([3; 16])?;
+            let disk = DiskLineage::new([4; 16])?;
+            let mut process = [0; 16];
+            process[..4].copy_from_slice(&std::process::id().to_be_bytes());
+            let process = ProcessGeneration::new(process)?;
+            let peer = RaftPeerNode {
+                node: id,
+                disk,
+                process,
+                label: node.node,
+                server_name: "localhost".into(),
+                control_address: control.local_addr()?,
+                data_address: data.local_addr()?,
+                query_address: query.local_addr()?,
+            };
+            let mut peers = vec![peer];
+            if mode == "missing-peer-auth" {
+                let mut remote = peers[0].clone();
+                remote.node = NodeId::new([42; 16])?;
+                remote.label = "unreachable-fixture-peer".into();
+                peers.push(remote);
+            }
+            let mut namespace = NamespaceConfig::new(
+                cluster,
+                namespace,
+                NamespaceMode::Raft,
+                if mode == "bad-schema" {
+                    [99; 32]
                 } else {
-                    None
-                };
-                let mut shared = configuration::limits();
-                shared.archive = None;
-                let mut log =
-                    ReplicaLogOptions::new(node.data_dir.join("raft"), id, disk, process, log_mode);
-                log.max_groups = shared.controller.max_groups;
-                Ok(NativeRaftCells {
-                    config: RaftCellsConfig {
-                        infrastructure: NodeRaftConfig {
-                            log,
-                            consensus: RaftRuntimeOptions {
-                                tick_interval_ms: Some(25),
-                                max_groups: shared.controller.max_groups,
-                                ..Default::default()
-                            },
-                            transport: TransportOptions::default(),
-                        },
-                        catalog: CatalogOptions {
-                            prefix: "raft-cli".into(),
-                            ..Default::default()
-                        },
-                        namespaces: vec![RaftNamespaceConfig {
-                            namespace,
-                            class: "Counter".into(),
-                            initialize,
-                        }],
-                        groups: vec![RaftGroupAssignment {
-                            history,
-                            placement: RaftGroupPlacement::Replica,
-                        }],
-                        peers,
-                        query_origins: vec![],
-                        command_origins: vec![],
-                        host: RaftHostOptions {
-                            max_groups: shared.controller.max_groups,
-                            max_input_bytes: shared.dispatch.max_input_bytes,
-                            ..Default::default()
-                        },
-                        shared,
-                    },
-                    listeners: NodeRaftListeners {
-                        control,
-                        data,
-                        query,
-                    },
-                    tls: fixture_tls()?,
-                    store: cellar::bucket::Bucket::open_dev(&prepared_root.join("catalog.sqlite"))?
-                        .raft_store(),
-                    versions: fixture_versions()?,
+                    class.schema_digest()
+                },
+            );
+            namespace.voters = VoterPolicy::SingleVoterDevelopment;
+            let log_mode = if mode == "create" || mode == "bad-schema" || bind_fail || cancel_bind {
+                LogOpenMode::Create
+            } else {
+                LogOpenMode::Resume
+            };
+            let initialize = if log_mode == LogOpenMode::Create {
+                Some(RaftNamespaceInitialization {
+                    operation: ProposalId::new([11; 16])?,
+                    groups: vec![CellGroupBirthSpec {
+                        history,
+                        range: CellRange::all(),
+                        epoch: RouteEpoch::new(1)?,
+                        creation: ProposalId::new([12; 16])?,
+                        voters: peers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, peer)| {
+                                Ok(InitialMember {
+                                    node: peer.node,
+                                    member: MemberId::new(i as u64 + 1)?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        learners: vec![],
+                    }],
                 })
-            },
-            move |service| async move {
-                ready_counter(&service, history, local_member).await?;
-                if cancel_bind {
-                    std::fs::write(binding_root.join("binding"), b"entered")?;
-                    std::future::pending::<()>().await;
-                }
-                if bind_fail {
-                    anyhow::bail!("fixture binding failed");
-                }
-                *api.cells
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("binding poisoned"))? = Some(service);
-                Ok(())
-            },
-        )?
-        .run_until(std::future::pending());
+            } else {
+                None
+            };
+            let mut shared = configuration::limits();
+            shared.archive = None;
+            let mut log =
+                ReplicaLogOptions::new(node.data_dir.join("raft"), id, disk, process, log_mode);
+            log.max_groups = shared.controller.max_groups;
+            Ok(NativeRaftCells {
+                config: RaftCellsConfig {
+                    infrastructure: NodeRaftConfig {
+                        log,
+                        consensus: RaftRuntimeOptions {
+                            tick_interval_ms: Some(25),
+                            max_groups: shared.controller.max_groups,
+                            ..Default::default()
+                        },
+                        transport: TransportOptions::default(),
+                    },
+                    catalog: CatalogOptions {
+                        prefix: "raft-cli".into(),
+                        ..Default::default()
+                    },
+                    namespaces: vec![RaftNamespaceConfig {
+                        namespace,
+                        class: "Counter".into(),
+                        initialize,
+                    }],
+                    groups: vec![RaftGroupAssignment {
+                        history,
+                        placement: RaftGroupPlacement::Replica,
+                    }],
+                    peers,
+                    query_origins: vec![],
+                    command_origins: vec![],
+                    host: RaftHostOptions {
+                        max_groups: shared.controller.max_groups,
+                        max_input_bytes: shared.dispatch.max_input_bytes,
+                        ..Default::default()
+                    },
+                    shared,
+                },
+                listeners: NodeRaftListeners {
+                    control,
+                    data,
+                    query,
+                },
+                tls: fixture_tls()?,
+                store: cellar::bucket::Bucket::open_dev(&prepared_root.join("catalog.sqlite"))?
+                    .raft_store(),
+                versions: fixture_versions()?,
+            })
+        },
+        move |service| async move {
+            ready_counter(&service, history, local_member).await?;
+            if cancel_bind {
+                std::fs::write(binding_root.join("binding"), b"entered")?;
+                std::future::pending::<()>().await;
+            }
+            if bind_fail {
+                anyhow::bail!("fixture binding failed");
+            }
+            *api.cells
+                .lock()
+                .map_err(|_| anyhow::anyhow!("binding poisoned"))? = Some(service);
+            Ok(())
+        },
+    )?
+    .run_until(std::future::pending());
     if verify_join {
         ensure!(
             result.is_err(),

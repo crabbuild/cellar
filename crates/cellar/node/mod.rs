@@ -91,7 +91,7 @@ mod native;
 mod native_namespace;
 mod native_raft;
 use native::Backend;
-pub use native::{CompiledApplications, NativeDaemon};
+pub use native::{CompiledApplications, HostRaft, NativeDaemon};
 pub use native_raft::{NativeRaftCells, NativeRaftNode};
 
 /// Explicit configuration for the node's shared Raft infrastructure. Cell

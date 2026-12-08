@@ -3,7 +3,8 @@
 //! Compiled CLI namespace provisioning, capacity and joined daemon startup.
 use super::*;
 use cellar::raft_hosting::{
-    CellGroupPayloadLimits, FleetReplicaSeparation, FleetRequestIdentity, RaftManagedHostOptions,
+    CellGroupPayloadLimits, FleetReplicaSeparation, FleetRequestIdentity, HostRaft,
+    RaftManagedHostOptions,
 };
 
 fn operators(domain: Arc<ExecutionDomain>, root: &Path) -> Result<Vec<Arc<Operator>>> {
@@ -179,7 +180,7 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
             &root,
             index,
         ));
-        let host = host.raft_cells_with_startup(
+        let host = HostRaft::new(host).raft_cells_with_startup(
             "raft-cli",
             move |native| async move {
                 let mut cells = prepared

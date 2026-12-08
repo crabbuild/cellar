@@ -10,8 +10,9 @@ use cellar::management::{
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, FleetCapacityAttestation, FleetCatalog,
     FleetGroupArchiveVerifier, FleetNodeSpec, FleetNodeState, FleetReplicaSeparation,
-    FleetRequestIdentity, RaftHostObservation, RaftManagedFirstGroupRequest,
-    RaftManagedHostOptions, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
+    FleetRequestIdentity, HostRaft, NativeRaftNode, RaftHostObservation,
+    RaftManagedFirstGroupRequest, RaftManagedHostOptions, RaftNamespaceRegistration,
+    RaftNodeDirectoryOptions, RaftNodeProfile,
 };
 use cellar::raft_verification::cell_groups::{CellGroupArchiveTailLimits, RangeDirectory};
 use std::io::Write;
@@ -569,28 +570,44 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
         Ok(())
     };
     let host = if spare {
-        host.raft_cells_with_startup("raft-cli", prepare, move |service| async move {
-            standby::wait_for_attachment(&service, &return_root).await?;
-            bind(service, history).await
-        })?
+        HostRaft::new(host).raft_cells_with_startup(
+            "raft-cli",
+            prepare,
+            move |service| async move {
+                standby::wait_for_attachment(&service, &return_root).await?;
+                bind(service, history).await
+            },
+        )?
     } else if returning {
-        host.raft_cells_with_startup("raft-cli", prepare, move |service| async move {
-            maintenance::wait_for_resume(&service, &return_root, index).await?;
-            service.start_managed_first_group(history, TIMEOUT).await?;
-            bind(service, history).await
-        })?
+        HostRaft::new(host).raft_cells_with_startup(
+            "raft-cli",
+            prepare,
+            move |service| async move {
+                maintenance::wait_for_resume(&service, &return_root, index).await?;
+                service.start_managed_first_group(history, TIMEOUT).await?;
+                bind(service, history).await
+            },
+        )?
     } else if !retained && index == 0 {
         // The fixture's first process also runs the independent operator.
-        host.raft_cells_with_startup("raft-cli", prepare, move |service| async move {
-            ensure!(service.observe_node(TIMEOUT).await?.node.groups == 0);
-            provision_first_group(&fixture_operator, &service, &root, history).await?;
-            let discovered = service
-                .start_managed_namespace_first_group(history.cluster, history.namespace, TIMEOUT)
-                .await?;
-            bind(service, discovered).await
-        })?
+        HostRaft::new(host).raft_cells_with_startup(
+            "raft-cli",
+            prepare,
+            move |service| async move {
+                ensure!(service.observe_node(TIMEOUT).await?.node.groups == 0);
+                provision_first_group(&fixture_operator, &service, &root, history).await?;
+                let discovered = service
+                    .start_managed_namespace_first_group(
+                        history.cluster,
+                        history.namespace,
+                        TIMEOUT,
+                    )
+                    .await?;
+                bind(service, discovered).await
+            },
+        )?
     } else {
-        host.managed_sql_namespace(
+        HostRaft::new(host).managed_sql_namespace(
             "raft-cli",
             (history.cluster, history.namespace),
             if retained {

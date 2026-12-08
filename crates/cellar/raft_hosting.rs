@@ -7,7 +7,8 @@
 //! Applications use [`crate::sdk`].
 //!
 //! [`NodeRaft`] starts the Raft cell host of an embedded [`Node`](crate::sdk::Node)
-//! and submits its fleet stop requests.
+//! and submits its fleet stop requests. [`HostRaft`] installs the Raft cell host
+//! in a compiled application's [`Host`](crate::sdk::Host).
 
 pub use crate::application::consensus::archive_status::{
     ArchiveFailure, ArchiveReadiness, ArchiveStatus,
@@ -31,6 +32,7 @@ pub use crate::application::consensus::resources::{
     RaftGroupResources, RaftImageUsage, RaftQueryPinUsage, RaftResourceUsage, RaftSqlUsage,
     RaftTransportBanks, RaftTransportResources,
 };
+pub use crate::daemon::{HostRaft, NativeRaftCells, NativeRaftNode};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::daemon::{NodeRaft, NodeRaftConfig, NodeRaftListeners, NodeRaftService};
 pub use crate::raft::archive::{ArchiveLimits, ArchiveReference};

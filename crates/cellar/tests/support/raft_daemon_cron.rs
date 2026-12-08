@@ -2,7 +2,7 @@
 
 //! A cron-only application through compiled provisioning and three daemon voters.
 use super::*;
-use cellar::raft_hosting::RaftManagedHostOptions;
+use cellar::raft_hosting::{HostRaft, RaftManagedHostOptions};
 use std::sync::{atomic::AtomicU64, Mutex};
 
 const SCRIPT: &str = "raft-cli";
@@ -222,7 +222,7 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let (started, joined) = tokio::sync::oneshot::channel();
     let fixture = operator.clone();
-    let host = host.raft_cells_with_startup(
+    let host = HostRaft::new(host).raft_cells_with_startup(
         SCRIPT,
         move |native| async move {
             let store = prepared.bucket.raft_store();

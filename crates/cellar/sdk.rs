@@ -166,9 +166,9 @@ pub use crate::container::CapacityLimits as ContainerCapacityLimits;
 pub use crate::container::EngineOptions as ContainerEngineOptions;
 pub use crate::container::HttpsInterceptionOptions as ContainerHttpsInterceptionOptions;
 pub use crate::container::NetworkHelperOptions as ContainerNetworkHelperOptions;
+pub use crate::daemon::CompiledApplications;
 /// The process-owning command-line runner.
 pub use crate::daemon::NativeDaemon as Host;
-pub use crate::daemon::{CompiledApplications, NativeRaftCells, NativeRaftNode};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::daemon::{
     ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,

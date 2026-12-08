@@ -64,6 +64,23 @@ pub struct NativeDaemon {
     raft: Option<super::native_raft::Startup>,
 }
 
+/// Installs one node-owned Raft cell host in a compiled application's host
+/// before it runs.
+///
+/// The view owns the host because the host's builder steps take it by value:
+/// each step consumes it and returns it, so call sites stay chains.
+/// [`NodeRaft`](crate::raft_hosting::NodeRaft) borrows instead, because a
+/// node's methods take `&self`. Keep the two receivers as they are.
+pub struct HostRaft {
+    host: NativeDaemon,
+}
+
+impl HostRaft {
+    pub fn new(host: NativeDaemon) -> Self {
+        Self { host }
+    }
+}
+
 impl NativeDaemon {
     /// Serve an embedded deployment graph. With a fleet bucket configured,
     /// this retains bucket ownership, replication, durable wakes and fencing.
@@ -110,99 +127,6 @@ impl NativeDaemon {
         sha256: impl Into<String>,
     ) -> anyhow::Result<Self> {
         self.applications = self.applications.runtime_inventory(feature, sha256)?;
-        Ok(self)
-    }
-
-    /// Start one node-owned Raft cell host before public ingress opens. The
-    /// script must belong to the active compiled deployment. Preparation runs
-    /// on the node executor; `bind` installs the resulting SDK handles in the
-    /// application's ingress. A failed preparation or binding refuses startup
-    /// and joins acquired work. Require `--data-dir` with a persistent absolute
-    /// directory. Remote peer routes require a fleet bucket for shared peer
-    /// authentication. Raft-enabled daemons pin their deployment until process restart;
-    /// live deployment reload does not yet rebind Raft definitions safely.
-    pub fn raft_cells<F, Fut>(
-        self,
-        script: impl Into<String>,
-        prepare: F,
-        bind: impl FnOnce(crate::application::consensus::RaftCells) -> anyhow::Result<()>
-            + Send
-            + 'static,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
-    {
-        self.raft_cells_with_startup(script, prepare, move |cells| {
-            std::future::ready(bind(cells))
-        })
-    }
-
-    /// Serve a newly provisioned managed SQL namespace from an initial voter.
-    /// The daemon discovers the first full-range group, checks its rooted archive,
-    /// and establishes a fresh quorum before handing the selected history to
-    /// `bind`. The same path can reopen a retained initial voter while that
-    /// first group and membership remain selected.
-    ///
-    /// Use the operator workflow to admit capacity and provision the group.
-    /// `timeout` bounds archive observation, local attachment and quorum together.
-    /// A failed or interrupted barrier closes the installed host before exit.
-    pub fn managed_sql_namespace<F, Fut, Bind, Bound>(
-        self,
-        script: impl Into<String>,
-        namespace: (ClusterId, NamespaceId),
-        timeout: std::time::Duration,
-        prepare: F,
-        bind: Bind,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
-        Bind: FnOnce(RaftCells, GroupHistory) -> Bound + Send + 'static,
-        Bound: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
-    {
-        self.raft_cells_with_startup(script, prepare, move |cells| async move {
-            let (cluster, namespace) = namespace;
-            let history = cells
-                .start_managed_namespace_first_group(cluster, namespace, timeout)
-                .await?;
-            bind(cells, history).await
-        })
-    }
-
-    /// Run asynchronous application readiness after starting the node-owned
-    /// Raft transport and before opening public ingress. For the first managed
-    /// group, call [`RaftCells::start_managed_first_group`](crate::application::consensus::RaftCells::start_managed_first_group)
-    /// with the planned history. It can wait while the operator provisions the
-    /// group. Failure or cancellation closes the installed Raft owner and joins
-    /// its work. Node-lease renewal and log maintenance continue while readiness
-    /// waits; public ingress remains closed.
-    pub fn raft_cells_with_startup<F, Fut, Bind, Bound>(
-        mut self,
-        script: impl Into<String>,
-        prepare: F,
-        bind: Bind,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
-        Bind: FnOnce(crate::application::consensus::RaftCells) -> Bound + Send + 'static,
-        Bound: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
-    {
-        anyhow::ensure!(
-            self.raft.is_none(),
-            "only one Raft cell host may own a node directory"
-        );
-        let script = script.into();
-        anyhow::ensure!(
-            !script.is_empty(),
-            "Raft application script must not be empty"
-        );
-        self.raft = Some(super::native_raft::Startup {
-            script,
-            prepare: Box::new(move |node| Box::pin(prepare(node))),
-            bind: Box::new(move |cells| Box::pin(bind(cells))),
-        });
         Ok(self)
     }
 
@@ -283,6 +207,101 @@ impl NativeDaemon {
             observer,
             self.raft,
         )
+    }
+}
+
+impl HostRaft {
+    /// Start one node-owned Raft cell host before public ingress opens. The
+    /// script must belong to the active compiled deployment. Preparation runs
+    /// on the node executor; `bind` installs the resulting SDK handles in the
+    /// application's ingress. A failed preparation or binding refuses startup
+    /// and joins acquired work. Require `--data-dir` with a persistent absolute
+    /// directory. Remote peer routes require a fleet bucket for shared peer
+    /// authentication. Raft-enabled daemons pin their deployment until process restart;
+    /// live deployment reload does not yet rebind Raft definitions safely.
+    pub fn raft_cells<F, Fut>(
+        self,
+        script: impl Into<String>,
+        prepare: F,
+        bind: impl FnOnce(crate::application::consensus::RaftCells) -> anyhow::Result<()>
+            + Send
+            + 'static,
+    ) -> anyhow::Result<NativeDaemon>
+    where
+        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
+    {
+        self.raft_cells_with_startup(script, prepare, move |cells| {
+            std::future::ready(bind(cells))
+        })
+    }
+
+    /// Serve a newly provisioned managed SQL namespace from an initial voter.
+    /// The daemon discovers the first full-range group, checks its rooted archive,
+    /// and establishes a fresh quorum before handing the selected history to
+    /// `bind`. The same path can reopen a retained initial voter while that
+    /// first group and membership remain selected.
+    ///
+    /// Use the operator workflow to admit capacity and provision the group.
+    /// `timeout` bounds archive observation, local attachment and quorum together.
+    /// A failed or interrupted barrier closes the installed host before exit.
+    pub fn managed_sql_namespace<F, Fut, Bind, Bound>(
+        self,
+        script: impl Into<String>,
+        namespace: (ClusterId, NamespaceId),
+        timeout: std::time::Duration,
+        prepare: F,
+        bind: Bind,
+    ) -> anyhow::Result<NativeDaemon>
+    where
+        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
+        Bind: FnOnce(RaftCells, GroupHistory) -> Bound + Send + 'static,
+        Bound: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.raft_cells_with_startup(script, prepare, move |cells| async move {
+            let (cluster, namespace) = namespace;
+            let history = cells
+                .start_managed_namespace_first_group(cluster, namespace, timeout)
+                .await?;
+            bind(cells, history).await
+        })
+    }
+
+    /// Run asynchronous application readiness after starting the node-owned
+    /// Raft transport and before opening public ingress. For the first managed
+    /// group, call [`RaftCells::start_managed_first_group`](crate::application::consensus::RaftCells::start_managed_first_group)
+    /// with the planned history. It can wait while the operator provisions the
+    /// group. Failure or cancellation closes the installed Raft owner and joins
+    /// its work. Node-lease renewal and log maintenance continue while readiness
+    /// waits; public ingress remains closed.
+    pub fn raft_cells_with_startup<F, Fut, Bind, Bound>(
+        mut self,
+        script: impl Into<String>,
+        prepare: F,
+        bind: Bind,
+    ) -> anyhow::Result<NativeDaemon>
+    where
+        F: FnOnce(super::NativeRaftNode) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<super::NativeRaftCells>> + Send + 'static,
+        Bind: FnOnce(crate::application::consensus::RaftCells) -> Bound + Send + 'static,
+        Bound: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        anyhow::ensure!(
+            self.host.raft.is_none(),
+            "only one Raft cell host may own a node directory"
+        );
+        let script = script.into();
+        anyhow::ensure!(
+            !script.is_empty(),
+            "Raft application script must not be empty"
+        );
+        self.host.raft = Some(super::native_raft::Startup {
+            script,
+            prepare: Box::new(move |node| Box::pin(prepare(node))),
+            bind: Box::new(move |cells| Box::pin(bind(cells))),
+        });
+        Ok(self.host)
     }
 }
 
