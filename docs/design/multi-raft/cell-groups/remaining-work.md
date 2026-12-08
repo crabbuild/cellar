@@ -140,10 +140,12 @@ drivers, and no complete coverage report is accepted.
 
 ### Current-main audit at `f73830937`
 
-CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
-target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
-first six exercise scoped guest, Queue, SQL or KV paths. The other 25 still
-need named drivers that exercise their full oracles. With the
+CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. Since #330 the
+declared test target names all 32 cases. Cases 2, 4, 9, 14, 26 and 30 run
+delivered drivers over scoped guest, Queue, SQL or KV paths, and case 31 runs
+the catalog oracle. The other 25 are ignored with their blockers and fail
+when run; the [case driver map](primitive-runner.md#case-driver-map) lists
+them. With the
 [catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody),
 the partial catalog lists 38 entries, 2,619 classified symbols, 2,878
 unclassified symbols and 6,560 required coverage cells across 3,200 planned

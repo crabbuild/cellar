@@ -451,7 +451,7 @@ when run; the [case driver map](#case-driver-map) lists them.
 ## Case driver map
 
 This map records each formal case's entry point, planned cells, delivered
-drivers and blockers at main `f73830937` plus the Queue leader driver. The
+drivers and blockers at main `f4da0ed7d`. The
 counts come from `primitive_runner.py plan` over the partial
 inventory. A cell is driver-backed when the runner can deploy a driver for
 its execution. It still needs a passing source-pinned Docker and RustFS run.
@@ -506,12 +506,12 @@ KV and Queue retry drivers complete cases 26 and 4. The native storage retry
 driver completes case 2. Leader phases for the remaining stateful entries
 extend case 14.
 
-Two inventory gaps at `f73830937` fail entry points before any deployment.
-The `kv-binding` entry lists six `KvExpiry*` witness symbols that the native
-KV binding driver doesn't cover. Its coverage check therefore refuses every
-`kv-binding` plan in cases 14, 26 and 30, and those cases fail without a
-plan. Case 31 fails the catalog check because the inventory's digest for
-`packages/cellar-sdk/index.d.ts` predates that file's last change.
+Without a plan, cases 14, 26, 30 and 31 pass at `f4da0ed7d`. #329 moved
+the six `KvExpiry*` witness symbols from `kv-binding` to `unclassified`, so
+the native KV binding driver's coverage check no longer refuses `kv-binding`
+plans. It also re-pinned the SDK roots that case 31's catalog check reads.
+Case 14's 24 Queue cells have passing Docker runs in the
+[Queue managed leader matrix](#queue-managed-leader-matrix).
 
 ### Cells for cases without cells
 
@@ -1148,6 +1148,49 @@ ambiguous `DeadlineExceeded`. Both preserved the submitted operation
 identity, and neither produced complete cell evidence. The frozen attempt
 manifest has SHA-256
 `b716d18cc17fa47b6dde877129369caf8cf1fef9b1c22a03f01b020bf854125b`.
+
+## Queue managed leader matrix
+
+At source `2e0876c78`, the native Queue driver passed all eight managed
+`leader` executions of case 14 on independent Docker voters with RustFS.
+They cover materialized and extent images, Quorum and S3 minima, and
+occupancies one and two. `check-run --journal` accepted all 24 SDK, native
+HTTP and Axum cells, each with three RF3 groups. Each SDK cell has 32
+records and 12 fault events, and each native HTTP and Axum cell has 30
+records and 8. All four voters exited zero in every execution.
+
+Each execution moves every group leader to the voter that the schedule
+kills. Through that leader it loses one DLQ transfer reply on each public
+path. It then holds the crash batch's first delivery there after the
+callback has made both decisions, and a SIGKILL removes the leader. The
+successor must redeliver the same members only after the original lease,
+under the next generation, and refuse the retired settlement. With one voter
+left, the survivor must refuse a DLQ transfer and a strong backlog read with
+`503` and an unresolved outcome. After catch-up, the standby replaces the
+killed voter and restarts on its retained disk. It must serve the settled
+batch and the seven dead letters without the refused transfer. Each lost
+transfer then replays under its original ID without a duplicate.
+
+| Execution | Image | Minimum | Occupancy | Seconds |
+| --- | --- | --- | --- | --- |
+| `queue-leader-mmq1` | materialized | Quorum | 1 | 392.3 |
+| `queue-leader-mmq2` | materialized | Quorum | 2 | 376.5 |
+| `queue-leader-mms1` | materialized | S3 | 1 | 383.1 |
+| `queue-leader-mms2` | materialized | S3 | 2 | 384.3 |
+| `queue-leader-meq1` | extents | Quorum | 1 | 390.7 |
+| `queue-leader-meq2` | extents | Quorum | 2 | 382.9 |
+| `queue-leader-mes1` | extents | S3 | 1 | 400.2 |
+| `queue-leader-mes2` | extents | S3 | 2 | 387.3 |
+
+The first image build, at `354ed96fa`, failed before any execution. The
+structural entry-point test compiled `tasks.json` in, and the image copies
+only the inventory from `docs`. `2e0876c78` reads the task list from the
+checkout instead, and #330 merged with that change.
+
+The assembled report has diagnostic status and cites 24 of the 6,560
+inventory cells. The attempt manifest has SHA-256
+`ef0f55f6914780f6b704fecbe9b923eb105ad5a11685d9d4153972f096eaa2a4`, and the
+report `7b725938664b56201702587f383ac4b5969b5861e8c63e8996f9b1ee8cbf8a86`.
 
 ## Decisions for review
 
