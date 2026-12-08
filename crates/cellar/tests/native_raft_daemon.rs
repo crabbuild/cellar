@@ -30,8 +30,8 @@ use cellar::raft_hosting::{
     CatalogOptions, CellGroupBirthSpec, CellRange, HostRaft, InitialMember, LogOpenMode,
     NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
-    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, RuntimeError,
-    TransportOptions, VersionKeys, VersionSigningKey,
+    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, TransportOptions,
+    VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use public_node::graph;

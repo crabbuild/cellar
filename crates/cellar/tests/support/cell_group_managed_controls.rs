@@ -3,7 +3,7 @@
 //! Public SDK observation and guarded control of a shared physical group.
 use super::*;
 use cellar::raft_hosting::{
-    CellGroupArchiveStatus, CellGroupObservation, LeadershipTransfer, RaftReplicaRole, RuntimeError,
+    CellGroupArchiveStatus, CellGroupObservation, LeadershipTransfer, RaftReplicaRole,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

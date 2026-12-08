@@ -4,7 +4,7 @@
 //! Voter process-kill and independent-host schedules belong to CG-15.
 use super::*;
 use cellar::raft_hosting::{
-    Catalog, CatalogOptions, FleetCatalog, ReopenedManagedCellGroupTransition, RuntimeError,
+    Catalog, CatalogOptions, FleetCatalog, ReopenedManagedCellGroupTransition,
 };
 use std::{cell::RefCell, collections::BTreeSet};
 

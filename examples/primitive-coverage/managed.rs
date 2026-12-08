@@ -12,13 +12,12 @@ use crate::configuration::{
 use anyhow::{ensure, Context as _, Result};
 use cellar::management::RaftFleetControl;
 use cellar::raft_hosting::{
-    fleet_capacity_profile_digest, Catalog, CatalogError, CellGroupControllerError,
-    CellGroupStartupError, DirectoryLimits, FleetCapacityAttestation, FleetCatalog,
-    FleetCatalogError, FleetNodeSpec, FleetReplicaSeparation, FleetRequestIdentity,
-    NativeRaftCells, NativeRaftNode, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
-    RaftHostObservation, RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig,
-    RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile, RaftRuntimeOptions,
-    ReplicaLogOptions, RuntimeError, TransportOptions,
+    fleet_capacity_profile_digest, Catalog, CellGroupStartupError, DirectoryLimits,
+    FleetCapacityAttestation, FleetCatalog, FleetNodeSpec, FleetReplicaSeparation,
+    FleetRequestIdentity, NativeRaftCells, NativeRaftNode, NodeRaftConfig, NodeRaftListeners,
+    RaftCellsConfig, RaftHostObservation, RaftHostOptions, RaftManagedHostOptions,
+    RaftNamespaceConfig, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
+    RaftRuntimeOptions, ReplicaLogOptions, TransportOptions,
 };
 use cellar::sdk::{consensus::*, Application, ExecutionDomain};
 use sha2::{Digest, Sha256};

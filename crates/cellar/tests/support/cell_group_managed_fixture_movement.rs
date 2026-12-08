@@ -4,7 +4,7 @@
 
 use super::*;
 use cellar::raft_hosting::{
-    FleetCatalogError, FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
+    FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
     FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, RepairPlan,
 };
 
@@ -234,7 +234,7 @@ pub async fn replace_with_retry(
                 continue;
             }
             Err(FleetCatalogError::Observation(
-                cellar::raft_hosting::InspectionError::Unreachable,
+                cellar::application::consensus::InspectionError::Unreachable,
             )) if stopped_source.is_some() => {
                 ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
                 Box::pin(seed_failures::verify_blocked_settlement(

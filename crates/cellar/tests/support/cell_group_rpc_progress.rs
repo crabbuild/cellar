@@ -3,7 +3,6 @@
 //! A proven callback is independent of later apply work for another cell.
 
 use super::*;
-use cellar::raft_hosting::{CellGroupControllerError, RaftCloseError};
 use sha2::{Digest, Sha256};
 use std::sync::Condvar;
 

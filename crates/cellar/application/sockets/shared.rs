@@ -12,8 +12,7 @@
 //! for the provider stream that can sit behind the same `Socket`.
 
 use super::*;
-use crate::application::consensus::CommandFailure;
-use crate::raft_hosting::RuntimeError;
+use crate::application::consensus::{CommandFailure, RuntimeError};
 use std::time::Duration;
 
 /// Closes one socket when the command of the invocation that opened it ends.

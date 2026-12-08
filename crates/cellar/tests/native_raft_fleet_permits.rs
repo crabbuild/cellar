@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
-    CellGroupControlError, FleetCatalogError, FleetPermitPhase, LogOpenMode, NodeRaft,
-    RaftGroupAssignment, RaftGroupPlacement, RepairStep, RuntimeError,
+    CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftGroupAssignment,
+    RaftGroupPlacement, RepairStep,
 };
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{

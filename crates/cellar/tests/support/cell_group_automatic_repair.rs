@@ -5,10 +5,10 @@
 use super::*;
 use cellar::raft_hosting::{
     FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetBootBinding, FleetCatalog,
-    FleetCatalogError, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
-    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
-    FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
-    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
+    FleetFailureRecoveryContext, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
+    FleetFailureRecoveryPlatform, FleetIsolationAttestation, FleetMovementServiceFailure,
+    FleetMovementServiceOptions, FleetMovementServiceStatus, FleetResourceBounds,
+    FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
     NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;

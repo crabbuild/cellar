@@ -96,7 +96,7 @@ pub(crate) fn rpc(
                 deadline
                     .checked_sub(crate::asyncrt::mono_ms())
                     .filter(|n| *n != 0)
-                    .ok_or(crate::raft_hosting::RuntimeError::DeadlineExceeded)?,
+                    .ok_or(crate::application::consensus::RuntimeError::DeadlineExceeded)?,
             );
             match request {
                 Request::Get(reference) => Ok::<_, anyhow::Error>(BlobReply::GroupBytes(

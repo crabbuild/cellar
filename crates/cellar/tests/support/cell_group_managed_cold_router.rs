@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
-    RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode, RuntimeError,
+    RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

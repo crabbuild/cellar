@@ -2,7 +2,6 @@
 
 //! A changing archive descriptor must not bypass the actual payload fault.
 use super::*;
-use cellar::raft_hosting::FleetCatalogError;
 
 struct PayloadDenial<'a>(&'a std::sync::atomic::AtomicBool);
 

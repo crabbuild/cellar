@@ -16,8 +16,7 @@ pub use crate::application::consensus::archive_status::{
 pub use crate::application::consensus::group_client::{
     CellGroupCollectionFailure, CellGroupCollectionUsage, CellGroupControlError,
     CellGroupControlServiceUsage, CellGroupImageUsage, CellGroupResourceUsage,
-    CellGroupStartupError, LearnerActivation, RaftCloseError, RaftGroupHandle,
-    UnmanagedReplacementPreflight,
+    CellGroupStartupError, LearnerActivation, RaftGroupHandle, UnmanagedReplacementPreflight,
 };
 pub use crate::application::consensus::group_protocol::GroupEntryLimits;
 pub use crate::application::consensus::performance::{
@@ -37,61 +36,58 @@ pub use crate::daemon::{HostRaft, NativeRaftCells, NativeRaftNode};
 pub use crate::daemon::{NodeRaft, NodeRaftConfig, NodeRaftListeners, NodeRaftService};
 pub use crate::raft::archive::{ArchiveLimits, ArchiveReference};
 pub use crate::raft::catalog::{
-    BirthDisposition, BirthProposal, Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority,
+    BirthDisposition, BirthProposal, Catalog, CatalogOptions, DisasterFenceAuthority,
     DisasterFenceRequest, DisasterRecoveryRequest, InitialMember, ManagedRecoverySeedQuorum,
     ManagedRecoveryVoterSeed,
 };
 pub use crate::raft::cell_groups::{
-    CellGroupArchiveControlError, CellGroupArchiveLimits, CellGroupArchivePool,
-    CellGroupArchiveStatus, CellGroupArchiveTailLimits, CellGroupArchiveTailPool,
-    CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
-    CellGroupCheckpointPolicy, CellGroupControllerError, CellGroupControllerLimits,
-    CellGroupDisasterFenceRequest, CellGroupHostLimits, CellGroupObservation,
-    CellGroupPartitionCell, CellGroupPartitionContext, CellGroupPartitionObservation,
-    CellGroupPartitionWriter, CellGroupPayloadLimits, CellGroupPayloadUsage,
-    CellGroupPermanentFenceAuthority, CellGroupProposal, CellGroupProvisionLimits,
-    CellGroupQuorumMembership, CellGroupRecoveryLimits, CellGroupRecoveryPool,
-    CellGroupSealOutcome, CellGroupSourceRetirement, CellGroupSourceRetirementAck,
-    CellGroupTransferActivation, CellGroupTransferActivationAck, CellGroupTransferArchive,
-    CellGroupTransitionSource, CellGroupWorkload, CellSqlLimits, DirectoryLimits,
-    DirectoryPublication, GroupSourceSeal, InstalledTransferVoter, ManifestLimits,
+    CellGroupArchiveLimits, CellGroupArchivePool, CellGroupArchiveStatus,
+    CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupArchiveUploadLimits,
+    CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupCheckpointPolicy,
+    CellGroupControllerLimits, CellGroupDisasterFenceRequest, CellGroupHostLimits,
+    CellGroupObservation, CellGroupPartitionCell, CellGroupPartitionContext,
+    CellGroupPartitionObservation, CellGroupPartitionWriter, CellGroupPayloadLimits,
+    CellGroupPayloadUsage, CellGroupPermanentFenceAuthority, CellGroupProposal,
+    CellGroupProvisionLimits, CellGroupQuorumMembership, CellGroupRecoveryLimits,
+    CellGroupRecoveryPool, CellGroupSealOutcome, CellGroupSourceRetirement,
+    CellGroupSourceRetirementAck, CellGroupTransferActivation, CellGroupTransferActivationAck,
+    CellGroupTransferArchive, CellGroupTransitionSource, CellGroupWorkload, CellSqlLimits,
+    DirectoryLimits, DirectoryPublication, GroupSourceSeal, InstalledTransferVoter, ManifestLimits,
     TransferChildQuorum, TransferInstallQuorum, VerifiedCellGroupTransitionSources,
 };
-pub use crate::raft::completion::{
-    LeadershipTransfer, MemberProgress, ReplicationStatus, RuntimeError,
-};
+pub use crate::raft::completion::{LeadershipTransfer, MemberProgress, ReplicationStatus};
 pub use crate::raft::disaster::S3DisasterRecovery;
 pub use crate::raft::fleet_catalog::{
     fleet_capacity_profile_digest, FleetAbortedMovementCompletion, FleetAutomaticRecoveryOptions,
     FleetAutomaticTopologyOptions, FleetAutomaticTopologyStatus, FleetAutomaticTopologyWait,
     FleetCapacityAction, FleetCapacityAdmission, FleetCapacityAttestation,
-    FleetCapacityAuthorization, FleetCapacityRequest, FleetCatalog, FleetCatalogError,
-    FleetDockerIsolation, FleetDockerResourcePolicy, FleetDockerResources,
-    FleetFailureDetectionOptions, FleetFailureDetectionStatus, FleetFailureRecoveryContext,
-    FleetFailureRecoveryOptions, FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform,
-    FleetFailureRecoveryStatus, FleetFencedMovementCompletion, FleetFencedTransitionRecovery,
-    FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier, FleetGroupAuthorization,
-    FleetHostAuthorization, FleetIsolatedRepairContext, FleetIsolatedRepairEvidence,
-    FleetIsolatedRepairInputs, FleetIsolatedRepairServiceStatus, FleetIsolationAttestation,
-    FleetMovementAdmission, FleetMovementCompletion, FleetMovementCompletionRequest,
-    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementPhase,
-    FleetMovementProgress, FleetMovementRequest, FleetMovementService, FleetMovementServiceEntry,
-    FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
-    FleetNodeEligibility, FleetNodeFailureStatus, FleetNodeHealth, FleetNodeIsolation,
-    FleetNodeIsolationRequest, FleetNodeSpec, FleetNodeState, FleetPendingMovement,
-    FleetPendingReservation, FleetPermitAuthorization, FleetRecoveryAttachRequest,
-    FleetRecoveryRangeReservation, FleetRecoveryRetirement, FleetRecoverySeedQuorums,
-    FleetRecoverySettlement, FleetRecoveryVoterLineage, FleetReplicaSeparation,
-    FleetRequestIdentity, FleetResourceAdmission, FleetResourceAttestation, FleetResourceBounds,
-    FleetResourceRequest, FleetStableRecoveryAdmission, FleetTopologyCollectionOptions,
-    FleetTopologyEvidence, FleetTopologyHistoryResources, FleetTopologyIntentRequest,
-    FleetTopologyMovementEntry, FleetTopologyMovementPage, FleetTopologyNodeResources,
-    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPlan, FleetTopologyPolicy,
-    FleetTopologyPreview, FleetTopologyRequest, FleetTopologyServiceInputs,
-    FleetTopologyServiceStatus, FleetTopologyVerification, FleetTransitionRecoveryBarrier,
-    FleetTransitionRecoveryFenceRequest, FleetTransitionRecoveryIntent,
-    FleetTransitionRecoveryReplacement, RaftManagedArchiveProvisioning, RaftManagedFirstGroup,
-    RaftManagedFirstGroupRequest, ReopenedManagedCellGroupTransition,
+    FleetCapacityAuthorization, FleetCapacityRequest, FleetCatalog, FleetDockerIsolation,
+    FleetDockerResourcePolicy, FleetDockerResources, FleetFailureDetectionOptions,
+    FleetFailureDetectionStatus, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetFailureRecoveryStatus,
+    FleetFencedMovementCompletion, FleetFencedTransitionRecovery, FleetGroupArchiveReplayOptions,
+    FleetGroupArchiveVerifier, FleetGroupAuthorization, FleetHostAuthorization,
+    FleetIsolatedRepairContext, FleetIsolatedRepairEvidence, FleetIsolatedRepairInputs,
+    FleetIsolatedRepairServiceStatus, FleetIsolationAttestation, FleetMovementAdmission,
+    FleetMovementCompletion, FleetMovementCompletionRequest, FleetMovementEvidence,
+    FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementProgress, FleetMovementRequest,
+    FleetMovementService, FleetMovementServiceEntry, FleetMovementServiceFailure,
+    FleetMovementServiceOptions, FleetMovementServiceStatus, FleetNodeEligibility,
+    FleetNodeFailureStatus, FleetNodeHealth, FleetNodeIsolation, FleetNodeIsolationRequest,
+    FleetNodeSpec, FleetNodeState, FleetPendingMovement, FleetPendingReservation,
+    FleetPermitAuthorization, FleetRecoveryAttachRequest, FleetRecoveryRangeReservation,
+    FleetRecoveryRetirement, FleetRecoverySeedQuorums, FleetRecoverySettlement,
+    FleetRecoveryVoterLineage, FleetReplicaSeparation, FleetRequestIdentity,
+    FleetResourceAdmission, FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest,
+    FleetStableRecoveryAdmission, FleetTopologyCollectionOptions, FleetTopologyEvidence,
+    FleetTopologyHistoryResources, FleetTopologyIntentRequest, FleetTopologyMovementEntry,
+    FleetTopologyMovementPage, FleetTopologyNodeResources, FleetTopologyOperation,
+    FleetTopologyPhase, FleetTopologyPlan, FleetTopologyPolicy, FleetTopologyPreview,
+    FleetTopologyRequest, FleetTopologyServiceInputs, FleetTopologyServiceStatus,
+    FleetTopologyVerification, FleetTransitionRecoveryBarrier, FleetTransitionRecoveryFenceRequest,
+    FleetTransitionRecoveryIntent, FleetTransitionRecoveryReplacement,
+    RaftManagedArchiveProvisioning, RaftManagedFirstGroup, RaftManagedFirstGroupRequest,
+    ReopenedManagedCellGroupTransition,
 };
 pub use crate::raft::fleet_stop::{
     FleetBootBinding, FleetStopAcceptance, FleetStopAction, FleetStopRequest, VerifiedFleetClosure,
@@ -111,8 +107,8 @@ pub use crate::raft::host::{
     RaftPeerNodeObservation,
 };
 pub use crate::raft::inspection::{
-    CellInspection, GroupInspection, InspectionError, LeaderLoad, MemberInspection, NodeInspection,
-    RaftNodeProfile, ReplicaOccupancy,
+    CellInspection, GroupInspection, LeaderLoad, MemberInspection, NodeInspection, RaftNodeProfile,
+    ReplicaOccupancy,
 };
 pub use crate::raft::member_state::{
     FleetGroupBinding, FleetMembershipPermit, FleetMembershipStatus, FleetPermitPhase,

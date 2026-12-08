@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControllerLimits, CellGroupHostLimits,
     CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellGroupProvisionLimits, CellRange,
     CellSqlLimits, DirectoryLimits, InitialMember, ManifestLimits, RaftNamespaceConfig,
-    RaftNamespaceInitialization, RaftNamespaceProvisioning, RouteEpoch, RuntimeError,
+    RaftNamespaceInitialization, RaftNamespaceProvisioning, RouteEpoch,
 };
 use std::{io::Write as _, path::Path};
 

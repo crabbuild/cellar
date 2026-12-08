@@ -3,9 +3,7 @@
 //! Capacity refusal precedes sealing, retains reservations and leaves SQL live.
 use super::*;
 use cellar::management::RaftFleetTransitionSealRequest;
-use cellar::raft_hosting::{
-    CellGroupBirthSpec, FleetCatalogError, FleetRequestIdentity, InitialMember, RouteEpoch,
-};
+use cellar::raft_hosting::{CellGroupBirthSpec, FleetRequestIdentity, InitialMember, RouteEpoch};
 use cellar::raft_verification::FleetHistoryState;
 use cellar_logic::raft_fleet::{LedgerError, ResourceKind};
 

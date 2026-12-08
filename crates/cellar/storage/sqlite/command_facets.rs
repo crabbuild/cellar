@@ -256,7 +256,7 @@ fn admitted(authority: &RaftStorageAuthority) -> Result<Rc<CommandFrame>> {
     );
     ensure!(
         dispatch.domain.mono_ms()? < dispatch.deadline,
-        crate::raft_hosting::RuntimeError::DeadlineExceeded
+        crate::application::consensus::RuntimeError::DeadlineExceeded
     );
     Ok(frame)
 }

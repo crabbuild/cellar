@@ -5,7 +5,7 @@ use super::*;
 use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
-use cellar::raft_hosting::{LeadershipTransfer, RuntimeError, TransportOptions};
+use cellar::raft_hosting::{LeadershipTransfer, TransportOptions};
 
 fn probes(host: &RaftCells) -> Result<[u64; 4]> {
     let performance = host.performance();

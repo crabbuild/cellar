@@ -14,7 +14,7 @@ use cellar::raft_hosting::{
     RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
     RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
-    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use futures_util::TryStreamExt as _;

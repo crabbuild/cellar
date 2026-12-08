@@ -2,7 +2,7 @@
 
 //! A selected read repairs a new boot before entering the query producer.
 use super::*;
-use cellar::raft_hosting::{Catalog, CatalogOptions, InspectionError};
+use cellar::raft_hosting::{Catalog, CatalogOptions};
 
 struct HeldView {
     store: Arc<fault::Store>,

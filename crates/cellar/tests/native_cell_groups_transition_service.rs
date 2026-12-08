@@ -877,7 +877,7 @@ async fn exercise(
             ensure!(row.source_retirement_applied() && row.parked_retired_source());
             ensure!(matches!(
                 host.group(cluster.history)?.status().await,
-                Err(cellar::raft_hosting::RuntimeError::NotFound)
+                Err(cellar::application::consensus::RuntimeError::NotFound)
             ));
             ensure!(!host.is_closed());
         }

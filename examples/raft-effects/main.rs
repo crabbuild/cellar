@@ -10,7 +10,7 @@ use cellar::fleet::LoadedDeployment;
 use cellar::raft_hosting::{
     CatalogOptions, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
     RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftPeerNode,
-    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RuntimeError, TransportOptions, VersionKeys,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
 use cellar::raft_verification::ExecutionError;

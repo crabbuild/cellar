@@ -3,8 +3,7 @@
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
 use cellar::raft_hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft,
-    ReopenedManagedCellGroupTransition, RuntimeError,
+    FleetRequestIdentity, LogOpenMode, NodeRaft, ReopenedManagedCellGroupTransition,
 };
 use cellar::raft_verification::{cell_groups::TransitionJournal, FleetHistoryState};
 use std::time::Instant;

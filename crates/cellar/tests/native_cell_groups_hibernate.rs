@@ -20,7 +20,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     FleetBootBinding, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
-    RaftNodeDirectoryOptions, RuntimeError,
+    RaftNodeDirectoryOptions,
 };
 use cellar::raft_verification::{
     cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,

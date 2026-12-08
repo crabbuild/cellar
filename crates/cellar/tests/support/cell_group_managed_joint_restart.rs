@@ -3,8 +3,8 @@
 //! Restarted voters resume an exact move on their retained engines.
 use super::*;
 use cellar::raft_hosting::{
-    CellGroupControllerError, CellGroupStartupError, FleetMovementExecutionRequest,
-    FleetMovementPhase, LearnerActivation, NodeRaft, RuntimeError,
+    CellGroupStartupError, FleetMovementExecutionRequest, FleetMovementPhase, LearnerActivation,
+    NodeRaft,
 };
 
 const TURNS: usize = 8;
@@ -128,7 +128,7 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         ensure!(
             matches!(refused, Err(CellGroupStartupError::Unconfirmed(
             CellGroupControllerError::Catalog(ref error)
-        )) if matches!(error.as_ref(), cellar::raft_hosting::CatalogError::FleetAuthority(authority)
+        )) if matches!(error.as_ref(), cellar::application::consensus::CatalogError::FleetAuthority(authority)
             if matches!(authority.as_ref(), FleetCatalogError::Conflict))),
             "unqualified retained source was admitted: {refused:?}"
         );

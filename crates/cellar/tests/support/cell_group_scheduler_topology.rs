@@ -4,12 +4,11 @@
 use super::*;
 use cellar::management::RaftFleetBegin;
 use cellar::raft_hosting::{
-    CellGroupControllerError, FleetCatalogError, FleetMovementEvidence,
-    FleetMovementExecutionRequest, FleetMovementService, FleetMovementServiceOptions,
-    FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation, FleetResourceBounds,
-    FleetTopologyEvidence, FleetTopologyHistoryResources, FleetTopologyNodeResources,
-    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy, FleetTopologyRequest,
-    FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
+    FleetMovementServiceOptions, FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation,
+    FleetResourceBounds, FleetTopologyEvidence, FleetTopologyHistoryResources,
+    FleetTopologyNodeResources, FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy,
+    FleetTopologyRequest, FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin,
 };
 use cellar::raft_verification::{
     cell_groups::RangeDirectory, FleetChange, FleetMutation, FleetTable, RuntimeError,

@@ -11,7 +11,7 @@ mod read_gate;
 
 use anyhow::{Context as _, Result};
 use cellar::raft_hosting::{
-    CellGroupNodeLimits, LeadershipTransfer, RaftGroupHandle, RaftHostOptions, RuntimeError,
+    CellGroupNodeLimits, LeadershipTransfer, RaftGroupHandle, RaftHostOptions,
 };
 use cellar::raft_verification::cell_groups::{CellRoutingError, CellRoutingFailure};
 use cellar::raft_verification::TransportError;

@@ -3,7 +3,7 @@
 //! Managed operator startup refuses readiness after losing quorum.
 
 use super::*;
-use cellar::raft_hosting::{CellGroupControllerError, CellGroupStartupError, RuntimeError};
+use cellar::raft_hosting::CellGroupStartupError;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {

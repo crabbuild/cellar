@@ -4,10 +4,9 @@
 use super::*;
 use cellar::raft_hosting::{
     FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait,
-    FleetBootBinding, FleetCatalog, FleetCatalogError, FleetFailureRecoveryContext,
-    FleetFailureRecoveryOptions, FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform,
-    FleetIsolationAttestation, FleetPendingMovement, FleetPendingReservation, FleetTopologyPhase,
-    NodeRaft,
+    FleetBootBinding, FleetCatalog, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
+    FleetPendingMovement, FleetPendingReservation, FleetTopologyPhase, NodeRaft,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use sha2::{Digest, Sha256};

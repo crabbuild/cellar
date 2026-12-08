@@ -5,7 +5,7 @@ use super::*;
 use cellar::management::{
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
 };
-use cellar::raft_hosting::{FleetCatalogError, FleetRequestIdentity};
+use cellar::raft_hosting::FleetRequestIdentity;
 use cellar::raft_verification::{
     cell_groups::CellGroupBirthDisposition, cell_groups::CellGroupBirthSpec, InitialMember,
 };

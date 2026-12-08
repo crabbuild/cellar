@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftGroupAssignment,
-    RaftGroupPlacement, RuntimeError,
+    RaftGroupPlacement,
 };
 use cellar::raft_verification::cell_groups::cell_routing_key;
 

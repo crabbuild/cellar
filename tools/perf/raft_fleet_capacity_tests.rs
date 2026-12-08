@@ -5,8 +5,8 @@ use super::*;
 use crate::public_node;
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
-    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState,
-    InspectionError, NodeRaft, RaftPeerNodeObservation,
+    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState, NodeRaft,
+    RaftPeerNodeObservation,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

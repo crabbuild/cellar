@@ -2,7 +2,7 @@
 
 //! A verified new boot repairs its endpoint without changing cell placement.
 use super::*;
-use cellar::raft_hosting::{Catalog, CatalogOptions, InspectionError, LeadershipTransfer};
+use cellar::raft_hosting::{Catalog, CatalogOptions, LeadershipTransfer};
 use object_store::ObjectStore as _;
 
 #[path = "cell_group_routing_endpoint_reads.rs"]

@@ -36,8 +36,8 @@ use cellar::management::{
     RaftFleetTransitionPartition,
 };
 use cellar::raft_hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad,
-    PartitionPolicy, SplitReason, WaitReason,
+    FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad, PartitionPolicy,
+    SplitReason, WaitReason,
 };
 use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::consensus::*;

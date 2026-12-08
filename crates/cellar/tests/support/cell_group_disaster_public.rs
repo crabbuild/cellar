@@ -480,13 +480,13 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
                 .domain
                 .run(s.cluster.directory.cancel_transition(plan))
                 .await?,
-            Err(cellar::raft_hosting::CatalogError::Conflict(_))
+            Err(cellar::application::consensus::CatalogError::Conflict(_))
         ));
         assert!(s.alternate.transition().is_none());
         assert!(matches!(
             s.fence(&s.cluster.directory, &s.alternate).await,
             Err(CellGroupRecoveryError::Catalog(
-                cellar::raft_hosting::CatalogError::Fenced
+                cellar::application::consensus::CatalogError::Fenced
             ))
         ));
     }
