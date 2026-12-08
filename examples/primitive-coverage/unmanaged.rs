@@ -33,7 +33,7 @@ fn namespace(
                     operation: ProposalId::new(match namespace {
                         Namespace::Probe => [10; 16],
                         Namespace::Sql | Namespace::Kv => [11; 16],
-                        Namespace::Queue => [12; 16],
+                        Namespace::Queue | Namespace::GuestQueue => [12; 16],
                         Namespace::DeadLetter => [13; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],

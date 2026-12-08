@@ -16,6 +16,14 @@ FORBIDDEN = "lifecycle-forbidden"
 PROFILE = "lifecycle-profile"
 ALARM_PROBE = "alarm-probe"
 SQL_NEIGHBOR_PREFIX = "/sql-retry/neighbor/"
+QUEUE_PREFIX = "/queue-retry/"
+QUEUE_NEIGHBOR_PREFIX = "/queue-retry/neighbor/"
+QUEUE_PUBLISHED = "queue-retry/published"
+QUEUE_DELIVERIES = "queue-retry/deliveries"
+QUEUE_SETTLEMENTS = ("ack", "retry", "batch")
+# Each guest queue's publishing and recording cell owns the queue's binding.
+QUEUE_BINDINGS = {"one": "QUEUE", "two": "QUEUE_NEIGHBOR"}
+QUEUE_OWNERS = {"primitive-guest-q0": "one", "primitive-guest-q1": "two"}
 
 # The fixture arms one held callback on the process serving this cell.
 _held = None
@@ -54,6 +62,78 @@ async def sql_binding(request, ctx, *, neighbor=False):
     if not selected["results"] or selected["results"][0]["delta"] != delta:
         return Response.json({"error": "operation identity conflict"}, status=409)
     return Response.json(selected["results"][0])
+
+
+def queue_records(snapshot):
+    if not snapshot.present:
+        return []
+    if not isinstance(snapshot.value, list):
+        raise ValueError("invalid stored Queue retry records")
+    return snapshot.value
+
+
+def delivery_keys(batch):
+    if not isinstance(batch, list) or not all(isinstance(delivery, dict) for delivery in batch):
+        raise ValueError("invalid Queue delivery batch")
+    fields = ("message", "id", "attempts", "timestamp_ms", "decision")
+    return [tuple(delivery.get(field) for field in fields) for delivery in batch]
+
+
+async def queue_cell(request, ctx):
+    """The publishing and recording cell of one guest queue.
+
+    A replayed publish returns its record and never sends again. Publishes and
+    delivery records use separate keys, so a delivery can record while a
+    publish is in flight.
+    """
+    binding = QUEUE_BINDINGS.get(ctx.identity.name if ctx.identity is not None else None)
+    if binding is None:
+        return Response.json({"error": "unknown Queue retry cell"}, status=404)
+    storage = ctx.storage
+    route = request.method, request.path.removeprefix(QUEUE_PREFIX)
+    if route == ("GET", "state"):
+        values = await storage.read_json_many([QUEUE_PUBLISHED, QUEUE_DELIVERIES])
+        return Response.json({
+            "published": queue_records(values[QUEUE_PUBLISHED]),
+            "deliveries": queue_records(values[QUEUE_DELIVERIES]),
+        })
+    key = {("POST", "publish"): QUEUE_PUBLISHED, ("POST", "deliveries"): QUEUE_DELIVERIES}.get(route)
+    if key is None:
+        return Response.json({"error": "unknown Queue operation"}, status=404)
+    try:
+        operation = await request.json()
+    except ValueError:
+        return Response.json({"error": "invalid Queue operation"}, status=400)
+    snapshot = await storage.read_json(key)
+    recorded = queue_records(snapshot)
+    if key == QUEUE_PUBLISHED:
+        if (not isinstance(operation, dict) or not isinstance(operation.get("id"), str)
+                or not re.fullmatch(r"[a-z0-9-]{1,64}", operation["id"])
+                or operation.get("settle") not in QUEUE_SETTLEMENTS):
+            return Response.json({"error": "invalid Queue operation"}, status=400)
+        identity, settle = operation["id"], operation["settle"]
+        original = next((published for published in recorded if published.get("id") == identity), None)
+        if original is not None:
+            if original.get("settle") != settle:
+                return Response.json({"error": "operation identity conflict"}, status=409)
+            return Response.json(original)
+        # The receipt observer rebuilds this exact body.
+        await ctx.queue(binding).send({"id": identity, "settle": settle})
+        record = {"id": identity, "settle": settle}
+    else:
+        # A redelivered callback records its batch once, keyed by the first member.
+        keys = delivery_keys(operation)
+        if not keys:
+            return Response.json({"error": "invalid Queue delivery"}, status=400)
+        original = next((batch for batch in recorded if delivery_keys(batch)[0] == keys[0]), None)
+        if original is not None:
+            if delivery_keys(original) != keys:
+                return Response.json({"error": "delivery identity conflict"}, status=409)
+            return Response.json(original)
+        record = operation
+    await storage.apply(checks={key: snapshot}, puts={key: [*recorded, record]})
+    await storage.sync()
+    return Response.json(record)
 
 
 async def lifecycle_cell(request, ctx):
@@ -357,6 +437,8 @@ class StorageProbe:
             return await alarm_command(request, ctx, alarm[1])
         if request.path.startswith("/sql-retry/"):
             return await sql_binding(request, ctx)
+        if request.path.startswith(QUEUE_PREFIX):
+            return await queue_cell(request, ctx)
         if request.path.startswith("/lifecycle/"):
             return await lifecycle_cell(request, ctx)
         if request.path == "/named-shutdown/hold":
@@ -427,6 +509,49 @@ class StorageProbe:
 StoragePeer = StorageProbe
 
 
+async def queue(batch, ctx):
+    """Record each delivered batch in its queue's cell, then settle it.
+
+    Settlement follows the publisher: per message, or the whole batch on its
+    first and second attempts. A failed record raises before any settlement.
+    """
+    owner = QUEUE_OWNERS.get(batch.queue)
+    if owner is None:
+        raise ValueError("unexpected guest Queue")
+    first = all(message.attempts == 1 for message in batch.messages)
+    deliveries = []
+    for message in batch.messages:
+        body = message.body
+        if (not isinstance(body, dict) or not isinstance(body.get("id"), str)
+                or body.get("settle") not in QUEUE_SETTLEMENTS):
+            raise ValueError("invalid guest Queue message")
+        decision = body["settle"]
+        if decision == "batch":
+            decision = "retry-all" if first else "ack-all"
+        deliveries.append({"message": message.id, "id": body["id"], "attempts": message.attempts,
+                           "timestamp_ms": message.timestamp_ms, "decision": decision})
+    batch_wide = sum(delivery["decision"].endswith("-all") for delivery in deliveries)
+    if batch_wide not in (0, len(deliveries)):
+        raise ValueError("mixed guest Queue settlement")
+    recorded = await ctx.namespace("PROBES").get_by_name(owner).fetch(Request(
+        "http://storage-probe/queue-retry/deliveries", method="POST",
+        body=dumps(deliveries, separators=(",", ":")), headers=[("content-type", "application/json")],
+    ))
+    if recorded.status != 200:
+        raise RuntimeError("guest Queue delivery was not recorded")
+    if batch_wide:
+        if first:
+            await batch.retry_all(delay_seconds=0)
+        else:
+            await batch.ack_all()
+        return
+    for message, delivery in zip(batch.messages, deliveries):
+        if delivery["decision"] == "ack":
+            await message.ack()
+        else:
+            await message.retry(delay_seconds=0)
+
+
 async def fetch(request, ctx):
     if request.path == "/lifecycle/minority":
         return await minority_probe(request, ctx)
@@ -447,6 +572,13 @@ async def fetch(request, ctx):
         return await sql_binding(request, ctx)
     if request.path.startswith(SQL_NEIGHBOR_PREFIX):
         return await sql_binding(request, ctx, neighbor=True)
+    if request.path.startswith(QUEUE_PREFIX):
+        neighbor = request.path.startswith(QUEUE_NEIGHBOR_PREFIX)
+        path = QUEUE_PREFIX + request.path.removeprefix(QUEUE_NEIGHBOR_PREFIX) if neighbor else request.path
+        return await ctx.namespace("PROBES").get_by_name("two" if neighbor else "one").fetch(
+            Request("http://storage-probe" + path, method=request.method,
+                    body=request.body, headers=request.headers)
+        )
     if request.path.startswith("/sql-retry/"):
         return await ctx.namespace("PROBES").get_by_name("one").fetch(
             Request("http://storage-probe" + request.path, method=request.method,

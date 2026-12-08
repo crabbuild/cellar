@@ -10,9 +10,9 @@ use cellar::{
     },
 };
 use cellar_primitive_coverage::{
-    configuration::{Config, Mode, Namespace, Target, INITIAL_VOTERS},
+    configuration::{self, Config, Mode, Namespace, Target, INITIAL_VOTERS},
     guest_storage_observe::{self, AdmissionProbe, AdmissionUsage, BindingObservation},
-    managed, unmanaged,
+    managed, queue, unmanaged,
 };
 use std::{
     path::PathBuf,
@@ -27,34 +27,50 @@ const BINDING: &str = "PROBES";
 const ADMISSION_PROBE_LIMIT: usize = 3;
 pub const INITIALIZER: &str = include_str!("schema.sql");
 
-fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) -> DeploymentGraph {
-    let (bindings, sql_bindings) = if sql_binding {
-        (
-            vec![(BINDING.into(), CLASS.into())],
-            vec![
-                ("DB".into(), "guest-db".into()),
-                ("DB_NEIGHBOR".into(), "guest-db-neighbor".into()),
-            ],
-        )
-    } else {
-        (
-            vec![
-                (BINDING.into(), CLASS.into()),
-                ("PEERS".into(), peer_class.into()),
-            ],
-            vec![],
-        )
-    };
-    DeploymentGraph::single(LoadedDeployment {
+/// The guest diagnostic a voter serves. Each selects the namespaces beside the
+/// probe group and the guest bindings that reach them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostic {
+    Sql,
+    Queue,
+    Named,
+    Alarm,
+}
+
+const DIAGNOSTICS: [(&str, Diagnostic); 4] = [
+    ("CELLAR_PRIMITIVE_GUEST_SQL_BINDING", Diagnostic::Sql),
+    ("CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING", Diagnostic::Queue),
+    ("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING", Diagnostic::Named),
+    ("CELLAR_PRIMITIVE_GUEST_ALARM", Diagnostic::Alarm),
+];
+
+/// Every namespace the voter opens and the class that serves it.
+fn service_namespaces(diagnostic: Option<Diagnostic>) -> Vec<(Namespace, &'static str)> {
+    let mut namespaces = vec![(Namespace::Probe, CLASS)];
+    match diagnostic {
+        // The guest consumes the queue. The cohosted native broker owns the DLQ.
+        Some(Diagnostic::Queue) => namespaces.extend([
+            (Namespace::GuestQueue, Namespace::GuestQueue.class()),
+            (Namespace::DeadLetter, Namespace::DeadLetter.class()),
+        ]),
+        Some(Diagnostic::Sql) => namespaces.push((Namespace::Sql, Namespace::Sql.class())),
+        _ => namespaces.push((Namespace::Sql, PEER_CLASS)),
+    }
+    namespaces
+}
+
+fn deployment(diagnostic: Option<Diagnostic>, vars: Vec<(String, String)>) -> DeploymentGraph {
+    let (_, service) = service_namespaces(diagnostic)[1];
+    let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         options: WorkerConfigOptions {
             src: String::new(),
             script_name: SCRIPT.into(),
-            do_classes: vec![CLASS.into(), peer_class.into()],
-            bindings,
+            do_classes: vec![CLASS.into(), service.into()],
+            bindings: vec![(BINDING.into(), CLASS.into())],
             blob_bindings: vec![],
-            sql_bindings,
+            sql_bindings: vec![],
             kv_bindings: vec![],
             queue_bindings: vec![],
             stream_bindings: vec![],
@@ -77,7 +93,23 @@ fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) 
         containers: vec![],
         fence_image: None,
         container_images: vec![],
-    })
+    });
+    let options = &mut graph.primary.options;
+    match diagnostic {
+        Some(Diagnostic::Sql) => {
+            options.sql_bindings = vec![
+                ("DB".into(), "guest-db".into()),
+                ("DB_NEIGHBOR".into(), "guest-db-neighbor".into()),
+            ];
+        }
+        Some(Diagnostic::Queue) => {
+            options.queue_bindings = queue::guest_bindings();
+            options.queue_consumers = queue::guest_consumers();
+            graph.cohosted = vec![queue::deployment(Namespace::DeadLetter)];
+        }
+        _ => options.bindings.push(("PEERS".into(), PEER_CLASS.into())),
+    }
+    graph
 }
 
 fn provision_directory() -> Result<Option<PathBuf>> {
@@ -111,9 +143,7 @@ fn probe_enabled(name: &str) -> Result<bool> {
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
-    sql_binding: bool,
-    named_binding: bool,
-    alarm: bool,
+    diagnostic: Option<Diagnostic>,
     admission_probe: bool,
 }
 
@@ -121,32 +151,42 @@ impl Voter {
     pub fn from_env(backend: &str) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
-        let sql_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_SQL_BINDING")?;
-        let named_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING")?;
-        let alarm = probe_enabled("CELLAR_PRIMITIVE_GUEST_ALARM")?;
+        let mut diagnostic = None;
+        for (name, selected) in DIAGNOSTICS {
+            if probe_enabled(name)? {
+                ensure!(
+                    diagnostic.replace(selected).is_none(),
+                    "select one guest diagnostic"
+                );
+            }
+        }
         let admission_probe = probe_enabled("CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE")?;
         ensure!(
-            !admission_probe || named_binding,
+            !admission_probe || diagnostic == Some(Diagnostic::Named),
             "the guest admission probe requires the named binding diagnostic"
         );
+        // The observer reports exactly the groups of the configured target.
+        let target = if diagnostic == Some(Diagnostic::Queue) {
+            Target::Queue
+        } else {
+            Target::Sql
+        };
         ensure!(
-            [sql_binding, named_binding, alarm]
-                .into_iter()
-                .filter(|enabled| *enabled)
-                .count()
-                <= 1,
-            "select one guest diagnostic"
+            config.target == target,
+            "{backend} storage voter requires the {target:?} target"
         );
-        if sql_binding || alarm {
+        if matches!(
+            diagnostic,
+            Some(Diagnostic::Sql | Diagnostic::Queue | Diagnostic::Alarm)
+        ) {
             ensure!(
-                config.target == Target::Sql
-                    && config.voters.len() == INITIAL_VOTERS
+                config.voters.len() == INITIAL_VOTERS
                     && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0),
-                "the guest SQL and alarm diagnostics require RF3 SQL placement"
+                "the guest SQL, Queue and alarm diagnostics require RF3 placement"
             );
         }
         ensure!(
-            !alarm
+            diagnostic != Some(Diagnostic::Alarm)
                 || (config.mode == Mode::Unmanaged
                     && config.image_storage()? == RaftImageStorage::Materialized
                     && config.durability()? == Durability::Quorum),
@@ -154,21 +194,19 @@ impl Voter {
         );
         if config.mode == Mode::Managed {
             ensure!(
-                config.target == Target::Sql && config.admin.is_some() == (config.slot == 0),
+                config.admin.is_some() == (config.slot == 0),
                 "{backend} managed storage voter requires the RF3 storage deployment"
             );
         }
         ensure!(
             config.voters.len() == INITIAL_VOTERS
-                || (config.mode == Mode::Managed && !sql_binding && !named_binding && !alarm),
+                || (config.mode == Mode::Managed && diagnostic.is_none()),
             "only managed guest storage can configure a standby"
         );
         Ok(Self {
             config,
             provision_directory,
-            sql_binding,
-            named_binding,
-            alarm,
+            diagnostic,
             admission_probe,
         })
     }
@@ -188,14 +226,10 @@ impl Voter {
             AdmissionProbe::new(limit, move || admission_usage(&application))
         });
         let application: Arc<dyn Application> = application;
-        let peer = if self.sql_binding {
-            Namespace::Sql.class()
-        } else {
-            PEER_CLASS
-        };
-        let namespaces = [(Namespace::Probe, CLASS), (Namespace::Sql, peer)];
+        let diagnostic = self.diagnostic;
+        let namespaces = service_namespaces(diagnostic);
         let config = self.config;
-        let vars = if self.alarm {
+        let vars = if diagnostic == Some(Diagnostic::Alarm) {
             vec![
                 (
                     "ALARM_OBSERVER".into(),
@@ -206,7 +240,7 @@ impl Voter {
         } else {
             Vec::new()
         };
-        let graph = deployment(peer, self.sql_binding, vars);
+        let graph = deployment(diagnostic, vars);
         if let Some(directory) = self.provision_directory {
             application.validate_deployment(&graph.primary)?;
             return tokio::runtime::Builder::new_multi_thread()
@@ -230,91 +264,96 @@ impl Voter {
                     }
                 });
         }
-        let binding = if self.sql_binding {
-            Some(BindingObservation::Sql {
+        let binding = match diagnostic {
+            Some(Diagnostic::Sql) => Some(BindingObservation::Sql {
                 script: SCRIPT,
                 source: CLASS,
-            })
-        } else if self.named_binding {
-            Some(BindingObservation::Named {
+            }),
+            Some(Diagnostic::Queue) => Some(BindingObservation::Queue {
+                script: SCRIPT,
+                source: CLASS,
+            }),
+            Some(Diagnostic::Named) => Some(BindingObservation::Named {
                 script: SCRIPT,
                 source: CLASS,
                 peer: PEER_CLASS,
-            })
-        } else if self.alarm {
-            Some(BindingObservation::Alarm)
-        } else {
-            None
+            }),
+            Some(Diagnostic::Alarm) => Some(BindingObservation::Alarm),
+            None => None,
         };
         let (server, bind) =
             guest_storage_observe::Server::prepare(config.clone(), binding, admission)?;
         let domain = server.domain();
         let prepared = Arc::new(OnceLock::new());
         let result = (|| {
-            let host = Host::local(graph)
-                .register(SCRIPT, VERSION, move || Ok(application.clone()))?
-                .raft_cells_with_startup(
-                    SCRIPT,
-                    {
-                        let (config, domain, prepared) =
-                            (config.clone(), domain.clone(), prepared.clone());
-                        move |native| async move {
-                            let archive = if config.durability()? == Durability::S3 {
-                                Some(guest_storage_observe::ArchiveLocation::new(
-                                    native.data_dir.clone(),
-                                    SCRIPT,
-                                    CLASS,
-                                )?)
-                            } else {
-                                None
-                            };
-                            let (cells, declarations) = match config.mode {
-                                Mode::Managed => {
-                                    let (cells, declarations) = managed::prepare_namespaces(
-                                        config,
-                                        domain,
-                                        native,
-                                        &namespaces,
-                                    )
-                                    .await?;
-                                    (cells, Some(declarations))
-                                }
-                                Mode::Unmanaged => (
-                                    unmanaged::prepare_namespaces(config, native, &namespaces)
-                                        .await?,
-                                    None,
-                                ),
-                            };
-                            ensure!(
-                                prepared
-                                    .set(Prepared {
-                                        archive,
-                                        declarations
-                                    })
-                                    .is_ok(),
-                                "guest storage observer already prepared"
-                            );
-                            Ok(cells)
-                        }
-                    },
-                    move |service| async move {
-                        let prepared = prepared
-                            .get()
-                            .context("guest storage observer was not prepared")?;
-                        bind.send(guest_storage_observe::Ready {
-                            service: service.clone(),
-                            archive: prepared.archive.clone(),
-                            declarations: prepared.declarations.clone(),
-                        })
-                        .map_err(|_| {
-                            anyhow::anyhow!("guest storage observer stopped during startup")
-                        })?;
-                        if config.mode == Mode::Managed {
-                            managed::start(&config, &domain, &service).await?;
-                        }
-                        Ok(())
-                    },
-                )?;
+            let mut host =
+                Host::local(graph).register(SCRIPT, VERSION, move || Ok(application.clone()))?;
+            if diagnostic == Some(Diagnostic::Queue) {
+                host = host.register(queue::DESTINATION_SCRIPT, configuration::VERSION, || {
+                    Ok(Arc::new(queue::broker(Arc::default())?))
+                })?;
+            }
+            let host = host.raft_cells_with_startup(
+                SCRIPT,
+                {
+                    let (config, domain, prepared) =
+                        (config.clone(), domain.clone(), prepared.clone());
+                    move |native| async move {
+                        let archive = if config.durability()? == Durability::S3 {
+                            Some(guest_storage_observe::ArchiveLocation::new(
+                                native.data_dir.clone(),
+                                SCRIPT,
+                                CLASS,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let (cells, declarations) = match config.mode {
+                            Mode::Managed => {
+                                let (cells, declarations) = managed::prepare_namespaces(
+                                    config,
+                                    domain,
+                                    native,
+                                    &namespaces,
+                                )
+                                .await?;
+                                (cells, Some(declarations))
+                            }
+                            Mode::Unmanaged => (
+                                unmanaged::prepare_namespaces(config, native, &namespaces).await?,
+                                None,
+                            ),
+                        };
+                        ensure!(
+                            prepared
+                                .set(Prepared {
+                                    archive,
+                                    declarations
+                                })
+                                .is_ok(),
+                            "guest storage observer already prepared"
+                        );
+                        Ok(cells)
+                    }
+                },
+                move |service| async move {
+                    let prepared = prepared
+                        .get()
+                        .context("guest storage observer was not prepared")?;
+                    bind.send(guest_storage_observe::Ready {
+                        service: service.clone(),
+                        archive: prepared.archive.clone(),
+                        declarations: prepared.declarations.clone(),
+                    })
+                    .map_err(|_| {
+                        anyhow::anyhow!("guest storage observer stopped during startup")
+                    })?;
+                    if config.mode == Mode::Managed {
+                        managed::start(&config, &domain, &service).await?;
+                    }
+                    Ok(())
+                },
+            )?;
             start_host(host)
         })();
         result.and(server.shutdown())

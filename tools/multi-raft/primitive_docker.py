@@ -55,6 +55,7 @@ GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
 GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
 GUEST_BINDING_ENV = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                     "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
                      "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
@@ -211,9 +212,11 @@ class Docker:
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
         self.guest_binding_probe = any(deployment.get(profile) for profile in GUEST_BINDING_ENV)
         minimum = deployment.get("minimum")
+        # The guest voter opens the probe group beside its target's own.
+        target = "queue" if deployment.get("guest_queue_binding") else "sql"
         managed_retry = (mode == "managed"
                          and (deployment.get("guest_storage_retry") or self.guest_binding_probe)
-                         and deployment.get("target") == "sql" and minimum in {"quorum", "s3"}
+                         and deployment.get("target") == target and minimum in {"quorum", "s3"}
                          and deployment.get("image") in {"materialized", "extents"}
                          and deployment.get("occupancy") in {1, 2})
         require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]

@@ -806,6 +806,42 @@ per binding. The full CPython retry matrix kept the original public
 deadlines. The reports cover 32 retry cells in the partial inventory.
 Formal CG-17 acceptance still requires the complete source-bound matrix.
 
+#### Exact guest Queue retry
+
+The case 4 runner accepts `--guest-queue-retry Node`, `V8` or `CPython`
+with `--platform docker`. Execution names start with
+`javascript-queue-retry-` for Node or V8 and `python-queue-retry-` for
+CPython, with the SQL driver's 16 profile suffixes. Build the pinned image
+with `QUALIFICATION_SQL_REPLY_LOSS=0`. The Queue driver needs no
+qualification transport.
+
+The packaged application publishes through `Context.queue()` and consumes
+its own queue in batches of two, with one retry and a dead-letter target. A
+cohosted native deployment owns the dead-letter queue, so the voters report
+separate probe, Queue and dead-letter histories. The driver drops the reply
+to the original publish. A replay through another voter must return the
+recorded publish without sending again, and changed input under the same
+application key returns a conflict. Two voters read the exact
+`__queueSend` receipt of the source's first lane from the rebuilt input.
+They check its broker reply and result digest, and the same lane with other
+input returns `CommandConflict`. The guest acknowledges the original and
+retries a second message until it is dead-lettered; its second delivery
+shares a batch with a filler that the guest acknowledges. It then retries a
+pair with `retry_all` and acknowledges it with `ack_all`. Each batch fills
+when its second member becomes ready, so the 60-second batch timeout never
+dispatches one (`broker.rs:246-250`, `486-489`). The second message
+completes the original's batch, and one settlement readies each retried
+pair (`broker.rs:877-921`). The driver sends the filler only after the
+broker commits the first retry. The broker leases by visibility time, then
+sequence (`broker.rs:437-439`), and its clock never rewinds
+(`clock.rs:29-45`), so the filler comes second. Pinned operator reads
+of the source and dead-letter brokers must match every delivery the guest
+recorded. The dead letter must keep its message ID, payload, content type
+and source provenance. At occupancy two, a neighbor queue exhausts a second
+pair into the second dead-letter queue. The independent verifier keys these
+checks on the Queue contract that guest and native entries share. Docker
+evidence is pending.
+
 #### Packaged alarm owner loss
 
 The packaged Node, bundled V8 and CPython storage applications now arm two

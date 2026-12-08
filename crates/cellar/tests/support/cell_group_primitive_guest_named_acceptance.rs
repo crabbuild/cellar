@@ -156,7 +156,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
     }
     let probe = Probe::new(&client, &slots, token, config);
     let owners = probe.separate_owners().await?;
-    let original_groups = observe_rf3(&client, &slots, token, config).await?;
+    let original_groups = observe_rf3(&client, &slots, token, config, &["sql"]).await?;
     let mut recovered = Vec::with_capacity(ROUNDS.len());
     for (index, (round, symbol)) in ROUNDS.into_iter().zip(symbols).enumerate() {
         let sequence = index as u64 + 1;
@@ -283,7 +283,7 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
         probe.owners(true).await? == owners,
         "the observed group ownership changed before receipt readback completed"
     );
-    let groups = observe_rf3(&client, &slots, token, config).await?;
+    let groups = observe_rf3(&client, &slots, token, config, &["sql"]).await?;
     ensure!(
         groups == original_groups,
         "the observed RF3 histories or occupancy changed across the two named child cuts"

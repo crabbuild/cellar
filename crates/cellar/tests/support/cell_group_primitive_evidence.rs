@@ -483,6 +483,17 @@ pub(super) struct GuestNamedChildEvidence {
     pub target_term: u64,
 }
 
+/// The guest's original Queue send receipt, read by `observer` without a new
+/// command. Reconciliation adds the guest's delivery records beside both
+/// brokers' pinned peeks.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestQueueEvidence {
+    pub observer: String,
+    pub receipt: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum EventEvidence {
@@ -500,6 +511,9 @@ pub(super) enum EventEvidence {
     },
     GuestNamedChild {
         guest_named_child: GuestNamedChildEvidence,
+    },
+    GuestQueue {
+        guest_queue: GuestQueueEvidence,
     },
 }
 
