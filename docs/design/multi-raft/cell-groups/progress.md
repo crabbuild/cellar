@@ -34,7 +34,7 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 catalog after guest facets and volume custody
 
-Source: main `f73830937` with this checkpoint's catalog and verifier changes.
+Source: [#329](https://github.com/crabbuild/cellar/pull/329) on main `f73830937`.
 **It reviews the catalog and the verifier. No CG-17 cell has evidence.**
 
 - #326 changed two SDK roots, `index.d.ts` and `cellar.py`, only to add
