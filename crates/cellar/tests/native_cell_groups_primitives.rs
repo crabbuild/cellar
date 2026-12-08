@@ -592,11 +592,12 @@ blocked_cases! {
 /// Every formal CG-17 case in tasks.json is a named entry point of this
 /// binary, and exactly the blocked cases are ignored.
 #[test]
+#[allow(clippy::disallowed_methods)] // The Docker image omits the task list; read the checkout's.
 fn primitive_formal_cases_are_named_entry_points() -> Result<()> {
     use std::collections::BTreeSet;
-    let tasks: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../docs/design/multi-raft/cell-groups/tasks.json"
-    ))?;
+    let tasks: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        acceptance::repository().join("docs/design/multi-raft/cell-groups/tasks.json"),
+    )?)?;
     let task = tasks["tasks"]
         .as_array()
         .and_then(|tasks| tasks.iter().find(|task| task["id"] == "CG-17"))
