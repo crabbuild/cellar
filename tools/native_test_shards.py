@@ -99,8 +99,9 @@ SHARDS = (
     """,
     # Native host fixtures, actor to execution, and the remaining host tests.
     """
-    --test=allocator_startup --test=event_stream_policy --test=event_stream_tokens --test=native_actor
-    --test=native_artifacts --test=native_asset_hosts --test=native_assets_cache --test=native_blob
+    --test=allocator_startup --test=event_stream_policy --test=event_stream_tokens
+    --test=idle_object_requests --test=native_actor --test=native_artifacts --test=native_asset_hosts
+    --test=native_assets_cache --test=native_blob
     --test=native_body --test=native_bound_websocket --test=native_call_order --test=native_cell_limits
     --test=native_cells --test=native_cli --test=native_concurrency --test=native_container_egress
     --test=native_container_packages --test=native_containers --test=native_counter --test=native_cron
