@@ -115,7 +115,7 @@ async fn replace(
                 break;
             }
             Ok(_) => (),
-            Err(cellar::sdk::consensus::verification::FleetCatalogError::Unconfirmed) => {
+            Err(cellar::raft_verification::FleetCatalogError::Unconfirmed) => {
                 let cut = catalog.read(TIMEOUT).await?;
                 let pending = catalog.pending_reservations(&cut, TIMEOUT).await?;
                 ensure!(

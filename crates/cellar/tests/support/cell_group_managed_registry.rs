@@ -2,9 +2,7 @@
 
 //! Declaration registry replay and corruption oracles on the managed fixture.
 use super::*;
-use cellar::application::consensus::verification::{
-    FleetChange, FleetMutation, FleetTable, NamespaceCatalog,
-};
+use cellar::raft_verification::{FleetChange, FleetMutation, FleetTable, NamespaceCatalog};
 use object_store::{path::Path as ObjectPath, ObjectStore};
 
 async fn open_namespace(f: &Fixture, id: u8, prefix: &str) -> Result<NamespaceCatalog> {

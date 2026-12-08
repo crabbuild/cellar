@@ -2,7 +2,7 @@
 
 //! Real TLS output proofs, original deadlines and physical response ownership.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft_verification::cell_groups::{
     CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
     CellRemoteReceiptResponse,
 };
@@ -59,9 +59,7 @@ impl Remote {
         Ok(h.fixture.transports[0].install_cell_command_gateway(
             dispatcher,
             h.controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
-                options,
-            )?,
+            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?)
     }
 

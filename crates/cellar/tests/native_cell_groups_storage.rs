@@ -31,10 +31,8 @@ mod crash_fixture;
 mod recovery;
 
 use anyhow::Result;
-use cellar::application::consensus::{
-    verification::{cell_groups::*, Catalog, CatalogOptions, CommittedImage},
-    *,
-};
+use cellar::application::consensus::*;
+use cellar::raft_verification::{cell_groups::*, Catalog, CatalogOptions, CommittedImage};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     generation::{GenerationLimits, GenerationPin, GenerationStore},
@@ -383,8 +381,8 @@ fn manifest_ignores_local_image_names_and_quarantines_sync_failure() -> Result<(
     Ok(())
 }
 
-fn engine_bootstrap() -> cellar::application::consensus::verification::GroupBootstrap {
-    cellar::application::consensus::verification::GroupBootstrap {
+fn engine_bootstrap() -> cellar::raft_verification::GroupBootstrap {
+    cellar::raft_verification::GroupBootstrap {
         scope: GroupScope {
             cluster: route().history.cluster,
             namespace: route().history.namespace,
@@ -401,10 +399,10 @@ fn engine_bootstrap() -> cellar::application::consensus::verification::GroupBoot
 
 fn engine_options(
     path: &std::path::Path,
-    mode: cellar::application::consensus::verification::LogOpenMode,
+    mode: cellar::raft_verification::LogOpenMode,
     process: u8,
-) -> cellar::application::consensus::verification::ReplicaLogOptions {
-    cellar::application::consensus::verification::ReplicaLogOptions::new(
+) -> cellar::raft_verification::ReplicaLogOptions {
+    cellar::raft_verification::ReplicaLogOptions::new(
         path.to_owned(),
         NodeId::new([8; 16]).unwrap(),
         DiskLineage::new([9; 16]).unwrap(),
@@ -414,12 +412,12 @@ fn engine_options(
 }
 
 fn root_write<S: Clone>(
-    group: &cellar::application::consensus::verification::GroupLog<S>,
+    group: &cellar::raft_verification::GroupLog<S>,
     prepared: PreparedGroupManifest,
-) -> Result<cellar::application::consensus::verification::GroupWrite<S>> {
+) -> Result<cellar::raft_verification::GroupWrite<S>> {
     use raft::Storage as _;
     let index = prepared.marker().position().index.get();
-    let mut write = cellar::application::consensus::verification::GroupWrite::new(group);
+    let mut write = cellar::raft_verification::GroupWrite::new(group);
     // Storage fixture payload: application interpretation is qualified by the
     // group apply owner separately; the real engine still checks term/prefix.
     write.entries = vec![raft::prelude::Entry {
@@ -525,7 +523,7 @@ fn manifest_update_batch_failures_quarantine_owner() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_manifest_preparations_revalidate_pages_and_reuse_completed_barriers() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use std::sync::atomic::Ordering;
     let temp = tempfile::tempdir()?;
@@ -662,9 +660,7 @@ async fn warm_manifest_preparations_revalidate_pages_and_reuse_completed_barrier
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_manifest_engine_sync_publication() -> Result<()> {
-    use cellar::application::consensus::verification::{
-        DurableApply, GroupWrite, LogOpenMode, ReplicaLog,
-    };
+    use cellar::raft_verification::{DurableApply, GroupWrite, LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     let temp = tempfile::tempdir()?;
@@ -806,7 +802,7 @@ async fn group_manifest_engine_sync_publication() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_manifest_recovery_requires_every_image() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     let temp = tempfile::tempdir()?;
@@ -921,7 +917,7 @@ async fn group_manifest_recovery_requires_every_image() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incremental_manifest_preserves_images_and_rejects_forks() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     let temp = tempfile::tempdir()?;
@@ -1050,7 +1046,7 @@ async fn incremental_manifest_preserves_images_and_rejects_forks() -> Result<()>
         .await
         .is_err());
     assert_eq!(group.group_manifest()?.as_ref(), Some(next.marker()));
-    let mut retry = cellar::application::consensus::verification::GroupWrite::new(&group);
+    let mut retry = cellar::raft_verification::GroupWrite::new(&group);
     retry.group_manifest = Some(next.clone());
     log.persist(OperationId::new(4), vec![retry]).await?;
     // Explicitly retire fixture inventory after authoritative roots are pinned.
@@ -1114,7 +1110,7 @@ async fn incremental_manifest_preserves_images_and_rejects_forks() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incremental_enrollment_preserves_rotated_subtrees() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     let temp = tempfile::tempdir()?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -1233,7 +1229,7 @@ fn collect_pages(pages: &mut ManifestPageStore) -> Result<usize> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_pin_reclamation() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     let temp = tempfile::tempdir()?;
@@ -1342,7 +1338,7 @@ async fn manifest_pin_reclamation() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uncertain_manifest_publication_retains_both_roots() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     let temp = tempfile::tempdir()?;
@@ -1514,7 +1510,7 @@ fn manifest_collection_barrier_failure_keeps_quota() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_batch_retention_refusal_cancels_unwritten_reservations() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     use cellar_logic::consensus::OperationId;
     use raft::Storage as _;
@@ -1609,9 +1605,7 @@ async fn manifest_batch_retention_refusal_cancels_unwritten_reservations() -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_group_root_refuses_quarantined_page_store() -> Result<()> {
-    use cellar::application::consensus::verification::{
-        CellGroupBootstrap, LogOpenMode, ReplicaLog,
-    };
+    use cellar::raft_verification::{CellGroupBootstrap, LogOpenMode, ReplicaLog};
     use cellar::sdk::ExecutionDomain;
     let temp = tempfile::tempdir()?;
     let fs = Arc::new(DirectFileSystem);

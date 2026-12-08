@@ -2,7 +2,7 @@
 
 //! Fresh learner staging, physical install, catch-up and deleted-disk replacement.
 use super::*;
-use cellar::application::consensus::verification::JoiningMember;
+use cellar::raft_verification::JoiningMember;
 use cellar_logic::consensus::{OperationId, ReplicaIdentity};
 use cellar_ltx::internal::NodeExtentStore;
 use raft::{
@@ -733,7 +733,7 @@ async fn replace(
 /// and controllers to reacquire quorum, then prove a minority cannot commit.
 async fn reconnect(
     fixture: &RuntimeCluster,
-    mut physical: cellar::application::consensus::verification::GroupRoute<GroupHistory>,
+    mut physical: cellar::raft_verification::GroupRoute<GroupHistory>,
     log: ReplicaLog,
     permit: CellGroupBootstrapPermit,
     root: PreparedGroupManifest,

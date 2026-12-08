@@ -3,11 +3,9 @@
 //! Authorization/cancellation races against independently reopened catalog state.
 use crate::{managed_fixture::fault, route};
 use anyhow::{Context as _, Result};
-use cellar::application::consensus::{
-    verification::{
-        cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
-    },
-    *,
+use cellar::application::consensus::*;
+use cellar::raft_verification::{
+    cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
 };
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::{MemberId, NodeId};

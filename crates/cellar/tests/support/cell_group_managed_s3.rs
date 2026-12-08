@@ -3,7 +3,7 @@
 //! Refusing S3 bytes retains the exact nonserving learner, without peer fallback.
 use super::*;
 use crate::managed_fixture::seed_failures::{restart_seed_cleanup, retained_seed_debt};
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft_verification::TransportError;
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -887,7 +887,7 @@ async fn verify_first_group_replay(
                     let winner = f.domain.run(directory.cancel_fleet_group_birth(
                         &reservation, ProposalId::new([124; 16])?,
                     )).await??;
-                    ensure!(matches!(winner, cellar::application::consensus::verification::cell_groups::CellGroupBirthDisposition::Live(birth) if birth.route() == reservation.route()));
+                    ensure!(matches!(winner, cellar::raft_verification::cell_groups::CellGroupBirthDisposition::Live(birth) if birth.route() == reservation.route()));
                     Ok::<_, anyhow::Error>(())
                 }.await;
                 gate.resume.notify_one();

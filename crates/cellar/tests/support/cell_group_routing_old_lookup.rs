@@ -2,7 +2,7 @@
 
 //! A delayed real object-store lookup cannot refill a superseded public route.
 use super::*;
-use cellar::application::consensus::verification::{cell_groups::CellRoutingFailure, CatalogError};
+use cellar::raft_verification::{cell_groups::CellRoutingFailure, CatalogError};
 
 use std::sync::atomic::AtomicBool;
 

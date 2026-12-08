@@ -12,8 +12,8 @@ mod images;
 #[allow(dead_code)]
 mod log_fault;
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::*;
 use cellar::application::consensus::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft_verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::generation::{GenerationPin, GenerationStore};

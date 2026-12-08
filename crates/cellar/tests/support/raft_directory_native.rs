@@ -3,9 +3,7 @@
 //! Shared advertised endpoints and process fences across two physical groups.
 use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::{
-    cell_groups::CellGroupCheckpointError, TransportError,
-};
+use cellar::raft_verification::{cell_groups::CellGroupCheckpointError, TransportError};
 use cellar::sdk::{consensus::*, *};
 use std::{
     sync::{

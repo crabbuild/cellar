@@ -5,9 +5,9 @@
 mod configuration;
 mod effects;
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::ExecutionError;
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft_verification::ExecutionError;
 use cellar::sdk::{consensus::*, *};
 use std::{
     path::{Path, PathBuf},

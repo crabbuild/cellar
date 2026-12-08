@@ -6,7 +6,7 @@
 
 use super::*;
 use anyhow::{bail, ensure, Context};
-use cellar::application::consensus::verification::{GroupLog, LogOpenMode, ReplicaLog};
+use cellar::raft_verification::{GroupLog, LogOpenMode, ReplicaLog};
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::OperationId;
 use cellar_ltx::{
@@ -24,8 +24,8 @@ use std::{
     time::Duration,
 };
 
-fn engine_bootstrap() -> cellar::application::consensus::verification::CellGroupBootstrap {
-    cellar::application::consensus::verification::CellGroupBootstrap {
+fn engine_bootstrap() -> cellar::raft_verification::CellGroupBootstrap {
+    cellar::raft_verification::CellGroupBootstrap {
         route: route(),
         member: MemberId::new(1).unwrap(),
         voters: vec![MemberId::new(1).unwrap()],

@@ -4,7 +4,7 @@
 //! The fixture joins the complete Node before attesting isolation; it does not
 //! qualify a deployment's permanent process/launch fencing mechanism.
 use super::*;
-use cellar::application::consensus::verification::FleetTable;
+use cellar::raft_verification::FleetTable;
 
 fn intent(id: u8, revision: u64) -> FleetRequestIdentity {
     let mut identity = request(id, revision);

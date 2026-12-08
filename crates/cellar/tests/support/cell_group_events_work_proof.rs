@@ -2,6 +2,7 @@
 
 //! Observe the sealed source checkpoint, then cut its real archive publication.
 use super::*;
+use cellar::raft_verification;
 use cellar_ltx::{
     DirectFileSystem, FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo,
     HostFileLock, HostMetadata,
@@ -438,9 +439,9 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                     node.activate_event_resources().await?;
                 }
                 let fixture = &cluster.fixtures[0];
-                let catalog = verification::Catalog::new(
+                let catalog = raft_verification::Catalog::new(
                     fixture.store.clone(),
-                    verification::CatalogOptions {
+                    raft_verification::CatalogOptions {
                         prefix: "managed/".into(),
                         ..Default::default()
                     },

@@ -2,9 +2,7 @@
 
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
-use cellar::application::consensus::verification::{
-    cell_groups::TransitionJournal, FleetHistoryState,
-};
+use cellar::raft_verification::{cell_groups::TransitionJournal, FleetHistoryState};
 use std::time::Instant;
 
 #[path = "cell_group_retirement_qualification.rs"]

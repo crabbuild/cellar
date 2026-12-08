@@ -2,7 +2,7 @@
 
 //! Configured placement moves existing shared groups, retaining every cell.
 use super::*;
-use cellar::application::consensus::verification::FleetTable;
+use cellar::raft_verification::FleetTable;
 use cellar_logic::consensus::{MemberId, ProposalId};
 use managed_fixture::SeededCells;
 

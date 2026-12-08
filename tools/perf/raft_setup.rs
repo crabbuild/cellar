@@ -3,9 +3,8 @@
 //! Explicit setup runs before voter launch. Ordinary and retained startup open
 //! existing bindings only. Unknown initialization never allocates another nonce.
 use super::*;
-use cellar::sdk::consensus::verification::{
-    cell_groups::{CellGroupArchivePool, RangeDirectory},
-    Catalog,
+use cellar::raft_verification::{
+    cell_groups::CellGroupArchivePool, cell_groups::RangeDirectory, Catalog,
 };
 use object_store::ObjectStore;
 use std::{

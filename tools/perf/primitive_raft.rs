@@ -3,7 +3,7 @@
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::sdk::consensus::verification::RootPrivateOptions;
+use cellar::raft_verification::RootPrivateOptions;
 
 const WRITER_WORKSPACES: usize = 8;
 

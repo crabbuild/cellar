@@ -2,9 +2,7 @@
 
 //! Automatic discovery and rooted admission recovery feed the actual worker.
 use super::*;
-use cellar::application::consensus::verification::{
-    FleetChange, FleetHistoryState, FleetMutation, FleetTable,
-};
+use cellar::raft_verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use sha2::Digest as _;
 
 pub(super) fn policy() -> PartitionPolicy {
@@ -318,7 +316,7 @@ pub(super) async fn admit(
 pub(super) async fn verify_discovery(
     cluster: &ManagedCluster,
     coordinator: &RaftFleetControl,
-    children: &[cellar::application::consensus::verification::cell_groups::GroupRoute],
+    children: &[cellar::raft_verification::cell_groups::GroupRoute],
 ) -> Result<()> {
     Box::pin(settle_cursor(cluster))
         .await

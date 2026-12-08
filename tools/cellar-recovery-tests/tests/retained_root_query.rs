@@ -9,10 +9,8 @@
 mod query_io;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
-    application::consensus::{verification::*, ImageCommitment},
-    sdk::ExecutionDomain,
-};
+use cellar::raft_verification::*;
+use cellar::{application::consensus::ImageCommitment, sdk::ExecutionDomain};
 use cellar_logic::consensus::*;
 use cellar_ltx::{
     generation::ReadServices,

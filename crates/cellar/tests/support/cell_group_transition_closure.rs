@@ -2,7 +2,7 @@
 
 //! Lose every local inventory immediately after publication, before activation.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft_verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchivePool, CellGroupArchiveTailLimits,
 };
 use std::{

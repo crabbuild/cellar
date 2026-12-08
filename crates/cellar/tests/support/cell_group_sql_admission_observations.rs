@@ -112,7 +112,7 @@ pub(super) async fn node_and_callback(rooted: bool) -> Result<()> {
 }
 
 pub(super) async fn private_workspace() -> Result<()> {
-    use cellar::sdk::consensus::verification::RootPrivateOptions;
+    use cellar::raft_verification::RootPrivateOptions;
     use cellar_ltx::internal::StoreError;
     let (fixture, route, a, _) = enrolled_sql_cells(true).await?;
     let log = fixture.cluster.voters[0].log.clone();

@@ -2,7 +2,7 @@
 
 //! Rooted refunds follow actual source destruction and fund a second transition.
 use super::*;
-use cellar::application::consensus::verification::{cell_groups::GroupRoute, FleetTable};
+use cellar::raft_verification::{cell_groups::GroupRoute, FleetTable};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -320,16 +320,16 @@ pub(super) async fn resume_final_participant(
     ensure!(
         matches!(
             blocked,
-            Err(cellar::application::consensus::verification::FleetCatalogError::Unconfirmed)
+            Err(cellar::raft_verification::FleetCatalogError::Unconfirmed)
         ),
         "pending cleanup must retain transition ownership"
     );
-    let forged = cellar::application::consensus::verification::FleetMutation {
+    let forged = cellar::raft_verification::FleetMutation {
         id: [210; 16],
         operation: [231; 16],
         principal: "automatic-test".into(),
         expected_revision: snapshot.revision(),
-        changes: vec![cellar::application::consensus::verification::FleetChange {
+        changes: vec![cellar::raft_verification::FleetChange {
             table: FleetTable::Operations,
             key: format!("source-cleanup/{operation}"),
             value: Some(vec![1]),
@@ -337,7 +337,7 @@ pub(super) async fn resume_final_participant(
     };
     ensure!(matches!(
         catalog.commit(&snapshot, &forged, TIMEOUT).await,
-        Err(cellar::application::consensus::verification::FleetCatalogError::Invalid(_))
+        Err(cellar::raft_verification::FleetCatalogError::Invalid(_))
     ));
     ensure!(catalog.read(TIMEOUT).await?.revision() == snapshot.revision());
     ensure!(

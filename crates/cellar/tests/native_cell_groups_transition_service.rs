@@ -30,9 +30,7 @@ mod reclamation;
 mod settlement;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::{
-    cell_routing_key, GroupHistory, TransitionPhase,
-};
+use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, fleet_operations::*, *};
 use managed_fixture::{leader, movement, seed_cells, ArchiveSetup, ManagedCluster, TIMEOUT};
 use std::{
@@ -375,7 +373,7 @@ async fn split_request(
     cluster: &ManagedCluster,
     coordinator: &RaftFleetControl,
     destinations: [usize; 2],
-    pivot: cellar::application::consensus::verification::cell_groups::CellKey,
+    pivot: cellar::raft_verification::cell_groups::CellKey,
 ) -> Result<RaftFleetTransitionAdmissionRequest> {
     let namespace = hex::encode(cluster.history.namespace.bytes());
     let basis = coordinator.transition_basis(&namespace, TIMEOUT).await?;

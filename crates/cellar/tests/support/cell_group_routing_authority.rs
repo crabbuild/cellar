@@ -2,7 +2,7 @@
 
 //! Cached advice cannot replace a current namespace command-origin grant.
 use super::*;
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft_verification::TransportError;
 
 #[derive(Clone, Copy, Debug)]
 enum Caller {

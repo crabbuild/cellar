@@ -29,9 +29,7 @@ mod fanout;
 mod segment_credit;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::{
-    cell_groups::TransitionPhase, FleetHistoryState,
-};
+use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::{consensus::*, fleet_operations::*};
 use managed_fixture::{
     leader, movement, request, seed_cells, ManagedCluster, SeededCells, TIMEOUT,
@@ -59,7 +57,7 @@ async fn raft_segment_settlement_replays_after_root_cas_uncertainty() -> Result<
         ))
         .await?;
         let result = Box::pin(async {
-            use cellar::application::consensus::verification::{
+            use cellar::raft_verification::{
                 FleetCatalogError, FleetChange, FleetMutation, FleetTable,
             };
 
@@ -772,7 +770,7 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
                     if matches!(
                         error.cause.as_ref(),
                         CellDispatchError::Execution(
-                            cellar::application::consensus::verification::ExecutionError::Busy
+                            cellar::raft_verification::ExecutionError::Busy
                         )
                     ) =>
                 {

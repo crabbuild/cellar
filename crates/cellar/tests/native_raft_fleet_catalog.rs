@@ -4,8 +4,8 @@
 pub mod fault;
 
 use anyhow::{ensure, Result};
-use cellar::application::consensus::verification::*;
 use cellar::bucket::{Bucket, StorageBackend};
+use cellar::raft_verification::*;
 use cellar::sdk::consensus::FleetReplicaSeparation;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::{ClusterId, IncarnationId};

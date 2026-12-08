@@ -22,7 +22,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::application::consensus::verification::cell_groups::CellImageCommitment;
+use cellar::raft_verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -674,7 +674,7 @@ async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderM
             "case30/clock/native",
             "case30/clock/axum",
         ];
-        let witness = cellar::application::consensus::verification::cell_groups::kv_expiry_witness(
+        let witness = cellar::raft_verification::cell_groups::kv_expiry_witness(
             &service,
             Namespace::Kv.group()?,
             &scope,

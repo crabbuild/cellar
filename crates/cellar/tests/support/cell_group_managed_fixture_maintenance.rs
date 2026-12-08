@@ -3,7 +3,7 @@
 //! Rooted stop, return and resume after a whole-group repair.
 
 use super::{movement::*, *};
-use cellar::application::consensus::verification::{
+use cellar::raft_verification::{
     FleetRestartGateRequest, FleetRestartHistoryProgress, FleetRestartOfflineRequest,
     FleetRestartReadyRequest, FleetRestartRequest, FleetRestartResumeCompleteRequest,
     FleetRestartResumePhase, FleetRestartResumeProgress, FleetRestartResumeRequest,

@@ -2,7 +2,7 @@
 
 //! Configured RF3 placement drives actual SQL, archives, split and merge.
 use super::*;
-use cellar::application::consensus::verification::{FleetCatalog, FleetTable};
+use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;
 
 fn configuration(reserve: u32) -> RaftFleetAutomaticPartitionOptions {
@@ -778,8 +778,8 @@ async fn replay_acknowledged(
     history: GroupHistory,
     latest: &CommandReceipt,
 ) -> Result<()> {
-    use cellar::application::consensus::verification::TransportError;
     use cellar::application::consensus::{CellDispatchError, CellReceiptRequest};
+    use cellar::raft_verification::TransportError;
     let started = std::time::Instant::now();
     let remaining = || {
         TIMEOUT

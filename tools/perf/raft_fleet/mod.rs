@@ -3,7 +3,7 @@
 //! Opt-in managed lab deployment. The ordinary performance fixture stays static.
 use super::*;
 use cellar::docker::{ContainerId, Docker};
-use cellar::sdk::consensus::verification::{
+use cellar::raft_verification::{
     cell_groups::RangeDirectory, Catalog, FleetCatalog, NamespaceCatalog,
 };
 use serde::Deserialize;

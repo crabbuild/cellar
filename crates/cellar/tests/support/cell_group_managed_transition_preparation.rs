@@ -2,13 +2,13 @@
 
 //! Rebuild a durable pre-copy from the same real managed archive hold.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft_verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
     CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth, CellGroupCheckpointPool,
     CellGroupRecoveryLimits, CellGroupRecoveryPool, CellGroupTransitionPreparationInputs,
     CellGroupTransitionSource, DirectoryMutation, GroupRoute, TransitionJournal,
 };
-use cellar::application::consensus::verification::FleetHistoryState;
+use cellar::raft_verification::FleetHistoryState;
 use cellar::sdk::fleet_operations::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,

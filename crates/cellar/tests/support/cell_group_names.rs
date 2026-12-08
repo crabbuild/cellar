@@ -479,7 +479,7 @@ pub async fn run(
                     CellDispatchError::Runtime(
                         RuntimeError::DeadlineExceeded | RuntimeError::NotReady
                     ) | CellDispatchError::Transport(
-                        cellar::sdk::consensus::verification::TransportError::Timeout
+                        cellar::raft_verification::TransportError::Timeout
                     )
                 ),
                 "automatic minority discovery lost its availability failure: {refused:#}"

@@ -2,8 +2,8 @@
 
 //! Root and attach both directories for authenticated inspection tests.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
 use cellar::bucket::Bucket;
+use cellar::raft_verification::cell_groups::RangeDirectory;
 
 pub(super) struct Managed {
     _root: tempfile::TempDir,

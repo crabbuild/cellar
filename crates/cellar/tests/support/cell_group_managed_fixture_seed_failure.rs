@@ -3,7 +3,7 @@
 //! S3 seed failure, successor and physical archive-debt oracles.
 
 use super::{movement::*, *};
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft_verification::TransportError;
 
 pub async fn refuse_then_failover(
     cluster: &ManagedCluster,

@@ -3,7 +3,7 @@
 //! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
-use cellar::sdk::consensus::verification::TransportError;
+use cellar::raft_verification::TransportError;
 use cellar::sdk::consensus::MAX_ISSUER_CLOCK_LEAD_MS;
 use std::{sync::atomic::AtomicI64, time::Instant};
 

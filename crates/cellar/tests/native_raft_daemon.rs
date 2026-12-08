@@ -250,7 +250,7 @@ fn child(root: PathBuf, mode: String) -> Result<()> {
                 let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
                 let opened = domain
                     .run(async {
-                        let log = cellar::sdk::consensus::verification::ReplicaLog::open(
+                        let log = cellar::raft_verification::ReplicaLog::open(
                             ReplicaLogOptions::new(
                                 verify_directory,
                                 NodeId::new([3; 16])?,

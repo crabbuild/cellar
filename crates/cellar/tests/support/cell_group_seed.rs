@@ -2,7 +2,7 @@
 
 //! Live-quorum seed source boundaries; no fresh destination is admitted here.
 use super::*;
-use cellar::application::consensus::verification::JoiningMember;
+use cellar::raft_verification::JoiningMember;
 use cellar_logic::consensus::ReplicaIdentity;
 use raft::prelude::{ConfChangeTransition, ConfChangeType};
 

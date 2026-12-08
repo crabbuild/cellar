@@ -4,9 +4,7 @@
 
 use super::*;
 use anyhow::{bail, Context};
-use cellar::application::consensus::verification::{
-    CellGroupBootstrap, GroupWrite, LogOpenMode, ReplicaLog,
-};
+use cellar::raft_verification::{CellGroupBootstrap, GroupWrite, LogOpenMode, ReplicaLog};
 use cellar_logic::consensus::OperationId;
 use cellar_ltx::FileSystem;
 use raft::{GetEntriesContext, Storage};

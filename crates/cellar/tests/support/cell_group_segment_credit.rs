@@ -2,7 +2,7 @@
 
 //! Independent disk and Fleet observations after real checkpoint reclamation.
 use super::*;
-use cellar::application::consensus::verification::{FleetTable, RaftSegmentId};
+use cellar::raft_verification::{FleetTable, RaftSegmentId};
 use cellar::sdk::RaftClass;
 use raft_engine::FileNameExt as _;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -324,7 +324,7 @@ async fn wait_for_command_exit(host: &RaftCells) -> Result<()> {
 
 async fn floor_at(
     catalog: &FleetCatalog,
-    cut: &cellar::application::consensus::verification::FleetSnapshot,
+    cut: &cellar::raft_verification::FleetSnapshot,
     node: NodeId,
 ) -> Result<(u64, u64)> {
     let key = format!("segment-floor/{}", hex::encode(node.bytes()));

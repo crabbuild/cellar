@@ -676,7 +676,7 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         ambiguous,
         cause: Box::new(cause),
     };
-    use cellar::sdk::consensus::verification::ExecutionError;
+    use cellar::raft_verification::ExecutionError;
     use cellar_logic::consensus::CommandFailure;
     // Unknown or capacity-refused creations reissue the same deterministic request.
     assert!(retry_creation(&error(

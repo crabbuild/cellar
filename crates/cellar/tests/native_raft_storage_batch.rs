@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use cellar::sdk::consensus::verification::*;
+use cellar::raft_verification::*;
 use cellar::sdk::ExecutionDomain;
 use std::sync::Arc;
 use std::time::Duration;

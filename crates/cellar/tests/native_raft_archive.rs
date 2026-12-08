@@ -26,8 +26,8 @@ mod replay_memo;
 mod snapshot_upload;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::*;
 use cellar::application::consensus::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft_verification::*;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;

@@ -5,7 +5,7 @@
 //! selection; the shared managed recovery stages then fence, restore, settle
 //! and retire it.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellGroupArchiveIntent;
+use cellar::raft_verification::cell_groups::CellGroupArchiveIntent;
 use cellar::sdk::fleet_operations::{
     FleetTransitionRecoveryIntent, RaftFleetFailure, RaftFleetStableRecoveryBasis,
     RaftFleetStableRecoveryRequest, RaftFleetTransitionGroup as Group,

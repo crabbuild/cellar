@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::raft_verification;
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -38,9 +39,9 @@ async fn configure_parent_archive_cut(
     store: &catalog_fault::Store,
 ) -> Result<()> {
     let fixture = &cluster.fixtures[0];
-    let catalog = verification::Catalog::new(
+    let catalog = raft_verification::Catalog::new(
         fixture.store.clone(),
-        verification::CatalogOptions {
+        raft_verification::CatalogOptions {
             prefix: "managed/".into(),
             ..Default::default()
         },

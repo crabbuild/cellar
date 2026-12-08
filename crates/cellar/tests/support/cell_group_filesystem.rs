@@ -345,7 +345,7 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
             .await
         {
             Ok(progress) => progress,
-            Err(cellar::sdk::consensus::verification::FleetCatalogError::Unconfirmed) => {
+            Err(cellar::raft_verification::FleetCatalogError::Unconfirmed) => {
                 let current = catalog.read(TIMEOUT).await?;
                 let pending = catalog.pending_reservations(&current, TIMEOUT).await?;
                 ensure!(

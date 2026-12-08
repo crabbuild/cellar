@@ -8,15 +8,13 @@ use crate::{
     guest_sql_reply_loss::{Cells, Probe},
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_verification::cell_groups::{
+    cell_image_history_digest, CellManifestLeaf, GroupManifest,
+};
 use cellar::{
-    application::consensus::verification::cell_groups::{
-        cell_image_history_digest, CellManifestLeaf, GroupManifest,
-    },
-    sdk::{
-        consensus::{CellReceiptRequest, Durability, RaftCells},
-        ExecutionDomain,
-    },
-    sql_reply_loss_probe::{verify_archive_receipt, ArchiveWitness},
+    sdk::consensus::CellReceiptRequest, sdk::consensus::Durability, sdk::consensus::RaftCells,
+    sdk::ExecutionDomain, sql_reply_loss_probe::verify_archive_receipt,
+    sql_reply_loss_probe::ArchiveWitness,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};

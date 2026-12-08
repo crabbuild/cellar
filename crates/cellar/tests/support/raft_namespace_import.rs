@@ -2,7 +2,7 @@
 //! Declared host labels are fixture inputs, not physical-isolation qualification.
 use super::*;
 use anyhow::Context as _;
-use cellar::application::consensus::verification::{
+use cellar::raft_verification::{
     BirthDisposition, CatalogError, FleetImportPhase, FleetNamespaceImport, FleetSnapshot,
     NamespaceCatalog,
 };
@@ -321,7 +321,7 @@ async fn namespace_import_pending_stop_resume() -> Result<()> {
     let history = f.f.catalog.history(&root, &pending.scope, TIMEOUT).await?;
     ensure!(matches!(
         history.state(),
-        cellar::application::consensus::verification::FleetHistoryState::Cancelled { .. }
+        cellar::raft_verification::FleetHistoryState::Cancelled { .. }
     ));
     ensure!(matches!(
         f.f.catalog

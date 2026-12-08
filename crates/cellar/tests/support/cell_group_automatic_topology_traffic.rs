@@ -2,7 +2,7 @@
 
 //! Bounded foreground requests run while the owning fault drive joins restarts.
 use super::*;
-use cellar::application::consensus::verification::{ExecutionError, RuntimeError, TransportError};
+use cellar::raft_verification::{ExecutionError, RuntimeError, TransportError};
 use cellar_logic::consensus::CommandFailure;
 
 #[derive(Default)]

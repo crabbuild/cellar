@@ -2,9 +2,8 @@
 
 //! Explicit development provisioning, separate from retained member startup.
 use super::*;
-use cellar::application::consensus::verification::{
-    cell_groups::{CellGroupArchivePool, RangeDirectory},
-    Catalog,
+use cellar::raft_verification::{
+    cell_groups::CellGroupArchivePool, cell_groups::RangeDirectory, Catalog,
 };
 use std::io::Write as _;
 

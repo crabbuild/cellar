@@ -13,12 +13,9 @@ pub mod storage_fault;
 pub mod managed_fixture;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::{
-    verification::{
-        cell_groups::{CellRoutingError, CellRoutingFailure},
-        TransportError,
-    },
-    FleetBootBinding,
+use cellar::application::consensus::FleetBootBinding;
+use cellar::raft_verification::{
+    cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,
 };
 use cellar::sdk::{
     consensus::*,

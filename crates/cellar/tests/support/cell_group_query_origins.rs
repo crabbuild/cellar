@@ -3,8 +3,8 @@
 //! A fourth TLS process identity routes reads without any local group or voter.
 use super::remote_queries::{dispatcher, gateways, invocation, keys, wait_for};
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellQueryRouting;
 use cellar::peer_auth::PeerAuth;
+use cellar::raft_verification::cell_groups::CellQueryRouting;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

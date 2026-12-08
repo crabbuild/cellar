@@ -2,10 +2,8 @@
 
 //! Cold RF3 startup on the daemon's public SDK boundary with fixture capacity.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
-    CellGroupArchiveTailLimits, RangeDirectory,
-};
 use cellar::bucket::{Bucket, StaticCredentials};
+use cellar::raft_verification::cell_groups::{CellGroupArchiveTailLimits, RangeDirectory};
 use cellar::sdk::fleet_operations::*;
 use std::io::Write;
 #[path = "raft_first_group_operator_cli.rs"]

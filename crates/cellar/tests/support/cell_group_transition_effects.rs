@@ -427,11 +427,10 @@ pub(super) async fn command_with_pending_effects(
 fn retryable_probe(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Execution(
-            cellar::application::consensus::verification::ExecutionError::Busy
-        ) | CellDispatchError::Runtime(
-            RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded
-        )
+        CellDispatchError::Execution(cellar::raft_verification::ExecutionError::Busy)
+            | CellDispatchError::Runtime(
+                RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded
+            )
     ) || matches!(
         error.refusal(),
         Some(

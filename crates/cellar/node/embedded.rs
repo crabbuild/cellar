@@ -788,7 +788,7 @@ impl Node {
         &self,
         config: super::NodeRaftConfig,
         listeners: super::NodeRaftListeners,
-        tls: crate::application::consensus::verification::RaftTls,
+        tls: crate::raft_verification::RaftTls,
     ) -> anyhow::Result<super::NodeRaftService> {
         super::raft_startup::Startup {
             domain: self

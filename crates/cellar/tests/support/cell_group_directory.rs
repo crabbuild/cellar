@@ -5,7 +5,7 @@
 
 use super::*;
 use anyhow::{Context, Result};
-use cellar::application::consensus::verification::{
+use cellar::raft_verification::{
     Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
 };
 use cellar::sdk::ExecutionDomain;
@@ -1027,8 +1027,8 @@ pub async fn birth_reservations() -> Result<()> {
 fn member_options(
     path: &std::path::Path,
     node: u8,
-) -> cellar::application::consensus::verification::ReplicaLogOptions {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLogOptions};
+) -> cellar::raft_verification::ReplicaLogOptions {
+    use cellar::raft_verification::{LogOpenMode, ReplicaLogOptions};
     use cellar_logic::consensus::{DiskLineage, ProcessGeneration};
     ReplicaLogOptions::new(
         path.to_owned(),
@@ -1050,7 +1050,7 @@ async fn selected_birth(f: &Fixture) -> Result<CellGroupBirth> {
 }
 
 pub async fn member_bootstrap() -> Result<()> {
-    use cellar::application::consensus::verification::{LogOpenMode, ReplicaLog};
+    use cellar::raft_verification::{LogOpenMode, ReplicaLog};
     use cellar_logic::consensus::ProcessGeneration;
     let f = Fixture::new(DirectoryLimits::default()).await?;
     let birth = selected_birth(&f).await?;
@@ -1172,7 +1172,7 @@ pub async fn member_bootstrap() -> Result<()> {
 }
 
 pub async fn member_fencing() -> Result<()> {
-    use cellar::application::consensus::verification::ReplicaLog;
+    use cellar::raft_verification::ReplicaLog;
     let f = Fixture::new(DirectoryLimits::default()).await?;
     let birth = selected_birth(&f).await?;
     let temp = tempfile::tempdir()?;

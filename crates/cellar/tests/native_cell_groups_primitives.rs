@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::sdk::consensus::verification::ExecutionError;
+use cellar::raft_verification::ExecutionError;
 use cellar::sdk::{
     consensus::*, Application, Cell, Context, HandlerFuture, Invocation, Output, RaftClass,
     Registry, Storage,

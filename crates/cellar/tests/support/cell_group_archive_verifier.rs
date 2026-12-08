@@ -2,7 +2,7 @@
 
 //! Private replay inventory: serving image pins cannot satisfy terminal proof.
 use anyhow::Result;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft_verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchivePool, CellGroupArchiveTailLimits,
     CellGroupArchiveTailPool, CellGroupCheckpointLimits, CellGroupCheckpointPool,
 };

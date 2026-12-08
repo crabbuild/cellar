@@ -2,7 +2,7 @@
 
 //! Bounded control work over actual groups created by the standard planner.
 use super::*;
-use cellar::application::consensus::verification::{FleetCatalog, FleetTable};
+use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::{CellId, GroupHistory, GroupRoute};
 use std::sync::Arc;
 

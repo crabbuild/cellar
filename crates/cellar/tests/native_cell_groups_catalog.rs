@@ -4,9 +4,9 @@
 //! catalog root publication; those have separate native integration gates.
 
 use cellar::application::consensus::{
-    verification::cell_groups::*, ClusterId, GroupId, ImageCommitment, IncarnationId, LtxImage,
-    NamespaceId, ProposalId,
+    ClusterId, GroupId, ImageCommitment, IncarnationId, LtxImage, NamespaceId, ProposalId,
 };
+use cellar::raft_verification::cell_groups::*;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 

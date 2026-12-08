@@ -2,7 +2,7 @@
 
 //! A real voter replacement repairs membership without discarding cell placement.
 use super::*;
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft_verification::TransportError;
 
 fn evidence(rooted: bool, caller: Caller, event: &str, mut value: serde_json::Value) {
     value["schema"] = 1.into();

@@ -3,13 +3,13 @@
 //! Cell-group protocol boundary tests. These do not qualify a running group.
 
 use anyhow::Result;
-use cellar::application::consensus::verification::cell_groups::*;
-use cellar::application::consensus::verification::{Catalog, CatalogOptions};
 use cellar::application::consensus::{
     ClusterId, GroupId, IncarnationId, LogIndex, LogPosition, ProposalId, Term, VersionError,
     VersionKeys, VersionSigningKey, VersionToken, MAX_ISSUER_CLOCK_LEAD_MS,
 };
 use cellar::application::consensus::{NamespaceConfig, NamespaceId, NamespaceMode};
+use cellar::raft_verification::cell_groups::*;
+use cellar::raft_verification::{Catalog, CatalogOptions};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,

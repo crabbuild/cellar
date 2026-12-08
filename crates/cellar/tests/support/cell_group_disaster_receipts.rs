@@ -524,7 +524,7 @@ impl Serving {
         for (node, voter) in quorum.voters.iter().enumerate() {
             transports.push(runtime_fixture::tcp::start(&voter.runtime, node).await?);
         }
-        let route = cellar::application::consensus::verification::GroupRoute {
+        let route = cellar::raft_verification::GroupRoute {
             scope: quorum.route.history,
             schema_digest: quorum.route.schema_digest,
             revision: 1,

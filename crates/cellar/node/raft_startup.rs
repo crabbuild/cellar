@@ -138,7 +138,7 @@ impl Startup<'_> {
         &self,
         config: super::NodeRaftConfig,
         listeners: super::NodeRaftListeners,
-        tls: crate::application::consensus::verification::RaftTls,
+        tls: crate::raft_verification::RaftTls,
         performance: Option<Arc<crate::raft::performance::Registry>>,
         settle_periodic_purges: bool,
     ) -> anyhow::Result<super::NodeRaftService> {

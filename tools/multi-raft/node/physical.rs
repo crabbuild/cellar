@@ -45,7 +45,7 @@ impl Physical {
 
     pub fn archive(
         self,
-        route: cellar::application::consensus::verification::cell_groups::GroupRoute,
+        route: cellar::raft_verification::cell_groups::GroupRoute,
     ) -> Result<CellGroupArchiveStore> {
         Ok(CellGroupArchiveStore::new(
             route,
@@ -59,7 +59,7 @@ impl Physical {
 
     pub fn recover(
         self,
-        group: cellar::application::consensus::verification::GroupLog<GroupHistory>,
+        group: cellar::raft_verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         Ok(CellGroupApplier::recover(
             group,
@@ -73,7 +73,7 @@ impl Physical {
 
     pub fn initial(
         mut self,
-        group: cellar::application::consensus::verification::GroupLog<GroupHistory>,
+        group: cellar::raft_verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         let marker = group.group_manifest()?.context("initial manifest")?;
         let tree = ManifestTree::new(marker.route().clone(), Default::default())?;

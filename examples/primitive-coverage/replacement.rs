@@ -9,10 +9,8 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use cellar::{
-    application::consensus::verification::cell_groups::RangeDirectory,
-    sdk::{consensus::*, ExecutionDomain},
-};
+use cellar::raft_verification::cell_groups::RangeDirectory;
+use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;

@@ -2,7 +2,7 @@
 
 //! Physical reclamation must preserve other groups and an uncommitted suffix.
 use super::*;
-use cellar::application::consensus::verification::{RaftSegmentId, RaftSegmentQueue};
+use cellar::raft_verification::{RaftSegmentId, RaftSegmentQueue};
 use raft_engine::FileNameExt as _;
 use std::collections::BTreeMap;
 

@@ -8,7 +8,7 @@ mod fault;
 mod fixture;
 
 use anyhow::{bail, ensure, Result};
-use cellar::application::consensus::verification::*;
+use cellar::raft_verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::{LogIndex, LogPosition, OperationId, Term};
 use cellar_ltx::DirectFileSystem;

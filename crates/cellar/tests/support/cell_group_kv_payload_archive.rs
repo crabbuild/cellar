@@ -3,7 +3,7 @@
 //! Independently replay an older public KV value after the live key changes.
 
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft_verification::cell_groups::{
     CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
     CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress, CellGroupPayloadError,
     CellGroupPayloadPool, CellGroupPayloadReference, CellImagePin, RangeDirectory,

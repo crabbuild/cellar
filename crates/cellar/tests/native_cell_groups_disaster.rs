@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::*;
+use cellar::raft_verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{

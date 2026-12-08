@@ -6,11 +6,9 @@
 mod manifest_pages;
 
 use anyhow::{Context, Result};
-use cellar::application::consensus::verification::cell_groups::GroupRoute;
-use cellar::application::consensus::{
-    verification::{cell_groups::*, *},
-    *,
-};
+use cellar::application::consensus::*;
+use cellar::raft_verification::cell_groups::GroupRoute;
+use cellar::raft_verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     apply::{ImageState, ImageUpdate, LtxSegment},

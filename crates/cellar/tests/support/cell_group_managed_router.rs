@@ -150,7 +150,7 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 if matches!(
                     old.as_ref().err().map(Arc::as_ref),
                     Some(CellDispatchError::Transport(
-                        cellar::application::consensus::verification::TransportError::Identity
+                        cellar::raft_verification::TransportError::Identity
                     ))
                 ) {
                     let result = query(

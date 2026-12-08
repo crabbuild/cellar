@@ -3,7 +3,7 @@
 //! The Node-owned failure service drives shared-group repair and terminal S3
 //! verification. Platform/occupancy assertions are fixtures, not Docker fences.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft_verification::cell_groups::RangeDirectory;
 use std::{
     future::Future,
     pin::Pin,

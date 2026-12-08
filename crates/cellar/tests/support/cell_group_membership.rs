@@ -2,7 +2,7 @@
 
 //! Whole-group configuration changes over actual TCP Raft and production apply.
 use super::*;
-use cellar::application::consensus::verification::JoiningMember;
+use cellar::raft_verification::JoiningMember;
 use cellar_logic::consensus::OperationId;
 use raft::{
     prelude::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2},

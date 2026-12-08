@@ -10,10 +10,8 @@ pub mod public_node;
 mod read_gate;
 
 use anyhow::{Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::{
-    CellRoutingError, CellRoutingFailure,
-};
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft_verification::cell_groups::{CellRoutingError, CellRoutingFailure};
+use cellar::raft_verification::TransportError;
 use cellar::sdk::{consensus::*, Application, Output, Registry};
 use std::{
     sync::{

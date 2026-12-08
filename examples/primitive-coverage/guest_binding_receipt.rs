@@ -3,11 +3,9 @@
 //! Exact receipt identities and lookups for the package's sequential named calls.
 use crate::configuration::{cluster, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_verification::cell_groups::cell_image_history_digest;
 use cellar::{
-    application::{
-        consensus::verification::cell_groups::cell_image_history_digest, decode_rpc_result,
-        encode_rpc,
-    },
+    application::{decode_rpc_result, encode_rpc},
     engine_api::RpcData,
     sdk::consensus::{
         CellDispatchError, CellHistory, CellId, CellReceiptRequest, CellReceiptResponse, ClientId,

@@ -80,8 +80,8 @@ impl Config {
             self.extent_bytes >= group_charge && self.replay_extent_bytes >= group_charge,
             "extent inventories cannot cover image work"
         );
-        let workspace = cellar::sdk::consensus::verification::RootPrivateOptions::workspace_bounds(
-            cellar::sdk::consensus::verification::ExecutionLimits {
+        let workspace = cellar::raft_verification::RootPrivateOptions::workspace_bounds(
+            cellar::raft_verification::ExecutionLimits {
                 max_image_bytes: self.image_bytes,
                 ..Default::default()
             },

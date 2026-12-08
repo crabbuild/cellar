@@ -12,10 +12,8 @@
 use super::{operation, payload, process_state, read, result, RefuseHistory};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::{
-    application::consensus::verification::cell_groups::cell_image_history_digest,
-    sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture},
-};
+use cellar::raft_verification::cell_groups::cell_image_history_digest;
+use cellar::sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture};
 use cellar_container::{
     controller::{
         docker::{

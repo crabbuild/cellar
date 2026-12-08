@@ -3,8 +3,8 @@
 //! Controller-owned attempts keep one invocation while expired physical SQL joins.
 use super::remote_queries::{dispatcher, gateways, keys, wait_for};
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellQueryRouting;
 use cellar::application::consensus::VersionError;
+use cellar::raft_verification::cell_groups::CellQueryRouting;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,

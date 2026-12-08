@@ -17,10 +17,8 @@ mod recovery;
 mod service;
 
 use anyhow::{ensure, Context, Result};
-use cellar::application::consensus::{
-    verification::{cell_groups::*, *},
-    *,
-};
+use cellar::application::consensus::*;
+use cellar::raft_verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     generation::{GenerationStore, ReadServices},

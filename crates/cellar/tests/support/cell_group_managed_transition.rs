@@ -2,9 +2,9 @@
 
 //! The fleet slot owns the exact pre-seal directory operation.
 use super::*;
-use cellar::application::consensus::verification::{
-    cell_groups::{cell_routing_key, TransitionPhase},
-    FleetChange, FleetMutation, FleetTable,
+use cellar::raft_verification::{
+    cell_groups::cell_routing_key, cell_groups::TransitionPhase, FleetChange, FleetMutation,
+    FleetTable,
 };
 
 use cellar::sdk::fleet_operations::{

@@ -2,8 +2,8 @@
 
 //! Actual follower persistence, origin metadata refusal and retained SQL callbacks.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellDispatchError;
 use cellar::application::consensus::VersionError;
+use cellar::raft_verification::cell_groups::CellDispatchError;
 
 struct MetadataPause(Arc<fault::Store>);
 

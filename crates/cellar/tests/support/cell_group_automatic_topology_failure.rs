@@ -2,7 +2,7 @@
 
 //! An automatically admitted movement keeps its debt through fenced recovery.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft_verification::cell_groups::RangeDirectory;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,

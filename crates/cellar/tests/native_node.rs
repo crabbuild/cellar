@@ -1140,7 +1140,7 @@ async fn start(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_node_joins_raft_service_with_retained_handles() -> Result<()> {
-    use cellar::application::consensus::verification::*;
+    use cellar::raft_verification::*;
     use cellar_logic::consensus::{DiskLineage, NodeId, ProcessGeneration};
     let directory = tempfile::tempdir()?;
     let core = Executor::new("raft-embedded-core")?;

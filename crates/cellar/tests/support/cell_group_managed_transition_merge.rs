@@ -2,15 +2,15 @@
 
 //! Merge the live children of a closed split and retire both sources.
 use super::*;
-use cellar::application::consensus::verification::{
-    cell_groups::{
-        CellGroupArchiveHold, CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth,
-        CellGroupCheckpointPool, CellGroupTransitionSource, CellImagePin, CellRoutingError,
-        CellRoutingFailure, GroupRoute,
-    },
-    FleetChange, FleetHistoryState, FleetMutation, FleetSnapshot, FleetTable,
-};
 use cellar::application::consensus::{DisasterFenceAuthority, FleetNodeSpec};
+use cellar::raft_verification::{
+    cell_groups::CellGroupArchiveHold, cell_groups::CellGroupArchiveTailLimits,
+    cell_groups::CellGroupArchiveTailPool, cell_groups::CellGroupBirth,
+    cell_groups::CellGroupCheckpointPool, cell_groups::CellGroupTransitionSource,
+    cell_groups::CellImagePin, cell_groups::CellRoutingError, cell_groups::CellRoutingFailure,
+    cell_groups::GroupRoute, FleetChange, FleetHistoryState, FleetMutation, FleetSnapshot,
+    FleetTable,
+};
 
 #[path = "cell_group_transition_archive_fault.rs"]
 mod archive_fault;

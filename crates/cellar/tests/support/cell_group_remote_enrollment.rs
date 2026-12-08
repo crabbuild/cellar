@@ -69,7 +69,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;
@@ -115,7 +115,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let follower_gateway = fixture.transports[1].install_cell_command_gateway(
             dispatch.clone(),
             controllers[1].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&cell, 1).await?,
             )?,
         )?;
@@ -276,8 +276,11 @@ pub(crate) async fn remote_enrollment_writer_contention() -> Result<()> {
             let dispatch = dispatcher(&fixture, class, keys(190)?)?;
             let cell = history(&route, "contended-enrollment")?;
             let gateway = fixture.transports[0].install_cell_command_gateway(
-                dispatch.clone(), controllers[0].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(fixture.cell_options(&cell).await?)?,
+                dispatch.clone(),
+                controllers[0].clone(),
+                cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+                    fixture.cell_options(&cell).await?,
+                )?,
             )?;
             let router = Router::start(&fixture).await?;
             router
@@ -441,7 +444,7 @@ pub(crate) async fn remote_enrollment_lifecycle(mode: u8) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;

@@ -3,7 +3,7 @@
 //! Configured repair uses declared domains and real RF3/S3 owners. The joined
 //! fixture fence is not an independent-host or Docker launch-revocation proof.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft_verification::cell_groups::RangeDirectory;
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -473,7 +473,7 @@ async fn exercise(
                     if matches!(
                         error.cause.as_ref(),
                         CellDispatchError::Execution(
-                            cellar::application::consensus::verification::ExecutionError::Busy
+                            cellar::raft_verification::ExecutionError::Busy
                         )
                     ) =>
                 {
