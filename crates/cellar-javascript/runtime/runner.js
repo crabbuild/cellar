@@ -1585,6 +1585,13 @@
       });
     };
 
+    const sseSession = (id) =>
+      freeze({
+        id,
+        send: (data) => call("sse.send", { id, data }),
+        close: () => call("sse.close", { id }),
+      });
+
     return freeze({
       [rpcKey]: freeze({
         check: () => host(id, "$check", "{}"),
@@ -1889,6 +1896,16 @@
         socket((await call("websocket.connect", { url, protocols })).id),
       websockets: async (tag = null) =>
         (await call("websocket.list", { tag })).map(socket),
+      openSse: async (tags = []) => {
+        const { id, response } = await call("sse.open", { tags });
+        return freeze({
+          session: sseSession(id),
+          response: freeze({ forward: response.forward }),
+        });
+      },
+      sseSession,
+      sseSessions: async (tag = null) =>
+        (await call("sse.list", { tag })).map(sseSession),
       getWebSocketAutoResponse: () => call("websocket.auto_response.get"),
       setWebSocketAutoResponse: (pair) =>
         call("websocket.auto_response", { pair }),
@@ -1925,6 +1942,39 @@
               }),
             ),
         }),
+
+      // Facets of a shared parent. get() opens the child lazily, on the
+      // first fetch; startup may be an object or a function returning one.
+      // A handle belongs to this invocation and refuses after abort/delete.
+      facets: freeze({
+        get: (name, startup) => {
+          let opened;
+          const open = () =>
+            (opened ??= (async () => {
+              const value =
+                typeof startup === "function" ? await startup() : startup;
+              return (
+                await call("facet.get", {
+                  name,
+                  class: value?.class,
+                  id: value?.id ?? null,
+                  props: value?.props ?? null,
+                })
+              ).handle;
+            })());
+          return freeze({
+            fetch: async (value) =>
+              request(
+                await call("facet.fetch", {
+                  handle: await open(),
+                  request: value,
+                }),
+              ),
+          });
+        },
+        abort: (name, reason = null) => call("facet.abort", { name, reason }),
+        delete: (name) => call("facet.delete", { name }),
+      }),
 
       kv: (binding) =>
         freeze({

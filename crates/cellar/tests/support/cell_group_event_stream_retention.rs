@@ -6,6 +6,9 @@ use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[path = "cell_group_event_stream_retirement.rs"]
+mod retirement;
+
 const AGE_MS: i64 = 500;
 const PAGE: &str = "RetentionPage";
 
@@ -32,6 +35,14 @@ pub(super) async fn read_page(
         Err(error) => match error.downcast_ref::<events::DeliveryError>() {
             Some(failure) if failure.code == events::ErrorCode::CursorExpired => {
                 Ok(json!({"error":failure.code.as_str(),"data":failure.data}))
+            }
+            Some(failure)
+                if matches!(
+                    failure.code,
+                    events::ErrorCode::DestinationDeleted | events::ErrorCode::InvalidCursor
+                ) =>
+            {
+                Ok(json!({"error":failure.code.as_str()}))
             }
             _ => Err(error),
         },
@@ -139,7 +150,7 @@ async fn recreate_subscription(
     original: events::SubscriptionStatus,
     receipt: Value,
     cursors: (&str, Value),
-) -> Result<()> {
+) -> Result<(i64, Value)> {
     let (continuation, stale) = cursors;
     let mut replacement = retention_definition();
     replacement.revision += 1;
@@ -302,27 +313,71 @@ async fn recreate_subscription(
             && settled.lease.is_none()
             && invoke(cluster, consumer, sequence, "Effects", Value::Null).await? == 3
     );
+    Ok((replacement.revision, delivery["receipt"].clone()))
+}
+
+async fn move_service(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
+    let old = managed_fixture::leader(&cluster.hosts, group).await?;
+    transfer_service(cluster, group, (old + 1) % cluster.hosts.len()).await
+}
+
+/// Lead `group` from the node that leads `with`.
+async fn colocate_service(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    with: GroupHistory,
+) -> Result<()> {
+    let node = managed_fixture::leader(&cluster.hosts, with).await?;
+    if managed_fixture::leader(&cluster.hosts, group).await? != node {
+        transfer_service(cluster, group, node).await?;
+    }
+    ensure!(
+        managed_fixture::leader(&cluster.hosts, with).await? == node,
+        "the colocated service's peer changed leaders"
+    );
     Ok(())
 }
 
-async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()> {
+async fn transfer_service(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    successor: usize,
+) -> Result<()> {
     let old = managed_fixture::leader(&cluster.hosts, group).await?;
-    let successor = (old + 1) % cluster.hosts.len();
     let member = MemberId::new(u64::try_from(successor)? + 1)?;
     let source = cluster.hosts[old].group(group)?;
     let target = cluster.hosts[successor].group(group)?;
     let previous = source.replication_status(TIMEOUT).await?;
-    source
-        .transfer_leadership(
-            LeadershipTransfer {
-                target: member,
-                expected_term: previous.term,
-                expected_revision: previous.membership_revision,
-            },
-            TIMEOUT,
-        )
-        .await
-        .context("transfer the broker with a retained subscription lease")?;
+    let transfer = LeadershipTransfer {
+        target: member,
+        expected_term: previous.term,
+        expected_revision: previous.membership_revision,
+    };
+    let deadline = cellar::asyncrt::mono_ms().saturating_add(u64::try_from(TIMEOUT.as_millis())?);
+    let remaining = || -> Result<Duration> {
+        Ok(Duration::from_millis(
+            deadline
+                .checked_sub(cellar::asyncrt::mono_ms())
+                .filter(|ms| *ms != 0)
+                .context("EventStream service leader transfer admission deadline")?,
+        ))
+    };
+    loop {
+        match source.transfer_leadership(transfer, remaining()?).await {
+            Ok(()) => break,
+            // The owner refuses before any handoff starts while it applies,
+            // repairs membership or waits for the target to catch up. Keep
+            // the same fences and budget; never retry an unknown outcome.
+            Err(RuntimeError::NotReady) => {
+                cellar::asyncrt::sleep(Duration::from_millis(20).min(remaining()?)).await;
+            }
+            Err(error) => {
+                return Err(
+                    anyhow::Error::from(error).context("transfer the EventStream service leader")
+                );
+            }
+        }
+    }
     let membership = cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
             let current = target.status().await?;
@@ -339,11 +394,11 @@ async fn move_broker(cluster: &ManagedCluster, group: GroupHistory) -> Result<()
         }
     })
     .await
-    .context("the successor broker must serve the same RF3 group")??;
+    .context("the successor must serve the same EventStream RF3 group")??;
     ensure!(
         membership.configuration().voters == [1, 2, 3]
             && target.replication_status(TIMEOUT).await?.term > previous.term,
-        "broker transfer lost RF3 membership or kept the previous term"
+        "service leader transfer lost RF3 membership or kept the previous term"
     );
     Ok(())
 }
@@ -376,13 +431,14 @@ async fn restart_after_committed_ack(
         "committed Ack changed the original leased receipt"
     );
     let (joined, result) =
-        futures_util::future::join(Box::pin(named_service::restart(cluster)), parent).await;
-    joined.context("restart after the committed retention Ack")?;
+        futures_util::future::join(Box::pin(named_service::restart_reporting(cluster)), parent)
+            .await;
+    let closed = joined.context("restart after the committed retention Ack")?;
     let error = result
         .err()
         .context("held Ack parent returned business output")?;
     ensure!(error.command == original.id && error.ambiguous);
-    ack_recovery::wait_for_settlement(cluster, &initial, true).await?;
+    ack_recovery::wait_for_settlement(cluster, &initial, Some(&closed)).await?;
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let recovered = cluster.hosts[leader].cell(consumer.clone())?;
     binding_recovery::interrupted(&recovered, &recovered.contract("HoldAck")?, input, original)
@@ -394,10 +450,10 @@ async fn restart_after_committed_ack(
     Ok(())
 }
 
-async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> Result<()> {
+async fn exercise(cluster: &mut ManagedCluster, cut: &Arc<ack_recovery::AckCut>) -> Result<()> {
     let broker = named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
     ensure!(broker != cluster.history);
-    named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
+    let catalog = named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
     activate(cluster).await?;
     let source = CellHistory {
         cluster: cluster.history.cluster,
@@ -493,7 +549,7 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> R
         protected == snapshot,
         "retention collected an unacknowledged record: {protected}"
     );
-    move_broker(cluster, broker).await?;
+    move_service(cluster, broker).await?;
     let protected_after_transfer =
         invoke(cluster, &consumer, &mut sequence, PAGE, stale.clone()).await?;
     ensure!(
@@ -608,24 +664,141 @@ async fn exercise(cluster: &mut ManagedCluster, cut: &ack_recovery::AckCut) -> R
         pending["pending_rows"] == "0",
         "replayed source receipt opened another delivery"
     );
-    recreate_subscription(
+    let continuation = snapshot["next"].as_str().context("retained tail cursor")?;
+    let (revision, last_ack) = recreate_subscription(
         cluster,
         source.history(),
         &consumer,
         &mut sequence,
         status,
         second_receipt,
-        (
-            snapshot["next"].as_str().context("retained tail cursor")?,
-            stale,
-        ),
+        (continuation, stale),
+    )
+    .await?;
+    seal_source(
+        cluster,
+        source.history(),
+        &mut sequence,
+        "99999999999999999999999999999999",
+    )
+    .await?;
+    // The consumer's command and the catalog's ingress child then hold both of
+    // that node's ordinary slots when ingress submits its broker command. A
+    // remote broker reserves that child first, so the submission meets the full
+    // source-node lane. Retirement must still answer within the consumer's
+    // deadline.
+    colocate_service(cluster, catalog, cluster.history).await?;
+    let consumer_node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    if managed_fixture::leader(&cluster.hosts, broker).await? == consumer_node {
+        move_service(cluster, broker).await?;
+    }
+    ensure!(
+        managed_fixture::leader(&cluster.hosts, catalog).await? == consumer_node
+            && managed_fixture::leader(&cluster.hosts, broker).await? != consumer_node,
+        "retirement placement changed before the forced call"
+    );
+    retirement::qualify(
+        cluster,
+        (broker, catalog),
+        &consumer,
+        &mut sequence,
+        revision,
+        (continuation, last_ack.clone()),
+    )
+    .await?;
+    recreate_stream(
+        cluster,
+        cut,
+        &consumer,
+        &mut sequence,
+        continuation,
+        last_ack,
     )
     .await
+}
+
+async fn recreate_stream(
+    cluster: &mut ManagedCluster,
+    cut: &Arc<ack_recovery::AckCut>,
+    consumer: &CellHistory,
+    sequence: &mut BTreeMap<String, u64>,
+    old_cursor: &str,
+    old_ack: Value,
+) -> Result<()> {
+    let successor = successor_definition();
+    let (app, configuration) = application_for_selector(
+        true,
+        Some(cut.clone()),
+        Some(retention_definition()),
+        Some(successor.clone()),
+    )?;
+    app.validate_configuration(&configuration)?;
+    for fixture in &mut cluster.fixtures {
+        fixture.application = app.clone();
+        fixture.event_streams = vec![successor.clone()];
+    }
+    named_service::restart(cluster)
+        .await
+        .context("retained restart with the selected successor")?;
+    // Activation verifies that the catalog accepted the compiled successor
+    // revision and digest. The public status confirms which resource was bound.
+    activate(cluster).await?;
+    let status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
+    ensure!(
+        status["resource"] == successor.resource.id
+            && status["state"] == "active"
+            && status["last_error"].is_null(),
+        "the named binding did not adopt the new resource: {status}"
+    );
+    let empty = invoke(cluster, consumer, sequence, PAGE, Value::Null).await?;
+    ensure!(
+        empty["earliest"] == 1 && empty["end"] == 1 && empty["records"] == json!([]),
+        "the successor inherited retired broker data: {empty}"
+    );
+    ensure!(
+        invoke(
+            cluster,
+            consumer,
+            sequence,
+            PAGE,
+            json!({"cursor":old_cursor})
+        )
+        .await?
+            == json!({"error":"InvalidCursor"})
+    );
+    ensure!(invoke(cluster, consumer, sequence, "Ack", old_ack).await? == "StaleReceipt");
+    ensure!(invoke(cluster, consumer, sequence, "Effects", Value::Null).await? == 3);
+    let message = "published to the successor";
+    ensure!(invoke(cluster, consumer, sequence, "PublishS3", json!(message)).await? == 1);
+    let page = cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let pending = invoke(cluster, consumer, sequence, "Inspect", Value::Null).await?;
+            if pending["pending_rows"] == "0" {
+                return invoke(cluster, consumer, sequence, PAGE, Value::Null).await;
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("successor publication settling")??;
+    ensure!(
+        page["earliest"] == 1
+            && page["end"] == 2
+            && page["records"][0]["event"]["payload"]["value"] == message,
+        "the successor did not start its own publication history: {page}"
+    );
+    Ok(())
 }
 
 fn retention_definition() -> events::Definition {
     let mut definition = definition();
     definition.max_age_ms = AGE_MS;
+    definition
+}
+
+fn successor_definition() -> events::Definition {
+    let mut definition = retention_definition();
+    definition.resource.id = "02020202020202020202020202020202".into();
     definition
 }
 
@@ -636,8 +809,12 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
         catalog_fault::Store::default()
     });
     let cut = Arc::new(ack_recovery::AckCut::default());
-    let (app, configuration) =
-        application_for_selector(false, Some(cut.clone()), Some(retention_definition()))?;
+    let (app, configuration) = application_for_selector(
+        true,
+        Some(cut.clone()),
+        Some(retention_definition()),
+        Some(successor_definition()),
+    )?;
     app.validate_configuration(&configuration)?;
     let definitions = [
         ("Counter", Durability::Quorum),
@@ -651,6 +828,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
+    fixture.directory_cache_bytes = Some(2 << 20);
     fixture.effects = Some(RaftEffectOptions {
         callback_timeout_ms: 5000,
         ..Default::default()
@@ -689,6 +867,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
 }
 
 pub async fn qualify(real: bool) -> Result<()> {
+    ack_recovery::install_trace();
     for rooted in [false, true] {
         Box::pin(run(real, rooted))
             .await

@@ -30,6 +30,7 @@ pub(crate) fn is_metadata(method: &str) -> bool {
     matches!(
         method,
         "__catalogStatus"
+            | "__catalogRetirementStatus"
             | CATALOG_READY
             | "__catalogConfigureReceipt"
             | "__catalogResolveName"
@@ -38,6 +39,7 @@ pub(crate) fn is_metadata(method: &str) -> bool {
             | "__streamResolve"
             | "__streamRead"
             | "__streamSubscriptionStatus"
+            | "__streamRetirementCheck"
             | "__streamAckReceipt"
     )
 }
@@ -104,6 +106,11 @@ pub(crate) fn configuration_target_missing(error: &anyhow::Error) -> bool {
 pub(crate) fn contract(class: &str) -> OperationContract {
     let mut hash = Sha256::new();
     hash.update(b"cellar-raft-private-event-query-1");
+    if class == crate::deploy::EVENT_CATALOG_CLASS {
+        hash.update(b"catalog-retirement-status");
+    } else if class == crate::deploy::EVENT_STREAM_CLASS {
+        hash.update(b"stream-retirement-check");
+    }
     hash.update((class.len() as u64).to_be_bytes());
     hash.update(class.as_bytes());
     OperationContract {

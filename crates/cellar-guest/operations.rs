@@ -115,6 +115,7 @@ pub struct State {
     pub containers: crate::containers::Session,
     pub container_bindings: crate::containers::BindingSessions,
     pub filesystem: crate::filesystem::Session,
+    pub facets: crate::facets::Session,
     pub transport: std::sync::Arc<crate::transport::Session>,
     pub queue: Option<queue::Event>,
     pub scheduled: Option<cellar::sdk::cron::Scheduled>,
@@ -320,6 +321,14 @@ pub async fn execute(
         ensure!(value.is_object(), crate::failure::Validation);
         return crate::containers::execute(context, state, name, value, options).await;
     }
+    if name.starts_with("facet.") {
+        // Facets need the shared parent image; Fleet language cells have none.
+        ensure!(
+            state.shared,
+            cellar::sdk::consensus::CommandFailure::UnsupportedCapability
+        );
+        return crate::facets::execute(context, &state.facets, name, value, options).await;
+    }
     if name.starts_with("filesystem.") {
         return state
             .filesystem
@@ -331,6 +340,7 @@ pub async fn execute(
         || name.starts_with("response.")
         || name.starts_with("request.body.")
         || name.starts_with("websocket.")
+        || name.starts_with("sse.")
     {
         return state.transport.execute(context, name, value, options).await;
     }

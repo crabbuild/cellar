@@ -465,6 +465,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
             eprintln!("retained Docker backend and controller: {}", root.display());
             let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
             let policy = DockerOptions {
+                custody: None,
                 directory: root.join("backend"),
                 socket: socket.clone(),
                 image: image.clone(),

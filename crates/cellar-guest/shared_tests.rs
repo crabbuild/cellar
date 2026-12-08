@@ -11,6 +11,7 @@ const FETCH: Events = Events {
     websocket_message: false,
     websocket_close: false,
     rpc: false,
+    sse: false,
 };
 
 const SESSIONS: Events = Events {
@@ -33,6 +34,7 @@ fn class(declaration: &SharedCell, events: Events) -> Class<'_> {
         declaration,
         events,
         filesystem: None,
+        facets: &[],
     }
 }
 
@@ -266,13 +268,91 @@ fn typed_rpc_classes_receive_generated_commands() {
 }
 
 #[test]
+fn sse_requires_fetch_and_close_and_changes_the_deployment_contract() {
+    let declared = declaration();
+    let backend = Backend::JavaScriptV8;
+    assert!(definition(&class(&declared, Events { sse: true, ..FETCH }), backend).is_err());
+    let sessions = class(&declared, SESSIONS);
+    let sse = class(
+        &declared,
+        Events {
+            sse: true,
+            ..SESSIONS
+        },
+    );
+    assert_ne!(digest(&sessions, backend), digest(&sse, backend));
+}
+
+fn ledger(digest: u8) -> FacetClass {
+    FacetClass {
+        class: "Ledger".into(),
+        schema_digest: [digest; 32],
+    }
+}
+
+fn configured(registry: &Registry) -> [u8; 32] {
+    registry
+        .validate_configuration(&options(&["Counter"], &[]))
+        .unwrap();
+    registry
+        .resolve_raft_class("Counter")
+        .unwrap()
+        .schema_digest()
+}
+
+#[test]
+fn facet_classes_join_the_parent_deployment_contract() {
+    let declared = declaration();
+    let plain = configured(&compose(vec![class(&declared, FETCH)], &[]));
+    let facets = [ledger(9)];
+    let parent = Class {
+        facets: &facets,
+        ..class(&declared, FETCH)
+    };
+    let with_facet = configured(&compose(vec![parent], &[]));
+    assert_ne!(plain, with_facet);
+    // The child's schema digest is part of the parent's contract.
+    let changed = [ledger(10)];
+    let changed = configured(&compose(
+        vec![Class {
+            facets: &changed,
+            ..parent
+        }],
+        &[],
+    ));
+    assert_ne!(with_facet, changed);
+    // A facet child is not a separately addressable shared class.
+    assert!(compose(vec![parent], &[])
+        .validate_configuration(&options(&["Counter", "Ledger"], &[]))
+        .is_err());
+}
+
+#[test]
+fn invalid_facet_declarations_are_refused() {
+    let declared = declaration();
+    let zero = [ledger(0)];
+    let duplicate = [ledger(9), ledger(9)];
+    let own = [FacetClass {
+        class: "Counter".into(),
+        schema_digest: [9; 32],
+    }];
+    for facets in [&zero[..], &duplicate[..], &own[..]] {
+        let parent = Class {
+            facets,
+            ..class(&declared, FETCH)
+        };
+        assert!(validate(&parent).is_err());
+    }
+}
+
+#[test]
 fn shared_cells_refuse_operations_without_a_shared_owner() {
     for operation in [
         "workers.rpc",
         "workers.callback.begin",
         "container.start",
         "sandbox.get",
-        "response.start",
+        "response.closed",
         "response.upgrade",
     ] {
         assert!(refuses(operation), "{operation}");
@@ -281,8 +361,13 @@ fn shared_cells_refuse_operations_without_a_shared_owner() {
         "storage.apply",
         "websocket.accept",
         "cell.fetch",
+        "cell.fetch_stream",
         "http.fetch_stream",
+        "response.start",
+        "response.write",
+        "response.finish",
         "response.read",
+        "response.cancel",
     ] {
         assert!(!refuses(operation), "{operation}");
     }

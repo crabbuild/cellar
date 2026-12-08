@@ -20,13 +20,14 @@ async fn selected(real: bool, maintenance: bool, remote: bool) -> Result<()> {
             let controller_domain = Arc::new(cellar::sdk::ExecutionDomain::new(
                 tokio::runtime::Handle::current(),
             ));
+            let limits = ExecutionControllerLimits::default();
             let controller = ExecutionController::create(
                 controller_domain.clone(),
                 ExecutionControllerOptions {
                     directory: root.join("controller"),
                     controller_id: [0; 16],
                     backend: peer.identity(),
-                    limits: ExecutionControllerLimits::default(),
+                    limits,
                 },
                 peer.clone(),
                 [245; 32],
@@ -92,11 +93,50 @@ async fn selected(real: bool, maintenance: bool, remote: bool) -> Result<()> {
                 let staged: serde_json::Value = serde_json::from_slice(&staged.result)?;
                 ensure!(staged["record"]["intent"] == "deleted" && staged["record"]["observation"] == "pending");
                 ensure!(peer.creates.load(Ordering::Acquire) == 1 && peer.deletes.load(Ordering::Acquire) == 0);
-                let completed = call(&cluster, &history, minimum, sequence + 1, if maintenance {"MaintainDeleteIntent"} else {"Reconcile"}).await?;
+                let before_delete = u64::try_from(cellar::asyncrt::wall_ms())?;
+                let completed = if maintenance {
+                    // Match scheduled callbacks that grant more time than the
+                    // provider controller allows for any one operation.
+                    let timeout = Duration::from_millis(45_000);
+                    ensure!(timeout > Duration::from_millis(limits.operation_timeout_ms));
+                    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+                    let cell = cluster.hosts[leader].cell(history.clone())?;
+                    cell.command(
+                        &cell.contract("Run")?,
+                        serde_json::to_vec("MaintainDeleteIntent")?,
+                        CommandOptions {
+                            timeout,
+                            ..bindings::options(sequence + 1, minimum)?
+                        },
+                    )
+                    .await?
+                } else {
+                    call(&cluster, &history, minimum, sequence + 1, "Reconcile").await?
+                };
+                let after_delete = u64::try_from(cellar::asyncrt::wall_ms())?;
                 ensure!(completed.durability >= minimum);
                 let completed: serde_json::Value = serde_json::from_slice(&completed.result)?;
                 ensure!(completed["record"]["intent"] == "deleted" && completed["record"]["observation"] == "confirmed", "maintenance left a proven deletion intent pending when no Delete had been submitted");
                 ensure!(peer.creates.load(Ordering::Acquire) == 1 && peer.deletes.load(Ordering::Acquire) == 1 && !peer.resource.lock().unwrap().exists);
+                {
+                    let receipts = peer.receipts.lock().unwrap();
+                    let delete = &receipts
+                        .values()
+                        .find(|receipt| receipt.original.operation.kind == ExecutionOperationKind::Delete)
+                        .context("exact provider Delete receipt missing")?
+                        .original;
+                    let checkpoint = delete.claim.checkpoint();
+                    ensure!(delete.claim.history() == &history
+                        && json!(checkpoint.revision) == staged["revision"]
+                        && serde_json::to_value(&checkpoint.record)? == staged["record"],
+                        "provider Delete did not target the staged intent");
+                    let expires = delete.operation.expires_unix_ms;
+                    ensure!(
+                        expires > before_delete
+                            && expires <= after_delete + limits.operation_timeout_ms,
+                        "provider Delete expiry {expires} escaped the controller budget: before={before_delete}, after={after_delete}"
+                    );
+                }
                 // An already retired generation must remain an observation.
                 call(&cluster, &history, minimum, sequence + 2, "Reconcile").await?;
                 ensure!(peer.deletes.load(Ordering::Acquire) == 1, "retired maintenance replayed Delete");

@@ -10,7 +10,7 @@ use super::*;
 use crate::application::consensus::RaftClass;
 use crate::raft::budget::Budget;
 use crate::raft::cell_groups::{CellGroupDispatcher, CellSqlOptions};
-use crate::raft::effects::RaftEffectOptions;
+use crate::raft::effects::{scan::RecoveryScanPreference, RaftEffectOptions};
 use cellar_logic::{
     cell_group::{CellHistory, CellId, GroupHistory},
     consensus::{ClusterId, LogIndex, NamespaceId},
@@ -164,6 +164,7 @@ impl CellGroupController {
 pub(super) struct Manager {
     group: Option<GroupHistory>,
     cells: BTreeMap<GroupHistory, CellId>,
+    recovery_preference: BTreeMap<GroupHistory, RecoveryScanPreference>,
     hints: BTreeMap<GroupHistory, (LogIndex, Option<u64>)>,
     waiting: BTreeSet<(u64, GroupHistory)>,
     /// Groups whose last turn found them not ready, and the wall time of their
@@ -179,7 +180,9 @@ pub(super) struct Manager {
 
 pub(super) struct Completed {
     pub(super) group: GroupHistory,
+    hint_position: LogIndex,
     cell: Option<CellId>,
+    recovery_preference: RecoveryScanPreference,
     interval: u64,
     result: Result<bool, turn::Error>,
 }
@@ -279,6 +282,7 @@ impl Manager {
 
     pub fn remove(&mut self, group: &GroupHistory) {
         self.cells.remove(group);
+        self.recovery_preference.remove(group);
         self.ready.remove(group);
         if let Some((_, Some(at))) = self.hints.remove(group) {
             self.waiting.remove(&(at, *group));
@@ -361,7 +365,18 @@ impl Manager {
             }
             let work = admission.work.take();
             let group = *group;
+            let &(hint_position, _) =
+                self.hints
+                    .get(&group)
+                    .ok_or(CellGroupControllerError::Invalid(
+                        "due effect group has no hint",
+                    ))?;
             let after = self.cells.get(&group).cloned();
+            let mut recovery_preference = self
+                .recovery_preference
+                .get(&group)
+                .copied()
+                .unwrap_or_default();
             let registration = registration.clone();
             drop(admission);
             let shared = shared.clone();
@@ -376,13 +391,16 @@ impl Manager {
                     &shared,
                     reservation,
                     &mut cell,
+                    &mut recovery_preference,
                 ))
                 .catch_unwind()
                 .await
                 .unwrap_or(Err(turn::Error::Invalid("effect adapter panicked")));
                 Completed {
                     group,
+                    hint_position,
                     cell,
+                    recovery_preference,
                     interval: registration.options.interval_ms,
                     result,
                 }
@@ -438,12 +456,40 @@ impl Manager {
         self.paused_until = self.paused_until.max(now.saturating_add(interval));
     }
 
+    fn after_completed_turn(&self, completed: &Completed) -> turn::AfterTurn {
+        let next = turn::after_turn(&completed.result);
+        // A follower result describes the hint at admission. Re-registration
+        // can already have observed the new leader's synced apply boundary.
+        if next == turn::AfterTurn::Dequeue
+            && self
+                .hints
+                .get(&completed.group)
+                .is_some_and(|(position, _)| *position > completed.hint_position)
+        {
+            turn::AfterTurn::Continue
+        } else {
+            next
+        }
+    }
+
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {
         let now = shared.domain.mono_ms().unwrap_or(u64::MAX);
+        let next = self.after_completed_turn(&completed);
+        if completed.cell.is_some()
+            && next != turn::AfterTurn::Defer
+            && self.hints.contains_key(&completed.group)
+        {
+            if completed.recovery_preference == RecoveryScanPreference::PreviousOperation {
+                self.recovery_preference.remove(&completed.group);
+            } else {
+                self.recovery_preference
+                    .insert(completed.group, completed.recovery_preference);
+            }
+        }
         self.schedule(
             completed.group,
             completed.cell,
-            turn::after_turn(&completed.result),
+            next,
             (now, turn::wall().ok()),
             completed.interval,
         );

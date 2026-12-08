@@ -305,6 +305,17 @@ pub enum CellSqlSubmission {
     Rejected(CellSqlRejection),
 }
 
+pub(crate) enum CellSqlReceiptSettlement {
+    Prepared(CellSqlPrepared),
+    Observed(Box<CellSqlQueryResult>),
+}
+
+pub(crate) enum CellSqlReceiptReconciliation {
+    Observed(Box<CellSqlQueryResult>),
+    Excluded,
+    Pending,
+}
+
 /// Retains the original SQL output budget through delivery and lost responses.
 #[derive(Clone)]
 pub struct CellSqlRejection {
@@ -350,6 +361,11 @@ pub(crate) struct CellSqlStageFailure {
     pub unresolved: bool,
     /// The request was refused before enqueue; no initializer/callback entered.
     pub before_enqueue: bool,
+    /// The SQL worker proved this RPC was refused before application entry.
+    pub refused_before_rpc_entry: bool,
+    /// The SQL worker proved this RPC's callback failed before it staged any
+    /// root checkpoint, so the attempt's private writes all rolled back.
+    pub failed_before_checkpoint: bool,
     /// The writer lease refused before enqueue or application callback entry.
     pub writer_busy: bool,
     /// Only a received, fitting node/group reservation refusal grants this.
@@ -362,6 +378,8 @@ impl CellSqlStageFailure {
             error,
             unresolved: false,
             before_enqueue: false,
+            refused_before_rpc_entry: false,
+            failed_before_checkpoint: false,
             writer_busy: false,
             capacity_wait: None,
         }
@@ -381,6 +399,10 @@ type SqlReply = Result<CellSqlOutcome, ExecutionError>;
 pub enum CellSqlOutcome {
     Prepared(CellSqlPrepared),
     Receipt(Box<CellSqlReceipt>),
+    /// A received overload before starting the application RPC.
+    OverloadedBeforeRpcEntry,
+    /// A received callback failure before any staged root checkpoint.
+    FailedBeforeCheckpoint(ExecutionError),
     Submitted,
     Reconciled(CellSqlReconciliation),
     /// The exact producer is retained, with no receipt or non-commit proof.
@@ -471,6 +493,13 @@ impl WeakCellGroupSqlPool {
 }
 
 impl CellGroupSqlPool {
+    pub(crate) fn retire_parked_for_handoff(&self) {
+        self.inner.retire_parked.store(true, Ordering::Release);
+        for worker in &self.inner.workers {
+            worker.sender.wake.wake();
+        }
+    }
+
     pub(crate) fn retain_binding_bytes(
         &self,
         group: GroupHistory,
@@ -493,6 +522,7 @@ struct Handle {
     apply_cache: Arc<apply_cache::ApplyCache>,
     activations: Arc<RpcCache>,
     closing: Arc<AtomicBool>,
+    retire_parked: Arc<AtomicBool>,
     stop: Arc<Notify>,
     terminal: Arc<Terminal>,
     performance: Arc<crate::raft::performance::Registry>,
@@ -556,6 +586,7 @@ impl CellGroupSqlPool {
         let resources = pool.resource_observer();
         let activations = pool.activations.clone();
         let closing = pool.stopped.clone();
+        let retire_parked = pool.retire_parked.clone();
         let stop = Arc::new(Notify::new());
         let terminal = Arc::new(Terminal::new());
         let inner = Arc::new(Handle {
@@ -568,10 +599,20 @@ impl CellGroupSqlPool {
                 log.limits().max_groups,
                 log.performance(),
             ),
-            apply_admission: Budget::new(limits.node_bytes, log.limits().max_groups),
+            // Each group applies serially, but its next committed entry's
+            // prefetch takes a second item beside the active apply. Bytes
+            // remain the memory bound.
+            apply_admission: Budget::new(
+                limits.node_bytes,
+                log.limits()
+                    .max_groups
+                    .checked_mul(2)
+                    .ok_or(ExecutionError::Invalid("apply admission items"))?,
+            ),
             apply_cache: Arc::new(apply_cache::ApplyCache::default()),
             activations,
             closing: closing.clone(),
+            retire_parked,
             stop: stop.clone(),
             terminal: terminal.clone(),
             performance: log.performance(),
@@ -968,6 +1009,34 @@ impl CellGroupSqlPool {
         .await
     }
 
+    pub(crate) async fn stage_receipt_settlement(
+        &self,
+        options: CellSqlOptions,
+        authority: CellExecutionAuthority,
+        attempt: CommandAttempt,
+        settlement: crate::raft::execution::ReceiptSettlement,
+        deadline: u64,
+    ) -> Result<CellSqlReceiptSettlement, CellSqlStageFailure> {
+        match self
+            .stage_owned(
+                options,
+                authority,
+                attempt,
+                CellSqlStageMode::InvokeBefore(deadline),
+                worker::Callback::ReceiptSettlement(settlement),
+            )
+            .await?
+        {
+            CellSqlOutcome::Prepared(prepared) => Ok(CellSqlReceiptSettlement::Prepared(prepared)),
+            CellSqlOutcome::Queried(result) => {
+                Ok(CellSqlReceiptSettlement::Observed(Box::new(result)))
+            }
+            _ => Err(CellSqlStageFailure::known(ExecutionError::Invalid(
+                "binding settlement stage response",
+            ))),
+        }
+    }
+
     async fn stage_compiled_owned(
         &self,
         options: CellSqlOptions,
@@ -1021,15 +1090,27 @@ impl CellGroupSqlPool {
         let wait = self
             .send_ordinary(cell, action)
             .map_err(|error| self.stage_failure(error, true))?;
-        wait.await
-            .map_err(|_| CellSqlStageFailure {
-                error: unavailable(),
-                unresolved: true,
-                before_enqueue: false,
-                writer_busy: false,
-                capacity_wait: None,
-            })?
-            .map_err(|error| self.stage_failure(error, false))
+        match wait.await.map_err(|_| CellSqlStageFailure {
+            error: unavailable(),
+            unresolved: true,
+            before_enqueue: false,
+            refused_before_rpc_entry: false,
+            failed_before_checkpoint: false,
+            writer_busy: false,
+            capacity_wait: None,
+        })? {
+            Ok(CellSqlOutcome::OverloadedBeforeRpcEntry) => {
+                let mut failure = self.stage_failure(overloaded(), false);
+                failure.refused_before_rpc_entry = true;
+                Err(failure)
+            }
+            Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)) => {
+                let mut failure = self.stage_failure(error, false);
+                failure.failed_before_checkpoint = true;
+                Err(failure)
+            }
+            result => result.map_err(|error| self.stage_failure(error, false)),
+        }
     }
 
     fn stage_failure(&self, error: ExecutionError, before_enqueue: bool) -> CellSqlStageFailure {
@@ -1077,7 +1158,7 @@ impl CellGroupSqlPool {
             .validate()
             .map_err(|error| self.stage_failure(error, true))?;
         let input_bytes = match &callback {
-            worker::Callback::Verification(_) => 0,
+            worker::Callback::Verification(_) | worker::Callback::ReceiptSettlement(_) => 0,
             worker::Callback::Registered { input, .. } => input.len(),
         };
         // Bound simultaneous encoded capture, entry, preview verification and
@@ -1210,6 +1291,8 @@ impl CellGroupSqlPool {
                 error: unavailable(),
                 unresolved: true,
                 before_enqueue: false,
+                refused_before_rpc_entry: false,
+                failed_before_checkpoint: false,
                 writer_busy: false,
                 capacity_wait: None,
             })?
@@ -1343,6 +1426,59 @@ impl CellGroupSqlPool {
         {
             CellSqlOutcome::Receipt(receipt) => Ok(*receipt),
             _ => Err(ExecutionError::Invalid("cell SQL finish response")),
+        }
+    }
+
+    pub(crate) async fn finish_receipt_settlement(
+        &self,
+        authority: CellExecutionAuthority,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if !authority.belongs_to_engine(&self.inner.engine_owner) {
+            return Err(ExecutionError::Invalid("cell SQL engine owner"));
+        }
+        let cell = authority.cell().version.history.clone();
+        match self
+            .call(
+                cell,
+                worker::Action::FinishReceiptSettlement(Box::new(authority)),
+            )
+            .await?
+        {
+            CellSqlOutcome::Queried(result) => Ok(result),
+            _ => Err(ExecutionError::Invalid(
+                "binding settlement finish response",
+            )),
+        }
+    }
+
+    pub(crate) async fn reconcile_receipt_settlement(
+        &self,
+        proposal: ProposalId,
+        authority: CellReconciliationAuthority,
+    ) -> Result<CellSqlReceiptReconciliation, ExecutionError> {
+        if !authority.belongs_to_engine(&self.inner.engine_owner) {
+            return Err(ExecutionError::Invalid("cell SQL engine owner"));
+        }
+        let cell = authority.cell().version.history.clone();
+        match self
+            .call(
+                cell,
+                worker::Action::ReconcileReceiptSettlement(proposal, Box::new(authority)),
+            )
+            .await?
+        {
+            CellSqlOutcome::Queried(result) => {
+                Ok(CellSqlReceiptReconciliation::Observed(Box::new(result)))
+            }
+            CellSqlOutcome::Reconciled(CellSqlReconciliation::NotCommitted) => {
+                Ok(CellSqlReceiptReconciliation::Excluded)
+            }
+            CellSqlOutcome::ReconciliationPending | CellSqlOutcome::ReconciliationRetained => {
+                Ok(CellSqlReceiptReconciliation::Pending)
+            }
+            _ => Err(ExecutionError::Invalid(
+                "binding settlement reconciliation response",
+            )),
         }
     }
 

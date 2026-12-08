@@ -25,6 +25,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cell_group_docker_custody.rs"]
+pub(super) mod custody;
 #[path = "cell_group_docker_receipts.rs"]
 pub(super) mod receipts;
 
@@ -160,6 +162,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
     let root = tempfile::tempdir()?.keep();
     eprintln!("retained Docker shutdown fault: {}", root.display());
     let options = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
@@ -270,6 +273,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
 
 fn physical_options(root: &Path) -> Result<DockerOptions> {
     Ok(DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,

@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::engine_api::HttpResponse;
 use cellar::sdk::{
     streams::{ByteReadable, ByteWriter, IdentityTransformStream},
     websocket::{Message, SocketEvent, Upgrade, WebSocket},
@@ -40,9 +41,112 @@ pub struct Session {
     body_finished: AtomicBool,
     sockets: Mutex<HashMap<u64, WebSocket>>,
     upgrades: Mutex<HashMap<u64, Upgrade>>,
-    responses: Mutex<HashMap<String, cellar::engine_api::HttpResponse>>,
-    cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    responses: Mutex<ResponseSlots>,
     sequence: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct ResponseSlots {
+    pending: usize,
+    live: HashMap<String, ResponseSlot>,
+}
+
+struct ResponseSlot {
+    response: Option<HttpResponse>,
+    cancelled: watch::Sender<()>,
+    sse: bool,
+}
+
+/// Holds response admission while a backend call is in flight.
+#[must_use]
+pub(crate) struct ResponseReservation<'a> {
+    session: &'a Session,
+    pending: bool,
+}
+
+impl ResponseReservation<'_> {
+    pub(crate) fn publish(
+        self,
+        context: &Context,
+        response: HttpResponse,
+        limits: &Limits,
+    ) -> Result<Value> {
+        self.session.check(context)?;
+        self.retain(response, limits.max_body_bytes, false)
+    }
+
+    fn retain(mut self, mut response: HttpResponse, byte_limit: usize, sse: bool) -> Result<Value> {
+        values::headers(&response.headers)?;
+        if let Some(source) = response.stream.take() {
+            response.stream = Some(crate::chunk_stream::bounded(source, byte_limit)?);
+        }
+        let mut slots = self.session.responses.lock().unwrap();
+        let retained = slots.live.values().fold(0usize, |total, slot| {
+            total.saturating_add(slot.response.as_ref().map_or(0, |value| value.body.len()))
+        });
+        ensure!(
+            retained.saturating_add(response.body.len()) <= byte_limit,
+            "response prefixes exceed body limit"
+        );
+        let id = self
+            .session
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string();
+        let metadata = json!({"forward":id,"status":response.status,"headers":response.headers,"body":STANDARD.encode(&response.body),"stream":response.stream.is_some(),"websocket":!sse && response.websocket.is_some()});
+        // Publish the live slot and retire the pending charge under the same lock.
+        slots.live.insert(
+            id,
+            ResponseSlot {
+                response: Some(response),
+                cancelled: watch::channel(()).0,
+                sse,
+            },
+        );
+        slots.pending -= 1;
+        self.pending = false;
+        Ok(metadata)
+    }
+}
+
+impl Drop for ResponseReservation<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.session.responses.lock().unwrap().pending -= 1;
+        }
+    }
+}
+
+/// A pending read keeps its slot charged while polling the body outside the lock.
+struct ResponseRead<'a> {
+    session: &'a Session,
+    id: &'a str,
+    response: Option<HttpResponse>,
+}
+
+impl ResponseRead<'_> {
+    fn restore(mut self) -> Result<()> {
+        // The caller may have cancelled the capability after the pull returned.
+        // Only an existing slot can receive the stream back.
+        let mut responses = self.session.responses.lock().unwrap();
+        let slot = responses
+            .live
+            .get_mut(self.id)
+            .context("response reader cancelled")?;
+        slot.response = self.response.take();
+        Ok(())
+    }
+}
+
+impl Drop for ResponseRead<'_> {
+    fn drop(&mut self) {
+        if self.response.is_some() {
+            // A dropped or failed read cannot resume its stream. Release both
+            // the body and its admission, even if the caller never cancels it.
+            let retired = self.session.responses.lock().unwrap().live.remove(self.id);
+            drop(retired);
+        }
+    }
 }
 
 /// Retain the language driver after an early response head. The native event
@@ -176,47 +280,67 @@ impl Session {
         self.authority.get_or_init(|| candidate).check(context)
     }
 
-    pub(crate) fn response_capacity(&self, context: &Context, limits: &Limits) -> Result<()> {
-        self.check(context)?;
-        ensure!(
-            self.cancellations.lock().unwrap().len() < limits.max_batch_operations,
-            Validation
-        );
-        Ok(())
-    }
-
-    pub(crate) fn retain_response(
+    pub(crate) fn reserve_response(
         &self,
         context: &Context,
-        mut response: cellar::engine_api::HttpResponse,
         limits: &Limits,
-    ) -> Result<Value> {
+    ) -> Result<ResponseReservation<'_>> {
         self.check(context)?;
-        values::headers(&response.headers)?;
-        if let Some(source) = response.stream.take() {
-            response.stream = Some(crate::chunk_stream::bounded(source, limits.max_body_bytes)?);
-        }
-        let mut cancellations = self.cancellations.lock().unwrap();
+        self.reserve_response_slot(limits.max_batch_operations)
+    }
+
+    fn reserve_response_slot(&self, limit: usize) -> Result<ResponseReservation<'_>> {
+        let mut slots = self.responses.lock().unwrap();
+        ensure!(
+            slots.live.len().saturating_add(slots.pending) < limit,
+            Validation
+        );
+        slots.pending += 1;
+        Ok(ResponseReservation {
+            session: self,
+            pending: true,
+        })
+    }
+
+    fn start_response_read<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Result<(ResponseRead<'a>, watch::Receiver<()>)> {
         let mut responses = self.responses.lock().unwrap();
-        ensure!(
-            cancellations.len() < limits.max_batch_operations,
-            "response capability limit"
-        );
-        let retained = responses.values().fold(0usize, |total, response| {
-            total.saturating_add(response.body.len())
-        });
-        ensure!(
-            retained.saturating_add(response.body.len()) <= limits.max_body_bytes,
-            "response prefixes exceed body limit"
-        );
-        let id = self
-            .sequence
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .to_string();
-        let metadata = json!({"forward":id,"status":response.status,"headers":response.headers,"body":STANDARD.encode(&response.body),"stream":response.stream.is_some(),"websocket":response.websocket.is_some()});
-        cancellations.insert(id.clone(), watch::channel(false).0);
-        responses.insert(id, response);
-        Ok(metadata)
+        let slot = responses
+            .live
+            .get_mut(id)
+            .context("unknown response capability")?;
+        ensure!(!slot.sse, Validation);
+        let mut response = slot
+            .response
+            .take()
+            .context("response read already pending")?;
+        // The initial prefix was already returned to the language reader.
+        // Free it before another response can reuse its byte allowance.
+        response.body = Vec::new();
+        Ok((
+            ResponseRead {
+                session: self,
+                id,
+                response: Some(response),
+            },
+            slot.cancelled.subscribe(),
+        ))
+    }
+
+    fn take_response(&self, id: &str, forward: bool) -> Result<(HttpResponse, bool)> {
+        let mut responses = self.responses.lock().unwrap();
+        let slot = responses
+            .live
+            .get(id)
+            .context("unknown response capability")?;
+        ensure!(forward || !slot.sse, Validation);
+        let slot = responses.live.remove(id).unwrap();
+        Ok((
+            slot.response.context("response read already pending")?,
+            slot.sse,
+        ))
     }
 
     /// Publish a completed response while the original driver drains background
@@ -257,14 +381,9 @@ impl Session {
             if let Some(headers) = &headers {
                 values::headers(headers)?;
             }
-            self.cancellations.lock().unwrap().remove(id);
-            let mut response = self
-                .responses
-                .lock()
-                .unwrap()
-                .remove(id)
-                .context("unknown response capability")?;
+            let (mut response, sse) = self.take_response(id, true)?;
             if let Some(headers) = headers {
+                ensure!(!sse || headers == response.headers, Validation);
                 response.headers = headers;
             }
             return Ok(Some(Output::Http(response)));
@@ -336,7 +455,7 @@ impl Session {
                 )
             }
             "cell.fetch_stream" | "http.fetch_stream" => {
-                self.response_capacity(context, limits)?;
+                let reservation = self.reserve_response(context, limits)?;
                 let request =
                     values::input(&value["request"], limits.max_body_bytes).context(Validation)?;
                 let response = if name == "cell.fetch_stream" {
@@ -356,29 +475,15 @@ impl Session {
                         })
                         .await?
                 };
-                self.retain_response(context, response, limits)
+                reservation.publish(context, response, limits)
             }
             "response.read" => {
                 let id = field(&value, "id")?;
-                let mut cancelled = self
-                    .cancellations
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .context("unknown response capability")?
-                    .subscribe();
-                let mut response = self
-                    .responses
-                    .lock()
-                    .unwrap()
-                    .remove(id)
-                    .context("unknown response capability")?;
-                // The initial prefix was already returned to the language reader.
-                response.body.clear();
+                let (mut reading, mut cancelled) = self.start_response_read(id)?;
                 let bytes = cellar::asyncrt::select_biased! { "response cancellation wins a pending read";
                     _ = cancelled.changed() => bail!("response reader cancelled"),
                     result = async {
-                        match response.stream.as_mut() {
+                        match reading.response.as_mut().and_then(|value| value.stream.as_mut()) {
                             Some(stream) => stream.next().await.transpose().map_err(anyhow::Error::msg),
                             None => Ok(None),
                         }
@@ -390,20 +495,37 @@ impl Session {
                         "stream chunk exceeds body limit"
                     );
                 }
-                self.responses.lock().unwrap().insert(id.into(), response);
+                reading.restore()?;
                 Ok(
                     json!({"done":bytes.is_none(),"body":STANDARD.encode(bytes.unwrap_or_default())}),
                 )
             }
             "response.cancel" => {
                 let id = field(&value, "id")?;
-                if let Some(cancelled) = self.cancellations.lock().unwrap().remove(id) {
-                    let _ = cancelled.send(true);
-                }
-                self.responses.lock().unwrap().remove(id);
+                let cancelled = {
+                    let mut responses = self.responses.lock().unwrap();
+                    ensure!(
+                        !responses.live.get(id).is_some_and(|slot| slot.sse),
+                        Validation
+                    );
+                    responses.live.remove(id)
+                };
+                drop(cancelled);
                 Ok(Value::Null)
             }
             "response.upgrade" => {
+                if let Some(id) = value["forward"].as_str() {
+                    ensure!(
+                        !self
+                            .responses
+                            .lock()
+                            .unwrap()
+                            .live
+                            .get(id)
+                            .is_some_and(|slot| slot.sse),
+                        Validation
+                    );
+                }
                 let Output::Http(response) =
                     self.output(context, &value)?.context("upgrade required")?
                 else {
@@ -482,13 +604,7 @@ impl Session {
                     Validation
                 );
                 let response_id = field(&value, "response")?;
-                self.cancellations.lock().unwrap().remove(response_id);
-                let mut response = self
-                    .responses
-                    .lock()
-                    .unwrap()
-                    .remove(response_id)
-                    .context("unknown response capability")?;
+                let (mut response, _) = self.take_response(response_id, false)?;
                 let socket = context.accept_websocket(&mut response).await?;
                 let id = socket.id();
                 self.sockets.lock().unwrap().insert(id, socket);
@@ -519,17 +635,46 @@ impl Session {
                 self.sockets.lock().unwrap().insert(id, socket);
                 Ok(json!({"id":id.to_string()}))
             }
-            "websocket.list" => {
+            "sse.open" => {
+                ensure!(self.pipe.is_some() && !self.streaming(), Validation);
+                let tags = serde_json::from_value(value["tags"].clone()).context(Validation)?;
+                let reservation = self.reserve_response(context, limits)?;
+                let (session, response) = context.open_sse(tags)?;
+                let response = reservation.retain(response, limits.max_body_bytes, true)?;
+                Ok(json!({"id": session.id().to_string(), "response": response}))
+            }
+            "sse.send" | "sse.close" => {
+                let id = field(&value, "id")?.parse().context(Validation)?;
+                let session = context.sse_session(id)?;
+                if name == "sse.send" {
+                    let data = field(&value, "data")?;
+                    ensure!(data.len() <= limits.max_body_bytes, Validation);
+                    session.send(context, data)?;
+                } else {
+                    session.close(context)?;
+                }
+                Ok(Value::Null)
+            }
+            "websocket.list" | "sse.list" => {
                 let tag = value
                     .get("tag")
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_str().context("invalid tag"))
                     .transpose()?;
-                Ok(json!(context
-                    .websockets(tag)?
-                    .iter()
-                    .map(|s| s.id().to_string())
-                    .collect::<Vec<_>>()))
+                let ids = if name == "sse.list" {
+                    context
+                        .sse_sessions(tag)?
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect::<Vec<_>>()
+                } else {
+                    context
+                        .websockets(tag)?
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect::<Vec<_>>()
+                };
+                Ok(json!(ids))
             }
             "websocket.auto_response.get" => Ok(json!(context.websocket_auto_response()?)),
             "websocket.auto_response" => {
@@ -673,6 +818,74 @@ fn frame_limit(bytes: usize, limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: vec![1, 2, 3],
+            stream: None,
+            headers: Vec::new(),
+            websocket: None,
+            write_position: None,
+            observed_position: None,
+        }
+    }
+
+    fn response_session() -> Result<(Session, String)> {
+        let session = Session::default();
+        let metadata = session
+            .reserve_response_slot(1)?
+            .retain(response(), 3, false)?;
+        Ok((session, field(&metadata, "forward")?.into()))
+    }
+
+    #[test]
+    fn pending_response_fetch_reserves_capacity_until_settled() -> Result<()> {
+        let session = Session::default();
+        let first = session.reserve_response_slot(1)?;
+        assert!(session.reserve_response_slot(1).is_err());
+        drop(first);
+
+        let oversized = session.reserve_response_slot(1)?;
+        assert!(oversized.retain(response(), 2, false).is_err());
+
+        let accepted = session.reserve_response_slot(1)?;
+        let metadata = accepted.retain(response(), 3, false)?;
+        assert!(session.reserve_response_slot(1).is_err());
+        let (forwarded, _) = session.take_response(field(&metadata, "forward")?, true)?;
+        assert_eq!(forwarded.body, [1, 2, 3]);
+        assert!(session.reserve_response_slot(1).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_response_read_cannot_restore_a_capability() -> Result<()> {
+        let (session, id) = response_session()?;
+        let (reading, mut cancelled) = session.start_response_read(&id)?;
+        assert_eq!(session.responses.lock().unwrap().live.len(), 1);
+        assert!(session.start_response_read(&id).is_err());
+
+        let slot = session.responses.lock().unwrap().live.remove(&id);
+        drop(slot);
+        assert!(cancelled.changed().await.is_err());
+        assert!(reading.restore().is_err());
+        assert!(session.take_response(&id, true).is_err());
+        assert!(session.responses.lock().unwrap().live.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_response_read_releases_admission() -> Result<()> {
+        let (session, id) = response_session()?;
+        let (reading, _) = session.start_response_read(&id)?;
+        reading.restore()?;
+        let (reading, cancelled) = session.start_response_read(&id)?;
+        assert_eq!(reading.response.as_ref().unwrap().body.capacity(), 0);
+        drop(reading);
+        assert!(cancelled.has_changed().is_err());
+        assert!(session.responses.lock().unwrap().live.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn inbound_frames_use_raw_byte_limits_before_language_encoding() {

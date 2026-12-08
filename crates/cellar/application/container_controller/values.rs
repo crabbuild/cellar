@@ -259,6 +259,19 @@ pub trait ExecutionControllerBackend: Send + Sync + 'static {
         unresolved: Vec<ExecutionPendingOperation>,
     ) -> crate::application::HandlerFuture<()>;
 
+    /// Before reopening the controller, reassert the durable high-water
+    /// fence and account for unresolved operations. Backends that stop their
+    /// workloads on reopen must keep them stopped during fence restoration.
+    /// This call carries no permission to start or replay business work.
+    fn restore_fence(
+        self: std::sync::Arc<Self>,
+        previous: Option<ExecutionClaim>,
+        successor: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> crate::application::HandlerFuture<()> {
+        self.revoke(previous, successor, unresolved)
+    }
+
     /// Permanently fence the old Cellar hosts/history as well as all external
     /// execution before a fresh incarnation is admitted. The recovery secret
     /// authorizes this request; it is not a fencing proof. Integrations must use

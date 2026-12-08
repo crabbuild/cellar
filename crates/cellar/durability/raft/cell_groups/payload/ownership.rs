@@ -7,7 +7,7 @@ use super::*;
 use object_store::{PutOptions, UpdateVersion};
 use std::collections::BTreeSet;
 
-const MAX_CONTROL_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_PINS: usize = 128;
 
 // Reserved framework scope for command-to-archive ownership handoff.
@@ -24,6 +24,20 @@ pub(in crate::raft::cell_groups) struct PayloadRootOwner {
     pub identity: [u8; 32],
     pub generation: u64,
     pub confirmed: bool,
+}
+
+pub(super) fn reclaims_archive_root(
+    root: &PayloadRootOwner,
+    scope: [u8; 32],
+    watermark: u64,
+    pending: &BTreeSet<u64>,
+    protected: &BTreeSet<(u64, [u8; 32])>,
+) -> bool {
+    root.scope == scope
+        && root.generation >= 2
+        && root.generation <= watermark
+        && !pending.contains(&root.generation)
+        && !protected.contains(&(root.generation, root.identity))
 }
 
 pub(super) struct Reader {
@@ -107,15 +121,15 @@ impl Drop for Reader {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct State {
+pub(super) struct State {
     format: u8,
-    reference: CellGroupPayloadReference,
+    pub(super) reference: CellGroupPayloadReference,
     revision: u64,
-    upload: bool,
-    retired: bool,
-    collected: bool,
-    roots: BTreeSet<PayloadRootOwner>,
-    readers: BTreeSet<[u8; 16]>,
+    pub(super) upload: bool,
+    pub(super) retired: bool,
+    pub(super) collected: bool,
+    pub(super) roots: BTreeSet<PayloadRootOwner>,
+    pub(super) readers: BTreeSet<[u8; 16]>,
 }
 
 impl State {
@@ -160,31 +174,6 @@ impl State {
 pub struct CellGroupPayloadHold {
     reference: CellGroupPayloadReference,
     root: [u8; 32],
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct CellGroupPayloadCollectionLimits {
-    /// Maximum complete ownership inventory. Exceeding this bound refuses the
-    /// pass before deleting anything; listing order cannot starve later keys.
-    pub max_scan_objects: usize,
-    pub max_delete_objects: usize,
-}
-
-impl Default for CellGroupPayloadCollectionLimits {
-    fn default() -> Self {
-        Self {
-            max_scan_objects: 256,
-            max_delete_objects: 64,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CellGroupPayloadCollectionReport {
-    pub scanned_objects: usize,
-    pub protected_objects: usize,
-    pub deleted_objects: usize,
-    pub deleted_bytes: u64,
 }
 
 impl CellGroupPayloadStore {
@@ -275,7 +264,7 @@ impl CellGroupPayloadStore {
             .child(hex::encode(reference.allocation))
     }
 
-    async fn load_ownership(
+    pub(super) async fn load_ownership(
         &self,
         reference: &CellGroupPayloadReference,
     ) -> Result<(State, UpdateVersion)> {
@@ -286,7 +275,7 @@ impl CellGroupPayloadStore {
         Ok((state, version))
     }
 
-    async fn load_ownership_at(&self, path: &Path) -> Result<(State, UpdateVersion)> {
+    pub(super) async fn load_ownership_at(&self, path: &Path) -> Result<(State, UpdateVersion)> {
         let response = self.store.get(path).await?;
         if response.meta.size > MAX_CONTROL_BYTES as u64
             || response.range.start != 0
@@ -355,7 +344,7 @@ impl CellGroupPayloadStore {
         Ok(())
     }
 
-    async fn change_ownership(
+    pub(super) async fn change_ownership(
         &self,
         reference: &CellGroupPayloadReference,
         mut change: impl FnMut(&mut State) -> Result<bool>,
@@ -547,25 +536,28 @@ impl CellGroupPayloadStore {
         crate::asyncrt::timeout_at(deadline, async {
             let prefix = self.prefix.child("ownership");
             let mut objects = self.store.list(Some(&prefix));
+            let reclaimable = |root: &PayloadRootOwner| {
+                reclaims_archive_root(root, scope, watermark, pending, protected)
+            };
             // Complete bounded inventory; a partial scan cannot retire roots.
-            let mut references = Vec::new();
+            let mut candidates = Vec::new();
+            let mut scanned = 0;
             while let Some(object) = objects.try_next().await? {
-                if references.len() == max_objects {
+                if scanned == max_objects {
                     return Err(CellGroupPayloadError::Overloaded);
                 }
+                scanned += 1;
                 let (state, _) = self.load_ownership_at(&object.location).await?;
-                references.push(state.reference);
+                if state.roots.iter().any(&reclaimable) {
+                    candidates.push(state.reference);
+                }
             }
-            for reference in references {
+            // Recheck candidates under CAS. New pins on other records can
+            // remain protected until another complete inventory.
+            for reference in candidates {
                 self.change_ownership(&reference, |state| {
                     let before = state.roots.len();
-                    state.roots.retain(|root| {
-                        root.generation < 2
-                            || root.scope != scope
-                            || root.generation > watermark
-                            || pending.contains(&root.generation)
-                            || protected.contains(&(root.generation, root.identity))
-                    });
+                    state.roots.retain(|root| !reclaimable(root));
                     Ok(before != state.roots.len())
                 })
                 .await?;
@@ -619,111 +611,6 @@ impl CellGroupPayloadStore {
                 Ok(changed)
             }),
         )
-        .await
-        .map_err(|_| CellGroupPayloadError::DeadlineExceeded)?
-    }
-
-    /// Bounded collection against persistent upload, root and reader pins.
-    /// Mark retirement by CAS before DELETE; no later acquire or publish can
-    /// reuse that allocation. Unknown owners never expire by wall-clock time.
-    pub async fn collect(
-        &self,
-        limits: CellGroupPayloadCollectionLimits,
-        timeout: Duration,
-    ) -> Result<CellGroupPayloadCollectionReport> {
-        if !(1..=65_536).contains(&limits.max_scan_objects)
-            || limits.max_delete_objects > limits.max_scan_objects
-        {
-            return Err(CellGroupPayloadError::Invalid("payload collection limits"));
-        }
-        let workspace = CellGroupPayloadPool::workspace(self.pool.limits.max_payload_bytes)?
-            .checked_add(limits.max_scan_objects * 512)
-            .ok_or(CellGroupPayloadError::Overloaded)?;
-        let _permit = self
-            .pool
-            .acquire(workspace)
-            .ok_or(CellGroupPayloadError::Overloaded)?;
-        let deadline = self.deadline(timeout)?;
-        crate::asyncrt::timeout_at(deadline, async {
-            let prefix = self.prefix.child("ownership");
-            let mut objects = self.store.list(Some(&prefix));
-            let mut report = CellGroupPayloadCollectionReport::default();
-            let mut candidates = Vec::new();
-            // Validate the complete bounded inventory before deleting anything.
-            // ObjectStore listing order is unspecified; a truncated first page
-            // would repeatedly visit tombstones and silently starve later keys.
-            while let Some(object) = objects.try_next().await? {
-                if report.scanned_objects == limits.max_scan_objects {
-                    return Err(CellGroupPayloadError::Overloaded);
-                }
-                report.scanned_objects += 1;
-                if object.size > MAX_CONTROL_BYTES as u64 {
-                    return Err(CellGroupPayloadError::Invalid("ownership object length"));
-                }
-                let (candidate, _) = self.load_ownership_at(&object.location).await?;
-                if candidate.upload || !candidate.roots.is_empty() || !candidate.readers.is_empty()
-                {
-                    if candidate.roots.iter().any(|root| root.confirmed) {
-                        if candidate.reference.length > self.pool.limits.max_payload_bytes as u64 {
-                            return Err(CellGroupPayloadError::Invalid("collector payload limit"));
-                        }
-                        self.read(&candidate.reference, deadline)
-                            .await?
-                            .ok_or(CellGroupPayloadError::Missing)?;
-                    }
-                    report.protected_objects += 1;
-                    continue;
-                }
-                candidates.push(candidate.reference);
-            }
-            for reference in candidates {
-                if report.deleted_objects == limits.max_delete_objects {
-                    break;
-                }
-                let retired = self
-                    .change_ownership(&reference, |state| {
-                        if state.upload || !state.roots.is_empty() || !state.readers.is_empty() {
-                            return Ok(false);
-                        }
-                        let changed = !state.retired;
-                        state.retired = true;
-                        Ok(changed)
-                    })
-                    .await;
-                retired?;
-                let (state, _) = self.load_ownership(&reference).await?;
-                if !state.retired {
-                    report.protected_objects += 1;
-                    continue;
-                }
-                let bytes = match self.store.head(&self.path(&reference)).await {
-                    Ok(object) => Some(object.size),
-                    Err(object_store::Error::NotFound { .. }) => None,
-                    Err(error) => return Err(error.into()),
-                };
-                match self.store.delete(&self.path(&reference)).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                self.change_ownership(&reference, |state| {
-                    if !state.retired {
-                        return Err(CellGroupPayloadError::Conflict);
-                    }
-                    let changed = !state.collected;
-                    state.collected = true;
-                    Ok(changed)
-                })
-                .await?;
-                if let Some(bytes) = bytes {
-                    report.deleted_objects += 1;
-                    report.deleted_bytes = report
-                        .deleted_bytes
-                        .checked_add(bytes)
-                        .ok_or(CellGroupPayloadError::Overloaded)?;
-                }
-            }
-            Ok(report)
-        })
         .await
         .map_err(|_| CellGroupPayloadError::DeadlineExceeded)?
     }

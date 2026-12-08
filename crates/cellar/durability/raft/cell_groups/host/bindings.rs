@@ -424,6 +424,49 @@ impl CellGroupHost {
         Ok(route)
     }
 
+    /// Admit broker redrive along the destination consumer's declared DLQ edge.
+    /// This capability is separate from ordinary application binding lookup.
+    pub(crate) fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let namespaces = &self.inner.namespaces;
+        let (source_key, owner) =
+            select_queue(namespaces, Some(source.cluster), source.cell.as_str())?;
+        if source_key != (source.cluster, source.namespace)
+            || owner.class.cell_configuration_digest() != Some(configuration)
+        {
+            return Err(CellDispatchError::Registration(
+                RegistrationError::ContractMismatch,
+            ));
+        }
+        let (target_key, target) = select_queue(namespaces, Some(source.cluster), scope)?;
+        if !owner.class.allows_cell_binding(scope)
+            && !target
+                .class
+                .queue_redrives_from(scope, source.cell.as_str())
+        {
+            return Err(CellDispatchError::Execution(
+                crate::raft::execution::ExecutionError::Refused(
+                    cellar_logic::consensus::CommandFailure::UnsupportedCapability,
+                ),
+            ));
+        }
+        let mut route = route(
+            target_key,
+            target,
+            scope,
+            crate::application::queue::ACCEPT_TRANSFER,
+            Access::Binding,
+        )?;
+        route.history_hint = target.dispatcher.applied_history_hint(log, &route.cell)?;
+        Ok(route)
+    }
+
     /// A stateless native caller can select only its immutable deployment's
     /// declared factory. Multiple loaded namespaces remain ambiguous.
     pub(crate) fn native_ingress_route(
@@ -581,12 +624,13 @@ impl CellGroupHost {
         )
     }
 
-    /// Reuse a stateless get's already authorized route without consuming a
+    /// Reuse a stateless KV read's already authorized route without consuming a
     /// second request. The caller still performs ordinary history selection
     /// before using this query route; this metadata grants no serving authority.
     pub(crate) fn kv_inline_read_route(
         &self,
         selected: &Route,
+        method: &str,
     ) -> Result<Option<Route>, CellDispatchError> {
         self.inner.check_lifecycle()?;
         let target = self
@@ -594,12 +638,12 @@ impl CellGroupHost {
             .namespaces
             .get(&(selected.cluster, selected.namespace))
             .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
-        if target.class.binding_contract("__kvGet").as_ref() != Some(&selected.contract) {
-            return Ok(None);
-        }
-        let Some(contract) = target.class.kv_inline_read_contract() else {
+        let Some(contract) = target.class.kv_inline_read_contract(method) else {
             return Ok(None);
         };
+        if target.class.binding_contract(method).as_ref() != Some(&selected.contract) {
+            return Ok(None);
+        }
         if contract.kind != crate::application::consensus::OperationKind::Query {
             return Err(CellDispatchError::Invalid("KV inline query contract"));
         }

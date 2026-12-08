@@ -33,7 +33,7 @@ records follow-up implementation and qualification.
 | --- | --- | --- |
 | WebSocket sessions | Increments 1–4 (#215, #228, #242, #255), plus [JavaScript](language-adapters.md#increments) (#265) and [Python](progress.md#cg-17-python-cells-on-shared-groups-language-adapters-increment-3) (#269). Native, Axum and RustFS scoped results retain their respective source revisions. | Independent voter processes, owner partitions, CG17-08 lifecycle coverage and the coverage ledger. Renewal refusal under a stale term has unit coverage. |
 | Assets, loaders, facets and HTML | Assets (#220) resolve through a fenced deployment owner. Critical sections and HTML rewriting (#229, #236) passed native RF3 in four profiles. Worker Loader runs with activation ownership (#263). | Assets ownership units and direct native and Axum Assets ingress. RustFS coverage for critical sections and HTML. Facets require a reviewed child database layout covering replicated images, archives and recovery. |
-| Container interactive, port and volume contracts | Interactive `Container::exec` through claim-checked custody (#253), `Port::wait_ready` and `Port::fetch` through an isolated relay (#264), and generation and term fencing, leased relays and `Port::upgrade_websocket` (#273). The [provider-volume recovery design](provider-volume-recovery.md) is proposed (#273). | The local [increment 4](handoff.md#invocation-scoped-port-follow-up) and [Docker outbound](handoff.md#outbound-interception-checkpoint) follow-ups passed scoped in-process RF3 with native Docker and real RustFS. Land those follow-ups and finish reviewing the volume design. Full lease and owner lifecycle coverage, independent voters and a real SIGKILL remain due. |
+| Container interactive, port and volume contracts | Interactive `Container::exec` through claim-checked custody (#253), `Port::wait_ready` and `Port::fetch` through an isolated relay (#264), and generation and term fencing, leased relays and `Port::upgrade_websocket` (#273). The [provider-volume recovery design](provider-volume-recovery.md) was approved on 2026-12-06. Its provider side, an independent Docker volume custody authority with typed checkpoint and restore, is [implemented without qualification](provider-volume-recovery.md#implementation-status). | The local [increment 4](handoff.md#invocation-scoped-port-follow-up) and [Docker outbound](handoff.md#outbound-interception-checkpoint) follow-ups passed scoped in-process RF3 with native Docker and real RustFS. Land those follow-ups. Bind volume manifests to the exact cell archive cut, add managed Sandbox recovery into a fresh history, and qualify the custody plugin against a real Engine. Full lease and owner lifecycle coverage, independent voters and a real SIGKILL remain due. |
 | Auxiliary and streamed HTTP | Critical sections and HTML rewriting (#229), abort timers and bounded request and response bodies (#256, #258), Worker Loader (#263) and invocation-owned TCP sockets (#270). | SSE and other long-lived streams. Shared invocations drain responses within the result bound and original deadline before publishing a receipt. |
 | SQL sessions, KV TTL and revisions | Sessions use one primary bookmark through the ordinary binding. Shared KV expiry commits through `kv/raft_expiry.rs`. Real RustFS SQL 3/3 and KV 2/2 functions passed at `1b6dfb3f7`. | Case 26 through runner increment 4, SQL and KV under `retry` and `leader`, and case 30 clock discontinuities. Main superseded `codex/cg17-atomic-kv-expiry`. |
 | Filesystem GC | Shared filesystem and payload roots pass their scoped checkpoints. | Case 27's conformance profile through shared storage: descriptors, rename and unlink with open handles, quotas, bounded revision-aware GC and `delete_all` refusals. Case 25's collection against retained cuts, readers, transfers and pending uploads. |
@@ -130,11 +130,183 @@ ambiguous event outcomes remain required for case 10 under priority 1 below.
 
 ## CG-17 closure priorities
 
-The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
-completion contract. The inventory is partial, the declared Rust target has no
-full `primitives_*` acceptance drivers, and no complete coverage report is
-accepted. Existing focused tests are useful implementation evidence; renaming or
-aliasing them cannot fill missing public operations or lifecycle coverage.
+The [implementation closeout](handoff.md#implementation-closeout) prioritizes
+invocation settlement, container ownership and guest adapter recovery in
+[PR #314](https://github.com/crabbuild/cellar/pull/314). Scoped runs establish the
+behaviors they exercise. The [32 formal acceptance oracles](primitive-acceptance-cases.md)
+still require the declared symbols, faults and deployment cells through their
+normal public APIs. The inventory is partial, several scenarios lack runnable
+drivers, and no complete coverage report is accepted.
+
+### Current-main audit at `f73830937`
+
+CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. Since #330 the
+declared test target names all 32 cases. Cases 2, 4, 9, 14, 26 and 30 run
+delivered drivers over scoped guest, Queue, SQL or KV paths, and case 31 runs
+the catalog oracle. The other 25 are ignored with their blockers and fail
+when run; the [case driver map](primitive-runner.md#case-driver-map) lists
+them. With the
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody),
+the partial catalog lists 38 entries, 2,619 classified symbols, 2,878
+unclassified symbols and 6,560 required coverage cells across 3,200 planned
+executions.
+
+No required cell names eight CG-17 cases: 1, 3, 8, 22, 23, 24, 28 and 29.
+`check-catalog` lists them as `cases_without_cells`, and a reviewed catalog
+refuses until each has cells. Only the verifier's own cases, 20 and 31, need
+none.
+
+The export audit passes in all three feature modes on macOS: 9,726 compiled
+symbols, 5,299 of them required. #333 classifies the 64 exports outside the
+four groups that await an
+[owner decision](sdk-export-classification.md#unclassified-exports-and-options)
+under the [same rules](sdk-export-classification.md#later-classifications).
+The 46 Cloudflare, Daytona, Modal and Runloop provider exports join
+`container`, the nine native SSE session exports join `websocket`, eight
+shared-facet database interfaces join `raft-sql-effects` and
+`RaftClass::facet_class` joins `auxiliary`. The catalog then lists 2,683
+classified symbols and 2,814 unclassified exports, with 6,560 required cells
+unchanged. Every unclassified export is in one of the four groups:
+`consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
+operator types 797, and Fleet durability, actor and host filesystem 164.
+
+The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
+supported. Their container cells need real provider accounts and stay open,
+not waived, until test accounts are provided. Provider keys live only in the
+private lab environment and are never committed.
+
+The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
+previous late-archive progress and publication counterexamples as historical
+controls. The managed recovery freeze addresses both schedules. On 2026-12-06,
+both remaining progress gaps closed against the implemented rules, and strict
+mode passed with no open gap. The receipt owner settles an abandoned invocation
+exactly once. The continued archive inventory from #312 drains garbage behind a
+protected prefix. Their previous policies remain historical controls; see the
+[closed gaps](qualification.md#closed-progress-gaps). The owner's physical
+fault runs remain required, and so does a production owner for archive
+collection with its restart and real-store qualification. No model result
+accepts a formal CG-17 case.
+
+The task gate also requires CG-13 and retained evidence for completed
+dependencies. Plan validation still stops at the missing CG-01 record.
+Keep real Docker and RustFS runs source-pinned and admit case evidence
+only after the full public-path, fault and deployment requirements pass.
+
+The first [Docker and RustFS pilot](primitive-runner.md#docker-platform)
+verified 13 coverage cells across five passing executions. SQL retry
+passed at managed materialized Quorum and managed extent S3. Managed SQL
+voter replacement and Queue retry passed at materialized Quorum. Signed KV
+edit retry passed at extent S3. The managed extent-S3 KV clock execution
+failed its rewind assertion. It began the readbacks 1,663 ms before the
+original expiry and completed the observation 1,722 ms after that expiry.
+Two traced reruns failed at the initial native TTL put and at the later
+rearm assertion, respectively. The second reached the rearm after the
+before-expiry readbacks. The rearm fixture now bounds relative expiration
+using the committed expiry cutoff and the receiver's wall samples, as the
+KV implementation does. A Docker rerun at fixture-only `d84ba60c3` used the
+same voter and CLI binaries. Its extent-S3 readback batch still took 3,673 ms
+with 968 ms left before the original expiry. Two voter-side resource reads
+completed in 18 and 19 ms. The full readback batch missed the rewind window
+before reaching the rearm assertion. The managed extent-Quorum control on
+the same fixture snapshot passed the SDK, native HTTP and Axum cells,
+including the rearm and newer-generation readbacks. A second extent-S3
+rerun traced the exact SDK absent readback. The batch took 4,427 ms with
+951 ms left before expiry. The SDK command took 4,417 ms, including 3,543 ms
+in its callback.
+
+Two fresh managed extent-S3 runs at the same fixture revision then passed
+the SDK, native HTTP and Axum cells with binding phases enabled. The
+readback batches took 902 and 1,079 ms with 1,611 and 1,771 ms available
+before the first original expiry, respectively. The SDK callbacks spent
+777 and 888 ms across source proof, target reservation, source arm and the
+child receipt. The earlier failures remain in the report. Its six distinct
+passing cells cover the managed extent profiles at occupancy one, with
+both durability minima. The intermittent deadline and the full clock case
+remain open. The slow callback has yet to recur with its binding phases
+enabled.
+
+The signed KV edit identity is now a cataloged operator primitive. Its
+ledger binds the exact signed edit to the original history and revision
+after receipt replay and changed-input refusal. The compiled export audit
+has 84 additional exports still absent from the catalog.
+
+Three further managed extent-S3 clock runs at `9a9ecb2fa` used independent
+Docker voters, RustFS and the original deadlines. Two passed. In the third,
+the readback batch took 21,637 ms with 1,344 ms left before the first original
+expiry. Native HTTP and Axum waited about 3,070 ms for archive proof. The
+SDK callback spent 6,766 ms reaching source proof, 3,760 ms on target
+reservation, 4,986 ms reaching the source arm proof and 5,026 ms obtaining
+the child result. An independent host build overlapped the slow attempt.
+The trace locates latency at the durability waits and leaves its cause
+open. A fourth run on the same image, without the host build and with
+archive tracing enabled, passed all three paths. Its readback took 1,378 ms
+with 1,770 ms remaining, and the SDK source and target ran on the same
+voter. The four-run report retains the failed attempt alongside the three
+passes. The earlier deadline failures remain relevant.
+
+On main `42d509387`, five real RustFS runs of the ordinary provider SDK
+matrix passed in both image modes and at both minima. Extent/S3 Create
+took 556–828 ms across those runs. Twelve additional isolated extent/S3
+Create runs took 547–702 ms. These runs kept the original five-second
+deadline. The earlier intermittent latency remains open.
+The managed extent/S3 KV clock rerun on the same revision built and
+provisioned independent Docker voters. The runner stopped before the
+workload because the KV driver's declared coverage omitted six
+expiry-witness symbols that #318 had placed in the `kv-binding` entry.
+Every `kv-binding` execution stopped there, and the KV binding probe failed
+without a deployment. The symbols are harness instruments, not KV binding
+operations: the coverage app's ingress calls them to read each voter's KV
+expiry rows, and they live in the hidden `consensus::verification` module of
+unstable verification interfaces. A driver claim on its SDK, native and Axum
+paths would be false. The
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody)
+moves `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
+`unclassified` with the other verification exports, which await an owner
+decision. The enum's three variants leave the catalog, because the audit
+requires an enum's variants only when one of them is classified. The probe
+now passes without a deployment; the Docker rerun is pending.
+
+The private S3 settlement output-loss fixture now arms the archive write
+fault at the committed command's typed output handoff. The old fixture
+searched for an operation name inside uploaded bytes and missed the cut
+even as RustFS published later archive positions. The replacement passed
+with the development store and real RustFS in both image modes. It keeps
+the original deadlines and checks that the maintenance receipt is
+reconciled under the original ID before application traffic. The original
+parent and child return `Interrupted` and the child's committed state advances
+only on the next invocation. Separate RustFS controls exercised receipt,
+client and full-image capacity. Those controls used in-process voters.
+The independent Docker extent/S3 capacity probe also passed on main
+`42d509387` with a voter process kill and the original deadlines.
+
+At `390d7b625`, three managed extent-S3 capacity probes passed on
+independent Docker voters with RustFS. The same-group, forwarded source
+loss and forwarded target loss runs preserved the original interruption
+receipts and the full 128 KiB target. Each reused exactly one receipt slot
+and refused the next admission. The runner observed the selected SIGKILL
+and both survivor exits. The target-loss run recorded one startup restart
+before the cut. The five-second command and kill budget and the 60-second
+reconciliation budget stayed in force. Reservation-reply loss,
+business-reply loss and independent S3 WAL pressure remain open.
+
+The managed disaster fixture now acquires archive holds inside its owning
+execution domain. Both seal catch-up regressions passed locally with the
+original timeout. Initial Linux Docker and RustFS diagnostics stopped at
+unobserved recovery confirmation cuts. Those test images omitted the Python
+fence controller and the cold recovery operator. With those dependencies
+restored, both cuts reached the cold operator, which rejected the lab's
+initial namespace prefix. The corrected lab uses a fresh `cell-groups/`
+prefix that satisfies the operator's isolation check. On `39f09f62c`,
+`rustfs_transition_disaster_selects_complete_closure` passed for unpublished
+parents and published child S3 tails in both image modes with the original
+deadlines. The run retained the cold operator's independent fence, replay,
+and refusal checks. An isolated published-child run returned `Unavailable`
+at source capture on materialized images. A fresh repeat of
+`rustfs_disaster_retry_and_old_token_refusal` passed in both image modes,
+including retries with the original command IDs and refusal of old tokens.
+This fixture runs its Raft hosts in one test process. The later
+[managed recovery freeze](qualification.md#recovery-progress-when-the-archive-advances)
+adds a late acknowledged write and confirmation-loss checks to that harness.
 
 ### Priorities after #276
 
@@ -146,12 +318,21 @@ exports and 6,560 required cells for the listed entries. The matrix includes
 The [handoff](handoff.md#remaining-work-in-the-users-order) records proof and
 qualification limits for each adapter.
 
-| Order | Gap | Closing check |
+The [current handoff](handoff.md#current-cg-17-handoff-through-main-01bac7db2)
+tracks the consolidated [PR #314](https://github.com/crabbuild/cellar/pull/314)
+against main `01bac7db2`. The PR catalog classifies 2,471 public symbols
+across 38 entries and lists 6,560 required cells. Another 2,797 compiled
+exports still need classification.
+
+| Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
-| P0. Settle the exact child at capacity | [#278](https://github.com/crabbuild/cellar/pull/278) adds the private current prepare read, target reservation and routing that keeps the original identity. Connect the ordinary named call to a durable source arm and pre-arm abort. Publish target consumption or in-place retirement under the same turn. | Fill receipt, client and physical byte budgets separately and together. Lose the reservation reply, then the business reply in a separate run. Kill or move the relevant owner and recover against independent counters and business state. Require Quorum or S3 proof of the original child and the original parent receipt or typed `Interrupted`. |
-| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. A native RustFS run passed six managed materialized/Quorum SQL and KV leader cells. The constrained KV baseline read, full SQL/KV leader profiles and the public unmanaged replacement operation remain open. | Reuse the Docker journal and independent public ledgers for SDK, Native HTTP and Axum. Exercise process death, minority refusal with node leases intact, catch-up, measured replacement and retained restart. Preserve real bookmarks and history-qualified revisions, external payloads and TTLs. |
-| P0. Qualify provider, network and language owners | Main includes invocation-scoped ports, Docker outbound interception and guest binding fixtures. The public port and interception checks have scoped in-process RustFS evidence. The proposed volume design specifies capture, retention and fenced install. Guest coverage has focused RPC and CPython binding passes, plus a Node Docker diagnostic target. | Kill holders at the provider acknowledgement boundary and prove stale claims and callbacks refuse. Exercise WebSocket shutdown, provider reconciliation and volume restore. Trace the original Queue delivery across guest entry, SQL and broker settlement in V8, Node and CPython. Finish the lifecycle cases and physical staging and run the 1,184 language cells. |
-| P1. Close the rest of the public surface | Queue partial leases and DLQ, EventStream replay and outbox/inbox, Workflow external effects and compensation, autonomous alarms and cron, filesystem and Blob recovery, and the auxiliary APIs still have open public contracts or fault oracles. | Reuse the physical process, clock and disk controls built for SQL and KV. Preserve the family-specific receipt, generation, bytes and expiry assertions. Classify the remaining exports and run every reviewed case and cell on one source. |
+| P0. Settle the exact child at capacity | Independent Docker voters with RustFS passed separate source and target leader kills with a full 128 KiB target and exhausted receipt and client quotas at materialized Quorum and extent S3. The extent-S3 same-group cut also passed. All returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Run the independent S3 WAL-pressure cut. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
+| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback. Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
+| P0. Qualify provider, network and language owners | Supervised Destroy passed at materialized Quorum and extent S3. Engine runs also proved materialized Quorum provider restart, invocation relays and outbound interception after owner loss. Independent Docker and RustFS voters passed exact SQL reply loss on Node and V8 and both named Fetch reply-loss cuts on Node. All three runtimes passed hosted dependent typed RPC replay and parked context revocation. | Verify the lease callback and physical relay exit together on both Engine profiles. Implement the approved volume recovery fencing and validate capture and restore. Rerun the corrected CPython SQL, named Fetch and alarms. Close the compound S3 write deadline, prove forwarded delivery and held S3 recovery with independent guest voters, and run the 1,184 planned language cells for formal qualification. |
+| P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
+
+CG-15 owns combined fault and load qualification. CG-16 owns the public
+default switch and legacy removal after CG-17 qualification.
 
 The source prepare, target reservation and source arm must establish one
 durable ordering before the child runs. Advance the source sequence only
@@ -162,7 +343,7 @@ follow-up applies decision 5 to `Unfinished` receipts and skips prefixes
 pinned by payloads or an unconfirmed child settlement. Its regression fixtures check
 that a pruned invocation returns `CommandExpired`, drops completed child rows,
 and leaves pending children for recovery. The saturated child-recovery and
-byte-quota cases still need a recovery path and physical evidence.
+byte-quota cases still need physical evidence.
 
 A failed target retirement leaves the source at phase 4 with the original
 claim receipt pinned. A successor proves that receipt at the source minimum
@@ -174,12 +355,12 @@ limits, including when the child request lost its reply.
 The target retirement path can now prove an exact terminal receipt using a
 private linearizable read, with independent archive coverage at the S3
 minimum. That path consumes no receipt or client slot. Unfinished checkpoints
-and expired-through floors still go through writer exclusion. An untouched
-sequence needs a durable seal so a delayed request can never enter. That
-transition needs space for its receipt and any client row, including when a
-dependent request was delayed before target admission. The retirement request
-now binds the target cell history and the exact source claim input. That
-identity is a prerequisite for carrying the reservation across group movement.
+and expired-through floors still go through writer exclusion. The exact
+source arm and target reservation fence delayed requests. A proved pre-arm
+abort can observe vacancy without allocating a receipt or client slot. Under
+an arm, vacancy is a refusal that preserves the original obligation. The
+retirement request binds the target cell history and the exact source claim
+input across group movement.
 Test full count and byte quotas with independent source and target outages
 before accepting the owner.
 
@@ -191,8 +372,8 @@ visible while reproducing them within their original deadlines.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
-| 0. Close current combined failures | Close the three open native failures from current-main reruns: EventStream initial activation past its 3 s deadline, Axum SQL managed startup failing with `Raft storage: Closed`, and a loaded public SQL read without a response ([record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30)). Each of the seven original native gates passes alone on a lightly loaded host, and retained EventStream activation no longer loses 1.5 s to a stale vote hint. Then close managed stop ownership and rerun the original RustFS gates. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
-| 1. Finish public adapters | Complete [container port sessions](container-port-sessions.md#increments) and interception, and review the proposed volume recovery design. Implement the [unfinished-invocation owner](unfinished-invocations.md#increments), finish [language adapters](language-adapters.md#increments), and design SSE and facets. Close the adapter qualification gaps in the audit table. | Reuse public conformance workloads on shared groups and preserve ordinary Fleet/bucket behavior. Qualify provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 0. Close current combined failures | Close the three open native failures from current-main reruns: EventStream initial activation past its 3 s deadline, Axum SQL managed startup failing with `Raft storage: Closed`, and a loaded public SQL read without a response ([record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30)). None recurred on `f73830937`; one Axum SQL run that overlapped a host build failed its first operator call after a 2.4 s enrollment instead ([reruns](progress.md#cg-17-p0-blocker-reruns--2026-12-07)). Each of the seven original native gates passes alone on a lightly loaded host, and retained EventStream activation no longer loses 1.5 s to a stale vote hint. Then close managed stop ownership and rerun the original RustFS gates. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
+| 1. Finish public adapters | Complete [container port sessions](container-port-sessions.md#increments) and interception, and implement the approved volume recovery design. Implement the [unfinished-invocation owner](unfinished-invocations.md#increments), finish [language adapters](language-adapters.md#increments), and design SSE and facets. Close the adapter qualification gaps in the audit table. | Reuse public conformance workloads on shared groups and preserve ordinary Fleet/bucket behavior. Qualify provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
@@ -370,9 +551,9 @@ group apply. The priorities supported by that evidence are:
    refusal before enqueue. A sealed cell RPC is
    [definite only when no root checkpoint](progress.md#sealed-cell-rpc-refusals-after-a-checkpoint-stay-ambiguous--2026-11-29)
    of its invocation committed first.
-6. **Complete formal acceptance.** Of CG-17's 32 cases, only case 31 has an
-   [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29);
-   it passes against the still partial inventory.
+6. **Complete formal acceptance.** At this checkpoint, case 31 had the
+   first [entry point](progress.md#cg-17-case-31-coverage-acceptance-entry-point--2026-11-29)
+   and passed against the partial inventory.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
    queries now follow a route superseded by a split, merge or move.

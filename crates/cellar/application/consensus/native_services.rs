@@ -4,12 +4,14 @@
 
 use super::{AdmittedCellConfiguration, NativeCellConfiguration, RaftClass, RegistrationError};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationError> {
     let mut class = RaftClass::kv_service()?
         .initializer(
-            Sha256::digest(b"cellar-raft-kv-initializer-1").into(),
+            // Readers must honor the retained cutoff committed by expiry sweeps.
+            Sha256::digest(b"cellar-raft-kv-initializer-expiry-cutoff-1").into(),
             |_, _| Ok(()),
         )?
         .durable_callbacks()?;
@@ -35,10 +37,20 @@ pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationErro
         Sha256::digest(b"cellar-kv-ingress-sequence-1").into(),
         |query, input| query.sql_ingress_sequence(input),
     )?;
-    class = class.query(
-        crate::application::kv::read::OPERATION,
-        Sha256::digest(b"cellar-kv-inline-pinned-read-1").into(),
-        |query, input| {
+    use crate::application::kv::read::{self, InlineQuery};
+    for (name, digest, operation) in [
+        (
+            read::OPERATION,
+            b"cellar-kv-inline-pinned-read-1",
+            InlineQuery::Get,
+        ),
+        (
+            read::LIST_OPERATION,
+            b"cellar-kv-inline-pinned-list-1",
+            InlineQuery::List,
+        ),
+    ] {
+        class = class.query(name, Sha256::digest(digest).into(), move |query, input| {
             let request = super::native_rpc::decode_request(input)?;
             super::native_rpc::validate_identity(
                 "cellar-kv-service",
@@ -46,14 +58,15 @@ pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationErro
                 query.identity().cell.as_str(),
                 request.name.as_deref(),
             )?;
-            crate::application::kv::read::query(
+            read::query(
                 &query.storage(),
                 query.identity(),
                 request.args,
                 query.result_limit(),
+                operation,
             )
-        },
-    )?;
+        })?;
+    }
     class = class.with_kv_factory()?;
     let options = NativeCellConfiguration {
         do_classes: vec![crate::deploy::KV_CLASS.into()],
@@ -137,7 +150,7 @@ pub(in crate::application) fn queue_service(
     for method in [
         "__queueSend",
         "__queueMetrics",
-        "__queueDlqAcceptBatch",
+        crate::application::queue::ACCEPT_TRANSFER,
         crate::application::queue::OPERATOR,
     ] {
         let mut hash = Sha256::new();
@@ -180,6 +193,7 @@ pub(in crate::application) fn queue_service(
 pub(in crate::application) fn event_service(
     configuration: &AdmittedCellConfiguration,
     definitions: &[crate::application::event_stream::Definition],
+    successors: &BTreeMap<String, crate::application::event_stream::Successor>,
     catalog: bool,
 ) -> Result<RaftClass, RegistrationError> {
     use crate::application::event_stream as events;
@@ -188,11 +202,19 @@ pub(in crate::application) fn event_service(
         identity.update(b"cellar-raft-event-catalog-enrollment-1");
     } else {
         identity.update(b"cellar-raft-event-broker-enrollment-1");
+        identity.update(events::BROKER_SCHEMA.as_bytes());
     }
     identity.update(
         serde_json::to_vec(definitions)
             .map_err(|_| RegistrationError::Invalid("stream definitions"))?,
     );
+    if !successors.is_empty() {
+        identity.update(b"cellar-raft-event-successors-1");
+        identity.update(
+            serde_json::to_vec(successors)
+                .map_err(|_| RegistrationError::Invalid("stream successors"))?,
+        );
+    }
     let initial_definitions = definitions.to_vec();
     let initial_principal = configuration.script.clone();
     let mut class = RaftClass::event_service(catalog)?
@@ -212,15 +234,19 @@ pub(in crate::application) fn event_service(
         super::sql_ingress_identity::native_digest(),
         |query, input| query.sql_ingress_sequence(input),
     )?;
-    let mut enrollments = std::collections::BTreeMap::new();
-    for definition in definitions {
+    let mut enrollments = BTreeMap::new();
+    for (definition, initial) in definitions
+        .iter()
+        .map(|entry| (entry, true))
+        .chain(successors.values().map(|entry| (&entry.definition, false)))
+    {
         let intent = super::native_event_enrollment::CatalogEnrollment::new(
             &configuration.script,
             definition,
         )
         .map_err(|_| RegistrationError::Invalid("stream enrollment configuration"))?;
         class.event_configuration_bytes = class.event_configuration_bytes.max(intent.wire_bytes());
-        if catalog {
+        if catalog && initial {
             class.event_enrollment_bytes = class
                 .event_enrollment_bytes
                 .checked_add(
@@ -240,7 +266,10 @@ pub(in crate::application) fn event_service(
     let definitions: Arc<[events::Definition]> = definitions.to_vec().into();
     let principal = configuration.script.clone();
     let mut bindings = Vec::new();
-    for definition in definitions.iter() {
+    for definition in definitions
+        .iter()
+        .chain(successors.values().map(|entry| &entry.definition))
+    {
         events::Authority::deployment(&principal, definition)
             .map_err(|_| RegistrationError::Invalid("stream owner administration grant"))?;
         let grant = definition
@@ -262,9 +291,10 @@ pub(in crate::application) fn event_service(
             .into(),
         );
     }
+    let successors = Arc::new(successors.clone());
     class = class.with_cell_factory(Arc::new(move |context, _| {
         let cell = if catalog {
-            events::catalog::create_cell(&context)?
+            events::catalog::create_cell_with_successors(&context, successors.clone())?
         } else {
             events::broker::create_cell(&context)?
         };

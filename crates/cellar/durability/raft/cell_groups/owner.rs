@@ -1135,6 +1135,7 @@ impl CellGroupOwner {
             RaftReplicaRole::Removed
         };
         let checkpoint = cache.snapshot.get_metadata();
+        let marker = self.current.marker();
         Ok(super::CellGroupObservation {
             replica,
             status: self.status_at(&cache),
@@ -1147,7 +1148,9 @@ impl CellGroupOwner {
             },
             retained_entries: cache.entries.len(),
             queued_linearizable_reads,
-            cells: self.current.marker().root().cells(),
+            cells: marker.root().cells(),
+            manifest_position: marker.position(),
+            manifest_root: marker.root().digest(),
             archive_required: cache.archive_required,
         })
     }
@@ -2165,23 +2168,35 @@ impl CellGroupOwner {
             &cache.conf_state,
             &cache.membership,
         )?;
+        if next.unmanaged_repair != change.unmanaged.is_some() {
+            return Err(RuntimeError::Invalid("unmanaged repair admission".into()));
+        }
         if crate::raft::member_state::members(&next.conf).len() > self.options.max_members_per_group
         {
             return Err(RuntimeError::Overloaded);
         }
+        let committed = if next.unmanaged_repair {
+            // Promotion must cover the actual current committed frontier, even
+            // if a commit-only metadata publication is still catching up.
+            self.node
+                .raft
+                .raft_log
+                .committed
+                .max(cache.hard_state.commit)
+        } else {
+            cache.hard_state.commit
+        };
         for item in &change.change.changes {
             if item.get_change_type() == ConfChangeType::AddNode
                 && !cache.conf_state.voters.contains(&item.node_id)
-                && self
-                    .node
-                    .raft
-                    .prs()
-                    .get(item.node_id)
-                    .is_none_or(|p| p.matched < cache.hard_state.commit)
+                && self.node.raft.prs().get(item.node_id).is_none_or(|p| {
+                    p.matched < committed || (next.unmanaged_repair && !p.recent_active)
+                })
             {
                 return Err(RuntimeError::NotReady);
             }
         }
+        let revision = cache.membership.revision();
         drop(cache);
         let expected = entry.data.clone();
         let admission =
@@ -2192,7 +2207,16 @@ impl CellGroupOwner {
             admission,
             change.change.enter_joint() == Some(true),
         )?;
-        let result = self.node.propose_conf_change(Vec::new(), change.change);
+        let result = if let Some(unmanaged) = change.unmanaged {
+            unmanaged.append(
+                Term::new(self.node.raft.term),
+                revision,
+                &self.log.domain(),
+                || self.node.propose_conf_change(Vec::new(), change.change),
+            )?
+        } else {
+            self.node.propose_conf_change(Vec::new(), change.change)
+        };
         self.finish_log_admission(admission)?;
         if let Err(error) = result {
             let error = RuntimeError::from(error);

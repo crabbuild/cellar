@@ -331,6 +331,20 @@ pub async fn start_with_bindings(
     binding_classes: &[&str],
     configure: impl Fn(&mut cellar::fleet::LoadedDeployment),
 ) -> Result<Cluster> {
+    start_configured(application, deployment, binding_classes, |prepared| {
+        configure(&mut prepared.graph.primary);
+        Ok(())
+    })
+    .await
+}
+
+/// Start the shared cluster with additional cohosted applications.
+pub async fn start_configured(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    binding_classes: &[&str],
+    configure: impl Fn(&mut super::native::Prepared) -> Result<()>,
+) -> Result<Cluster> {
     let classes: Vec<_> = std::iter::once(deployment.class)
         .chain(binding_classes.iter().copied())
         .collect();
@@ -352,7 +366,7 @@ pub async fn start_with_bindings(
         // Shared commands answer after their durability proof.
         prepared.config.runtime.handler_budget = TIMEOUT;
         prepared.graph.primary.options.vars = deployment.vars.clone();
-        configure(&mut prepared.graph.primary);
+        configure(&mut prepared)?;
         urls.push(prepared.url.clone());
         let (node, server) = match deployment.ingress {
             Ingress::Native => (

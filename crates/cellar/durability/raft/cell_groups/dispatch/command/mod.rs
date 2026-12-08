@@ -14,7 +14,7 @@ use crate::application::consensus::CommandAdmission;
 use crate::raft::host_sql::cell_groups::{CellSqlReconciliationObservation, SqlCapacityWait};
 use crate::raft::{
     cell_groups::CellSqlStageMode,
-    execution::{CommandAttempt, CommandRequest},
+    execution::{binding_seal, CommandAttempt, CommandRequest, ReservedBinding},
 };
 use crate::storage::CommandInputs;
 use cellar_logic::cell_group::CellVersion;
@@ -35,10 +35,11 @@ pub struct CellCommandError {
     pub command: CommandId,
     /// Set when the command is offered to SQL staging or sent to a destination.
     /// It returns to the ambiguity of earlier attempts only when SQL refuses
-    /// that stage before enqueue, an exact seal retires that preparation, or
-    /// the destination's authenticated reply rejects that attempt. A cell RPC
-    /// sealed after committing a root checkpoint stays ambiguous, because that
-    /// checkpoint and its child calls outlive the seal. A definite
+    /// before enqueue or proves an overload before RPC entry, an exact seal
+    /// retires that preparation, or the destination's authenticated reply
+    /// rejects that attempt. A cell RPC sealed after committing a root
+    /// checkpoint stays ambiguous because that checkpoint and its child calls
+    /// outlive the seal. A definite
     /// `CommandFailure::Interrupted` reports committed checkpoints and a
     /// final transaction that cannot commit. Other definite errors report
     /// non-commit. Retry an ambiguous error with the same command identity.
@@ -113,6 +114,16 @@ impl CellCommandResponse {
         }
     }
 
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> Option<&GroupManifest> {
+        match &self.output {
+            CommandOutput::Local {
+                s3: Some(proof), ..
+            } => Some(proof.qualification_archive_marker()),
+            _ => None,
+        }
+    }
+
     pub fn result(&self) -> &[u8] {
         match &self.output {
             CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.result(),
@@ -172,6 +183,7 @@ pub struct CellCommandInvocation {
     admission_kind: CommandAdmission,
     cell: CellHistory,
     request: CellCommandRequest,
+    binding_arm: Option<binding_seal::PrepareSource>,
     inputs: CommandInputs,
     session: CellRoutingSession,
     attempt: Option<CellRouteAttempt>,
@@ -194,6 +206,7 @@ pub(crate) struct PendingCellCommand {
     dispatcher: CellGroupDispatcher,
     cell: CellHistory,
     request: CellCommandRequest,
+    binding_arm: Option<binding_seal::PrepareSource>,
     limits: CellRoutingLimits,
     cached: Option<ResolvedCellRoute>,
     captured: Option<CommandInputs>,
@@ -347,6 +360,7 @@ impl CellGroupDispatcher {
             dispatcher: self.clone(),
             cell,
             request,
+            binding_arm: None,
             limits,
             cached,
             captured,
@@ -359,6 +373,10 @@ impl CellGroupDispatcher {
 }
 
 impl PendingCellCommand {
+    pub(crate) fn bind_source_arm(&mut self, source: Option<binding_seal::PrepareSource>) {
+        self.binding_arm = source;
+    }
+
     pub(crate) fn retain_submission(
         &mut self,
         reservation: Option<crate::rpc_reservation::Reservation>,
@@ -401,6 +419,7 @@ impl PendingCellCommand {
             dispatcher,
             cell,
             request,
+            binding_arm,
             limits,
             cached,
             captured,
@@ -413,6 +432,54 @@ impl PendingCellCommand {
             command: request.id,
             ambiguous: false,
             cause: Box::new(cause),
+        };
+        if admission_kind.is_binding() != binding_arm.is_some() {
+            return Err(error(CellDispatchError::Execution(
+                ExecutionError::Refused(CommandFailure::UnsupportedCapability),
+            )));
+        }
+        let binding_deadline = if let Some(source) = &binding_arm {
+            let target = &source.request.target;
+            let valid_arm = matches!(
+                source.request.expected,
+                binding_seal::ExpectedSourceDecision::Armed(arm) if arm != [0; 32]
+            );
+            if !valid_arm
+                || source.cluster != cell.cluster.bytes()
+                || source.request.target_schema != dispatcher.class.schema_digest()
+                || !dispatcher.class.is_cell_rpc(&request.contract.operation)
+                || target.check_target(&cell).is_err()
+                || target.format != 1
+                || target.client != request.id.client.bytes()
+                || target.sequence != request.id.sequence()
+                || target.operation != request.contract.operation
+                || target.contract != request.contract.digest
+                || target.request_digest != command_request_digest(&request.input)
+                || crate::storage::raft_binding_recovery::durability(target.durability).ok()
+                    != Some(request.durability)
+                || target.retry_until_ms != request.retry_until_ms
+            {
+                return Err(error(CellDispatchError::Execution(
+                    ExecutionError::Refused(CommandFailure::CommandConflict),
+                )));
+            }
+            let now = dispatcher.domain.mono_ms().map_err(|_| error(closed()))?;
+            let wall = u64::try_from(crate::asyncrt::wall_ms())
+                .map_err(|_| error(CellDispatchError::Runtime(RuntimeError::NotReady)))?;
+            let remaining = source
+                .request
+                .deadline_unix_ms
+                .min(request.retry_until_ms)
+                .checked_sub(wall)
+                .filter(|remaining| *remaining > 0)
+                .ok_or_else(|| {
+                    error(CellDispatchError::Execution(ExecutionError::Refused(
+                        CommandFailure::CommandExpired,
+                    )))
+                })?;
+            Some(now.saturating_add(remaining))
+        } else {
+            None
         };
         let inputs = if let Some(inputs) = captured {
             inputs
@@ -431,7 +498,7 @@ impl PendingCellCommand {
                 .await
                 .map_err(|_| error(closed()))?
         };
-        let session = dispatcher
+        let mut session = dispatcher
             .directory
             .routing_session_bounded_in(
                 dispatcher.domain.clone(),
@@ -454,12 +521,18 @@ impl PendingCellCommand {
             )
             .map_err(|e| error(CellDispatchError::Routing(e)))?
             .using_cache(dispatcher.routes.clone());
+        if let Some(deadline) = binding_deadline {
+            session
+                .constrain_deadline(deadline)
+                .map_err(|cause| error(CellDispatchError::Routing(cause)))?;
+        }
         Ok(CellCommandInvocation {
             _submission: submission,
             dispatcher,
             admission_kind,
             cell,
             request,
+            binding_arm,
             inputs,
             session,
             attempt: None,
@@ -481,11 +554,13 @@ impl CellCommandInvocation {
     fn error(&self, cause: CellDispatchError) -> CellCommandError {
         let interrupted = matches!(cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
             if *command == self.request.id);
-        let application_overloaded =
-            matches!(cause.refusal(), Some(CommandFailure::ApplicationOverloaded));
+        let requires_recovery = matches!(
+            cause.refusal(),
+            Some(CommandFailure::ApplicationOverloaded | CommandFailure::InvocationRetired)
+        );
         CellCommandError {
             command: self.request.id,
-            ambiguous: application_overloaded || (self.ambiguous && !interrupted),
+            ambiguous: requires_recovery || (self.ambiguous && !interrupted),
             cause: Box::new(cause),
         }
     }
@@ -616,6 +691,41 @@ impl CellCommandInvocation {
         self.checked(result, attempt.deadline_ms())
     }
 
+    async fn prove_source_arm(
+        &self,
+        authority: &CellExecutionAuthority,
+        deadline: u64,
+    ) -> Result<Option<ReservedBinding>, CellDispatchError> {
+        let Some(source) = &self.binding_arm else {
+            return Ok(None);
+        };
+        let binding_seal::ExpectedSourceDecision::Armed(_) = source.request.expected else {
+            return Err(CellDispatchError::Invalid(
+                "binding command requires an arm",
+            ));
+        };
+        let now = self.dispatcher.domain.mono_ms().map_err(|_| closed())?;
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|remaining| *remaining != 0)
+            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+        let timeout =
+            std::time::Duration::from_millis(remaining.min(binding_seal::MAX_PREPARE_WAIT_MS));
+        self.dispatcher
+            .require_binding_source(source, timeout)
+            .await?;
+        authority.check().map_err(CellDispatchError::Runtime)?;
+        // The worker's activation fence carries this same target term across
+        // writer acquisition. Receipt admission then checks the exact row.
+        Ok(Some(ReservedBinding {
+            source_claim: source.request.target.source_claim,
+            due: source
+                .request
+                .deadline_unix_ms
+                .min(source.request.target.retry_until_ms),
+        }))
+    }
+
     async fn prepare_at(
         &mut self,
         attempt: &CellRouteAttempt,
@@ -630,21 +740,26 @@ impl CellCommandInvocation {
         if authority.route() != attempt.route() {
             return Err(CellDispatchError::Invalid("destination route binding"));
         }
-        if self.binding_reservation_cell().is_some()
-            && self.binding_reservation_term != Some(authority.term())
-        {
+        let binding_reservation = self.binding_reservation_cell().is_some();
+        if binding_reservation && self.binding_reservation_term != Some(authority.term()) {
             return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
         }
+        let reserved_binding = self
+            .prove_source_arm(&authority, attempt.deadline_ms())
+            .await?;
         if self.request.durability == Durability::S3 {
             let archive = self
                 .dispatcher
                 .s3
                 .as_ref()
                 .ok_or(CellDispatchError::Invalid("S3 command owner"))?;
-            if self
-                .dispatcher
-                .class
-                .is_cell_rpc(&self.request.contract.operation)
+            // Reserve also needs a foreground receipt proof. Avoid launching
+            // a competing background cut between its apply and proof admission.
+            if binding_reservation
+                || self
+                    .dispatcher
+                    .class
+                    .is_cell_rpc(&self.request.contract.operation)
             {
                 self.archive_invocation = Some(archive.invocation(
                     runtime,
@@ -758,6 +873,7 @@ impl CellCommandInvocation {
                 deadline: attempt.deadline_ms(),
                 admission: self.admission_kind,
                 bindings: self.dispatcher.bindings.get().cloned(),
+                reserved_binding,
             };
             sql.stage_rpc_owned(
                 options,
@@ -789,10 +905,14 @@ impl CellCommandInvocation {
                 if !failure.unresolved {
                     self.origin = None;
                 }
-                // No worker received a stage refused before enqueue, so that
-                // refusal settles the uncertainty this staging added. A received
-                // worker error may follow application entry and stays ambiguous.
-                if failure.before_enqueue {
+                // Clear only the uncertainty this attempt added. A generic
+                // worker error may follow application entry, including an
+                // overload returned after a committed checkpoint. A callback
+                // that failed before staging any checkpoint committed nothing.
+                if failure.before_enqueue
+                    || failure.refused_before_rpc_entry
+                    || failure.failed_before_checkpoint
+                {
                     self.ambiguous = prior_ambiguity;
                 }
                 Err(CellDispatchError::Execution(failure.error))

@@ -11,6 +11,9 @@ use crate::raft::cell_groups::{
     cell_image_history_digest, CellExecutionAuthority, CellReconciliationAuthority,
 };
 use crate::raft::completion::RuntimeError;
+use crate::raft::receipts::{
+    BindingReservationDecision, BindingSettlementOutcome, StagedInvocationExpiry,
+};
 use cellar_logic::cell_group::{CellVersion, MutationSequence};
 
 #[path = "cell_preparation.rs"]
@@ -25,7 +28,7 @@ pub(crate) use checkpoint::{CellCheckpointGrant, CellCheckpointPrepared};
 mod rpc;
 pub(crate) use rpc::{
     CellCheckpointRetired, CellCheckpointRetirement, CellRpcDispatch, CellRpcEnvironment,
-    CellRpcStart, CellRpcTurn,
+    CellRpcStart, CellRpcTurn, ReservedBinding,
 };
 
 /// A receipt proven against the exact committed cell image. This is not S3 coverage.
@@ -35,6 +38,110 @@ pub struct CellCommittedReceipt {
     pub position: LogPosition,
     /// Decision for the selected version, which may cover a prior receipt.
     pub witness: cellar_logic::cell_group::CommitWitness,
+}
+
+/// Private admission for a receipt-free receipt transition at one cell owner.
+#[derive(Clone)]
+pub(crate) struct ReceiptSettlement {
+    pub target_history: [u8; 32],
+    pub target_term: Term,
+    pub work: ReceiptSettlementWork,
+}
+
+#[derive(Clone)]
+pub(crate) enum ReceiptSettlementWork {
+    Binding {
+        source_claim: [u8; 32],
+        decision: BindingReservationDecision,
+    },
+    Invocation(StagedInvocationExpiry),
+}
+
+impl ReceiptSettlementWork {
+    fn observe(
+        &self,
+        connection: &rusqlite::Connection,
+        request: &CommandRequest,
+        limits: &ExecutionLimits,
+        cell_sequence: u64,
+    ) -> Result<Option<BindingSettlementOutcome>, ExecutionError> {
+        match self {
+            Self::Binding {
+                source_claim,
+                decision,
+            } => receipts::observe_binding_settlement(
+                connection,
+                request,
+                *source_claim,
+                *decision,
+                limits,
+                cell_sequence,
+            ),
+            Self::Invocation(staged) => staged.observe(connection),
+        }
+    }
+
+    fn apply(
+        &self,
+        connection: &rusqlite::Connection,
+        attempt: &CommandAttempt,
+        limits: &ExecutionLimits,
+    ) -> anyhow::Result<()> {
+        let now = attempt.inputs.now_unix_millis;
+        match self {
+            Self::Binding {
+                source_claim,
+                decision,
+            } => {
+                anyhow::ensure!(
+                    receipts::settle_binding_reservation(
+                        connection,
+                        &attempt.request,
+                        *source_claim,
+                        *decision,
+                        limits,
+                        now,
+                    )?,
+                    CommandFailure::CorruptState
+                );
+            }
+            Self::Invocation(staged) => {
+                anyhow::ensure!(staged.apply(connection, now)?, ExecutionError::Busy);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The exact result of an applied private mutation at Quorum. S3 callers must
+/// prove independent archive coverage before releasing this output.
+pub(crate) struct CellReceiptSettlement {
+    pub replica: cellar_logic::consensus::ReplicaIdentity<cellar_logic::cell_group::GroupHistory>,
+    pub observation: crate::raft::version::CellVersionObservation,
+    pub outcome: BindingSettlementOutcome,
+}
+
+pub(crate) enum ReceiptSettlementCapture {
+    Captured(Box<CellPrivatePreparation>),
+    Observed(Box<CellReceiptSettlement>),
+}
+
+pub(crate) enum ReceiptSettlementReconciliation {
+    Observed(Box<CellReceiptSettlement>),
+    Excluded,
+}
+
+impl CellReceiptSettlement {
+    fn new(authority: &CellExecutionAuthority, outcome: BindingSettlementOutcome) -> Self {
+        Self {
+            replica: authority.activation_fence().replica().clone(),
+            observation: crate::raft::version::CellVersionObservation {
+                version: authority.cell().version.clone(),
+                witness: authority.cell().witness,
+            },
+            outcome,
+        }
+    }
 }
 
 impl CellCommittedReceipt {
@@ -72,6 +179,7 @@ struct PendingCell {
     submitted: bool,
     rpc_step: Option<u64>,
     rpc_prior_steps: u64,
+    receipt_settlement: Option<ReceiptSettlement>,
 }
 
 struct StagePreparation {
@@ -379,10 +487,11 @@ impl CellPrivateExecutor {
         allow_new: bool,
         callback: impl FnOnce(&CommandTransaction<'_>) -> anyhow::Result<Vec<u8>>,
     ) -> Result<CellStageCapture, ExecutionError> {
-        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new, None)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellStageCapture::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
+        let owner = self.invocation_owner()?;
         let working = self
             .working
             .as_mut()
@@ -392,6 +501,7 @@ impl CellPrivateExecutor {
             self.options.limits,
             &attempt,
             preparation.maintenance.take(),
+            Some(owner),
             callback,
         )?;
         self.capture_stage_input(attempt, preparation)
@@ -402,29 +512,35 @@ impl CellPrivateExecutor {
         &mut self,
         attempt: &CommandAttempt,
         allow_new: bool,
+        reserved_binding: Option<[u8; 32]>,
     ) -> Result<StageAdmission, ExecutionError> {
-        if self.pending.is_some() || self.preparing.is_some() {
-            return Err(ExecutionError::Busy);
-        }
-        if self.poisoned {
-            return Err(ExecutionError::RebuildRequired);
-        }
-        self.authority.check().map_err(authority_failure)?;
+        self.check_stage_ready()?;
         let working = self
             .working
             .as_ref()
             .ok_or(ExecutionError::RebuildRequired)?;
-        let invocation_owner =
-            crate::raft::effects::system_client(&self.authority.cell().version.history)
-                .map_err(ExecutionError::Refused)?;
-        let maintenance = match command::prepare(
-            working.database().framework(),
-            self.options.limits,
-            &mut self.receipt_cursor,
-            attempt,
-            allow_new,
-            Some(invocation_owner),
-        )? {
+        let connection = working.database().framework();
+        let admission = if let Some(source_claim) = reserved_binding {
+            command::prepare_reserved_binding(
+                connection,
+                self.options.limits,
+                &mut self.receipt_cursor,
+                attempt,
+                allow_new,
+                source_claim,
+            )?
+        } else {
+            let invocation_owner = self.invocation_owner()?;
+            command::prepare(
+                connection,
+                self.options.limits,
+                &mut self.receipt_cursor,
+                attempt,
+                allow_new,
+                Some(invocation_owner),
+            )?
+        };
+        let maintenance = match admission {
             command::Admission::Duplicate => {
                 return self
                     .read_receipt(&self.authority, &attempt.request)
@@ -432,6 +548,28 @@ impl CellPrivateExecutor {
             }
             command::Admission::New(maintenance) => maintenance,
         };
+        self.begin_stage(maintenance).map(StageAdmission::New)
+    }
+
+    fn invocation_owner(&self) -> Result<ClientId, ExecutionError> {
+        crate::raft::effects::system_client(&self.authority.cell().version.history)
+            .map_err(ExecutionError::Refused)
+    }
+
+    fn check_stage_ready(&self) -> Result<(), ExecutionError> {
+        if self.pending.is_some() || self.preparing.is_some() {
+            return Err(ExecutionError::Busy);
+        }
+        if self.poisoned {
+            return Err(ExecutionError::RebuildRequired);
+        }
+        self.authority.check().map_err(authority_failure)
+    }
+
+    fn begin_stage(
+        &mut self,
+        maintenance: Option<crate::raft::receipt_maintenance::Plan>,
+    ) -> Result<StagePreparation, ExecutionError> {
         let log_reservation = self
             .authority
             .reserve_log(self.options.limits.envelope)
@@ -449,11 +587,60 @@ impl CellPrivateExecutor {
             .as_mut()
             .ok_or(ExecutionError::RebuildRequired)?;
         working.begin_mutation();
-        Ok(StageAdmission::New(StagePreparation {
+        Ok(StagePreparation {
             sequence,
             log_reservation,
             maintenance,
-        }))
+        })
+    }
+
+    /// Capture the dedicated in-place proposal on the target writer. A
+    /// terminal observation is handled on the private read path, without
+    /// proposing an empty update or starting an ordinary command.
+    pub(crate) fn capture_receipt_settlement(
+        &mut self,
+        attempt: CommandAttempt,
+        settlement: ReceiptSettlement,
+    ) -> Result<ReceiptSettlementCapture, ExecutionError> {
+        self.check_stage_ready()?;
+        let cell = self.authority.cell();
+        if settlement.target_history != cell_image_history_digest(&cell.version.history) {
+            return Err(ExecutionError::Refused(CommandFailure::WrongIncarnation));
+        }
+        if settlement.target_term != self.authority.term() {
+            return Err(ExecutionError::Refused(CommandFailure::Unavailable));
+        }
+        let limits = self.options.limits;
+        let working = self
+            .working
+            .as_ref()
+            .ok_or(ExecutionError::RebuildRequired)?;
+        if let Some(outcome) = settlement.work.observe(
+            working.database().framework(),
+            &attempt.request,
+            &limits,
+            cell.version.sequence.get(),
+        )? {
+            self.authority.check().map_err(authority_failure)?;
+            return Ok(ReceiptSettlementCapture::Observed(Box::new(
+                CellReceiptSettlement::new(&self.authority, outcome),
+            )));
+        }
+        let owner = self.invocation_owner()?;
+        let preparation = self.begin_stage(None)?;
+        self.working
+            .as_mut()
+            .ok_or(ExecutionError::RebuildRequired)?
+            .database_mut()
+            .transaction(attempt.inputs, |transaction| {
+                let connection = transaction.framework()?;
+                settlement.work.apply(&connection, &attempt, &limits)?;
+                command::finish(limits, &connection, Some(owner))
+            })
+            .map_err(private_failure)?;
+        self.capture_stage_input(attempt, preparation).map(|input| {
+            ReceiptSettlementCapture::Captured(Box::new(input.receipt_settlement(settlement)))
+        })
     }
 
     /// Set before awaiting proposal submission. A dropped response never frees
@@ -498,6 +685,31 @@ impl CellPrivateExecutor {
         &self,
         committed: &CellExecutionAuthority,
     ) -> Result<CellCommittedReceipt, ExecutionError> {
+        let pending = self.exact_commit(committed, authority_failure)?;
+        if pending.receipt_settlement.is_some() {
+            return Err(ExecutionError::Invalid(
+                "binding settlement is not a command receipt",
+            ));
+        }
+        // No application work can run between capture and exact settlement.
+        // The frozen writer produced the image proven by the committed entry.
+        let connection = self.frozen_connection()?;
+        let receipt = receipts::preflight(connection, &pending.request, &self.options.limits)?
+            .ok_or(ExecutionError::Invalid("committed cell receipt missing"))?;
+        committed.check().map_err(authority_failure)?;
+        Ok(CellCommittedReceipt {
+            receipt,
+            version: committed.cell().version.clone(),
+            position: committed.cell().last_mutation,
+            witness: committed.cell().witness,
+        })
+    }
+
+    fn exact_commit(
+        &self,
+        committed: &CellExecutionAuthority,
+        map_authority_error: fn(RuntimeError) -> ExecutionError,
+    ) -> Result<&PendingCell, ExecutionError> {
         let pending = self
             .pending
             .as_ref()
@@ -510,35 +722,129 @@ impl CellPrivateExecutor {
         }
         committed
             .check_committed_entry(pending.prepared.bytes())
-            .map_err(authority_failure)?;
-        committed.check().map_err(authority_failure)?;
-        // No application work can run between capture and exact settlement.
-        // This frozen writer produced the prepared image that the committed
-        // entry proves above, just as for an intermediate RPC checkpoint.
-        // Independent replay and reconciliation of other images still read
-        // the selected immutable state.
-        let receipt = {
-            let connection = self
-                .working
-                .as_ref()
-                .ok_or(ExecutionError::RebuildRequired)?
-                .database()
-                .framework();
-            if !connection.is_autocommit() {
-                return Err(ExecutionError::Invalid(
-                    "final receipt writer is not frozen",
-                ));
-            }
-            receipts::preflight(connection, &pending.request, &self.options.limits)?
-                .ok_or(ExecutionError::Invalid("committed cell receipt missing"))?
+            .map_err(map_authority_error)?;
+        committed.check().map_err(map_authority_error)?;
+        Ok(pending)
+    }
+
+    fn frozen_connection(&self) -> Result<&rusqlite::Connection, ExecutionError> {
+        let connection = self
+            .working
+            .as_ref()
+            .ok_or(ExecutionError::RebuildRequired)?
+            .database()
+            .framework();
+        if !connection.is_autocommit() {
+            return Err(ExecutionError::Invalid(
+                "committed cell writer is not frozen",
+            ));
+        }
+        Ok(connection)
+    }
+
+    pub(crate) fn finish_receipt_settlement(
+        &mut self,
+        committed: CellExecutionAuthority,
+    ) -> Result<(CellReceiptSettlement, CellPrivateRetirement), ExecutionError> {
+        let pending = self.exact_commit(&committed, settlement_authority_failure)?;
+        let settlement = pending
+            .receipt_settlement
+            .as_ref()
+            .ok_or(ExecutionError::Invalid(
+                "binding settlement producer required",
+            ))?;
+        let cell = committed.cell();
+        let outcome = settlement
+            .work
+            .observe(
+                self.frozen_connection()?,
+                &pending.request,
+                &self.options.limits,
+                cell.version.sequence.get(),
+            )?
+            .ok_or(ExecutionError::Invalid(
+                "committed binding settlement missing",
+            ))?;
+        if matches!(
+            outcome,
+            BindingSettlementOutcome::OriginalReceipt | BindingSettlementOutcome::Expired
+        ) || (matches!(settlement.work, ReceiptSettlementWork::Invocation(_))
+            && outcome != BindingSettlementOutcome::Interrupted)
+        {
+            return Err(ExecutionError::Invalid(
+                "binding settlement image contains a business receipt",
+            ));
+        }
+        committed.check().map_err(settlement_authority_failure)?;
+        let proof = CellReceiptSettlement::new(&committed, outcome);
+        Ok((proof, self.defer_retirement()?))
+    }
+
+    /// Reconcile an admitted maintenance proposal by the exact reservation
+    /// state. Only a newer applied barrier can exclude an absent transition.
+    pub(crate) fn reconcile_receipt_settlement(
+        &mut self,
+        proposal: ProposalId,
+        authority: CellReconciliationAuthority,
+    ) -> Result<Option<(ReceiptSettlementReconciliation, CellPrivateRetirement)>, ExecutionError>
+    {
+        let pending = self.pending.as_ref().ok_or(ExecutionError::Uncertain)?;
+        if pending.prepared.proposal() != proposal
+            || !self.authority.accepts_reconciliation(&authority)
+        {
+            return Err(ExecutionError::Invalid(
+                "binding settlement reconciliation identity",
+            ));
+        }
+        let settlement = pending
+            .receipt_settlement
+            .as_ref()
+            .ok_or(ExecutionError::Invalid(
+                "binding settlement producer required",
+            ))?;
+        authority.check().map_err(settlement_authority_failure)?;
+        let cell = authority.cell();
+        let inspect = |connection: &rusqlite::Connection| {
+            settlement.work.observe(
+                connection,
+                &pending.request,
+                &self.options.limits,
+                cell.version.sequence.get(),
+            )
         };
-        committed.check().map_err(authority_failure)?;
-        Ok(CellCommittedReceipt {
-            receipt,
-            version: committed.cell().version.clone(),
-            position: committed.cell().last_mutation,
-            witness: committed.cell().witness,
-        })
+        let observed = if pending.submitted
+            && cell.version == pending.result
+            && authority
+                .retains_committed_entry(pending.prepared.bytes())
+                .map_err(settlement_authority_failure)?
+        {
+            inspect(self.frozen_connection()?)?
+        } else {
+            let database = self
+                .options
+                .images
+                .read_cell(&self.options, authority.image())
+                .map_err(storage)?;
+            inspect(database.connection())?
+        };
+        authority.check().map_err(settlement_authority_failure)?;
+        let resolution = match observed {
+            Some(outcome) => {
+                ReceiptSettlementReconciliation::Observed(Box::new(CellReceiptSettlement {
+                    replica: self.authority.activation_fence().replica().clone(),
+                    observation: crate::raft::version::CellVersionObservation {
+                        version: cell.version.clone(),
+                        witness: cell.witness,
+                    },
+                    outcome,
+                }))
+            }
+            None if authority.term() > self.authority.term() => {
+                ReceiptSettlementReconciliation::Excluded
+            }
+            None => return Ok(None),
+        };
+        Ok(Some((resolution, self.defer_retirement()?)))
     }
 
     /// Native state can survive only a receipt at this exact final image.
@@ -546,8 +852,18 @@ impl CellPrivateExecutor {
     pub(crate) fn prepared_final_version(&self) -> Option<CellVersion> {
         self.pending
             .as_ref()
-            .filter(|pending| pending.rpc_step.is_none())
+            .filter(|pending| pending.rpc_step.is_none() && pending.receipt_settlement.is_none())
             .map(|pending| pending.result.clone())
+    }
+
+    /// The pending final command only reserves or retires a binding sequence,
+    /// so a parked native instance still matches the image it commits.
+    pub(crate) fn pending_binding_maintenance(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.rpc_step.is_none()
+                && pending.receipt_settlement.is_none()
+                && binding_seal::maintains_bindings(&pending.request.operation)
+        })
     }
 
     /// Resolve the original request without requiring the original log entry.
@@ -584,6 +900,11 @@ impl CellPrivateExecutor {
         authority: CellReconciliationAuthority,
     ) -> Result<Option<CellReconciliation>, ExecutionError> {
         let pending = self.pending.as_ref().ok_or(ExecutionError::Uncertain)?;
+        if pending.receipt_settlement.is_some() {
+            return Err(ExecutionError::Invalid(
+                "binding settlement requires its private observer",
+            ));
+        }
         if pending.prepared.proposal() != proposal
             || !self.authority.accepts_reconciliation(&authority)
         {
@@ -832,5 +1153,44 @@ pub(crate) fn authority_failure(error: RuntimeError) -> ExecutionError {
             ExecutionError::Refused(CommandFailure::Unavailable)
         }
         other => storage(other),
+    }
+}
+
+fn settlement_authority_failure(error: RuntimeError) -> ExecutionError {
+    match error {
+        RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::StaleCompletion => {
+            // The selected cut advanced before the SQL worker finished the
+            // proof. Keep its admitted producer for a fresh observation.
+            ExecutionError::Uncertain
+        }
+        error => authority_failure(error),
+    }
+}
+
+#[cfg(test)]
+mod settlement_authority_tests {
+    use super::*;
+    use crate::raft::storage::LogError;
+
+    #[test]
+    fn a_stale_settlement_cut_retains_the_producer_but_pool_loss_is_fatal() {
+        for error in [
+            RuntimeError::NotReady,
+            RuntimeError::NotLeader,
+            RuntimeError::StaleCompletion,
+        ] {
+            assert!(matches!(
+                settlement_authority_failure(error),
+                ExecutionError::Uncertain
+            ));
+        }
+        assert!(matches!(
+            settlement_authority_failure(RuntimeError::Closed),
+            ExecutionError::Refused(CommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            settlement_authority_failure(RuntimeError::Storage(LogError::Closed)),
+            ExecutionError::Storage(_)
+        ));
     }
 }

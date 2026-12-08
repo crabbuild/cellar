@@ -17,7 +17,9 @@ mod prepared;
 mod receive;
 mod receive_archive;
 mod seed;
-pub(crate) use seed::{seed_initial_membership, seed_profile, seed_source};
+pub(crate) use seed::{
+    seed_initial_membership, seed_profile, seed_source, seed_unmanaged_repair, UnmanagedRepairSeed,
+};
 pub(crate) mod wire;
 use header::Header;
 pub use local::PreparedLocalCellGroupCheckpoint;

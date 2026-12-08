@@ -37,9 +37,11 @@ def request(lineages=None, directory=70):
     wire = b'CLRCAT01' + bytes([222]) + len(payload).to_bytes(4, 'big') + payload
     wire += hashlib.sha256(wire).digest()
     barrier = bytes([directory]*32)
-    digest = hashlib.sha256(FENCE_DOMAIN + hashlib.sha256(wire).digest() + barrier).hexdigest()
+    cuts = bytes([71]*32)
+    digest = hashlib.sha256(FENCE_DOMAIN + hashlib.sha256(wire).digest() + barrier + cuts).hexdigest()
     encoded = json.dumps({'format': 1, 'request_digest': digest,
-                          'directory_digest': barrier.hex(), 'intent': wire.hex()}).encode()
+                          'directory_digest': barrier.hex(), 'cuts_digest': cuts.hex(),
+                          'intent': wire.hex()}).encode()
     return digest, encoded
 
 
@@ -96,7 +98,7 @@ class ManagedFenceTests(unittest.TestCase):
         wire = b'CLRCAT01' + bytes([222]) + len(payload).to_bytes(4, 'big') + payload
         wire += hashlib.sha256(wire).digest()
         outer['intent'] = wire.hex()
-        with self.assertRaisesRegex(ValueError, 'does not bind the request'):
+        with self.assertRaisesRegex(ValueError, 'do not bind the request'):
             self.controller.bind(digest, json.dumps(outer).encode())
         self.assertEqual(self.controller.read()['requests'], {})
 
@@ -104,10 +106,17 @@ class ManagedFenceTests(unittest.TestCase):
         digest, encoded = request()
         changed = json.loads(encoded)
         changed['directory_digest'] = word(71, 32)
-        with self.assertRaisesRegex(ValueError, 'does not bind the request'):
+        with self.assertRaisesRegex(ValueError, 'do not bind the request'):
             challenge(digest, json.dumps(changed).encode())
         with self.assertRaisesRegex(ValueError, 'different managed fence request'):
             challenge(word(72, 32), encoded)
+
+    def test_changed_cuts_cannot_keep_the_request(self):
+        digest, encoded = request()
+        changed = json.loads(encoded)
+        changed['cuts_digest'] = word(72, 32)
+        with self.assertRaisesRegex(ValueError, 'do not bind the request'):
+            challenge(digest, json.dumps(changed).encode())
 
     def test_bad_frame_duplicate_fields_and_duplicate_lineages_refuse(self):
         digest, encoded = request()

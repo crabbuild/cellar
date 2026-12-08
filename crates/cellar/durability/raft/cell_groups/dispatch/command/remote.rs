@@ -66,6 +66,7 @@ impl CellCommandInvocation {
             })?;
         let call = CellCommandCall {
             request: self.request.clone(),
+            binding_arm: self.binding_arm.clone(),
             inputs: self.inputs,
             timeout_ms,
             route_epoch: attempt.route().epoch.get(),

@@ -2,7 +2,8 @@
 
 //! Typed console edits; preconditions are evaluated by the namespace owner.
 use super::*;
-pub use crate::application::kv::{EditExpiration, RevisionCondition};
+pub use crate::application::kv::{EditExpiration, EditIdentity, RevisionCondition};
+use anyhow::Context as _;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,16 +55,72 @@ impl FleetClient {
     }
 
     pub async fn kv_edit(&self, namespace: &str, key: &str, edit: KvEdit) -> Result<Value> {
+        self.call_kv_edit(namespace, key, edit, None).await
+    }
+
+    /// Read the current shared-group history for an identified edit.
+    pub async fn kv_edit_history(&self, namespace: &str, key: &str) -> Result<Option<[u8; 32]>> {
+        ensure!(
+            !key.is_empty() && key.len() <= 512,
+            "key must contain 1–512 bytes"
+        );
+        let reply = self
+            .call(
+                crate::engine_api::kv_cell_scope(
+                    namespace,
+                    cellar_logic::kv::shard_of(key, cellar_logic::kv::SHARDS),
+                ),
+                None,
+                json!({"op":"edit-history"}),
+            )
+            .await?;
+        Ok(serde_json::from_value(
+            reply
+                .get("history")
+                .context("missing KV edit history")?
+                .clone(),
+        )?)
+    }
+
+    /// Resend the same edit, request identity and retry horizon to recover its
+    /// retained receipt. Keep a distinct client sequence for each new edit.
+    pub async fn kv_edit_identified(
+        &self,
+        namespace: &str,
+        key: &str,
+        edit: KvEdit,
+        identity: EditIdentity,
+    ) -> Result<Value> {
+        self.call_kv_edit(namespace, key, edit, Some(identity))
+            .await
+    }
+
+    async fn call_kv_edit(
+        &self,
+        namespace: &str,
+        key: &str,
+        edit: KvEdit,
+        identity: Option<EditIdentity>,
+    ) -> Result<Value> {
         edit.validate()?;
         ensure!(
             !key.is_empty() && key.len() <= 512,
             "key must contain 1–512 bytes"
         );
+        let mut body = json!({"op":"edit","key":key,"value":edit.value_base64,"tag":edit.tag,"metadata":edit.metadata,"condition":edit.condition,"expiration_mode":edit.expiration});
+        if let Some(identity) = identity {
+            body["op"] = json!("edit-identified");
+            body["request_identity"] = serde_json::to_value(identity)?;
+        }
         self.call(
-            crate::engine_api::kv_cell_scope(namespace, cellar_logic::kv::shard_of(key, cellar_logic::kv::SHARDS)),
+            crate::engine_api::kv_cell_scope(
+                namespace,
+                cellar_logic::kv::shard_of(key, cellar_logic::kv::SHARDS),
+            ),
             None,
-            json!({"op":"edit","key":key,"value":edit.value_base64,"tag":edit.tag,"metadata":edit.metadata,"condition":edit.condition,"expiration_mode":edit.expiration}),
-        ).await
+            body,
+        )
+        .await
     }
 
     pub async fn kv_delete_if(

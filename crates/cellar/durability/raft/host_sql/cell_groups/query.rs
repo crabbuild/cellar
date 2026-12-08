@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellImagePin, CellReadAuthority};
+use crate::raft::effects::scan::RecoveryScanPreference;
 use crate::raft::execution::binding_seal;
 use crate::storage::raft_binding_recovery as binding;
 use cellar_logic::cell_group::CellVersion;
@@ -25,6 +26,7 @@ enum Callback {
     Effects {
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
+        recovery_preference: RecoveryScanPreference,
         reservation: crate::raft::budget::Permit,
     },
     Receipt {
@@ -38,6 +40,7 @@ enum Callback {
         source_claim: [u8; 32],
         kind: binding_seal::TargetRead,
     },
+    InvocationExpiry(crate::raft::receipts::StagedInvocationExpiry),
     BindingSource {
         request: binding::Claim,
         expected: binding::SourceDecision,
@@ -107,6 +110,20 @@ pub struct CellSqlQueryResult {
 }
 
 impl CellSqlQueryResult {
+    pub(super) fn receipt_settlement(
+        proof: crate::raft::execution::CellReceiptSettlement,
+        mut bytes: Arc<Bytes>,
+    ) -> Self {
+        Bytes::retain_joined(&mut bytes);
+        Self {
+            result: vec![proof.outcome as u8],
+            replica: proof.replica,
+            observation: proof.observation,
+            _retention: OutputRetention::Sql { _bytes: bytes },
+            _archive: None,
+        }
+    }
+
     // Call only after receiving the physical SQL worker's reply. The callback,
     // immutable database, image pin and work guard have then joined. Delivery
     // keeps the same byte reservations and cannot occupy another SQL item.
@@ -224,6 +241,7 @@ impl CellGroupSqlPool {
         authority: CellReadAuthority,
         class: Arc<crate::application::consensus::RaftClass>,
         now: u64,
+        recovery_preference: RecoveryScanPreference,
         reservation: crate::raft::budget::Permit,
     ) -> Result<CellSqlEffectScan, ExecutionError> {
         if authority.barrier().is_none()
@@ -239,6 +257,7 @@ impl CellGroupSqlPool {
                 Callback::Effects {
                     class,
                     now,
+                    recovery_preference,
                     reservation,
                 },
             )
@@ -270,6 +289,24 @@ impl CellGroupSqlPool {
         {
             CellSqlOutcome::Queried(output) => Ok(output),
             _ => Err(ExecutionError::Invalid("cell query reply")),
+        }
+    }
+
+    pub(crate) async fn observe_invocation_expiry(
+        &self,
+        options: CellSqlOptions,
+        authority: CellReadAuthority,
+        staged: crate::raft::receipts::StagedInvocationExpiry,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if authority.barrier().is_none() {
+            return Err(ExecutionError::Invalid("invocation expiry read authority"));
+        }
+        match self
+            .query_callback(options, authority, Callback::InvocationExpiry(staged))
+            .await?
+        {
+            CellSqlOutcome::Queried(result) => Ok(result),
+            _ => Err(ExecutionError::Invalid("invocation expiry read response")),
         }
     }
 
@@ -542,6 +579,7 @@ impl CellGroupSqlPool {
                 source_claim,
                 ..
             } => (request.operation.len() + source_claim.len(), 1),
+            Callback::InvocationExpiry(staged) => (staged.original().operation.len() + 256, 1),
             Callback::BindingSource { .. } => (
                 std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
                 1,
@@ -703,6 +741,7 @@ pub(super) fn run(
         Callback::Effects {
             class,
             now,
+            recovery_preference,
             reservation,
         } => crate::raft::effects::scan::scan_connection_fair(
             database.connection(),
@@ -710,6 +749,7 @@ pub(super) fn run(
             &class,
             now,
             binding_ready,
+            recovery_preference,
             reservation,
         )
         .map(Box::new)
@@ -746,7 +786,32 @@ pub(super) fn run(
                 )?;
                 Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
             }
+            binding_seal::TargetRead::Abort | binding_seal::TargetRead::RetireReservation => {
+                if !writer_idle || !query.authority.is_local_leader_read() {
+                    return Err(ExecutionError::Busy);
+                }
+                let outcome = crate::raft::receipts::observe_binding_settlement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    if kind == binding_seal::TargetRead::Abort {
+                        crate::raft::receipts::BindingReservationDecision::AbortedBeforeArm
+                    } else {
+                        crate::raft::receipts::BindingReservationDecision::Armed
+                    },
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(
+                    outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]),
+                ))
+            }
         },
+        Callback::InvocationExpiry(staged) => {
+            staged.observe(database.connection()).map(|outcome| {
+                Output::Query(outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]))
+            })
+        }
         Callback::BindingSource {
             request,
             expected,
@@ -769,7 +834,7 @@ pub(super) fn run(
         }
         Callback::BindingPrepare {
             request, minimum, ..
-        } => binding::observe_target_prepare(
+        } => binding::observe_target_source(
             database.connection(),
             &observation.version.history,
             binding_source_origin(&query.authority)?,

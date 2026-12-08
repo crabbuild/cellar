@@ -110,6 +110,11 @@ pub(super) fn stream_state(connection: &Connection) -> anyhow::Result<()> {
         "__sys_stream_events",
         "offset,lane,sequence,envelope,size,append_ms,byte_position",
     )?;
+    layout(
+        connection,
+        "__sys_stream_producers",
+        "lane,source,incarnation,principal,grant_id,accepted_through,sealed,pruned_through",
+    )?;
     for (index, expected) in [
         ("__sys_stream_events_age", "append_ms,offset"),
         ("__sys_stream_required_frontier", "checkpoint"),

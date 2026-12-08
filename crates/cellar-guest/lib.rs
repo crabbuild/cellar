@@ -5,6 +5,7 @@
 //! from a language runtime thread. Applications should use their typed facade.
 mod chunk_stream;
 pub mod containers;
+pub mod facets;
 pub mod failure;
 pub mod filesystem;
 mod filesystem_batch;

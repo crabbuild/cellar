@@ -127,7 +127,10 @@ python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
 These commands validate the contract and synthetic refusal fixtures. They do
 not run public primitives, start voters, or qualify an SDK configuration. An
 acceptance report requires a reviewed catalog; the current partial catalog
-refuses it.
+refuses it. A reviewed catalog must also give a required cell to every CG-17
+case except the verifier's own, cases 20 and 31. Otherwise an ordinary pass of
+the case's named test would satisfy `plan.py`. `check-catalog` lists the other
+cases that still lack cells as `cases_without_cells`.
 
 ### Compiled export audit
 
@@ -335,6 +338,17 @@ CLI; that no other execution's container is live; that the image's revision
 label is `HEAD` and its embedded source manifest matches the checkout; and each
 executable's digest inside it. The runner copies the executables into the
 report and into the guest, checking each digest.
+
+To run the native case 12 retry probe, use the same Docker image and replace
+the entry and scenario arguments with
+`--entry auxiliary --entry codecs --scenario retry --probe case12-retry`.
+The probe checks the public SDK, native and Axum paths where applicable. It
+checks authorization, Cache disposal, HTML rewriting, byte streams, Assets
+from RustFS, Worker Loader disposal, TCP closure, a durable facet update after
+a lost reply, and stateless codec results. Its 32 executions cover both namespace types, both
+occupancies, both image modes, and both durability minima. The runner keeps
+these results out of the formal report because the probe exercises a subset of
+the inventory and the retry scenario alone.
 
 For each execution the runner records `docker events` for the execution's
 label, from before its first resource exists, as `journal.jsonl`. It creates
@@ -721,6 +735,12 @@ Both image modes and original request/maintenance budgets remain in force.
 
 The focused `binding-ack-recovery` suite reruns both interrupted-Ack functions
 without replacing the original public binding/Consume deadline gates.
+
+`--suite binding-capacity --keep-going` runs the two materialized retained
+restart cases against separate RustFS prefixes. Both fill the target's receipt
+and client budgets and require the original outcome at the requested Quorum
+or S3 minimum. Use `RUST_LOG=cellar::raft::binding=debug,cellar::raft::group_archive=debug`
+to retain source and reservation phases in the case logs.
 
 The focused `binding-settlement-output-loss` suite first confirms an actual
 settlement archive write was denied, holds the fault beyond the admitted
@@ -1228,6 +1248,16 @@ file size/content across atomic replacements. The image embeds the
 complete build-input manifest; the runner refuses a source mismatch. This uses
 the unoptimized, debug-info-free Cargo development profile for correctness
 qualification. It establishes no throughput or recovery-time claim.
+
+For the shared facet database drill, run each image mode twice, with
+`--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
+fresh output directory for each run. The workload uses public
+`Context::facets` with a factory declared on its Raft class. It checks
+factory and startup binding admission, buffered Fetch, nested RPC,
+abort, subtree deletion, and parent and child rollback. It compares the
+child generations and SQL ledgers after the original disks are erased,
+then checks the ledgers on all three fresh voters after retained restart.
+It uses the existing operation deadlines.
 
 The controller owns the complete disposable deployment and is its sole launcher.
 It persists permanent component generation revocation under a launch/restart
@@ -1970,6 +2000,13 @@ ordinary SDK, full-size wire or combined KV disaster qualification. The separate
 `immutable-payloads` suite checks publication, persistent pins and collection
 without Raft voters. The collector refuses an incomplete inventory and never
 expires unknown owners by time.
+
+`--suite public-kv-payload-recovery --keep-going` runs the public KV
+missing/corrupt object and positive older-cut tests in separate catalog prefixes
+on the owned RustFS backend. Both cases require materialized and extent images.
+The older-cut test also requires Quorum and S3 minima. The report verifies every
+profile before crediting either case. It retains both failures when the two
+independent cases fail.
 
 All these campaigns use the owned RustFS backend and preserve exact test/source
 hashes and failed cases. The RF3 fixtures run on the development host, within

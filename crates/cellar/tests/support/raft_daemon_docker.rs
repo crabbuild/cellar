@@ -6,6 +6,7 @@ use super::*;
 const RUN: &str = "CELLAR_RAFT_DOCKER_RUN";
 const IMAGE: &str = "CELLAR_RAFT_DOCKER_IMAGE";
 const MEMORY_GIB: &str = "CELLAR_RAFT_DOCKER_MEMORY_GIB";
+const CPUS: &str = "CELLAR_RAFT_DOCKER_CPUS";
 const ENGINE_SOCKET: &str = "/run/docker.sock";
 const LABEL: &str = "io.cellar.daemon.run";
 pub(super) const VOTER: &str = "CELLAR_RAFT_DOCKER_VOTER";
@@ -22,10 +23,20 @@ pub(super) fn memory_bytes() -> Result<u64> {
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        matches!(gib, 2 | 3),
-        "voter memory must be two or three GiB"
+        matches!(gib, 2..=4),
+        "voter memory must be two, three or four GiB"
     );
     Ok(gib * 1024u64.pow(3))
+}
+
+pub(super) fn cpus() -> Result<u32> {
+    let cpus: u32 = match std::env::var(CPUS) {
+        Ok(value) => value.parse().context("voter CPUs")?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(matches!(cpus, 1 | 2), "voter CPUs must be one or two");
+    Ok(cpus)
 }
 
 fn fleet_owner(run: &str) -> String {
@@ -82,6 +93,7 @@ pub(super) struct Voter {
     mode: String,
     repair_worker: bool,
     memory_bytes: u64,
+    cpus: u32,
 }
 
 impl Voter {
@@ -128,6 +140,8 @@ impl Voter {
         let mut command = docker();
         let memory_bytes = memory_bytes()?;
         let memory = memory_bytes.to_string();
+        let cpus = cpus()?;
+        let cpu_limit = cpus.to_string();
         command.args([
             "create",
             "--name",
@@ -149,7 +163,7 @@ impl Voter {
             "--restart",
             "no",
             "--cpus",
-            "1",
+            &cpu_limit,
             "--memory",
             &memory,
             "--memory-swap",
@@ -183,6 +197,8 @@ impl Voter {
         command.args([
             "--env",
             &format!("{MEMORY_GIB}={}", memory_bytes / 1024u64.pow(3)),
+            "--env",
+            &format!("{CPUS}={cpus}"),
             "--env",
             "CELLAR_RAFT_OPERATOR_CLI=/usr/local/bin/cellar",
             "--env",
@@ -221,6 +237,7 @@ impl Voter {
             mode: mode.into(),
             repair_worker,
             memory_bytes,
+            cpus,
         };
         ensure!(
             voter.inspect()?["running"] == false,
@@ -249,7 +266,7 @@ impl Voter {
         ensure!(
             state["network"] == "host"
                 && state["restart"] == "no"
-                && state["cpu"] == 1_000_000_000u64
+                && state["cpu"] == u64::from(self.cpus) * 1_000_000_000
                 && state["memory"] == self.memory_bytes
                 && state["swap"] == state["memory"],
             "voter cgroup or restart settings differ"
@@ -328,7 +345,10 @@ impl Voter {
             anyhow::bail!("invalid voter cgroup limit inventory");
         };
         ensure!(
-            *quota > 0 && quota == period && *memory == self.memory_bytes && *swap == 0,
+            *quota > 0
+                && *quota == u64::from(self.cpus) * period
+                && *memory == self.memory_bytes
+                && *swap == 0,
             "effective voter cgroup limits differ"
         );
         state["cgroup"] = serde_json::json!({"cpu_quota_us":quota, "cpu_period_us":period, "memory_bytes":memory, "swap_bytes":swap});

@@ -30,6 +30,47 @@ fn callback_claims_recover_without_consuming_other_generations() -> Result<()> {
 }
 
 #[test]
+fn retained_alarm_distinguishes_its_occurrence_backoff_and_lease() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("alarm.sqlite");
+    let occurrence = 60_000;
+    let db = Connection::open(&path)?;
+    arm(&db, "alarm", occurrence as i64)?;
+    let original = due(&db, occurrence)?.unwrap();
+    assert!(claim(&db, &original, occurrence)?);
+    drop(db);
+
+    let db = Connection::open(&path)?;
+    let expired_lease = occurrence + original.lease_ms;
+    let mut resumed = due(&db, expired_lease)?.unwrap();
+    assert_eq!(resumed.generation, original.generation);
+    assert_eq!(resumed.due, expired_lease);
+    assert_eq!(resumed.scheduled_ms, occurrence);
+    assert_eq!(resumed.installed_ms, occurrence);
+    resumed.installed_ms = expired_lease;
+    assert!(!claim(&db, &resumed, expired_lease)?);
+    resumed.installed_ms = occurrence;
+    resumed.scheduled_ms = expired_lease;
+    assert!(!claim(&db, &resumed, expired_lease)?);
+    resumed.scheduled_ms = occurrence;
+    assert!(claim(&db, &resumed, expired_lease)?);
+
+    let current_lease = expired_lease + resumed.lease_ms;
+    let rewound = expired_lease as i64 - 4_000;
+    assert!(retry_failed(&db, &resumed, current_lease, rewound, true)?);
+    let backoff = expired_lease + 2_000;
+    assert!(due(&db, backoff - 1)?.is_none());
+    let retry = due(&db, backoff)?.unwrap();
+    assert_eq!(retry.generation, original.generation);
+    assert_eq!(retry.due, backoff);
+    assert_eq!(retry.scheduled_ms, backoff);
+    assert_eq!(retry.installed_ms, occurrence);
+    complete(&db, &resumed, current_lease)?;
+    assert!(claim(&db, &retry, backoff)?);
+    Ok(())
+}
+
+#[test]
 fn callback_installation_and_claim_follow_transaction_rollback() -> Result<()> {
     let db = Connection::open_in_memory()?;
     arm(&db, "alarm", 10)?;
@@ -174,6 +215,7 @@ fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
     // Other callback reasons never appear as the alarm's counters.
     arm(&db, "queue", 50_000)?;
     assert_eq!(alarm_counters(&db)?, None);
+    assert_eq!(cron_alarm_time(&db)?, None);
     arm(&db, "alarm", 10)?;
     assert_eq!(alarm_counters(&db)?, counters(10, 0, 0, 0, false));
     let first = due(&db, 10)?.unwrap();
@@ -185,13 +227,16 @@ fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
         alarm_counters(&db)?,
         counters(i64::try_from(leased_until)?, 1, 0, 0, true)
     );
+    assert_eq!(cron_alarm_time(&db)?, Some(10));
     assert_eq!(visible_alarm(&db, Some(first.generation))?, None);
     assert!(retry_failed(&db, &first, leased_until, 10, true)?);
     assert_eq!(alarm_counters(&db)?, counters(2_010, 1, 1, 1, false));
+    assert_eq!(cron_alarm_time(&db)?, Some(2_010));
     let second = due(&db, 2_010)?.unwrap();
     assert!(claim(&db, &second, 2_010)?);
     complete(&db, &second, 2_010 + second.lease_ms)?;
     assert_eq!(alarm_counters(&db)?, None);
+    assert_eq!(cron_alarm_time(&db)?, None);
     Ok(())
 }
 
@@ -340,8 +385,11 @@ fn resource_cleanup_admission_requires_framework_provenance_and_exact_work() -> 
         reason: "resource-reconciliation".into(),
         generation: [1; 16],
         due: 0,
+        scheduled_ms: 0,
+        installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
+        facet_s3: false,
     };
     let input = serde_json::to_vec(&work)?;
     assert!(is_provider_reconciliation(
@@ -391,8 +439,11 @@ fn event_catalog_cleanup_keeps_dependency_progress_admission() -> Result<()> {
         reason: "resource-reconciliation".into(),
         generation: [1; 16],
         due: 0,
+        scheduled_ms: 0,
+        installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
+        facet_s3: false,
     })?;
     assert!(!is_provider_reconciliation(
         super::super::CommandAdmission::System,

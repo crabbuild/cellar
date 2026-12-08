@@ -14,8 +14,8 @@ pub(crate) mod read;
 mod validation;
 mod wire;
 pub use options::{
-    EditExpiration, ListOptions, ListResult, ListedKey, PutIdentity, PutOptions, ReadType,
-    RevisionCondition,
+    EditExpiration, EditIdentity, ListOptions, ListResult, ListedKey, PutIdentity, PutOptions,
+    ReadType, RevisionCondition,
 };
 
 use super::storage::{SqlRow, SqlValue};
@@ -41,6 +41,7 @@ use std::sync::{
 pub(crate) const OPERATOR: &str = "__kvOperator";
 pub(crate) const PUT_IDENTIFIED: &str = "__kvPutIdentified";
 pub(crate) const PUT_IDENTITY_PREFIX: &[u8; 4] = b"KVI1";
+pub(crate) const EDIT_IDENTITY_PREFIX: &[u8; 4] = b"KVE1";
 
 #[derive(Clone, Debug)]
 pub struct Namespace {
@@ -778,6 +779,11 @@ impl NamespaceCell {
         Ok(())
     }
 
+    fn expiration_base(&self, sampled: i64) -> Result<i64> {
+        self.open()?;
+        raft_expiry::observe(&self.storage, sampled)
+    }
+
     fn blob_due(&self) -> Result<bool> {
         Ok(!self
             .exec(
@@ -860,6 +866,7 @@ impl NamespaceCell {
     ) -> Result<StructuredValue> {
         check_bulk(keys)?;
         self.open()?;
+        let at = raft_expiry::observe(&self.storage, at)?;
         let mut rows = Vec::with_capacity(keys.len());
         let mut bytes = Vec::with_capacity(keys.len());
         for key in keys {
@@ -961,7 +968,7 @@ impl NamespaceCell {
                 entries.len() == 1,
                 "KV_ERROR: conditional edit requires one key"
             );
-            let at = now();
+            let at = raft_expiry::observe(&self.storage, now())?;
             let (revision, expires) = self.observed_revision(&entries[0].key, at)?;
             if condition.revision != revision {
                 return Ok(false);
@@ -1058,7 +1065,7 @@ impl NamespaceCell {
             // Blob publication can suspend until the original key expires.
             // Recheck inside the same transaction that applies the new value.
             if let Some((condition, expiration)) = condition.as_ref() {
-                let at = now();
+                let at = raft_expiry::observe(&self.storage, now())?;
                 if self.observed_revision(&stored[0].entry.key, at)?.0 != condition.revision {
                     return Ok(false);
                 }
@@ -1097,7 +1104,8 @@ impl NamespaceCell {
                 keys.len() == 1,
                 "KV_ERROR: conditional delete requires one key"
             );
-            if self.observed_revision(&keys[0], now())?.0 != condition.revision {
+            let at = raft_expiry::observe(&self.storage, now())?;
+            if self.observed_revision(&keys[0], at)?.0 != condition.revision {
                 return Ok(false);
             }
         }
@@ -1115,7 +1123,8 @@ impl NamespaceCell {
         }
         self.storage.transaction_sync(|_| {
             if let Some(condition) = condition.as_ref() {
-                if self.observed_revision(&keys[0], now())?.0 != condition.revision {
+                let at = raft_expiry::observe(&self.storage, now())?;
+                if self.observed_revision(&keys[0], at)?.0 != condition.revision {
                     return Ok(false);
                 }
             }
@@ -1128,44 +1137,14 @@ impl NamespaceCell {
 
     fn list(&self, prefix: String, limit: i64, after: String, at: i64) -> Result<Value> {
         self.open()?;
-        ensure!(
-            (0..i64::MAX).contains(&limit)
-                && limit as usize <= crate::application::limits::current().kv.max_list_limit,
-            "KV_ERROR: invalid list limit"
-        );
-        let upper = prefix_upper(&prefix);
-        let mut query = String::from("SELECT name,metadata,expires_at FROM __sys_kv WHERE ");
-        query.push_str(if after.is_empty() {
-            "name>=?"
-        } else {
-            "name>?"
-        });
-        let mut params = vec![if after.is_empty() {
-            prefix.clone()
-        } else {
-            after
-        }
-        .into()];
-        if let Some(upper) = upper {
-            query.push_str(" AND name<?");
-            params.push(upper.into());
-        }
-        if !prefix.is_empty() {
-            query.push_str(" AND substr(name,1,?)=?");
-            params.push((prefix.chars().count() as i64).into());
-            params.push(prefix.into());
-        }
-        query.push_str(" AND (expires_at IS NULL OR expires_at>?) ORDER BY name LIMIT ?");
-        params.push(at.into());
-        params.push((limit + 1).into());
-        let rows = self.exec(&query, &params)?;
-        let complete = rows.len() <= limit as usize;
-        let keys = rows.into_iter().take(limit as usize).map(|row| Ok(json!({"name":text(&row,"name")?,"metadata":optional_text(&row,"metadata")?,"expiration":optional_integer(&row,"expires_at")?}))).collect::<Result<Vec<_>>>()?;
-        Ok(json!({"keys":keys,"complete":complete}))
+        let at = raft_expiry::observe(&self.storage, at)?;
+        let (query, params) = read::list_statement(prefix, limit, after, at)?;
+        read::list_page(self.exec(&query, &params)?, limit)
     }
 
     fn metrics(&self, at: i64) -> Result<Value> {
         self.open()?;
+        let at = raft_expiry::observe(&self.storage, at)?;
         let row = self.exec("SELECT COUNT(*) AS count,COALESCE(SUM(size),0) AS bytes FROM __sys_kv WHERE expires_at IS NULL OR expires_at>?", &[at.into()])?.remove(0);
         Ok(json!({"count":integer(&row,"count")?,"bytes":integer(&row,"bytes")?}))
     }
@@ -1174,8 +1153,28 @@ impl NamespaceCell {
         self.open()?;
         ensure!(limit >= 0, "KV_ERROR: invalid sweep bound");
         self.storage.transaction_sync(|_| {
-            let rows = self.exec("SELECT name FROM __sys_kv WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at LIMIT ?", &[at.into(),limit.into()])?;
-            for row in &rows { self.exec("DELETE FROM __sys_kv WHERE name=?", &[text(row,"name")?.into()])?; }
+            let cutoff = raft_expiry::observe(&self.storage, at)?;
+            let rows = self.exec(
+                "SELECT name FROM __sys_kv WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at LIMIT ?",
+                &[cutoff.into(), limit.into()],
+            )?;
+            for row in &rows {
+                self.exec(
+                    "DELETE FROM __sys_kv WHERE name=?",
+                    &[text(row, "name")?.into()],
+                )?;
+            }
+            if !rows.is_empty() {
+                raft_expiry::record(&self.storage, cutoff)?;
+            }
+            if self.storage.is_raft() {
+                tracing::trace!(
+                    target: "cellar::raft::kv_expiry",
+                    stage = "sweep-staged",
+                    cutoff_ms = cutoff,
+                    removed = rows.len(),
+                );
+            }
             Ok(rows.len())
         })
     }
@@ -1300,6 +1299,8 @@ impl NamespaceCell {
                     !identified || (self.storage.is_raft() && entries.len() == 1),
                     super::consensus::CommandFailure::UnsupportedCapability
                 );
+                let sampled = now();
+                let mut expiry_base = None;
                 let entries = entries
                     .iter()
                     .map(|entry| {
@@ -1310,16 +1311,23 @@ impl NamespaceCell {
                                 .as_i64()
                                 .expect("KV limits");
                             ensure!(ttl >= floor, "KV_ERROR: expiration TTL is below its floor");
+                            let at = match expiry_base {
+                                Some(at) => at,
+                                None => {
+                                    let at = self.expiration_base(sampled)?;
+                                    expiry_base = Some(at);
+                                    at
+                                }
+                            };
                             Some(
-                                now()
-                                    .checked_add(ttl)
+                                at.checked_add(ttl)
                                     .ok_or_else(|| error("expiration overflow"))?,
                             )
                         } else {
                             let expires = wire::optional_number(field("expiresAt"))?;
-                            if identified {
+                            if let Some(deadline) = expires.filter(|_| identified) {
                                 ensure!(
-                                    expires.is_none_or(|at| at > now()),
+                                    deadline > self.expiration_base(sampled)?,
                                     "KV_ERROR: expiration is in the past"
                                 );
                             }
@@ -1412,7 +1420,7 @@ impl NamespaceCell {
                     let limit = limit
                         .as_u64()
                         .ok_or_else(|| error("invalid inspection byte limit"))?;
-                    self.open()?;
+                    let at = self.expiration_base(at)?;
                     let row = self.exec("SELECT size,tag,metadata,expires_at,revision FROM __sys_kv WHERE name=? AND (expires_at IS NULL OR expires_at>?)", &[key.clone().into(), at.into()])?.into_iter().next();
                     if let Some(row) = row {
                         let size = integer(&row, "size")?;
@@ -1500,11 +1508,14 @@ impl NamespaceCell {
                 if let Some(metadata) = &metadata {
                     check_metadata(metadata)?;
                 }
-                let expires = expiry(
-                    at,
-                    body["expiration"].as_f64(),
-                    body["expirationTtl"].as_f64(),
-                )?;
+                let expiration = body["expiration"].as_f64();
+                let ttl = body["expirationTtl"].as_f64();
+                let at = if self.storage.is_raft() && (expiration.is_some() || ttl.is_some()) {
+                    self.expiration_base(at)?
+                } else {
+                    at
+                };
+                let expires = expiry(at, expiration, ttl)?;
                 let condition = if op == "edit" {
                     Some((
                         serde_json::from_value::<RevisionCondition>(body["condition"].clone())

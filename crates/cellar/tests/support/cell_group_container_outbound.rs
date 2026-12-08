@@ -477,6 +477,7 @@ async fn real_docker(rooted: bool, minimum: Durability, rustfs: bool) -> Result<
     };
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let policy = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?.into(),
         image: std::env::var("CELLAR_DOCKER_OUTBOUND_APP_IMAGE")?,

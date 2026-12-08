@@ -170,13 +170,31 @@ pub(crate) async fn configure(
                 Err(error) => return Err(error),
             }
         }
+        let configured = rpc(
+            host,
+            script,
+            authority.clone(),
+            event_stream::catalog_scope(&definition.resource)?,
+            event_stream::catalog_name(&definition.resource)?,
+            "__catalogConfigure",
+            json!([{
+                "operation":operation,
+                "definition":base64::engine::general_purpose::STANDARD.encode(bytes),
+            }]),
+        )
+        .await?;
+        let pending = matches!(configured["state"].as_str(), Some("creating" | "updating"));
+        anyhow::ensure!(
+            configured["resource"].as_str() == Some(definition.resource.id.as_str())
+                && configured["operation"].as_str() == Some(operation.as_str())
+                && (configured["state"].as_str() == Some("active") || pending),
+            "event resource configuration is pending: {}",
+            configured["last_error"]
+        );
         let preparation = async {
-            let prepared = host.prepare_broker(script, definition).await?;
-            // Once birth preparation finishes, use its side of the two-call
-            // window for an independent current broker proof. Neither the birth
-            // nor this proof alone admits a binding. A speculative read failure
-            // falls back to fresh adoption after successful reconciliation.
-            if !prepared {
+            // Only a proved pending catalog intent can start a broker birth.
+            // A historical active response can go directly to current reads.
+            if !pending || !host.prepare_broker(script, definition).await? {
                 return Ok::<_, anyhow::Error>(None);
             }
             // Invalid declared capabilities cannot be repaired by retrying an
@@ -188,16 +206,6 @@ pub(crate) async fn configure(
                 .map(|()| bindings))
         };
         let reconciliation = async {
-            let configured = rpc(host, script, authority.clone(), event_stream::catalog_scope(&definition.resource)?, event_stream::catalog_name(&definition.resource)?,
-                "__catalogConfigure", json!([{"operation":operation,"definition":base64::engine::general_purpose::STANDARD.encode(bytes)}])).await?;
-            let pending = matches!(configured["state"].as_str(), Some("creating" | "updating"));
-            anyhow::ensure!(
-                configured["resource"].as_str() == Some(definition.resource.id.as_str())
-                    && configured["operation"].as_str() == Some(operation.as_str())
-                    && (configured["state"].as_str() == Some("active") || pending),
-                "event resource configuration is pending: {}",
-                configured["last_error"]
-            );
             // A repeated operation returns history. Check the catalog's current
             // revision/digest and lifecycle before accepting deployment readiness.
             let mut after = None;
@@ -232,11 +240,9 @@ pub(crate) async fn configure(
             }
             Ok::<_, anyhow::Error>(())
         };
-        // Only two bounded owner operations overlap for this declaration.
-        // Neither an applied birth hint nor preparation grants readiness.
-        let (prepared, reconciled) = futures_util::join!(preparation, reconciliation);
-        let partitions = prepared?;
-        reconciled?;
+        // Once the catalog accepts the intent, broker preparation and the
+        // current catalog proof can overlap without granting readiness early.
+        let (partitions, ()) = futures_util::try_join!(preparation, reconciliation)?;
         // Reconciliation has now independently proved the exact active catalog
         // definition and its own minimum durability. Reuse only those broker
         // proofs that also completed in this same activation, never receipts.

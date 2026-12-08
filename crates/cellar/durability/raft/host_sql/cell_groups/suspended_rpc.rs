@@ -549,6 +549,15 @@ impl Suspended {
     }
 }
 
+// Whether this pass takes a suspended frame, consuming its wake only when it
+// will poll the frame. A contended yield parks the writer without polling, so
+// a wake from owned I/O that has already completed must survive it: that I/O
+// will not wake the parked frame again, and consuming its wake would strand
+// the frame until its deadline.
+fn take_poll(ready: &AtomicBool, admitted: bool, yield_io: bool) -> bool {
+    !admitted || yield_io || ready.swap(false, Ordering::AcqRel)
+}
+
 fn check_waiter(mode: CellSqlStageMode, closed: bool, now: u64) -> Result<(), ExecutionError> {
     if mode.expired(now) {
         return Err(crate::raft::execution::authority_failure(
@@ -681,6 +690,9 @@ impl Cells {
                         commits.is_some(),
                         CellRpcEnvironment {
                             admission,
+                            reserved_binding: commits
+                                .as_ref()
+                                .and_then(|commits| commits.reserved_binding),
                             activation: &mut activation.activation,
                             reserve: &mut reserve,
                             dispatch: commits.as_ref().map(|commits| CellRpcDispatch {
@@ -751,7 +763,12 @@ impl Cells {
                         let result = executor
                             .close()
                             .and_then(|()| self.activations.put(cell, activation, now))
-                            .and(Err(error));
+                            .and_then(|()| match error {
+                                ExecutionError::Refused(CommandFailure::Overloaded) => {
+                                    Ok(CellSqlOutcome::OverloadedBeforeRpcEntry)
+                                }
+                                error => Err(error),
+                            });
                         let _ = reply.send(result);
                         return false;
                     }
@@ -779,6 +796,10 @@ impl Cells {
             opening.close(&Waker::from(rpc.ready.clone()))
         });
         let result = joined.map_err(anyhow::Error::new).and(result);
+        // Until a root checkpoint is staged, nothing this attempt ran can
+        // commit. Parking requires one, so only a running callback fails here.
+        let checkpointed = rpc.turn.staged_checkpoint();
+        let mut rolled_back = false;
         let outcome = match rpc.executor.take() {
             Some(mut executor) => {
                 let failed_callback = result.as_ref().err().is_some_and(|error| {
@@ -810,34 +831,50 @@ impl Cells {
                         });
                         return true;
                     }
-                    Err(error) => self.publish_stage(
-                        rpc.cell,
-                        executor,
-                        Err(error),
-                        rpc.retention,
-                        rpc.activation,
-                        now,
-                    ),
+                    Err(error) => {
+                        rolled_back = !checkpointed;
+                        self.publish_stage(
+                            rpc.cell,
+                            executor,
+                            Err(error),
+                            rpc.retention,
+                            rpc.activation,
+                            now,
+                        )
+                    }
                 }
             }
             None => {
                 let closed = rpc.turn.close_parked();
-                let retired = rpc.activation.take().map_or(Ok(()), RpcActivation::close);
-                let result = match result {
-                    Err(error) => Err(error
+                let error = match result {
+                    Err(error) => error
                         .downcast::<ExecutionError>()
-                        .unwrap_or_else(crate::raft::execution::storage)),
-                    Ok(_) => Err(ExecutionError::Invalid("parked RPC produced output")),
+                        .unwrap_or_else(crate::raft::execution::storage),
+                    Ok(_) => ExecutionError::Invalid("parked RPC produced output"),
+                };
+                let retired = if matches!(
+                    error,
+                    ExecutionError::Refused(CommandFailure::InvocationRetired)
+                ) {
+                    // The cache or another admitted callback still owns the
+                    // activation. Drop only this parked callback's reference.
+                    Ok(())
+                } else {
+                    rpc.activation.take().map_or(Ok(()), RpcActivation::close)
                 };
                 let closed = closed.and(retired);
                 let remembered = closed
                     .as_ref()
                     .err()
                     .map_or(Ok(()), |error| self.activations.record_failure(error));
-                closed.and(remembered).and(result)
+                closed.and(remembered).and(Err(error))
             }
         };
         let success = outcome.is_ok();
+        let outcome = match outcome {
+            Err(error) if rolled_back => Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)),
+            outcome => outcome,
+        };
         rpc.reply.send(outcome);
         success
     }
@@ -846,6 +883,7 @@ impl Cells {
         &mut self,
         domain: &crate::asyncrt::DomainToken,
         stopped: &Arc<AtomicBool>,
+        retire_parked: &AtomicBool,
         performance: &Arc<crate::raft::performance::Registry>,
     ) -> Result<bool, ExecutionError> {
         if self.poll_retiring()? {
@@ -872,6 +910,21 @@ impl Cells {
             } else {
                 rpc.check(now)
             };
+            // A parked frame has released its writer at a proved checkpoint.
+            // Let ready continuations and entered host I/O run as usual.
+            if admitted.is_ok()
+                && retire_parked.load(Ordering::Acquire)
+                && rpc.executor.is_none()
+                && rpc.checkpoint.is_none()
+                && rpc.opening.is_none()
+                && rpc.resuming.is_none()
+                && !rpc.retention.lease.resuming()
+                && !rpc.turn.waiting_on_owned_io()
+                && !rpc.turn.can_poll_parked_io()
+                && !rpc.ready.0.load(Ordering::Acquire)
+            {
+                admitted = Err(ExecutionError::Refused(CommandFailure::InvocationRetired));
+            }
             let mut yield_io = false;
             if admitted.is_ok()
                 && rpc.executor.is_some()
@@ -884,7 +937,7 @@ impl Cells {
                     Err(error) => admitted = Err(error),
                 }
             }
-            if admitted.is_ok() && !rpc.ready.0.swap(false, Ordering::AcqRel) && !yield_io {
+            if !take_poll(&rpc.ready.0, admitted.is_ok(), yield_io) {
                 self.suspended.push_back(rpc);
                 continue;
             }

@@ -10,6 +10,7 @@ pub(in crate::raft::cell_groups) struct CellQueryExecution {
     dispatcher: CellGroupDispatcher,
     request: Arc<CellQueryRequest>,
     admission: QueryAdmission,
+    source_proven: bool,
     local_registration_error: Option<RegistrationError>,
     attempt: CellRouteAttempt,
     leader_hint: Option<cellar_logic::consensus::MemberId>,
@@ -36,6 +37,7 @@ impl CellQueryInvocation {
             dispatcher: self.dispatcher.clone(),
             request: self.request.clone(),
             admission: self.admission,
+            source_proven: self.lane.is_source_read(),
             local_registration_error: self.local_registration_error.clone(),
             attempt: attempt.clone(),
             leader_hint: None,
@@ -113,6 +115,7 @@ impl CellQueryExecution {
         let call = crate::raft::query_wire::cell::CellQueryCall {
             request: (*self.request).clone(),
             admission: self.admission,
+            source_proven: self.source_proven,
             timeout_ms,
             route_epoch: attempt.route().epoch.get(),
             birth_digest: attempt.route().birth_digest,
@@ -186,6 +189,23 @@ impl CellQueryExecution {
     ) -> Result<CellQueryResponse, CellDispatchError> {
         let cell = &attempt.request().cell;
         let schema = self.dispatcher.class.schema_digest();
+        let kv_inline_read = self
+            .dispatcher
+            .class
+            .is_kv_inline_read_contract(&self.request.contract);
+        let trace_kv_stage = |phase| {
+            if kv_inline_read {
+                tracing::debug!(
+                    target: "cellar::raft::resource_read",
+                    phase,
+                    invocation = ?self.request.invocation,
+                    group = ?attempt.route().history,
+                    ordinal = attempt.ordinal(),
+                    deadline_ms = attempt.deadline_ms(),
+                    "executing KV read"
+                );
+            }
+        };
         let consistency = match &self.request.consistency {
             CellQueryConsistency::Stale => CellReadConsistency::Stale,
             CellQueryConsistency::RecentSource { max_age_ms } => {
@@ -215,18 +235,21 @@ impl CellQueryExecution {
             // A parked local read must finish the same fresh-quorum wake as a
             // command before selecting a SQL image. Explicit historical modes
             // retain their separate consistency and admission contracts.
+            trace_kv_stage("routing-read");
             runtime
                 .routing_status(attempt.route().history, attempt.deadline_ms())
                 .await
                 .map_err(CellDispatchError::Runtime)?;
         }
-        // Queue metadata uses the leader's retention policy, just
-        // like its mutating RPCs. A follower's node-local limits may differ.
-        // This role check does not replace the fresh quorum authority below.
-        let queue_term = if matches!(
+        // Queue metadata and KV lists use the leader's local policy, as
+        // their commands do. A list also samples expiry on that leader.
+        // Fresh quorum authority is still required below.
+        let requires_leader_policy = matches!(
             self.admission,
             QueryAdmission::QueueOperator(_) | QueryAdmission::QueueMetrics(_)
-        ) {
+        ) || (kv_inline_read
+            && self.request.contract.operation == crate::application::kv::read::LIST_OPERATION);
+        let policy_term = if requires_leader_policy {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await
@@ -258,6 +281,7 @@ impl CellQueryExecution {
         };
         let mut consistency = consistency;
         let mut selected = loop {
+            trace_kv_stage("waiting-for-read-index");
             let authority = runtime
                 .read_authority(
                     attempt.route().history,
@@ -271,6 +295,7 @@ impl CellQueryExecution {
                 return Err(CellDispatchError::Invalid("destination route binding"));
             }
             let observed = authority.cell().version.clone();
+            trace_kv_stage("reading-sql");
             match read_selected(authority).await {
                 Err(error) => match classify_query_error(error, may_wait) {
                     QueryError::WaitForChange => {
@@ -307,7 +332,7 @@ impl CellQueryExecution {
                 Ok(selected) => break selected,
             }
         };
-        if let Some(term) = queue_term {
+        if let Some(term) = policy_term {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await
@@ -324,12 +349,11 @@ impl CellQueryExecution {
             .queue_operator_read_contract()
             .as_ref()
             == Some(&self.request.contract)
-            || self.dispatcher.class.kv_inline_read_contract().as_ref()
-                == Some(&self.request.contract))
+            || kv_inline_read)
             && self.dispatcher.host_binding()?.0.minimum_durability
                 == cellar_logic::consensus::Durability::S3;
         let binding_prepare = matches!(self.admission, QueryAdmission::BindingPrepare(_));
-        // An absent or changed prepare confers no admission authority.
+        // A negative source decision confers no admission authority.
         let needs_archive = self.admission.minimum()
             == Some(cellar_logic::consensus::Durability::S3)
             && (!binding_prepare || selected.result() == [1]);
@@ -339,6 +363,7 @@ impl CellQueryExecution {
                 .s3
                 .as_ref()
                 .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady))?;
+            trace_kv_stage("waiting-for-archive");
             let settled = client
                 .query(
                     runtime,
@@ -347,6 +372,7 @@ impl CellQueryExecution {
                     attempt.deadline_ms(),
                 )
                 .await?;
+            trace_kv_stage("checking-archive-authority");
             settled
                 .proof
                 .require_current(&self.dispatcher.domain, attempt.deadline_ms())
@@ -384,6 +410,7 @@ impl CellQueryExecution {
             selected = *settled.selected;
             selected.retain_archive(settled.proof);
         }
+        trace_kv_stage("issuing-version");
         let token = self
             .dispatcher
             .keys

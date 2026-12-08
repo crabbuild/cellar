@@ -90,6 +90,87 @@ step fails. A storage failure is still returned after these attempts; successful
 process termination does not acknowledge a failed durable transition. Stores,
 original outcomes and workspace volumes remain retained.
 
+## Checkpointed workspace volumes
+
+Docker's `local` driver supports only recovery of a retained volume: deleting
+and recreating a volume reproduces its name, driver, labels and mountpoint,
+and any container can mount it while the controller is offline. Setting
+`DockerOptions::custody` serves `/workspace` through an independent custody
+authority, [`controller::volume`](controller/volume/mod.rs), instead.
+
+The authority runs as its own process with a private journal and volume root.
+It serves Docker's volume plugin protocol and a private control socket that
+the backend pins to the authority's identity, driver and mount profile, all of
+which are part of the backend's configuration digest.
+
+- Each instance has a random 32-byte identity that is never reused. The
+  identity is recorded in the authority's journal and in a marker outside the
+  mount.
+- The backend journals the instance under its Start operation before Docker
+  can name it. Each later use checks that the authority's live instance is the
+  recorded one and that its storage verifies.
+- Docker asks every volume driver about a name it does not store and keeps a
+  volume that a driver reports, without the backend's labels. Its create then
+  returns that volume without calling the driver. The authority therefore
+  reports a name to Docker's lookups only after the backend presents it, once
+  Docker has created the name through the driver under the Start's token. A
+  restored or interrupted instance stays invisible to Docker until then.
+- Docker also looks a stored name up through the driver before it removes it,
+  and a failed lookup drops Docker's record and refuses the removal. Deletion
+  retires the instance first, so the authority keeps reporting a presented
+  name, with or without an instance, until Docker removes it through the
+  driver.
+- Docker attaches the volume only by consuming a single-use lease that the
+  backend arms for one scaffold start. Attachments therefore refuse while the
+  controller is offline, and the authority journals every refusal.
+- Docker's own create and remove calls cannot make or discard an instance,
+  and Docker names an instance only under its original create's token.
+
+Checkpoint and restore are typed operator operations, not provider
+operations. Each journals a hold under its original operation ID before any
+physical effect, and every provider effect of the binding refuses until the
+operation settles, across restarts and owner changes.
+
+1. `checkpoint_volume` stops and joins the binding's sessions and scaffold. The
+   authority then closes write admission and seals once the engine's
+   attachments have drained. It captures the sealed bytes into a
+   content-addressed manifest and keeps admission closed. Retrying the same
+   request returns the same receipt; reusing the ID with different bytes
+   refuses.
+2. `release_volume` reopens admission once the cell archive cut retains the
+   manifest. `abandon_volume_checkpoint` reopens it after the cell excluded
+   publication. The scaffold restarts with the binding's next process
+   operation.
+3. `restore_volume` reserves a fresh instance for a binding before its first
+   start, then installs and verifies the selected manifest in isolation. The
+   request names the manifest, the checkpoint operation and the source scope
+   from the checkpoint receipt. The binding's Start refuses with
+   `RecoveryPending` until `activate_restored_volume` opens the instance once
+   the fresh binding is committed; the Start then attaches it.
+   `abandon_volume_restore` discards an instance that was never activated,
+   and its operation refuses from then on.
+
+A fresh incarnation of the same cell needs the controller's history recovery
+first, so these operations restore into another cell's fresh binding today.
+
+The backend tests drive the real authority through a fake Engine that
+forwards volume and container calls to the plugin socket and, like Docker,
+looks a volume up through the driver before it creates or removes the
+volume. The
+`docker_custody_volume_excludes_offline_writers_and_restores_checkpoints`
+case in `native_cell_groups_docker` runs the same authority against a real
+Engine, which discovers it through a plugin spec file in
+`CELLAR_DOCKER_CUSTODY_PLUGINS`. The case runs as root, because the authority
+owns each fresh mount for the scaffold's user. The Engine keeps a legacy
+plugin it has used registered until the daemon restarts, so once the case
+stops its authority, volume lookups on that Engine wait on the absent socket.
+Run the case last on a shared Engine, or restart the daemon after it.
+
+Binding the manifest to the exact cell archive cut (the archive hold, the
+catalog winner and the payload-catalog upload holds) and the managed Sandbox
+recovery into a fresh history remain open; see the
+[provider-volume design](../../docs/design/multi-raft/cell-groups/provider-volume-recovery.md#implementation-status).
+
 Keep both controller and backend stores outside voter disks. Reopen with the
 same options and original controller ID; do not create replacement stores to
 clear uncertainty. A changed Engine identity refuses admission. Fresh cell

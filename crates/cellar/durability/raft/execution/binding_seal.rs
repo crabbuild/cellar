@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::raft::cell_groups::cell_image_history_digest;
-use crate::storage::raft_binding_recovery::Pending;
+use crate::storage::raft_binding_recovery::{ClaimOutcome, Pending, ReceiptReference};
 use cellar_logic::cell_group::CellHistory;
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +14,17 @@ const MAX_INPUT: usize = 4096;
 pub(crate) const MAX_PREPARE_READ: usize = 2048;
 pub(crate) const MAX_PREPARE_WAIT_MS: u64 = 60_000;
 
+/// Whether a system command only reserves or retires binding sequences. Its
+/// rows are framework state that no application code reads.
+pub(crate) fn maintains_bindings(operation: &str) -> bool {
+    operation == OPERATION || operation == RESERVE
+}
+
 pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-claim-1").into(),
+        digest: Sha256::digest(b"cellar-binding-sequence-retirement-consumed-1").into(),
     }
 }
 
@@ -26,7 +32,7 @@ pub(crate) fn reservation_contract() -> OperationContract {
     OperationContract {
         operation: RESERVE.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-reservation-deadline-1").into(),
+        digest: Sha256::digest(b"cellar-binding-reservation-due-index-1").into(),
     }
 }
 
@@ -34,11 +40,11 @@ pub(crate) fn prepare_query_contract() -> OperationContract {
     OperationContract {
         operation: "__sys_raft_binding_prepare_read".into(),
         kind: OperationKind::Query,
-        digest: Sha256::digest(b"cellar-binding-prepare-read-exact-target-1").into(),
+        digest: Sha256::digest(b"cellar-binding-source-read-exact-reservation-1").into(),
     }
 }
 
-/// A prepare observation names both the original source intent and the exact
+/// A source observation names both the original source intent and the exact
 /// target request for which that intent is being read.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +53,19 @@ pub(crate) struct PrepareRead {
     pub target: Request,
     pub target_schema: [u8; 32],
     pub deadline_unix_ms: u64,
+    pub expected: ExpectedSourceDecision,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum ExpectedSourceDecision {
+    Prepared,
+    Aborted(ReceiptReference),
+    Armed([u8; 32]),
+    Retiring {
+        arm: [u8; 32],
+        claim: ReceiptReference,
+    },
 }
 
 impl PrepareRead {
@@ -56,6 +75,7 @@ impl PrepareRead {
             target: Request::for_claim(pending, &pending.target_history()?)?,
             target_schema: pending.body.schema,
             deadline_unix_ms: pending.body.deadline_unix_ms,
+            expected: ExpectedSourceDecision::Prepared,
         })
     }
 }
@@ -75,6 +95,23 @@ pub(crate) struct PrepareSource {
 }
 
 impl PrepareSource {
+    pub(crate) fn new(
+        history: &CellHistory,
+        schema: [u8; 32],
+        minimum: u8,
+        request: PrepareRead,
+    ) -> Self {
+        Self {
+            cluster: history.cluster.bytes(),
+            namespace: history.namespace.bytes(),
+            cell: history.cell.as_str().into(),
+            incarnation: history.incarnation.bytes(),
+            schema,
+            minimum,
+            request,
+        }
+    }
+
     pub(crate) fn history(&self) -> anyhow::Result<CellHistory> {
         use cellar_logic::{
             cell_group::CellId,
@@ -87,12 +124,65 @@ impl PrepareSource {
             incarnation: IncarnationId::new(self.incarnation)?,
         })
     }
+
+    pub(crate) fn abort_claim(&self) -> Option<&ReceiptReference> {
+        match &self.request.expected {
+            ExpectedSourceDecision::Aborted(reference)
+                if self.matches_recovery_claim(reference, ClaimOutcome::AbortReservation) =>
+            {
+                Some(reference)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retiring_claim(&self) -> Option<([u8; 32], &ReceiptReference)> {
+        match &self.request.expected {
+            ExpectedSourceDecision::Retiring { arm, claim }
+                if *arm != [0; 32]
+                    && self.matches_recovery_claim(claim, ClaimOutcome::RetireReservation) =>
+            {
+                Some((*arm, claim))
+            }
+            _ => None,
+        }
+    }
+
+    fn matches_recovery_claim(&self, claim: &ReceiptReference, outcome: ClaimOutcome) -> bool {
+        claim.outcome == outcome
+            && !claim.candidate_lost
+            && (1..=self.minimum).contains(&claim.durability)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetRead {
     Retirement,
     Reservation,
+    Abort,
+    RetireReservation,
+}
+
+impl TargetRead {
+    pub(crate) fn accepts_observation(self, outcome: &[u8]) -> bool {
+        use crate::raft::receipts::BindingSettlementOutcome;
+
+        match self {
+            Self::Retirement => matches!(outcome, [1 | 2]),
+            Self::Reservation => outcome == [1],
+            Self::Abort => outcome == [BindingSettlementOutcome::AbortedBeforeArm as u8],
+            Self::RetireReservation => {
+                outcome == [BindingSettlementOutcome::Sealed as u8]
+                    || outcome == [BindingSettlementOutcome::OriginalReceipt as u8]
+                    || outcome == [BindingSettlementOutcome::Expired as u8]
+                    || outcome == [BindingSettlementOutcome::Interrupted as u8]
+            }
+        }
+    }
+
+    pub(crate) fn accepts_command_proof(self) -> bool {
+        matches!(self, Self::Retirement | Self::Reservation)
+    }
 }
 
 /// One exact target operation retained across routing attempts.
@@ -100,13 +190,17 @@ pub(crate) enum TargetRead {
 pub(crate) enum TargetOperation {
     Retire(Request),
     Reserve(Box<PrepareSource>),
+    Abort(Box<PrepareSource>),
+    RetireReservation(Box<PrepareSource>),
 }
 
 impl TargetOperation {
     pub(crate) fn request(&self) -> &Request {
         match self {
             Self::Retire(request) => request,
-            Self::Reserve(source) => &source.request.target,
+            Self::Reserve(source) | Self::Abort(source) | Self::RetireReservation(source) => {
+                &source.request.target
+            }
         }
     }
 
@@ -114,17 +208,37 @@ impl TargetOperation {
         match self {
             Self::Retire(_) => TargetRead::Retirement,
             Self::Reserve(_) => TargetRead::Reservation,
+            Self::Abort(_) => TargetRead::Abort,
+            Self::RetireReservation(_) => TargetRead::RetireReservation,
         }
     }
 
-    /// Bind a reservation reply to the authority that can arm it. A retry
-    /// changes only transport metadata, which is outside this digest.
+    /// Bind the reply to the exact action and its authority. A retry changes
+    /// only transport metadata, which is outside this digest.
     pub(crate) fn proof_digest(&self) -> anyhow::Result<[u8; 32]> {
+        let mut digest = Sha256::new();
         let encoded = match self {
             Self::Retire(request) => serde_json::to_vec(request)?,
             Self::Reserve(source) => serde_json::to_vec(source)?,
+            Self::Abort(source) => {
+                anyhow::ensure!(
+                    source.abort_claim().is_some(),
+                    CommandFailure::CommandConflict
+                );
+                digest.update(b"cellar-binding-abort-proof-1");
+                serde_json::to_vec(source)?
+            }
+            Self::RetireReservation(source) => {
+                anyhow::ensure!(
+                    source.retiring_claim().is_some(),
+                    CommandFailure::CommandConflict
+                );
+                digest.update(b"cellar-binding-retire-reservation-proof-1");
+                serde_json::to_vec(source)?
+            }
         };
-        Ok(Sha256::digest(encoded).into())
+        digest.update(encoded);
+        Ok(digest.finalize().into())
     }
 }
 
@@ -135,6 +249,48 @@ pub(crate) struct TargetReceipt {
     pub durability: Durability,
     pub kind: TargetRead,
     pub operation_digest: [u8; 32],
+}
+
+impl TargetReceipt {
+    /// Bind the source arm to the exact authenticated reservation response.
+    /// Persist the witness digest without the transport token's expiry time.
+    pub(crate) fn arm_digest(&self, prepared: PrepareSource) -> anyhow::Result<[u8; 32]> {
+        anyhow::ensure!(
+            matches!(prepared.request.expected, ExpectedSourceDecision::Prepared)
+                && self.kind == TargetRead::Reservation,
+            CommandFailure::CommandConflict
+        );
+        let target = &prepared.request.target;
+        target.check_target(&self.observation.version.history)?;
+        anyhow::ensure!(
+            self.durability
+                >= crate::storage::raft_binding_recovery::durability(target.durability)?,
+            CommandFailure::UnsupportedCapability
+        );
+        let operation_digest = TargetOperation::Reserve(Box::new(prepared)).proof_digest()?;
+        anyhow::ensure!(
+            self.operation_digest == operation_digest,
+            CommandFailure::CommandConflict
+        );
+        let witness = &self.observation.witness;
+        witness.validate(&self.observation.version.history)?;
+        Ok(Sha256::new()
+            .chain_update(b"cellar-binding-arm-1")
+            .chain_update(operation_digest)
+            .chain_update(self.observation.version.sequence.get().to_be_bytes())
+            .chain_update(witness.group.group.bytes())
+            .chain_update(witness.group.incarnation.bytes())
+            .chain_update(witness.position.term.get().to_be_bytes())
+            .chain_update(witness.position.index.get().to_be_bytes())
+            .chain_update(witness.proposal.bytes())
+            .chain_update([if self.durability == Durability::S3 {
+                2
+            } else {
+                1
+            }])
+            .finalize()
+            .into())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -266,9 +422,9 @@ pub(crate) fn reserve(
     let request: ReservationRequest = serde_json::from_slice(input)?;
     let (original, source_claim) =
         admitted_original(class, target, maintenance, durability, &request.target)?;
+    let due = request.deadline_unix_ms.min(original.retry_until_ms);
     anyhow::ensure!(
-        transaction.inputs().now_unix_millis
-            < request.deadline_unix_ms.min(original.retry_until_ms),
+        transaction.inputs().now_unix_millis < due,
         CommandFailure::CommandExpired
     );
     let connection = transaction.framework()?;
@@ -276,6 +432,7 @@ pub(crate) fn reserve(
         &connection,
         &original,
         source_claim,
+        due,
         maintenance.client,
         &limits,
     )?;
@@ -303,10 +460,8 @@ pub(crate) fn execute(
         maintenance.client,
         &limits,
     )?;
-    // 0: unused sequence consumed without business execution; 1: an exact
-    // complete/partial/sealed receipt already consumed it. Neither is a child
-    // business result. 2 reports only a replicated expired-through floor.
-    // Normal lookup of a partial/sealed receipt stays unknown.
+    // 1 reports the existing exact receipt. 2 reports only its replicated
+    // expired-through floor. Normal lookup of a partial/sealed receipt stays unknown.
     Ok(vec![state as u8])
 }
 

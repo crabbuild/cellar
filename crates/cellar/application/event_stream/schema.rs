@@ -5,14 +5,27 @@
 use super::{error::error, store, ErrorCode};
 use crate::application::{Result, Storage};
 
+pub(crate) const BROKER_SCHEMA: &str = include_str!("schema.sql");
+
 pub(crate) fn open(db: &Storage) -> Result<()> {
     open_schema(
         db,
         "__sys_stream_schema",
         "__sys_stream",
         "__sys_stream_retirement",
-        include_str!("schema.sql"),
-    )
+        BROKER_SCHEMA,
+    )?;
+    let columns = db.system_sql(
+        "SELECT type FROM pragma_table_info('__sys_stream_producers') WHERE name='pruned_through'",
+        &[],
+    )?;
+    if columns.len() != 1 || !store::text(&columns[0], "type")?.eq_ignore_ascii_case("INTEGER") {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "stream schema lacks the producer pruning watermark; recreate development state",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn open_schema(

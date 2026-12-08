@@ -8,10 +8,13 @@ use crate::raft::cell_groups::{
     CellReceiptRequest, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::completion::RuntimeError;
+use crate::raft::execution::binding_seal::{
+    self, ExpectedSourceDecision, PrepareRead, PrepareSource,
+};
 use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::storage::raft_binding_recovery::{
-    self as recovery, Confirmation, Pending, ReceiptReference, RecoveryReceipt, Settlement,
-    SourceDecision,
+    self as recovery, ClaimOutcome, Confirmation, Pending, ReceiptReference, RecoveryReceipt,
+    Settlement, SourceDecision,
 };
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
@@ -25,6 +28,7 @@ struct Proven(Confirmation);
 pub(super) fn receipt_reference(
     committed: &crate::raft::execution::CellCommittedReceipt,
     candidate_lost: bool,
+    outcome: ClaimOutcome,
 ) -> ReceiptReference {
     let receipt = &committed.receipt;
     ReceiptReference {
@@ -37,6 +41,7 @@ pub(super) fn receipt_reference(
             1
         },
         candidate_lost,
+        outcome,
     }
 }
 
@@ -47,7 +52,7 @@ async fn settled(
     options: CellSqlOptions,
     owner: (GroupRoute, CellEffectAuthority),
     pending: Pending,
-    (response, candidate_lost): (CellCommandResponse, bool),
+    (response, candidate_lost, outcome): (CellCommandResponse, bool, ClaimOutcome),
 ) -> Result<(), turn::Error> {
     turn::check_result(response.result())?;
     let local = response
@@ -61,7 +66,7 @@ async fn settled(
     {
         return Err(turn::Error::Invalid("settlement response proof"));
     }
-    let receipt = receipt_reference(local, candidate_lost);
+    let receipt = receipt_reference(local, candidate_lost, outcome);
     let proven = Proven(Confirmation {
         key: pending.key,
         digest: pending.digest,
@@ -95,7 +100,7 @@ pub(super) async fn resume(
         ),
         RecoveryReceipt::Settlement(reference) => (
             reference,
-            recovery::SETTLE,
+            reference.outcome.settlement_operation(),
             serde_json::to_vec(&Settlement {
                 key: pending.key.clone(),
                 digest: pending.digest,
@@ -161,7 +166,7 @@ pub(super) async fn resume(
         ));
     }
     if operation == recovery::CLAIM {
-        if stored.result() != [1] {
+        if ClaimOutcome::from_result(stored.result()) != Some(receipt.outcome) {
             return Err(turn::Error::Invalid("binding claim receipt output"));
         }
         // Receipt lookup verified the original key and digest in the command
@@ -182,6 +187,12 @@ pub(super) async fn resume(
         .await;
     }
     turn::check_result(stored.result())?;
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    if minimum == Durability::S3 {
+        if let Some(parent) = qualification_parent(pending) {
+            crate::binding_settlement_probe::receipt_proved(cell, parent, id);
+        }
+    }
     let proven = Proven(Confirmation {
         key: pending.key.clone(),
         digest: pending.digest,
@@ -231,13 +242,14 @@ pub(super) async fn retire_claim(
         .ok_or(turn::Error::Runtime(RuntimeError::Closed))?;
     let minimum = recovery::durability(proven_claim.durability)
         .map_err(|_| turn::Error::Invalid("binding source decision policy"))?;
+    let outcome = proven_claim.outcome;
     let selected = sql
         .observe_binding_source(
             options.clone(),
             read,
             (
                 pending.claim_request(),
-                SourceDecision::Claimed(proven_claim),
+                SourceDecision::Claimed(proven_claim.clone()),
             ),
             minimum,
             ReadRetention::new(metadata.clone()),
@@ -252,19 +264,73 @@ pub(super) async fn retire_claim(
     // Release the source response credit before a same-group target uses it.
     drop(selected);
     authority.check().map_err(turn::Error::Runtime)?;
-    let remaining = deadline
-        .checked_sub(turn::clock(shared)?)
-        .filter(|ms| *ms != 0)
-        .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
-    let host = registration
-        .dispatcher
-        .bindings
-        .get()
-        .ok_or(turn::Error::Invalid("binding recovery host"))?;
-    let candidate_lost = host
-        .retire(pending.clone(), Duration::from_millis(remaining))
-        .await
-        .map_err(turn::Error::BindingRetirement)?;
+    let remaining = || -> Result<Duration, turn::Error> {
+        let remaining = deadline
+            .checked_sub(turn::clock(shared)?)
+            .filter(|ms| *ms != 0)
+            .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
+        Ok(Duration::from_millis(remaining))
+    };
+    let candidate_lost = match outcome {
+        ClaimOutcome::BeforeDispatch => false,
+        ClaimOutcome::AbortReservation | ClaimOutcome::RetireReservation => {
+            let target = pending.target_history().map_err(turn::effect)?;
+            let mut request = PrepareRead::from_pending(&pending).map_err(turn::effect)?;
+            let retired_arm = outcome == ClaimOutcome::RetireReservation;
+            request.expected = if retired_arm {
+                ExpectedSourceDecision::Retiring {
+                    arm: pending
+                        .reservation_arm
+                        .ok_or(turn::Error::Invalid("binding retirement arm"))?,
+                    claim: proven_claim.clone(),
+                }
+            } else {
+                ExpectedSourceDecision::Aborted(proven_claim.clone())
+            };
+            let source = Box::new(PrepareSource::new(
+                cell,
+                route.schema_digest,
+                proven_claim.durability,
+                request,
+            ));
+            let operation = if retired_arm {
+                binding_seal::TargetOperation::RetireReservation(source)
+            } else {
+                binding_seal::TargetOperation::Abort(source)
+            };
+            let kind = operation.kind();
+            let operation_digest = operation.proof_digest().map_err(turn::effect)?;
+            let host = registration
+                .dispatcher
+                .bindings
+                .get()
+                .ok_or(turn::Error::Invalid("binding settlement host"))?;
+            let proved = host
+                .binding_target(target.clone(), pending.body.schema, operation, remaining()?)
+                .await
+                .map_err(turn::Error::BindingRetirement)?;
+            if proved.kind != kind
+                || proved.operation_digest != operation_digest
+                || proved.observation.version.history != target
+                || proved.durability
+                    < recovery::durability(pending.body.durability).map_err(turn::effect)?
+            {
+                return Err(turn::Error::Invalid("binding settlement proof"));
+            }
+            false
+        }
+        ClaimOutcome::Gone => return Err(turn::Error::Invalid("binding claim removed the intent")),
+        ClaimOutcome::RetireChild => {
+            let host = registration
+                .dispatcher
+                .bindings
+                .get()
+                .ok_or(turn::Error::Invalid("binding recovery host"))?;
+            host.retire(pending.clone(), remaining()?)
+                .await
+                .map_err(turn::Error::BindingRetirement)?
+        }
+    };
     authority.check().map_err(turn::Error::Runtime)?;
     // Self-calls and concurrent target maintenance share this allocator.
     let deadline = turn::clock(shared)?
@@ -301,7 +367,7 @@ pub(super) async fn retire_claim(
         turn::request(
             registration,
             next,
-            recovery::SETTLE,
+            outcome.settlement_operation(),
             input,
             minimum,
             retry_until,
@@ -315,9 +381,18 @@ pub(super) async fn retire_claim(
         options,
         (route, authority),
         pending,
-        (receipt, candidate_lost),
+        (receipt, candidate_lost, outcome),
     )
     .await
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+fn qualification_parent(pending: &Pending) -> Option<CommandId> {
+    CommandId::new(
+        ClientId::new(pending.key.client).ok()?,
+        pending.key.sequence,
+    )
+    .ok()
 }
 
 async fn finish(

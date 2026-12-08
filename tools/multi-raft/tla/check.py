@@ -17,19 +17,36 @@ MODELS = {
     "Merge": "CellGroupTransfer",
     "CellGroupRecovery": "CellGroupRecovery",
     "FrozenRecovery": "CellGroupRecovery",
+    "ManagedFrozenRecovery": "CellGroupRecovery",
     "ArchiveCollection": "ArchiveCollection",
     "CursorCollection": "ArchiveCollection",
+    "RestartCollection": "ArchiveCollection",
     "ReadAuthority": "ReadAuthority",
     "InvocationSettlement": "InvocationSettlement",
-    "ReceiptOwner": "InvocationSettlement",
+    "PreOwnerSettlement": "InvocationSettlement",
+    "BindingReservation": "BindingReservation",
 }
 MUTATIONS = {
-    "ReceiptOwner": {
+    "BindingReservation": {
+        "ArmWithoutReservation": "SequenceRequiresReservation",
+        "IgnoreAbortTurn": "AbortReleasesTentativeSequence",
+        "StalePrepareTurn": "ReservationUsesCurrentTurn",
+        "NewChildIdentity": "AtMostOneBusinessEffect",
+        "InterruptWithoutChild": "TerminalAccountsForOriginalChild",
+        "AllocateSeparateSeal": "SettlementStaysInBudget",
+    },
+    "InvocationSettlement": {
         "LateFinal": "UniqueOutcome",
         "InterruptBeforeChild": "TerminalAccountsForChild",
         "NewRetryIdentity": "ChildAppliesOnce",
     },
     "FrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
+    "ManagedFrozenRecovery": {"FreezeOnlySender": "PublicationUsesCurrentHead"},
+    "ArchiveCollection": {
+        "IgnoreHold": "LiveObjectsSurvive",
+        "IgnorePendingParent": "LiveObjectsSurvive",
+        "IgnoreWatermark": "LiveObjectsSurvive",
+    },
     "CursorCollection": {
         "IgnoreHold": "LiveObjectsSurvive",
         "IgnorePendingParent": "LiveObjectsSurvive",
@@ -73,8 +90,15 @@ MUTATIONS = {
     },
 }
 WITNESSES = {
-    "ReceiptOwner": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
+    "BindingReservation": (
+        "ReservationLossUnreachable", "BusinessLossUnreachable",
+        "ReceiptBudgetSealUnreachable", "ClientBudgetSealUnreachable",
+        "ByteBudgetSealUnreachable", "AbortRaceUnreachable",
+    ),
+    "InvocationSettlement": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
     "FrozenRecovery": ("FrozenRaceUnreachable", "ChildrenRecoveryUnreachable"),
+    "ManagedFrozenRecovery": ("FrozenRaceUnreachable", "AdvancedCutUnreachable"),
+    "ArchiveCollection": ("HeldPrefixDrainedUnreachable", "ContinuedListingUnreachable"),
     "CursorCollection": ("HeldPrefixDrainedUnreachable",),
     "ReadAuthority": ("JointReadUnreachable", "ConcurrentWriteUnreachable"),
     "CellGroupDurability": ("EndToEndUnreachable", "SecondGroupIndependentUnreachable"),
@@ -88,13 +112,19 @@ WITNESSES = {
 }
 
 
-# These counterexamples use the unmodified current-policy models.
-GAPS = {
+# Keep each previous policy as a regression control.
+HISTORICAL = {
     "LateArchiveProgress": ("CellGroupRecovery", "temporal", "EveryLockedRecoveryServes"),
     "LateArchiveCAS": ("CellGroupRecovery", "invariant", "PublicationUsesCurrentHead"),
-    "UnfinishedParent": ("InvocationSettlement", "temporal", "AbandonedInvocationSettles"),
-    "StarvedCollection": ("ArchiveCollection", "temporal", "GarbageDrains"),
+    # Before the receipt owner, nothing settled an abandoned parent.
+    "UnfinishedParent": ("PreOwnerSettlement", "temporal", "AbandonedInvocationSettles"),
+    # Rereading only the first page starves behind a protected prefix.
+    "StarvedCollection": ("RestartCollection", "temporal", "GarbageDrains"),
 }
+
+
+# These counterexamples use the current-policy models.
+GAPS = {}
 
 
 def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=None):
@@ -132,7 +162,8 @@ def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=N
         passed = result.returncode == 13 and "Temporal properties were violated." in result.stdout
         detail = f"counterexample to {temporal}"
     else:
-        stats = re.search(r"([0-9]+) distinct states found, 0 states left on queue", result.stdout)
+        stats = re.search(r"^[0-9,]+ states generated, ([0-9,]+) distinct states found, "
+                          r"0 states left on queue\.$", result.stdout, re.M)
         passed = (
             result.returncode == 0 and stats is not None
             and "Model checking completed. No error has been found." in result.stdout
@@ -145,6 +176,8 @@ def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=N
     label = "CHECK"
     if case in GAPS:
         label = "OPEN GAP"
+    elif case in HISTORICAL:
+        label = "HISTORICAL"
     elif fault:
         label = "MUTATION"
     elif invariant:
@@ -159,7 +192,7 @@ def check(output, jar):
             run(output, jar, model, fault, fault=fault, invariant=invariant)
         for invariant in WITNESSES.get(model, ()):
             run(output, jar, model, invariant, invariant=invariant)
-    for case, (model, kind, property_name) in GAPS.items():
+    for case, (model, kind, property_name) in (HISTORICAL | GAPS).items():
         run(output, jar, model, case, **{kind: property_name})
 
 

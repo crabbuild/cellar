@@ -561,6 +561,8 @@ pub enum Event {
     },
     NodeLeaseCasCompleted {
         op: OpId,
+        /// The highest wall sample at the storage preflight or completion.
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
         /// The folded log state the shell serialized into THIS attempt's

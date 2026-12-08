@@ -9,6 +9,9 @@ pub(crate) use binding_recovery::BindingTargetProof;
 pub(in crate::raft::cell_groups) mod mutation_route;
 pub(crate) use mutation_route::MutationRouting;
 pub(super) use mutation_route::MutationSelectionError;
+mod query_admission;
+pub(super) use query_admission::QueryLane;
+use query_admission::{BindingDispatchBudgets, PROOF_METADATA_BYTES, QUERY_BASE_BYTES};
 mod query_execution;
 mod query_routing;
 pub(in crate::raft::cell_groups) use query_execution::CellQueryExecution;
@@ -50,7 +53,12 @@ pub struct CellDispatchLimits {
     pub max_cached_routes: usize,
     /// Conservative reserved hint capacity; at least 8 KiB, at most 64 MiB.
     pub route_cache_bytes: usize,
+    /// Maximum ordinary invocations. Each private binding budget is
+    /// independently bounded by this count.
     pub max_invocations: usize,
+    /// Ordinary retained bytes. Namespaces supporting private binding reads
+    /// also reserve bytes for locally initiated proofs, forwarded proofs and
+    /// target routing.
     pub retained_bytes: usize,
     pub max_input_bytes: usize,
 }
@@ -79,6 +87,14 @@ pub struct CellQueryRequest {
     pub contract: OperationContract,
     pub input: Vec<u8>,
     pub consistency: CellQueryConsistency,
+}
+
+enum QueryOrigin {
+    Initiated(CellQueryRouting),
+    Forwarded {
+        route: RemoteMutationRoute,
+        deadline: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -135,6 +151,7 @@ pub struct CellGroupDispatcher {
     limits: CellDispatchLimits,
     max_unfinished_invocations: usize,
     budget: Arc<Budget>,
+    binding_budgets: BindingDispatchBudgets,
     routes: Arc<crate::raft::catalog::RouteCache>,
     s3: Option<super::controller::S3Client>,
     pub(crate) bindings: Arc<std::sync::OnceLock<Arc<dyn crate::application::cell_bindings::Host>>>,
@@ -162,9 +179,9 @@ impl CellGroupDispatcher {
         // Reserve the configured invocation/cache envelopes, rather than only
         // their current usage, when admitting a node namespace registration.
         let bytes = self
-            .limits
-            .retained_bytes
-            .checked_add(self.limits.route_cache_bytes)
+            .binding_budgets
+            .add_capacity(self.limits.retained_bytes)
+            .and_then(|n| n.checked_add(self.limits.route_cache_bytes))
             .and_then(|n| n.checked_add(self.directory.cache_capacity_bytes()))
             .and_then(|n| n.checked_add(self.class.event_enrollment_bytes()))
             .and_then(|n| n.checked_add(8192))
@@ -224,6 +241,11 @@ impl CellGroupDispatcher {
             return Err(CellDispatchError::Invalid("invocation limits"));
         }
         let budget = Budget::new(limits.retained_bytes, limits.max_invocations);
+        let binding_budgets = BindingDispatchBudgets::new(
+            limits.retained_bytes,
+            limits.max_invocations,
+            class.has_binding_maintenance(),
+        );
         let routes = Arc::new(
             crate::raft::catalog::RouteCache::new(
                 directory.clone(),
@@ -243,6 +265,7 @@ impl CellGroupDispatcher {
             limits,
             max_unfinished_invocations: 1_000_000,
             budget,
+            binding_budgets,
             s3: None,
             bindings: Arc::default(),
         })
@@ -343,8 +366,9 @@ impl CellGroupDispatcher {
             .map_err(catalog_failure)
     }
 
+    /// Retained bytes and items across the namespace invocation budgets.
     pub fn usage(&self) -> (usize, usize) {
-        self.budget.usage()
+        self.binding_budgets.add_usage(self.budget.usage())
     }
 
     /// Freeze the complete request before discovery. Input copies for a physical
@@ -375,23 +399,79 @@ impl CellGroupDispatcher {
             cached,
             routing,
             QueryAdmission::Public,
+            false,
         )
     }
 
+    /// `source_proven` marks a leaf read issued by an admitted command for
+    /// its proven source; the controller admits it outside the ordinary lane.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the invocation captures its route, retry limits, admission and source lane"
+    )]
     pub(crate) fn query_routed_admitted(
+        &self,
+        cell: CellHistory,
+        request: CellQueryRequest,
+        limits: CellRoutingLimits,
+        cached: Option<ResolvedCellRoute>,
+        routing: CellQueryRouting,
+        admission: QueryAdmission,
+        source_proven: bool,
+    ) -> Result<CellQueryInvocation, CellDispatchError> {
+        self.query_with_origin(
+            cell,
+            request,
+            limits,
+            cached,
+            QueryOrigin::Initiated(routing),
+            (admission, source_proven),
+        )
+    }
+
+    pub(crate) fn forwarded_query(
+        &self,
+        cell: CellHistory,
+        request: CellQueryRequest,
+        limits: CellRoutingLimits,
+        (admission, source_proven): (QueryAdmission, bool),
+        route: RemoteMutationRoute,
+        deadline: u64,
+    ) -> Result<CellQueryInvocation, CellDispatchError> {
+        self.query_with_origin(
+            cell,
+            request,
+            limits,
+            None,
+            QueryOrigin::Forwarded { route, deadline },
+            (admission, source_proven),
+        )
+    }
+
+    fn query_with_origin(
         &self,
         cell: CellHistory,
         mut request: CellQueryRequest,
         limits: CellRoutingLimits,
         cached: Option<ResolvedCellRoute>,
-        mut routing: CellQueryRouting,
-        admission: QueryAdmission,
+        origin: QueryOrigin,
+        (admission, source_proven): (QueryAdmission, bool),
     ) -> Result<CellQueryInvocation, CellDispatchError> {
         let started_at = self.domain.mono_ms().map_err(|_| closed())?;
+        let (mut routing, remote) = match origin {
+            QueryOrigin::Initiated(routing) => (routing, None),
+            QueryOrigin::Forwarded { route, deadline } => {
+                (CellQueryRouting::Local, Some((route, deadline)))
+            }
+        };
         routing.validate(limits)?;
-        if request.contract.operation.len() > 128
-            || request.input.len() > self.limits.max_input_bytes
-        {
+        let binding_prepare = matches!(admission, QueryAdmission::BindingPrepare(_));
+        let input_limit = if binding_prepare {
+            crate::raft::execution::binding_seal::MAX_PREPARE_READ
+        } else {
+            self.limits.max_input_bytes
+        };
+        if request.contract.operation.len() > 128 || request.input.len() > input_limit {
             return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
         }
         if matches!(&request.consistency, CellQueryConsistency::RecentSource { max_age_ms }
@@ -411,7 +491,7 @@ impl CellGroupDispatcher {
                 "Queue operator read consistency",
             ));
         }
-        if self.class.kv_inline_read_contract().as_ref() == Some(&request.contract)
+        if self.class.is_kv_inline_read_contract(&request.contract)
             && !matches!(request.consistency, CellQueryConsistency::Linearizable)
         {
             return Err(CellDispatchError::Invalid("KV inline read consistency"));
@@ -439,10 +519,7 @@ impl CellGroupDispatcher {
             }
             Err(error) => return Err(CellDispatchError::Registration(error)),
         };
-        let metadata_bytes = if matches!(admission, QueryAdmission::BindingPrepare(_)) {
-            if request.input.len() > crate::raft::execution::binding_seal::MAX_PREPARE_READ {
-                return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
-            }
+        let metadata_bytes = if binding_prepare {
             if !matches!(request.consistency, CellQueryConsistency::Linearizable)
                 || limits.timeout
                     > std::time::Duration::from_millis(
@@ -453,7 +530,7 @@ impl CellGroupDispatcher {
             }
             // Retain the encoded row and its decoded metadata while the
             // physical reader owns the invocation. This uses dispatcher bytes.
-            2 * crate::storage::raft_binding_recovery::MAX_METADATA
+            PROOF_METADATA_BYTES
         } else {
             0
         };
@@ -461,21 +538,25 @@ impl CellGroupDispatcher {
             .input
             .len()
             .checked_mul(2)
-            .and_then(|n| n.checked_add(8192 + metadata_bytes))
+            .and_then(|n| n.checked_add(QUERY_BASE_BYTES + metadata_bytes))
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let permit = self.budget.acquire(bytes).ok_or_else(|| {
+        let lane = QueryLane::for_request(admission, remote.is_some(), source_proven);
+        let budget = self.binding_budgets.select(lane, &self.budget);
+        let permit = budget.acquire(bytes).ok_or_else(|| {
             tracing::debug!(
                 target: "cellar::raft::dispatch_admission",
                 operation = %request.contract.operation,
+                lane = lane.label(),
                 bytes,
-                usage = ?self.budget.usage(),
+                usage = ?budget.usage(),
+                limits = ?budget.capacity(),
                 "query invocation refused by the dispatcher budget"
             );
             CellDispatchError::Runtime(RuntimeError::Overloaded)
         })?;
         request.input = request.input.into_boxed_slice().into_vec();
         request.contract.operation = request.contract.operation.into_boxed_str().into_string();
-        let session = self
+        let mut session = self
             .directory
             .routing_session_in(
                 self.domain.clone(),
@@ -490,6 +571,14 @@ impl CellGroupDispatcher {
             )
             .map_err(CellDispatchError::Routing)?
             .using_cache(self.routes.clone());
+        let remote_route = if let Some((route, deadline)) = remote {
+            session
+                .constrain_deadline(deadline)
+                .map_err(CellDispatchError::Routing)?;
+            Some(route)
+        } else {
+            None
+        };
         Ok(CellQueryInvocation {
             dispatcher: self.clone(),
             request: Arc::new(request),
@@ -499,7 +588,8 @@ impl CellGroupDispatcher {
             leader_hint: None,
             session,
             attempt: None,
-            remote_route: None,
+            remote_route,
+            lane,
             dispatched: false,
             _admission: Arc::new(permit),
         })
@@ -518,11 +608,16 @@ pub struct CellQueryInvocation {
     session: CellRoutingSession,
     attempt: Option<CellRouteAttempt>,
     remote_route: Option<RemoteMutationRoute>,
+    lane: QueryLane,
     dispatched: bool,
     _admission: Arc<Permit>,
 }
 
 impl CellQueryInvocation {
+    pub(super) fn lane(&self) -> QueryLane {
+        self.lane
+    }
+
     pub(crate) fn controller_admission(
         &self,
         domain: &DomainToken,
@@ -541,21 +636,9 @@ impl CellQueryInvocation {
             .input
             .len()
             .checked_mul(2)
-            .and_then(|n| n.checked_add(8192))
+            .and_then(|n| n.checked_add(QUERY_BASE_BYTES))
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
         Ok((self.request.invocation, deadline, bytes))
-    }
-
-    pub(crate) fn bind_remote_route(
-        &mut self,
-        route: RemoteMutationRoute,
-        deadline: u64,
-    ) -> Result<(), CellDispatchError> {
-        self.session
-            .constrain_deadline(deadline)
-            .map_err(CellDispatchError::Routing)?;
-        self.remote_route = Some(route);
-        Ok(())
     }
 
     pub fn attempt(&self) -> Option<&CellRouteAttempt> {

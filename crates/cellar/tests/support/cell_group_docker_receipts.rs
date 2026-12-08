@@ -77,6 +77,7 @@ async fn run(domain: Arc<ExecutionDomain>) -> Result<()> {
         root.display()
     );
     let options = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,

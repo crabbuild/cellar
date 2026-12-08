@@ -159,9 +159,8 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
     })
 }
 
-/// Operations the native adapter sends only to a provider declaring sessions.
-/// Named provider sessions do not advertise them: an exec needs session
-/// calls, and port calls come as a family with connections.
+/// Controller operations that open sessions. Further reads and controls use
+/// the session protocol and the original opening receipt.
 pub(super) fn session(operation: Operation) -> bool {
     matches!(
         operation,

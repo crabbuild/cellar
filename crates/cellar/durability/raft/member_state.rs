@@ -325,12 +325,13 @@ impl GroupMembership {
         change: &ConfChangeV2,
         conf: &ConfState,
         history: &cellar_logic::cell_group::GroupHistory,
-    ) -> Result<(), LogError> {
+    ) -> Result<bool, LogError> {
         let intent = self.intent(change)?;
-        if self.fleet.is_none() && (self.repair.is_some() || intent.repair.is_some()) {
-            return Err(invalid());
-        }
-        self.admit_scoped(change, conf, history)
+        // Committed static repair entries replay without a live owner fence.
+        // The owner independently requires that fence before local admission.
+        let unmanaged_repair = self.fleet.is_none() && intent.repair.is_some();
+        self.admit_scoped(change, conf, history)?;
+        Ok(unmanaged_repair)
     }
 
     pub(crate) fn admit(&self, change: &ConfChangeV2, conf: &ConfState) -> Result<(), LogError> {

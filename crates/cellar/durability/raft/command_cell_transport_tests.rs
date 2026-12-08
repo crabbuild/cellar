@@ -116,6 +116,7 @@ async fn stale_command(cut: Cut) -> anyhow::Result<()> {
             };
             let deadline = state.domain.mono_ms()?.saturating_add(5_000);
             let call = CellCommandCall {
+                binding_arm: None,
                 request: CellCommandRequest {
                     id: CommandId::new(ClientId::new([21; 16])?, 1)?,
                     contract: OperationContract {
@@ -177,7 +178,7 @@ async fn stale_command(cut: Cut) -> anyhow::Result<()> {
                 };
                 let (reply, received) = oneshot::channel();
                 let (_cancel, cancelled) = watch::channel(false);
-                let call = WriteCall::Command(call, CommandAdmission::Public);
+                let call = WriteCall::Command(Box::new(call), CommandAdmission::Public);
                 let charge = queries::reservation(call.input_bytes() + 8192, &state.options)?;
                 let request = SendCellWrite {
                     route: captured,

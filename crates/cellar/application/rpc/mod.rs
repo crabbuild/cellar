@@ -44,8 +44,15 @@ pub use router::{HandlerFuture, Prepared, Router};
 /// window after spending part of its original command budget on prior work.
 fn parent_deadline(context: &crate::application::Context) -> Result<Option<u64>, Failure> {
     let parent = context.io.rpc_deadline_ms.get().copied();
-    if context.raft_storage.is_none() {
+    let Some(authority) = &context.raft_storage else {
         return Ok(parent);
+    };
+    if authority.facet {
+        // A facet child shares its parent's original deadline and cannot
+        // capture a dispatch permit of its own.
+        let deadline = crate::storage::raft_facet_turn::deadline(authority)
+            .map_err(|_| Failure::refused(Code::ContextExpired))?;
+        return Ok(Some(parent.map_or(deadline, |parent| parent.min(deadline))));
     }
     let dispatch = crate::storage::capture_raft_dispatch()
         .map_err(|_| Failure::refused(Code::ContextExpired))?

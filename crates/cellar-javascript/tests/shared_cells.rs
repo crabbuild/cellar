@@ -3,25 +3,31 @@
 //! A JavaScript counter cell on a shared group: native RF3 in both image forms
 //! and both durability minima, across a leader move. The state, the declarative
 //! initializer, durable alarms and a typed refusal survive the move.
-//! See `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 1.
-#![cfg(feature = "embed")]
+//! See `docs/design/multi-raft/cell-groups/language-adapters.md`.
+#![cfg(any(feature = "embed", feature = "node"))]
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
 use cellar::sdk::consensus::{Durability, RaftImageStorage};
-use cellar_javascript::{
-    EventKind, JavaScriptApplication, JavaScriptRuntime, Options, SharedCell, Source,
-};
+#[cfg(feature = "embed")]
+use cellar_javascript::JavaScriptRuntime;
+use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use std::{sync::Arc, time::Duration};
 
 #[path = "support/native.rs"]
 mod native;
 #[path = "support/shared_cluster.rs"]
 mod shared_cluster;
+#[cfg_attr(not(feature = "embed"), allow(dead_code))] // Node shares only the deployment.
 #[path = "support/shared_counter.rs"]
 mod shared_counter;
+#[path = "support/shared_lifecycle.rs"]
+mod shared_lifecycle;
 
 const APP: &str = r#"
+let heldContext;
+
 function reply(ctx, value) {
   return {
     status: 200,
@@ -38,6 +44,18 @@ var CellarApp = {
   // Every node's ingress can forward to the named cells.
   fetch: async function (request, ctx) {
     const route = path(request.url);
+    if (route === "/lifecycle/ready") return reply(ctx, heldContext !== undefined);
+    if (route === "/lifecycle/try-retired-write") {
+      if (!heldContext) throw new Error("missing retired context");
+      const retired = heldContext;
+      heldContext = undefined;
+      try {
+        await retired.storage.apply({puts: {forbidden: true}});
+      } catch (error) {
+        return reply(ctx, {code: error.code, outcome: error.outcome});
+      }
+      throw new Error("retired context accepted a storage mutation");
+    }
     if (route === "/admission-ready") return reply(ctx, {ready: true});
     if (route === "/hold-application") await new Promise(() => {});
     const probe = route === "/admission-target";
@@ -66,6 +84,27 @@ var CellarApp = {
         if (route === "GET /hold") {
           await new Promise(() => {});
         }
+        if (route === "POST /lifecycle/hold") {
+          if (heldContext) throw new Error("already holding a context");
+          await ctx.storage.apply({puts: {checkpoint: "held"}});
+          await ctx.storage.sync();
+          heldContext = ctx;
+          await new Promise(() => {});
+        }
+        if (route === "POST /lifecycle/neighbor") {
+          const checkpoint = await ctx.storage.read("checkpoint");
+          if (checkpoint.value !== "held") throw new Error("missing checkpoint");
+          await ctx.storage.apply({puts: {neighbor: "published"}});
+          await ctx.storage.sync();
+          return reply(ctx, checkpoint.value);
+        }
+        if (route === "GET /lifecycle/state") {
+          return reply(ctx, {
+            checkpoint: (await ctx.storage.read("checkpoint")).value,
+            neighbor: (await ctx.storage.read("neighbor")).value,
+            forbidden_present: (await ctx.storage.read("forbidden")).present,
+          });
+        }
         if (route === "POST /increment") {
           const snapshot = await ctx.storage.read("count");
           const count = (snapshot.present ? snapshot.value : 0) + 1;
@@ -77,11 +116,10 @@ var CellarApp = {
           await ctx.storage.apply({alarm_at_ms: (await ctx.now()) + 100});
           return reply(ctx, {armed: true});
         }
-        if (route === "POST /stream") {
-          // A shared cell answers through its command receipt, so an early
-          // response head refuses before any effect.
+        if (route === "POST /stream-closed") {
+          // The response receipt has no live downstream connection to await.
           try {
-            await ctx._call("response.start", {status: 200, headers: [], body: ""});
+            await ctx._call("response.closed");
             return reply(ctx, {code: null});
           } catch (error) {
             return reply(ctx, {code: error.code, outcome: error.outcome});
@@ -110,8 +148,8 @@ var CellarApp = {
 };
 "#;
 
-fn source() -> Result<Source> {
-    Source::new(APP, "shared-counter.js")
+fn registrations(source: Source) -> Result<Source> {
+    source
         .events([EventKind::Fetch])
         .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
         .shared_cell(
@@ -124,6 +162,12 @@ fn source() -> Result<Source> {
         )
 }
 
+#[cfg(feature = "embed")]
+fn embedded_source() -> Result<Source> {
+    registrations(Source::new(APP, "shared-counter.js"))
+}
+
+#[cfg(feature = "embed")]
 fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
     // Three nodes share one isolate. The default 100 ms turn budget reads a
     // host scheduling or paging stall as a runaway turn, so use the sibling
@@ -132,7 +176,7 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
         turn_timeout: Duration::from_secs(2),
         ..Options::default()
     };
-    JavaScriptRuntime::run(options, source()?, |app| {
+    JavaScriptRuntime::run(options, embedded_source()?, |app| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
             .enable_all()
@@ -148,27 +192,99 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
     })
 }
 
+fn lifecycle_options() -> Options {
+    Options {
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    }
+}
+
+#[cfg(feature = "embed")]
 #[test]
-fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
-    let options = Options {
+fn javascript_parked_callback_loses_authority_after_leader_move() -> Result<()> {
+    JavaScriptRuntime::run(lifecycle_options(), embedded_source()?, parked_callback)
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_parked_callback_loses_authority_after_leader_move() -> Result<()> {
+    run_node(lifecycle_options(), parked_callback)
+}
+
+#[cfg(feature = "node")]
+fn run_node<T>(
+    options: Options,
+    host: impl FnOnce(Arc<JavaScriptApplication>) -> Result<T>,
+) -> Result<T> {
+    let directory = tempfile::tempdir()?;
+    let entry = directory.path().join("shared-counter.mjs");
+    std::fs::write(&entry, format!("{APP}\nexport default CellarApp;\n"))?;
+    let mut node = cellar_javascript::NodeOptions::new(entry);
+    if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
+        node.executable = executable.into();
+    }
+    cellar_javascript::NodeRuntime::run(options, node, registrations(Source::module())?, host)
+}
+
+fn parked_callback(app: Arc<JavaScriptApplication>) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let deployment =
+                shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+            let cluster = shared_cluster::start(app.clone(), deployment).await?;
+            let exercised = shared_lifecycle::exercise(&app, &cluster).await;
+            let closed = cluster.close().await;
+            exercised.and(closed)
+        })
+}
+
+fn overload_options() -> Options {
+    Options {
         // Two permits hold the caller and cell. The third admits another caller
         // but leaves no permit for its target.
         max_invocations: 3,
-        turn_timeout: Duration::from_secs(2),
-        ..Options::default()
-    };
-    JavaScriptRuntime::run(options, source()?, |app| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(8)
-            .enable_all()
-            .build()?
-            .block_on(async move {
-                let deployment =
-                    shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
-                let cluster = shared_cluster::start(app.clone(), deployment).await?;
-                admission_and_joined_shutdown(&app, cluster).await
-            })
-    })
+        ..lifecycle_options()
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let app = JavaScriptRuntime::run(overload_options(), embedded_source()?, shared_overload)?;
+    check_overload_runtime_joined(&app)
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let app = run_node(overload_options(), shared_overload)?;
+    check_overload_runtime_joined(&app)
+}
+
+fn shared_overload(app: Arc<JavaScriptApplication>) -> Result<Arc<JavaScriptApplication>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let deployment =
+                shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+            let cluster = shared_cluster::start(app.clone(), deployment).await?;
+            admission_and_joined_shutdown(&app, cluster).await
+        })?;
+    Ok(app)
+}
+
+fn check_overload_runtime_joined(app: &JavaScriptApplication) -> Result<()> {
+    let usage = app.bridge_usage();
+    anyhow::ensure!(
+        usage.stopped && usage.active_invocations == 0 && usage.retained_bytes == 0,
+        "runtime shutdown retained guest work: {usage:?}"
+    );
+    Ok(())
 }
 
 async fn admission_and_joined_shutdown(
@@ -272,21 +388,25 @@ async fn await_active_invocations(app: &JavaScriptApplication, active: usize) ->
     Ok(())
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn javascript_counter_moves_leader_materialized_quorum() -> Result<()> {
     qualify(RaftImageStorage::Materialized, Durability::Quorum)
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn javascript_counter_moves_leader_materialized_s3() -> Result<()> {
     qualify(RaftImageStorage::Materialized, Durability::S3)
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn javascript_counter_moves_leader_extents_quorum() -> Result<()> {
     qualify(RaftImageStorage::Extents, Durability::Quorum)
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn javascript_counter_moves_leader_extents_s3() -> Result<()> {
     qualify(RaftImageStorage::Extents, Durability::S3)

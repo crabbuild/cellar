@@ -106,6 +106,9 @@ fn invocation_local(name: &str) -> bool {
         "storage.",
         "alarm.",
         "request.body.",
+        // A child's writes join the parent transaction, and a failed child
+        // rolls back to its savepoint, so a refusal leaves nothing committed.
+        "facet.",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
@@ -138,6 +141,10 @@ pub fn envelope(name: &str, error: &Error) -> Value {
             }
             _ => {}
         }
+    }
+    if name.starts_with("facet.") && error.is::<cellar::sdk::facets::AbortError>() {
+        // The handle's child was aborted or deleted; open it again with get.
+        return json!({"ok":false,"error":"FacetAborted","code":"FacetAborted","outcome":"not_committed"});
     }
     if name.starts_with("sandbox.") {
         if let Some(failure) = error.downcast_ref::<cellar::sdk::containers::SandboxFailure>() {
@@ -512,7 +519,7 @@ mod tests {
         for name in [
             "workers.rpc",
             "container.start",
-            "response.start",
+            "response.closed",
             "sandbox.get",
         ] {
             let refused = Error::new(SharedRefusal).context("private input");

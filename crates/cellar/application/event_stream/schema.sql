@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS __sys_stream_producers (
     principal TEXT NOT NULL,
     grant_id TEXT NOT NULL,
     accepted_through INTEGER NOT NULL CHECK(typeof(accepted_through)='integer' AND accepted_through>=0),
-    sealed INTEGER NOT NULL DEFAULT 0 CHECK(sealed IN (0,1))
+    sealed INTEGER NOT NULL DEFAULT 0 CHECK(sealed IN (0,1)),
+    pruned_through INTEGER NOT NULL DEFAULT 0 CHECK(typeof(pruned_through)='integer' AND pruned_through BETWEEN 0 AND accepted_through)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS __sys_stream_subscriptions (
     id TEXT PRIMARY KEY,

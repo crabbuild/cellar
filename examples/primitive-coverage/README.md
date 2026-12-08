@@ -106,6 +106,11 @@ CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json \
   The caller retains the original reservation identity and request across
   ambiguous replies, checks for a settled `Complete` turn, then observes
   quorum membership independently on the joined voter.
+  After the replacement restarts, the leader runner asks the surviving
+  voters to install the configured standby origin through the authenticated
+  fixture ingress. Each survivor first observes the standby's current boot.
+  The SQL case then sends the original Axum session bookmark to the
+  replacement while a surviving voter leads the SQL group.
 - **Unmanaged** publishes each namespace's group and initializes its archive.
   Each voter lists its peers and their namespace origins in its configuration.
 

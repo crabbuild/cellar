@@ -409,6 +409,33 @@ limit, 64 KiB by default, bounds its body rather than `max_body_bytes`.
 The [design](../../docs/design/multi-raft/cell-groups/language-adapters.md)
 records the execution model and the remaining increments.
 
+### Facets
+
+A shared class can open child cells whose databases live inside its own
+replicated image. Register the child's `Fetch` handler and declare it as a
+facet of the parent:
+
+```rust
+let source = source
+    .cell_events("Ledger", [EventKind::Fetch])
+    .shared_facet("Counter", "Ledger", LEDGER_SCHEMA)?; // change with the schema
+```
+
+```js
+const ledger = ctx.facets.get("ledger", { class: "Ledger", id: "account" });
+const response = await ledger.fetch(request("http://facet/add", { method: "POST" }));
+await ctx.facets.abort("ledger", "reset"); // keeps the child's database
+await ctx.facets.delete("ledger"); // deletes the child's subtree
+```
+
+A child's writes commit with the parent's command; a child that throws rolls
+back its own writes, and the parent can continue. A child may open its own
+facets, three levels deep. Handles belong to the invocation, open the child on
+the first fetch, and refuse with `FacetAborted` after `abort` or `delete`.
+A child registers only `Fetch` and is not itself shared. Fleet cells refuse
+facets with `UnsupportedCapability`. See the
+[facets design](../../docs/design/multi-raft/cell-groups/facets.md#javascript-and-python-cells).
+
 ## Build and deliver
 
 ```text

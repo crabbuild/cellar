@@ -89,6 +89,9 @@ pub struct Source {
     /// Registry so that both catalogs hold the same contracts.
     rpc_registrations: Vec<RpcRegistration>,
     shared: std::collections::BTreeMap<String, SharedCell>,
+    shared_sse: std::collections::BTreeSet<String>,
+    /// Facet classes each shared parent may open, in declaration order.
+    shared_facets: std::collections::BTreeMap<String, Vec<shared::FacetClass>>,
     raft_primitives: bool,
 }
 
@@ -117,6 +120,8 @@ impl Source {
             rpc: Catalog::new(),
             rpc_registrations: Vec::new(),
             shared: Default::default(),
+            shared_sse: Default::default(),
+            shared_facets: Default::default(),
             raft_primitives: false,
         }
     }
@@ -219,6 +224,54 @@ impl Source {
         Ok(self)
     }
 
+    /// Let shared class `parent` open registered class `child` as a facet. The
+    /// child must register only a fetch handler and is not itself shared: its
+    /// database lives inside each parent's replicated image. Change
+    /// `schema_digest` whenever the child's SQL schema or stored formats change.
+    pub fn shared_facet(
+        mut self,
+        parent: &str,
+        child: &str,
+        schema_digest: [u8; 32],
+    ) -> Result<Self> {
+        ensure!(
+            self.shared.contains_key(parent),
+            "shared facet parent must be registered first"
+        );
+        ensure!(
+            self.classes.iter().any(|name| name == child),
+            "facet class must be registered first"
+        );
+        self.shared_facets
+            .entry(parent.into())
+            .or_default()
+            .push(shared::FacetClass {
+                class: child.into(),
+                schema_digest,
+            });
+        Ok(self)
+    }
+
+    fn is_facet(&self, class: &str) -> bool {
+        self.shared_facets
+            .values()
+            .flatten()
+            .any(|facet| facet.class == class)
+    }
+
+    /// Enable ingress-owned SSE on a shared class with fetch and close handlers.
+    pub fn shared_cell_sse(mut self, class: &str) -> Result<Self> {
+        ensure!(
+            self.shared.contains_key(class),
+            "shared SSE class must be registered first"
+        );
+        ensure!(
+            self.shared_sse.insert(class.into()),
+            "duplicate shared SSE declaration"
+        );
+        Ok(self)
+    }
+
     /// The declared shared classes with the events each registered.
     fn shared_classes(&self) -> Result<Vec<shared::Class<'_>>> {
         self.shared
@@ -226,6 +279,7 @@ impl Source {
             .map(|(name, declaration)| {
                 let mut events = shared::Events {
                     rpc: self.rpc.classes().any(|class| class == name),
+                    sse: self.shared_sse.contains(name),
                     ..Default::default()
                 };
                 for event in self.cell_events.get(name).into_iter().flatten() {
@@ -251,6 +305,7 @@ impl Source {
                     declaration,
                     events,
                     filesystem: self.filesystems.get(name).copied(),
+                    facets: self.shared_facets.get(name).map_or(&[], Vec::as_slice),
                 })
             })
             .collect()
@@ -274,8 +329,21 @@ impl Source {
         // class, so a Fleet class beside a shared one could never serve.
         for class in &self.classes {
             ensure!(
-                self.shared.contains_key(class),
+                self.shared.contains_key(class) || self.is_facet(class),
                 "a source in shared-group mode cannot declare Fleet class {class}"
+            );
+        }
+        // A facet child runs only through its parent's fetch: it has no
+        // namespace, so it cannot receive alarms, sessions or typed RPC.
+        for facet in self.shared_facets.values().flatten() {
+            ensure!(
+                !self.shared.contains_key(&facet.class)
+                    && !self.filesystems.contains_key(&facet.class)
+                    && !self.rpc.classes().any(|class| class == facet.class)
+                    && self.cell_events.get(&facet.class).map(Vec::as_slice)
+                        == Some(&[EventKind::Fetch][..]),
+                "facet class {} must register only a fetch handler",
+                facet.class
             );
         }
         for class in self.shared_classes()? {
@@ -442,12 +510,13 @@ impl JavaScriptApplication {
             let factory: shared::Factory =
                 Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
             let handler = proxy.clone();
-            let registry = shared::registry(
+            let registry = shared::registry_with_bindings(
                 backend,
                 proxy.source.shared_classes()?,
                 &proxy.source.rpc_registrations,
                 move |context, invocation| handler.clone().invoke(context, invocation),
                 factory,
+                &proxy.source.container_bindings,
             )?
             .raft_primitives()?;
             Some(Arc::new(registry))
@@ -467,7 +536,9 @@ impl JavaScriptApplication {
     ) -> Result<Arc<dyn Cell>> {
         ensure!(
             application.source.classes.contains(&identity.class)
-                && application.source.shared.contains_key(&identity.class) == shared,
+                && (application.source.shared.contains_key(&identity.class)
+                    || application.source.is_facet(&identity.class))
+                    == shared,
             "unknown JavaScript cell class"
         );
         Ok(Arc::new(JavaScriptCell {
@@ -764,7 +835,7 @@ impl JavaScriptApplication {
                     synchronous,
                     ..
                 } if state.shared
-                    && (shared::refuses(&name)
+                    && (shared::refuses_with_bindings(&name, &self.source.container_bindings)
                         || (name == "websocket.connect"
                             && !self.source.supports(class.as_deref(), "websocket_open"))) =>
                 {
@@ -1314,6 +1385,7 @@ impl Application for JavaScriptApplication {
     fn supports_cell(&self, class: &str) -> bool {
         self.source.classes.iter().any(|name| name == class)
             && !self.source.shared.contains_key(class)
+            && !self.source.is_facet(class)
     }
 
     fn create_cell(&self, _context: Context, identity: &CellIdentity) -> Result<Arc<dyn Cell>> {

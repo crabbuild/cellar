@@ -21,9 +21,17 @@ class BindingProbe {
     if (path === "/chunk") {
       return { status: 200, headers: [], body: ctx._encode("chunk") };
     }
-    if (path === "/setup") {
-      await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)");
-      await db.query("CREATE TABLE deliveries (id TEXT NOT NULL)");
+    if (path === "/setup" || path === "/setup/writes" || path === "/setup/deliveries") {
+      if (path !== "/setup/deliveries") {
+        await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)");
+      }
+      if (path !== "/setup/writes") {
+        await db.query("CREATE TABLE deliveries (id TEXT NOT NULL)");
+      }
+      return json(ctx, { ready: true });
+    }
+    if (path === "/setup/warm-kv") {
+      await ctx.kv("CACHE").put("warmup", { value: "warmup" });
       return json(ctx, { ready: true });
     }
     if (path === "/children") {
@@ -40,6 +48,14 @@ class BindingProbe {
     const key = path.split("/").pop();
     if (path.startsWith("/cron/")) {
       return json(ctx, { event: (await ctx.kv("CACHE").get(`cron/${key}`)) ?? null });
+    }
+    if (path.startsWith("/only-queue/")) {
+      await ctx.queue("JOBS").send({ key });
+      return json(ctx, { queued: key });
+    }
+    if (path.startsWith("/delivery-count/")) {
+      const deliveries = await db.query("SELECT count(*) AS count FROM deliveries WHERE id = ?", [key]);
+      return json(ctx, { delivered: deliveries.results[0].count });
     }
     if (path.startsWith("/write/")) {
       await db.query("INSERT INTO writes VALUES (?)", [key]);

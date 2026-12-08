@@ -32,6 +32,7 @@ pub(crate) struct Resources {
     pub(crate) sandbox_execution: AtomicBool,
     /// The class accepts shared-group WebSocket sessions (`cell_websockets`).
     pub(crate) websockets: AtomicBool,
+    pub(crate) sse: AtomicBool,
     pub(crate) provider_lifecycle: super::container_bindings::LifecycleLocks,
     pub(crate) retired: AtomicBool,
     /// A completed handler requests retirement after its final image commits.
@@ -48,6 +49,9 @@ pub(crate) struct Resources {
     cleanup: Mutex<Vec<Cleanup>>,
     pub(crate) transaction: Mutex<Option<Arc<Transaction>>>,
     pub(crate) facets: Mutex<Option<Arc<super::facets::State>>>,
+    pub(crate) facet_factories: std::sync::OnceLock<Arc<super::facets::FactoryMap>>,
+    pub(crate) shared_facets: std::sync::OnceLock<Arc<super::facets::SharedState>>,
+    pub(crate) facet_owner: std::sync::OnceLock<super::facets::SharedOwner>,
     pub(crate) filesystem: super::filesystem::Registry,
     pub(crate) filesystem_policy: Mutex<Option<super::filesystem::RaftPolicy>>,
     pub(crate) event_source: std::sync::OnceLock<Arc<EventSourceConfiguration>>,
@@ -232,6 +236,7 @@ enum Owner {
 pub(crate) struct RaftStorageAuthority {
     pub(crate) resources: Arc<Resources>,
     pub(crate) invocation: Option<Arc<()>>,
+    pub(crate) facet: bool,
 }
 
 impl RaftStorageAuthority {
@@ -239,6 +244,7 @@ impl RaftStorageAuthority {
         Self {
             resources: self.resources.clone(),
             invocation: None,
+            facet: self.facet,
         }
     }
 }
@@ -297,6 +303,10 @@ impl Storage {
 
     pub(crate) fn is_raft(&self) -> bool {
         matches!(self.0, Owner::RaftCommand(_) | Owner::RaftQuery(_))
+    }
+
+    fn is_raft_facet(&self) -> bool {
+        matches!(&self.0, Owner::RaftCommand(authority) if authority.facet)
     }
 
     pub(crate) fn arm_raft_work(&self, reason: &str, at_ms: i64) -> Result<()> {
@@ -577,6 +587,10 @@ impl Storage {
             Owner::Native(_) => self.activation_scope(),
             Owner::RaftCommand(resources) => {
                 crate::storage::require_raft_command_storage(resources, true)?;
+                if resources.facet {
+                    return Ok(crate::storage::RAFT_FACET_STORAGE_SCOPE);
+                }
+                crate::storage::raft_facet_turn::root_access()?;
                 Ok(crate::storage::RAFT_STORAGE_SCOPE)
             }
             Owner::RaftQuery(resources) => {
@@ -591,6 +605,9 @@ impl Storage {
             Owner::Native(_) => self.installed_activation_scope(),
             Owner::RaftCommand(resources) => {
                 crate::storage::require_raft_command_storage(resources, false)?;
+                if resources.facet {
+                    return Ok(crate::storage::RAFT_FACET_STORAGE_SCOPE);
+                }
                 Ok(crate::storage::RAFT_STORAGE_SCOPE)
             }
             Owner::RaftQuery(_) => Err(consensus::CommandFailure::UnsupportedCapability.into()),
@@ -798,6 +815,9 @@ impl Storage {
     /// Wait for the current cell's write durability. In an ordinary Raft RPC,
     /// this owns a checkpoint after preceding root transactions and follows the
     /// invocation's quorum/S3 minimum. Call it outside transaction callbacks.
+    /// On a shared facet, a checkpoint publishes only that existing child
+    /// generation. The parent SQLite transaction must have no pending writes.
+    /// The enclosing invocation can still roll back work after the checkpoint.
     pub fn sync(&self) -> HandlerFuture<()> {
         if matches!(&self.0, Owner::RaftCommand(_)) {
             return self.raft_sync();
@@ -816,6 +836,10 @@ impl Storage {
     /// query. Live Raft statements retain their private connection; unfinished
     /// writes must be consumed or dropped before checkpoint/output publication.
     pub fn sql_cursor(&self, query: &str, bindings: &[SqlValue]) -> Result<SqlCursor> {
+        anyhow::ensure!(
+            !self.is_raft_facet(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
         SqlCursor::new(self, query, bindings)
     }
 
@@ -836,6 +860,15 @@ impl Storage {
     }
 
     pub fn get_alarm(&self) -> Result<Option<i64>> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.data_scope()?;
+                return Ok(
+                    crate::storage::raft_facet_turn::alarm_diagnostics(authority, true)?
+                        .map(|alarm| alarm.due_ms),
+                );
+            }
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_visible_alarm();
@@ -846,6 +879,9 @@ impl Storage {
     /// Framework scheduling distinguishes a claimed alarm from exhaustion;
     /// public get_alarm deliberately hides the currently executing generation.
     pub(crate) fn alarm_installed(&self) -> Result<bool> {
+        if self.is_raft_facet() {
+            return Ok(self.alarm_diagnostics()?.is_some());
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_installed();
@@ -859,11 +895,25 @@ impl Storage {
             .is_empty())
     }
 
+    pub(super) fn cron_alarm_time(&self) -> Result<Option<i64>> {
+        if self.is_raft() {
+            self.data_scope()?;
+            return crate::storage::raft_cron_alarm_time();
+        }
+        self.get_alarm()
+    }
+
     /// Unstable scheduling diagnostics for the installed alarm, including one
     /// whose handler is running. Applications schedule through `get_alarm`;
     /// these counters explain late firings and carry no compatibility promise.
     #[doc(hidden)]
     pub fn alarm_diagnostics(&self) -> Result<Option<AlarmDiagnostics>> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.data_scope()?;
+                return crate::storage::raft_facet_turn::alarm_diagnostics(authority, false);
+            }
+        }
         if self.is_raft() {
             self.data_scope()?;
             return crate::storage::raft_alarm_counters();
@@ -872,6 +922,12 @@ impl Storage {
     }
 
     pub fn set_alarm(&self, at_ms: i64) -> Result<()> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.write_scope()?;
+                return crate::storage::raft_facet_turn::set_alarm(authority, Some(at_ms));
+            }
+        }
         if self.is_raft() {
             return self.arm_raft_work("alarm", at_ms);
         }
@@ -879,6 +935,12 @@ impl Storage {
     }
 
     pub fn delete_alarm(&self) -> Result<()> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                self.write_scope()?;
+                return crate::storage::raft_facet_turn::set_alarm(authority, None);
+            }
+        }
         if self.is_raft() {
             return self.cancel_raft_work("alarm");
         }

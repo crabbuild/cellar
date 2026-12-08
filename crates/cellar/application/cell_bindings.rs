@@ -8,6 +8,7 @@ use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
 use crate::raft::cell_groups::CellRoutingLimits;
+use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, TargetOperation};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -92,6 +93,13 @@ pub(crate) trait Host: Send + Sync {
         method: &str,
     ) -> Result<Route>;
 
+    fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+    ) -> Result<Route>;
+
     fn read_route(
         &self,
         source: &CellHistory,
@@ -121,7 +129,7 @@ pub(crate) trait Host: Send + Sync {
         timeout: Duration,
     ) -> HandlerFuture<()>;
 
-    fn prove_prepare(
+    fn prove_binding_source(
         &self,
         source: crate::raft::execution::binding_seal::PrepareSource,
         timeout: Duration,
@@ -150,6 +158,7 @@ pub(crate) trait Host: Send + Sync {
         input: Vec<u8>,
         options: CommandOptions,
         admission: CommandAdmission,
+        arm: PrepareSource,
     ) -> HandlerFuture<CommandReceipt>;
 }
 
@@ -383,7 +392,10 @@ impl std::error::Error for EnrollmentReconciliationError {
 /// count in its typed command cause.
 #[derive(Debug)]
 pub struct CallError {
+    /// The proposed child identity. It is final once `target` is present.
     pub command: CommandId,
+    /// The proved dispatch target, if known. With no target, reconcile the
+    /// parent invocation instead of sending the proposed child identity.
     pub target: Option<CellHistory>,
     pub ambiguous: bool,
     pub cause: anyhow::Error,
@@ -618,6 +630,19 @@ pub(crate) fn event_rpc(
     authority: super::consensus::native_event_rpc::Authority,
 ) -> HandlerFuture<RpcData> {
     let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    event_rpc_scoped(context, scope, name, method, args, authority, call_scope)
+}
+
+/// The scope governs the admitted command; a receipt probe keeps its own.
+pub(crate) fn event_rpc_scoped(
+    context: &Context,
+    scope: String,
+    name: Option<String>,
+    method: String,
+    args: RpcData,
+    authority: super::consensus::native_event_rpc::Authority,
+    call_scope: crate::host_rpc::CallScope,
+) -> HandlerFuture<RpcData> {
     if method == "__streamConfigure"
         && matches!(&authority, super::consensus::native_event_rpc::Authority::Event(caller)
             if caller.require_provisioning().is_ok())
@@ -694,6 +719,7 @@ enum BindingInput {
         args: RpcData,
         event: Option<super::consensus::native_event_rpc::Authority>,
     },
+    QueueRedrive(RpcData),
     Fetch(super::Request),
 }
 
@@ -749,6 +775,52 @@ pub(crate) fn fetch(
     })
 }
 
+/// Use the transfer's admitted route and ordinary RPC framing before staging it.
+pub(super) fn queue_transfer_argument_limit(
+    scope: &str,
+    name: &str,
+    redrive: bool,
+) -> Result<usize> {
+    let dispatch =
+        crate::storage::capture_raft_dispatch()?.ok_or(CommandFailure::UnsupportedCapability)?;
+    let source = dispatch.binding_source()?;
+    let route = if redrive {
+        source
+            .host
+            .queue_redrive_route(&source.history, source.configuration, scope)?
+    } else {
+        source.host.route(
+            &source.history,
+            source.configuration,
+            scope,
+            super::queue::ACCEPT_TRANSFER,
+        )?
+    };
+    super::consensus::native_rpc::request_argument_limit(Some(name), route.max_input_bytes)
+}
+
+/// Only the broker can send an outgoing transfer using the reverse DLQ edge.
+pub(super) fn queue_redrive(
+    context: &Context,
+    name: String,
+    args: RpcData,
+) -> HandlerFuture<RpcData> {
+    admitted(
+        context,
+        crate::engine_api::queue_cell_scope(&name),
+        Some(name),
+        super::queue::ACCEPT_TRANSFER.into(),
+        BindingInput::QueueRedrive(args),
+        crate::host_rpc::CallScope::in_context(
+            context,
+            context.io.rpc_deadline_ms.get().copied(),
+            None,
+        ),
+        super::consensus::native_rpc::decode_response,
+        None,
+    )
+}
+
 fn rpc_admitted(
     context: &Context,
     scope: String,
@@ -786,6 +858,7 @@ fn admitted<T: Send + 'static>(
 ) -> HandlerFuture<T> {
     let signal = call_scope.signal.clone();
     let abort = signal.clone();
+    let refuse_unadmitted = call_scope.refuse_unadmitted;
     let prepared = (|| -> Result<_> {
         context.check_binding_turn()?;
         context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
@@ -806,12 +879,11 @@ fn admitted<T: Send + 'static>(
             dispatch = dispatch.limit_source(Duration::from_millis(remaining))?;
         }
         let source = dispatch.binding_source()?;
-        let event = match &input {
-            BindingInput::Rpc { event, .. } => event.as_ref(),
-            BindingInput::Fetch(_) => None,
-        };
-        let mut route = match event {
-            Some(authority) => {
+        let mut route = match &input {
+            BindingInput::Rpc {
+                event: Some(authority),
+                ..
+            } => {
                 authority.validate_target(&scope, name.as_deref(), &method)?;
                 source.host.event_route(
                     &source.history,
@@ -821,7 +893,12 @@ fn admitted<T: Send + 'static>(
                     authority,
                 )?
             }
-            None => source
+            BindingInput::QueueRedrive(_) => {
+                source
+                    .host
+                    .queue_redrive_route(&source.history, source.configuration, &scope)?
+            }
+            _ => source
                 .host
                 .route(&source.history, source.configuration, &scope, &method)?,
         };
@@ -873,7 +950,7 @@ fn admitted<T: Send + 'static>(
                 &args,
                 route.max_input_bytes,
             )?,
-            BindingInput::Rpc { args, event: None } => {
+            BindingInput::Rpc { args, event: None } | BindingInput::QueueRedrive(args) => {
                 super::consensus::native_rpc::encode_request(
                     name.as_deref(),
                     &args,
@@ -917,7 +994,7 @@ fn admitted<T: Send + 'static>(
             route,
             input,
             ordinal,
-            move |intent| {
+            move |intent, opened| {
                 let identity = intent.child;
                 *observed_command.lock().unwrap() = Some(identity);
                 let call = dispatch.try_schedule_binding(move |io| async move {
@@ -925,11 +1002,13 @@ fn admitted<T: Send + 'static>(
                         action_source,
                         storage,
                         intent,
+                        opened,
                         action,
                         io,
                         observed,
                         observed_command,
                         abort,
+                        refuse_unadmitted,
                     )
                     .await
                     .and_then(|bytes| decode(&bytes))
@@ -1002,19 +1081,39 @@ async fn admitted_wait<T>(
     wait.await
 }
 
+/// Whether a submission error permits another attempt under the same child
+/// identity. A source-node ordinary-lane refusal is retried within the deadline
+/// unless the caller refuses unadmitted work.
+fn retry_submission(error: &CellCommandError, refuse_unadmitted: bool) -> bool {
+    // An entered callback can refuse its capability while its exact
+    // outcome still requires retirement. Return that refusal to the
+    // caller and leave the source intent pinned for recovery.
+    !matches!(
+        error.cause.refusal(),
+        Some(CommandFailure::UnsupportedCapability)
+    ) && (group_client::retry_command(error)
+        || (!refuse_unadmitted
+            && matches!(
+                error.cause.as_ref(),
+                CellDispatchError::Runtime(RuntimeError::Overloaded)
+            )))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "the binding task owns its source, intent, I/O authority, observers and signal"
+    reason = "the binding task owns its source, intent, I/O authority, observers, signal and admission policy"
 )]
 async fn run(
     source: Source,
     storage: Storage,
     mut intent: Intent,
+    opened: Option<PrepareRead>,
     dispatch: RaftDispatch,
     io: RaftDispatchIo,
     selected: Arc<Mutex<Option<CellHistory>>>,
     command: Arc<Mutex<Option<CommandId>>>,
     signal: Option<cellar_native::web::AbortSignal>,
+    refuse_unadmitted: bool,
 ) -> Result<Vec<u8>> {
     let signal = signal.as_ref();
     let mut released = false;
@@ -1106,17 +1205,56 @@ async fn run(
         }
     };
     log_phase("target-resolved", &intent);
-    if history != intent.candidate {
-        // A different existing creator needs its own durable selection before
-        // any business callback. Never retarget an unknown dispatched command.
+    let source_schema = dispatch.source_schema()?;
+    let source_minimum = match source.durability {
+        Durability::Quorum => 1,
+        Durability::S3 => 2,
+    };
+    let prepared = if let Some(opened) = opened {
+        // Scheduling proved the checkpoint containing the open reservation
+        // before the task could issue I/O.
+        opened
+    } else {
         io.resume_writer().await?;
-        crate::storage::raft_bindings::select(&mut intent, &history)?;
-        *command.lock().unwrap() = Some(intent.child);
+        if history != intent.candidate {
+            // A different existing creator needs to be recorded in the same
+            // proved checkpoint as the reservation request.
+            crate::storage::raft_bindings::select(&mut intent, &history)?;
+            *command.lock().unwrap() = Some(intent.child);
+        }
+        let prepared =
+            crate::storage::raft_bindings::open_reservation(&dispatch, &intent, &history)?;
         storage.sync().await?;
-        log_phase("selection-proven", &intent);
-    }
-    io.begin_io()?;
+        io.begin_io()?;
+        prepared
+    };
+    log_phase("reservation-open-proven", &intent);
+    let reservation = admitted_wait(
+        signal,
+        &mut released,
+        &io,
+        source.host.binding_target(
+            history.clone(),
+            intent.route.schema,
+            TargetOperation::Reserve(Box::new(PrepareSource::new(
+                &source.history,
+                source_schema,
+                source_minimum,
+                prepared,
+            ))),
+            dispatch.remaining_timeout()?,
+        ),
+    )
+    .await?;
+    log_phase("target-reservation-proven", &intent);
+    io.resume_writer().await?;
+    let armed =
+        crate::storage::raft_bindings::arm_reservation(&dispatch, &intent, &history, &reservation)?;
+    storage.sync().await?;
+    let arm = PrepareSource::new(&source.history, source_schema, source_minimum, armed);
+    log_phase("dispatch-proven", &intent);
     *selected.lock().unwrap() = Some(history.clone());
+    io.begin_io()?;
     log_phase("target-submitting", &intent);
     let mut options = CommandOptions::new(intent.child, intent.retry_until_ms);
     options.durability = intent.route.durability;
@@ -1134,6 +1272,7 @@ async fn run(
                     intent.input.clone(),
                     options.clone(),
                     intent.route.admission,
+                    arm.clone(),
                 ),
             )
             .await;
@@ -1145,11 +1284,7 @@ async fn run(
                 break result;
             };
             uncertain |= error.ambiguous;
-            let retry = group_client::retry_command(error)
-                || matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::Overloaded)
-                );
+            let retry = retry_submission(error, refuse_unadmitted);
             if !retry || released || signal.is_some_and(|signal| signal.aborted()) {
                 break result;
             }
@@ -1202,13 +1337,6 @@ async fn run(
                 command_error.is_some_and(|error| error.proves_interruption(intent.child));
             let known =
                 interrupted || (!uncertain && command_error.is_some_and(|error| !error.ambiguous));
-            if known && !interrupted {
-                // Non-admission did not consume the target sequence. Preserve
-                // that reservation until target reconciliation can seal it.
-                io.resume_writer().await?;
-                crate::storage::raft_bindings::refuse(&intent, &history)?;
-                storage.sync().await?;
-            }
             Err(CallError {
                 command: intent.child,
                 target: Some(history),
@@ -1226,4 +1354,51 @@ fn log_phase(phase: &'static str, intent: &Intent) {
     tracing::debug!(target: "cellar::raft::binding", phase,
         parent = ?intent.parent, ordinal = intent.ordinal, child = ?intent.child,
         enroll = intent.enroll, at_ms = crate::asyncrt::mono_ms());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::execution::ExecutionError;
+    use crate::raft::transport::TransportError;
+
+    fn error(ambiguous: bool, cause: CellDispatchError) -> CellCommandError {
+        CellCommandError {
+            command: CommandId::new(ClientId::new([7; 16]).unwrap(), 1).unwrap(),
+            ambiguous,
+            cause: Box::new(cause),
+        }
+    }
+
+    #[test]
+    fn only_the_source_node_lane_refusal_follows_the_admission_policy() {
+        let local = error(false, CellDispatchError::Runtime(RuntimeError::Overloaded));
+        assert!(retry_submission(&local, false));
+        assert!(!retry_submission(&local, true));
+        // A receiver's lane refusal is already definite under either policy.
+        let remote = error(
+            false,
+            CellDispatchError::Transport(TransportError::CommandNotSent(
+                CommandFailure::Overloaded,
+            )),
+        );
+        // Leadership changes and lost replies keep the same identity.
+        let not_leader = error(false, CellDispatchError::Runtime(RuntimeError::NotLeader));
+        let unknown = error(
+            true,
+            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+        );
+        let refused = error(
+            true,
+            CellDispatchError::Execution(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability,
+            )),
+        );
+        for refuse_unadmitted in [false, true] {
+            assert!(!retry_submission(&remote, refuse_unadmitted));
+            assert!(retry_submission(&not_leader, refuse_unadmitted));
+            assert!(retry_submission(&unknown, refuse_unadmitted));
+            assert!(!retry_submission(&refused, refuse_unadmitted));
+        }
+    }
 }

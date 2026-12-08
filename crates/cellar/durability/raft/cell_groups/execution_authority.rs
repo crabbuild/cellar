@@ -134,6 +134,14 @@ impl CellActivationFence {
         Some(fence)
     }
 
+    /// Both fences admit the same leader, route and exact cell image.
+    pub(crate) fn same_image(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner)
+            && self.route == other.route
+            && self.term == other.term
+            && self.version == other.version
+    }
+
     pub(crate) fn accepts_continuation(&self, authority: &CellExecutionAuthority) -> bool {
         self.owner.ptr_eq(&Arc::downgrade(&authority.group.owner))
             && self.route == authority.route

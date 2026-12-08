@@ -2,7 +2,7 @@
 
 //! Ordinary KV APIs, large immutable values and operator edits on managed RF3.
 use super::*;
-use cellar::sdk::kv::{PutOptions, ReadType, ReadValue};
+use cellar::sdk::kv::{ListOptions, PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]
 mod cli;
@@ -10,6 +10,10 @@ mod cli;
 mod identified_put;
 #[path = "cell_group_operator_ingress.rs"]
 mod ingress;
+#[path = "cell_group_kv_payload_archive.rs"]
+mod payload_archive;
+#[path = "cell_group_kv_payload_fault.rs"]
+mod payload_fault;
 #[path = "cell_group_kv_revisions.rs"]
 mod revisions;
 #[path = "cell_group_kv_stream.rs"]
@@ -34,6 +38,12 @@ mod inline_read;
 
 const SCRIPT: &str = "kv-binding-service";
 const NAMESPACE: &str = "shared/cache";
+const PAYLOAD_LIMITS: CellGroupPayloadLimits = CellGroupPayloadLimits {
+    max_operations: 2,
+    max_retained_bytes: 600 * 1024 * 1024,
+    max_payload_bytes: 64 * 1024 * 1024 + 4096,
+    io_timeout: Duration::from_secs(10),
+};
 
 /// Restore injected outages before managed shutdown, including early errors.
 struct StoreFault<'a> {
@@ -65,6 +75,7 @@ enum Coverage {
     InlineRead,
     InlineReadBoundaries,
     PayloadRecovery,
+    PayloadArchive(Durability),
     StreamDeadline,
     IngressDeadline,
 }
@@ -78,6 +89,7 @@ impl Coverage {
                 | Self::InlineRead
                 | Self::InlineReadBoundaries
                 | Self::PayloadRecovery
+                | Self::PayloadArchive(_)
                 | Self::StreamDeadline
                 | Self::IngressDeadline
         )
@@ -124,13 +136,34 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
         "Contract" => kv_contract::basic(context, &namespace).await?,
         "Large" => kv_contract::large(context, &namespace).await?,
         "PublicLarge" => kv_contract::large(context, &context.kv("SIDE")?).await?,
+        "ReplaceLarge" => {
+            namespace
+                .put_text(
+                    context,
+                    "large",
+                    payload_archive::REPLACEMENT,
+                    Default::default(),
+                )
+                .await?;
+        }
+        "ReadReplacement" => {
+            let current = namespace.get(context, "large", ReadType::Text).await?;
+            ensure!(
+                matches!(current, Some(ReadValue::Text(value)) if value == payload_archive::REPLACEMENT)
+            );
+        }
         "StreamDeadline" => {
             streams::deadline(context).await?;
             streams::publication_deadline(context).await?;
         }
-        "ReadLarge" => {
+        "ReadLarge" | "ReadSideLarge" => {
+            let binding = if method == "ReadLarge" {
+                namespace
+            } else {
+                context.kv("SIDE")?
+            };
             let Some(ReadValue::Bytes(value)) =
-                namespace.get(context, "large", ReadType::Bytes).await?
+                binding.get(context, "large", ReadType::Bytes).await?
             else {
                 anyhow::bail!("large KV value absent")
             };
@@ -245,6 +278,59 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
                 matches!(namespace.get(context, "warm", ReadType::Text).await?, Some(ReadValue::Text(value)) if value == "quorum")
             );
         }
+        "List" => {
+            let page = namespace
+                .list(
+                    context,
+                    ListOptions {
+                        prefix: "warm".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            ensure!(
+                page.list_complete
+                    && page.cursor.is_none()
+                    && page.keys.len() == 1
+                    && page.keys[0].name == "warm",
+                "unexpected warm list: {page:?}"
+            );
+        }
+        "SeedListPages" => {
+            for key in ["page/α", "page/β", "page0"] {
+                namespace
+                    .put_text(
+                        context,
+                        key,
+                        "value",
+                        PutOptions {
+                            metadata: Some(json!({"key": key})),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+        }
+        "ListPages" => {
+            let mut options = ListOptions {
+                prefix: "page/".into(),
+                limit: Some(1),
+                cursor: None,
+            };
+            for (key, complete) in [("page/α", false), ("page/β", true)] {
+                let page = namespace.list(context, options.clone()).await?;
+                ensure!(
+                    page.list_complete == complete
+                        && page.cursor.is_none() == complete
+                        && page.keys.len() == 1
+                        && page.keys[0].name == key
+                        && page.keys[0].metadata == Some(json!({"key": key}))
+                        && page.keys[0].expiration.is_none(),
+                    "unexpected list page: {page:?}"
+                );
+                options.cursor = page.cursor;
+            }
+        }
         "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
         "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,
         "RevisionReadPrimary" => return revisions::read(context, &namespace).await,
@@ -356,6 +442,7 @@ fn application(
         "Unconfirmed",
         "Aggregate",
         "ProofGuard",
+        "PublicLarge",
     ]
     .into_iter()
     .enumerate()
@@ -538,8 +625,22 @@ pub async fn qualify_inline_read_boundaries() -> Result<()> {
     qualify_case(false, true, Coverage::InlineReadBoundaries).await
 }
 
-pub async fn qualify_payload_recovery(real_rustfs: bool, external: bool) -> Result<()> {
-    qualify_case(real_rustfs, external, Coverage::PayloadRecovery).await
+pub async fn qualify_payload_recovery(real_rustfs: bool) -> Result<()> {
+    qualify_case(real_rustfs, false, Coverage::PayloadRecovery).await
+}
+
+pub async fn qualify_payload_archive(real_rustfs: bool) -> Result<()> {
+    let quorum = qualify_case(
+        real_rustfs,
+        false,
+        Coverage::PayloadArchive(Durability::Quorum),
+    )
+    .await;
+    let s3 = qualify_case(real_rustfs, false, Coverage::PayloadArchive(Durability::S3)).await;
+    match (quorum, s3) {
+        (Err(error), Err(s3)) => Err(error.context(format!("S3 older payload archive: {s3:#}"))),
+        (quorum, s3) => quorum.and(s3),
+    }
 }
 
 pub async fn qualify_stream_deadline(real_rustfs: bool) -> Result<()> {
@@ -563,10 +664,23 @@ fn payload_recovery_usage(cluster: &ManagedCluster, stage: &str) -> Result<()> {
 }
 
 async fn qualify_case(real_rustfs: bool, external: bool, coverage: Coverage) -> Result<()> {
+    if matches!(
+        coverage,
+        Coverage::PayloadRecovery | Coverage::PayloadArchive(_)
+    ) {
+        if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_test_writer()
+                .try_init();
+        }
+    }
     let mut failures = Vec::new();
     let kind = match coverage {
         Coverage::Preparation => "preparation",
-        Coverage::PayloadRecovery => "payload recovery",
+        Coverage::PayloadRecovery => "payload refusal and read recovery",
+        Coverage::PayloadArchive(Durability::Quorum) => "older payload archive minimum=Quorum",
+        Coverage::PayloadArchive(Durability::S3) => "older payload archive minimum=S3",
         Coverage::StreamDeadline => "stream deadline",
         Coverage::IngressDeadline => "ingress deadline",
         _ => "binding",
@@ -575,22 +689,17 @@ async fn qualify_case(real_rustfs: bool, external: bool, coverage: Coverage) -> 
         let result = async {
             let backend = real_rustfs
                 .then(|| {
-                    rustfs::StoreConfig::load(
-                        if coverage == Coverage::StreamDeadline {
-                            "kv-stream-deadline"
-                        } else if coverage == Coverage::PayloadRecovery {
-                            if external {
-                                "kv-payload-recovery-axum"
-                            } else {
-                                "kv-payload-recovery"
-                            }
-                        } else if external {
-                            "kv-bindings-axum"
-                        } else {
-                            "kv-bindings"
-                        },
-                        rooted,
-                    )
+                    let scenario = match coverage {
+                        Coverage::StreamDeadline => "kv-stream-deadline",
+                        Coverage::PayloadRecovery => "kv-payload-recovery",
+                        Coverage::PayloadArchive(Durability::Quorum) => {
+                            "kv-payload-older-cut-quorum"
+                        }
+                        Coverage::PayloadArchive(Durability::S3) => "kv-payload-older-cut-s3",
+                        _ if external => "kv-bindings-axum",
+                        _ => "kv-bindings",
+                    };
+                    rustfs::StoreConfig::load(scenario, rooted)
                 })
                 .transpose()?;
             let store = if let Some(backend) = &backend {
@@ -644,7 +753,12 @@ async fn run(
 ) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let (application, declared) = application(calls.clone())?;
-    let mut fixture = if coverage == Coverage::InlineReadBoundaries {
+    let kv_minimum = match coverage {
+        Coverage::InlineReadBoundaries => Some(Durability::S3),
+        Coverage::PayloadArchive(minimum) => Some(minimum),
+        _ => None,
+    };
+    let mut fixture = if let Some(minimum) = kv_minimum {
         Fixture::with_definition_policies(
             rooted,
             vec![
@@ -654,7 +768,7 @@ async fn run(
                 ),
                 (
                     application.resolve_raft_class(cellar::deploy::KV_CLASS)?,
-                    Durability::S3,
+                    minimum,
                 ),
             ],
             application,
@@ -675,13 +789,11 @@ async fn run(
     fixture.external_http = http.clone();
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
-    fixture.max_client_identities = 4;
-    fixture.payloads = Some(CellGroupPayloadLimits {
-        max_operations: 2,
-        max_retained_bytes: 600 * 1024 * 1024,
-        max_payload_bytes: 64 * 1024 * 1024 + 4096,
-        io_timeout: Duration::from_secs(10),
-    });
+    // The KV cell holds both lanes of the refused calls until recovery, the
+    // unconfirmed call's lane, the fixed ingress stream and its own
+    // maintenance client.
+    fixture.max_client_identities = 5;
+    fixture.payloads = Some(PAYLOAD_LIMITS);
     let domain = fixture.domain.clone();
     let started = async {
         let mut roots = Vec::new();
@@ -857,6 +969,26 @@ async fn run(
                 }
                 sequence += 1;
             }
+            if matches!(coverage, Coverage::PayloadArchive(_)) {
+                // A publisher can stop after observing corrupt or missing
+                // bytes. Use a fresh fleet for the positive old-cut replay.
+                let original = payload_fault::locate(&cluster).await?;
+                // Seed the independent allocation through the SDK's compound
+                // operation, so the replay starts with both payloads proven.
+                let mut options = bindings::options(sequence, Durability::Quorum)?;
+                options.timeout = Duration::from_secs(20);
+                let duplicate = source
+                    .command(&source.contract("PublicLarge")?, b"null".to_vec(), options)
+                    .await
+                    .context("seed the secondary namespace for older-cut replay")?;
+                ensure!(duplicate.result == b"true");
+                return Box::pin(payload_archive::qualify(&cluster, kv_group, &original)).await;
+            }
+            let original_payload = if coverage == Coverage::PayloadRecovery {
+                Some(payload_fault::locate(&cluster).await?)
+            } else {
+                None
+            };
             if let Some(backend) = backend.filter(|_| coverage != Coverage::PayloadRecovery) {
                 let before = local_preparations(&cluster)?;
                 let _observation = StoreFault::enable(&cluster.fixtures[0].store.observe_cell_payloads);
@@ -948,7 +1080,8 @@ async fn run(
                 payload_recovery_usage(&cluster, "after-denial")?;
             }
             public_ok(&cluster, 2, "ReadLarge").await?;
-            if coverage == Coverage::PayloadRecovery {
+            if let Some(original_payload) = original_payload {
+                payload_fault::qualify(&cluster, &original_payload).await?;
                 payload_recovery_usage(&cluster, "restored")?;
                 return Ok(());
             }

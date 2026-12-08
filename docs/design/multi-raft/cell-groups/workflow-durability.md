@@ -18,6 +18,32 @@ missing handlers, mismatched namespaces and duplicate ownership refuse admission
 Changing a definition requires a fresh compatible namespace until an explicit
 deployment transition protocol exists. Format markers stay at 1.
 
+### Controlled fresh-root cutover
+
+1. Keep the original deployment available under its original namespace,
+   handler digest, storage roots and binding configuration. Pause its schedule
+   producers and route new starts to a separate deployment with its own
+   namespace and archive prefix. Keep a durable routing record for each existing
+   instance so events, history lookups and operator controls still reach its
+   original namespace and generation.
+2. Provision and admit the replacement with the new definition and code digest.
+   Check a newly created instance's definition snapshot using the existing
+   operator status API. Use the new namespace only for new starts. Pending
+   steps, wakes and compensation continue to run with the original definition.
+3. Keep the original deployment serving existing instances until its complete
+   inventory has been inspected after old creation and scheduling stop. Follow
+   all inventory pages, including empty pages with a continuation. Resolve
+   unavailable pages and keep paused or waiting runs, pending compensation and
+   retention work under the original owner. Retire the old deployment only
+   once those obligations have settled and only after retaining any history
+   still required by the application.
+
+The retained compensation drill brings up a replacement on a separate root
+while the original deployment holds a waiting step. It then restarts the
+original deployment with that step and a pending compensation. The drill
+checks the replacement's definition and the retained deployment's original
+history, attempt identity and provider receipt.
+
 Mutating SDK calls from a stateful cell retain source intents and independent
 child receipts. Stateless native/Axum mutations use the same managed enrollment
 and nonce-bearing persistent command stream as other named cells. The authenticated
@@ -37,10 +63,30 @@ callback entry. Completed results are checkpointed before returning to dependent
 steps; compensation follows the same ordering. A storage/proof failure escapes
 the replay engine rather than becoming a successful business result.
 
+Use `Step::idempotency_key` with the attempt received by a forward callback,
+or `RollbackContext::idempotency_key` inside a compensation callback. The key
+binds the Workflow generation, step name, occurrence and direction. Retries
+and owner changes preserve it. Provider-side idempotency, lookup, retention
+and execution fencing remain separate requirements. A step with more than one
+external operation can give each operation its own stable suffix.
+
 Sleep, event and retry deadlines become new committed alarm generations. They
 release the physical callback instead of retaining a per-instance idle task.
+An event wait uses the matching event's committed arrival time. A callback
+that resumes after its deadline can consume an event recorded before that
+deadline. An event recorded at or after the deadline remains queued and
+cannot satisfy that wait.
+The lookup reads one queued envelope at a time in journal order and stops
+at the first eligible match. Later inbox payloads stay unread in that turn.
+Resume shifts pending sleep, event and retry deadlines by the elapsed
+pause. It scans the current step and compensation journals one record at
+a time and writes only records whose deadlines change.
 Late completion cannot clear a replacement installation or write another
-Workflow generation's journal. Retained startup rediscovers work without client
+Workflow generation's journal. Step results recheck generation and control
+state before resuming the handler, including when a proof had yielded the
+writer. A compensation failure returned after a pause retains its attempt
+record. Resume settles that failure without running the attempt again.
+Retained startup rediscovers work without client
 traffic when the persisted installation becomes due. A claimed installation
 keeps its original lease across restart, and the pending Workflow journal
 entry keeps its logical attempt. Raft alarm visibility hides only the active
@@ -60,7 +106,15 @@ up to 256 KiB per proof, reduced by the admitted envelope
 and metadata headroom; every source read is flushed before waiting for more
 producer bytes. The producer still enforces the full encoded command limit and
 retains the same admission. A committed manifest exposes only completed stream
-capture. Readers remain invocation- and Workflow-generation-bound. Competing public commands join a bounded FIFO writer queue before application
+capture. Readers remain invocation- and Workflow-generation-bound.
+
+Restart retains the streams referenced by the steps it copies into the new
+generation. The Workflow alarm reclaims discarded chunks in bounded batches
+before entering the restarted handler. Each batch commits its deletions,
+remaining byte charge and scan cursor together. A replacement owner can resume
+from that cursor, and pausing an instance keeps its cleanup wake installed.
+
+Competing public commands join a bounded FIFO writer queue before application
 entry. A clean, proven callback root yields its writer when that queue is
 contended, even if the callback is immediately ready. Cancelled requests leave
 the queue, preserve their original deadline and refund only their own admission.
@@ -127,6 +181,14 @@ Delivery and callback execution are at least once after interruption. Completed
 step replay reuses its durable result. External effects still require their own
 idempotency or provider fence; a Workflow generation alone cannot stop an old
 physical host or make an external effect exactly once.
+
+`sleep_until` checks the future timestamp and configured horizon when the step
+first records its deadline. A successor uses that deadline on replay, even
+when its earlier wall clock would refuse a new sleep for the same timestamp.
+The shared-group clock drill transfers leadership, rewinds only the successor
+and wakes the pending step through the public Workflow binding. It checks the
+committed waiting state before restoring the clock and observing one completion
+without further client traffic.
 
 ## Qualification and remaining gates
 
@@ -220,6 +282,19 @@ The fixture follows the bounded operator history pages during the hold,
 after the refused startup and retained restart, and after completion. These
 checks bind the resumed attempt to the original definition, generation and
 event prefix, and require the rejected deployment to enter zero callbacks.
+The extended retained restart drill attempts three changes on the retained
+voter roots. It changes only the handler digest, changes only the definition,
+and removes the Workflow binding and handler. Each candidate must refuse
+with a contract mismatch. A newly constructed registry with the original
+deployment contract then resumes the pending compensation. The previously
+reported passes predate these additional cuts.
+The live-transfer and retained-restart drills also hold compensation after a
+configured Blob provider commits an object for the original idempotency key.
+The successor must read the exact retained bytes under that key before
+settling the original attempt. The fixture compares the provider's receipt
+independently and checks that only the first owner created it. These follow-up
+checks use a local SQLite Blob provider alongside either Raft archive backend.
+Their runtime results and the independent voter-process gate remain open.
 The live-election variant transfers the Workflow group while a compensation
 callback waits. It requires fresh quorum membership in the next term and
 unchanged voter boots. The old callback must drop before the successor enters

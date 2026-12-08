@@ -159,6 +159,8 @@ marks selected roots, retained recovery cuts and pending parents, then retires
 only that registry's older unselected pins. Concurrent newer or pending
 generations and other registries' pins survive. Dropping a coverage handle
 never releases its durable hold.
+Root retirement validates the complete bounded inventory and rereads only the
+records with eligible roots before their conditional updates.
 
 `CellGroupArchiveRegistry::collect_payloads` explicitly runs this retirement and
 `CellGroupPayloadStore::collect` reclaims unprotected bytes. Persistent readers
@@ -166,9 +168,18 @@ protect entered GETs until the complete body is local; returned bytes continue
 charging memory without requiring a remote pin. Collection validates the full
 bounded ownership inventory and hashes confirmed protected objects before any
 DELETE in that namespace. A namespace exceeding `max_scan_objects` refuses the
-pass before deletion; the caller must provide sufficient inventory admission.
-It never treats an unordered truncated first page as a complete mark. Each pass
-caps actual object deletion with `max_delete_objects`.
+one-turn pass before deletion. For larger inventories, `begin_collection`
+continues the opaque object-store listing across bounded turns. The registry's
+`begin_payload_collection` also captures retirement authority for a known
+indexed namespace. Paused inventories keep their memory charge and release their
+I/O slot. No turn changes ownership before the whole namespace listing finishes.
+A new process starts a fresh scan. Each pass
+charges `max_delete_objects` for each allocation it processes for retirement
+or deletion. A first retirement consumes a slot even if its bytes are missing.
+A completed tombstone whose payload is still absent leaves its slot available
+for another allocation. An archive registry shares that retirement limit across
+all indexed namespaces, including when they use separate object stores. The
+report counts the objects and bytes actually deleted.
 
 An irreversible CAS tombstone precedes DELETE. Allocation IDs prevent delayed
 DELETEs from touching a later publication of identical content. Tombstones stay

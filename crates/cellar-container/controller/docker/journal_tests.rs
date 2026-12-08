@@ -130,6 +130,7 @@ impl Fixture {
     async fn new() -> Result<Self> {
         let root = tempfile::tempdir()?;
         let options = DockerOptions {
+            custody: None,
             directory: root.path().join("backend"),
             socket: root.path().join("unused.sock"),
             binding: "DOCKER".into(),

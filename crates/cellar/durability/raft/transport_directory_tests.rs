@@ -144,6 +144,44 @@ fn peer(id: u8) -> anyhow::Result<RaftPeerNode> {
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joined_route_requires_the_committed_node_disk_and_cluster() -> anyhow::Result<()> {
+    use super::super::shared::joined_physical_peer;
+    use crate::raft::member_state::JoiningMember;
+    use cellar_logic::cell_group::GroupHistory;
+
+    let publisher = Publisher::new(peer(4)?).await?;
+    let view = publisher.view().await?;
+    let history = GroupHistory {
+        cluster: view.cluster(),
+        namespace: NamespaceId::new([2; 16])?,
+        group: GroupId::new([6; 16])?,
+        incarnation: IncarnationId::new([7; 16])?,
+    };
+    let joining = JoiningMember {
+        member: MemberId::new(19)?,
+        node: publisher.peer.node,
+        disk: publisher.peer.disk,
+    };
+    let routed = joined_physical_peer(history, &joining, &view).expect("exact learner endpoint");
+    assert_eq!(routed.replica.member, joining.member);
+    assert_eq!(routed.replica.scope, history);
+    assert_eq!(RaftPeerNode::from(&routed), publisher.peer);
+
+    let mut foreign = joining.clone();
+    foreign.disk = DiskLineage::new([43; 16])?;
+    assert!(joined_physical_peer(history, &foreign, &view).is_none());
+    foreign.disk = joining.disk;
+    foreign.node = NodeId::new([44; 16])?;
+    assert!(joined_physical_peer(history, &foreign, &view).is_none());
+    let wrong_cluster = GroupHistory {
+        cluster: ClusterId::new([45; 16])?,
+        ..history
+    };
+    assert!(joined_physical_peer(wrong_cluster, &joining, &view).is_none());
+    publisher.close().await
+}
+
 fn scope(id: u8) -> anyhow::Result<GroupScope> {
     Ok(GroupScope {
         cluster: ClusterId::new([1; 16])?,

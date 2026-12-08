@@ -1213,12 +1213,14 @@ async fn run_inner(
         ))
         .await;
         ensure!(
-            matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+                && !fixture
+                    .store
+                    .fail_recovery_record_confirmation
+                    .load(Ordering::Acquire),
+            "recovery intent confirmation cut was not observed: {:?}",
+            unknown.as_ref().err()
         );
-        ensure!(!fixture
-            .store
-            .fail_recovery_record_confirmation
-            .load(Ordering::Acquire));
         let staged = Box::pin(recovery_control.stage_transition_recovery_intent(
             principal,
             &recovery_operation,
@@ -1642,6 +1644,29 @@ pub(crate) async fn recover_selected(
     ensure!(confirmed.intent_digest() == parent_intent.digest());
     let locked = domain.run(directory.observe()).await??;
     ensure!(locked.digest() == confirmed.directory_digest());
+    fixture
+        .store
+        .fail_recovery_record_confirmation
+        .store(true, Ordering::Release);
+    let unconfirmed = Box::pin(recovery_control.transition_recovery_challenge(
+        principal,
+        &namespace,
+        &parent_intent,
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(
+        matches!(&unconfirmed, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery cuts confirmation loss was not observed: {:?}",
+        unconfirmed.as_ref().err()
+    );
+    let recovery_control = fresh
+        .clone()
+        .with_transition_preparer(recovery_verifier.clone(), preparation::recovery_pool()?);
     let (portable, challenge) = Box::pin(recovery_control.transition_recovery_challenge(
         principal,
         &namespace,
@@ -1698,11 +1723,15 @@ pub(crate) async fn recover_selected(
             .fence_selected_transition_recovery(principal, &portable, &authority, TIMEOUT),
     )
     .await;
-    ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
-    ensure!(!fixture
-        .store
-        .fail_recovery_record_confirmation
-        .load(Ordering::Acquire));
+    ensure!(
+        matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery fence confirmation cut was not observed: {:?}",
+        unknown.as_ref().err()
+    );
     ensure!(authority.fences.load(Ordering::Acquire) == 1);
     ensure!(authority.erased_disks().await == cluster.fixtures.len());
     disaster_effects::source_fenced(uncertain.as_ref())?;
@@ -1731,8 +1760,17 @@ pub(crate) async fn recover_selected(
     ensure!(fenced
         .archives()
         .iter()
-        .map(|cut| cut.hold())
-        .eq(parent_holds.iter()));
+        .map(|cut| cut.marker().route())
+        .eq(parent_holds.iter().map(|hold| hold.marker().route())));
+    if let Some(tail) = &tail {
+        let selected = fenced.archives().iter().find_map(|archive| {
+            archive
+                .recovery()
+                .manifest()
+                .pin_cell(&tail.version.history.cell)
+        });
+        ensure!(selected.is_some_and(|(cell, _)| cell.version == tail.version));
+    }
     ensure!(authority.fences.load(Ordering::Acquire) == 1);
     ensure!(authority.verifications.load(Ordering::Acquire) == 2);
     if let Some(store) = crate::rustfs_operator::config() {
@@ -1887,7 +1925,15 @@ async fn check_recovery_replacements(
         TIMEOUT,
     ))
     .await;
-    ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
+    ensure!(
+        matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery replacement confirmation cut was not observed: {:?}",
+        unknown.as_ref().err()
+    );
     let plan = Box::pin(fresh.reopen_transition_recovery_replacement(namespace, fenced, TIMEOUT))
         .await?
         .context("reopen selected recovery replacements")?;
@@ -2080,11 +2126,12 @@ async fn check_recovery_voter_reservations(
                         TIMEOUT,
                     ))
                     .await;
-                    ensure!(lost.is_err());
-                    ensure!(!fixture
-                        .store
-                        .fail_recovery_record_confirmation
-                        .load(Ordering::Acquire));
+                    ensure!(
+                        lost.is_err()
+                            && !fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire),
+                        "recovery seed confirmation cut was not observed: {:?}",
+                        lost.as_ref().err()
+                    );
                     ensure!(host.observe_node(TIMEOUT).await?.node.groups == 1);
                 }
                 let receipt = Box::pin(host.seed_managed_recovery_range(
@@ -2117,8 +2164,12 @@ async fn check_recovery_voter_reservations(
                 let unknown = Box::pin(control.select_transition_recovery_seed_quorums(
                     namespace, fenced, plan, TIMEOUT,
                 )).await;
-                ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
-                ensure!(!fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire));
+                ensure!(
+                    matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+                        && !fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire),
+                    "recovery quorum confirmation cut was not observed: {:?}",
+                    unknown.as_ref().err()
+                );
                 let readonly = Box::pin(fresh.reopen_transition_recovery_seed_quorums(
                     namespace, fenced, plan, TIMEOUT,
                 )).await?.context("reopen selected seeds after losing selection response")?;
@@ -2622,6 +2673,8 @@ async fn check_recovered_sql(
                     && restored.observation().version == query.version
                     && restored.observation().witness.group == history
             );
+            // A receipt holds its output permit until the caller releases it.
+            drop(restored);
             // The read-only lookup confirms this command committed before the
             // disaster. Its normal SDK replay must consume the restored receipt,
             // return the old result and prove it under the fresh cell history.
@@ -2659,7 +2712,9 @@ async fn check_recovered_sql(
                 ensure!(
                     restored.observation().version == query.version
                         && restored.observation().witness.group == history
+                        && restored.durability() == Durability::S3
                 );
+                drop(restored);
                 let replayed = handle
                     .command(
                         &add,

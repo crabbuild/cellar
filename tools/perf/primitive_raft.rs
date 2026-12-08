@@ -342,6 +342,38 @@ pub async fn run() -> Result<()> {
     result
 }
 
+/// This replica's selected applied manifest for every group, beside its log
+/// positions. The load client compares these across all three voters after a
+/// window quiesces; each voter verified its replayed images against the root
+/// when it applied them. Not a quorum observation or a re-read of image bytes.
+async fn convergence(
+    service: &RaftCells,
+    layout: &raft_groups::Layout,
+    node: u8,
+) -> Result<serde_json::Value> {
+    let position = |position: LogPosition| serde_json::json!({"index": position.index.get(), "term": position.term.get()});
+    let mut groups = Vec::with_capacity(layout.groups.len());
+    for group in &layout.groups {
+        let observed = service
+            .group(group.history)?
+            .observe(Duration::from_secs(5))
+            .await?;
+        groups.push(serde_json::json!({
+            "term": observed.status.term.get(),
+            "leader": observed.status.leader,
+            "role": format!("{:?}", observed.role),
+            "membership_revision": observed.membership_revision.get(),
+            "applied": position(observed.status.applied),
+            "committed": observed.status.committed.get(),
+            "persisted": observed.persisted.get(),
+            "manifest_position": position(observed.manifest_position),
+            "manifest_root": observed.manifest_root.map(hex::encode),
+            "cells": observed.cells,
+        }));
+    }
+    Ok(serde_json::json!({"node": node, "groups": groups}))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     i: u8,
@@ -469,8 +501,10 @@ async fn serve(
         raft_setup::enroll(&service,&layout,Placement::new(3)?,i,setup).await?;
         let balancing = service.clone(); let balancing_layout = layout.clone();
         let observed = service.clone(); let observed_layout = layout.clone();
+        let converged = service.clone(); let converged_layout = layout.clone();
         let token = std::env::var("CELLAR_PERF_TOKEN")?;
         let balance_token = token.clone();
+        let convergence_token = token.clone();
         let router = axum::Router::new().route("/balance/{group}", axum::routing::post(move |axum::extract::Path(ordinal):axum::extract::Path<usize>, headers:axum::http::HeaderMap| {
             let service=balancing.clone();let layout=balancing_layout.clone();let token=balance_token.clone();
             async move {
@@ -505,6 +539,14 @@ async fn serve(
                     Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":service.performance()}))
                 }.await;
                 match result {Ok(value)=>(axum::http::StatusCode::OK,axum::Json(value)),Err(error)=>(axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:#}")})))}
+            }
+        })).route("/convergence",axum::routing::get(move |headers:axum::http::HeaderMap| {
+            let service=converged.clone();let layout=converged_layout.clone();let token=convergence_token.clone();
+            async move {
+                if headers.get("authorization").and_then(|v|v.to_str().ok())!=Some(format!("Bearer {token}").as_str()) {
+                    return (axum::http::StatusCode::UNAUTHORIZED,axum::Json(serde_json::json!({"error":"unauthorized"})));
+                }
+                match convergence(&service,&layout,i).await {Ok(value)=>(axum::http::StatusCode::OK,axum::Json(value)),Err(error)=>(axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:#}")})))}
             }
         }));
         let listener=tokio::net::TcpListener::bind("0.0.0.0:8082").await?;

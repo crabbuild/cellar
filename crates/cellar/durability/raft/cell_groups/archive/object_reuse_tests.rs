@@ -15,12 +15,16 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Counts GETs per path; every other call goes straight to memory.
 #[derive(Debug, Default)]
 struct Counted {
     inner: InMemory,
     gets: Mutex<BTreeMap<Path, usize>>,
+    pause_registry_update: AtomicBool,
+    registry_update_ready: tokio::sync::Notify,
+    resume_registry_update: tokio::sync::Notify,
 }
 
 impl Counted {
@@ -43,6 +47,13 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if location.filename() == Some("registry")
+            && matches!(options.mode, object_store::PutMode::Update(_))
+            && self.pause_registry_update.swap(false, Ordering::AcqRel)
+        {
+            self.registry_update_ready.notify_one();
+            self.resume_registry_update.notified().await;
+        }
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -252,6 +263,58 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn recovery_freeze_wins_against_a_registry_cas_already_in_flight() -> anyhow::Result<()> {
+    let fixture = Fixture::new(CellGroupArchiveLimits::default()).await?;
+    let before = fixture.publish(&[]).await?;
+
+    // Prepare a publication before arming the pause for its final registry write.
+    let intent = fixture.registry.prepare_upload(&fixture.domain).await?;
+    let ticket = fixture.registry.reserve(&fixture.domain, &intent).await?;
+    let object = fixture
+        .write(Kind::Roots, ticket.generation(), b"late root")
+        .await?;
+    let descriptor = Descriptor {
+        object,
+        marker: before.hold.marker().clone(),
+    };
+    let publish = fixture
+        .within(fixture.registry.prepare_publish(ticket, descriptor))
+        .await?;
+    fixture
+        .store
+        .pause_registry_update
+        .store(true, Ordering::Release);
+
+    let owner = [29; 32];
+    let (publication, freeze) = fixture
+        .within(crate::asyncrt::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                tokio::join!(fixture.registry.commit(&publish), async {
+                    fixture.store.registry_update_ready.notified().await;
+                    let result = fixture
+                        .registry
+                        .freeze_recovery(&fixture.domain, owner)
+                        .await;
+                    fixture.store.resume_registry_update.notify_one();
+                    result
+                })
+            },
+        ))
+        .await?;
+    let frozen = freeze?;
+    assert!(matches!(publication, Err(CellGroupArchiveError::Conflict)));
+    assert_eq!(frozen.marker(), before.hold.marker());
+    assert!(fixture.held(&frozen, Some(&before.hold)).await?);
+    fixture
+        .registry
+        .require_recovery_hold(&fixture.domain, owner, &frozen)
+        .await?;
+    fixture.finish().await;
+    Ok(())
+}
+
 struct Published {
     hold: CellGroupArchiveHold,
     objects: Vec<Object>,
@@ -296,6 +359,67 @@ async fn retain(
     }
     f.close(&attempt, anchor).await?;
     attempt.commit(anchor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Result<()> {
+    let f = Fixture::new(enabled()).await?;
+    let ownership = f.archive().prefix.child("ownership");
+    let gets = || ["identity", "registry"].map(|name| f.store.gets(&ownership.child(name)));
+    let after_one = |before: [usize; 2]| before.map(|count| count + 1);
+
+    let before = gets();
+    let bootstrap = f
+        .registry
+        .prepare_archive_allocation(&f.domain, false, |_| false)
+        .await?;
+    // One observation reads the immutable identity and conditional registry.
+    assert_eq!(gets(), after_one(before));
+    let CellGroupArchiveAllocationPlan::Upload(bootstrap) = bootstrap else {
+        anyhow::bail!("an empty registry must allow follower bootstrap");
+    };
+
+    let parent = f.publish(&[]).await?;
+    assert!(matches!(
+        f.registry.reserve(&f.domain, &bootstrap).await,
+        Err(CellGroupArchiveError::Expired)
+    ));
+
+    let before = gets();
+    assert!(matches!(
+        f.registry
+            .prepare_archive_allocation(&f.domain, false, |_| false)
+            .await,
+        Err(CellGroupArchiveError::Busy)
+    ));
+    assert_eq!(gets(), after_one(before));
+
+    let before = gets();
+    let acquisition = f
+        .registry
+        .prepare_archive_allocation(&f.domain, true, |marker| marker == parent.hold.marker())
+        .await?;
+    assert_eq!(gets(), after_one(before));
+    let CellGroupArchiveAllocationPlan::Acquire(acquisition) = acquisition else {
+        anyhow::bail!("a covered marker must select its existing archive hold");
+    };
+    let acquired = f.registry.acquire(&f.domain, &acquisition).await?;
+    assert_eq!(acquired.marker(), parent.hold.marker());
+
+    let before = gets();
+    let replacement = f
+        .registry
+        .prepare_archive_allocation(&f.domain, true, |_| false)
+        .await?;
+    assert_eq!(gets(), after_one(before));
+    let CellGroupArchiveAllocationPlan::Upload(replacement) = replacement else {
+        anyhow::bail!("a publisher with an uncovered marker must select an upload");
+    };
+    let ticket = f.registry.reserve(&f.domain, &replacement).await?;
+    f.registry.abort(&f.domain, &ticket).await?;
+
+    f.finish().await;
     Ok(())
 }
 
@@ -658,6 +782,39 @@ async fn disabled_reuse_downloads_every_object() -> anyhow::Result<()> {
         }
         f.finish().await;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parentless_upload_observes_its_pending_ticket_once() -> anyhow::Result<()> {
+    let f = Fixture::new(enabled()).await?;
+    let intent = f.registry.prepare_upload(&f.domain).await?;
+    let ticket = f.registry.reserve(&f.domain, &intent).await?;
+    let owners = CellGroupArchiveUploadPool::new(Default::default())?;
+    let tails = CellGroupArchiveTailPool::new(Default::default())?;
+    let control = f.archive().prefix.child("ownership");
+    let paths = [control.child("identity"), control.child("registry")];
+    let before = paths.each_ref().map(|path| f.store.gets(path));
+
+    let upload = f
+        .registry
+        .open_upload(&f.domain, &owners, &ticket, &tails)
+        .await?;
+    assert_eq!(
+        paths.each_ref().map(|path| f.store.gets(path)),
+        before.map(|count| count + 1)
+    );
+    assert_eq!(upload.ticket(), ticket);
+    drop(upload);
+
+    f.registry.abort(&f.domain, &ticket).await?;
+    assert!(matches!(
+        f.registry
+            .open_upload(&f.domain, &owners, &ticket, &tails)
+            .await,
+        Err(CellGroupArchiveError::Expired)
+    ));
+    f.finish().await;
     Ok(())
 }
 

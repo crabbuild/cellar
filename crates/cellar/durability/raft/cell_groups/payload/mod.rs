@@ -20,11 +20,15 @@ use std::{
 
 const FORMAT: u8 = 1;
 
+mod collection;
 mod ownership;
-pub(in crate::raft::cell_groups) use ownership::PayloadRootOwner;
-pub use ownership::{
-    CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionReport, CellGroupPayloadHold,
+pub(in crate::raft::cell_groups) use collection::PayloadArchiveCollectionMark;
+pub use collection::{
+    CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress,
+    CellGroupPayloadCollectionReport, CellGroupPayloadCollectionScan,
 };
+pub use ownership::CellGroupPayloadHold;
+pub(in crate::raft::cell_groups) use ownership::PayloadRootOwner;
 
 // Native structured values are bounded at 64 MiB. KV's input/reply envelope
 // adds framing while its individual public values retain their 25-MiB bound.
@@ -94,6 +98,15 @@ impl CellGroupPayloadReference {
     pub(crate) fn prepare(history: &CellHistory, digest: [u8; 32], length: u64) -> Self {
         let mut allocation = [0; 16];
         crate::asyncrt::rng("cell-group-payload-allocation").fill_bytes(&mut allocation);
+        Self::for_allocation(history, digest, length, allocation)
+    }
+
+    pub(crate) fn for_allocation(
+        history: &CellHistory,
+        digest: [u8; 32],
+        length: u64,
+        allocation: [u8; 16],
+    ) -> Self {
         Self {
             format: FORMAT,
             owner: owner(history),

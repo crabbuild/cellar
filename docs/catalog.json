@@ -926,6 +926,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/production-qualification.md",
+      "title": "Production qualification plan",
+      "summary": "Phase the correctness, resilience, performance and operational work that qualifies cell groups for a team's production use.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/three-node-primitive-admission-2026-11-14.md",
       "title": "Three-node primitive refusal diagnosis",
       "summary": "SQL group admission observations and distinct SQL/KV/Queue deadlines under unchanged constrained resources.",

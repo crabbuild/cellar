@@ -159,6 +159,10 @@ impl CellLease {
         self.gate.waiting.load(Ordering::Acquire) != 0
     }
 
+    pub(super) fn resuming(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     pub(super) fn resume(
         &mut self,
         cx: &mut std::task::Context<'_>,

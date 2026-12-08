@@ -327,18 +327,15 @@ identity and input ([qualification](qualification.md#shared-execution-and-proof-
 
 #### Vacant target sequence admission
 
-The current protocol keeps the source lane busy when the target has no
-receipt or floor for the sequence and cannot admit a seal. Source expiry
-allows recovery to claim its local intent. It does not fence the target
-writer. An older request may already hold target admission or be waiting in
-transport or the target SQL queue. A quorum absence read proves what was in
-one committed image. It leaves that delayed request eligible under the current
-protocol, and neither fills the sequence gap nor authorizes different input
-at the same identity.
+The earlier protocol kept the source lane busy when the target had no
+receipt or floor for the sequence and could not admit a seal. Source expiry
+allowed recovery to claim its local intent while a delayed request could still
+hold admission or be waiting for the target writer. A quorum absence read
+proved the state of one committed image. A reservation and source arm now
+bind every business request to the exact target admission.
 
-**Proposed cutover.** Introduce a target reservation and an explicit source
-arming step for ordinary dependent commands. This is new admission authority
-on both groups.
+**Reservation and arm.** Ordinary dependent commands obtain admission
+authority from both groups.
 
 1. The source proves a prepared intent identifying the tentative next lane
    sequence, exact target history, contract, input digest, minimum and original
@@ -421,27 +418,135 @@ that digest. Retirement receipts and expired-through floors have a separate
 reply format. Silence or exhausted routing leaves the original reservation
 outcome unresolved.
 
+The ordinary sender proves the reservation-open state after preparing and
+selecting the exact target. Opening reserves a fixed-width arm field and, for a
+first destination, a row with a zero predecessor. It leaves the committed
+destination counter unchanged. When the source already knows the target history,
+it opens the reservation in the Prepare savepoint. One source checkpoint then
+covers both the intent and the reservation before the first target request.
+The target still checks the source's current open decision while holding its
+reservation turn. When the source needs target enrollment, it proves the
+Prepare checkpoint before requesting enrollment and opens the reservation after
+selection. After the target reserves the child identity,
+the source verifies the exact receipt and replaces the existing fields to
+commit the arm and destination counter together. Each predecessor key holds the
+source epoch and lane and the canonical target history digest. This fixed width
+keeps destination rows off overflow pages. A proved pre-arm abort deletes its
+exact zero predecessor before releasing the source lane, and retains any
+previously committed predecessor. The source schema uses the format-1 hard cutover. The
+target proves that arm with a fresh source read before entering the business
+operation. Both hops use the original deadline. A business request carries the
+same identity, request digest, selected history and durability across retries.
+
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until
 the writer publishes a seal. This format-1 cutover changes the shared class
 digest. A tentative receipt consumes a real slot and its physical pages.
 Initial reservation admission also accounts for its outer receipt and
-maintenance client. The ordinary command writer blocks entry while that
-reservation is tentative. Storage tests exercise abort that removes the
-tentative row and releases a virgin client slot, plus an armed seal that
-changes the receipt owner and client watermark in place. Sealing keeps the
-same keys, encoded widths and index membership. Publishing either transition
-requires its dedicated owning mutation and proof path. The existing claim-only
-seal refuses a tentative row.
+maintenance client. The business writer replaces the exact tentative row on
+its first durable checkpoint or terminal commit and advances the existing
+client watermark in that transaction. The tentative row holds one extra
+receipt slot for the unfinished owner. The first checkpoint carries that
+slot forward, and completion, seal or abort releases it. A rollback preserves
+the row, slot and previous watermark.
 
-Reservations, arms, abort evidence and their cleanup must survive leader
-changes, restarts and movement at the recorded minima. Define how the existing
-receipt horizon, source floor and target cleanup preserve these proofs before
-admitting this format. A compacted floor may preserve sequence exclusion.
-It cannot establish that an earlier source intent never armed. Bind reserved
-space to each live obligation and prove that its in-transaction release makes
-room for the terminal state under the existing image and receipt caps. Receipt
-counts and a one-byte result alone do not establish SQLite page-level capacity.
+Recovery claims an open reservation as a pre-arm abort and an armed
+reservation as retirement. The live invocation holds the request bytes and the
+durable intent records the original identity and digest. The source reserves
+the compact recovery reference slot at preparation. A claim replaces those
+bytes in place, preserving the packed SQLite row width. The target requests
+prove the exact source claim while holding the target turn. Each claim or settlement retains its normal
+command receipt when the source phase and that receipt commit together. The
+source intent carries the exact reference used to rediscover the receipt and
+prove its durability. A flag on the linked receipt prevents pruning until
+the next source phase releases it in the same transaction. Pre-arm abort
+deletes the tentative row and releases a virgin client slot. Armed retirement
+seals a tentative row in place. For an unfinished child, the joined target writer can settle
+the original due checkpoint in place after checking for unfinished descendants.
+An already-terminal child supplies its existing receipt. Target mutations
+use a dedicated image proposal and allocate zero command receipts. A caller
+timeout leaves the bounded
+owner in charge through late apply or joined rollback. The source releases
+its lane after exact Quorum or S3 target proof at the recorded minimum.
+
+Past the original receipt horizon an authenticated armed claim can use the
+target's expired-through floor to prove sequence exclusion for lane cleanup.
+Pre-arm abort requires an exact tentative row or a still-vacant sequence.
+The floor cannot furnish an expired result. The owner-loss oracle below still
+needs to exercise these transitions through leader changes, restarts and
+movement at the recorded minima. Receipt counts and a one-byte result alone
+do not establish SQLite page-level capacity.
+
+Two SQLite controls distinguish the remaining byte limits. Inserting the
+first unfinished due-index entry grew a ten-page image to twelve pages with
+110 earlier unfinished rows. At the ten-page limit SQLite kept the tentative
+row and the original sequence floor. In a separate four-page image with 31
+retained system receipts, an ordinary expiry attempted to append a new system
+receipt and rolled back. Exact armed retirement committed the original
+checkpoint as `Interrupted` at the same page limit. Receipt-free expiry in a
+512-byte image with overflow pages required a further layout cutover. The due
+index now sorts fixed-width deadlines. Expiry keeps the original step and due
+time together in the terminal checkpoint, preserving the receipt's packed
+width and releasing only the active index entry. Tests cover rollback,
+ordering across a byte boundary and replay of the exact deadline with zero
+free pages. An admitted child can enter or seal in place with the same
+physical row width. Entry erases the tentative claim while preserving its
+due-index key. Sealing removes the active key and stores the exact claim and
+original due time together for private reconciliation. Byte-cap coverage for
+first admission, a vacant target seal and ordinary results remains due.
+
+The source has a separate byte-cap gap. Earlier fixed-page SQLite controls
+isolated the claim reference, pin insertion and rekey, the first system
+client watermark, and the ordinary receipt that commits the transition.
+Storing the pin on the ordinary receipt removed the separate index operations.
+The compact reference removes claim and settlement growth in the intent row.
+Inserting the ordinary receipt can fail after the settlement update succeeds
+and roll back the entire transition. The first durable checkpoint reserves
+a real row for the history's system client while the command can still roll
+back. Destination sequence rows and intent index keys now have bounded widths.
+The intent uses a rowid table so variable-length bodies stay out of interior
+cells during confirmation. Focused rollback controls confirm both deletions
+at capped page counts.
+
+The first unresolved intent now funds exactly the remaining source recovery
+receipts. A dedicated tree holds fixed-width placeholders at the next
+sequences of the exact source maintenance client. Claim, settlement and
+confirmation replace those rows in place. Duplicate lookup and pruning use
+the same command identity and retention rules across both receipt trees.
+The placeholder's pages count against the existing receipt byte allowance.
+An intervening ordinary maintenance command may advance the same client
+only if its transaction can keep funding the outstanding intents. If the
+write or replenishment fails, the transaction keeps the original client
+floor, proof and placeholder. A stale no-op can need replenishment because
+it has changed no obligation. A capped control refused that no-op and then
+committed the still-due claim at the unconsumed sequence.
+
+A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
+retained all three ordinary recovery receipts without extending the file.
+The already allocated B-trees had room for those records. The three
+transitions still wrote four, five and five WAL frames, respectively.
+The capacity calculation has to account for B-tree headroom and the
+separate capture limits on dirty pages.
+
+Independent owner loss still needs qualification with full receipt count,
+client count and physical bytes. Initial intent and destination admission
+and variable business results can need new pages. A terminal named RPC
+commits its result and pending application changes in one transaction. At
+the image ceiling, a result that needs new pages rolls back the pending
+changes. Recovery seals the tentative target if no target checkpoint
+committed. After a checkpoint it can settle the original target as
+`Interrupted` and preserve the earlier committed changes. The capped
+storage test exercises both outcomes with a valid-size result.
+
+Authenticated pre-arm abort proves a vacant sequence without a write.
+Armed retirement refuses vacancy and keeps the original identity unresolved.
+A focused test exercises both outcomes at concurrent receipt, client and
+byte ceilings.
+The pre-arm abort test also exercises a committed tentative reservation at
+those limits. It reads back the exact reservation, refuses changed input,
+and releases the tentative row and unused client while preserving the original
+maintenance receipt and image size. The independent lost-reply cut remains due.
+The separate dirty-page capture limit still needs coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the
@@ -509,6 +614,11 @@ event (`crates/cellar/application/consensus/group_client/sql_ingress.rs:924-941`
   deadline, its continuation fence or its abort signal, whichever comes first;
 - with sticky ambiguity: the intent is recorded as refused, and `CallError`
   reports a known outcome, only if no attempt was ambiguous.
+
+A callback that fails before it stages any root checkpoint leaves no attempt
+ambiguous. Its SQL worker proves that every private write rolled back, so the
+task returns the refusal at once. Retrying would only rerun the failure, as a
+response over the result bound does, until the parent's deadline.
 
 Stateless ingress gets the same rule for every origin, not only WebSocket
 events, and keeps its proof that another request consumed the sequence
@@ -588,22 +698,25 @@ toward capacity and can reclaim a different client's eligible prefix in the
 same transaction.
 
 **Receipt admission.** The first checkpoint charges its own receipt and one
-slot for settlement against the retained-receipt limit. It also leaves room
-for the cell's private owner identity if the owner has yet to issue a command.
-Subsequent admissions account for these reservations. Completing or pruning
-the parent releases its slot. The owner can use it for its maintenance
-receipt when the same transaction changes the parent to *Interrupted*.
-A stale selection that leaves the parent *Unfinished* cannot spend the slot.
+slot for settlement against the retained-receipt limit. When the private
+owner has yet to issue a command, the checkpoint also reserves its exact
+system client floor. The first private receipt consumes the floor. If the
+last durable obligation settles without a private receipt, the transaction
+releases the unused floor. Completing, interrupting or pruning the parent
+releases its reserved settlement slot. An expiry of the original receipt
+publishes the exact terminal checkpoint without allocating a command
+receipt. A stale selection leaves these reservations in place.
 The target of a dependent call owns its own receipt budget, and the namespace's
 byte quota also applies to recovery.
 
 A pending child intent reserves three source slots for claim, settlement and
 confirmation. Each committed transition exchanges one reservation for its
 maintenance receipt. A retention hold protects the current proof across
-target outages. A vacant target sequence still needs a write under the target
-writer's admission check. An absent row gives no evidence about delayed
-target admission and must keep the source lane reserved when the target
-cannot admit the seal.
+target outages. With a proved pre-arm abort, vacancy completes cleanup
+without allocating a target row. An armed vacancy keeps the source lane and
+original identity unresolved. The private retirement operation can still
+report retained receipts and expired floors, including receipts sealed by
+the armed reservation path.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump
@@ -615,8 +728,12 @@ Dropping the original response waiter cancels nothing the controller admitted
 attempt in flight still completes (`cell_bindings.rs:953-974`). The owner's
 commands use their own maintenance deadline (`turn.rs:514-552`).
 
-**Shutdown and restart.** Joined shutdown aborts frames and keeps their markers
-(`suspended_rpc.rs:165-202`). Restart registers each group's effect hint and
+**Shutdown and restart.** Handoff retires idle callbacks parked at proven
+checkpoints so an admitted caller can finish draining its event. A retired
+callback returns an uncertain outcome tied to the original command. Entered
+checkpoint and host I/O keep their normal completion paths. The joined SQL
+owner aborts any remaining frames and keeps their durable markers.
+Restart registers each group's effect hint and
 discovers them again, as case
 [18](primitive-acceptance-cases.md#18-primitives_cancellation_capacity_and_joined_shutdown)
 requires.

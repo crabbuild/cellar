@@ -1127,7 +1127,7 @@ impl ExecutionController {
                 // This performs no business operation or uncertain resubmission.
                 self.backend
                     .clone()
-                    .revoke(
+                    .restore_fence(
                         active.active.clone(),
                         Some(successor.clone()),
                         slot.pending(),
@@ -1328,6 +1328,10 @@ impl ExecutionController {
 impl ExecutionFenceAuthority for ExecutionController {
     fn identity(&self) -> BackendIdentity {
         self.journal.options.fenced_backend()
+    }
+
+    fn operation_timeout_ms(&self) -> Option<u64> {
+        Some(self.journal.options.limits.operation_timeout_ms)
     }
 
     fn activate(self: Arc<Self>, claim: ExecutionClaim) -> HandlerFuture<()> {

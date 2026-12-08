@@ -31,6 +31,7 @@ class PlanTests(unittest.TestCase):
         self.revision = "a" * 40
         self.executable = "b" * 64
         self.profile_digest = "c" * 64
+        self.host_package = "cellar"
 
     def contract(self):
         return plan.validate_contract(self.manifest, self.baseline, self.profiles, plan.ROOT)
@@ -51,7 +52,7 @@ class PlanTests(unittest.TestCase):
                   "limitations": "Not runtime evidence", "source_inputs": [], "commands": [], "profiles": []}
         for path in sorted(paths):
             record["source_inputs"].append({"path": path, "sha256": hashlib.sha256(path.encode()).hexdigest()})
-        for index, command in enumerate(plan.commands_for(task, self.manifest)):
+        for index, command in enumerate(plan.commands_for(task, self.manifest, self.host_package)):
             output = "Command exited successfully.\n"
             if command[-1] == "--list":
                 target = command[command.index("--test") + 1]
@@ -64,8 +65,14 @@ class PlanTests(unittest.TestCase):
             record["commands"].append({"argv": command, "exit_code": 0, "output": item["path"], "sha256": item["sha256"]})
         return record
 
+    def source_bytes(self, root, revision, path):
+        if path == plan.HOST_MANIFEST:
+            self.assertEqual(revision, self.revision)
+            return f'[package]\nname = "{self.host_package}"\n'.encode()
+        return path.encode()
+
     def verify_evidence(self, record, changed=b""):
-        with patch.object(plan, "git_bytes", side_effect=lambda root, rev, path: path.encode()), \
+        with patch.object(plan, "git_bytes", side_effect=self.source_bytes), \
                 patch.object(plan.subprocess, "check_output", return_value=changed):
             return plan.check_evidence(self.manifest["tasks"][0], record, self.manifest, self.baseline,
                                        self.profiles, self.profile_digest, self.root)
@@ -127,7 +134,7 @@ class PlanTests(unittest.TestCase):
     def test_evidence_coverage_keeps_frozen_base_after_baseline_advances(self):
         record = self.evidence()
         self.baseline["source_revision"] = "f" * 40
-        with patch.object(plan, "git_bytes", side_effect=lambda root, rev, path: path.encode()), \
+        with patch.object(plan, "git_bytes", side_effect=self.source_bytes), \
                 patch.object(plan.subprocess, "check_output", return_value=b"") as diff:
             plan.check_evidence(self.manifest["tasks"][0], record, self.manifest,
                                 self.baseline, self.profiles, self.profile_digest, self.root)
@@ -279,6 +286,13 @@ class PlanTests(unittest.TestCase):
     def test_evidence_accepts_complete_exact_test_records(self):
         self.assertEqual(self.verify_evidence(self.evidence()), self.revision)
 
+    def test_evidence_package_selector_is_bound_to_revision(self):
+        before_rename = self.evidence()
+        self.host_package = "cellar-main"
+        with self.assertRaisesRegex(plan.PlanError, "Missing required command evidence"):
+            self.verify_evidence(before_rename)
+        self.assertEqual(self.verify_evidence(self.evidence()), self.revision)
+
     def test_missing_command_evidence_refuses(self):
         record = self.evidence()
         record["commands"].pop()
@@ -327,7 +341,7 @@ class PlanTests(unittest.TestCase):
             self.verify_evidence(self.evidence(), b"crates/unrecorded.rs\0")
 
     def test_release_commands_repeat_every_exact_case(self):
-        commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest)
+        commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest, self.host_package)
         selected = {x[x.index("--exact") - 1] for x in commands if "--exact" in x}
         expected = {c["name"] for task in self.manifest["tasks"] for c in task["test_cases"]}
         self.assertEqual(selected, expected)
@@ -346,7 +360,7 @@ class PlanTests(unittest.TestCase):
                 record["profiles"] = [self.put(f"profile-{profile['id']}.json", {"profile_id": profile["id"]})
                                       for profile in self.profiles["profiles"] if profile["required"]]
             with self.subTest(task=tid), \
-                    patch.object(plan, "git_bytes", side_effect=lambda root, rev, path: path.encode()), \
+                    patch.object(plan, "git_bytes", side_effect=self.source_bytes), \
                     patch.object(plan.subprocess, "check_output", return_value=b""), \
                     patch.object(plan, "check_profile"), \
                     self.assertRaisesRegex(plan.PlanError, "Missing primitive coverage report"):
@@ -443,8 +457,10 @@ class PlanTests(unittest.TestCase):
             self.verify_profile(profile, report)
 
     def test_brief_labels_unimplemented_target_and_exact_commands(self):
+        self.put(plan.HOST_MANIFEST, '[package]\nname = "cellar-main"\n')
         text = plan.brief(self.manifest["tasks"][0], self.manifest, self.baseline, self.root)
         self.assertIn("PLANNED OUTPUT, currently absent", text)
+        self.assertIn("-p cellar-main --test native_cell_groups_contracts", text)
         self.assertIn("--exact --test-threads=1", text)
         self.assertIn("A plan-only result is not DONE", text)
 

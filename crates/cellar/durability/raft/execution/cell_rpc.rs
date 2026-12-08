@@ -54,8 +54,16 @@ pub(crate) struct CellRpcDispatch {
     pub max_unfinished_invocations: usize,
 }
 
+/// The exact source arm and the deadline already indexed by the target.
+#[derive(Clone, Copy)]
+pub(crate) struct ReservedBinding {
+    pub source_claim: [u8; 32],
+    pub due: u64,
+}
+
 pub(crate) struct CellRpcEnvironment<'a> {
     pub admission: CommandAdmission,
+    pub reserved_binding: Option<ReservedBinding>,
     pub activation: &'a mut Option<crate::application::consensus::CellRpcActivation>,
     pub reserve: &'a mut dyn FnMut() -> Result<(), ExecutionError>,
     pub dispatch: Option<CellRpcDispatch>,
@@ -66,6 +74,7 @@ pub(crate) struct CellRpcTurn {
     output: Option<anyhow::Result<Vec<u8>>>,
     transaction: ActiveCommand,
     attempt: CommandAttempt,
+    reserved_binding: Option<[u8; 32]>,
     preparation: Option<StagePreparation>,
     step: u64,
     due: Option<u64>,
@@ -91,6 +100,12 @@ impl CellRpcTurn {
                 Box::new(move || executor.close().map_err(anyhow::Error::from)),
             )
             .map_err(private_failure)
+    }
+
+    /// Whether this invocation staged a root checkpoint. Until it does, none
+    /// of its work can commit: a failure rolls back the whole attempt.
+    pub(crate) fn staged_checkpoint(&self) -> bool {
+        self.step != 0
     }
 
     pub(crate) fn can_park(&self) -> Result<bool, ExecutionError> {
@@ -156,6 +171,9 @@ impl CellRpcTurn {
         if self.output.as_ref().is_some_and(Result::is_err) {
             return Poll::Ready(self.output.take().expect("terminal RPC output"));
         }
+        if self.transaction.has_facet_checkpoint() {
+            return Poll::Pending;
+        }
         match self.transaction.poll_work(cx) {
             Ok(true) => Poll::Pending,
             Ok(false) => self.output.take().map_or(Poll::Pending, Poll::Ready),
@@ -174,6 +192,14 @@ impl CellPrivateExecutor {
         independent: bool,
         environment: CellRpcEnvironment<'_>,
     ) -> Result<CellRpcStart, ExecutionError> {
+        let reserved_binding = environment
+            .reserved_binding
+            .map(|binding| binding.source_claim);
+        if reserved_binding.is_some() != environment.admission.is_binding() {
+            return Err(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability,
+            ));
+        }
         let contract = super::super::registered::validate_admission(
             self.options.limits,
             self.options.application_digest,
@@ -183,16 +209,18 @@ impl CellPrivateExecutor {
             input,
             environment.admission,
         )?;
-        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new, reserved_binding)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellRpcStart::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
-        let due = environment
+        let dispatch_due = environment
             .dispatch
             .as_ref()
             .map(|dispatch| RaftDispatchContext::wall_deadline(&dispatch.domain, dispatch.deadline))
             .transpose()
             .map_err(private_failure)?;
+        let reserved_due = environment.reserved_binding.map(|binding| binding.due);
+        let due = reserved_due.or(dispatch_due);
         if let Some(dispatch) = environment.dispatch.as_ref() {
             let connection = self
                 .working
@@ -245,6 +273,7 @@ impl CellPrivateExecutor {
                     result_limit: self.options.limits.max_result_bytes,
                     checkpoint_limit: self.options.limits.envelope.max_payload_bytes,
                     fence: self.authority.activation_fence(),
+                    minimum: attempt.request.durability,
                     binding_source: bindings.and_then(|host| {
                         class.cell_configuration_digest().map(|configuration| {
                             crate::application::cell_bindings::Source {
@@ -258,7 +287,8 @@ impl CellPrivateExecutor {
                                 retry_until_ms: attempt.request.retry_until_ms,
                                 now_unix_millis: attempt.inputs.now_unix_millis,
                                 durability: attempt.request.durability,
-                                deadline_unix_ms: due,
+                                deadline_unix_ms: dispatch_due
+                                    .map(|deadline| deadline.min(reserved_due.unwrap_or(deadline))),
                                 hint: Default::default(),
                             }
                         })
@@ -292,6 +322,7 @@ impl CellPrivateExecutor {
             output: None,
             transaction,
             attempt,
+            reserved_binding,
             preparation: Some(preparation),
             step: 0,
             due,
@@ -320,6 +351,7 @@ impl CellPrivateExecutor {
             output: _,
             transaction,
             attempt,
+            reserved_binding,
             preparation,
             step,
             due: _,
@@ -327,6 +359,7 @@ impl CellPrivateExecutor {
         // A callback destructor runs with its Storage view uninstalled.
         let dropped = drop_handler(future);
         let cancelled = transaction.cancel_work();
+        let owner = self.invocation_owner()?;
         let failure = result
             .as_ref()
             .err()
@@ -372,7 +405,7 @@ impl CellPrivateExecutor {
                     // This is a completed private maintenance command, not a
                     // successful application result. Output 2 records failure.
                     receipts::complete_rpc(&connection, &attempt.request, &limits, step, vec![2])?;
-                    command::check_capacity(limits, &connection)
+                    command::finish(limits, &connection, Some(owner))
                 })
                 .map_err(private_failure)?;
         } else {
@@ -385,14 +418,24 @@ impl CellPrivateExecutor {
                         return Err(CommandFailure::Overloaded.into());
                     }
                     let connection = tx.framework()?;
-                    receipts::complete_rpc(
-                        &connection,
-                        &attempt.request,
-                        &self.options.limits,
-                        step,
-                        result,
-                    )?;
-                    command::check_capacity(self.options.limits, &connection)
+                    if let Some(source_claim) = reserved_binding.filter(|_| step == 0) {
+                        receipts::complete_reserved_rpc(
+                            &connection,
+                            &attempt.request,
+                            source_claim,
+                            &self.options.limits,
+                            result,
+                        )?;
+                    } else {
+                        receipts::complete_rpc(
+                            &connection,
+                            &attempt.request,
+                            &self.options.limits,
+                            step,
+                            result,
+                        )?;
+                    }
+                    command::finish(self.options.limits, &connection, Some(owner))
                 })
             });
             self.working
@@ -431,28 +474,38 @@ impl CellPrivateExecutor {
         let due = turn
             .due
             .ok_or(ExecutionError::Invalid("RPC checkpoint deadline"))?;
-        let owner = (step == 1)
-            .then(|| crate::raft::effects::system_client(&self.authority.cell().version.history))
-            .transpose()
-            .map_err(ExecutionError::Refused)?;
+        let owner = self.invocation_owner()?;
+        turn.transaction
+            .prepare_checkpoint()
+            .map_err(private_failure)?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
-                receipts::record_rpc_step(
-                    &connection,
-                    &turn.attempt.request,
-                    &self.options.limits,
-                    step,
-                    due,
-                )?;
-                if let Some(owner) = owner {
-                    receipts::check_owner_identity_capacity(
+                if let Some(source_claim) = turn.reserved_binding.filter(|_| step == 1) {
+                    receipts::record_reserved_rpc_step(
+                        &connection,
+                        &turn.attempt.request,
+                        source_claim,
+                        &self.options.limits,
+                        due,
+                    )?;
+                } else {
+                    receipts::record_rpc_step(
+                        &connection,
+                        &turn.attempt.request,
+                        &self.options.limits,
+                        step,
+                        due,
+                    )?;
+                }
+                if step == 1 {
+                    receipts::reserve_owner_identity(
                         &connection,
                         owner,
                         self.options.limits.max_client_identities,
                     )?;
                 }
-                command::check_capacity(self.options.limits, &connection)
+                command::finish(self.options.limits, &connection, Some(owner))
             })
             .map_err(private_failure)?;
         self.working

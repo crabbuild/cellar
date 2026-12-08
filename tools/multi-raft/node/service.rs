@@ -19,12 +19,12 @@ pub(super) struct Application {
     pub(super) initialized: Arc<AtomicUsize>,
 }
 
-pub(super) fn application() -> Result<Application> {
+pub(super) fn application(facets: bool) -> Result<Application> {
     let commands = Arc::new(AtomicUsize::new(0));
     let initialized = Arc::new(AtomicUsize::new(0));
     let c = commands.clone();
     let i = initialized.clone();
-    let class = Arc::new(RaftClass::new("DockerCounter", 1, [84;32])?
+    let class = RaftClass::new("DockerCounter", 1, [if facets { 185 } else { 84 };32])?
         .initializer([87;32], move |_,tx| { i.fetch_add(1,Ordering::AcqRel); tx.execute_batch("CREATE TABLE value(n); INSERT INTO value VALUES(0); CREATE TABLE padding(bytes); INSERT INTO padding VALUES(zeroblob(8192));")?; Ok(()) })?
         .command("Add",[85;32],move |context,input| {
             c.fetch_add(1,Ordering::AcqRel);
@@ -33,7 +33,29 @@ pub(super) fn application() -> Result<Application> {
             let value:i64=context.sql().query_row("SELECT n FROM value",[],|r|r.get(0))?;
             Ok(serde_json::to_vec(&json!({"cell":context.identity().cell.as_str(),"incarnation":hex::encode(context.identity().incarnation.bytes()),"command":context.command().sequence(),"value":value}))?)
         })?
-        .query("Value",[86;32],|context,_| { let value:i64=context.query_row("SELECT n FROM value",[],|r|r.get(0))?; Ok(serde_json::to_vec(&value)?) })?);
+        .query("Value",[86;32],move |context,_| {
+            let value:i64=context.query_row("SELECT n FROM value",[],|r|r.get(0))?;
+            if !facets {
+                return Ok(serde_json::to_vec(&value)?);
+            }
+            let mut result = json!({"value": value});
+            let mut children = Vec::new();
+            for path in [&["account"][..], &["account", "entries/β"][..]] {
+                children.push(context.read_facet_database(path, |child| {
+                    let ledger: String = child.query_row(
+                        "SELECT group_concat(item, '|') FROM (SELECT seq || ':' || marker AS item FROM entries ORDER BY seq)",
+                        [], |row| row.get(0))?;
+                    Ok(json!({"generation": child.generation(), "ledger": ledger}))
+                })?);
+            }
+            result["facets"] = json!(children);
+            Ok(serde_json::to_vec(&result)?)
+        })?;
+    let class = if facets {
+        super::facet_case::application(class, commands.clone())?
+    } else {
+        Arc::new(class)
+    };
     Ok(Application {
         class,
         commands,
@@ -87,7 +109,7 @@ pub(super) async fn run(
     config: Arc<Config>,
     options: &Options,
 ) -> Result<()> {
-    let app = application()?;
+    let app = application(config.facets)?;
     let directory = config.directory(&domain, app.class.schema_digest()).await?;
     let request = directory.prepare_group_birth(config.spec(options.generation)?)?;
     let birth = directory.materialize_group_birth(&request).await?;
@@ -369,8 +391,20 @@ impl Node {
                         config::cell(self.generation, &cell)?,
                         CellCommandRequest {
                             id: CommandId::new(ClientId::new([188; 16])?, sequence)?,
-                            contract: self.app.class.contract("Add").context("Add")?,
-                            input,
+                            contract: self
+                                .app
+                                .class
+                                .contract(if self.config.facets {
+                                    "FacetAdd"
+                                } else {
+                                    "Add"
+                                })
+                                .context("add contract")?,
+                            input: if self.config.facets {
+                                serde_json::to_vec(&(sequence, input))?
+                            } else {
+                                input
+                            },
                             durability: if s3 {
                                 Durability::S3
                             } else {
@@ -421,9 +455,15 @@ impl Node {
                 let response = invocation
                     .execute(&self.runtime, &self.sql, self.options(&cell)?)
                     .await?;
-                Ok(
-                    json!({"value":serde_json::from_slice::<Value>(response.result())?,"token":response.token().as_str(),"version":response.observation().version.sequence.get(),"incarnation":hex::encode(response.observation().version.history.incarnation.bytes())}),
-                )
+                let state = serde_json::from_slice::<Value>(response.result())?;
+                let mut result = json!({"token":response.token().as_str(),"version":response.observation().version.sequence.get(),"incarnation":hex::encode(response.observation().version.history.incarnation.bytes())});
+                if self.config.facets {
+                    result["value"] = state["value"].clone();
+                    result["facets"] = state["facets"].clone();
+                } else {
+                    result["value"] = state;
+                }
+                Ok(result)
             }
             Action::Plan => self.plan().await,
         }

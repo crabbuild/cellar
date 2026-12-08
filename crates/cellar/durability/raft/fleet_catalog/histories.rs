@@ -937,6 +937,7 @@ impl FleetCatalog {
         };
         let mutation = birth_mutation(history, request, &key, intent)?;
         mutation.validate()?;
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "checking-birth-admission", request = ?request.id);
         let current = self.inner.current().await?;
         let digest = hash(&encode(REQUEST_KIND, &mutation, REQUEST_LIMIT)?);
         if self
@@ -953,8 +954,10 @@ impl FleetCatalog {
             self.require_unoccupied_birth(snapshot, history, &key)
                 .await?;
             if let HistoryAdmission::Reserved(_) = admission {
+                tracing::debug!(target: "cellar::raft::first_group_admission", phase = "checking-voter-placement", request = ?request.id);
                 let nodes = self.node_records(snapshot).await?;
                 let mut hosts = BTreeSet::new();
+                let mut voters = Vec::with_capacity(history.voters.len());
                 for member in &history.voters {
                     let node = nodes
                         .iter()
@@ -969,22 +972,29 @@ impl FleetCatalog {
                     {
                         return Err(FleetCatalogError::Conflict);
                     }
-                    // Active is a placement hint. An ordinary retained boot
-                    // invalidates the prior capacity receipt without erasing
-                    // that state or its existing group ownership.
-                    let target = NodeId::new(member.node)
-                        .map_err(|_| FleetCatalogError::Corrupt("birth capacity node"))?;
+                    voters.push(
+                        NodeId::new(member.node)
+                            .map_err(|_| FleetCatalogError::Corrupt("birth capacity node"))?,
+                    );
+                }
+                // All three voters need current boot-bound capacity proofs
+                // from the same immutable fleet root before any mutation.
+                tracing::debug!(target: "cellar::raft::first_group_admission", phase = "proving-voter-capacity", request = ?request.id);
+                futures_util::future::try_join_all(voters.into_iter().map(|voter| async move {
                     if !self
-                        .capacity_from(snapshot, target)
+                        .capacity_from(snapshot, voter)
                         .await?
                         .receive_replicas()
                     {
                         return Err(FleetCatalogError::Conflict);
                     }
-                }
+                    Ok(())
+                }))
+                .await?;
                 // This claim grants no birth authority. Confirming it before
                 // the root CAS closes races with other namespace catalogs that
                 // share the global group-ID key, including unmanaged imports.
+                tracing::debug!(target: "cellar::raft::first_group_admission", phase = "claiming-group-identity", request = ?request.id);
                 let owner = self.birth_owner()?;
                 let proposal = directory
                     .prepare_fleet_group_birth(history.initial_placement()?, &owner)
@@ -999,6 +1009,7 @@ impl FleetCatalog {
                     .map_err(catalog_error)?;
             }
         }
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "committing-fleet-root", request = ?request.id);
         self.commit_inner(snapshot, &mutation).await
     }
 }

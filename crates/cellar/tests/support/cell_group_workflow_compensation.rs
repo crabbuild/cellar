@@ -2,8 +2,11 @@
 
 //! The committed compensation prefix survives restart and leader transfer.
 use super::*;
+use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
+use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";
+const WAITING: &str = "cutover-waiting";
 const DEFINITION_VERSION: &str = "cancel-restart-v1";
 
 #[derive(Clone, Copy, Debug)]
@@ -38,45 +41,169 @@ fn definition(version: &str) -> cellar::sdk::workflow::Definition {
     }
 }
 
-async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> Result<()> {
-    let signals = Arc::new(contract::Signals::default());
+async fn qualify_redeployment(
+    cluster: &mut ManagedCluster,
+    generation: u8,
+    signals: Arc<contract::Signals>,
+) -> Result<()> {
+    let proposals = [
+        ("changed code", [95; 32], Some(original_definition())),
+        (
+            "changed definition",
+            WORKFLOW_DEFINITION,
+            Some(definition("replacement")),
+        ),
+        ("removed Workflow binding", WORKFLOW_DEFINITION, None),
+    ];
+    ensure!(cluster.fixtures.len() == proposals.len());
+    let class = cellar::deploy::workflow_class(contract::SCRIPT);
+    for (slot, (change, digest, definition)) in proposals.into_iter().enumerate() {
+        let probes = Arc::new(contract::Signals {
+            compensation_provider: signals.compensation_provider,
+            ..Default::default()
+        });
+        let mut candidate = cluster.fixtures[slot].clone();
+        let assigned = &candidate.additional_namespaces[0].namespace;
+        let binding = definition.map(
+            |definition| cellar::application::workflow::BindingSettings {
+                definition: Some(definition),
+                ..Default::default()
+            },
+        );
+        let removed = binding.is_none();
+        let (application, configuration) =
+            application_with_sink(probes.clone(), true, digest, binding)?;
+        match (removed, application.resolve_raft_class(&class)) {
+            (false, Ok(class)) => ensure!(class.schema_digest() != assigned.schema_digest),
+            (true, Err(RegistrationError::UnknownClass(_))) => (),
+            _ => anyhow::bail!("{change} did not alter the retained Workflow contract"),
+        }
+        candidate.application = application;
+        candidate.configuration = Some(configuration);
+        let process = generation
+            .checked_add(u8::try_from(slot)?)
+            .context("Workflow redeployment boot generation exhausted")?;
+        let node = candidate.start_node(cluster.roots[slot].path()).await?;
+        let attempt = Box::pin(async {
+            let (mut config, services) = candidate
+                .config(&node, LogOpenMode::Resume, process)
+                .await?;
+            managed_fixture::archives::configure(&mut config);
+            Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
+        })
+        .await;
+        node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;
+        let error = match attempt? {
+            Ok(_) => anyhow::bail!("{change} admitted over pending Workflow compensation"),
+            Err(error) => error,
+        };
+        ensure!(
+            matches!(
+                error.downcast_ref::<RegistrationError>(),
+                Some(RegistrationError::ContractMismatch)
+            ),
+            "{change} refused for another reason: {error:#}"
+        );
+        ensure!(
+            probes.v2_forward.load(Ordering::SeqCst) == 0
+                && probes.v2_rollback.lock().unwrap().is_empty(),
+            "{change} entered a Workflow callback before refusal"
+        );
+    }
     let (application, configuration) = application_with_sink(
-        signals.clone(),
-        false,
+        signals,
+        true,
+        WORKFLOW_DEFINITION,
+        Some(cellar::application::workflow::BindingSettings {
+            definition: Some(original_definition()),
+            ..Default::default()
+        }),
+    )?;
+    for fixture in &mut cluster.fixtures {
+        fixture.application = application.clone();
+        fixture.configuration = Some(configuration.clone());
+    }
+    Ok(())
+}
+
+async fn qualify_fresh_root(rooted: bool, real_rustfs: bool) -> Result<()> {
+    let store = Arc::new(if real_rustfs {
+        catalog_fault::Store::around(rustfs::store("workflow-replacement-root", rooted)?)
+    } else {
+        catalog_fault::Store::default()
+    });
+    let replacement = definition("replacement");
+    let (application, config) = application_with_sink(
+        Arc::default(),
         true,
         [95; 32],
-        Some(definition("replacement")),
+        Some(cellar::sdk::workflow::BindingSettings {
+            definition: Some(replacement.clone()),
+            ..Default::default()
+        }),
     )?;
-    let mut candidate = cluster.fixtures[0].clone();
-    candidate.application = application;
-    candidate.configuration = Some(configuration);
-    let node = candidate.start_node(cluster.roots[0].path()).await?;
-    let attempt = Box::pin(async {
-        let (mut config, services) = candidate
-            .config(&node, LogOpenMode::Resume, generation)
-            .await?;
-        managed_fixture::archives::configure(&mut config);
-        Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
-    })
+    let mut fixture = Fixture::with_namespaces(
+        rooted,
+        &["Sink", &cellar::deploy::workflow_class(contract::SCRIPT)],
+        application,
+        store,
+    )
+    .await?;
+    fixture.configuration = Some(config);
+    fixture.effects = Some(RaftEffectOptions {
+        callback_timeout_ms: CALLBACK_TIMEOUT_MS,
+        ..Default::default()
+    });
+    let domain = fixture.domain.clone();
+    let started = Box::pin(ManagedCluster::start_with_applications(
+        fixture,
+        &[],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
     .await;
-    node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;
-    let error = match attempt? {
-        Ok(_) => anyhow::bail!("changed Workflow definition admitted over pending compensation"),
-        Err(error) => error,
+    let cluster = match started {
+        Ok(cluster) => cluster,
+        Err(error) => {
+            domain.shutdown().await;
+            return Err(error);
+        }
     };
-    ensure!(
-        matches!(
-            error.downcast_ref::<RegistrationError>(),
-            Some(RegistrationError::ContractMismatch)
-        ),
-        "changed Workflow definition refused for another reason: {error:#}"
-    );
-    ensure!(
-        signals.v2_forward.load(Ordering::SeqCst) == 0
-            && signals.v2_rollback.lock().unwrap().is_empty(),
-        "the refused deployment entered an original Workflow callback"
-    );
-    Ok(())
+    let (result, groups) = domain
+        .run(Box::pin(async {
+            let mut groups = 1;
+            let result = async {
+                let group = named_service::activate(&cluster, "workflow").await?;
+                groups = 2;
+                managed_fixture::leader(&cluster.hosts, group).await?;
+                call(&cluster, "create", "archive-outage").await?;
+                state(&cluster, "archive-outage", "complete").await?;
+                let (status, body) = operator(
+                    &cluster,
+                    "archive-outage",
+                    json!({"operation":"status"}),
+                    None,
+                    true,
+                )
+                .await?;
+                ensure!(
+                    status.is_success()
+                        && body["result"]["output"] == true
+                        && body["result"]["definitionSnapshot"]["revision"]
+                            == replacement.revision()?
+                );
+                Ok(())
+            }
+            .await;
+            (result, groups)
+        }))
+        .await?;
+    let closed =
+        managed_fixture::close_group_nodes_with_groups(cluster.nodes, &cluster.hosts, groups).await;
+    domain.shutdown().await;
+    result.and(closed)
 }
 
 async fn generation(cluster: &ManagedCluster) -> Result<String> {
@@ -189,12 +316,48 @@ async fn transfer_owner(
     Ok(())
 }
 
+async fn provider_receipt(
+    provider: &Bucket,
+    identity: &str,
+) -> Result<(String, Option<String>, i64)> {
+    let key = format!("blob/{}/{identity}", contract::COMPENSATION_BUCKET);
+    let BlobRead::Hit(receipt) = provider
+        .get_blob(&key, BlobRange::Whole, &BlobConditions::default())
+        .await?
+    else {
+        anyhow::bail!("provider has no receipt for the held compensation");
+    };
+    let bytes = receipt
+        .body
+        .try_concat()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(bytes == b"undo-reserve");
+    Ok((
+        receipt.meta.etag.context("compensation receipt ETag")?,
+        receipt.meta.version,
+        receipt.meta.uploaded_ms,
+    ))
+}
+
 pub(super) async fn exercise(
     cluster: &mut ManagedCluster,
-    signals: &contract::Signals,
+    signals: &Arc<contract::Signals>,
     group: GroupHistory,
     cut: Cut,
+    provider: &Bucket,
+    profile: (bool, bool),
 ) -> Result<()> {
+    let fresh_root = matches!(cut, Cut::RetainedRestart);
+    if fresh_root {
+        call(cluster, "create", WAITING).await?;
+        state(cluster, WAITING, "waiting").await?;
+        // Qualify the replacement while the old root still owns a waiting
+        // step. Provisioning a fresh group must not consume an already
+        // claimed compensation attempt's recovery budget.
+        Box::pin(qualify_fresh_root(profile.0, profile.1)).await?;
+        state(cluster, WAITING, "waiting").await?;
+    }
     call(cluster, "create", INSTANCE).await?;
     state(cluster, INSTANCE, "waiting").await?;
     let original = generation(cluster).await?;
@@ -216,6 +379,17 @@ pub(super) async fn exercise(
     ];
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == first);
     ensure!(sink_effects(cluster, 149).await? == json!(["undo-charge"]));
+    let receipts = signals.provider_receipts.lock().unwrap().clone();
+    ensure!(receipts.len() == 1 && receipts[0].1);
+    let effect_id = &receipts[0].0;
+    let activity_key = signals
+        .reserve_activity_key
+        .lock()
+        .unwrap()
+        .clone()
+        .context("reserve activity key")?;
+    ensure!(&activity_key != effect_id);
+    let original_receipt = provider_receipt(provider, effect_id).await?;
     let pending = history_snapshot(cluster).await?;
     let prefix = pending["events"].as_array().context("pending history")?;
     let definition = original_definition();
@@ -256,8 +430,13 @@ pub(super) async fn exercise(
         .collect();
     match cut {
         Cut::RetainedRestart => {
-            named_service::restart_with_probe(cluster, |cluster, generation| {
-                Box::pin(refuse_changed_definition(cluster, generation))
+            let callback_observations = signals.clone();
+            named_service::restart_with_probe(cluster, move |cluster, generation| {
+                Box::pin(qualify_redeployment(
+                    cluster,
+                    generation,
+                    callback_observations,
+                ))
             })
             .await?;
             ensure!(
@@ -318,6 +497,12 @@ pub(super) async fn exercise(
     let mut expected = first.to_vec();
     expected.push(("reserve".into(), 1));
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == expected);
+    ensure!(
+        signals.provider_receipts.lock().unwrap().as_slice()
+            == [(effect_id.clone(), true), (effect_id.clone(), false)],
+        "the successor did not reconcile the first owner's exact provider operation"
+    );
+    ensure!(provider_receipt(provider, effect_id).await? == original_receipt);
     ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
     ensure!(
         history_snapshot(cluster).await? == pending,
@@ -331,6 +516,7 @@ pub(super) async fn exercise(
         "{final_status}"
     );
     ensure!(sink_effects(cluster, 151).await? == json!(["undo-charge", "undo-reserve"]));
+    ensure!(provider_receipt(provider, effect_id).await? == original_receipt);
     let terminal = history_snapshot(cluster).await?;
     let events = terminal["events"].as_array().context("terminal history")?;
     ensure!(
@@ -381,5 +567,15 @@ pub(super) async fn exercise(
     );
     state(cluster, INSTANCE, "waiting").await?;
     ensure!(sink_effects(cluster, 152).await? == json!(["undo-charge", "undo-reserve"]));
+    if fresh_root {
+        call(cluster, "event", WAITING).await?;
+        state(cluster, WAITING, "complete").await?;
+        let (status, body) =
+            operator(cluster, WAITING, json!({"operation":"status"}), None, true).await?;
+        ensure!(status.is_success() && body["result"]["output"] == "recovered");
+        ensure!(
+            signals.first.load(Ordering::SeqCst) == 1 && signals.last.load(Ordering::SeqCst) == 1
+        );
+    }
     Ok(())
 }

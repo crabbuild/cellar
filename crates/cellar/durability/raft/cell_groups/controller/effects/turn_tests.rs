@@ -3,6 +3,32 @@
 use super::*;
 
 #[test]
+fn invocation_preference_wraps_in_manifest_routing_order() -> anyhow::Result<()> {
+    use crate::application::consensus::cell_routing_key;
+    use cellar_logic::consensus::IncarnationId;
+    let namespace = NamespaceId::new([13; 16])?;
+    let mut cells = (0..16)
+        .map(|index| CellId::new(format!("Counter:{index:02}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    cells.sort_by_key(|cell| cell_routing_key(namespace, cell));
+    let history = |cell: &CellId| -> anyhow::Result<CellHistory> {
+        Ok(CellHistory {
+            cluster: ClusterId::new([11; 16])?,
+            namespace,
+            cell: cell.clone(),
+            incarnation: IncarnationId::new([12; 16])?,
+        })
+    };
+    assert!(cells.windows(2).any(|pair| pair[0] > pair[1]));
+    for pair in cells.windows(2) {
+        assert!(!wraps_effect_cursor(Some(&pair[0]), &history(&pair[1])?));
+    }
+    assert!(wraps_effect_cursor(cells.last(), &history(&cells[0])?));
+    assert!(wraps_effect_cursor(cells.first(), &history(&cells[0])?));
+    Ok(())
+}
+
+#[test]
 fn independent_work_keeps_discovery_behind_an_owned_callback() -> anyhow::Result<()> {
     let class = RaftClass::new("Counter", 1, [1; 32])?.durable_callbacks()?;
     let callback = EffectSummary {
@@ -364,6 +390,36 @@ fn dequeued_group_returns_on_its_next_observation() -> anyhow::Result<()> {
         .observe(follower, LogIndex::new(8), Some(10))
         .map_err(observed)?;
     assert!(manager.waiting.contains(&(10, follower)));
+    Ok(())
+}
+
+#[test]
+fn follower_completion_preserves_a_newer_due_publication() -> anyhow::Result<()> {
+    let follower = group(5);
+    let mut manager = Manager::default();
+    let previous = LogIndex::new(7);
+    manager
+        .observe(follower, previous, Some(10))
+        .map_err(observed)?;
+    manager.promote(10);
+    let completed = Completed {
+        group: follower,
+        hint_position: previous,
+        cell: None,
+        recovery_preference: RecoveryScanPreference::PreviousOperation,
+        interval: 100,
+        result: Err(Error::Runtime(RuntimeError::NotLeader)),
+    };
+    assert_eq!(manager.after_completed_turn(&completed), AfterTurn::Dequeue);
+
+    manager
+        .observe(follower, LogIndex::new(8), Some(10))
+        .map_err(observed)?;
+    let next = manager.after_completed_turn(&completed);
+    manager.schedule(follower, None, next, (1_000, Some(100)), 100);
+    assert!(manager.waiting.contains(&(10, follower)));
+    manager.promote(100);
+    assert!(manager.ready.contains(&follower));
     Ok(())
 }
 

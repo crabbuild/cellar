@@ -15,6 +15,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Weak;
 use tokio::sync::watch;
 
+#[path = "facets_shared.rs"]
+mod shared;
+pub(crate) use shared::{
+    deliver_alarm as deliver_shared_alarm, FactoryMap, Owner as SharedOwner, State as SharedState,
+};
+
 /// An exported cell class and its copied startup properties. A class with a
 /// storage migration must be addressed through its namespace instead.
 #[derive(Clone)]
@@ -25,6 +31,7 @@ pub struct Class {
     loaded: Option<super::loader::Worker>,
     service: Option<Weak<dyn host_facets::FacetService>>,
     props_limit: usize,
+    shared: Option<shared::FactoryToken>,
 }
 
 impl Class {
@@ -37,6 +44,7 @@ impl Class {
             props: Arc::new(Vec::new()),
             loaded: Some(worker),
             service: None,
+            shared: None,
         }
     }
 
@@ -204,16 +212,36 @@ pub(crate) struct State {
 
 /// One manager per cell activation, shared by its events and constructor.
 #[derive(Clone)]
-pub struct Facets(Arc<State>);
+pub struct Facets(FacetManager);
+
+#[derive(Clone)]
+enum FacetManager {
+    Fleet(Arc<State>),
+    Shared(shared::Manager),
+}
 
 #[derive(Clone)]
 pub struct Facet {
+    inner: FacetHandle,
+}
+
+#[derive(Clone)]
+enum FacetHandle {
+    Fleet(FleetFacet),
+    Shared(shared::Handle),
+}
+
+#[derive(Clone)]
+struct FleetFacet {
     state: Arc<State>,
     record: Arc<Record>,
 }
 
 impl Context {
     pub fn exported_cell_class(&self, name: &str) -> Result<Class> {
+        if self.raft_storage.is_some() {
+            return shared::exported(self, name);
+        }
         self.check_turn()?;
         anyhow::ensure!(
             !self
@@ -242,10 +270,14 @@ impl Context {
             loaded: None,
             service: Some(Arc::downgrade(&self.io.host_services().facets())),
             props_limit: self.io.host_services().loader_policy().max_props_bytes,
+            shared: None,
         })
     }
 
     pub fn facets(&self) -> Result<Facets> {
+        if self.raft_storage.is_some() {
+            return Ok(Facets(FacetManager::Shared(shared::Manager::new(self)?)));
+        }
         self.check_turn()?;
         let activation =
             self.io.native_activation.as_ref().ok_or_else(|| {
@@ -254,7 +286,7 @@ impl Context {
         let slot = crate::pool::current_slot()
             .ok_or_else(|| anyhow!("facets: no worker runs this turn"))?;
         let mut stored = activation.resources.facets.lock().unwrap();
-        Ok(Facets(
+        Ok(Facets(FacetManager::Fleet(
             stored
                 .get_or_insert_with(|| {
                     Arc::new(State {
@@ -267,7 +299,7 @@ impl Context {
                     })
                 })
                 .clone(),
-        ))
+        )))
     }
 }
 
@@ -412,52 +444,27 @@ impl Facets {
         name: impl Into<String>,
         callback: impl FnOnce(Context) -> HandlerFuture<Startup> + Send + 'static,
     ) -> Result<Facet> {
-        self.0.check(context)?;
         let name = name.into();
         valid_name(&name)?;
-        anyhow::ensure!(context.facet().map_or(0, |facet| facet.depth) < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
-        let mut entries = self.0.entries.lock().unwrap();
-        if let Some(record) = entries.running.get(&name).cloned() {
-            drop(entries);
-            return Ok(Facet {
-                state: self.0.clone(),
-                record,
-            });
+        match &self.0 {
+            FacetManager::Fleet(state) => {
+                state
+                    .get(context, name, Box::new(callback))
+                    .map(|facet| Facet {
+                        inner: FacetHandle::Fleet(facet),
+                    })
+            }
+            FacetManager::Shared(manager) => {
+                manager
+                    .get(context, name, Box::new(callback))
+                    .map(|facet| Facet {
+                        inner: FacetHandle::Shared(facet),
+                    })
+            }
         }
-        let storage_name = self.0.storage_name(context, &name)?;
-        if context.facet().is_none() {
-            context.storage()?.tx(|tx| {
-                tx.system_sql(
-                    "INSERT OR IGNORE INTO __sys_cell_facet_names(name) VALUES(?)",
-                    &[storage_name.clone().into()],
-                )?;
-                Ok(())
-            })?;
-        }
-        entries.next += 1;
-        let record = Arc::new(Record {
-            storage_name,
-            name: name.clone(),
-            owner: format!("{}:{}", self.0.owner, entries.next),
-            aborted: Mutex::new(None),
-            starting: Mutex::new(Starting {
-                callback: Some(Box::new(callback)),
-                completion: None,
-            }),
-            barrier: entries
-                .barriers
-                .get(&name)
-                .map(|(_, barrier)| barrier.clone()),
-        });
-        entries.running.insert(name, record.clone());
-        Ok(Facet {
-            state: self.0.clone(),
-            record,
-        })
     }
 
-    /// Invalidates existing stubs immediately; storage closure continues on
-    /// the host even when the returned wait future is dropped.
+    /// Retire the live facet and keep its durable database.
     pub fn abort(
         &self,
         context: &Context,
@@ -467,8 +474,7 @@ impl Facets {
         self.lifecycle(context, name, reason, false)
     }
 
-    /// Deletes a facet and its descendants after their abort barrier. Failed
-    /// deletion remains the name's barrier until an explicit successful retry.
+    /// Retire the live facet and delete its durable subtree.
     pub fn delete(&self, context: &Context, name: &str) -> HandlerFuture<()> {
         self.lifecycle(
             context,
@@ -488,21 +494,83 @@ impl Facets {
         reason: StructuredValue,
         delete: bool,
     ) -> HandlerFuture<()> {
+        match &self.0 {
+            FacetManager::Fleet(state) => state.lifecycle(context, name, reason, delete),
+            FacetManager::Shared(manager) => manager.lifecycle(context, name, reason, delete),
+        }
+    }
+}
+
+impl State {
+    fn get(
+        self: &Arc<Self>,
+        context: &Context,
+        name: String,
+        callback: Callback,
+    ) -> Result<FleetFacet> {
+        self.check(context)?;
+        anyhow::ensure!(context.facet().map_or(0, |facet| facet.depth) < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(record) = entries.running.get(&name).cloned() {
+            drop(entries);
+            return Ok(FleetFacet {
+                state: self.clone(),
+                record,
+            });
+        }
+        let storage_name = self.storage_name(context, &name)?;
+        if context.facet().is_none() {
+            context.storage()?.tx(|tx| {
+                tx.system_sql(
+                    "INSERT OR IGNORE INTO __sys_cell_facet_names(name) VALUES(?)",
+                    &[storage_name.clone().into()],
+                )?;
+                Ok(())
+            })?;
+        }
+        entries.next += 1;
+        let record = Arc::new(Record {
+            storage_name,
+            name: name.clone(),
+            owner: format!("{}:{}", self.owner, entries.next),
+            aborted: Mutex::new(None),
+            starting: Mutex::new(Starting {
+                callback: Some(callback),
+                completion: None,
+            }),
+            barrier: entries
+                .barriers
+                .get(&name)
+                .map(|(_, barrier)| barrier.clone()),
+        });
+        entries.running.insert(name, record.clone());
+        Ok(FleetFacet {
+            state: self.clone(),
+            record,
+        })
+    }
+
+    fn lifecycle(
+        self: &Arc<Self>,
+        context: &Context,
+        name: &str,
+        reason: StructuredValue,
+        delete: bool,
+    ) -> HandlerFuture<()> {
         let prepared = (|| -> Result<_> {
-            let authority = self.0.check(context)?;
+            let authority = self.check(context)?;
             valid_name(name)?;
-            let storage_name = self.0.storage_name(context, name)?;
-            let parent = crate::storage::storage_lifecycle_identity(&self.0.scope)
+            let storage_name = self.storage_name(context, name)?;
+            let parent = crate::storage::storage_lifecycle_identity(&self.scope)
                 .ok_or_else(|| anyhow!("facet parent storage has retired"))?;
             let owner = self
-                .0
                 .slot
                 .upgrade()
                 .ok_or_else(|| anyhow!("facet parent worker has retired"))?;
             // This event already holds the worker turn. Retain its executor
             // through host work without reserving another request admission.
             let pin = owner.retain_worker();
-            let mut entries = self.0.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap();
             let record = entries.running.remove(name);
             if let Some(record) = &record {
                 *record.aborted.lock().unwrap() = Some(Arc::new(reason));
@@ -547,9 +615,9 @@ impl Facets {
             Ok(prepared) => prepared,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        let state = Arc::downgrade(&self.0);
-        let slot = self.0.slot.clone();
-        let scope = self.0.scope.clone();
+        let state = Arc::downgrade(self);
+        let slot = self.slot.clone();
+        let scope = self.scope.clone();
         let name = name.to_string();
         crate::asyncrt::spawn(async move {
             let operation = async {
@@ -630,6 +698,28 @@ pub(crate) async fn delete_native_facet(
 }
 
 impl Facet {
+    pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        match &self.inner {
+            FacetHandle::Fleet(facet) => facet.fetch(context, request),
+            FacetHandle::Shared(facet) => facet.fetch(context, request),
+        }
+    }
+
+    pub fn rpc(
+        &self,
+        context: &Context,
+        method: impl Into<String>,
+        args: RpcData,
+    ) -> HandlerFuture<RpcData> {
+        let method = method.into();
+        match &self.inner {
+            FacetHandle::Fleet(facet) => facet.rpc(context, method, args),
+            FacetHandle::Shared(facet) => facet.rpc(context, method, args),
+        }
+    }
+}
+
+impl FleetFacet {
     fn check(&self, context: &Context) -> Result<Arc<Activation>> {
         let authority = self.state.check(context)?;
         self.record.check()?;

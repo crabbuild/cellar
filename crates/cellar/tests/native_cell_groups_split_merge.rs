@@ -6,7 +6,7 @@
 use anyhow::{ensure, Context as _, Result};
 use cellar::application::consensus::verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
-use managed_fixture::{fault, limits, request, start_node, Fixture, TIMEOUT};
+use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,

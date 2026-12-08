@@ -179,7 +179,7 @@ pub use crate::raft::version::{
     VersionError, VersionKeys, VersionSigningKey, VersionToken, VersionVerificationKey,
     MAX_ISSUER_CLOCK_LEAD_MS,
 };
-pub use crate::storage::{CommandInputs, CommandTransaction};
+pub use crate::storage::{CommandInputs, CommandTransaction, FacetDatabase};
 pub use cellar_logic::cell_group::{CellBound, CellRange, RouteEpoch};
 pub use class::{
     command_request_digest, CommandContext, OperationContract, OperationKind, QueryContext,
@@ -295,6 +295,9 @@ pub mod verification {
     };
     /// Contracts under integration into the replacement group runtime.
     pub mod cell_groups {
+        pub use super::super::group_client::kv_expiry_observation::{
+            kv_expiry_witness, KvExpiryRow, KvExpiryWitness,
+        };
         pub use super::super::group_contracts::cell_routing_key;
         pub use super::super::group_protocol::*;
         pub use crate::raft::cell_groups::*;

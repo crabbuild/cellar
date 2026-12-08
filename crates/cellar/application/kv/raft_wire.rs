@@ -59,7 +59,7 @@ impl std::ops::Deref for Reply {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
     format: u8,
@@ -147,7 +147,7 @@ pub(super) fn deadline(context: &Context) -> Result<u64> {
         .map_or(deadline, |parent| deadline.min(*parent)))
 }
 
-pub(super) fn remaining(deadline: u64) -> Result<Duration> {
+pub(crate) fn remaining(deadline: u64) -> Result<Duration> {
     Ok(Duration::from_millis(
         deadline
             .checked_sub(crate::asyncrt::mono_ms())
@@ -762,6 +762,81 @@ pub(crate) async fn stage_admin(
     encode_rpc(&StructuredValue::from_json(json!({(INPUT):reference}))?)
 }
 
+pub(crate) struct PreparedEdit {
+    pub args: RpcData,
+    uploads: Vec<(Reference, bytes::Bytes)>,
+}
+
+impl PreparedEdit {
+    pub(crate) fn new(
+        identity: &PutIdentity,
+        name: Option<&str>,
+        mut body: Value,
+        input_limit: usize,
+    ) -> Result<Self> {
+        // The original horizon participates in the receipt's input digest.
+        body["__editRetryUntilMs"] = json!(identity.retry_until_ms);
+        let mut uploads = Vec::new();
+        if let Some(bytes) = super::raft_value::take_operator_value(&mut body) {
+            body["externalValue"] =
+                json!(edit_upload(identity, b"value", bytes.into(), &mut uploads,)?);
+        }
+        let mut args = encode_rpc(&StructuredValue::from_json(json!([body]))?)?;
+        let request = native_rpc::encode_request(name, &args, MAX_BYTES)?;
+        if request.len() > input_limit {
+            let reference = edit_upload(identity, b"envelope", request.into(), &mut uploads)?;
+            args = encode_rpc(&StructuredValue::from_json(json!({(INPUT):reference}))?)?;
+        }
+        Ok(Self { args, uploads })
+    }
+
+    /// Publish only after receipt lookup and admission of the original budget.
+    pub(crate) async fn publish(
+        self,
+        owner: &super::super::consensus::RaftCells,
+        identity: &PutIdentity,
+        deadline: u64,
+    ) -> Result<RpcData> {
+        if !self.uploads.is_empty() {
+            let store = owner.kv_wire_store(&identity.target)?;
+            for (reference, bytes) in self.uploads {
+                execute(store.clone(), reference, Some(bytes), remaining(deadline)?).await?;
+            }
+        }
+        Ok(self.args)
+    }
+}
+
+fn edit_upload(
+    identity: &PutIdentity,
+    purpose: &[u8],
+    bytes: bytes::Bytes,
+    uploads: &mut Vec<(Reference, bytes::Bytes)>,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"cellar-signed-kv-edit-allocation-1\0");
+    hash.update(crate::raft::cell_groups::cell_image_history_digest(
+        &identity.target,
+    ));
+    hash.update(identity.command.client.bytes());
+    hash.update(identity.command.sequence().to_be_bytes());
+    hash.update(purpose);
+    let mut allocation = [0; 16];
+    allocation.copy_from_slice(&hash.finalize()[..16]);
+    allocation[0] |= 1;
+    let object = CellGroupPayloadReference::for_allocation(
+        &identity.target,
+        Sha256::digest(&bytes).into(),
+        bytes.len() as u64,
+        allocation,
+    );
+    let pending = Reference::pending(&identity.target, object);
+    let mut published = pending.clone();
+    published.published = true;
+    uploads.push((pending, bytes));
+    Ok(serde_json::to_string(&published)?)
+}
+
 pub(crate) async fn expand_admin(
     owner: &super::super::consensus::RaftCells,
     scope: &str,
@@ -786,3 +861,7 @@ pub(crate) async fn expand_admin(
     };
     super::raft_value::expand_operator(owner, scope, value, deadline).await
 }
+
+#[cfg(test)]
+#[path = "raft_wire_tests.rs"]
+mod tests;

@@ -22,7 +22,8 @@ pub(crate) use archive::ControllerExecution as ArchiveExecution;
 pub(crate) mod archive_compaction;
 pub use archive::{
     CellGroupArchive, CellGroupArchiveCheckpointReceiver, CellGroupArchiveCollectionLimits,
-    CellGroupArchiveCollectionReport, CellGroupArchiveCoverage, CellGroupArchiveCreation,
+    CellGroupArchiveCollectionProgress, CellGroupArchiveCollectionReport,
+    CellGroupArchiveCollectionScan, CellGroupArchiveCoverage, CellGroupArchiveCreation,
     CellGroupArchiveError, CellGroupArchiveExecution, CellGroupArchiveHold, CellGroupArchiveIntent,
     CellGroupArchiveLimits, CellGroupArchivePool, CellGroupArchiveReference,
     CellGroupArchiveRegistry, CellGroupArchiveStore, CellGroupArchiveTailLimits,
@@ -82,10 +83,10 @@ mod effect_index;
 mod payload;
 pub(crate) use payload::MAX_BYTES as MAX_CELL_GROUP_PAYLOAD_BYTES;
 pub use payload::{
-    CellGroupPayloadBytes, CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionReport,
-    CellGroupPayloadError, CellGroupPayloadHold, CellGroupPayloadLimits, CellGroupPayloadPool,
-    CellGroupPayloadReference, CellGroupPayloadStore, CellGroupPayloadUsage,
-    PublishedCellGroupPayload,
+    CellGroupPayloadBytes, CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress,
+    CellGroupPayloadCollectionReport, CellGroupPayloadCollectionScan, CellGroupPayloadError,
+    CellGroupPayloadHold, CellGroupPayloadLimits, CellGroupPayloadPool, CellGroupPayloadReference,
+    CellGroupPayloadStore, CellGroupPayloadUsage, PublishedCellGroupPayload,
 };
 mod execution_authority;
 pub(crate) mod member_reclaim;

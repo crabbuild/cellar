@@ -19,6 +19,7 @@ pub(crate) struct RaftDispatchContext {
     /// The private producer still enforces the complete encoded envelope bound.
     pub checkpoint_limit: usize,
     pub fence: CellActivationFence,
+    pub minimum: consensus::Durability,
     pub binding_source: Option<crate::application::cell_bindings::Source>,
 }
 

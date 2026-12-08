@@ -5,7 +5,7 @@
 use super::{alarm, outbox, RaftOutbox};
 use crate::{
     application::consensus::RaftClass,
-    raft::{budget::Permit, receipts},
+    raft::{budget::Permit, receipts, source_receipt_bank},
 };
 use anyhow::{ensure, Result};
 use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
@@ -23,10 +23,7 @@ pub(crate) enum DueEffect {
         minimum: Durability,
     },
     Binding(Box<crate::storage::raft_binding_recovery::Pending>),
-    Invocation {
-        selection: receipts::InvocationSettlement,
-        minimum: Durability,
-    },
+    Invocation(receipts::StagedInvocationExpiry),
     Delivery {
         selected: outbox::Selected,
         minimum: Durability,
@@ -39,7 +36,7 @@ impl DueEffect {
         match self {
             Self::Alarm(due) => Ok(due.minimum),
             Self::Work { minimum, .. } => Ok(*minimum),
-            Self::Invocation { minimum, .. } => Ok(*minimum),
+            Self::Invocation(staged) => Ok(staged.original().durability),
             Self::Binding(pending) => pending.minimum(),
             Self::Delivery { minimum, .. } => Ok(*minimum),
         }
@@ -62,10 +59,7 @@ impl DueEffect {
                     serde_json::to_vec(&pending.claim_request())?,
                 )
             }
-            Self::Invocation { selection, .. } => (
-                receipts::SETTLE_INVOCATION.into(),
-                serde_json::to_vec(selection)?,
-            ),
+            Self::Invocation(_) => anyhow::bail!(CommandFailure::UnsupportedCapability),
             Self::Delivery { selected, .. } => {
                 (outbox::CLAIM.into(), serde_json::to_vec(selected)?)
             }
@@ -73,8 +67,41 @@ impl DueEffect {
     }
 }
 
+/// First choice for one pass through a group's due cells. Rotate across
+/// attempts, since a refused or receipt-free turn need not update the last
+/// committed private receipt.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum RecoveryScanPreference {
+    #[default]
+    PreviousOperation,
+    Invocation,
+    Binding,
+}
+
+impl RecoveryScanPreference {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::PreviousOperation => Self::Invocation,
+            Self::Invocation => Self::Binding,
+            Self::Binding => Self::PreviousOperation,
+        }
+    }
+
+    fn first_due<T>(
+        self,
+        invocation: impl FnOnce() -> Result<Option<T>>,
+        binding: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        match self {
+            Self::PreviousOperation => Ok(None),
+            Self::Invocation => invocation(),
+            Self::Binding => binding(),
+        }
+    }
+}
+
 pub(crate) struct EffectScan {
-    pub next: CommandId,
+    pub next: Option<CommandId>,
     pub due: Option<DueEffect>,
     pub _reservation: Permit,
 }
@@ -85,11 +112,9 @@ fn scan_connection(
     class: &RaftClass,
     now: u64,
     previous: Option<&str>,
-    binding_ready: bool,
+    (binding_ready, preference): (bool, RecoveryScanPreference),
     reservation: Permit,
 ) -> Result<EffectScan> {
-    let next = next_command(connection, scope)?;
-    let client = next.client;
     let delivery = || -> Result<Option<DueEffect>> {
         let Some(definition) = class.outbox_definition() else {
             return Ok(None);
@@ -116,7 +141,7 @@ fn scan_connection(
                     } else if work.reason == "sandbox-cleanup" {
                         crate::storage::sandbox_shared::next_minimum(connection)?
                     } else {
-                        Durability::Quorum
+                        work.minimum()
                     };
                     Ok::<_, anyhow::Error>(DueEffect::Work { work, minimum })
                 })
@@ -146,27 +171,65 @@ fn scan_connection(
                 return Ok(Some(DueEffect::Binding(Box::new(pending))));
             }
         }
-        if class.system_contract(receipts::SETTLE_INVOCATION).is_none() {
+        Ok(None)
+    };
+    let invocation = || -> Result<Option<DueEffect>> {
+        if !binding_ready || !class.has_invocation_expiry() {
             return Ok(None);
         }
-        Ok(receipts::due_invocation(connection, now)?
-            .map(|(selection, minimum)| DueEffect::Invocation { selection, minimum }))
+        let Some((selection, minimum)) = receipts::due_invocation(connection, now)? else {
+            return Ok(None);
+        };
+        Ok(
+            receipts::stage_invocation_expiry(connection, selection, minimum, now)?
+                .map(DueEffect::Invocation),
+        )
     };
     // Alternate existing work with binding recovery. A hot binding lane cannot
     // indefinitely starve alarms/outbox work in the same cell.
-    let previous_binding:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts r JOIN __sys_raft_clients c ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1 AND r.operation IN('__sys_raft_binding_claim','__sys_raft_binding_settle','__sys_raft_binding_confirm','__sys_raft_invocation_settle'))",[client.bytes().as_slice()],|row|row.get(0))?;
-    let other = if previous.is_some_and(|operation| {
-        operation.starts_with("__sys_raft_alarm_")
-            || operation == crate::application::consensus::native_work::OPERATION
-    }) {
-        delivery()?.or(alarm()?)
+    let previous_binding = previous.is_some_and(|operation| {
+        crate::storage::raft_binding_recovery::uses_reserved_receipt(operation)
+    });
+    let mut due = preference.first_due(invocation, binding)?;
+    if due.is_none() {
+        let other = if previous.is_some_and(|operation| {
+            operation.starts_with("__sys_raft_alarm_")
+                || operation == crate::application::consensus::native_work::OPERATION
+        }) {
+            delivery()?.or(alarm()?)
+        } else {
+            alarm()?.or(delivery()?)
+        };
+        let due_binding = if preference == RecoveryScanPreference::Binding {
+            None
+        } else {
+            binding()?
+        };
+        due = if previous_binding {
+            other.or(due_binding)
+        } else {
+            due_binding.or(other)
+        };
+    }
+    if due.is_none() && preference != RecoveryScanPreference::Invocation {
+        due = invocation()?;
+    }
+    let next = if matches!(&due, Some(DueEffect::Invocation(_))) {
+        None
     } else {
-        alarm()?.or(delivery()?)
-    };
-    let due = if previous_binding {
-        other.or(binding()?)
-    } else {
-        binding()?.or(other)
+        match next_command(connection, scope) {
+            Ok(next) => Some(next),
+            Err(error)
+                if error.downcast_ref::<CommandFailure>() == Some(&CommandFailure::Overloaded) =>
+            {
+                due = invocation()?;
+                if due.is_none() {
+                    return Err(error);
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        }
     };
     ensure!(
         due.is_none() || class.has_system_commands(),
@@ -216,6 +279,7 @@ pub(crate) fn scan_connection_fair(
     class: &RaftClass,
     now: u64,
     binding_ready: bool,
+    preference: RecoveryScanPreference,
     reservation: Permit,
 ) -> Result<EffectScan> {
     let client = super::system_client(scope)?;
@@ -223,13 +287,18 @@ pub(crate) fn scan_connection_fair(
         "SELECT CASE WHEN typeof(r.operation)='text' AND length(CAST(r.operation AS BLOB)) BETWEEN 1 AND 128 THEN r.operation ELSE NULL END FROM __sys_raft_clients c JOIN __sys_raft_receipts r ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1",
         [client.bytes().as_slice()], |row| row.get(0),
     ).optional()?;
+    let compact = source_receipt_bank::latest_operation(connection, client)?;
+    ensure!(
+        previous.is_none() || compact.is_none(),
+        CommandFailure::CorruptState
+    );
     scan_connection(
         connection,
         scope,
         class,
         now,
-        previous.as_deref(),
-        binding_ready,
+        previous.as_deref().or(compact),
+        (binding_ready, preference),
         reservation,
     )
 }

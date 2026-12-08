@@ -1261,21 +1261,32 @@ impl RangeDirectory {
         }
         permit.check(self, &selection.plan)?;
         let installed = if selection.publication.is_some() {
-            self.installed_transfer_children_inner(&selection.plan, Some(permit))
-                .await?
-                .ok_or(CatalogError::Unconfirmed)?
+            Some(
+                self.installed_transfer_children_inner(&selection.plan, Some(permit))
+                    .await?
+                    .ok_or(CatalogError::Unconfirmed)?,
+            )
         } else {
-            Vec::new()
+            None
         };
-        for (index, (route, hold)) in routes.iter().zip(holds).enumerate() {
+        self.check_recovery_source_markers(selection, holds, installed.iter().flatten())
+    }
+
+    fn check_recovery_source_markers<'a>(
+        &self,
+        selection: &ManagedTransitionRecoverySelection,
+        holds: &[CellGroupArchiveHold],
+        mut published_baseline: impl Iterator<Item = &'a GroupManifest>,
+    ) -> Result<(), CatalogError> {
+        for (route, hold) in selection.archive_routes().iter().zip(holds) {
             let marker = hold.marker();
             if marker.route() != route {
                 return Err(CatalogError::Fenced);
             }
             if let Some(publication) = selection.publication {
                 if !marker.is_active()
-                    || installed
-                        .get(index)
+                    || published_baseline
+                        .next()
                         .is_none_or(|prior| !marker.preserves_transfer(prior))
                     || marker
                         .transfer_activation()
@@ -1293,6 +1304,66 @@ impl RangeDirectory {
             }
         }
         Ok(())
+    }
+
+    /// Recheck the frozen heads against the same topology that selected the
+    /// staging intent. A later archive may contain an authorized source seal.
+    pub(crate) async fn check_frozen_managed_recovery_holds(
+        &self,
+        request: [u8; 32],
+        barrier: [u8; 32],
+        basis: &ManagedRecoveryIntentBasis,
+        cuts: (&[CellGroupArchiveHold], &[CellGroupArchiveHold]),
+        permit: &ManagedRecoveryPermit,
+    ) -> Result<(), CatalogError> {
+        self.bounded(async {
+            let (staged, holds) = cuts;
+            let (view, _) = self.current().await?;
+            let (plan, gate) = self
+                .managed_recovery_lock(request, basis, holds, permit)
+                .await?;
+            if view.digest != barrier || view.head.recovery.as_deref() != Some(&gate) {
+                return Err(CatalogError::Fenced);
+            }
+            for hold in holds {
+                self.selected_route_in(&view, hold.marker().route()).await?;
+            }
+            match (plan, permit) {
+                (Some(plan), ManagedRecoveryPermit::Transition(_)) => {
+                    let journal = self
+                        .matching_transition_journal(&view.head, &plan)
+                        .await?
+                        .filter(TransitionJournal::owns_topology)
+                        .ok_or(CatalogError::Fenced)?;
+                    if journal.publication != basis.publication {
+                        return Err(CatalogError::Fenced);
+                    }
+                    let (parents, children) = self.transition_routes(&plan)?;
+                    // The staged, independently verified active marker already
+                    // binds the published install. Reuse its exact activation
+                    // provenance while the recovery lock fences live install APIs.
+                    self.check_recovery_source_markers(
+                        &ManagedTransitionRecoverySelection {
+                            plan,
+                            directory_digest: view.digest,
+                            journal,
+                            publication: basis.publication,
+                            parents,
+                            children,
+                        },
+                        holds,
+                        staged.iter().map(CellGroupArchiveHold::marker),
+                    )
+                }
+                (None, ManagedRecoveryPermit::Stable(_))
+                    if holds.iter().all(|hold| hold.marker().is_active()) =>
+                {
+                    Ok(())
+                }
+                _ => Err(CatalogError::Fenced),
+            }
+        })
+        .await
     }
 
     pub(crate) async fn managed_transition_status(

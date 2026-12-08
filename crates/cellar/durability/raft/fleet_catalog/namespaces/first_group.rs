@@ -90,6 +90,7 @@ impl FleetCatalog {
     ) -> Result<RaftManagedFirstGroup> {
         let deadline = Deadline::new(self, timeout)?;
         validate_request(&request.reservation)?;
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "opening-directory", request = ?request.reservation.id);
         let directory = self
             .open_managed_directory(catalog, registration, limits, &deadline)
             .await?;
@@ -105,6 +106,7 @@ impl FleetCatalog {
     ) -> Result<RaftManagedFirstGroup> {
         let deadline = Deadline::new(self, timeout)?;
         validate_request(&request.reservation)?;
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "reading-namespace-class", request = ?request.reservation.id);
         let class = self.first_group_class(directory, &deadline).await?;
         self.reserve_first_group(directory, request, &class, &deadline)
             .await
@@ -117,9 +119,11 @@ impl FleetCatalog {
         class: &str,
         deadline: &Deadline<'_>,
     ) -> Result<RaftManagedFirstGroup> {
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "checking-standby", request = ?request.reservation.id);
         let (mutation, _) = self
             .prepare_managed_first_group(directory, &request, deadline)
             .await?;
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "reading-fleet-root", request = ?request.reservation.id);
         let snapshot = self.read(deadline.remaining()?).await?;
         let reservation = self
             .reserve_birth_with_intent(
@@ -131,6 +135,7 @@ impl FleetCatalog {
                 deadline.remaining()?,
             )
             .await?;
+        tracing::debug!(target: "cellar::raft::first_group_admission", phase = "reserved", request = ?request.reservation.id);
         Ok(RaftManagedFirstGroup {
             directory: directory.clone(),
             authorization: reservation.authorization,

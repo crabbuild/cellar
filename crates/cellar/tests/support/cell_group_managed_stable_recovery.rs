@@ -20,10 +20,11 @@ const PRINCIPAL: &str = "managed-test";
 /// every cell with its receipts on fresh identities through the stable path.
 pub(crate) fn qualify(
     rooted: bool,
+    minimum: Durability,
     store: Arc<fault::Store>,
 ) -> futures_util::future::LocalBoxFuture<'static, Result<()>> {
     Box::pin(async move {
-        let first = Fixture::with_store(rooted, counter_class()?, store).await?;
+        let first = Fixture::with_store_policy(rooted, counter_class()?, minimum, store).await?;
         let mut cluster = Box::pin(ManagedCluster::start_with_applications(
             first,
             &[],
@@ -70,18 +71,18 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         receipts.push(receipt);
     }
     let handle = host.cell(seeded.cells[0].clone())?;
-    let tail = handle
+    let initial = handle
         .command(
             &handle.contract("Add")?,
             0i64.to_be_bytes().to_vec(),
             CommandOptions {
                 durability: Durability::S3,
-                ..CommandOptions::new(CommandId::new(ClientId::new([201; 16])?, 1)?, seeded.retry)
+                ..CommandOptions::new(CommandId::new(ClientId::new([200; 16])?, 2)?, seeded.retry)
             },
         )
         .await
         .context("acknowledge an S3 tail before the disaster")?;
-    ensure!(tail.result == 8i64.to_be_bytes() && tail.durability == Durability::S3);
+    ensure!(initial.result == 8i64.to_be_bytes() && initial.durability == Durability::S3);
 
     let fixture = &cluster.fixtures[0];
     let domain = &fixture.domain;
@@ -264,6 +265,24 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
             && intent.owner_operation() == [226; 16]
             && intent.archive_holds() == holds.as_slice()
     );
+    // Advance the actual S3 registry after the only staged intent. This
+    // acknowledgement must survive recovery under that same operation ID.
+    let tail = handle
+        .command(
+            &handle.contract("Add")?,
+            0i64.to_be_bytes().to_vec(),
+            CommandOptions {
+                durability: Durability::S3,
+                ..CommandOptions::new(CommandId::new(ClientId::new([201; 16])?, 1)?, seeded.retry)
+            },
+        )
+        .await
+        .context("acknowledge a late S3 tail after staging the recovery intent")?;
+    let (staged, _) = manifest
+        .pin_cell(&tail.version.history.cell)
+        .context("staged stable tail cell")?;
+    ensure!(tail.result == 8i64.to_be_bytes() && tail.durability == Durability::S3);
+    ensure!(tail.version.sequence > staged.version.sequence);
     drop(recovery_control);
     domain.blocking(move || workspace.close())?.await??;
     Box::pin(recover_selected(

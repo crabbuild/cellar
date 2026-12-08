@@ -40,21 +40,15 @@ pub(super) async fn recover(
         .await
         .map_err(|_| CellGroupControllerError::Closed)?;
     let birth = resolve(&directory, &route, &runtime, &authority).await?;
-    if let Some(ManagedAuthority {
-        host,
-        deadline,
-        learner: Some(admission),
-    }) = authority.managed()
-    {
+    if let Some((selection, deadline)) = authority.learner() {
         return learner::Recovery {
             directory: &directory,
             birth: &birth,
             config: &config,
             runtime: &runtime,
             transport: &transport,
-            host,
-            admission,
-            deadline: *deadline,
+            selection,
+            deadline,
         }
         .recover(Resources { existing, archive }, _parallel)
         .await;
@@ -153,7 +147,9 @@ pub(super) async fn resolve(
         authority.check_live(runtime)?;
     }
     let birth = match authority {
-        Authority::Initial => directory.materialize_selected_group(route).await,
+        Authority::Initial | Authority::UnmanagedLearner(_) => {
+            directory.materialize_selected_group(route).await
+        }
         Authority::Managed(_) => directory.materialize_selected_history(route.history).await,
     }
     .map_err(catalog_error)?;
@@ -171,28 +167,19 @@ async fn bootstrap(
     authority: &Authority,
 ) -> Result<crate::raft::cell_groups::CellGroupBootstrapPermit, CellGroupControllerError> {
     authority.check_live(runtime)?;
-    let permit = match authority.managed() {
-        None => directory.bootstrap_group_member(birth, runtime.log()).await,
-        Some(ManagedAuthority {
-            host,
-            learner: Some(admission),
-            ..
-        }) => {
-            directory
-                .bootstrap_managed_joined_group_member(birth, admission.member, runtime.log(), host)
-                .await
+    let permit = if let Some((learner, _)) = authority.learner() {
+        learner.bootstrap(directory, birth, runtime.log()).await?
+    } else {
+        match authority.managed() {
+            None => directory.bootstrap_group_member(birth, runtime.log()).await,
+            Some(ManagedAuthority { host, .. }) => {
+                directory
+                    .bootstrap_managed_group_member(birth, runtime.log(), host)
+                    .await
+            }
         }
-        Some(ManagedAuthority {
-            host,
-            learner: None,
-            ..
-        }) => {
-            directory
-                .bootstrap_managed_group_member(birth, runtime.log(), host)
-                .await
-        }
-    }
-    .map_err(catalog_error)?;
+        .map_err(catalog_error)?
+    };
     authority.check_live(runtime)?;
     Ok(permit)
 }
@@ -260,13 +247,6 @@ pub(super) async fn validate(
         .await
         .map_err(|_| CellGroupControllerError::Closed)?;
     let birth = resolve(&directory, route, &runtime, &authority).await?;
-    let permit = bootstrap(&directory, &birth, &runtime, &authority).await?;
-    if let Some(ManagedAuthority {
-        learner: Some(admission),
-        ..
-    }) = authority.managed()
-    {
-        admission.check_installed(permit.group())?;
-    }
+    bootstrap(&directory, &birth, &runtime, &authority).await?;
     Ok(())
 }

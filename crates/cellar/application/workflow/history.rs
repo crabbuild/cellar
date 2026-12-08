@@ -264,7 +264,7 @@ pub(super) fn page(
     storage: &crate::application::Storage,
     argument: &StructuredValue,
 ) -> Result<StructuredValue> {
-    let meta = required(storage)?;
+    let meta = required_retained(storage)?;
     let cursor = number(argument, "cursor")?;
     ensure!(
         cursor >= 0.0 && cursor.fract() == 0.0 && cursor <= 9_007_199_254_740_991.0,
@@ -344,8 +344,15 @@ pub(super) fn step_change(
         .map(|_| number(new, "lastAttempt"))
         .transpose()?
         .unwrap_or(1.0);
-    let mut fields =
-        data(json!({"stepName":name,"count":count.parse::<u64>()?,"attempt":attempt}))?;
+    let mut fields = data(json!({"count":count.parse::<u64>()?,"attempt":attempt}))?;
+    set(
+        &mut fields,
+        "stepName",
+        &StructuredValue {
+            root: CloneValue::String(super::journal_key::decode_name(name)?),
+            objects: Vec::new(),
+        },
+    )?;
     for field in ["error", "config", "input"] {
         if let Some(value) = property(new, field)? {
             set(&mut fields, field, &value)?;

@@ -400,6 +400,18 @@ impl Storage {
     /// frame owner supplies the exact durability proof, even if the caller
     /// abandons this result future. Savepoints must remain atomic.
     pub(super) fn raft_sync(&self) -> HandlerFuture<()> {
+        if let Owner::RaftCommand(authority) = &self.0 {
+            if authority.facet {
+                let prepared = self.write_scope().and_then(|_| {
+                    anyhow::ensure!(
+                        self.1.is_none(),
+                        consensus::CommandFailure::UnsupportedCapability
+                    );
+                    Ok(crate::storage::raft_facet_turn::sync(authority))
+                });
+                return Box::pin(async move { prepared?.await });
+            }
+        }
         self.raft_sync_inner(false)
     }
 
@@ -420,6 +432,10 @@ impl Storage {
             let Owner::RaftCommand(authority) = &self.0 else {
                 anyhow::bail!(consensus::CommandFailure::UnsupportedCapability);
             };
+            anyhow::ensure!(
+                !authority.facet,
+                consensus::CommandFailure::UnsupportedCapability
+            );
             let resources = &authority.resources;
             anyhow::ensure!(
                 self.1.is_none()
@@ -482,6 +498,10 @@ impl Storage {
     {
         let prepared = (|| -> Result<_> {
             let raft = if let Owner::RaftCommand(resources) = &self.0 {
+                anyhow::ensure!(
+                    !resources.facet,
+                    consensus::CommandFailure::UnsupportedCapability
+                );
                 let contextual = context
                     .raft_storage
                     .as_ref()

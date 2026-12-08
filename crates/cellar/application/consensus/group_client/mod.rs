@@ -123,6 +123,7 @@ mod event_activation;
 mod event_read;
 mod fleet;
 mod hibernation;
+pub(super) mod kv_expiry_observation;
 mod learner;
 mod member_reclamation;
 mod membership;
@@ -427,6 +428,10 @@ impl RaftCells {
         let _ = self.handle.admission.seal();
     }
 
+    pub(crate) fn retire_parked_for_handoff(&self) {
+        self.handle.core.resources.sql.retire_parked_for_handoff();
+    }
+
     /// Request joined closure before returning the waiter. Cancellation cannot
     /// abandon the physical close or turn unknown mutations into failed writes.
     pub fn close(
@@ -508,17 +513,8 @@ impl RaftCellHandle {
             options,
             reservation,
             super::CommandAdmission::Public,
+            None,
         )
-    }
-
-    fn command_direct_admitted(
-        &self,
-        contract: &OperationContract,
-        input: Vec<u8>,
-        options: CommandOptions,
-        admission: super::CommandAdmission,
-    ) -> impl Future<Output = Result<CommandReceipt, Arc<CellCommandError>>> + Send + 'static {
-        self.command_retaining_admitted(contract, input, options, None, admission)
     }
 
     fn command_retaining_admitted(
@@ -528,6 +524,7 @@ impl RaftCellHandle {
         options: CommandOptions,
         reservation: Option<crate::rpc_reservation::Reservation>,
         admission: super::CommandAdmission,
+        arm: Option<crate::raft::execution::binding_seal::PrepareSource>,
     ) -> impl Future<Output = Result<CommandReceipt, Arc<CellCommandError>>> + Send + 'static {
         let id = options.id;
         let accepted = self
@@ -553,6 +550,7 @@ impl RaftCellHandle {
                     },
                     reservation,
                     admission,
+                    arm,
                 )
             });
         let owner = self.owner.clone();

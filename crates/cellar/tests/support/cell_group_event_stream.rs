@@ -109,6 +109,33 @@ pub fn registration() -> Result<()> {
             "admitted {fault}"
         );
     }
+    let mut replacement = definition();
+    replacement.resource.id = "02020202020202020202020202020202".into();
+    let original = definition();
+    let registry = || Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }));
+    let legacy = registry().raft_event_stream(original.clone())?;
+    let compatible = || {
+        registry()
+            .raft_event_stream(original.clone())?
+            .raft_event_stream_successor(&original.resource, replacement.clone())
+    };
+    let mut launch = configuration::deployment(declared);
+    legacy.validate_deployment(&launch)?;
+    let initial = compatible()?;
+    initial.validate_deployment(&launch)?;
+    launch.event_streams = vec![replacement.clone()];
+    let successor = compatible()?;
+    successor.validate_deployment(&launch)?;
+    for name in &launch.options.do_classes {
+        let schema = initial.resolve_raft_class(name)?.schema_digest();
+        ensure!(successor.resolve_raft_class(name)?.schema_digest() == schema);
+        ensure!(legacy.resolve_raft_class(name)?.schema_digest() != schema);
+    }
+    ensure!(legacy.validate_deployment(&launch).is_err());
+    launch.event_streams[0].max_bytes += 1;
+    ensure!(compatible()?.validate_deployment(&launch).is_err());
+    launch.event_streams = vec![original, replacement];
+    ensure!(successor.validate_deployment(&launch).is_err());
     Ok(())
 }
 
@@ -285,7 +312,8 @@ impl Cell for Caller {
                             match delivery.code {
                                 events::ErrorCode::LeaseExpired
                                 | events::ErrorCode::StaleReceipt
-                                | events::ErrorCode::SubscriptionReset => {
+                                | events::ErrorCode::SubscriptionReset
+                                | events::ErrorCode::DestinationDeleted => {
                                     json!(delivery.code.as_str())
                                 }
                                 _ => return Err(error),
@@ -331,7 +359,48 @@ impl Cell for Caller {
                     let operation = args["operation"]
                         .as_str()
                         .context("configuration operation")?;
-                    json!(self.0.configure(&context, &definition, operation).await?)
+                    match self.0.configure(&context, &definition, operation).await {
+                        Ok(status) => json!(status),
+                        Err(error)
+                            if error.downcast_ref::<events::DeliveryError>().is_some_and(
+                                |failure| failure.code == events::ErrorCode::DestinationDeleted,
+                            ) =>
+                        {
+                            json!({"error":"DestinationDeleted"})
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                "Retire" | "RetirementStatus" => {
+                    let status = if method == "Retire" {
+                        self.0
+                            .retire(&context, &serde_json::from_value(args)?)
+                            .await
+                    } else {
+                        self.0
+                            .retirement_status(
+                                &context,
+                                args.as_str().context("retirement operation")?,
+                            )
+                            .await
+                    };
+                    match status {
+                        Ok(status) => serde_json::to_value(status)?,
+                        Err(error) => {
+                            let Some(delivery) = error.downcast_ref::<events::DeliveryError>()
+                            else {
+                                return Err(error);
+                            };
+                            match delivery.code {
+                                events::ErrorCode::PendingDelivery
+                                | events::ErrorCode::OperationUnknown
+                                | events::ErrorCode::ConfigConflict => {
+                                    json!({"error":delivery.code.as_str()})
+                                }
+                                _ => return Err(error),
+                            }
+                        }
+                    }
                 }
                 "Configuration" => json!(self.0.configuration_status(&context).await?),
                 "Seal" => {
@@ -378,13 +447,13 @@ fn application() -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptio
 fn application_with_selector(
     named: bool,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_for_selector(named, None, None)
+    application_for_selector(named, None, None, None)
 }
 
 fn application_with_ack_cut(
     cut: Option<Arc<ack_recovery::AckCut>>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    let (app, options) = application_for_selector(false, cut, None)?;
+    let (app, options) = application_for_selector(false, cut, None, None)?;
     // Configuration validation installs the compiled stream/catalog classes,
     // exactly as in the ordinary application fixture, before resolving them.
     app.validate_configuration(&options)?;
@@ -395,6 +464,7 @@ fn application_for_selector(
     named: bool,
     cut: Option<Arc<ack_recovery::AckCut>>,
     retained_definition: Option<events::Definition>,
+    successor: Option<events::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let mut class =
         RaftClass::new("Counter", 1, [171; 32])?.initializer([172; 32], |_, _| Ok(()))?;
@@ -425,65 +495,71 @@ fn application_for_selector(
     if retained_definition.is_some() {
         class = class
             .json_cell_rpc("RetentionPage", [231; 32])?
-            .json_cell_rpc("RetentionConfigure", [232; 32])?;
+            .json_cell_rpc("RetentionConfigure", [232; 32])?
+            .json_cell_rpc("Retire", [236; 32])?
+            .json_cell_rpc("RetirementStatus", [237; 32])?;
     }
     if cut.is_some() {
         class = class
             .json_cell_rpc("HoldAck", [229; 32])?
             .json_cell_rpc("RecoveryReady", [230; 32])?;
     }
-    let app = Arc::new(
-        Registry::new(|context, invocation| {
-            Box::pin(async move {
-                let Invocation::Fetch(request) = invocation else {
-                    anyhow::bail!("HTTP required")
-                };
-                ensure!(context.identity().is_none());
-                let result: Result<serde_json::Value> = async {
-                    let stream = context.stream::<Order>("ORDERS")?;
-                    match request.url.rsplit('/').next().context("HTTP operation")? {
-                        "Read" => Ok(json!(stream
-                            .read(&context, None, events::ReadOptions::default())
-                            .await?
-                            .records
-                            .iter()
-                            .map(|record| &record.event)
-                            .collect::<Vec<_>>())),
-                        "Empty" => Ok(json!(stream
-                            .subscription("fulfillment")?
-                            .next(
-                                &context,
-                                BatchOptions {
-                                    wait_ms: 200,
-                                    ..Default::default()
-                                },
-                            )
-                            .await?
-                            .is_none())),
-                        _ => anyhow::bail!("unknown HTTP stream operation"),
-                    }
+    let primary = retained_definition.unwrap_or_else(definition);
+    let registry = Registry::new(|context, invocation| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = invocation else {
+                anyhow::bail!("HTTP required")
+            };
+            ensure!(context.identity().is_none());
+            let result: Result<serde_json::Value> = async {
+                let stream = context.stream::<Order>("ORDERS")?;
+                match request.url.rsplit('/').next().context("HTTP operation")? {
+                    "Read" => Ok(json!(stream
+                        .read(&context, None, events::ReadOptions::default())
+                        .await?
+                        .records
+                        .iter()
+                        .map(|record| &record.event)
+                        .collect::<Vec<_>>())),
+                    "Empty" => Ok(json!(stream
+                        .subscription("fulfillment")?
+                        .next(
+                            &context,
+                            BatchOptions {
+                                wait_ms: 200,
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .is_none())),
+                    _ => anyhow::bail!("unknown HTTP stream operation"),
                 }
-                .await;
-                let (status, body) = match result {
-                    Ok(value) => (200, value.to_string().into_bytes()),
-                    Err(error) => (503, format!("{error:#}").into_bytes()),
-                };
-                Ok(Output::Http(cellar::engine_api::HttpResponse {
-                    status,
-                    headers: vec![],
-                    body,
-                    stream: None,
-                    websocket: None,
-                    write_position: None,
-                    observed_position: None,
-                }))
-            })
+            }
+            .await;
+            let (status, body) = match result {
+                Ok(value) => (200, value.to_string().into_bytes()),
+                Err(error) => (503, format!("{error:#}").into_bytes()),
+            };
+            Ok(Output::Http(cellar::engine_api::HttpResponse {
+                status,
+                headers: vec![],
+                body,
+                stream: None,
+                websocket: None,
+                write_position: None,
+                observed_position: None,
+            }))
         })
-        .raft_event_stream(retained_definition.unwrap_or_else(definition))?
-        .raft_cell(class, move |context, _| {
-            Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
-        })?,
-    );
+    })
+    .raft_event_stream(primary.clone())?;
+    let registry = if let Some(successor) = successor {
+        registry.raft_event_stream_successor(&primary.resource, successor)?
+    } else {
+        registry
+    };
+    let app = Arc::new(registry.raft_cell(class, move |context, _| {
+        Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
+    })?);
     let mut options = configuration::options(SCRIPT);
     options.do_classes = vec!["Counter".into()];
     options.stream_bindings = vec![binding().into()];
@@ -505,6 +581,27 @@ async fn call(
         .0)
 }
 
+async fn seal_source(
+    cluster: &ManagedCluster,
+    history: &CellHistory,
+    sequence: &mut std::collections::BTreeMap<String, u64>,
+    operation: &str,
+) -> Result<()> {
+    call(cluster, history, sequence, "Seal", json!(operation)).await?;
+    cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let observed = call(cluster, history, sequence, "Inspect", json!(null)).await?;
+            let state: serde_json::Value = serde_json::from_slice(&observed.result)?;
+            if state["lanes"][0]["seal_state"] == "accepted" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("terminal seal delivery deadline")?
+}
+
 async fn call_options(
     cluster: &ManagedCluster,
     history: &CellHistory,
@@ -514,7 +611,13 @@ async fn call_options(
 ) -> Result<(CommandReceipt, CommandOptions)> {
     let readonly = matches!(
         method,
-        "Configuration" | "Read" | "RetentionPage" | "Inspect" | "Effects" | "Status"
+        "Configuration"
+            | "Read"
+            | "RetentionPage"
+            | "Inspect"
+            | "Effects"
+            | "Status"
+            | "RetirementStatus"
     );
     let consumer = method == "Consume"
         && input["ack"].as_bool() == Some(false)
@@ -790,10 +893,19 @@ async fn replay_after_pruning(
 }
 
 pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
+    qualify_profiles(real_rustfs, external, false).await
+}
+
+pub async fn trace_cold_s3_activation() -> Result<()> {
+    qualify_profiles(true, false, true).await
+}
+
+async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::sql_publish=trace,cellar::raft::cell_reconciliation=trace,cellar::raft::group_archive=debug")
         .try_init();
-    for rooted in [false, true] {
+    let image_profiles: &[bool] = if cold_only { &[false] } else { &[false, true] };
+    for &rooted in image_profiles {
         eprintln!("EventStream RustFS={real_rustfs} extents={rooted} Axum={external}: START");
         let store = Arc::new(if real_rustfs {
             catalog_fault::Store::around(rustfs::store(
@@ -830,8 +942,12 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
         fixture.configuration = Some(options);
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();
+        // The producer, broker and catalog share a 16-MiB namespace bank.
+        // Reserve space for binding recovery alongside their directory caches.
+        fixture.directory_cache_bytes = Some(3 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 16 * 1024;
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.effects = Some(RaftEffectOptions {
             callback_timeout_ms: 5000,
             ..Default::default()
@@ -850,13 +966,17 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
             .run(async {
                 named_service::activate_at(&cluster, "stream-archive", 0).await?;
                 named_service::activate_at(&cluster, "catalog-archive", 1).await?;
-                for (index, node) in cluster.nodes.iter().enumerate() {
+                let node_count = if cold_only { 1 } else { cluster.nodes.len() };
+                for (index, node) in cluster.nodes.iter().take(node_count).enumerate() {
                     let before = cluster.hosts.iter().map(|host| host.performance()).collect::<Vec<_>>();
                     eprintln!("EventStream activation node={index}: START at_ms={}", cellar::asyncrt::mono_ms());
                     let activated = node.activate_event_resources().await;
                     eprintln!("EventStream activation node={index}: ok={} at_ms={}", activated.is_ok(), cellar::asyncrt::mono_ms());
                     report_progress(&cluster, &before, "activation");
                     activated.with_context(|| format!("initial explicit event activation node={index}"))?;
+                }
+                if cold_only {
+                    return Ok(());
                 }
                 let source = CellHistory {
                     cluster: cluster.history.cluster,
@@ -954,11 +1074,11 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                     "unproved destination settled the source"
                 );
                 // Retain the original source obligation across a complete node restart.
-                named_service::restart_after_close(&mut cluster, || {
+                Box::pin(named_service::restart_after_close(&mut cluster, || {
                     store
                         .deny_group_archive_writes
                         .store(false, Ordering::Release)
-                })
+                }))
                 .await?;
                 for (index, node) in cluster.nodes.iter().enumerate() {
                     node.activate_event_resources().await.with_context(|| format!("outbox recovery event activation node={index}"))?;
@@ -1086,7 +1206,7 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                     "retry did not issue a new lease over deduplicated effects"
                 );
                 let mut first = redelivered;
-                named_service::restart(&mut cluster).await?;
+                Box::pin(named_service::restart(&mut cluster)).await?;
                 for (index, node) in cluster.nodes.iter().enumerate() {
                     node.activate_event_resources().await.with_context(|| format!("inbox recovery event activation node={index}"))?;
                 }
@@ -1209,27 +1329,13 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                 })
                 .await
                 .context("outbox settlement deadline")??;
-                call(
+                seal_source(
                     &cluster,
                     &source,
                     &mut sequence,
-                    "Seal",
-                    json!("03030303030303030303030303030303"),
+                    "03030303030303030303030303030303",
                 )
                 .await?;
-                cellar::asyncrt::timeout(Duration::from_secs(20), async {
-                    loop {
-                        let observed =
-                            call(&cluster, &source, &mut sequence, "Inspect", json!(null)).await?;
-                        let observed: serde_json::Value = serde_json::from_slice(&observed.result)?;
-                        if observed["lanes"][0]["seal_state"] == "accepted" {
-                            return Ok::<_, anyhow::Error>(());
-                        }
-                        cellar::asyncrt::sleep(Duration::from_millis(100)).await;
-                    }
-                })
-                .await
-                .context("terminal seal delivery deadline")??;
                 let survivor = cluster.hosts[0].cell(sink)?;
                 for node in cluster.nodes.split_off(1) {
                     node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;

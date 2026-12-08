@@ -1,14 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Managed learner startup belongs to the node's retained provisioning owner.
+//! Learner startup belongs to the node's retained provisioning owner.
 use super::startup::{admission_error, catalog_error};
 use super::*;
 use crate::raft::{
     catalog::CatalogError,
+    cell_groups::checkpoint::UnmanagedRepairSeed,
     completion::RuntimeError,
     fleet_catalog::{FleetGroupAuthorization, FleetPermitAuthorization},
     member_state::{FleetMembershipStatus, FleetPermitPhase},
 };
+use cellar_logic::consensus::LogIndex;
 
 impl RaftCells {
     /// Install and attach one catalog-selected physical learner. Success is a
@@ -187,6 +189,91 @@ impl RaftCells {
                 })
                 .await
             {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = CellGroupControllerError::Transport(error);
+                    Err(if submitted {
+                        Unconfirmed(error)
+                    } else {
+                        Refused(error)
+                    })
+                }
+            }
+        }
+    }
+
+    /// Pull a peer seed for the exact committed unmanaged repair and attach the
+    /// nonvoting learner on its original standby. `started_at` is the membership
+    /// revision that admitted this plan. A fresh source quorum authorizes the
+    /// seed, and local durability authorizes the attachment. Use the group's
+    /// replication status and applied reads to establish subsequent catch-up.
+    pub fn activate_unmanaged_learner_group(
+        &self,
+        preflight: UnmanagedReplacementPreflight,
+        started_at: LogIndex,
+        activation: LearnerActivation,
+    ) -> impl Future<Output = Result<(), CellGroupStartupError>> + Send + 'static {
+        let UnmanagedReplacementPreflight {
+            route,
+            plan,
+            standby,
+            standby_engine,
+            ..
+        } = preflight;
+        let seed = UnmanagedRepairSeed {
+            plan,
+            started_at,
+            standby,
+            engine: standby_engine,
+        };
+        let admitted = (|| {
+            let (deadline, memory) = self
+                .metadata_admission(activation.timeout, 4 * 1024 * 1024)
+                .map_err(admission_error)?;
+            let core = &self.handle.core;
+            if core.managed.is_some() || core.node != seed.standby || core.engine != seed.engine {
+                return Err(CellGroupControllerError::Invalid("unmanaged learner owner"));
+            }
+            let directory = core
+                .host
+                .directory(route.history)
+                .map_err(|error| match error {
+                    CellDispatchError::Runtime(error) => error.into(),
+                    _ => CellGroupControllerError::Invalid("learner namespace capability"),
+                })?;
+            Ok((deadline, memory, directory))
+        })();
+        let owner = self.internal_observer();
+        async move {
+            use CellGroupStartupError::{Refused, Unconfirmed};
+            let (deadline, _memory, directory) = admitted.map_err(Refused)?;
+            let core = &owner.handle.core;
+            let mut submitted = false;
+            let work = async {
+                directory
+                    .require_unmanaged_selected_route(&route)
+                    .await
+                    .map_err(catalog_error)
+                    .map_err(Refused)?;
+                let call = core
+                    .controller
+                    .provision_unmanaged_learner(directory, route, seed, activation, deadline)
+                    .map_err(Refused)?;
+                submitted = true;
+                call.response().await.map_err(|e| Unconfirmed((*e).clone()))
+            };
+            let result = core
+                .transport
+                .seed_control_until(deadline, async {
+                    owner
+                        .handle
+                        .domain
+                        .run(work)
+                        .await
+                        .map_err(|_| crate::raft::transport::TransportError::Closed)
+                })
+                .await;
+            match result {
                 Ok(result) => result,
                 Err(error) => {
                     let error = CellGroupControllerError::Transport(error);

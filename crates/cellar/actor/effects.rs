@@ -135,9 +135,14 @@ impl StepOutput {
                 let mut stamped_log_state = None;
                 let mut attempt_bound_ms = None;
                 let mut wait_elapsed_ms = None;
+                let authority_checked_ms = now_ms();
                 let result = match authority_expires_ms {
+                    // A zero-duration timeout still polls its request once.
+                    Some(expires_ms) if expires_ms <= authority_checked_ms => {
+                        Err(Failure::Definite)
+                    }
                     Some(expires_ms) => {
-                        let remaining = expires_ms.saturating_sub(now_ms());
+                        let remaining = expires_ms - authority_checked_ms;
                         // A fixed minimum can exceed the remaining authority
                         // after a failed attempt and its retry delay. Reserve
                         // half even near expiry so a committed-but-lost reply
@@ -164,7 +169,9 @@ impl StepOutput {
                     }
                 };
                 let completed_ms = now_ms();
-                let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(attempt_started_mono_ms);
+                let completed_mono_ms = crate::asyncrt::mono_ms();
+                let observed_wall_ms = completed_ms.max(authority_checked_ms);
+                let elapsed_ms = completed_mono_ms.saturating_sub(attempt_started_mono_ms);
                 // This is observed wait delivery, not a claim that storage
                 // consumed the time. Local-store phase evidence separates
                 // native completion from a caller which was not polled.
@@ -192,6 +199,8 @@ impl StepOutput {
                         %node,
                         attempt,
                         outcome,
+                        observed_wall_ms,
+                        completed_mono_ms,
                         elapsed_ms,
                         attempt_bound_ms,
                         wait_elapsed_ms,
@@ -206,6 +215,8 @@ impl StepOutput {
                         %node,
                         attempt,
                         outcome,
+                        observed_wall_ms,
+                        completed_mono_ms,
                         elapsed_ms,
                         attempt_bound_ms,
                         wait_elapsed_ms,
@@ -217,7 +228,8 @@ impl StepOutput {
                 }
                 CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                     op,
-                    now_mono_ms: crate::asyncrt::mono_ms(),
+                    now_ms: observed_wall_ms,
+                    now_mono_ms: completed_mono_ms,
                     result,
                     stamped_log_state,
                 })

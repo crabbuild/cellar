@@ -804,6 +804,7 @@ async fn run(scenario: Scenario) -> Result<()> {
                 root.display()
             );
             let policy = DockerOptions {
+                custody: None,
                 directory: root.join("backend"),
                 socket: socket.clone(),
                 image: image.clone(),

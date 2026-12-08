@@ -283,3 +283,88 @@ fn omitted_nullable_repair_fields_are_not_a_current_record() {
     value.as_object_mut().unwrap().remove("repair");
     assert!(serde_json::from_value::<Intent>(value).is_err());
 }
+
+#[test]
+fn static_physical_repair_replays_exact_phases_and_rejects_competitors() {
+    use cellar_logic::{
+        cell_group::GroupHistory,
+        consensus::{ClusterId, GroupId, IncarnationId, NamespaceId},
+    };
+
+    let history = GroupHistory {
+        cluster: ClusterId::new([1; 16]).unwrap(),
+        namespace: NamespaceId::new([2; 16]).unwrap(),
+        group: GroupId::new([3; 16]).unwrap(),
+        incarnation: IncarnationId::new([4; 16]).unwrap(),
+    };
+    let before = configuration();
+    let initial = GroupMembership::initial(&before);
+    let original = plan(&initial, 4, 4);
+    let mut admit = ConfChangeV2::default();
+    initial
+        .bind_repair_start(&mut admit, &before, &original)
+        .unwrap();
+    let mut competing = ConfChangeV2::default();
+    initial
+        .bind_repair_start(&mut competing, &before, &plan(&initial, 5, 5))
+        .unwrap();
+    assert!(initial.admit_group(&admit, &before, &history).unwrap());
+    assert!(initial.admit_group(&competing, &before, &history).unwrap());
+
+    let (state, learners, _) = start();
+    assert!(state.admit_group(&competing, &learners, &history).is_err());
+    let mut next = ConfChangeV2::default();
+    state
+        .bind_repair_step(
+            &mut next,
+            &learners,
+            original.id,
+            RepairStep::PromoteAndRemove,
+        )
+        .unwrap();
+    assert!(state.admit_group(&next, &learners, &history).unwrap());
+    let after = ConfState {
+        voters: vec![1, 2, 4],
+        ..Default::default()
+    };
+    let mut joint = after.clone();
+    joint.voters_outgoing = before.voters.clone();
+    let promoted = state
+        .applied(&next, &learners, &joint, LogIndex::new(3))
+        .unwrap();
+    assert_eq!(
+        promoted.repair_status().unwrap().unwrap().phase,
+        RepairPhase::Joint
+    );
+    assert!(promoted.admit_group(&next, &joint, &history).is_err());
+    promoted
+        .bind_repair_step(&mut next, &joint, original.id, RepairStep::FinishJoint)
+        .unwrap();
+    assert!(promoted.admit_group(&next, &joint, &history).unwrap());
+    let completed = promoted
+        .applied(&next, &joint, &after, LogIndex::new(4))
+        .unwrap();
+    assert!(completed.admit_group(&next, &after, &history).is_err());
+    let completed = completed.repair_status().unwrap().unwrap();
+    assert_eq!(
+        (&completed.plan, completed.phase),
+        (&original, RepairPhase::Complete)
+    );
+    assert_eq!(
+        (completed.started_at.get(), completed.changed_at.get()),
+        (2, 4)
+    );
+
+    state
+        .bind_repair_step(&mut next, &learners, original.id, RepairStep::AbortLearner)
+        .unwrap();
+    assert!(state.admit_group(&next, &learners, &history).unwrap());
+    let aborted = state
+        .applied(&next, &learners, &before, LogIndex::new(3))
+        .unwrap();
+    let proof = aborted.repair_status().unwrap().unwrap();
+    assert_eq!((proof.plan, proof.phase), (original, RepairPhase::Aborted));
+    assert_eq!((proof.started_at.get(), proof.changed_at.get()), (2, 3));
+    assert_eq!(aborted.high_water(), 4);
+    assert!(aborted.admit_group(&next, &before, &history).is_err());
+}

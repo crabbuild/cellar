@@ -4,7 +4,7 @@
 
 use crate::engine_api::{HttpResponse, QueueBatch, QueueDispatchResult, RequestBody, RpcData};
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -298,6 +298,7 @@ pub struct Registry {
     filesystems: HashMap<String, filesystem::Policy>,
     raft_classes: HashMap<String, Arc<consensus::RaftClass>>,
     raft_streams: Vec<event_stream::Definition>,
+    raft_stream_successors: BTreeMap<String, event_stream::Successor>,
     raft_primitives: bool,
     raft_admission: Mutex<()>,
     raft_configuration: std::sync::OnceLock<RaftConfiguration>,
@@ -323,6 +324,7 @@ impl Registry {
             filesystems: HashMap::new(),
             raft_classes: HashMap::new(),
             raft_streams: Vec::new(),
+            raft_stream_successors: BTreeMap::new(),
             raft_primitives: false,
             raft_admission: Mutex::new(()),
             raft_configuration: std::sync::OnceLock::new(),
@@ -342,7 +344,8 @@ impl Registry {
             "Raft resources are already admitted"
         );
         anyhow::ensure!(
-            definition.revision == 1 && self.raft_streams.len() < 256,
+            definition.revision == 1
+                && self.raft_streams.len() + self.raft_stream_successors.len() < 256,
             "invalid initial Raft stream definition"
         );
         anyhow::ensure!(
@@ -354,7 +357,10 @@ impl Registry {
                         && current.resource.application == definition.resource.application
                         && (current.resource.id == definition.resource.id
                             || current.resource.name == definition.resource.name)
-                ),
+                )
+                && !self
+                    .raft_stream_successors
+                    .contains_key(&definition.resource.id),
             "duplicate Raft stream resource or name"
         );
         self.raft_streams.push(definition);
@@ -365,11 +371,95 @@ impl Registry {
                 &b.resource.id,
             ))
         });
+        self.check_event_definition_bytes()?;
+        Ok(self)
+    }
+
+    /// Compile a successor into the same Raft namespace contract. Select its
+    /// exact definition in the deployment after retiring the predecessor.
+    /// Declare the chain before admitting any deployment. Omitted declarations
+    /// keep using the initial stream definitions.
+    pub fn raft_event_stream_successor(
+        mut self,
+        predecessor: &event_stream::Resource,
+        definition: event_stream::Definition,
+    ) -> Result<Self> {
+        definition.validate()?;
         anyhow::ensure!(
-            serde_json::to_vec(&self.raft_streams)?.len() <= 64 * 1024,
+            self.raft_configuration.get().is_none(),
+            "Raft resources are already admitted"
+        );
+        anyhow::ensure!(
+            definition.revision == 1
+                && self.raft_streams.len() + self.raft_stream_successors.len() < 256
+                && predecessor.same_name(&definition.resource),
+            "invalid Raft stream successor"
+        );
+        anyhow::ensure!(
+            self.raft_streams
+                .iter()
+                .any(|entry| entry.resource == *predecessor)
+                || self
+                    .raft_stream_successors
+                    .get(&predecessor.id)
+                    .is_some_and(|entry| entry.definition.resource == *predecessor),
+            "Raft stream predecessor is not registered"
+        );
+        anyhow::ensure!(
+            !self
+                .raft_streams
+                .iter()
+                .any(|entry| entry.resource.id == definition.resource.id)
+                && !self
+                    .raft_stream_successors
+                    .contains_key(&definition.resource.id)
+                && !self
+                    .raft_stream_successors
+                    .values()
+                    .any(|entry| entry.predecessor == *predecessor),
+            "duplicate Raft stream successor or predecessor"
+        );
+        self.raft_stream_successors.insert(
+            definition.resource.id.clone(),
+            event_stream::Successor {
+                predecessor: predecessor.clone(),
+                definition,
+            },
+        );
+        self.check_event_definition_bytes()?;
+        Ok(self)
+    }
+
+    fn check_event_definition_bytes(&self) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&self.raft_streams)?.len();
+        if !self.raft_stream_successors.is_empty() {
+            bytes += serde_json::to_vec(&self.raft_stream_successors)?.len();
+        }
+        anyhow::ensure!(
+            bytes <= 64 * 1024,
             "Raft stream definitions exceed capacity"
         );
-        Ok(self)
+        Ok(())
+    }
+
+    fn admits_event_definitions(&self, definitions: &[event_stream::Definition]) -> bool {
+        if definitions.is_empty() {
+            return true;
+        }
+        if self.raft_stream_successors.is_empty() {
+            return definitions == self.raft_streams.as_slice();
+        }
+        definitions.len() == self.raft_streams.len()
+            && self.raft_streams.iter().all(|initial| {
+                definitions.iter().any(|selected| {
+                    selected.resource.same_name(&initial.resource)
+                        && (selected == initial
+                            || self
+                                .raft_stream_successors
+                                .get(&selected.resource.id)
+                                .is_some_and(|entry| &entry.definition == selected))
+                })
+            })
     }
 
     /// Register a named stateless service. Once names are registered, unknown
@@ -666,7 +756,12 @@ impl Registry {
             }
             if !self.raft_streams.is_empty() {
                 for catalog in [false, true] {
-                    let service = consensus::event_service(&config, &self.raft_streams, catalog)?;
+                    let service = consensus::event_service(
+                        &config,
+                        &self.raft_streams,
+                        &self.raft_stream_successors,
+                        catalog,
+                    )?;
                     classes.insert(service.name().into(), Arc::new(service));
                 }
             }
@@ -732,9 +827,7 @@ impl Application for Registry {
         if self.uses_raft_primitives() {
             anyhow::ensure!(
                 deployment.options.script_name == deployment.script_name
-                    && (deployment.event_streams.is_empty()
-                        || serde_json::to_value(&deployment.event_streams)?
-                            == serde_json::to_value(&self.raft_streams)?)
+                    && self.admits_event_definitions(&deployment.event_streams)
                     && deployment.containers.is_empty()
                     && deployment.fence_image.is_none()
                     && deployment.container_images.is_empty(),

@@ -42,6 +42,13 @@ async fn docker_backend_shutdown_fences_processes_when_journal_fails() -> anyhow
 async fn docker_backend_seals_expired_unsubmitted_deletes_without_replay() -> anyhow::Result<()> {
     docker_backend::receipts::qualify().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, a pinned local scaffold image, root and a volume plugin spec directory"]
+async fn docker_custody_volume_excludes_offline_writers_and_restores_checkpoints(
+) -> anyhow::Result<()> {
+    docker_backend::custody::qualify().await
+}
 #[path = "support/cell_group_managed_fixture.rs"]
 pub mod managed_fixture;
 #[path = "support/cell_group_named_service.rs"]
@@ -100,6 +107,12 @@ async fn docker_container_sessions_refuse_before_physical_execution() -> anyhow:
 mod docker_exec_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, BusyBox and real RustFS"]
+async fn rustfs_named_docker_exec_and_ports_use_fenced_sessions() -> anyhow::Result<()> {
+    docker_exec_sessions::qualify_named().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated Linux Docker and a pinned local scaffold image with /bin/sh"]
 async fn docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::Result<()> {
     docker_exec_sessions::qualify(false).await
@@ -121,6 +134,18 @@ async fn rustfs_docker_exec_sessions_fence_custody_and_reconcile_openings() -> a
 #[ignore = "requires isolated Linux Docker, a pinned local scaffold image and real RustFS"]
 async fn rustfs_docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
     docker_exec_sessions::ports::qualify(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, a pinned local scaffold image and real RustFS"]
+async fn rustfs_docker_leased_port_event_waits_for_archive_proof() -> anyhow::Result<()> {
+    docker_exec_sessions::ports::qualify_archive().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Docker, a pinned local scaffold image with busybox nc, and real RustFS"]
+async fn rustfs_docker_public_ports_use_a_separate_controller() -> anyhow::Result<()> {
+    docker_exec_sessions::ports::qualify_remote().await
 }
 
 #[path = "support/cell_group_sandbox_execution.rs"]

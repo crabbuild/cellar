@@ -116,17 +116,21 @@ activation; a broker image alone grants no binding readiness. The broker
 initializer has a distinct contract digest for this hard cutover. Format markers
 stay at 1; no old-template reader or data migration is provided.
 
-For a declaration needing configuration, activation prepares only a broker
-birth concurrently with catalog reconciliation. Node and embedded SDK hosts
-share this helper; Fleet preparation is a no-op. There are at most two concurrent
-operations per declaration, with declarations still sequential. The helper uses
+For a declaration needing configuration, shared activation first waits for
+the catalog to prove the exact pending intent. A refused name claim can stop
+before broker enrollment. After admission, Node and embedded SDK hosts can
+prepare the broker while waiting for current catalog reconciliation. Fleet
+preparation is a no-op. There are at most two concurrent operations per
+declaration, with declarations still sequential. The helper uses
 existing authorization, metadata admission, name lookup and ordinary enrollment
 under the original absolute deadline. New enrollment verifies the exact cell,
 creation token, schema and required durability proof. An uncertain enrollment
 keeps its identity and joins only a fresh name observation; it never invents a
 new candidate or retries creation under a new token. An existing locator skips
-preparation only. Preparation neither updates existing broker configuration nor
-grants readiness. Failed/cancelled activation may leave a non-serving birth;
+preparation only. A historical active receipt goes to current catalog and
+broker reads. Preparation leaves existing broker configuration unchanged and
+readiness still needs both proofs. Failed or cancelled activation after
+catalog admission may leave a non-serving birth;
 combined cleanup and recovery qualification remains open. The serial-baseline
 regression and 101 owning tests pass at `f0647e010`; public qualification remains
 FAILED3/10, so this is no claim of deadline improvement or complete family support.
@@ -166,6 +170,11 @@ election may still persist its Raft term barrier before the read. Source writes 
 proved before a bound read, and an S3 target still requires independently verified
 archive coverage of the selected version. Cursor expiry and byte/count limits
 match ordinary Fleet reads; lease acquisition and checkpoint advancement remain commands.
+Reads and lease acquisition account for each record's padded Base64 payload
+and reply framing before loading its bytes. A page that reaches the wire
+limit resumes at the first omitted offset. A missing offset in the selected
+retained interval returns a typed cursor refusal. An already issued lease
+requires its complete batch on replay.
 
 A repeated acknowledgment on the same shared-group subscription handle may
 join its completed outcome through a private immutable read. One bounded local
@@ -294,6 +303,19 @@ configuration or accept a historical receipt as current readiness. The live
 reservation is an optimization. SQLite obligations, original operation identities,
 current execution fences and independent destination proof remain authoritative
 after cancellation, ownership loss or restart.
+
+Configuration and retirement ingress usually arrive as a consumer's binding
+child. When the consumer's group and the catalog are led from one node, the
+consumer's command and that child can hold every ordinary slot there; the
+qualification fixtures configure `max_commands` as two. The catalog's broker
+command would then wait for capacity held by its own call chain until the
+consumer's deadline. Ingress therefore makes one admission attempt: a full
+source-node ordinary lane returns a known refusal, the catalog records it on
+the pending operation and answers with the pending state. Maintenance,
+admitted in the independent callback lane, keeps waiting for ordinary
+admission within its own deadline and completes the same operation. A
+receiver's lane refusal was already definite. No deadline, operation identity
+or capacity bound changes.
 
 Catalog enrollment installs its schema, trusted desired definition, operation
 receipt and reconciliation work in the same creation transaction. Failed creation
@@ -427,7 +449,9 @@ at the exact new floor, and the earlier continuation must still return the
 second record byte for byte. For the second acknowledgement, the broker must
 prove the original lease receipt at S3 while the parent response is withheld.
 After retained restart, the original parent must settle as `Interrupted`
-without replaying the callback. The same run checks the pruned frontier, both
+without replaying the callback. Recovery can settle the Ack obligation before
+the voters finish their joined close, so the fixture also counts the closed
+processes' final settlements. The same run checks the pruned frontier, both
 inbox effects, and the superseded and latest Ack receipts. Physical voter
 kills, broker reply loss and in-flight readers across image reclamation
 still need dedicated runs.

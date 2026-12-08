@@ -386,6 +386,14 @@ mod tests {
             fetch_schema,
             "accepting sessions is part of the namespace contract"
         );
+        let websocket_schema = sessions.schema_digest();
+        let sse = RaftClass::new("SocketCell", 1, [1; 32])?
+            .cell_fetch([2; 32])?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .cell_sse()?;
+        assert_ne!(sse.schema_digest(), websocket_schema);
+        assert!(sse.cell_sse().is_err(), "duplicate SSE declaration");
         assert!(sessions.cell_websockets().is_err(), "duplicate declaration");
         Ok(())
     }

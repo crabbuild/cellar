@@ -3,6 +3,7 @@
 //! Restricted SQLite turns for the private Raft command image.
 
 use anyhow::{ensure, Context as _, Result};
+use cellar_logic::consensus::{CommandFailure, CommandId};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{ffi, Connection, OpenFlags, Params, Row};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -19,6 +20,8 @@ use std::task::{Context as TaskContext, Poll};
 
 #[path = "command_capacity.rs"]
 mod capacity;
+#[path = "command_facets.rs"]
+pub(crate) mod facets;
 
 /// Host-captured inputs for one command. Followers apply bytes, never rerun it.
 #[derive(Clone, Copy, Debug)]
@@ -32,9 +35,25 @@ pub struct CommandInputs {
 pub struct CommandTransaction<'a> {
     frame: &'a CommandFrame,
     inputs: CommandInputs,
+    binding_receipt_pin: Cell<Option<CommandId>>,
 }
 
 impl CommandTransaction<'_> {
+    /// The callback has staged a recovery reference. Its ordinary command
+    /// receipt will take custody of the pin when that receipt is inserted.
+    pub(crate) fn pin_binding_receipt(&self, id: CommandId) -> Result<()> {
+        ensure!(
+            self.binding_receipt_pin.get().is_none(),
+            CommandFailure::CorruptState
+        );
+        self.binding_receipt_pin.set(Some(id));
+        Ok(())
+    }
+
+    pub(crate) fn binding_receipt_pin(&self) -> Option<CommandId> {
+        self.binding_receipt_pin.get()
+    }
+
     pub(crate) fn begin_native_alarm(&self, generation: [u8; 16]) -> Result<()> {
         ensure!(
             self.frame.native_alarm.get().is_none(),
@@ -42,6 +61,26 @@ impl CommandTransaction<'_> {
         );
         self.frame.native_alarm.set(Some(generation));
         Ok(())
+    }
+
+    pub(crate) fn begin_facet_alarm(&self, facet: u64, alarm: [u8; 16]) -> Result<()> {
+        ensure!(
+            self.frame
+                .facet_alarm
+                .replace(Some((facet, alarm)))
+                .is_none(),
+            CommandFailure::CorruptState
+        );
+        Ok(())
+    }
+
+    pub(crate) fn rpc_minimum(&self) -> Result<cellar_logic::consensus::Durability> {
+        Ok(self
+            .frame
+            .dispatch
+            .get()
+            .ok_or(CommandFailure::UnsupportedCapability)?
+            .minimum)
     }
 
     pub(crate) fn framework(&self) -> Result<Ref<'_, Connection>> {
@@ -87,6 +126,22 @@ impl CommandTransaction<'_> {
         super::as_user_sql(|| connection.query_row(sql, params, read)).map_err(Into::into)
     }
 
+    /// Create or edit a facet's separate SQLite database. A successful edit
+    /// joins this command's parent image and has the same durability as its
+    /// receipt. A nested path requires its parent facet to exist first.
+    pub fn with_facet_database<T>(
+        &self,
+        path: &[&str],
+        callback: impl FnOnce(&super::FacetDatabase) -> Result<T>,
+    ) -> Result<T> {
+        super::raft_facets::edit(&*self.framework()?, path, callback)
+    }
+
+    /// Delete this facet and its descendants in the parent transaction.
+    pub fn delete_facet_subtree(&self, path: &[&str]) -> Result<usize> {
+        super::raft_facets::delete(&*self.framework()?, path)
+    }
+
     /// Open an ordinary Storage view within this private transaction. Its
     /// synchronous operations share the command's commit and durability.
     pub fn storage(&self) -> Result<Storage> {
@@ -103,6 +158,7 @@ impl CommandTransaction<'_> {
         Ok(Storage::raft_command(RaftStorageAuthority {
             resources: resources.clone(),
             invocation: Some(self.frame.invocation.clone()),
+            facet: false,
         }))
     }
 }
@@ -130,6 +186,13 @@ struct CommandFrame {
     // Invocation-local, so cached constructor Storage follows the current
     // callback without hiding another command's or immutable reader's alarm.
     native_alarm: Cell<Option<[u8; 16]>>,
+    facet_alarm: Cell<Option<(u64, [u8; 16])>>,
+    children: RefCell<Vec<Rc<facets::Child>>>,
+    facet_savepoints: Cell<usize>,
+    continuation_base: Cell<(u64, i64)>,
+    facet_checkpoint: RefCell<Option<super::raft_facets::Checkpoint>>,
+    facet_suspended: RefCell<Option<super::raft_facets::Checkpoint>>,
+    facet_leases: RefCell<Vec<crate::application::rpc::LeaseRevocation>>,
 }
 
 struct S3ReadBase {
@@ -260,6 +323,7 @@ impl ActiveCommand {
             let result = callback(&CommandTransaction {
                 frame: &self.frame,
                 inputs: self.inputs,
+                binding_receipt_pin: Cell::new(None),
             })?;
             drop(self.frame.connection()?);
             Ok(result)
@@ -449,7 +513,8 @@ impl ActiveCommand {
                     .is_some_and(|waiting| waiting.load(std::sync::atomic::Ordering::Acquire))
             })
             .count();
-        if work.active != external
+        if facets::has_live_children(&self.frame)
+            || work.active != external
             || work.checkpoint.is_some()
             || self
                 .frame
@@ -492,6 +557,22 @@ impl ActiveCommand {
         &self,
     ) -> Option<tokio::sync::oneshot::Sender<Result<(), String>>> {
         self.frame.work.borrow_mut().checkpoint.take()
+    }
+
+    pub(crate) fn prepare_checkpoint(&self) -> Result<()> {
+        let Some(checkpoint) = self.frame.facet_checkpoint.borrow_mut().take() else {
+            return Ok(());
+        };
+        // The next writes are the framework's unfinished invocation receipt.
+        // Publish it with the child image under the original invocation ID.
+        self.frame.cursors.publishable()?;
+        facets::suspend_for_checkpoint(&self.frame, &checkpoint)?;
+        *self.frame.facet_suspended.borrow_mut() = Some(checkpoint);
+        Ok(())
+    }
+
+    pub(crate) fn has_facet_checkpoint(&self) -> bool {
+        self.frame.facet_checkpoint.borrow().is_some()
     }
 
     pub(crate) fn cancel_work(&self) -> Result<()> {
@@ -594,6 +675,7 @@ pub(crate) fn filesystem_lifetime() -> Option<std::sync::Weak<()>> {
 /// Capture only a real ordinary RPC frame. Synchronous commands and immutable
 /// queries cannot acquire an asynchronous dispatch permit.
 pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
+    ensure!(!facets::polling(), CommandFailure::UnsupportedCapability);
     ensure!(
         !super::immutable::active(),
         crate::application::consensus::CommandFailure::UnsupportedCapability
@@ -603,6 +685,10 @@ pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
         let Some(frame) = current.as_ref() else {
             return Ok(None);
         };
+        ensure!(
+            frame.facet_savepoints.get() == 0,
+            CommandFailure::UnsupportedCapability
+        );
         let context = frame
             .dispatch
             .get()
@@ -621,6 +707,7 @@ pub(crate) fn capture_dispatch() -> Result<Option<RaftDispatch>> {
             RaftStorageAuthority {
                 resources,
                 invocation: Some(frame.invocation.clone()),
+                facet: false,
             },
             context,
         )))
@@ -662,6 +749,9 @@ pub(super) fn with_mut<T>(write: impl FnOnce(&mut Connection) -> T) -> Option<T>
 }
 
 pub(crate) fn require_storage(authority: &RaftStorageAuthority, healthy: bool) -> Result<()> {
+    if authority.facet {
+        return facets::require(authority, healthy);
+    }
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
         let frame = current
@@ -747,6 +837,7 @@ pub(crate) fn bind_storage(authority: &RaftStorageAuthority) -> Result<RaftStora
         Ok(RaftStorageAuthority {
             resources: authority.resources.clone(),
             invocation: Some(frame.invocation.clone()),
+            facet: authority.facet,
         })
     })
 }
@@ -789,6 +880,7 @@ pub(crate) fn schedule_unreferenced(
     resources: &RaftStorageAuthority,
     task: HandlerFuture<()>,
 ) -> Result<()> {
+    ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
     require_storage(resources, true)?;
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
@@ -839,6 +931,7 @@ fn schedule(
     parked_io: Arc<std::sync::atomic::AtomicBool>,
     query_only: bool,
 ) -> Result<()> {
+    ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
     require_storage(resources, true)?;
     CURRENT_COMMAND.with(|current| {
         let current = current.borrow();
@@ -873,6 +966,7 @@ fn schedule(
 /// proves this exact intermediate mutation. No application future commits SQL.
 pub(crate) fn commit_work(resources: &RaftStorageAuthority) -> HandlerFuture<()> {
     let queued = (|| -> Result<_> {
+        ensure!(!resources.facet, CommandFailure::UnsupportedCapability);
         require_storage(resources, true)?;
         CURRENT_COMMAND.with(|current| {
             let current = current.borrow();
@@ -881,6 +975,10 @@ pub(crate) fn commit_work(resources: &RaftStorageAuthority) -> HandlerFuture<()>
                 .context("storage is outside its Raft command")?;
             // A new root must prove its complete state. Do not retain a prior
             // idle verification while its replacement needs the same bank.
+            ensure!(
+                !facets::has_live_children(frame),
+                CommandFailure::UnsupportedCapability
+            );
             frame.s3_read_base.borrow_mut().take();
             let mut work = frame.work.borrow_mut();
             ensure!(
@@ -1057,30 +1155,7 @@ impl CommandDatabase {
             "command image limit is smaller than one page"
         );
         connection.pragma_update(None, "max_page_count", max_image_bytes / page_size)?;
-        if let Some(limits) = crate::application::limits::current().sql.connection {
-            // SAFETY: this live connection is exclusively owned and no statements
-            // or transaction have been exposed. Limits do not mutate the image.
-            unsafe {
-                for (category, limit) in super::sqlite_limit_categories(limits) {
-                    ffi::sqlite3_limit(connection.handle(), category, limit);
-                }
-            }
-        }
-        // SAFETY: the same exclusive, unused connection receives strict local
-        // policies before any callback. No application can lower them through SQL.
-        unsafe {
-            ffi::sqlite3_limit(connection.handle(), ffi::SQLITE_LIMIT_ATTACHED, 0);
-            ffi::sqlite3_limit(connection.handle(), ffi::SQLITE_LIMIT_WORKER_THREADS, 0);
-            ensure!(
-                ffi::sqlite3_db_config(
-                    connection.handle(),
-                    ffi::SQLITE_DBCONFIG_DEFENSIVE,
-                    1,
-                    std::ptr::null_mut::<i32>()
-                ) == ffi::SQLITE_OK,
-                "cannot enable defensive command SQLite"
-            );
-        }
+        limit_command_connection(&connection, None)?;
         super::filesystem::validate_raft_existing(&connection)?;
         super::outbox::validate_raft_existing(&connection)?;
         super::event_schema::stream_state(&connection)?;
@@ -1139,7 +1214,8 @@ impl CommandDatabase {
             .as_ref()
             .context("private SQLite is unavailable")?;
         super::as_storage_transaction(|| connection.execute_batch("BEGIN IMMEDIATE"))?;
-        let baseline = RefCell::new(command_marker(connection)?);
+        let marker = command_marker(connection)?;
+        let baseline = RefCell::new(marker);
         Ok(ActiveCommand {
             baseline,
             frame: Rc::new(CommandFrame {
@@ -1170,6 +1246,13 @@ impl CommandDatabase {
                 quorum_read_base: Cell::new(None),
                 s3_read_base: RefCell::new(None),
                 native_alarm: Cell::new(None),
+                facet_alarm: Cell::new(None),
+                children: RefCell::new(Vec::new()),
+                facet_savepoints: Cell::new(0),
+                continuation_base: Cell::new(marker),
+                facet_checkpoint: RefCell::new(None),
+                facet_suspended: RefCell::new(None),
+                facet_leases: RefCell::default(),
             }),
             inputs,
         })
@@ -1181,6 +1264,11 @@ impl CommandDatabase {
         ensure!(
             self.connection.is_none(),
             "private SQLite already belongs to capture"
+        );
+        ensure!(
+            !facets::has_live_children(&active.frame)
+                || active.frame.facet_suspended.borrow().is_some(),
+            CommandFailure::UnsupportedCapability
         );
         active.frame.cursors.publishable()?;
         {
@@ -1203,7 +1291,12 @@ impl CommandDatabase {
             .as_ref()
             .context("checkpoint writer missing")?;
         super::as_storage_transaction(|| connection.execute_batch("BEGIN IMMEDIATE"))?;
-        *active.baseline.borrow_mut() = command_marker(connection)?;
+        let marker = command_marker(connection)?;
+        *active.baseline.borrow_mut() = marker;
+        active.frame.continuation_base.set(marker);
+        if let Some(checkpoint) = active.frame.facet_suspended.borrow_mut().take() {
+            facets::resume_after_checkpoint(&active.frame, connection, checkpoint)?;
+        }
         *active.frame.connection.borrow_mut() = self.connection.take();
         Ok(())
     }
@@ -1230,6 +1323,10 @@ impl CommandDatabase {
 
     pub(crate) fn settle<T>(&mut self, active: ActiveCommand, result: Result<T>) -> Result<T> {
         let result = result.and_then(|value| {
+            ensure!(
+                !facets::has_live_children(&active.frame),
+                CommandFailure::UnsupportedCapability
+            );
             active.frame.cursors.publishable()?;
             active.frame.cursors.clear()?;
             let connection = active.frame.connection()?;
@@ -1282,7 +1379,39 @@ impl CommandDatabase {
     }
 }
 
-fn authorize_command(context: AuthContext<'_>) -> Authorization {
+pub(super) fn limit_command_connection(
+    connection: &Connection,
+    max_value_bytes: Option<i32>,
+) -> Result<()> {
+    // SAFETY: these policies are applied to an exclusively owned connection
+    // before exposing it to application code.
+    unsafe {
+        let handle = connection.handle();
+        if let Some(limits) = crate::application::limits::current().sql.connection {
+            for (category, limit) in super::sqlite_limit_categories(limits) {
+                ffi::sqlite3_limit(handle, category, limit);
+            }
+        }
+        if let Some(limit) = max_value_bytes {
+            let current = ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_LENGTH, -1);
+            ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_LENGTH, current.min(limit));
+        }
+        ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_ATTACHED, 0);
+        ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_WORKER_THREADS, 0);
+        ensure!(
+            ffi::sqlite3_db_config(
+                handle,
+                ffi::SQLITE_DBCONFIG_DEFENSIVE,
+                1,
+                std::ptr::null_mut::<i32>()
+            ) == ffi::SQLITE_OK,
+            "cannot enable defensive command SQLite"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn authorize_command(context: AuthContext<'_>) -> Authorization {
     if super::authorize_sql(context) != Authorization::Allow {
         return Authorization::Deny;
     }

@@ -8,6 +8,7 @@
 //! port suite in `ports` reuses this profile, observer and driver.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -31,28 +32,37 @@ use std::{
     time::Duration,
 };
 
+#[path = "cell_group_docker_port_controller.rs"]
+mod port_controller;
 #[path = "cell_group_docker_ports.rs"]
 pub(super) mod ports;
 
 type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type SuiteCell = fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>;
 
 /// One RF3 suite on this profile: its deployment script, its cell and the
 /// exercise that drives it through normal SDK calls.
 struct Suite {
     script: &'static str,
-    cell: fn(Context) -> Result<Arc<dyn Cell>>,
+    cell: Option<SuiteCell>,
     exercise: for<'a> fn(&'a mut ManagedCluster, &'a Profile, Durability) -> Exercised<'a>,
 }
 
+const NAMED: Suite = Suite {
+    script: "named-container-sessions",
+    cell: None,
+    exercise: |cluster, profile, minimum| Box::pin(named_exercise(cluster, profile, minimum)),
+};
+
 const EXEC: Suite = Suite {
     script: "container-exec-sessions",
-    cell: |context| {
+    cell: Some(|context, _| {
         Ok(Arc::new(Root {
             storage: Some(context.storage()?),
             container: Some(context.container()?),
             held: Mutex::new(None),
         }))
-    },
+    }),
     exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
 };
 /// Invocation and so session-custody budget. The Docker profile admits it.
@@ -60,9 +70,12 @@ const CALLBACK_MS: u64 = 8000;
 /// A held process that outlives invocation custody and leader terms.
 const HEARTBEAT: &str = "while :; do printf x >> /workspace/heartbeat; sleep 0.05; done";
 
-/// Provider operations the observer records: exec openings and port
-/// fetches, the receipted calls whose replies a suite may lose.
-const RECORDED: &[&str] = &["container.exec", "container.port.fetch"];
+/// Receipted provider operations whose completed replies a suite may lose.
+const RECORDED: &[&str] = &[
+    "container.exec",
+    "container.port.fetch",
+    "container.port.connect_websocket",
+];
 
 /// One recorded operation the controller submitted, with its original receipt.
 #[derive(Clone)]
@@ -82,6 +95,7 @@ struct Observed {
     socket: PathBuf,
     openings: Mutex<Vec<Opening>>,
     sessions: AtomicUsize,
+    leased_writes: Mutex<Vec<[u8; 16]>>,
     lose: Mutex<Option<&'static str>>,
     revocations: AtomicUsize,
     survivors: Mutex<Vec<String>>,
@@ -117,39 +131,46 @@ impl Observed {
         let Some(id) = &claim.checkpoint().record.resource_id else {
             return Ok(Vec::new());
         };
-        let reply = cellar::docker::Docker::new(self.socket.clone())
-            .call_bounded("GET", &format!("/containers/{id}/top"), None, 1024 * 1024)
-            .await?;
-        if matches!(reply.status.as_u16(), 404 | 409) {
-            return Ok(Vec::new());
-        }
-        ensure!(reply.status.is_success(), "Docker top refused");
-        let top = reply.json()?;
-        let titles = top["Titles"]
-            .as_array()
-            .context("Docker top lacks titles")?;
-        let command = titles
-            .iter()
-            .position(|title| title == "CMD")
-            .context("Docker top lacks CMD")?;
-        let pid = titles
-            .iter()
-            .position(|title| title == "PID")
-            .context("Docker top lacks PID")?;
-        let mut processes: Vec<_> = top["Processes"]
-            .as_array()
-            .context("Docker top lacks processes")?
-            .iter()
-            .filter_map(|process| {
-                let command = process[command].as_str()?;
-                let pid = process[pid].as_str()?;
-                (command.contains(HEARTBEAT) || command.contains("nc -lk -p 8080"))
-                    .then(|| (pid.to_owned(), command.to_owned()))
-            })
-            .collect();
-        processes.sort_unstable();
-        Ok(processes)
+        application_processes(&self.socket, id).await
     }
+}
+
+async fn application_processes(
+    socket: &std::path::Path,
+    id: &str,
+) -> Result<Vec<(String, String)>> {
+    let reply = cellar::docker::Docker::new(socket.to_path_buf())
+        .call_bounded("GET", &format!("/containers/{id}/top"), None, 1024 * 1024)
+        .await?;
+    if matches!(reply.status.as_u16(), 404 | 409) {
+        return Ok(Vec::new());
+    }
+    ensure!(reply.status.is_success(), "Docker top refused");
+    let top = reply.json()?;
+    let titles = top["Titles"]
+        .as_array()
+        .context("Docker top lacks titles")?;
+    let command = titles
+        .iter()
+        .position(|title| title == "CMD")
+        .context("Docker top lacks CMD")?;
+    let pid = titles
+        .iter()
+        .position(|title| title == "PID")
+        .context("Docker top lacks PID")?;
+    let mut processes: Vec<_> = top["Processes"]
+        .as_array()
+        .context("Docker top lacks processes")?
+        .iter()
+        .filter_map(|process| {
+            let command = process[command].as_str()?;
+            let pid = process[pid].as_str()?;
+            (command.contains(HEARTBEAT) || command.contains("nc -lk -p 8080"))
+                .then(|| (pid.to_owned(), command.to_owned()))
+        })
+        .collect();
+    processes.sort_unstable();
+    Ok(processes)
 }
 
 impl ExecutionControllerBackend for Observed {
@@ -205,11 +226,26 @@ impl ExecutionControllerBackend for Observed {
         Box::pin(async move {
             let request: Value = serde_json::from_slice(&payload)?;
             let name = request["operation"].as_str().unwrap_or_default().to_owned();
+            let started = cellar::asyncrt::mono_ms();
             let outcome = self
                 .backend
                 .clone()
                 .execute(claim.clone(), operation.clone(), payload.clone())
                 .await;
+            let elapsed = cellar::asyncrt::mono_ms().saturating_sub(started);
+            if outcome.is_err() || elapsed >= 1000 {
+                // The controller reports a backend failure, or a reply after
+                // its own deadline, as an unknown operation. Keep the
+                // backend's view of the call in the case log.
+                eprintln!(
+                    "Docker backend {name} {} after {elapsed} ms: {}",
+                    hex::encode(operation.id),
+                    match &outcome {
+                        Ok(_) => "completed".to_owned(),
+                        Err(error) => format!("failed: {error:#}"),
+                    }
+                );
+            }
             if RECORDED.contains(&name.as_str()) {
                 let lose = {
                     let mut lose = self.lose.lock().unwrap();
@@ -226,7 +262,7 @@ impl ExecutionControllerBackend for Observed {
                     payload,
                     outcome: outcome.as_ref().ok().cloned(),
                 });
-                if lose {
+                if lose && matches!(&outcome, Ok(ExecutionOutcome::Completed(_))) {
                     // The effect happened and its receipt is durable at the
                     // backend; only the reply into the controller is lost.
                     return std::future::pending().await;
@@ -241,7 +277,14 @@ impl ExecutionControllerBackend for Observed {
         current: ExecutionClaim,
         original: ExecutionPendingOperation,
     ) -> HandlerFuture<Option<ExecutionOutcome>> {
-        self.backend.clone().reconcile(current, original)
+        Box::pin(async move {
+            let id = hex::encode(original.operation.id);
+            let result = self.backend.clone().reconcile(current, original).await;
+            if let Err(error) = &result {
+                eprintln!("Docker backend reconcile {id} failed: {error:#}");
+            }
+            result
+        })
     }
 
     fn session(
@@ -261,6 +304,11 @@ impl ExecutionControllerBackend for Observed {
         token: [u8; 32],
         payload: Vec<u8>,
     ) -> HandlerFuture<Vec<u8>> {
+        if serde_json::from_slice::<Value>(&payload).is_ok_and(|message| {
+            message["call"]["method"] == "control" && message["call"]["control"]["kind"] == "write"
+        }) {
+            self.leased_writes.lock().unwrap().push(opening);
+        }
         self.backend
             .clone()
             .leased_session(claim, opening, token, payload)
@@ -275,33 +323,36 @@ struct Profile {
     policy: DockerOptions,
 }
 
+fn docker_policy(root: &std::path::Path) -> Result<DockerOptions> {
+    let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
+    Ok(DockerOptions {
+        custody: None,
+        directory: root.join("backend"),
+        socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
+        image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
+        binding: "DOCKER".into(),
+        owner,
+        memory_bytes: 128 * 1024 * 1024,
+        nano_cpus: 250_000_000,
+        pids: 64,
+        max_resources: 8,
+        max_operations: 256,
+        max_inflight: 8,
+        max_sessions: 4,
+        max_body_bytes: 4096,
+        max_operation_ms: CALLBACK_MS + 2000,
+        outbound: None,
+    })
+}
+
 impl Profile {
     async fn create() -> Result<Self> {
-        let socket = PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?);
-        let image = std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?;
         let root = tempfile::tempdir()?.keep();
         eprintln!(
             "retained Docker exec-session backend and controller: {}",
             root.display()
         );
-        let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
-        let policy = DockerOptions {
-            directory: root.join("backend"),
-            socket: socket.clone(),
-            image,
-            binding: "DOCKER".into(),
-            owner,
-            memory_bytes: 128 * 1024 * 1024,
-            nano_cpus: 250_000_000,
-            pids: 64,
-            max_resources: 8,
-            max_operations: 256,
-            max_inflight: 8,
-            max_sessions: 4,
-            max_body_bytes: 4096,
-            max_operation_ms: CALLBACK_MS + 2000,
-            outbound: None,
-        };
+        let policy = docker_policy(&root)?;
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let backend = DockerBackend::create(
             domain.clone(),
@@ -311,9 +362,10 @@ impl Profile {
         .await?;
         let observed = Arc::new(Observed {
             backend: backend.clone(),
-            socket,
+            socket: policy.socket.clone(),
             openings: Mutex::new(Vec::new()),
             sessions: AtomicUsize::new(0),
+            leased_writes: Mutex::new(Vec::new()),
             lose: Mutex::new(None),
             revocations: AtomicUsize::new(0),
             survivors: Mutex::new(Vec::new()),
@@ -611,38 +663,11 @@ async fn start(
     rooted: bool,
     minimum: Durability,
     adapter: Arc<NativeContainerAdapter>,
+    provider: Option<Arc<ControllerProvider>>,
     suite: &Suite,
     real_rustfs: bool,
 ) -> Result<ManagedCluster> {
-    let class = RaftClass::new("Counter", 1, [221; 32])?
-        .initializer([222; 32], |_, _| Ok(()))?
-        .json_cell_rpc("Run", [224; 32])?
-        .container_adapter(adapter)?;
-    let class = if suite.script == "container-ports" {
-        class
-            .cell_fetch([231; 32])?
-            .durable_callbacks()?
-            .cell_websockets()?
-            .query("PortState", [232; 32], |query, _| {
-                let opened = query.storage().get_json("port-open")?;
-                let dialed = query.storage().get_json("port-dial")?;
-                let message = query.storage().get_json("port-message")?;
-                let ready = opened.is_some() && opened == dialed && message == Some(json!("hello"));
-                Ok(serde_json::to_vec(&ready)?)
-            })?
-    } else {
-        class
-    };
-    let cell = suite.cell;
-    let application = Arc::new(
-        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
-            .raft_cell(class, move |context, _| cell(context))?,
-    );
-    let mut options = configuration::options(suite.script);
-    options.do_classes = vec!["Counter".into()];
-    application.validate_deployment(&configuration::deployment(options.clone()))?;
-    let definition = application.resolve_raft_class("Counter")?;
-    let store = if real_rustfs {
+    let store = Arc::new(if real_rustfs {
         let suffix = if minimum == Durability::S3 {
             "s3"
         } else {
@@ -654,14 +679,58 @@ async fn start(
         )?)
     } else {
         catalog_fault::Store::default()
+    });
+    let class = RaftClass::new("Counter", 1, [221; 32])?
+        .initializer([222; 32], |_, _| Ok(()))?
+        .json_cell_rpc("Run", [224; 32])?;
+    let mut bindings = cellar_container::Bindings::default();
+    let class = if let Some(provider) = provider {
+        bindings.insert("DOCKER", provider)?;
+        bindings.declare_shared(class)?
+    } else {
+        class.container_adapter(adapter)?
     };
-    let mut fixture = Fixture::with_definition_policies(
-        rooted,
-        vec![(definition, minimum)],
-        application,
-        Arc::new(store),
-    )
-    .await?;
+    let class = if matches!(suite.script, "container-ports" | "container-port-archive") {
+        class
+            .cell_fetch([231; 32])?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .query("PortState", [232; 32], |query, _| {
+                let opened = query.storage().get_json("port-open")?;
+                let dialed = query.storage().get_json("port-dial")?;
+                let message = query.storage().get_json("port-message")?;
+                let ready = opened.is_some() && opened == dialed && message == Some(json!("hello"));
+                Ok(serde_json::to_vec(&ready)?)
+            })?
+            .query("PortArchive", [233; 32], |query, _| {
+                let received = query.storage().get_json("port-archive-received")?;
+                let confirmed = query.storage().get_json("port-archive-confirmed")?;
+                Ok(serde_json::to_vec(&(received, confirmed))?)
+            })?
+    } else {
+        class
+    };
+    let cell = suite.cell;
+    let callback_store = store.clone();
+    let application = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
+            class,
+            move |context, _| {
+                if let Some(cell) = cell {
+                    cell(context, callback_store.clone())
+                } else {
+                    Ok(Arc::new(Named(bindings.clone())))
+                }
+            },
+        )?,
+    );
+    let mut options = configuration::options(suite.script);
+    options.do_classes = vec!["Counter".into()];
+    application.validate_deployment(&configuration::deployment(options.clone()))?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
     fixture.configuration = Some(options);
     fixture.max_input_bytes = 64 * 1024;
     fixture.sql_workers = 1;
@@ -977,23 +1046,144 @@ async fn exercise(
     Ok(())
 }
 
+struct Named(cellar_container::Bindings);
+
+impl Cell for Named {
+    fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
+        let bindings = self.0.sessions();
+        Box::pin(async move {
+            use cellar_container::Operation::*;
+            let Invocation::CellRpc {
+                args: RpcData::Json(args),
+                ..
+            } = invocation
+            else {
+                anyhow::bail!("expected JSON command");
+            };
+            let session = bindings.get("DOCKER")?;
+            let limits = Limits {
+                max_body_bytes: 4096,
+            };
+            let call = |operation, input| session.execute(&context, operation, input, &limits);
+            match serde_json::from_str::<String>(&args)?.as_str() {
+                "Start" => {
+                    call(Start, json!({"options": {}})).await?;
+                }
+                "Interactive" => {
+                    let id = call(Exec, json!({"options": {"cmd": ["/bin/cat"]}}))
+                        .await
+                        .context("open exec")?;
+                    call(WriteStdin, json!({"id": id, "data": "Y2VsbGFy"})).await?;
+                    call(CloseStdin, json!({"id": id})).await?;
+                    ensure!(call(ReadStdout, json!({"id": id})).await? == json!("Y2VsbGFy"));
+                    ensure!(call(WaitExec, json!({"id": id})).await? == 0);
+                    call(Release, json!({"id": id})).await?;
+                }
+                "Serve" => {
+                    let output = call(ExecOutput, json!({"options": {"cmd": ["/bin/sh", "-c", ports::SERVE]}, "max_bytes": 256})).await?;
+                    ensure!(output["exit_code"] == 0, "server startup failed: {output}");
+                }
+                "Ports" => {
+                    call(WaitPort, json!({"port": 8080, "timeout_ms": 3000}))
+                        .await
+                        .context("wait for named port")?;
+                    let response = call(Fetch, json!({"port": 8080, "request": {"url": "http://container/index", "method": "GET", "headers": [], "body": ""}})).await?;
+                    ensure!(
+                        response["status"] == 200 && response["body"] == "aGVsbG8=",
+                        "invalid response: {response}"
+                    );
+                    let id = call(Connect, json!({"port": 8080}))
+                        .await
+                        .context("open TCP relay")?;
+                    call(
+                        WriteSocket,
+                        json!({"id": id, "data": STANDARD.encode(b"GET /tcp HTTP/1.1\r\nHost: container\r\n\r\n")}),
+                    )
+                    .await?;
+                    call(CloseWrite, json!({"id": id})).await?;
+                    let mut response = Vec::new();
+                    loop {
+                        let bytes = call(ReadSocket, json!({"id": id})).await?;
+                        let bytes =
+                            STANDARD.decode(bytes.as_str().context("expected socket bytes")?)?;
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        response.extend(bytes);
+                    }
+                    ensure!(
+                        response.starts_with(b"HTTP/1.1 200 OK\r\n")
+                            && response.ends_with(b"hello"),
+                        "invalid socket reply: {response:?}"
+                    );
+                    call(CloseSocket, json!({"id": id})).await?;
+                }
+                "Destroy" => {
+                    call(Destroy, json!({})).await?;
+                }
+                _ => anyhow::bail!("unknown named container command"),
+            }
+            Ok(Output::Rpc(RpcData::Json("true".into())))
+        })
+    }
+}
+
+async fn named_exercise(
+    cluster: &mut ManagedCluster,
+    profile: &Profile,
+    minimum: Durability,
+) -> Result<()> {
+    let history = CellHistory {
+        cluster: cluster.history.cluster,
+        namespace: cluster.history.namespace,
+        cell: CellId::new("Counter:named-sessions")?,
+        incarnation: IncarnationId::new([226; 16])?,
+    };
+    let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    cluster.hosts[leader]
+        .cell(history.clone())?
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([227; 16])?,
+                durability: minimum,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    let mut calls = Calls {
+        history,
+        minimum,
+        sequence: 0,
+        members: (1..=cluster.hosts.len() as u64).collect(),
+    };
+    for operation in ["Start", "Interactive", "Serve", "Ports", "Destroy"] {
+        calls.call(cluster, operation).await?;
+    }
+    ensure!(profile.observed.count("container.exec") == 1);
+    ensure!(profile.observed.count("container.port.fetch") == 1);
+    ensure!(docker_execution::physical_resources(&profile.domain, &profile.policy).await? == 0);
+    Ok(())
+}
+
 async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool) -> Result<()> {
     let profile = Profile::create().await?;
     let adapter = match ControllerProvider::new(profile.controller.clone()).and_then(|provider| {
-        NativeContainerAdapter::new(
-            Arc::new(provider),
+        let provider = Arc::new(provider);
+        let adapter = NativeContainerAdapter::new(
+            provider.clone(),
             Limits {
                 max_body_bytes: 4096,
             },
-        )
+        )?;
+        Ok((Arc::new(adapter), suite.cell.is_none().then_some(provider)))
     }) {
-        Ok(adapter) => Arc::new(adapter),
+        Ok(config) => config,
         Err(error) => {
             profile.shutdown().await?;
             return Err(error);
         }
     };
-    let mut cluster = match start(rooted, minimum, adapter, suite, real_rustfs).await {
+    let mut cluster = match start(rooted, minimum, adapter.0, adapter.1, suite, real_rustfs).await {
         Ok(cluster) => cluster,
         Err(error) => {
             profile.shutdown().await?;
@@ -1006,6 +1196,7 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity);
+    cluster.fixtures[0].store.group_archive_writes.release();
     let closed =
         managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
             .await;
@@ -1017,6 +1208,10 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool
 /// Both image modes and both durability minima, through normal SDK calls.
 pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_suite(&EXEC, "CG17_CONTAINER_EXEC_SESSION_PASS", real_rustfs).await
+}
+
+pub(super) async fn qualify_named() -> Result<()> {
+    qualify_suite(&NAMED, "CG17_NAMED_CONTAINER_SESSION_PASS", true).await
 }
 
 async fn qualify_suite(suite: &Suite, marker: &str, real_rustfs: bool) -> Result<()> {

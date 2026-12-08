@@ -165,7 +165,7 @@ impl RaftTransport {
         if deadline <= now || deadline - now > MAX_PARK_NEGOTIATION_MS {
             return Err(TransportError::Timeout);
         }
-        self.reconcile_managed_physical(&history)?;
+        self.reconcile_physical_roster(&history)?;
         let roster = state.park_roster(history, &cut)?;
         let (mut reply, wait) = oneshot::channel();
         let worker = state.clone();
@@ -193,7 +193,7 @@ impl RaftTransport {
         if deadline <= now || deadline - now > MAX_PARK_NEGOTIATION_MS {
             return Err(TransportError::Timeout);
         }
-        self.reconcile_managed_physical(&history)?;
+        self.reconcile_physical_roster(&history)?;
         let certificate = selected.certificate().clone();
         let roster = state.park_roster(history, certificate.cut())?;
         if !roster.matches_certificate(&roster.local, &certificate) {

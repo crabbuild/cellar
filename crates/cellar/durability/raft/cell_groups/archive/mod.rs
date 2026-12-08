@@ -35,7 +35,10 @@ mod object_reuse;
 mod objects;
 mod payloads;
 mod publication;
-pub use collection::{CellGroupArchiveCollectionLimits, CellGroupArchiveCollectionReport};
+pub use collection::{
+    CellGroupArchiveCollectionLimits, CellGroupArchiveCollectionProgress,
+    CellGroupArchiveCollectionReport, CellGroupArchiveCollectionScan,
+};
 pub(in crate::raft::cell_groups) use object_reuse::ObjectReuse;
 pub use publication::{CellGroupArchiveCoverage, PreparedCellGroupArchivePublication};
 pub(in crate::raft::cell_groups) use publication::{CoverageIdentity, CoverageUse};
@@ -45,7 +48,7 @@ pub use upload::{
 };
 mod ownership;
 pub(crate) use ownership::CellGroupArchiveAcquireOutcome;
-pub(crate) use ownership::CellGroupArchiveReservationRenewal;
+pub(crate) use ownership::CellGroupArchiveAllocationPlan;
 pub use ownership::{
     CellGroupArchiveCreation, CellGroupArchiveHold, CellGroupArchiveIntent,
     CellGroupArchiveRegistry, CellGroupArchiveUploadTicket, PreparedCellGroupArchiveCreation,

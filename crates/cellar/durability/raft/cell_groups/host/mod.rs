@@ -389,6 +389,14 @@ pub struct CellGroupCellHandle {
 }
 
 impl CellGroupCellHandle {
+    pub(crate) fn kv_expiry_witness_options(&self) -> Result<CellSqlOptions, CellDispatchError> {
+        self.host.check_open()?;
+        if self.binding.class.name() != crate::deploy::KV_CLASS {
+            return Err(CellDispatchError::Invalid("KV expiry witness class"));
+        }
+        self.binding.options(&self.history)
+    }
+
     pub(crate) fn definition_digest(&self) -> [u8; 32] {
         self.binding.class.definition_digest()
     }
@@ -428,6 +436,7 @@ impl CellGroupCellHandle {
             limits,
             reservation,
             crate::application::consensus::CommandAdmission::Public,
+            None,
         )
     }
 
@@ -437,6 +446,7 @@ impl CellGroupCellHandle {
         limits: CellRoutingLimits,
         reservation: Option<crate::rpc_reservation::Reservation>,
         admission: crate::application::consensus::CommandAdmission,
+        arm: Option<crate::raft::execution::binding_seal::PrepareSource>,
     ) -> Result<CellCommandCall, CellCommandError> {
         if admission.is_system() {
             return Err(CellCommandError {
@@ -468,6 +478,7 @@ impl CellGroupCellHandle {
             None,
             admission,
         )?;
+        pending.bind_source_arm(arm);
         pending.retain_submission(reservation);
         self.host
             .controller
@@ -494,15 +505,19 @@ impl CellGroupCellHandle {
             limits,
             routing,
             crate::application::consensus::QueryAdmission::Public,
+            false,
         )
     }
 
+    /// `source_proven` admits a leaf read issued by an admitted command for its
+    /// proven source in the controller's independent source-read lane.
     pub(crate) fn query_routed_admitted(
         &self,
         request: CellQueryRequest,
         limits: CellRoutingLimits,
         routing: CellQueryRouting,
         admission: crate::application::consensus::QueryAdmission,
+        source_proven: bool,
     ) -> Result<CellQueryCall, CellDispatchError> {
         self.host.check_open()?;
         let invocation = self.binding.dispatcher.query_routed_admitted(
@@ -512,6 +527,7 @@ impl CellGroupCellHandle {
             None,
             routing,
             admission,
+            source_proven,
         )?;
         self.host
             .controller

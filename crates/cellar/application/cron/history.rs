@@ -60,9 +60,10 @@ pub(super) fn page(storage: &Storage, query: Query) -> Result<Value> {
         )?
         .is_empty();
     let observed = now();
+    let active_alarm = storage.cron_alarm_time()?;
     if !exists {
         return Ok(
-            json!({"items":[],"next_cursor":null,"observed_at":observed,"retention_limit":RETAINED,"coverage":"retained","active_alarm":storage.get_alarm()?}),
+            json!({"items":[],"next_cursor":null,"observed_at":observed,"retention_limit":RETAINED,"coverage":"retained","active_alarm":active_alarm}),
         );
     }
     let before = query
@@ -94,7 +95,7 @@ pub(super) fn page(storage: &Storage, query: Query) -> Result<Value> {
         None
     };
     Ok(
-        json!({"items":items,"next_cursor":next,"observed_at":observed,"retention_limit":RETAINED,"coverage":"retained","active_alarm":storage.get_alarm()?}),
+        json!({"items":items,"next_cursor":next,"observed_at":observed,"retention_limit":RETAINED,"coverage":"retained","active_alarm":active_alarm}),
     )
 }
 

@@ -552,7 +552,7 @@ impl Worker {
                             // Configuration apply sets its revision to this
                             // entry's index. Ordinary cell writes do not scan routes.
                             if installed_checkpoint || manifest.membership_revision() == manifest.position().index.get() {
-                                if let Err(error) = self.transport.reconcile_managed_physical(&group) {
+                                if let Err(error) = self.transport.reconcile_physical_roster(&group) {
                                     if !matches!(error, TransportError::Overloaded | TransportError::UnknownGroup | TransportError::StalePeer | TransportError::Refused) {
                                         return Err(CellGroupControllerError::Transport(error));
                                     }

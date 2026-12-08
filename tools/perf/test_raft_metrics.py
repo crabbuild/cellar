@@ -7,8 +7,8 @@ import re
 import unittest
 from raft_metrics import (
     BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, PRE_WRITER_HANDOFF_COUNTERS,
-    SETTLEMENT_COUNTERS, SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
+    SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
 )
 
 
@@ -205,16 +205,30 @@ class ReclamationVocabulary(unittest.TestCase):
             raw['counters'].pop()
             with self.assertRaises(ValueError):
                 snapshot(raw)
-        # Retained evidence ends at a complete vocabulary from before writer
-        # handoffs. A partial inventory with the new counters still refuses.
-        historical = PRE_WRITER_HANDOFF_COUNTERS
-        retained = (historical.index('sql_worker_queue_waits'),
-                    historical.index('sql_read_admission_refusals'), len(historical))
-        for kept in retained:
-            snapshot(observation(counters=historical[:kept]))
-        for kept in range(COUNTERS.index('sql_worker_queue_waits'), len(COUNTERS)):
-            with self.subTest(kept=kept), self.assertRaises(ValueError):
-                snapshot(observation(counters=COUNTERS[:kept]))
+        # Retained evidence ends at a complete earlier vocabulary; every partial
+        # truncation of the two newest counter blocks still refuses.
+        oldest = RETAINED_COUNTERS.index('sql_worker_queue_waits')
+        retained = {oldest, RETAINED_COUNTERS.index('sql_read_admission_refusals')}
+        for kept in range(oldest + 1, len(RETAINED_COUNTERS)):
+            raw = observation(counters=RETAINED_COUNTERS)
+            raw['counters'] = raw['counters'][:kept]
+            with self.subTest(kept=kept):
+                if kept in retained:
+                    snapshot(raw)
+                else:
+                    with self.assertRaises(ValueError):
+                        snapshot(raw)
+
+        older = observation(counters=RETAINED_COUNTERS)
+        later = observation(stamp=2, counters=RETAINED_COUNTERS)
+        self.assertEqual(tuple(delta(older, later)['counters']), RETAINED_COUNTERS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(older, observation(stamp=2))
+        for name in ('sql_invocation_writer_parks', 'sql_invocation_writer_resumes'):
+            raw = observation()
+            raw['counters'] = [counter for counter in raw['counters'] if counter['name'] != name]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                snapshot(raw)
 
     def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
         for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),

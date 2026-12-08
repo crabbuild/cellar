@@ -39,6 +39,130 @@ impl BindingTargetProof {
 }
 
 impl CellGroupDispatcher {
+    pub(in crate::raft::cell_groups) async fn require_binding_source(
+        &self,
+        source: &binding_seal::PrepareSource,
+        timeout: std::time::Duration,
+    ) -> Result<(), CellDispatchError> {
+        use binding_seal::ExpectedSourceDecision;
+
+        let host = self
+            .bindings
+            .get()
+            .ok_or(CellDispatchError::Invalid("binding source host"))?;
+        let decision = match &source.request.expected {
+            ExpectedSourceDecision::Prepared => "prepared",
+            ExpectedSourceDecision::Aborted(_) => "aborted",
+            ExpectedSourceDecision::Armed(_) => "armed",
+            ExpectedSourceDecision::Retiring { .. } => "retiring",
+        };
+        tracing::debug!(target: "cellar::raft::binding", decision, minimum = source.minimum, "checking source decision");
+        match host.prove_binding_source(source.clone(), timeout).await {
+            Ok(true) => {
+                tracing::debug!(target: "cellar::raft::binding", decision, minimum = source.minimum, "proved source decision");
+                Ok(())
+            }
+            Ok(false) => {
+                tracing::debug!(target: "cellar::raft::binding", decision, minimum = source.minimum, "source decision absent");
+                Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    CommandFailure::Unavailable,
+                )))
+            }
+            Err(error) => {
+                tracing::debug!(target: "cellar::raft::binding", decision, minimum = source.minimum, error = ?error, "source decision proof failed");
+                Err(source_proof_error(error))
+            }
+        }
+    }
+
+    pub(crate) async fn prove_invocation_expiry(
+        &self,
+        runtime: &CellGroupRuntime,
+        sql: &CellGroupSqlPool,
+        options: CellSqlOptions,
+        cell: &CellHistory,
+        (route, deadline): (&GroupRoute, u64),
+        staged: crate::raft::receipts::StagedInvocationExpiry,
+    ) -> Result<(), CellDispatchError> {
+        use crate::raft::receipts::BindingSettlementOutcome;
+        let namespace = self.host_binding()?.0;
+        if namespace.schema_digest != route.schema_digest
+            || !runtime.uses_domain(&self.domain)
+            || !sql.uses_domain(&self.domain)
+        {
+            return Err(CellDispatchError::Invalid("invocation expiry proof route"));
+        }
+        let minimum = staged
+            .original()
+            .durability
+            .max(namespace.minimum_durability);
+        let authority = || async {
+            let read = runtime
+                .read_authority(
+                    route.history,
+                    cell.clone(),
+                    CellReadConsistency::Linearizable,
+                    deadline,
+                )
+                .await
+                .map_err(CellDispatchError::Runtime)?;
+            if read.route() != route
+                || read.cell().version.history != *cell
+                || !read.is_local_leader_read()
+            {
+                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            }
+            Ok(read)
+        };
+        let selected = sql
+            .observe_invocation_expiry(options.clone(), authority().await?, staged.clone())
+            .await
+            .map_err(CellDispatchError::Execution)?;
+        if !BindingSettlementOutcome::accepts_invocation(selected.result()) {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        if minimum != Durability::S3 {
+            return Ok(());
+        }
+        let archive =
+            self.s3
+                .as_ref()
+                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                    CommandFailure::UnsupportedCapability,
+                )))?;
+        let covered = archive
+            .query(runtime, route.clone(), Box::new(selected), deadline)
+            .await?;
+        covered
+            .proof
+            .require_current(&self.domain, deadline)
+            .await?;
+        let current = authority().await?;
+        let observation = covered.selected.observation();
+        if !current
+            .cell()
+            .version
+            .covers(&observation.version)
+            .map_err(|_| CellDispatchError::Invalid("invocation expiry proof lineage"))?
+            || (current.cell().version.sequence == observation.version.sequence
+                && current.cell().witness != observation.witness)
+        {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        let fresh = sql
+            .observe_invocation_expiry(options, current, staged)
+            .await
+            .map_err(CellDispatchError::Execution)?;
+        if fresh.result() != covered.selected.result() {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        covered
+            .proof
+            .require_current(&self.domain, deadline)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn observe_binding_target(
         &self,
         runtime: &CellGroupRuntime,
@@ -101,6 +225,11 @@ impl CellGroupDispatcher {
         if selected.result().is_empty() {
             return Ok(None);
         }
+        if !kind.accepts_observation(selected.result()) {
+            return Err(CellDispatchError::Invalid(
+                "binding target observation state",
+            ));
+        }
         let mut final_authority = None;
         if minimum == Durability::S3 {
             let owner =
@@ -128,13 +257,13 @@ impl CellGroupDispatcher {
             {
                 return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
             }
-            if kind == binding_seal::TargetRead::Reservation {
-                // A tentative row can be removed. The archived image alone
-                // can prove storage of an earlier reservation, not a live one.
+            if kind != binding_seal::TargetRead::Retirement {
+                // A tentative row can be removed. Verify the exact reservation
+                // state again after the archive owner proves the selected image.
                 let fresh = inspect(current)
                     .await
                     .map_err(CellDispatchError::Execution)?;
-                if fresh.result() != [1] {
+                if !kind.accepts_observation(fresh.result()) {
                     return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
                 }
             } else {
@@ -199,7 +328,9 @@ impl CellGroupDispatcher {
                 serde_json::to_vec(request),
                 4096,
             ),
-            binding_seal::TargetOperation::Reserve(source) => {
+            binding_seal::TargetOperation::Reserve(source)
+            | binding_seal::TargetOperation::Abort(source)
+            | binding_seal::TargetOperation::RetireReservation(source) => {
                 if source.request.target_schema != schema {
                     return Err(CellDispatchError::Registration(
                         RegistrationError::ContractMismatch,
@@ -216,9 +347,11 @@ impl CellGroupDispatcher {
         if bytes.len() > bound {
             return Err(CellDispatchError::Invalid("binding target bounds"));
         }
+        // Retain the route through retry without taking the slot needed by
+        // the system command that settles the reservation.
         let admission = self
-            .budget
-            .acquire(40 * 1024)
+            .binding_budgets
+            .acquire_target_route()
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
         let session = self
             .directory
@@ -236,5 +369,62 @@ impl CellGroupDispatcher {
             .map_err(CellDispatchError::Routing)?
             .using_cache(self.routes.clone());
         Ok((session, admission, self.keys.clone()))
+    }
+}
+
+// Query admission returns its error directly. An admitted query returns a
+// shared dispatch error, whose refusal and retry category still belong to the
+// source proof even though the target is the caller.
+fn source_proof_error(error: anyhow::Error) -> CellDispatchError {
+    let dispatch = error.downcast_ref::<CellDispatchError>().or_else(|| {
+        error
+            .downcast_ref::<Arc<CellDispatchError>>()
+            .map(Arc::as_ref)
+    });
+    match dispatch {
+        Some(CellDispatchError::Runtime(error)) => CellDispatchError::Runtime(error.clone()),
+        Some(CellDispatchError::Transport(error)) => CellDispatchError::Transport(error.clone()),
+        Some(CellDispatchError::Archive(error)) => CellDispatchError::Archive(error.clone()),
+        Some(CellDispatchError::Invalid(reason)) => CellDispatchError::Invalid(reason),
+        _ => {
+            if let Some(error) = error.downcast_ref::<RuntimeError>() {
+                return CellDispatchError::Runtime(error.clone());
+            }
+            dispatch
+                .and_then(CellDispatchError::refusal)
+                .or_else(|| error.downcast_ref::<CommandFailure>())
+                .cloned()
+                .map_or(
+                    CellDispatchError::Runtime(RuntimeError::NotReady),
+                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::transport::TransportError;
+
+    #[test]
+    fn binding_source_proof_keeps_query_failures() {
+        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        assert!(matches!(
+            source_proof_error(deadline.into()),
+            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+        ));
+        let refused = Arc::new(CellDispatchError::Transport(TransportError::Query(
+            CommandFailure::UnsupportedCapability,
+        )));
+        assert_eq!(
+            source_proof_error(anyhow::Error::from(refused.clone()).context("source query"))
+                .refusal(),
+            Some(&CommandFailure::UnsupportedCapability),
+        );
+        assert!(matches!(
+            source_proof_error(RuntimeError::Closed.into()),
+            CellDispatchError::Runtime(RuntimeError::Closed)
+        ));
     }
 }

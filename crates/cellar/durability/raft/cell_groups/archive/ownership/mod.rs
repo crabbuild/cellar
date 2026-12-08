@@ -11,6 +11,7 @@ use cellar_logic::cell_group::GroupRoute;
 use object_store::{PutMode, PutOptions, UpdateVersion};
 use rand::RngCore;
 use state::State;
+use tracing::Instrument as _;
 
 const IDENTITY_DOMAIN: &str = "cellar-cell-group-archive-identity-1";
 const STATE_DOMAIN: &str = "cellar-cell-group-archive-ownership-1";
@@ -18,9 +19,8 @@ const INTENT_DOMAIN: &str = "cellar-cell-group-archive-intent-1";
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_INTENT_BYTES: usize = 8192;
 
-/// A fresh allocation after the original reservation slot is proven consumed.
-/// Peer coverage must be acquired instead of redundantly uploading its cut.
-pub(crate) enum CellGroupArchiveReservationRenewal {
+/// One exact allocation intent prepared against a registry observation.
+pub(crate) enum CellGroupArchiveAllocationPlan {
     Acquire(CellGroupArchiveIntent),
     Upload(CellGroupArchiveIntent),
 }
@@ -183,17 +183,6 @@ pub struct CellGroupArchiveIntent {
 }
 
 impl CellGroupArchiveIntent {
-    pub(crate) fn require_initial_upload(&self) -> Result<()> {
-        self.digest()?;
-        match &self.action {
-            Action::Reserve { parent: None } => Ok(()),
-            Action::Reserve { .. } => Err(CellGroupArchiveError::Conflict),
-            _ => Err(CellGroupArchiveError::Invalid(
-                "initial upload intent purpose",
-            )),
-        }
-    }
-
     pub(crate) fn acquire_marker(&self) -> Result<&GroupManifest> {
         self.digest()?;
         match &self.action {
@@ -470,6 +459,13 @@ impl CellGroupArchiveRegistry {
     }
 
     async fn write(&self, name: &str, bytes: Vec<u8>, mode: PutMode) -> Result<()> {
+        let span = tracing::trace_span!(
+            target: "cellar::raft::archive_store", "control_put",
+            group = ?self.archive.history.group,
+            kind = name,
+            bytes = bytes.len(),
+            conditional_update = matches!(&mode, PutMode::Update(_)),
+        );
         self.archive
             .io(async {
                 self.archive
@@ -479,6 +475,7 @@ impl CellGroupArchiveRegistry {
                     .map_err(CellGroupArchiveError::Storage)?;
                 Ok(())
             })
+            .instrument(span)
             .await
     }
 
@@ -529,6 +526,41 @@ impl CellGroupArchiveRegistry {
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }
 
+    /// Select one allocation from the same registry state that binds its intent.
+    /// A follower may bootstrap only when that state has no selected root.
+    pub(in crate::raft::cell_groups) async fn prepare_archive_allocation(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        publishing: bool,
+        should_acquire: impl FnOnce(&GroupManifest) -> bool + Send,
+    ) -> Result<CellGroupArchiveAllocationPlan> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                let state = self.load().await?.0;
+                if let Some(root) = &state.selected {
+                    // Preserve the hold preflight even when publication needs a new cut.
+                    let acquisition =
+                        self.intent(&state, Action::Acquire { root: root.clone() })?;
+                    if should_acquire(&root.marker) {
+                        return Ok(CellGroupArchiveAllocationPlan::Acquire(acquisition));
+                    }
+                    if !publishing {
+                        return Err(CellGroupArchiveError::Busy);
+                    }
+                }
+                self.intent(
+                    &state,
+                    Action::Reserve {
+                        parent: state.selected.clone(),
+                    },
+                )
+                .map(CellGroupArchiveAllocationPlan::Upload)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
     /// Prepare a successor only when fresh registry state proves that the old
     /// reservation cannot allocate now or through a delayed CAS. This grants
     /// no permission to replace a ticket or an uncertain publication.
@@ -537,7 +569,7 @@ impl CellGroupArchiveRegistry {
         domain: &impl CellGroupArchiveExecution,
         original: &CellGroupArchiveIntent,
         current: &GroupManifest,
-    ) -> Result<Option<CellGroupArchiveReservationRenewal>> {
+    ) -> Result<Option<CellGroupArchiveAllocationPlan>> {
         domain
             .run(async {
                 let _io = self.archive.admit()?;
@@ -551,7 +583,7 @@ impl CellGroupArchiveRegistry {
                     .filter(|root| &root.marker == current)
                 {
                     self.intent(&state, Action::Acquire { root: root.clone() })
-                        .map(CellGroupArchiveReservationRenewal::Acquire)
+                        .map(CellGroupArchiveAllocationPlan::Acquire)
                         .map(Some)
                 } else {
                     self.intent(
@@ -560,7 +592,7 @@ impl CellGroupArchiveRegistry {
                             parent: state.selected.clone(),
                         },
                     )
-                    .map(CellGroupArchiveReservationRenewal::Upload)
+                    .map(CellGroupArchiveAllocationPlan::Upload)
                     .map(Some)
                 }
             })
@@ -769,22 +801,17 @@ impl CellGroupArchiveRegistry {
             return Err(CellGroupArchiveError::Conflict);
         }
         let state = self.load().await?.0;
-        let root = state
-            .holds
-            .iter()
-            .find(|h| *h == hold)
-            .map(|h| h.root.clone())
-            .ok_or(CellGroupArchiveError::Expired)?;
-        Ok((root, self.holds(&state, anchor)))
+        if !state.retains(hold) {
+            return Err(CellGroupArchiveError::Expired);
+        }
+        Ok((hold.root.clone(), self.holds(&state, anchor)))
     }
 
     /// Whether this registry state still holds `anchor`. Hold identities are
     /// fresh registry revisions and are never reissued after retirement, so a
     /// hold present in two observations was present at every moment between.
     fn holds(&self, state: &State, anchor: Option<&CellGroupArchiveHold>) -> bool {
-        anchor.is_some_and(|anchor| {
-            anchor.registry == self.identity.id && state.holds.contains(anchor)
-        })
+        anchor.is_some_and(|anchor| anchor.registry == self.identity.id && state.retains(anchor))
     }
 
     /// Per-group reuse of objects that this binding's completed verifications
@@ -810,8 +837,73 @@ impl CellGroupArchiveRegistry {
                 if state.selected.as_ref() != Some(&hold.root) {
                     return Err(CellGroupArchiveError::Conflict);
                 }
-                if !state.holds.contains(hold) {
+                if !state.retains(hold) {
                     return Err(CellGroupArchiveError::Expired);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
+    /// Freeze the latest head in the same CAS used by every archive publisher.
+    /// Only the directory's already-selected recovery intent may call this.
+    pub(crate) async fn freeze_recovery(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        owner: [u8; 32],
+    ) -> Result<CellGroupArchiveHold> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                for _ in 0..8 {
+                    let (mut state, version) = self.load().await?;
+                    if let Some(hold) = state.recovery_hold(owner)? {
+                        return Ok(hold);
+                    }
+                    state.freeze_recovery(owner)?;
+                    state.check(&self.identity)?;
+                    let outcome = self
+                        .write(
+                            "registry",
+                            encode(&state, MAX_CONTROL_BYTES)?,
+                            PutMode::Update(version),
+                        )
+                        .await;
+                    let (observed, _) = self
+                        .load()
+                        .await
+                        .map_err(|_| CellGroupArchiveError::Unconfirmed)?;
+                    if let Some(hold) = observed.recovery_hold(owner)? {
+                        return Ok(hold);
+                    }
+                    if !matches!(
+                        outcome,
+                        Err(CellGroupArchiveError::Storage(
+                            object_store::Error::Precondition { .. }
+                                | object_store::Error::AlreadyExists { .. }
+                        ))
+                    ) {
+                        return Err(CellGroupArchiveError::Unconfirmed);
+                    }
+                }
+                Err(CellGroupArchiveError::Conflict)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
+    pub(crate) async fn require_recovery_hold(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        owner: [u8; 32],
+        hold: &CellGroupArchiveHold,
+    ) -> Result<()> {
+        domain
+            .run(async {
+                let _io = self.archive.admit()?;
+                if self.load().await?.0.recovery_hold(owner)?.as_ref() != Some(hold) {
+                    return Err(CellGroupArchiveError::Conflict);
                 }
                 Ok(())
             })

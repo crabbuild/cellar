@@ -87,6 +87,9 @@ fn is_managed_recovery_record(path: &Path) -> bool {
             .contains("/fleet/managed-transition-recovery-fences/")
         || path
             .as_ref()
+            .contains("/fleet/managed-transition-recovery-cuts/")
+        || path
+            .as_ref()
             .contains("/fleet/managed-transition-recovery-replacements/")
         || path
             .as_ref()
@@ -103,6 +106,16 @@ tokio::task_local! {
     static DENIED_ARCHIVE_CREATION: (&'static str, std::cell::Cell<bool>);
     static DIRECTORY_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
     static GROUP_BIRTH_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
+    static FLEET_PAGE_WRITES: std::sync::Arc<tokio::sync::Barrier>;
+}
+
+/// Hold this commit's immutable fleet pages until the test observes the root.
+#[allow(dead_code)]
+pub async fn gate_fleet_pages<T>(
+    gate: std::sync::Arc<tokio::sync::Barrier>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    FLEET_PAGE_WRITES.scope(gate, work).await
 }
 
 /// Lose this caller's confirmation after a real group birth-decision create.
@@ -192,7 +205,7 @@ pub async fn gate_read<T>(
     GATED_READ.scope((path, gate), work).await
 }
 
-// Shared fault adapter: only catalog work-count regressions use this scope.
+// Count exact object reads on this foreground task.
 #[allow(dead_code)]
 pub async fn count_reads<T>(
     work: impl std::future::Future<Output = T>,
@@ -329,8 +342,6 @@ pub struct Store {
     pub deny_sandbox_parent_writes: AtomicBool,
     pub sandbox_parent_archive_prefix: std::sync::Mutex<Option<Path>>,
     pub denied_sandbox_parent_writes: AtomicUsize,
-    pub deny_binding_settlement_writes: AtomicBool,
-    pub denied_binding_settlement_writes: AtomicUsize,
     pub group_archive_writes: ArchiveWriteGate,
     pub denied_group_archive_writes: AtomicUsize,
     pub group_archive_puts_hang: AtomicBool,
@@ -576,6 +587,11 @@ impl ObjectStore for Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/fleet/objects/") {
+            if let Ok(gate) = FLEET_PAGE_WRITES.try_with(Clone::clone) {
+                gate.wait().await;
+            }
+        }
         if path.as_ref().contains("/cell-group-archives/")
             && self.group_archive_puts_hang.load(Ordering::Acquire)
         {
@@ -590,21 +606,6 @@ impl ObjectStore for Store {
                 }
                 resumed.await;
             }
-        }
-        // Only the archive export of a real settlement image triggers this
-        // cut. No command/input/result callback is fabricated by the fixture.
-        let settlement = b"__sys_raft_binding_settle";
-        if self.deny_binding_settlement_writes.load(Ordering::Acquire)
-            && path.as_ref().contains("/cell-group-archives/")
-            && payload.iter().any(|bytes| {
-                bytes
-                    .windows(settlement.len())
-                    .any(|part| part == settlement)
-            })
-        {
-            self.denied_binding_settlement_writes
-                .fetch_add(1, Ordering::AcqRel);
-            return Err(failure());
         }
         // Match the configured parent group's archive keys, not SQLite bytes.
         // An extent delta need not repeat the parent's unchanged scope record.

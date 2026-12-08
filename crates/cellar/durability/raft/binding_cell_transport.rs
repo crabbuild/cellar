@@ -109,6 +109,30 @@ impl State {
                         )
                         .await
                 }
+                binding_seal::TargetOperation::Abort(source) => {
+                    gateway
+                        .controller
+                        .binding_abort_local(
+                            &gateway.dispatcher,
+                            options,
+                            cell,
+                            (selected, deadline),
+                            source.as_ref().clone(),
+                        )
+                        .await
+                }
+                binding_seal::TargetOperation::RetireReservation(source) => {
+                    gateway
+                        .controller
+                        .binding_retire_reservation_local(
+                            &gateway.dispatcher,
+                            options,
+                            cell,
+                            (selected, deadline),
+                            source.as_ref().clone(),
+                        )
+                        .await
+                }
             }
             .map_err(|error| command_failure(&error))
         }

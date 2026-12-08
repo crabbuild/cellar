@@ -3,7 +3,7 @@
 // Shared business implementation. V8 consumes TypeScript-generated services;
 // the Node entry uses the separately generated JavaScript services.
 import { create } from "@bufbuild/protobuf";
-import { jsonResponse, utf8, type Context, type Json, type Request, type Snapshot } from "@cellar/sdk";
+import { jsonResponse, request as cellRequest, response, utf8, type Context, type Json, type Request, type Snapshot } from "@cellar/sdk";
 import { CounterClient, CounterRegistration, type CounterHandler } from "./fixtures/generated/typescript/counter_cellar.js";
 import {
   GetCountResponseSchema, IncrementResponseSchema,
@@ -94,6 +94,56 @@ type Calls = Pick<CounterClient, "increment" | "getCount">;
 type Client = {bind(context: Context, binding: string, name: string): Calls};
 type Controller = {signal: RpcAbortSignal; abort(): void};
 
+function rpcParameters(request: Request) {
+  const [path, query = ""] = request.url.split("?");
+  const params = Object.fromEntries(query.split("&").filter(Boolean).map(pair => {
+    const [key, value = ""] = pair.split("=");
+    return [decodeURIComponent(key), decodeURIComponent(value)];
+  }));
+  return {path, query, params};
+}
+
+async function counterReply(client: Calls, path: string, params: Record<string, string>) {
+  if (path.endsWith("/read")) {
+    const reply = await client.getCount({});
+    if (!reply.count) throw Error("Missing count");
+    return jsonResponse({value:reply.count.value.toString()});
+  }
+  const reply = await client.increment({
+    delta:params.delta === undefined ? undefined : BigInt(params.delta), operationId:params.id ?? "",
+  });
+  switch (reply.result.case) {
+    case "count": return jsonResponse({value:reply.result.value.value.toString()});
+    case "outOfRange": return jsonResponse({error:"out_of_range"});
+    case "operationConflict": return jsonResponse({error:"operation_conflict"});
+    default: throw Error("Missing result");
+  }
+}
+
+function rpcFailure(error: unknown) {
+  return jsonResponse({
+    code:error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "Internal",
+    outcome:error instanceof Error && "outcome" in error && typeof error.outcome === "string" ? error.outcome : "unknown",
+  });
+}
+
+/** The dependent call originates in this declared cell, under its raft-owned context. */
+export function dependentCaller(Client: Client, binding: string) {
+  return class RpcCaller {
+    async fetch(request: Request, ctx: Context) {
+      const {path, params} = rpcParameters(request);
+      if (ctx.identity?.name !== "source" || !/\/rpc\/(read|increment)$/.test(path)) {
+        throw Error("Unexpected dependent RPC source");
+      }
+      try {
+        return await counterReply(Client.bind(ctx, binding, "alice"), path, params);
+      } catch (error) {
+        return rpcFailure(error);
+      }
+    }
+  };
+}
+
 /** HTTP is only the test ingress; entity behavior uses generated named methods. */
 export function handler(Client: Client, createController?: () => Controller) {
   configureLiveClient(ctx => Client.bind(ctx,"RUST","alice"));
@@ -104,11 +154,20 @@ export function handler(Client: Client, createController?: () => Controller) {
   const cancelling = new Map<string, {controller: Controller; context: Context; finish: () => void;
     settled:boolean; result:Json; followup_writes:number}>();
   return async (request: Request, ctx: Context) => {
-    const [path, query = ""] = request.url.split("?");
-    const params = Object.fromEntries(query.split("&").filter(Boolean).map(pair => {
-      const [key, value = ""] = pair.split("=");
-      return [decodeURIComponent(key), decodeURIComponent(value)];
-    }));
+    const {path, query, params} = rpcParameters(request);
+    const dependent = /\/rpc\/dependent\/(read|increment)$/.exec(path);
+    if (dependent) {
+      try {
+        const reply = await ctx.cell("CALLERS", "source").fetch(
+          cellRequest("http://rpc-caller/rpc/" + dependent[1] + (query ? "?" + query : ""), {
+            method:request.method, headers:request.headers, body:request.body,
+          }),
+        );
+        return response(reply.body, {status:reply.status, headers:reply.headers});
+      } catch (error) {
+        return rpcFailure(error);
+      }
+    }
     const binding = params.target === "rust" ? "RUST" : params.target === "node" ? "NODE"
       : params.target === "python" ? "PYTHON" : "V8";
     if (path.endsWith("/metadata-control")) {
@@ -226,23 +285,9 @@ export function handler(Client: Client, createController?: () => Controller) {
         await retained.getCount({});
         throw Error("Expired client remained usable");
       }
-      if (path.endsWith("/read")) {
-        const response = await client.getCount({});
-        if (!response.count) throw Error("Missing count");
-        return jsonResponse({value:response.count.value.toString()});
-      }
-      const response = await client.increment({delta:params.delta === undefined ? undefined : BigInt(params.delta), operationId:params.id ?? ""});
-      switch (response.result.case) {
-        case "count": return jsonResponse({value:response.result.value.value.toString()});
-        case "outOfRange": return jsonResponse({error:"out_of_range"});
-        case "operationConflict": return jsonResponse({error:"operation_conflict"});
-        default: throw Error("Missing result");
-      }
+      return await counterReply(client, path, params);
     } catch (error) {
-      return jsonResponse({
-        code:error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "Internal",
-        outcome:error instanceof Error && "outcome" in error && typeof error.outcome === "string" ? error.outcome : "unknown",
-      });
+      return rpcFailure(error);
     }
   };
 }

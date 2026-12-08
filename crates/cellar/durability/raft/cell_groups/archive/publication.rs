@@ -338,8 +338,8 @@ impl CellGroupArchiveUpload {
                     marker: source.root.marker().clone(),
                     tail: reference.clone(),
                 };
-                let object = self
-                    .put_generation(
+                let confirmed = self
+                    .put_generation_readback(
                         self.registry().id(),
                         self.ticket().generation(),
                         "roots",
@@ -347,11 +347,7 @@ impl CellGroupArchiveUpload {
                         8192,
                     )
                     .await?;
-                let descriptor = Descriptor {
-                    object,
-                    marker: root.marker,
-                };
-                graph.confirm_root(self, &descriptor, &verified).await?;
+                let descriptor = graph.confirm_root(confirmed, &root.marker, &verified)?;
                 self.allows(&graph)?;
                 self.registry()
                     .pin_payloads(&verified, &descriptor, false)

@@ -483,7 +483,10 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
             );
 
             observed.interrupt.store(true, Ordering::Release);
-            request(&cluster, "Arm", json!({"label":"interrupt","after":100})).await?;
+            let armed = request(&cluster, "Arm", json!({"label":"interrupt","after":100})).await?;
+            let scheduled = armed["alarm"]
+                .as_i64()
+                .context("installed alarm deadline")?;
             cellar::asyncrt::timeout(TIMEOUT, async {
                 loop {
                     let changed = observed.changed.notified();
@@ -524,6 +527,10 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
             .context("retained alarm did not resume autonomously")?;
             let completed = wait_calls(&cluster, &history, 3).await?;
             ensure!(completed["calls"][2]["label"] == "interrupt");
+            ensure!(
+                completed["calls"][2]["at"] == scheduled,
+                "recovered alarm reported its discovery lease as the delivery deadline"
+            );
             ensure!(observed
                 .entries
                 .lock()

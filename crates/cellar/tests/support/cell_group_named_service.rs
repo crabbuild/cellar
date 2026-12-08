@@ -166,10 +166,29 @@ pub async fn restart_after_close(
 pub async fn restart_with_probe(
     cluster: &mut ManagedCluster,
     probe: impl for<'a> FnOnce(
-        &'a ManagedCluster,
+        &'a mut ManagedCluster,
         u8,
     ) -> futures_util::future::BoxFuture<'a, Result<()>>,
 ) -> Result<()> {
+    restart_closing(cluster, probe).await.map(drop)
+}
+
+/// Restart the retained voters and return each closed process's final
+/// performance counters. Work the old processes completed before they joined
+/// their close is visible only there: no restarted process inherits them.
+pub async fn restart_reporting(
+    cluster: &mut ManagedCluster,
+) -> Result<Vec<RaftPerformanceSnapshot>> {
+    restart_closing(cluster, |_, _| Box::pin(std::future::ready(Ok(())))).await
+}
+
+async fn restart_closing(
+    cluster: &mut ManagedCluster,
+    probe: impl for<'a> FnOnce(
+        &'a mut ManagedCluster,
+        u8,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>>,
+) -> Result<Vec<RaftPerformanceSnapshot>> {
     let generation = cluster
         .peers
         .first()
@@ -187,6 +206,7 @@ pub async fn restart_with_probe(
     )
     .await
     .context("close retained service voters before restart")?;
+    let closed = old_hosts.iter().map(RaftCells::performance).collect();
     probe(cluster, generation).await?;
     cluster.peers.clear();
     for (index, fixture) in cluster.fixtures.iter().enumerate() {
@@ -229,5 +249,5 @@ pub async fn restart_with_probe(
     grant(cluster)
         .await
         .context("grant retained service peers after restart")?;
-    Ok(())
+    Ok(closed)
 }

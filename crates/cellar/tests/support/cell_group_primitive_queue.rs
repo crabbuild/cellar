@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Case 4 through the public producer and Queue consumer on independent brokers.
+//! Cases 4 and 14 through the public producer and Queue consumer on
+//! independent brokers.
 #![allow(clippy::disallowed_methods)] // Outer fixture deadlines run outside all voters.
 
 use super::{
@@ -65,6 +66,18 @@ const DELIVERY: &[&str] = &[
 pub struct Queue {
     records: BTreeMap<Path, Vec<Record>>,
     pending: BTreeMap<Path, Operation>,
+    held: Option<crash::Held>,
+    recovered: Option<crash::Recovered>,
+}
+
+/// The transfer a minority must neither acknowledge nor commit.
+const MINORITY_TRANSFER: &str = "minority-refused";
+
+fn transfer(id: &str) -> Value {
+    json!([{
+        "transferId": id, "deadLetterSource": "primitive-q0",
+        "entry":{"id":id,"body":[1,2,3],"contentType":"bytes","size":3}
+    }])
 }
 
 struct Operation {
@@ -246,18 +259,28 @@ async fn deliveries_on(deployment: &Deployment, slot: usize) -> Result<Vec<Deliv
 }
 
 async fn drain(deployment: &Deployment, observer: usize, dead_count: f64) -> Result<()> {
+    let mut source = None;
+    let mut dead = None;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if count(&backlog(deployment, observer, "Q0").await?)? == 0.0
-                && count(&backlog(deployment, observer, "D0").await?)? == dead_count
-            {
-                return Ok::<_, anyhow::Error>(());
+            let source_count = count(&backlog(deployment, observer, "Q0").await?)?;
+            source = Some(source_count);
+            if source_count == 0.0 {
+                let observed = count(&backlog(deployment, observer, "D0").await?)?;
+                dead = Some(observed);
+                if observed == dead_count {
+                    return Ok::<_, anyhow::Error>(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .context("Queue delivery and settlement did not finish")?
+    .with_context(|| {
+        format!(
+            "Queue drain on voter {observer} timed out. Last observed Q0={source:?} and D0={dead:?}, expected Q0=0 and D0={dead_count}"
+        )
+    })?
 }
 
 fn check_deliveries(batches: &[DeliveredBatch], path: Path) -> Result<()> {
@@ -330,8 +353,7 @@ impl Queue {
         symbols: &[&'static str],
         step: &str,
         kind: OutcomeKind,
-        expected: &Value,
-        actual: &Value,
+        (expected, actual): (&Value, &Value),
         proof: &str,
     ) -> Result<()> {
         ensure!(expected == actual, "{} Queue {step}: {actual}", path.name());
@@ -388,12 +410,13 @@ impl Queue {
                 symbols,
                 name,
                 OutcomeKind::Committed,
-                &json!("primitive-q0"),
-                &reply["queue"],
+                (&json!("primitive-q0"), &reply["queue"]),
                 &deployment.configuration.minimum,
             )?;
             let expected_dead = (slot + usize::from(name == "send-batch")) as f64;
-            drain(deployment, observer, expected_dead).await?;
+            drain(deployment, observer, expected_dead)
+                .await
+                .with_context(|| format!("{tag} Queue baseline {name} on voter {slot}"))?;
         }
         check_deliveries(&deliveries(deployment).await?, path)?;
         let operation = Operation::new(path, "metrics", "Q0", Value::Null, None)?;
@@ -406,8 +429,7 @@ impl Queue {
             METRICS,
             "metrics",
             OutcomeKind::Observed,
-            &expected,
-            &observed,
+            (&expected, &observed),
             "none",
         )?;
         self.record(
@@ -415,8 +437,7 @@ impl Queue {
             DELIVERY,
             "delivery",
             OutcomeKind::Observed,
-            &expected,
-            &backlog(deployment, observer, "Q0").await?,
+            (&expected, &backlog(deployment, observer, "Q0").await?),
             "none",
         )
     }
@@ -428,17 +449,8 @@ impl Queue {
         path: Path,
         faults: &mut Faults,
     ) -> Result<()> {
-        let transfer = format!("lost-{}", path.name());
-        let operation = Operation::new(
-            path,
-            "transfer",
-            "D0",
-            json!([{
-                "transferId": transfer, "deadLetterSource": "primitive-q0",
-                "entry":{"id":transfer,"body":[1,2,3],"contentType":"bytes","size":3}
-            }]),
-            None,
-        )?;
+        let identity = format!("lost-{}", path.name());
+        let operation = Operation::new(path, "transfer", "D0", transfer(&identity), None)?;
         let upstream = operation
             .base(deployment, slot)
             .strip_prefix("http://")
@@ -456,15 +468,19 @@ impl Queue {
             count(&backlog(deployment, observer, "D0").await?)? == before + 1.0,
             "destination did not independently observe one accepted transfer"
         );
-        faults.push(path, "commit-reply-lost", &transfer);
+        faults.push(path, "commit-reply-lost", &identity);
         self.pending.insert(path, operation);
         Ok(())
     }
 
+    /// Replay the lost transfer through `replay` and count the destination
+    /// through `observer`. `dead` counts the dead letters the schedule has
+    /// already settled besides the three accepted transfers.
     async fn recover(
         &mut self,
         deployment: &Deployment,
-        slot: usize,
+        (replay, observer): (usize, usize),
+        dead: f64,
         path: Path,
         faults: &mut Faults,
     ) -> Result<()> {
@@ -475,14 +491,13 @@ impl Queue {
         let identity = pending.body["input"][0]["transferId"]
             .as_str()
             .context("transfer identity")?;
-        let observer = (slot + 2) % 3;
         let before = count(&backlog(deployment, observer, "D0").await?)?;
         ensure!(
-            before == 6.0,
-            "expected the three dead letters and three accepted transfer IDs"
+            before == dead + 3.0,
+            "expected {dead} dead letters and three accepted transfer IDs, observed {before}"
         );
         let reply = pending
-            .send(deployment, pending.base(deployment, (slot + 1) % 3))
+            .send(deployment, pending.base(deployment, replay))
             .await?;
         ensure!(reply == json!({"queue":"primitive-dlq0","accepted":true}));
         let after = count(&backlog(deployment, observer, "D0").await?)?;
@@ -496,11 +511,57 @@ impl Queue {
             &["cellar::sdk::queue::Producer::metrics"],
             identity,
             OutcomeKind::Observed,
-            &json!(before),
-            &json!(after),
+            (&json!(before), &json!(after)),
             "none",
         )
     }
+
+    /// The joined voter serves the held batch's settlement, and the
+    /// minority's transfer never committed.
+    async fn joined(&mut self, deployment: &Deployment, joined: usize) -> Result<()> {
+        self.recovered
+            .take()
+            .context("missing the settled crash batch")?
+            .retained(deployment, joined)
+            .await?;
+        let dead = peek(deployment, joined, "primitive-dlq0", 20).await?;
+        ensure!(
+            dead.len() == 7
+                && dead.iter().all(|row| {
+                    row["id"] != MINORITY_TRANSFER
+                        && row["provenance"]["transferId"] != MINORITY_TRANSFER
+                }),
+            "the minority Queue transfer survived recovery"
+        );
+        Ok(())
+    }
+}
+
+/// With one voter left, neither a DLQ transfer nor a strong backlog read may
+/// be acknowledged.
+async fn minority(deployment: &Deployment, survivor: usize) -> Result<()> {
+    let base = &deployment.slots[survivor].public;
+    let write = Operation::new(
+        Path::Native,
+        "transfer",
+        "D0",
+        transfer(MINORITY_TRANSFER),
+        None,
+    )?;
+    let read = Operation::new(Path::Native, "metrics", "D0", Value::Null, None)?;
+    let write_url = format!("{base}/native/queue/transfer");
+    let read_url = format!("{base}/native/queue/metrics");
+    let (write, read) = tokio::try_join!(
+        deployment.post(&write_url, &write.body),
+        deployment.post(&read_url, &read.body),
+    )?;
+    for (status, reply) in [write, read] {
+        ensure!(
+            status == 503 && reply["unresolved"].is_string(),
+            "minority Queue response: {status} {reply}"
+        );
+    }
+    Ok(())
 }
 
 impl FamilyDriver for Queue {
@@ -536,18 +597,63 @@ impl FamilyDriver for Queue {
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
-                match phase {
-                    Phase::Baseline => self.baseline(deployment, slot, path).await?,
-                    Phase::LoseReplies { leader: None } => {
-                        self.lose(deployment, slot, path, faults).await?
+            let paths = Path::APPLICATION.into_iter().enumerate();
+            match phase {
+                Phase::Baseline => {
+                    for (slot, path) in paths {
+                        self.baseline(deployment, slot, path).await?;
                     }
-                    Phase::Reconcile { joined: None } => {
-                        self.recover(deployment, slot, path, faults).await?
+                }
+                Phase::LoseReplies { leader } => {
+                    for (slot, path) in paths {
+                        self.lose(deployment, leader.unwrap_or(slot), path, faults)
+                            .await?;
                     }
-                    _ => anyhow::bail!("Queue retry driver received {phase:?}"),
+                }
+                Phase::Minority { survivor } => minority(deployment, survivor).await?,
+                Phase::Reconcile { joined: None } => {
+                    for (slot, path) in paths {
+                        let slots = ((slot + 1) % 3, (slot + 2) % 3);
+                        self.recover(deployment, slots, 3.0, path, faults).await?;
+                    }
+                }
+                Phase::Reconcile {
+                    joined: Some(joined),
+                } => {
+                    self.joined(deployment, joined).await?;
+                    // The leader schedule dead-lettered the held batch's
+                    // retried member before the joined voter replays.
+                    for path in Path::APPLICATION {
+                        self.recover(deployment, (joined, 0), 4.0, path, faults)
+                            .await?;
+                    }
                 }
             }
+            Ok(())
+        })
+    }
+
+    fn hold_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.held = Some(crash::hold(deployment, leader, faults).await?);
+            Ok(())
+        })
+    }
+
+    fn recover_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        _leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let held = self.held.take().context("missing the held crash batch")?;
+            self.recovered = Some(crash::recover(self, deployment, held, faults).await?);
             Ok(())
         })
     }

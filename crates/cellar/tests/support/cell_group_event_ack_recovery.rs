@@ -29,15 +29,46 @@ impl AckCut {
     }
 }
 
+pub(super) fn install_trace() {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
+}
+
+fn recovery_count(snapshot: &RaftPerformanceSnapshot, name: &str) -> u64 {
+    snapshot
+        .counters
+        .iter()
+        .find(|counter| counter.name == name)
+        .map_or(0, |counter| counter.value)
+}
+
+/// `closed` holds the final counters of the processes a retained restart
+/// closed. Their recovery can settle the obligation before they join the
+/// close, and no restarted process inherits that count.
 pub(super) async fn wait_for_settlement(
     cluster: &ManagedCluster,
     initial: &[RaftPerformanceSnapshot],
-    retained: bool,
+    closed: Option<&[RaftPerformanceSnapshot]>,
 ) -> Result<()> {
+    const CLAIMS: &str = "cell_binding_recovery_claims";
+    const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
+    ensure!(initial.len() == cluster.hosts.len());
+    ensure!(closed.is_none_or(|closed| closed.len() == initial.len()));
+    let retained = closed.is_some();
+    let settled_before_restart = closed.is_some_and(|closed| {
+        closed.iter().zip(initial).any(|(closed, before)| {
+            closed.source == before.source
+                && recovery_count(closed, SETTLEMENTS) > recovery_count(before, SETTLEMENTS)
+        })
+    });
     // No application request or receipt lookup may drive recovery here.
     cellar::asyncrt::timeout(Duration::from_secs(60), async {
         loop {
-            let mut settled = false;
+            let mut settled = settled_before_restart;
             for (host, before) in cluster.hosts.iter().zip(initial) {
                 let after = host.performance();
                 ensure!(
@@ -46,17 +77,10 @@ pub(super) async fn wait_for_settlement(
                 if !retained {
                     ensure!(before.source == after.source, "a live voter restarted");
                 }
-                let count = |snapshot: &RaftPerformanceSnapshot| {
-                    snapshot
-                        .counters
-                        .iter()
-                        .find(|c| c.name == "cell_binding_recovery_settlements")
-                        .map_or(0, |c| c.value)
-                };
                 settled |= if retained {
-                    count(&after) > 0
+                    recovery_count(&after, SETTLEMENTS) > 0
                 } else {
-                    count(&after) > count(before)
+                    recovery_count(&after, SETTLEMENTS) > recovery_count(before, SETTLEMENTS)
                 };
             }
             if settled {
@@ -66,10 +90,41 @@ pub(super) async fn wait_for_settlement(
         }
     })
     .await
-    .context("autonomous Ack obligation settlement without traffic")?
+    .with_context(|| {
+        let observations = cluster
+            .hosts
+            .iter()
+            .zip(initial)
+            .enumerate()
+            .map(|(voter, (host, before))| {
+                let after = host.performance();
+                let closed = closed.and_then(|closed| closed.get(voter)).map_or_else(
+                    String::new,
+                    |closed| {
+                        format!(
+                            ", closed claims {}, closed settlements {}",
+                            recovery_count(closed, CLAIMS),
+                            recovery_count(closed, SETTLEMENTS),
+                        )
+                    },
+                );
+                format!(
+                    "voter {voter}: claims {} to {}, settlements {} to {}, restarted {}{closed}",
+                    recovery_count(before, CLAIMS),
+                    recovery_count(&after, CLAIMS),
+                    recovery_count(before, SETTLEMENTS),
+                    recovery_count(&after, SETTLEMENTS),
+                    before.source != after.source,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!("autonomous Ack obligation settlement without traffic ({observations})")
+    })?
 }
 
 pub(super) async fn qualify(real: bool, minimum: Durability) -> Result<()> {
+    install_trace();
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for retained in [false, true] {
@@ -153,6 +208,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
+    fixture.directory_cache_bytes = Some(2 << 20);
     fixture.effects = Some(RaftEffectOptions {
         callback_timeout_ms: 5000,
         ..Default::default()
@@ -263,16 +319,16 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                 .command(&contract, input.clone(), original.clone())
                 .boxed();
             let call = cut.hold(call).await?;
-            let result = if retained {
+            let (result, closed) = if retained {
                 let (joined, result) = futures_util::future::join(
-                    Box::pin(named_service::restart(&mut cluster)),
+                    Box::pin(named_service::restart_reporting(&mut cluster)),
                     call,
                 )
                 .await;
-                joined.context("joined retained restart after committed Ack")?;
-                result
+                let closed = joined.context("joined retained restart after committed Ack")?;
+                (result, Some(closed))
             } else {
-                call.await
+                (call.await, None)
             };
             ensure!(
                 result
@@ -286,7 +342,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                 .unwrap()
                 .clone()
                 .context("actual committed Ack receipt")?;
-            wait_for_settlement(&cluster, &initial, retained).await?;
+            wait_for_settlement(&cluster, &initial, closed.as_deref()).await?;
             let ready = invoke(&cluster, &sink, 2, minimum, "RecoveryReady", json!(null)).await?;
             ensure!(
                 ready.result == b"true",

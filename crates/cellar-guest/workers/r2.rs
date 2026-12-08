@@ -206,7 +206,7 @@ pub(super) async fn execute(
                 Validation
             );
             let bucket = bucket(context, &binding, &key).context(Validation)?;
-            transport.response_capacity(context, limits)?;
+            let reservation = transport.reserve_response(context, limits)?;
             let result = bucket
                 .get(
                     context,
@@ -227,7 +227,7 @@ pub(super) async fn execute(
                 blob::GetResult::Body(body) => {
                     let metadata = serde_json::to_value(&body.object)?;
                     let response = body.into_response(context, 200, Vec::new())?;
-                    let frame = transport.retain_response(context, response, limits)?;
+                    let frame = reservation.publish(context, response, limits)?;
                     Ok(json!({"object":metadata,"response":frame}))
                 }
             }

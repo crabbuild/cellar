@@ -61,6 +61,8 @@ enum Purpose {
     CommandProbe,
     BindingRetirement,
     BindingReservation,
+    BindingAbort,
+    BindingRetireReservation,
     BindingPrepare,
     BindingCommand,
     BindingEventCommand,
@@ -277,6 +279,26 @@ impl QueryRoute {
         Ok(self)
     }
 
+    pub(crate) fn is_binding_abort(&self) -> bool {
+        self.purpose == Purpose::BindingAbort
+    }
+
+    pub(crate) fn for_binding_abort(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::BindingAbort;
+        Ok(self)
+    }
+
+    pub(crate) fn is_binding_retire_reservation(&self) -> bool {
+        self.purpose == Purpose::BindingRetireReservation
+    }
+
+    pub(crate) fn for_binding_retire_reservation(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::BindingRetireReservation;
+        Ok(self)
+    }
+
     pub fn for_binding_prepare(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::BindingPrepare;
@@ -330,6 +352,8 @@ impl QueryRoute {
             || self.is_command_probe()
             || self.is_binding_retirement()
             || self.is_binding_reservation()
+            || self.is_binding_abort()
+            || self.is_binding_retire_reservation()
             || self.is_binding_prepare()
             || self.is_enrollment()
             || self.is_receipt()

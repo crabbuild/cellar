@@ -1008,6 +1008,59 @@ verifier stores and releases journal locks before closing runtime/SQL ownership.
 Fresh verifier stores are required on restart. No unrelated domain work is joined
 through this archive-specific drain.
 
+### Binding source proof admission
+
+An admitted parent and its child can occupy every ordinary controller slot
+while the child waits for a linearizable source decision. Binding source
+proofs have an independent byte and item budget. A proof received from another
+replica uses a second budget so a node's outstanding outbound reads cannot
+exclude replies to other nodes' proofs. Each budget uses `max_commands` and
+`max_command_bytes` as its ceiling. Both retain admission through physical
+read completion and response delivery. The existing per-namespace dispatcher,
+request, SQL and archive limits also apply.
+
+Only the private binding source decision read can enter either budget. It
+still requires the original deadline, exact source identity and route,
+linearizable selection, and the declared durability proof. A positive S3
+decision also requires the independently archived cut and a fresh source check.
+
+### Source-proven read admission
+
+A handler running under framework dispatch can read a resource through its
+read binding. For example, an EventStream catalog retirement reads its broker's
+metadata before it commits. The handler's command and its binding parent can
+already occupy every ordinary controller slot on that node. Such a source-proven
+leaf read therefore uses an independent controller byte and item budget. A read
+received from another replica uses a second budget. Each uses `max_commands`
+and `max_command_bytes` as its ceiling, so a node reserves seven times
+`max_command_bytes` across its ordinary, S3, callback, proof and source-read
+lanes. Both budgets retain admission through physical read completion and
+response delivery. A read refused by a full lane is overloaded and retries
+only within its original deadline.
+
+A remote attempt carries an authenticated source-read marker after the
+durability minimum. The receiver admits a marked read only in its forwarded
+source-read lane. A binding source decision read never carries the marker: the
+sender refuses to encode it and the receiver refuses to decode it, so proofs
+stay in their own lanes. Public and operator reads stay in the ordinary lane.
+The per-namespace dispatcher bank still admits source reads with ordinary
+calls. Size `max_invocations` above the deepest same-namespace call chain.
+
+### Nested binding command admission
+
+A binding child takes an ordinary slot on its source's node; a remote target
+takes another on its receiver. A receiver's refusal is definite. A source-node
+refusal retries the same child identity within the original deadline, so a third
+command led from one node can wait for slots that its own parent and grandparent
+hold. Size `max_commands` above the deepest same-node chain of application
+calls. A framework caller whose durable obligation retains the operation makes
+one admission attempt instead and records the known refusal: EventStream
+catalog ingress leaves its broker command to maintenance this way. A target led
+from the source's node also admits the child's reservation in that node's
+ordinary lane. When the lane stays full, the reservation's bounded routing
+attempts end the eager attempt with an ambiguous failure. The catalog records
+that failure the same way, and maintenance resumes the same child identity.
+
 ### Local command S3 response gate
 
 `CellGroupDispatcher::with_s3` binds local command settlement to a controller in
@@ -1679,23 +1732,35 @@ The trusted recovery verifier independently replays the retained head for
 each selected range and checks the Fleet and directory roots again. A retained
 older hold cannot cover a newer S3 acknowledgement. The verified result
 includes required lineages from both sides of the transition, including initial
-members, retained membership bindings and permanent movement admissions. Fencing
-must revalidate the exact cuts and account for the platform's launch history
-before changing authority. `stage_transition_recovery_intent` saves the exact
-roots, holds and required lineages under a separate recovery operation ID.
+members, retained membership bindings and permanent movement admissions.
+`stage_transition_recovery_intent` saves the exact roots, initial holds and
+required lineages under a separate recovery operation ID.
 A restarted controller can reopen that selection even after a topology change.
 The recovery barrier selects the intent in the same directory CAS that orders
 transfer publication. It closes startup for both sides of the transfer and
 retains the Fleet disruption slot. Infrastructure fencing still has to revoke
 launch authority and stop all old writers before replacement publication.
-The managed fence request binds the intent digest and the selected directory
-barrier. Before contacting the authority, the controller reconstructs the
-locked transition scope and independently replays every selected cut. A
-conditional create retains the independently verified authority receipt.
-A retry reopens that receipt and verifies it with the authority again.
-The controller checks the barrier and cuts again before returning proof.
-If a late archive write advanced a cut, the receipt survives but that
-selection cannot authorize restoration.
+While that intent owns the directory, the controller freezes each selected
+registry at its current head using the same conditional write as archive
+publication. A publication that wins first becomes part of the recovery cut.
+The freeze prevents pending and future publications from changing the head.
+The initial holds give the controller the source routes and a lower bound for
+each cut. All freezes carry the same intent and barrier binding, so a retry
+after partial acquisition reopens the frozen heads and freezes the remaining
+registries under the original operation. The controller independently replays
+all frozen cuts and checks their topology and writer lineages before it records
+the cut set in Fleet.
+
+The managed fencing challenge binds the intent, directory barrier and frozen
+cut set. The authority uses its historical launch inventory to revoke old
+writers permanently. A conditional create retains its independently verified
+receipt. A retry reopens the same cuts and verifies the same receipt with the
+authority again. Replacement publication requires that proof and the frozen
+registries, so the later directory CAS can only publish from the selected heads.
+An operation left at the earlier protocol's fencing step can obtain the new
+challenge under the same operation ID. Its earlier receipt remains durable, and
+the authority must attest the new challenge and confirm permanent revocation
+again.
 The replacement plan retains a fresh birth and placement for each selected
 range, bound to that receipt and the exact directory mutation. A controller
 can reopen the plan after losing the write confirmation. Each source image
