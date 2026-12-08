@@ -138,3 +138,187 @@ async fn evicted_coverage_reloads_durable_state_and_retries_failed_reads() -> an
     domain.shutdown().await;
     result
 }
+
+/// Count GETs of permanent retirement records, which a settled idle node
+/// used to issue on every coverage question, nearly all answered 404.
+#[derive(Debug)]
+struct RetirementReads {
+    store: Arc<dyn ObjectStore>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl RetirementReads {
+    fn count(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for RetirementReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("retirement read counter")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for RetirementReads {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.store.put_opts(path, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.store.put_multipart_opts(path, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if path.as_ref().starts_with("cell-retirement/records/") {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.store.get_opts(path, opts).await
+    }
+
+    async fn delete(&self, path: &object_store::path::Path) -> object_store::Result<()> {
+        self.store.delete(path).await
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.store.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.store.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.store.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.store.copy_if_not_exists(from, to).await
+    }
+}
+
+#[tokio::test]
+async fn idle_coverage_questions_do_not_poll_missing_retirement_records() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let counted = Arc::new(RetirementReads {
+                store: objects.clone(),
+                reads: Default::default(),
+            });
+            let backend = LtxRepl::start(
+                directory.path(),
+                ReplicaStorage::new(counted.clone(), ReplicaStorageOptions::default())?,
+                ReplicationOptions {
+                    flush_interval: Duration::ZERO,
+                    compaction: None,
+                    ..Default::default()
+                },
+            )?;
+            // A held cell answers from its watermark, even for rows above it.
+            backend
+                .activate(ActivationOptions {
+                    cell: "Counter:held",
+                    epoch: 1,
+                    fresh: true,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await?;
+            let activation_reads = counted.count();
+            for _ in 0..100 {
+                backend.covered_txid("Counter:held", 1, u64::MAX).await;
+            }
+            assert_eq!(counted.count(), activation_reads);
+
+            // A covered row on a stream this node does not hold asks nothing.
+            backend.note_covered("Counter:idle", 1, 10);
+            for _ in 0..100 {
+                assert_eq!(backend.covered_txid("Counter:idle", 1, 10).await, 10);
+            }
+            assert_eq!(counted.count(), activation_reads);
+
+            // Uncovered rows and historical GC share one cached absence per
+            // root, including the root's facets.
+            for _ in 0..100 {
+                assert_eq!(backend.covered_txid("Counter:idle", 1, 11).await, 10);
+                assert_eq!(
+                    backend
+                        .observed_covered_txid("Counter:idle/facets/one", 1)
+                        .await,
+                    0
+                );
+            }
+            assert_eq!(counted.count(), activation_reads + 1);
+
+            // Once the absence expires, the next question observes a new
+            // record, which then answers every later question without a GET.
+            let retirements = crate::cell_runtime::retirement::Store::new(
+                Some((objects.clone(), String::new())),
+                directory.path(),
+            );
+            retirements
+                .begin(&crate::cell_runtime::retirement::Record::new(
+                    crate::cell_runtime::retirement::Evidence::Child {
+                        scope: "Counter:idle".into(),
+                        identity_digest: "b".repeat(64),
+                    },
+                )?)
+                .await?;
+            backend
+                .retirement_reads
+                .lock()
+                .unwrap()
+                .remove("Counter:idle");
+            let before = counted.count();
+            for _ in 0..100 {
+                assert_eq!(backend.covered_txid("Counter:idle", 1, 11).await, u64::MAX);
+                assert_eq!(
+                    backend
+                        .observed_covered_txid("Counter:idle/facets/one", 1)
+                        .await,
+                    u64::MAX
+                );
+            }
+            assert_eq!(counted.count(), before + 1);
+            // Admission barriers still read the record every time.
+            assert!(backend.restore_snapshot("Counter:idle").await.is_err());
+            assert!(backend.restore_snapshot("Counter:idle").await.is_err());
+            assert_eq!(counted.count(), before + 3);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
