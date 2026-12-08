@@ -14,6 +14,20 @@ import unittest.mock
 
 import primitive_coverage as coverage
 
+# CG-17 cases that no required cell names yet. A reviewed catalog refuses them,
+# so the reviewed fixture qualifies the plan without them. Remove a case here
+# when the inventory and requirements give it cells.
+UNSPECIFIED_CASES = frozenset({
+    "primitives_async_callbacks_commit_and_retry",
+    "primitives_async_nested_transactions_and_output_gates",
+    "primitives_blob_filesystem_recovery_closure",
+    "primitives_capability_inventory_and_deployment_bounds",
+    "primitives_due_work_recovery_without_requests",
+    "primitives_external_execution_fence_and_reconciliation",
+    "primitives_receipt_retention_pruning_and_recreation",
+    "primitives_schema_definition_and_deployment_changes",
+})
+
 
 def docker_event(kind, action, subject, *, time_ns=1, **attributes):
     if kind == "network":
@@ -594,8 +608,11 @@ class CoverageTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.revision = "a" * 40
         package = coverage.ROOT / coverage.PACKAGE
-        tasks = json.loads((package / "tasks.json").read_bytes())["tasks"]
-        cls.cases = {case["name"] for task in tasks if task["id"] == "CG-17" for case in task["test_cases"]}
+        tasks = json.loads((package / "tasks.json").read_bytes())
+        task = next(task for task in tasks["tasks"] if task["id"] == "CG-17")
+        task["test_cases"] = [case for case in task["test_cases"] if case["name"] not in UNSPECIFIED_CASES]
+        cls.tasks = cls.encode(tasks)
+        cls.cases = {case["name"] for case in task["test_cases"]}
         cls.contracts = {name: (package / name).read_bytes() for name in coverage.CONTRACTS}
         # Only this synthetic fixture uses a reviewed catalogue. The checked-in
         # partial inventory must refuse even this otherwise complete report.
@@ -1210,6 +1227,24 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_reviewed_catalog_needs_cells_for_every_case_but_the_verifiers(self):
+        moved = json.loads(self.contracts["primitive-inventory.json"])
+        next(entry for entry in moved["entries"] if entry["id"] == "workflow").update(
+            case="primitives_event_stream_outbox_inbox_replay")
+        planned = self.cases | UNSPECIFIED_CASES
+        for name, inventory, cases in (("entry moved off its only case", moved, self.cases),
+                                       ("planned case without cells", self.inventory, planned)):
+            contracts = dict(self.contracts)
+            contracts["primitive-inventory.json"] = self.encode(inventory)
+            with self.subTest(name), self.assertRaisesRegex(coverage.CoverageError, "without required cells"):
+                coverage.load_contracts(contracts, cases)
+        # The fixture plans the verifier's own cases without cells, and a
+        # partial catalog may still lack the rest.
+        self.assertLessEqual(coverage.VALIDATOR_CASES, self.cases)
+        contracts = dict(self.contracts)
+        contracts["primitive-inventory.json"] = self.encode(dict(self.inventory, status="partial"))
+        coverage.load_contracts(contracts, planned)
+
     def test_component_owner_catalog_remains_bounded(self):
         for count in (64, 65):
             contracts = dict(self.contracts)
@@ -1228,8 +1263,7 @@ class CoverageTests(unittest.TestCase):
         root = self.root / "source"
         package = root / coverage.PACKAGE
         package.mkdir(parents=True)
-        source_package = coverage.ROOT / coverage.PACKAGE
-        (package / "tasks.json").write_bytes((source_package / "tasks.json").read_bytes())
+        (package / "tasks.json").write_bytes(self.tasks)
         inventory = copy.deepcopy(self.inventory)
         for path in inventory["sdk_roots"]:
             self.put(f"source/{path}", b"pub use existing::Api;\n")

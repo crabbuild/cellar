@@ -138,20 +138,29 @@ still require the declared symbols, faults and deployment cells through their
 normal public APIs. The inventory is partial, several scenarios lack runnable
 drivers, and no complete coverage report is accepted.
 
-### Current-main audit at `5d96ef324`
+### Current-main audit at `f73830937`
 
 CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
 target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
-first six exercise scoped guest, Queue, SQL or KV paths. Case 31's
-manifest and refusal test passed on Linux. The other 25 still need named
-drivers that exercise their full oracles. The partial catalog lists 38
-entries, 2,473 classified symbols, 2,797 unclassified symbols and 6,560
-required coverage cells across 3,200 planned executions.
+first six exercise scoped guest, Queue, SQL or KV paths. The other 25 still
+need named drivers that exercise their full oracles. With the
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody),
+the partial catalog lists 38 entries, 2,619 classified symbols, 2,878
+unclassified symbols and 6,560 required coverage cells across 3,200 planned
+executions.
 
-The native macOS export audit resolves the `cellar-egress` re-exports and
-finds 85 required symbols missing from the catalog's classification. These
-include 67 container and egress exports, 12 verification and archive
-exports, five unmanaged replacement methods and the KV edit identity.
+No required cell names eight CG-17 cases: 1, 3, 8, 22, 23, 24, 28 and 29.
+`check-catalog` lists them as `cases_without_cells`, and a reviewed catalog
+refuses until each has cells. Only the verifier's own cases, 20 and 31, need
+none.
+
+The export audit passes in all three feature modes on macOS: 9,726 compiled
+symbols, 5,299 of them required. The `unclassified` list still holds 64
+exports outside the four groups that await an
+[owner decision](sdk-export-classification.md#unclassified-exports-and-options):
+46 from the Cloudflare, Daytona, Modal and Runloop provider modules, nine
+native SSE session exports and nine shared-facet database interfaces. They
+need entries under the classification rules.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
@@ -229,8 +238,20 @@ Create runs took 547–702 ms. These runs kept the original five-second
 deadline. The earlier intermittent latency remains open.
 The managed extent/S3 KV clock rerun on the same revision built and
 provisioned independent Docker voters. The runner stopped before the
-workload because the KV driver's declared coverage omits the six
-expiry-witness symbols now in the inventory.
+workload because the KV driver's declared coverage omitted six
+expiry-witness symbols that #318 had placed in the `kv-binding` entry.
+Every `kv-binding` execution stopped there, and the KV binding probe failed
+without a deployment. The symbols are harness instruments, not KV binding
+operations: the coverage app's ingress calls them to read each voter's KV
+expiry rows, and they live in the hidden `consensus::verification` module of
+unstable verification interfaces. A driver claim on its SDK, native and Axum
+paths would be false. The
+[catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody)
+moves `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
+`unclassified` with the other verification exports, which await an owner
+decision. The enum's three variants leave the catalog, because the audit
+requires an enum's variants only when one of them is classified. The probe
+now passes without a deployment; the Docker rerun is pending.
 
 The private S3 settlement output-loss fixture now arms the archive write
 fault at the committed command's typed output handoff. The old fixture

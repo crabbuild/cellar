@@ -932,7 +932,10 @@ inapplicable because infrastructure is unavailable or a feature implementation i
 missing. Feature-off regressions are separate required observations.
 
 `plan.py check_evidence` invokes the independent verifier for CG-17 and CG-15/16
-combined-source reruns. A `primitive_coverage` artifact in task evidence binds
+combined-source reruns. A reviewed catalog must give a required cell to every
+CG-17 case except the verifier's own, `primitives_complete_coverage_evidence`
+and `primitives_coverage_manifest_and_rejection`, so no case is accepted on its
+named test alone. A `primitive_coverage` artifact in task evidence binds
 the report to the contracts at its source revision. CG-15/16 additionally record
 `primitive_test_executable_sha256`, separate from their campaign executable.
 The [runner contract](../../../../tools/multi-raft/README.md#primitive-compatibility-evidence)
