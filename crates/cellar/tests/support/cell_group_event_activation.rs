@@ -46,6 +46,10 @@ pub async fn qualify(real: bool) -> Result<()> {
         let mut fixture =
             Fixture::with_definition_policies(rooted, definitions, app, store.clone()).await?;
         fixture.configuration = Some(configuration);
+        // The producer, broker and catalog namespaces share the fixture's 16-MiB
+        // bank with their invocation, binding-proof and route banks. Default
+        // 4-MiB directory caches overflow it before the host finishes startup.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 16 * 1024;
         fixture.effects = Some(RaftEffectOptions {

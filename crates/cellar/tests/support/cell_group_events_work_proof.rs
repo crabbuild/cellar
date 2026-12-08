@@ -120,10 +120,12 @@ impl Files {
             |r| r.get(0),
         )?;
         let (intents, last_child_deadline) = if has_intents {
+            // stage_intent leaves phase 0 (enrollment, no history hint) or 7 (reserved at the
+            // candidate in the same savepoint). A later phase means the first proof was missed.
             db.query_row(
                 "SELECT count(*), max(i.next_at) FROM __sys_raft_binding_intents i JOIN __sys_raft_receipts r
              ON i.parent_client=r.client_id AND i.parent_sequence=r.sequence
-             WHERE r.operation='__sys_raft_native_work' AND r.rpc_owner=1 AND r.rpc_step=?1 AND i.phase=0",
+             WHERE r.operation='__sys_raft_native_work' AND r.rpc_owner=1 AND r.rpc_step=?1 AND i.phase IN (0,7)",
                 [first.as_slice()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -409,6 +411,10 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 .await?;
         fixture.configuration = Some(declared);
         fixture.event_streams = vec![definition()];
+        // The producer, broker and catalog namespaces share the fixture's 16-MiB
+        // bank with their invocation, binding-proof and route banks. Default
+        // 4-MiB directory caches overflow it before the host finishes startup.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 384 << 10;
         fixture.cell_limits.events.max_event_bytes = 2048;
