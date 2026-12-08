@@ -7,7 +7,8 @@ use cellar::management::{
 };
 use cellar::raft_hosting::FleetRequestIdentity;
 use cellar::raft_verification::{
-    cell_groups::CellGroupBirthDisposition, cell_groups::CellGroupBirthSpec, InitialMember,
+    cell_groups::{CellGroupBirthDisposition, CellGroupBirthSpec},
+    InitialMember,
 };
 use cellar::raft_verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use cellar_logic::{

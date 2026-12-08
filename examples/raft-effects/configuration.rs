@@ -10,7 +10,8 @@ use cellar::raft_hosting::{
     InitialMember, ManifestLimits, RaftNamespaceConfig, RouteEpoch,
 };
 use cellar::raft_verification::{
-    cell_groups::CellGroupArchivePool, cell_groups::RangeDirectory, Catalog,
+    cell_groups::{CellGroupArchivePool, RangeDirectory},
+    Catalog,
 };
 use std::io::Write as _;
 

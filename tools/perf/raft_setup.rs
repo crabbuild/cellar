@@ -7,7 +7,8 @@ use cellar::raft_hosting::{
     CatalogOptions, CellGroupNodeLimits, InitialMember, RaftNamespaceConfig,
 };
 use cellar::raft_verification::{
-    cell_groups::CellGroupArchivePool, cell_groups::RangeDirectory, Catalog,
+    cell_groups::{CellGroupArchivePool, RangeDirectory},
+    Catalog,
 };
 use object_store::ObjectStore;
 use std::{

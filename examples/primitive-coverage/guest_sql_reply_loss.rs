@@ -8,10 +8,12 @@ use crate::{
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{CellGroupObservation, LeadershipTransfer};
 use cellar::{
-    application::consensus::command_request_digest, sdk::consensus::CellHistory,
-    sdk::consensus::CellId, sdk::consensus::CommandId, sdk::consensus::GroupHistory,
-    sdk::consensus::MemberId, sdk::consensus::NodeIdentity, sdk::consensus::ProcessGeneration,
-    sdk::consensus::RaftCells, sql_reply_loss_probe, sql_reply_loss_probe::Arm,
+    application::consensus::command_request_digest,
+    sdk::consensus::{
+        CellHistory, CellId, CommandId, GroupHistory, MemberId, NodeIdentity, ProcessGeneration,
+        RaftCells,
+    },
+    sql_reply_loss_probe::{self, Arm},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};

@@ -4,9 +4,10 @@
 
 use super::*;
 use crate::raft::{
-    cell_groups::CellGroupControllerError, completion::RuntimeError,
-    fleet_catalog::ManagedParkOperation, fleet_catalog::ManagedParkPhase,
-    fleet_catalog::ManagedParkSettlement, transport::TransportError,
+    cell_groups::CellGroupControllerError,
+    completion::RuntimeError,
+    fleet_catalog::{ManagedParkOperation, ManagedParkPhase, ManagedParkSettlement},
+    transport::TransportError,
 };
 use crate::raft_hosting::RaftGroupHandle;
 use cellar_logic::cell_group::GroupHistory;

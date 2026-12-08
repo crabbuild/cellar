@@ -10,7 +10,10 @@ use cellar::raft_verification::cell_groups::{
     CellGroupArchiveStore, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellId, CellImagePin,
     CellManifestLeaf, GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
 };
-use cellar::sdk::{consensus::RaftCells, consensus::RaftImageStorage, ExecutionDomain};
+use cellar::sdk::{
+    consensus::{RaftCells, RaftImageStorage},
+    ExecutionDomain,
+};
 use cellar_ltx::{
     generation::{open_immutable, GenerationStore, ReadServices},
     internal::{open_extent_image, CacheLimits, NodeExtentStore, EXTENT_BYTES},

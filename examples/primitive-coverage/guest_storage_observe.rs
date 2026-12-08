@@ -24,7 +24,7 @@ use axum::{
 };
 use cellar::raft_hosting::{FleetCapacityAttestation, RaftNamespaceRegistration};
 use cellar::sdk::{
-    consensus::CellId, consensus::NodeIdentity, consensus::RaftCells, consensus::RuntimeError,
+    consensus::{CellId, NodeIdentity, RaftCells, RuntimeError},
     ExecutionDomain,
 };
 use futures_util::future::{select, Either};

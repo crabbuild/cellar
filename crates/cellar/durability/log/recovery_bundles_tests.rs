@@ -4,8 +4,9 @@ use super::super::{log_to_wire, read_record, DurabilityOwner, LogState, OwnLog, 
 use super::*;
 use crate::embedding::Replication;
 use crate::{
-    bucket::Bucket, ownership_store::BucketOwnership, sdk::ExecutionDomain, sdk::ReplicaStorage,
-    sdk::ReplicaStorageOptions, sdk::ReplicationOptions,
+    bucket::Bucket,
+    ownership_store::BucketOwnership,
+    sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions},
 };
 use cellar_logic::{log_tier, CasGuard, LeaseCasOutcome, NodeLeaseRecord};
 use cellar_ltx::{

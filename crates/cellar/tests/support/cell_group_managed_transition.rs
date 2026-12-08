@@ -7,8 +7,8 @@ use cellar::raft_hosting::{
     ReopenedManagedCellGroupTransition,
 };
 use cellar::raft_verification::{
-    cell_groups::cell_routing_key, cell_groups::TransitionPhase, FleetChange, FleetMutation,
-    FleetTable,
+    cell_groups::{cell_routing_key, TransitionPhase},
+    FleetChange, FleetMutation, FleetTable,
 };
 
 use cellar::management::{

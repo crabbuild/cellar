@@ -4,8 +4,8 @@
 //! startup proof; turns never select roots or relax the offline engine collector.
 use super::resources::CollectibleExtents;
 use crate::application::consensus::{
-    group_client::resources::CollectionObserver, group_client::ControlServiceKind,
-    group_client::ControlServiceLease, RaftCells,
+    group_client::{resources::CollectionObserver, ControlServiceKind, ControlServiceLease},
+    RaftCells,
 };
 use crate::asyncrt::DomainToken;
 use crate::raft::budget::{Budget, Permit};

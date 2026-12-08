@@ -3,8 +3,12 @@
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{HostRaft, RaftNamespaceRegistration};
 use cellar::{
-    engine_api::WorkerConfigOptions, fleet::LoadedDeployment, sdk::consensus::Durability,
-    sdk::consensus::RaftImageStorage, sdk::Application, sdk::DeploymentGraph, sdk::Host,
+    engine_api::WorkerConfigOptions,
+    fleet::LoadedDeployment,
+    sdk::{
+        consensus::{Durability, RaftImageStorage},
+        Application, DeploymentGraph, Host,
+    },
 };
 use cellar_primitive_coverage::{
     configuration::{self, Config, Mode, Namespace, Target, INITIAL_VOTERS},

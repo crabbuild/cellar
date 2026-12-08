@@ -9,9 +9,9 @@ use cellar::raft_hosting::{
     RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
 };
 use cellar::sdk::{
-    consensus::CommandOptions, consensus::QueryConsistency, consensus::QueryOptions,
-    consensus::RaftCells, Application, Cell, CellIdentity, Context as AppContext, HandlerFuture,
-    Invocation, Node, Output, ShutdownMode,
+    consensus::{CommandOptions, QueryConsistency, QueryOptions, RaftCells},
+    Application, Cell, CellIdentity, Context as AppContext, HandlerFuture, Invocation, Node,
+    Output, ShutdownMode,
 };
 
 #[path = "cell_group_disaster_public_node.rs"]

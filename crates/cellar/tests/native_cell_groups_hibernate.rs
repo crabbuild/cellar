@@ -23,7 +23,8 @@ use cellar::raft_hosting::{
     RaftNodeDirectoryOptions,
 };
 use cellar::raft_verification::{
-    cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,
+    cell_groups::{CellRoutingError, CellRoutingFailure},
+    TransportError,
 };
 use cellar::sdk::{consensus::*, NodeOutcome, ShutdownMode};
 use futures_util::FutureExt;

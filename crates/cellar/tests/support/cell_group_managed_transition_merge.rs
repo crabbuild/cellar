@@ -9,12 +9,12 @@ use cellar::raft_hosting::{
     PartitionDecision, RaftPeerNode, ReopenedManagedCellGroupTransition, SplitReason,
 };
 use cellar::raft_verification::{
-    cell_groups::CellGroupArchiveHold, cell_groups::CellGroupArchiveTailLimits,
-    cell_groups::CellGroupArchiveTailPool, cell_groups::CellGroupBirth,
-    cell_groups::CellGroupCheckpointPool, cell_groups::CellGroupTransitionSource,
-    cell_groups::CellImagePin, cell_groups::CellRoutingError, cell_groups::CellRoutingFailure,
-    cell_groups::GroupRoute, FleetChange, FleetHistoryState, FleetMutation, FleetSnapshot,
-    FleetTable,
+    cell_groups::{
+        CellGroupArchiveHold, CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth,
+        CellGroupCheckpointPool, CellGroupTransitionSource, CellImagePin, CellRoutingError,
+        CellRoutingFailure, GroupRoute,
+    },
+    FleetChange, FleetHistoryState, FleetMutation, FleetSnapshot, FleetTable,
 };
 
 #[path = "cell_group_transition_archive_fault.rs"]

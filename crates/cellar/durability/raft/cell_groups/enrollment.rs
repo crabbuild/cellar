@@ -4,7 +4,7 @@
 //! never proof of leadership, a committed enrollment or a published image.
 
 use crate::application::consensus::{
-    group_protocol::CellGroupEntry, group_protocol::GroupCommand, group_protocol::GroupEntryLimits,
+    group_protocol::{CellGroupEntry, GroupCommand, GroupEntryLimits},
     ProtocolError,
 };
 use crate::raft_hosting::{ImageCommitment, LtxImage};
