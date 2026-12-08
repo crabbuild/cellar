@@ -140,10 +140,12 @@ drivers, and no complete coverage report is accepted.
 
 ### Current-main audit at `f73830937`
 
-CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. The declared test
-target has named entry points for cases 2, 4, 9, 14, 26, 30 and 31. The
-first six exercise scoped guest, Queue, SQL or KV paths. The other 25 still
-need named drivers that exercise their full oracles. With the
+CG-17 is `IN_PROGRESS` with **0 of 32 cases accepted**. Since #330 the
+declared test target names all 32 cases. Cases 2, 4, 9, 14, 26 and 30 run
+delivered drivers over scoped guest, Queue, SQL or KV paths, and case 31 runs
+the catalog oracle. The other 25 are ignored with their blockers and fail
+when run; the [case driver map](primitive-runner.md#case-driver-map) lists
+them. With the
 [catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody),
 the partial catalog lists 38 entries, 2,619 classified symbols, 2,878
 unclassified symbols and 6,560 required coverage cells across 3,200 planned
@@ -155,12 +157,23 @@ refuses until each has cells. Only the verifier's own cases, 20 and 31, need
 none.
 
 The export audit passes in all three feature modes on macOS: 9,726 compiled
-symbols, 5,299 of them required. The `unclassified` list still holds 64
-exports outside the four groups that await an
-[owner decision](sdk-export-classification.md#unclassified-exports-and-options):
-46 from the Cloudflare, Daytona, Modal and Runloop provider modules, nine
-native SSE session exports and nine shared-facet database interfaces. They
-need entries under the classification rules.
+symbols, 5,299 of them required. #333 classifies the 64 exports outside the
+four groups that await an
+[owner decision](sdk-export-classification.md#unclassified-exports-and-options)
+under the [same rules](sdk-export-classification.md#later-classifications).
+The 46 Cloudflare, Daytona, Modal and Runloop provider exports join
+`container`, the nine native SSE session exports join `websocket`, eight
+shared-facet database interfaces join `raft-sql-effects` and
+`RaftClass::facet_class` joins `auxiliary`. The catalog then lists 2,683
+classified symbols and 2,814 unclassified exports, with 6,560 required cells
+unchanged. Every unclassified export is in one of the four groups:
+`consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
+operator types 797, and Fleet durability, actor and host filesystem 164.
+
+The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
+supported. Their container cells need real provider accounts and stay open,
+not waived, until test accounts are provided. Provider keys live only in the
+private lab environment and are never committed.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
@@ -230,6 +243,12 @@ archive tracing enabled, passed all three paths. Its readback took 1,378 ms
 with 1,770 ms remaining, and the SDK source and target ran on the same
 voter. The four-run report retains the failed attempt alongside the three
 passes. The earlier deadline failures remain relevant.
+
+One more run at `7804b1553` kept the same deadlines and failed the same rewind
+assertion while other checkouts' builds ran on the host. Its readback batch
+took 1,943 ms with 1,600 ms left. Native HTTP and Axum read in 12 and 13 ms.
+The SDK callback took 1,530 ms across the same four phases
+([record](progress.md#cg-17-p0-kv-clock-rerun--2026-12-08)).
 
 On main `42d509387`, five real RustFS runs of the ordinary provider SDK
 matrix passed in both image modes and at both minima. Extent/S3 Create
@@ -314,7 +333,7 @@ exports still need classification.
 | Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
 | P0. Settle the exact child at capacity | Independent Docker voters with RustFS passed separate source and target leader kills with a full 128 KiB target and exhausted receipt and client quotas at materialized Quorum and extent S3. The extent-S3 same-group cut also passed. All returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Run the independent S3 WAL-pressure cut. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
-| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback. Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
+| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback, which missed its window again on `7804b1553` under other builds ([record](progress.md#cg-17-p0-kv-clock-rerun--2026-12-08)). Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
 | P0. Qualify provider, network and language owners | Supervised Destroy passed at materialized Quorum and extent S3. Engine runs also proved materialized Quorum provider restart, invocation relays and outbound interception after owner loss. Independent Docker and RustFS voters passed exact SQL reply loss on Node and V8 and both named Fetch reply-loss cuts on Node. All three runtimes passed hosted dependent typed RPC replay and parked context revocation. | Verify the lease callback and physical relay exit together on both Engine profiles. Implement the approved volume recovery fencing and validate capture and restore. Rerun the corrected CPython SQL, named Fetch and alarms. Close the compound S3 write deadline, prove forwarded delivery and held S3 recovery with independent guest voters, and run the 1,184 planned language cells for formal qualification. |
 | P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
 
