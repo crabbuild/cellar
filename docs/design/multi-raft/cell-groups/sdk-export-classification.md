@@ -6,7 +6,8 @@ Purpose: Record how CG17-01 assigned compiled SDK exports to primitive inventory
 
 Status: applied to `primitive-inventory.json` on main `282163de0`, after #247.
 The inventory stays `partial`: four groups remain in its `unclassified` list
-until their owners choose an option below.
+until their owners choose an option below. Exports added later outside those
+groups are [classified under the same rules](#later-classifications).
 
 ## Result
 
@@ -67,7 +68,7 @@ result, error and limit types go with those operations:
 | `event_stream`, `EventLimits`, `Context::stream` | `event-stream` |
 | `filesystem`, `FilesystemLimits`, `Storage::fs` | `filesystem` |
 | `blob`, `BlobLimits`, Raft immutable blobs | `blob` |
-| `websocket`, `Context` and `Response` WebSocket upgrades | `websocket` |
+| `websocket`, `Context` and `Response` WebSocket upgrades, `http::sse` and `Context` SSE sessions | `websocket` |
 | `cells`, Raft cell enrollment | `named-cell-bindings` |
 | `rpc`, `service`, `Request`, outbound HTTP, abort and request signals | `http-rpc` |
 | `storage`, `StoredClone`, `ListOptions` | `cell-storage` |
@@ -80,7 +81,8 @@ The finer splits follow existing precedent:
 
 - Root methods follow their family, as `Context::*` already did. For example,
   `Registry::rpc_service` joins `http-rpc` and `RaftClass::inbox` joins
-  `outbox-inbox`.
+  `outbox-inbox`. `RaftClass::cell_sse` joins `websocket`, and
+  `RaftClass::facet_class` joins `auxiliary` with `facets`.
 - `http` re-exports the web value types (`Url`, `Headers`, `FormData`, `Blob`,
   `File`, `SearchParams`, `UrlPattern`). They join `codecs` with `web`, which
   exports the same types. `Response` and the body types stay in `auxiliary`,
@@ -102,6 +104,9 @@ The finer splits follow existing precedent:
   - the class and context aliases, `CommandTransaction`, and the cell client
     (`RaftCells::cell`, `RaftCellHandle`, and its options, receipts, identities
     and dispatch errors) join `raft-sql-effects`;
+  - facet databases (`FacetDatabase` and the `CommandTransaction` and
+    `QueryContext` methods that edit, delete and read them) join
+    `raft-sql-effects`, because they are stored inside the parent cell's image;
   - Raft effect delivery joins `outbox-inbox`;
   - immutable in-SQL Raft Blob bytes join `blob`, because the payload case
     `primitives_payload_reference_publication_and_gc` covers them.
@@ -130,6 +135,27 @@ provider or backend. E2B refuses monitors, signals, ports, PTYs and snapshots
 before dispatch, and Vercel does not advertise them. Some backends also refuse
 resumable parts. `refusals` cannot express these, because the verifier applies
 an entry's refusals to every cell of that entry.
+
+## Later classifications
+
+After #247, 64 required exports outside the four groups below joined the
+`unclassified` list instead of an entry. They follow the rules above:
+
+| Exports | Entry | Contract |
+| --- | --- | --- |
+| 46 from the `cellar_container` `cloudflare`, `daytona`, `modal` and `runloop` provider modules | `container` | Hosted sandbox providers, like `e2b` and `vercel` |
+| 9: `http::sse`, `SseSession` and its methods, the `Context` SSE methods and `RaftClass::cell_sse` | `websocket` | SSE sessions are shared session rows with the reserved `text/event-stream` protocol; their events use the same output proof |
+| 8: `FacetDatabase` and its methods, `CommandTransaction::with_facet_database`, `CommandTransaction::delete_facet_subtree` and `QueryContext::read_facet_database` | `raft-sql-effects` | Facet databases are bounded SQLite images inside the parent cell's authenticated image, edited in its command transaction and read from the query's committed image |
+| 1: `RaftClass::facet_class` | `auxiliary` | It admits `facets` factories into the parent's deployment schema |
+
+The `websocket`, `raft-sql-effects` and `auxiliary` entries gained the defining
+files of their new symbols as owners, and contract text for SSE rows and
+recovery, facet database images and facet factories. The `container` entry
+stays at its limit of 64 owners; its crate root owns the provider modules.
+
+No entry, path or cell changed. The ledger obligations grow by 18,240 rows:
+13,800 in the 300 `container` cells, 1,836 in the 204 `websocket` cells, 2,400
+in the 300 `raft-sql-effects` cells and 204 in the 204 `auxiliary` cells.
 
 ## Unclassified exports and options
 

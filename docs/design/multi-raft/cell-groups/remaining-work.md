@@ -155,12 +155,23 @@ refuses until each has cells. Only the verifier's own cases, 20 and 31, need
 none.
 
 The export audit passes in all three feature modes on macOS: 9,726 compiled
-symbols, 5,299 of them required. The `unclassified` list still holds 64
-exports outside the four groups that await an
-[owner decision](sdk-export-classification.md#unclassified-exports-and-options):
-46 from the Cloudflare, Daytona, Modal and Runloop provider modules, nine
-native SSE session exports and nine shared-facet database interfaces. They
-need entries under the classification rules.
+symbols, 5,299 of them required. #333 classifies the 64 exports outside the
+four groups that await an
+[owner decision](sdk-export-classification.md#unclassified-exports-and-options)
+under the [same rules](sdk-export-classification.md#later-classifications).
+The 46 Cloudflare, Daytona, Modal and Runloop provider exports join
+`container`, the nine native SSE session exports join `websocket`, eight
+shared-facet database interfaces join `raft-sql-effects` and
+`RaftClass::facet_class` joins `auxiliary`. The catalog then lists 2,683
+classified symbols and 2,814 unclassified exports, with 6,560 required cells
+unchanged. Every unclassified export is in one of the four groups:
+`consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
+operator types 797, and Fleet durability, actor and host filesystem 164.
+
+The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
+supported. Their container cells need real provider accounts and stay open,
+not waived, until test accounts are provided. Provider keys live only in the
+private lab environment and are never committed.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
