@@ -168,9 +168,10 @@ unchanged. Every unclassified export is in one of the four groups:
 `consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
 operator types 797, and Fleet durability, actor and host filesystem 164.
 
-Container cells for the hosted providers (e2b, Vercel, Cloudflare, Daytona,
-Modal and Runloop) need real provider accounts. They stay open, not waived,
-until the owner decides how hosted providers are qualified.
+The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
+supported. Their container cells need real provider accounts and stay open,
+not waived, until test accounts are provided. Provider keys live only in the
+private lab environment and are never committed.
 
 The [TLA+ audit](qualification.md#bounded-tla-model-checking) retains the
 previous late-archive progress and publication counterexamples as historical
