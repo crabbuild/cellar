@@ -153,6 +153,34 @@ async fn alarms(hold_callback: bool, rearm_hot: bool) -> Result<()> {
                 b"armed"
             );
         }
+        if rearm_hot {
+            // Rotation is defined only between due cells. Each alarm matures
+            // 50 ms after its own Arm, so a controller started before the later
+            // one runs the re-armed cell alone and the oracle measures timing.
+            controller::wait_for(async || {
+                let mut due = 0;
+                for cell in [&a, &b] {
+                    let selected = match fixture.runtimes[0]
+                        .reconciliation_authority(route.history, cell.clone())
+                        .await
+                    {
+                        Ok(selected) => selected,
+                        Err(RuntimeError::NotReady) => return Ok(false),
+                        Err(error) => return Err(error.into()),
+                    };
+                    let alarm = selected.cell().effects.next_alarm_unix_millis;
+                    due = due.max(alarm.context("armed alarm")?);
+                }
+                let now = fixture
+                    .cluster
+                    .domain
+                    .run(async { cellar::asyncrt::wall_ms().max(0) as u64 })
+                    .await?;
+                Ok(now >= due)
+            })
+            .await
+            .context("both armed cells due before the controller starts")?;
+        }
         // Seed already committed due work before starting the node controller.
         // Its initial marker hints, not another client request or fixture pump,
         // must discover both cells; one-slot admission stays unchanged.
