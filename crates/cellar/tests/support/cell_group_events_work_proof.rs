@@ -409,6 +409,10 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 .await?;
         fixture.configuration = Some(declared);
         fixture.event_streams = vec![definition()];
+        // The producer, broker and catalog namespaces share the fixture's 16-MiB
+        // bank with their invocation, binding-proof and route banks. Default
+        // 4-MiB directory caches overflow it before the host finishes startup.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 384 << 10;
         fixture.cell_limits.events.max_event_bytes = 2048;
