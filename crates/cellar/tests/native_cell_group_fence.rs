@@ -1,10 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Public receipt verification; platform permanence is qualified separately.
+use cellar::raft_hosting::FleetTransitionRecoveryFenceRequest;
 use cellar::raft_hosting::{
     CellGroupDisasterFenceRequest, CellGroupPermanentFenceAuthority, DisasterFenceAuthority,
 };
-use cellar::sdk::fleet_operations::FleetTransitionRecoveryFenceRequest;
 use ed25519_dalek::{Signer as _, SigningKey};
 
 fn certificate(key: &SigningKey, request: [u8; 32], inventory: [u8; 32]) -> Vec<u8> {

@@ -8,8 +8,16 @@ mod startup;
 
 use crate::*;
 use anyhow::Context;
+use cellar::management::{
+    RaftFleetControl, RaftFleetPreparedRecoveryRange, RaftFleetTransitionRecoverySelection,
+    RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
+};
 use cellar::raft_hosting::{CellGroupRecoveryPool, FleetCatalog};
-use cellar::sdk::{consensus::*, fleet_operations::*, *};
+use cellar::raft_hosting::{
+    FleetFencedTransitionRecovery, FleetRecoveryRangeReservation,
+    FleetTransitionRecoveryReplacement,
+};
+use cellar::sdk::{consensus::*, *};
 use serde::Deserialize;
 use std::sync::Mutex;
 use tokio::net::TcpListener;

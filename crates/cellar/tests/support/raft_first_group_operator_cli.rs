@@ -2,8 +2,11 @@
 
 //! A fixture admin with the same routed control and CLI as an operator.
 use anyhow::{ensure, Context as _, Result};
+use cellar::management::{
+    RaftFleetControl, RaftFleetFirstGroupPlan, RaftFleetFirstGroupVoter, RaftFleetStatus,
+};
 use cellar::raft_hosting::RaftManagedFirstGroupRequest;
-use cellar::{asyncrt::TaskHandle, bucket::Bucket, sdk::fleet_operations::*, sdk::ExecutionDomain};
+use cellar::{asyncrt::TaskHandle, bucket::Bucket, sdk::ExecutionDomain};
 use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
 use serde_json::Value;
 use std::time::Duration;

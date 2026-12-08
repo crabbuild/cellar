@@ -329,7 +329,7 @@ pub(super) fn source_fenced(state: Option<&Arc<State>>) -> Result<()> {
 pub(super) async fn verify_recovered(
     state: Option<&Arc<State>>,
     hosts: &[RaftCells],
-    plan: &cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft_hosting::FleetTransitionRecoveryReplacement,
 ) -> Result<()> {
     let Some(state) = state else {
         return Ok(());

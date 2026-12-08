@@ -30,11 +30,18 @@ mod reclamation;
 mod settlement;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::management::{
+    RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetTransitionAdmission,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
+    RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup, RaftFleetTransitionPartition,
+    RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
+    RaftFleetTransitionSourceSealRequest,
+};
 use cellar::raft_hosting::{
     CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
 };
 use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
-use cellar::sdk::{consensus::*, fleet_operations::*, *};
+use cellar::sdk::{consensus::*, *};
 use managed_fixture::{leader, movement, seed_cells, ArchiveSetup, ManagedCluster, TIMEOUT};
 use std::{
     collections::BTreeSet,

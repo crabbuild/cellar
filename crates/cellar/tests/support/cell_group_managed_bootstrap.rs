@@ -135,7 +135,7 @@ async fn managed_namespace_provisioning_replays_lost_confirmation() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_fleet_connection_requires_each_namespace_minimum() -> Result<()> {
     use cellar::bucket::{Bucket, StorageBackend};
-    use cellar::sdk::fleet_operations::{RaftFleetConnection, RaftFleetControl};
+    use cellar::management::{RaftFleetConnection, RaftFleetControl};
     use serde_json::json;
     let application: Arc<dyn Application> = Arc::new(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,

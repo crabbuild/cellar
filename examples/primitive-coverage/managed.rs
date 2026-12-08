@@ -10,6 +10,7 @@ use crate::configuration::{
     PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::management::RaftFleetControl;
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogError, CellGroupControllerError,
     CellGroupStartupError, DirectoryLimits, FleetCapacityAttestation, FleetCatalog,
@@ -19,8 +20,8 @@ use cellar::raft_hosting::{
     RaftRuntimeOptions, ReplicaLogOptions, RuntimeError, TransportOptions,
 };
 use cellar::sdk::{
-    consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
-    NativeRaftNode, NodeRaftConfig, NodeRaftListeners,
+    consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
+    NodeRaftListeners,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};

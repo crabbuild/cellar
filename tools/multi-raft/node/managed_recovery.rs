@@ -3,11 +3,24 @@
 //! One bounded controller step per process. Descriptive IDs reopen SDK proofs;
 //! no serialized receipt, observation or local cache grants serving authority.
 use super::*;
+use cellar::management::{
+    RaftFleetConnection, RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode,
+    RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
+    RaftFleetOutcome, RaftFleetRegisterNode, RaftFleetStableRecoveryBasis,
+    RaftFleetStableRecoveryRequest, RaftFleetTransitionAdmissionRequest,
+    RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup,
+    RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
+    RaftFleetTransitionRecoveryBasis, RaftFleetTransitionRecoverySelection,
+    RaftFleetTransitionSourceSealRequest,
+};
 use cellar::raft_hosting::{
     CellGroupBirthSpec, CellGroupPermanentFenceAuthority, DirectoryPublication, InitialMember,
     RouteEpoch,
 };
-use cellar::sdk::{consensus::*, fleet_operations::*};
+use cellar::raft_hosting::{
+    FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryReplacement,
+};
+use cellar::sdk::consensus::*;
 use serde::Deserialize;
 use std::io::Read as _;
 

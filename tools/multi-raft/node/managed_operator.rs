@@ -3,10 +3,10 @@
 //! Disposable operator handoff: each invocation opens the existing S3 roots
 //! and private replay stores. The infrastructure controller signs externally.
 use super::*;
-use cellar::raft_hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
-use cellar::sdk::fleet_operations::{
+use cellar::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetTransitionRecoverySelection,
 };
+use cellar::raft_hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 use serde::Deserialize;
 
 /// The verification and recovery envelope a managed deployment selects. Voters

@@ -2,6 +2,11 @@
 
 //! Configured RF3 placement drives actual SQL, archives, split and merge.
 use super::*;
+use cellar::management::{
+    RaftFleetAutomaticPartitionOptions, RaftFleetPartitionExecutionPolicy,
+    RaftFleetPartitionPlacementPolicy, RaftFleetPartitionPressure, RaftFleetPartitionScheduler,
+    RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
+};
 use cellar::raft_hosting::{CellGroupRecoveryLimits, LeadershipTransfer, PartitionPolicy};
 use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;

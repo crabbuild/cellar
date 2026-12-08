@@ -2,6 +2,9 @@
 
 //! Automatic discovery and rooted admission recovery feed the actual worker.
 use super::*;
+use cellar::management::{
+    RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
+};
 use cellar::raft_hosting::{
     FleetCatalogError, PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason,
 };

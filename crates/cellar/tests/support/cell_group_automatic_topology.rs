@@ -6,7 +6,7 @@ use cellar::raft_hosting::{
     FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait, FleetCatalog,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetRequestIdentity,
     FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyIntentRequest,
-    FleetTopologyPhase, LearnerActivation,
+    FleetTopologyPhase, FleetTopologyPolicy, LearnerActivation,
 };
 use cellar::raft_verification::FleetTable;
 use cellar_logic::consensus::{MemberId, ProposalId};

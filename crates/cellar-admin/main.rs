@@ -35,7 +35,7 @@ struct FleetConfig {
     #[serde(default)]
     allow_public_peers: bool,
     #[serde(default)]
-    raft: Option<cellar::sdk::fleet_operations::RaftFleetConnection>,
+    raft: Option<cellar::management::RaftFleetConnection>,
 }
 
 #[derive(Deserialize)]
@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
                 let mut client =
                     cellar::management::FleetClient::new(bucket.clone(), fleet.allow_public_peers);
                 if let Some(connection) = fleet.raft {
-                    let control = cellar::sdk::fleet_operations::RaftFleetControl::connect(
+                    let control = cellar::management::RaftFleetControl::connect(
                         &domain,
                         bucket,
                         connection,

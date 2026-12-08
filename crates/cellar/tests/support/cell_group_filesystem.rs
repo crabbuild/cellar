@@ -3,10 +3,10 @@
 //! Filesystem isolation, transaction authority and retained RF3 recovery.
 
 use super::*;
-use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
-use cellar::sdk::fleet_operations::{
+use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
+use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
 
 struct Files {
     fs: Filesystem,

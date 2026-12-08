@@ -23,8 +23,7 @@ mod archive_fault;
 #[allow(dead_code)]
 #[path = "cell_group_managed_stable_recovery.rs"]
 pub(crate) mod stable;
-use cellar::sdk::fleet_operations::{
-    FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryFenceRequest,
+use cellar::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
     RaftFleetTransitionAdmission, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
@@ -32,6 +31,9 @@ use cellar::sdk::fleet_operations::{
     RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
     RaftFleetTransitionResume, RaftFleetTransitionResumeStep, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSealRequest,
+};
+use cellar::raft_hosting::{
+    FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryFenceRequest,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1527,7 +1529,7 @@ async fn run_inner(
 }
 
 pub(crate) struct SelectedDisasterRecovery {
-    pub(crate) intent: cellar::sdk::fleet_operations::FleetTransitionRecoveryIntent,
+    pub(crate) intent: cellar::raft_hosting::FleetTransitionRecoveryIntent,
     pub(crate) principal: String,
     pub(crate) routed: Vec<(CellHistory, i64)>,
     pub(crate) receipts: Vec<CommandReceipt>,
@@ -1678,7 +1680,7 @@ pub(crate) async fn recover_selected(
         TIMEOUT,
     ))
     .await?;
-    let portable: cellar::sdk::fleet_operations::RaftFleetTransitionRecoverySelection =
+    let portable: cellar::management::RaftFleetTransitionRecoverySelection =
         serde_json::from_slice(&serde_json::to_vec(&portable)?)?;
     let challenge: serde_json::Value = serde_json::from_slice(&challenge)?;
     ensure!(challenge["request_digest"] == portable.fence_digest);
@@ -2021,7 +2023,7 @@ async fn check_recovery_voter_reservations(
     fresh: &RaftFleetControl,
     namespace: &str,
     fenced: &Arc<FleetFencedTransitionRecovery>,
-    plan: &Arc<cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement>,
+    plan: &Arc<cellar::raft_hosting::FleetTransitionRecoveryReplacement>,
     sql: &RecoveryScenario<'_>,
 ) -> Result<()> {
     let routed = sql.routed;
@@ -2581,7 +2583,7 @@ async fn restart_recovery_voter(
 
 async fn check_recovered_sql(
     voters: &[RecoveryVoter],
-    plan: &cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft_hosting::FleetTransitionRecoveryReplacement,
     fenced: &FleetFencedTransitionRecovery,
     sql: &RecoveryScenario<'_>,
     activations: &[(GroupHistory, LogPosition)],
@@ -3045,7 +3047,7 @@ async fn admit_merge(
     child: GroupHistory,
     operation: ProposalId,
 ) -> Result<(
-    cellar::sdk::fleet_operations::RaftFleetTransitionAdmission,
+    cellar::management::RaftFleetTransitionAdmission,
     FleetSnapshot,
 )> {
     let fixture = &cluster.fixtures[0];
@@ -3730,7 +3732,7 @@ async fn start_voter(
 }
 
 fn assert_recovery_lineages(
-    restored: &cellar::sdk::fleet_operations::RaftFleetVerifiedTransitionRecovery,
+    restored: &cellar::management::RaftFleetVerifiedTransitionRecovery,
     expected: &[(GroupHistory, usize, FleetNodeSpec)],
 ) -> Result<()> {
     let required = restored.required_voter_lineages();

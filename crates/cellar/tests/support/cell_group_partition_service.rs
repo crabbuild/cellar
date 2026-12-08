@@ -2,6 +2,11 @@
 
 //! Node-owned automatic selection, cold recovery and joined cancellation.
 use super::*;
+use cellar::management::{
+    RaftFleetFailure, RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlanContext,
+    RaftFleetPartitionPlanner, RaftFleetPartitionPressure, RaftFleetPartitionRecommendation,
+    RaftFleetPartitionService, RaftFleetPartitionServiceOptions,
+};
 use cellar::raft_hosting::FleetCatalogError;
 use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize};

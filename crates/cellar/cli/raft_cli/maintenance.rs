@@ -2,6 +2,10 @@
 
 //! Submit once, validate the exact human scope, then poll only read-only status.
 use super::*;
+use crate::management::{
+    RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction, RaftFleetMaintenancePhase,
+    RaftFleetMaintenanceStatus, RaftFleetNodeOperation,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {

@@ -15,14 +15,12 @@ type PhysicalVoter = (NodeId, DiskLineage, IncarnationId);
 /// that boundary; its key-only adapter cannot initiate a physical fence.
 pub(super) async fn verify_rustfs_operator(
     fixture: &Fixture,
-    selected: &cellar::sdk::fleet_operations::RaftFleetTransitionRecoverySelection,
+    selected: &cellar::management::RaftFleetTransitionRecoverySelection,
     principal: &str,
     store: &crate::rustfs_operator::OperatorStoreConfig,
     receipt: [u8; 32],
 ) -> Result<()> {
-    use cellar::sdk::fleet_operations::{
-        RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
-    };
+    use cellar::management::{RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope};
     use serde_json::json;
     let connection = RaftFleetConnection {
         cluster_id: hex::encode(fixture.declaration.namespace.cluster.bytes()),

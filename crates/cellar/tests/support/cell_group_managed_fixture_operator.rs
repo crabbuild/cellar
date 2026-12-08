@@ -3,11 +3,23 @@
 //! Real operator CLI and admin admission for the managed fixture.
 
 use super::*;
+use cellar::management::{
+    RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupPublish,
+    RaftFleetFirstGroupStandby, RaftFleetOutcome, RaftFleetTransitionActivation,
+    RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
+    RaftFleetTransitionBasis, RaftFleetTransitionChildSetup, RaftFleetTransitionChildSetupRequest,
+    RaftFleetTransitionPreparation, RaftFleetTransitionPrepareRequest,
+    RaftFleetTransitionPublication, RaftFleetTransitionPublishRequest, RaftFleetTransitionResume,
+    RaftFleetTransitionResumeAcceptance, RaftFleetTransitionSealAuthorization,
+    RaftFleetTransitionSealRequest, RaftFleetTransitionSourceArchive, RaftFleetTransitionSourceCut,
+    RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSeal,
+    RaftFleetTransitionSourceSealRequest, RaftFleetTransitionStatus,
+};
 use cellar::raft_hosting::{
     CellGroupRecoveryPool, CellGroupStartupError, FleetGroupArchiveVerifier,
     FleetGroupAuthorization, RaftManagedFirstGroupRequest,
 };
-use cellar::sdk::fleet_operations::*;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 #[path = "raft_first_group_operator_cli.rs"]

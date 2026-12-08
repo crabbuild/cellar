@@ -13,6 +13,11 @@ pub mod storage_fault;
 pub mod managed_fixture;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::management::{
+    RaftFleetControl, RaftFleetFirstGroupVoter, RaftFleetParkPhase, RaftFleetParkRequest,
+    RaftFleetParkStatus, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
+    RaftFleetTransitionGroup, RaftFleetTransitionPartition,
+};
 use cellar::raft_hosting::FleetBootBinding;
 use cellar::raft_hosting::{
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftNodeDirectoryOptions,
@@ -21,15 +26,7 @@ use cellar::raft_hosting::{
 use cellar::raft_verification::{
     cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,
 };
-use cellar::sdk::{
-    consensus::*,
-    fleet_operations::{
-        RaftFleetControl, RaftFleetFirstGroupVoter, RaftFleetParkPhase, RaftFleetParkRequest,
-        RaftFleetParkStatus, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
-        RaftFleetTransitionGroup, RaftFleetTransitionPartition,
-    },
-    NodeOutcome, ShutdownMode,
-};
+use cellar::sdk::{consensus::*, NodeOutcome, ShutdownMode};
 use futures_util::FutureExt;
 use managed_fixture::{
     counter_class, inspect_current, leader, movement, request, seed_cells, start_node,
@@ -559,7 +556,7 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
         .await
         .expect_err("lost admission confirmation must be an unknown result");
     ensure!(
-        lost.outcome == cellar::sdk::fleet_operations::RaftFleetOutcome::Unknown,
+        lost.outcome == cellar::management::RaftFleetOutcome::Unknown,
         "wrong lost-confirmation outcome: {lost:?}"
     );
     let pending = control
@@ -853,10 +850,10 @@ async fn exercise_park_admission(
     ensure!(
         matches!(
             failure.code,
-            cellar::sdk::fleet_operations::RaftFleetFailureCode::WaitTimeout
-                | cellar::sdk::fleet_operations::RaftFleetFailureCode::Blocked
-                | cellar::sdk::fleet_operations::RaftFleetFailureCode::Busy
-                | cellar::sdk::fleet_operations::RaftFleetFailureCode::Unavailable
+            cellar::management::RaftFleetFailureCode::WaitTimeout
+                | cellar::management::RaftFleetFailureCode::Blocked
+                | cellar::management::RaftFleetFailureCode::Busy
+                | cellar::management::RaftFleetFailureCode::Unavailable
         ),
         "unexpected park refusal: {failure:?}"
     );
@@ -1018,9 +1015,9 @@ async fn exercise_topology_park_admission(cluster: &mut ManagedCluster) -> Resul
     ensure!(
         matches!(
             rejected.code,
-            cellar::sdk::fleet_operations::RaftFleetFailureCode::Conflict
-                | cellar::sdk::fleet_operations::RaftFleetFailureCode::Blocked
-                | cellar::sdk::fleet_operations::RaftFleetFailureCode::Busy
+            cellar::management::RaftFleetFailureCode::Conflict
+                | cellar::management::RaftFleetFailureCode::Blocked
+                | cellar::management::RaftFleetFailureCode::Busy
         ),
         "unexpected topology park refusal: {rejected:?}"
     );

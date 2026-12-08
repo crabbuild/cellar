@@ -11,7 +11,7 @@ use cellar::raft_verification::{
     FleetTable,
 };
 
-use cellar::sdk::fleet_operations::{
+use cellar::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetTransitionGroup,
     RaftFleetTransitionSealRequest, RaftFleetTransitionSourceSealRequest,
 };

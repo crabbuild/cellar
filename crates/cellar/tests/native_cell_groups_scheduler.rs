@@ -29,12 +29,18 @@ mod fanout;
 mod segment_credit;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::management::{
+    RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
+    RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild, RaftFleetTransitionGroup,
+    RaftFleetTransitionPartition,
+};
 use cellar::raft_hosting::{
     FleetCatalogError, FleetRequestIdentity, LogOpenMode, PartitionLimits, PartitionLoad,
     PartitionPolicy, SplitReason, WaitReason,
 };
 use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
-use cellar::sdk::{consensus::*, fleet_operations::*};
+use cellar::sdk::consensus::*;
 use managed_fixture::{
     leader, movement, request, seed_cells, ManagedCluster, SeededCells, TIMEOUT,
 };

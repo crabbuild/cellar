@@ -304,7 +304,7 @@ pub enum FirstGroupSetup {
 
 #[derive(Default)]
 struct StartOptions {
-    partitions: Option<cellar::sdk::fleet_operations::RaftFleetAutomaticPartitionOptions>,
+    partitions: Option<cellar::management::RaftFleetAutomaticPartitionOptions>,
     roots: Option<Vec<tempfile::TempDir>>,
     filesystems: Option<Vec<Arc<dyn cellar_ltx::FileSystem>>>,
 }
@@ -483,7 +483,7 @@ impl ManagedCluster {
         rooted: bool,
         spares: &[u8],
         store: Arc<fault::Store>,
-        partitions: cellar::sdk::fleet_operations::RaftFleetAutomaticPartitionOptions,
+        partitions: cellar::management::RaftFleetAutomaticPartitionOptions,
     ) -> Result<Self> {
         let first = Fixture::with_store(rooted, counter_class()?, store).await?;
         Box::pin(Self::start_configured(
@@ -640,14 +640,14 @@ impl ManagedCluster {
                     archives::configure(&mut config);
                 }
                 config.host.automatic_partitions = options.partitions.clone().map(|mut options| {
-                options.service.transition.coordinate = i == 3;
-                options.service.execution = if i == 3 {
-                    cellar::sdk::fleet_operations::RaftFleetPartitionExecutionPolicy::Complete
-                } else {
-                    cellar::sdk::fleet_operations::RaftFleetPartitionExecutionPolicy::AdmissionOnly
-                };
-                options
-            });
+                    options.service.transition.coordinate = i == 3;
+                    options.service.execution = if i == 3 {
+                        cellar::management::RaftFleetPartitionExecutionPolicy::Complete
+                    } else {
+                        cellar::management::RaftFleetPartitionExecutionPolicy::AdmissionOnly
+                    };
+                    options
+                });
                 peers.push(config.peers[0].clone());
                 hosts.push(
                     node.start_raft_cells(config, services)

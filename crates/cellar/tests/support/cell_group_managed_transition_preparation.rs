@@ -2,6 +2,12 @@
 
 //! Rebuild a durable pre-copy from the same real managed archive hold.
 use super::*;
+use cellar::management::{
+    RaftFleetControl, RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
+    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
+    RaftFleetTransitionChildStep, RaftFleetTransitionGroup, RaftFleetTransitionPrepareRequest,
+    RaftFleetTransitionPublishRequest,
+};
 use cellar::raft_hosting::{
     FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode,
     ReopenedManagedCellGroupTransition, RuntimeError,
@@ -13,12 +19,6 @@ use cellar::raft_verification::cell_groups::{
     CellGroupTransitionSource, DirectoryMutation, GroupRoute, TransitionJournal,
 };
 use cellar::raft_verification::FleetHistoryState;
-use cellar::sdk::fleet_operations::{
-    RaftFleetControl, RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
-    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
-    RaftFleetTransitionChildStep, RaftFleetTransitionGroup, RaftFleetTransitionPrepareRequest,
-    RaftFleetTransitionPublishRequest,
-};
 pub(super) use managed_fixture::archives::{acquire_hold, store, store_with_filesystem};
 
 pub(super) fn retry_deadline() -> Result<u64> {

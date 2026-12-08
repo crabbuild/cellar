@@ -8,7 +8,7 @@ use cellar::raft_hosting::{
     FleetCatalogError, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
     FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
-    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase,
+    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
     NamespaceCommandOrigin, NamespaceQueryOrigin,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;

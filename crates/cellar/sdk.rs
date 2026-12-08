@@ -198,62 +198,6 @@ pub use crate::application::limits::{
     BlobLimits, CellLimits, KvLimits, SqlLimits, SqliteLimits, WorkflowLimits,
 };
 pub use crate::application::*;
-/// Rooted managed-Raft operator contracts, independent of the HTTP adapter.
-pub mod fleet_operations {
-    pub use crate::management::{
-        FleetRestartService, FleetRestartServiceOptions, FleetRestartServiceStatus,
-        RaftFleetAcceptance, RaftFleetAutomaticPartitionOptions, RaftFleetBegin,
-        RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation,
-        RaftFleetConnection, RaftFleetControl, RaftFleetEvacuationAcceptance,
-        RaftFleetEvacuationDebt, RaftFleetEvacuationPhase, RaftFleetEvacuationProgress,
-        RaftFleetEvacuationStatus, RaftFleetFailure, RaftFleetFailureCode,
-        RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
-        RaftFleetFirstGroupPublish, RaftFleetFirstGroupStage, RaftFleetFirstGroupStandby,
-        RaftFleetFirstGroupVoter, RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction,
-        RaftFleetMaintenanceCancel, RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare,
-        RaftFleetMaintenanceReturnContext, RaftFleetMaintenanceStatus, RaftFleetMovement,
-        RaftFleetMovements, RaftFleetNamespace, RaftFleetNamespaceScope, RaftFleetNodeAcceptance,
-        RaftFleetNodeAction, RaftFleetNodeAdmission, RaftFleetNodeCancel, RaftFleetNodeCapacity,
-        RaftFleetNodeDescriptor, RaftFleetNodeOperation, RaftFleetNodeRemove, RaftFleetNodeState,
-        RaftFleetNodeStatus, RaftFleetNodeStop, RaftFleetOperation, RaftFleetOutcome,
-        RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetParkStatus,
-        RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
-        RaftFleetPartitionPlanContext, RaftFleetPartitionPlanner, RaftFleetPartitionPressure,
-        RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler, RaftFleetPartitionService,
-        RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
-        RaftFleetPreparedRecoveryRange, RaftFleetRegisterNode, RaftFleetStatus,
-        RaftFleetTransitionActivation, RaftFleetTransitionActivationPosition,
-        RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
-        RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
-        RaftFleetTransitionBasis, RaftFleetTransitionChild, RaftFleetTransitionChildSetup,
-        RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
-        RaftFleetTransitionChildStep, RaftFleetTransitionExecutionRequest,
-        RaftFleetTransitionGroup, RaftFleetTransitionPartition, RaftFleetTransitionPreparation,
-        RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublication,
-        RaftFleetTransitionPublishRequest, RaftFleetTransitionRecoveryBasis,
-        RaftFleetTransitionRecoverySelection, RaftFleetTransitionResume,
-        RaftFleetTransitionResumeAcceptance, RaftFleetTransitionResumeStep,
-        RaftFleetTransitionSealAuthorization, RaftFleetTransitionSealRequest,
-        RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
-        RaftFleetTransitionServiceStatus, RaftFleetTransitionSourceArchive,
-        RaftFleetTransitionSourceCut, RaftFleetTransitionSourceRetirement,
-        RaftFleetTransitionSourceSeal, RaftFleetTransitionSourceSealRequest,
-        RaftFleetTransitionStatus, RaftFleetVerificationBlocker, RaftFleetVerificationReason,
-        RaftFleetVerificationStage, RaftFleetVerifiedTransitionRecovery, RaftFleetWakeStatus,
-    };
-    pub use crate::management::{
-        RaftFleetStableRecoveryAdmission, RaftFleetStableRecoveryBasis,
-        RaftFleetStableRecoveryRequest, RaftFleetStableRecoverySources,
-    };
-    pub use crate::raft::catalog::{ManagedRecoverySeedQuorum, ManagedRecoveryVoterSeed};
-    pub use crate::raft::fleet_catalog::{
-        FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetRecoveryRangeReservation,
-        FleetRecoveryRetirement, FleetRecoverySeedQuorums, FleetRecoverySettlement,
-        FleetRecoveryVoterLineage, FleetStableRecoveryAdmission, FleetTopologyPolicy,
-        FleetTransitionRecoveryBarrier, FleetTransitionRecoveryFenceRequest,
-        FleetTransitionRecoveryIntent, FleetTransitionRecoveryReplacement,
-    };
-}
 pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::asyncrt::{DomainClosed, ExecutionDomain, WallClock};

@@ -2,13 +2,14 @@
 
 //! Real shared histories through the rooted topology owner and movement worker.
 use super::*;
+use cellar::management::RaftFleetBegin;
 use cellar::raft_hosting::{
     CellGroupControllerError, FleetCatalogError, FleetMovementEvidence,
     FleetMovementExecutionRequest, FleetMovementService, FleetMovementServiceOptions,
     FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation, FleetResourceBounds,
     FleetTopologyEvidence, FleetTopologyHistoryResources, FleetTopologyNodeResources,
-    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyRequest, FleetTopologyServiceInputs,
-    NamespaceCommandOrigin, NamespaceQueryOrigin,
+    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy, FleetTopologyRequest,
+    FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin,
 };
 use cellar::raft_verification::{
     cell_groups::RangeDirectory, FleetChange, FleetMutation, FleetTable, RuntimeError,

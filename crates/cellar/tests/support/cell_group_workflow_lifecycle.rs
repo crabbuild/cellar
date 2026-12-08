@@ -2,7 +2,7 @@
 
 //! Public Workflow journals and streams across managed voter replacement and wake.
 use super::*;
-use cellar::sdk::fleet_operations::{
+use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
 use managed_fixture::movement;

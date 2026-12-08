@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     FleetDockerResources, FleetFailureDetectionOptions, FleetFailureRecoveryOptions,
     FleetFailureRecoveryPhase, FleetMovementService, FleetMovementServiceOptions,
     FleetMovementServiceStatus, FleetNodeHealth, FleetNodeState, FleetResourceBounds,
-    RaftCellsServices, RaftManagedHostOptions,
+    FleetTopologyPolicy, RaftCellsServices, RaftManagedHostOptions,
 };
 
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_REPAIR_GATE";

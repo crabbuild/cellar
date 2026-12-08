@@ -3,11 +3,14 @@
 //! Explicit fresh-namespace setup for the managed Docker qualification. Ordinary
 //! controller/voter opens never call this initializer or infer missing roots.
 use super::*;
+use cellar::management::{
+    RaftFleetConnection, RaftFleetControl, RaftFleetNamespace, RaftFleetNamespaceScope,
+};
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetReplicaSeparation,
     FleetRequestIdentity, RaftManagedHostOptions,
 };
-use cellar::sdk::{consensus::*, fleet_operations::*};
+use cellar::sdk::consensus::*;
 use cellar_logic::NamespaceMode;
 use serde::Deserialize;
 use std::io::Read as _;

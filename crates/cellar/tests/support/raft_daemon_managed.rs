@@ -3,6 +3,10 @@
 //! Cold RF3 startup on the daemon's public SDK boundary with fixture capacity.
 use super::*;
 use cellar::bucket::{Bucket, StaticCredentials};
+use cellar::management::{
+    RaftFleetControl, RaftFleetFirstGroupStandby, RaftFleetNodeAcceptance, RaftFleetParkPhase,
+    RaftFleetParkRequest, RaftFleetParkStatus, RaftFleetTransitionGroup, RaftFleetWakeStatus,
+};
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, FleetCapacityAttestation, FleetCatalog,
     FleetGroupArchiveVerifier, FleetNodeSpec, FleetNodeState, FleetReplicaSeparation,
@@ -10,7 +14,6 @@ use cellar::raft_hosting::{
     RaftManagedHostOptions, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
 };
 use cellar::raft_verification::cell_groups::{CellGroupArchiveTailLimits, RangeDirectory};
-use cellar::sdk::fleet_operations::*;
 use std::io::Write;
 #[path = "raft_first_group_operator_cli.rs"]
 mod cli;
