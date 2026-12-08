@@ -32,6 +32,44 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 catalog after guest facets and volume custody
+
+Source: main `f73830937` with this checkpoint's catalog and verifier changes.
+**It reviews the catalog and the verifier. No CG-17 cell has evidence.**
+
+- #326 changed two SDK roots, `index.d.ts` and `cellar.py`, only to add
+  [guest facets](facets.md#javascript-and-python-cells): `FacetStartup`, and
+  `Context.facets` with `get`, the handle's `fetch`, `abort` and `delete`.
+  The facades forward to native `Facets::get`, `Facet::fetch`,
+  `Facets::abort` and `Facets::delete`, which the `auxiliary` entry
+  classifies under case 12. Decision 6 gives `auxiliary` no language entry,
+  so, like `ctx.containers` on shared cells, they add no language cells. Both
+  roots are re-pinned. Qualifying language facets within CG-17 needs a change
+  to [decision 6](language-adapters.md#decisions).
+- #327 exported 102 symbols for Docker volume custody: the
+  `controller::volume` authority, its client, server, manifests and store, and
+  `DockerBackend`'s checkpoint, release, restore and activation operations.
+  They join `container`, under its component root `controller/mod.rs`, because
+  the entry is at its 64-owner limit. The entry gains the custody journal as a
+  schema. Its ordering now records that a checkpoint or restore journals its
+  hold before any physical effect, and that the binding's provider effects
+  refuse until the operation settles.
+- A reviewed catalog must give a required cell to every CG-17 case except
+  the verifier's own, cases 20 and 31. Before this rule, `plan.py` would admit
+  a case that no cell names on an ordinary pass of its named test, which case
+  31 forbids. `check-catalog` lists the eight cases without cells as
+  `cases_without_cells`: 1, 3, 8, 22, 23, 24, 28 and 29. A partial catalog
+  still passes. The reviewed synthetic fixture plans without those eight
+  cases, and a new refusal fixture covers an entry moved off its only case and
+  a planned case without cells.
+
+| Check | Result |
+| --- | --- |
+| `audit-exports --rustdoc` with rustdoc JSON of `native`, `native-no-default` and `mixed` on `aarch64-apple-darwin` | **PASS**; 9,726 compiled symbols per mode, 5,302 required, 2,427 classified, 2,875 unclassified |
+| `check-catalog` | **PASS**; partial, 38 entries, 2,625 symbols, 6,560 required cells, eight cases without cells |
+| `primitive_runner.py plan` | 3,200 executions for 6,560 cells, 1,184 of them guest executions |
+| `test_primitive_coverage.py` and `test_plan.py` | **PASS**; 92 and 45 tests |
+
 ### CG-17 shared-group TCP sockets, auxiliary increment 4
 
 Source: [#270](https://github.com/crabbuild/cellar/pull/270) at `bfd0dac28`: the increment's commit
