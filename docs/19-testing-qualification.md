@@ -57,8 +57,10 @@ branch without a pull request, dispatch the workflow with `gh workflow run`.
 A new commit cancels its pull request's older run. Runs on `main` share one
 group per workflow: a started run always completes, and a newer merge
 supersedes a run still waiting for a runner. Each dispatched run has its own
-group, so back-to-back diagnostic dispatches are never cancelled. The release
-workflow keeps its own `candidate` branch trigger.
+group, so back-to-back diagnostic dispatches are never cancelled. Aggregate
+gate jobs run on `!cancelled()`, not `always()`, so a cancelled run releases
+its group at once. The release workflow keeps its own `candidate` branch
+trigger.
 
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh

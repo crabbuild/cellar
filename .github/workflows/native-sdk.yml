@@ -564,10 +564,12 @@ jobs:
 
 
   qualification:
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification')
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification') }}
     needs: [check, rust_sdk, native_shards, native_tests]
     # Preserve the existing required contexts across the campaign split. A
     # failed, cancelled or skipped job or shard must fail the original gate.
+    # Not `always()`: a superseded run would hold its concurrency group until
+    # this gate got a runner, leaving the newer commit's run pending.
     name: Rust framework and SDK (${{ matrix.python }})
     runs-on: ubuntu-22.04
     timeout-minutes: 5
