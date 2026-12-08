@@ -20,6 +20,7 @@ cargo format --check
 cargo check-layout
 python3 tools/docs/check.py
 python3 tools/check_native_dependencies.py
+python3 tools/native_test_shards.py check
 cargo check --workspace --all-targets --all-features --locked
 cargo test -p cellar-main --test native_cli --test native_artifacts --locked
 cargo test -p cellar-main --test allocator_startup --locked
@@ -33,10 +34,19 @@ Run independent test cases serially, as CI does. Node fixtures own several
 concurrent runtimes and short leases; unrelated fixtures competing for the
 runner can expire those leases. Concurrency inside each fixture stays enabled.
 
-SDK CI runs the serial native campaign independently from Python ABI/package
-qualification in both Python threading modes. Each campaign retains the original
-commands, assertions and job ceiling; individual request and test deadlines stay
-unchanged. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
+SDK CI runs three campaigns as parallel jobs in both Python threading modes:
+Python ABI and package qualification, the Rust SDK checks and examples, and the
+serial native campaign in shards. Each job retains the original commands,
+assertions and job ceiling; individual request and test deadlines stay unchanged.
+[`native_test_shards.py`](../tools/native_test_shards.py) assigns every library,
+binary and test target of the native campaign to exactly one shard. Its `check`
+fails CI on a target that no shard runs, that two shards run, or that the
+campaign does not test, so assign a new test target to a shard there. Each shard
+keeps the campaign's package and feature selection, runs its targets serially
+and continues past a failing binary. `native_cell_groups_primitives` alone runs
+longer than one job may, so each shard also runs a round-robin share of its
+listed tests by exact name. Shards print and upload per-binary and per-test
+durations for rebalancing. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
 `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true` and
 `CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true`. Use these same settings when
 reproducing its bounded native campaign locally.
