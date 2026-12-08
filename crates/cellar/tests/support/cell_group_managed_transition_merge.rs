@@ -4,7 +4,8 @@
 use super::*;
 use cellar::raft_hosting::{
     Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetCatalogError,
-    FleetNodeSpec, FleetRequestIdentity, InitialMember, LogOpenMode, PartitionBasis,
+    FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
+    FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, NodeRaft, PartitionBasis,
     PartitionDecision, RaftPeerNode, ReopenedManagedCellGroupTransition, RuntimeError, SplitReason,
 };
 use cellar::raft_verification::{
@@ -31,9 +32,6 @@ use cellar::management::{
     RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
     RaftFleetTransitionResume, RaftFleetTransitionResumeStep, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSealRequest,
-};
-use cellar::raft_hosting::{
-    FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryFenceRequest,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2843,7 +2841,7 @@ async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
             let (mut config, services) = fixture.config(&node, mode, generation).await?;
             crate::managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            Box::pin(node.start_raft_cells(config, services))
+            Box::pin(NodeRaft::new(&node).start_raft_cells(config, services))
                 .await
                 .map(|host| (host, peer))
                 .context("open the retained voter Raft host")

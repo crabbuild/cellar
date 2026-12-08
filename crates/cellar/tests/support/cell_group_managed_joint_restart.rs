@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     CellGroupControllerError, CellGroupStartupError, FleetMovementExecutionRequest,
-    FleetMovementPhase, LearnerActivation, RuntimeError,
+    FleetMovementPhase, LearnerActivation, NodeRaft, RuntimeError,
 };
 
 const TURNS: usize = 8;
@@ -397,7 +397,9 @@ async fn restart_voter(cluster: &mut ManagedCluster, index: usize) -> Result<Fle
     let opened = async {
         let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
         archives::configure(&mut config);
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match opened {

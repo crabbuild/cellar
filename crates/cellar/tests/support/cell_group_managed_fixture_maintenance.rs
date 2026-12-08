@@ -5,8 +5,8 @@
 use super::{movement::*, *};
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAttestation, FleetCatalogError, FleetNodeState,
-    FleetRequestIdentity, InspectionError, LeadershipTransfer, LogOpenMode, RaftGroupAssignment,
-    RaftGroupPlacement, RuntimeError,
+    FleetRequestIdentity, InspectionError, LeadershipTransfer, LogOpenMode, NodeRaft,
+    RaftGroupAssignment, RaftGroupPlacement, RuntimeError,
 };
 use cellar::raft_verification::{
     FleetRestartGateRequest, FleetRestartHistoryProgress, FleetRestartOfflineRequest,
@@ -552,7 +552,10 @@ async fn cycle(
         history: cluster.history,
         placement: RaftGroupPlacement::Replica,
     });
-    let resumed_host = match resumed_node.start_raft_cells(config, services).await {
+    let resumed_host = match NodeRaft::new(&resumed_node)
+        .start_raft_cells(config, services)
+        .await
+    {
         Ok(host) => host,
         Err(error) => {
             let joined = resumed_node.shutdown(ShutdownMode::Preserve).await;

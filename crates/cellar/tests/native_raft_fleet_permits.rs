@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
-    CellGroupControlError, FleetCatalogError, FleetPermitPhase, LogOpenMode, RaftGroupAssignment,
-    RaftGroupPlacement, RepairStep, RuntimeError,
+    CellGroupControlError, FleetCatalogError, FleetPermitPhase, LogOpenMode, NodeRaft,
+    RaftGroupAssignment, RaftGroupPlacement, RepairStep, RuntimeError,
 };
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{
@@ -483,7 +483,9 @@ async fn fleet_permit_legacy_startup_cannot_seed_managed_history() -> Result<()>
             });
             archives::configure(&mut options);
             let before = f.catalog().read(TIMEOUT).await?.revision();
-            let refused = node.start_raft_cells(options, services).await;
+            let refused = NodeRaft::new(&node)
+                .start_raft_cells(options, services)
+                .await;
             node.shutdown(ShutdownMode::Preserve).await?;
             ensure!(
                 refused.is_err(),

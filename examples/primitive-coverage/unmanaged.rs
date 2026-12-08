@@ -7,15 +7,12 @@
 use crate::configuration::{limits, Config, Namespace};
 use anyhow::{ensure, Result};
 use cellar::raft_hosting::{
-    CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsConfig,
-    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
-    RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftRuntimeOptions, ReplicaLogOptions,
-    TransportOptions,
+    CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning,
+    RaftRuntimeOptions, ReplicaLogOptions, TransportOptions,
 };
-use cellar::sdk::{
-    consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
-    NodeRaftListeners,
-};
+use cellar::sdk::{consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode};
 use std::{io::Write as _, path::Path, sync::Arc};
 
 fn namespace(

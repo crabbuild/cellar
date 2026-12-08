@@ -5,7 +5,7 @@ use super::*;
 use cellar::raft_hosting::{
     CellGroupQuorumMembership, FleetCatalog, FleetGroupAuthorization, FleetMembershipPermit,
     FleetMembershipStatus, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
-    FleetPermitAuthorization, LearnerActivation, RaftGroupHandle, RepairPlan,
+    FleetPermitAuthorization, LearnerActivation, NodeRaft, RaftGroupHandle, RepairPlan,
 };
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
@@ -520,7 +520,9 @@ impl Fixture {
                 .config(&node, LogOpenMode::Resume, generation)
                 .await?;
             archives::configure(&mut config);
-            node.start_raft_cells(config, services).await
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await
         }
         .await;
         match started {

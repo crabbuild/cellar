@@ -5,6 +5,9 @@
 //! Node and cell-group host options, catalogs, fleet services, inspection,
 //! membership and transport live here, outside the application SDK.
 //! Applications use [`crate::sdk`].
+//!
+//! [`NodeRaft`] starts the Raft cell host of an embedded [`Node`](crate::sdk::Node)
+//! and submits its fleet stop requests.
 
 pub use crate::application::consensus::archive_status::{
     ArchiveFailure, ArchiveReadiness, ArchiveStatus,
@@ -28,6 +31,8 @@ pub use crate::application::consensus::resources::{
     RaftGroupResources, RaftImageUsage, RaftQueryPinUsage, RaftResourceUsage, RaftSqlUsage,
     RaftTransportBanks, RaftTransportResources,
 };
+#[cfg(not(cellar_internal_tests))]
+pub use crate::daemon::{NodeRaft, NodeRaftConfig, NodeRaftListeners, NodeRaftService};
 pub use crate::raft::archive::{ArchiveLimits, ArchiveReference};
 pub use crate::raft::catalog::{
     BirthDisposition, BirthProposal, Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority,

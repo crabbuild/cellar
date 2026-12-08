@@ -3,7 +3,7 @@
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
-use cellar::raft_hosting::{RaftNamespaceConfig, RuntimeError};
+use cellar::raft_hosting::{NodeRaft, RaftNamespaceConfig, RuntimeError};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
@@ -279,22 +279,23 @@ async fn run(
                 host: host.clone(),
             };
             services.push(
-                node.start_raft_cells(
-                    config,
-                    RaftCellsServices {
-                        recovery: None,
-                        listeners,
-                        tls: tls()?,
-                        store: store.clone(),
-                        application: application.clone(),
-                        versions: VersionKeys::new(
-                            VersionSigningKey::new([29; 32], u64::MAX)?,
-                            vec![],
-                            Duration::from_secs(86400),
-                        )?,
-                    },
-                )
-                .await?,
+                NodeRaft::new(node)
+                    .start_raft_cells(
+                        config,
+                        RaftCellsServices {
+                            recovery: None,
+                            listeners,
+                            tls: tls()?,
+                            store: store.clone(),
+                            application: application.clone(),
+                            versions: VersionKeys::new(
+                                VersionSigningKey::new([29; 32], u64::MAX)?,
+                                vec![],
+                                Duration::from_secs(86400),
+                            )?,
+                        },
+                    )
+                    .await?,
             );
         }
         let enrollment_before = services

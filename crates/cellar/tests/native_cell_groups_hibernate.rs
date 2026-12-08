@@ -18,10 +18,9 @@ use cellar::management::{
     RaftFleetParkStatus, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionGroup, RaftFleetTransitionPartition,
 };
-use cellar::raft_hosting::FleetBootBinding;
 use cellar::raft_hosting::{
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftNodeDirectoryOptions,
-    RuntimeError,
+    FleetBootBinding, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
+    RaftNodeDirectoryOptions, RuntimeError,
 };
 use cellar::raft_verification::{
     cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,
@@ -320,7 +319,9 @@ async fn resume_parked_voter(
         let (config, services) = fixture
             .config(&node, LogOpenMode::Resume, generation)
             .await?;
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match started {

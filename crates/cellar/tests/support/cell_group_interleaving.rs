@@ -3,7 +3,7 @@
 //! Ordinary same-cell RPCs share an activation between proven transaction roots.
 
 use super::*;
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::ShutdownMode;
 
 struct Interleaved {
@@ -388,7 +388,8 @@ pub async fn run(
                                 .await?;
                             managed_fixture::archives::configure(&mut config);
                             let peer = config.peers[0].clone();
-                            node.start_raft_cells(config, services)
+                            NodeRaft::new(&node)
+                                .start_raft_cells(config, services)
                                 .await
                                 .map(|host| (host, peer))
                         }

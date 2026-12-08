@@ -4,7 +4,7 @@
 //! and resumes the same occurrence after every voter has joined shutdown.
 
 use super::*;
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::ShutdownMode;
 
 const SCRIPT: &str = "shared-cron-service";
@@ -389,7 +389,9 @@ async fn case(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
                     .await?;
                 managed_fixture::archives::configure(&mut config);
                 let peer = config.peers[0].clone();
-                let started = node.start_raft_cells(config, services).await;
+                let started = NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await;
                 match started {
                     Ok(host) => {
                         cluster.nodes.push(node);

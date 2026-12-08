@@ -6,7 +6,7 @@ use super::{movement::*, *};
 use cellar::raft_hosting::{
     CellGroupControllerError, CellGroupStartupError, FleetCatalogError,
     FleetMovementExecutionRequest, FleetMovementPhase, LeadershipTransfer, LearnerActivation,
-    LogOpenMode, RaftGroupAssignment, RaftGroupPlacement, RuntimeError,
+    LogOpenMode, NodeRaft, RaftGroupAssignment, RaftGroupPlacement, RuntimeError,
 };
 use cellar::raft_verification::TransportError;
 
@@ -386,7 +386,9 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             history: cluster.history,
             placement: RaftGroupPlacement::Replica,
         });
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match started {

@@ -3,8 +3,8 @@
 //! Real SDK node ownership; no unmanaged controller or per-cell log fallback.
 use super::*;
 use cellar::raft_hosting::{
-    RaftCellsConfig, RaftCellsServices, RaftHostOptions, RaftManagedHostOptions,
-    RaftNamespaceConfig, RaftNamespaceRegistration,
+    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsServices,
+    RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
 };
 use cellar::{
     engine_api::{Compat, WorkerConfigOptions},
@@ -157,46 +157,47 @@ pub(super) async fn cells(
         rustls::pki_types::PrivateKeyDer::try_from(std::fs::read(&config.key)?)
             .map_err(|error| anyhow::anyhow!(error))?,
     )?;
-    node.start_raft_cells(
-        RaftCellsConfig {
-            infrastructure: NodeRaftConfig {
-                log,
-                consensus: RaftRuntimeOptions {
-                    max_groups: slots,
+    NodeRaft::new(node)
+        .start_raft_cells(
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: slots,
+                        ..Default::default()
+                    },
+                    transport: Default::default(),
+                },
+                catalog: CatalogOptions {
+                    prefix: config.namespace().catalog_prefix.clone(),
                     ..Default::default()
                 },
-                transport: Default::default(),
+                namespaces: vec![RaftNamespaceConfig {
+                    namespace,
+                    class: "Counter".into(),
+                    initialize: None,
+                }],
+                groups: vec![],
+                peers: vec![peer],
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared: configuration::limits(config),
             },
-            catalog: CatalogOptions {
-                prefix: config.namespace().catalog_prefix.clone(),
-                ..Default::default()
+            RaftCellsServices {
+                recovery: None,
+                listeners,
+                tls,
+                store: config.store(bucket),
+                application,
+                versions: VersionKeys::new(
+                    VersionSigningKey::new([31; 32], u64::MAX)?,
+                    vec![],
+                    Duration::from_secs(86400),
+                )?,
             },
-            namespaces: vec![RaftNamespaceConfig {
-                namespace,
-                class: "Counter".into(),
-                initialize: None,
-            }],
-            groups: vec![],
-            peers: vec![peer],
-            query_origins: vec![],
-            command_origins: vec![],
-            host,
-            shared: configuration::limits(config),
-        },
-        RaftCellsServices {
-            recovery: None,
-            listeners,
-            tls,
-            store: config.store(bucket),
-            application,
-            versions: VersionKeys::new(
-                VersionSigningKey::new([31; 32], u64::MAX)?,
-                vec![],
-                Duration::from_secs(86400),
-            )?,
-        },
-    )
-    .await
+        )
+        .await
 }
 
 fn graph(label: &str) -> DeploymentGraph {

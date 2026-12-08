@@ -8,7 +8,7 @@ use crate::managed_fixture::{
 };
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
-    RouteEpoch,
+    NodeRaft, RouteEpoch,
 };
 use cellar::raft_verification::cell_groups::{CellGroupArchivePool, RangeDirectory};
 
@@ -45,7 +45,9 @@ async fn managed_cold_inventory_bootstrap() -> Result<()> {
     let root = tempfile::tempdir()?;
     let node = start_node(root.path(), f.application.clone(), &f.spec.label).await?;
     let (config, services) = f.config(&node, LogOpenMode::Create, 24).await?;
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     let cut = f.catalog.read(TIMEOUT).await?;
     let inventory = f
         .catalog
@@ -351,7 +353,11 @@ async fn cold_group(rooted: bool) -> Result<()> {
         let (config, services) = fixture
             .config(&node, LogOpenMode::Resume, 34 + i as u8)
             .await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         nodes.push(node);
     }
     let index = leader(&hosts, history).await?;

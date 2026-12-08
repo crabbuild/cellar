@@ -9,9 +9,10 @@ use anyhow::{ensure, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::raft_hosting::{
-    CatalogOptions, LogOpenMode, NamespaceCommandOrigin, RaftCellsConfig, RaftCellsServices,
-    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions,
-    RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys, VersionSigningKey,
+    CatalogOptions, LogOpenMode, NamespaceCommandOrigin, NodeRaft, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
+    RaftHostOptions, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -188,7 +189,7 @@ async fn main() -> Result<()> {
         } else {
             LogOpenMode::Create
         };
-        let service = nodes[i]
+        let service = NodeRaft::new(&nodes[i])
             .start_raft_cells(
                 RaftCellsConfig {
             query_origins: vec![],

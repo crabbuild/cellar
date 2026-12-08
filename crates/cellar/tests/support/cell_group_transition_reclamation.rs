@@ -2,6 +2,7 @@
 
 //! Real source collection preserves colocated child serving and retained restart.
 use super::*;
+use cellar::raft_hosting::NodeRaft;
 
 pub(super) async fn expect_refusal(
     endpoint: &RaftFleetControl,
@@ -140,7 +141,9 @@ pub(super) async fn retained_restart(
     let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 91).await?;
     managed_fixture::archives::configure(&mut config);
     cluster.peers[0] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.nodes.insert(0, node);
     cluster.hosts.insert(0, host.clone());
     let endpoint = Box::pin(control(cluster, rooted, roots))

@@ -3,7 +3,7 @@
 //! A managed ingress learns replacement membership through the directory.
 use super::*;
 use cellar::raft_hosting::{
-    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftGroupAssignment, RaftGroupPlacement,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftGroupAssignment, RaftGroupPlacement,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -61,7 +61,9 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 placement: RaftGroupPlacement::QueryRouter,
             });
             let peer = config.peers[0].clone();
-            let ingress = node.start_raft_cells(config, services).await?;
+            let ingress = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             Ok::<_, anyhow::Error>((peer, ingress))
         }
         .await;

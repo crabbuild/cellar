@@ -3,7 +3,7 @@
 //! Managed node owners and physical inventory for the public request drill.
 use super::*;
 use cellar::raft_hosting::{
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftGroupAssignment,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftGroupAssignment,
     RaftGroupPlacement, RuntimeError,
 };
 use cellar::raft_verification::cell_groups::cell_routing_key;
@@ -246,7 +246,9 @@ impl Cluster {
                 });
             }
             let peer = config.peers[0].clone();
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             Ok::<_, anyhow::Error>((peer, host))
         }
         .await;
@@ -489,7 +491,9 @@ impl Cluster {
                 archives::configure(&mut config);
             }
             self.managed.peers.push(config.peers[0].clone());
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             self.managed.hosts.push(host);
             self.nodes.push(Some(node));
         }
@@ -541,7 +545,9 @@ impl Cluster {
                 .await?;
             archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             Ok::<_, anyhow::Error>((peer, host))
         }
         .await;

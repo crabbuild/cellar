@@ -4,8 +4,8 @@
 use super::*;
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftManagedFirstGroupRequest,
-    RaftPerformanceSnapshot, RouteEpoch,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
+    RaftManagedFirstGroupRequest, RaftPerformanceSnapshot, RouteEpoch,
 };
 
 pub async fn activate(cluster: &ManagedCluster, archive_name: &str) -> Result<GroupHistory> {
@@ -233,7 +233,8 @@ async fn restart_closing(
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
             Ok::<_, anyhow::Error>((
-                node.start_raft_cells(config, services)
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
                     .await
                     .with_context(|| format!("start retained service Raft voter {index}"))?,
                 peer,

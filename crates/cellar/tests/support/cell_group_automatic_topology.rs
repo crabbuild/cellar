@@ -6,7 +6,7 @@ use cellar::raft_hosting::{
     FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait, FleetCatalog,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetRequestIdentity,
     FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyIntentRequest,
-    FleetTopologyPhase, FleetTopologyPolicy, LearnerActivation,
+    FleetTopologyPhase, FleetTopologyPolicy, LearnerActivation, NodeRaft,
 };
 use cellar::raft_verification::FleetTable;
 use cellar_logic::consensus::{MemberId, ProposalId};
@@ -326,7 +326,9 @@ async fn exercise(
     managed_fixture::archives::configure(&mut config);
     config.host.automatic_topology = Some(topology.clone());
     cluster.peers[0] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.nodes.insert(0, node);
     cluster.hosts.insert(0, host.clone());
     // Until explicit activation, the configured controller must not append

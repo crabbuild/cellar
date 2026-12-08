@@ -2,7 +2,7 @@
 
 //! Returned errors roll back private writes before durable retry publication.
 use super::*;
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use std::sync::atomic::AtomicI64;
 
 #[derive(Default)]
@@ -194,7 +194,8 @@ async fn restart_pending(cluster: &mut ManagedCluster, control: &Control) -> Res
                 .await?;
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            node.start_raft_cells(config, services)
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
                 .await
                 .map(|host| (host, peer))
         }

@@ -36,7 +36,7 @@ use cellar::management::{
     RaftFleetTransitionPartition,
 };
 use cellar::raft_hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, PartitionLimits, PartitionLoad,
+    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad,
     PartitionPolicy, SplitReason, WaitReason,
 };
 use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
@@ -751,7 +751,9 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
             .await?;
         managed_fixture::archives::configure(&mut config);
         cluster.peers[peer] = config.peers[0].clone();
-        let host = node.start_raft_cells(config, services).await?;
+        let host = NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await?;
         cluster.nodes.insert(peer, node);
         cluster.hosts.insert(peer, host);
     }

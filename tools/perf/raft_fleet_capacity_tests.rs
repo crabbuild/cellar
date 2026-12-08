@@ -6,7 +6,7 @@ use crate::public_node;
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState,
-    InspectionError, RaftPeerNodeObservation,
+    InspectionError, NodeRaft, RaftPeerNodeObservation,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -78,7 +78,7 @@ async fn capacity_retry() -> Result<()> {
     managed.configure(&mut options, id).await?;
     options = options
         .with_extent_image_limit(managed.config.image_bytes, managed.config.extent_options())?;
-    let cells = node
+    let cells = NodeRaft::new(&node)
         .start_raft_cells(
             options,
             RaftCellsServices {

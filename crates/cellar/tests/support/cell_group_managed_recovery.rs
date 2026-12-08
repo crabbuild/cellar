@@ -11,7 +11,7 @@ use cellar::raft_hosting::{
     FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
     FleetMovementServiceOptions, FleetMovementServiceStatus, FleetPendingMovement,
     FleetResourceAttestation, FleetResourceBounds, FleetTopologyHistoryResources,
-    FleetTopologyNodeResources, FleetTopologyPolicy, RaftHostObservation,
+    FleetTopologyNodeResources, FleetTopologyPolicy, NodeRaft, RaftHostObservation,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use std::{
@@ -405,7 +405,9 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         let (config, services) = registered
             .config(&registered_node, LogOpenMode::Create, 42)
             .await?;
-        let inspection = registered_node.start_raft_cells(config, services).await?;
+        let inspection = NodeRaft::new(&registered_node)
+            .start_raft_cells(config, services)
+            .await?;
         let revision = f.catalog.read(TIMEOUT).await?.revision();
         let limits = inspection.resource_usage().control;
         let baseline = service_usage(&inspection, limits)?;

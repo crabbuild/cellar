@@ -5,8 +5,8 @@
 use super::*;
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftManagedFirstGroupRequest,
-    RouteEpoch,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
+    RaftManagedFirstGroupRequest, RouteEpoch,
 };
 use cellar::sdk::queue::{self, Body, SendOptions};
 use futures_util::TryStreamExt;
@@ -993,7 +993,12 @@ async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
                     });
                 }
             }
-            Ok::<_, anyhow::Error>((node.start_raft_cells(config, services).await?, peer))
+            Ok::<_, anyhow::Error>((
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await?,
+                peer,
+            ))
         }
         .await;
         let (host, peer) = match started {

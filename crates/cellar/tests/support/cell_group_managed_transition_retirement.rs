@@ -3,8 +3,8 @@
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
 use cellar::raft_hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, ReopenedManagedCellGroupTransition,
-    RuntimeError,
+    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft,
+    ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft_verification::{cell_groups::TransitionJournal, FleetHistoryState};
 use std::time::Instant;
@@ -401,7 +401,8 @@ async fn restart_source(cluster: &mut ManagedCluster, index: usize, generation: 
             .await?;
         crate::managed_fixture::archives::configure(&mut config);
         let peer = config.peers[0].clone();
-        node.start_raft_cells(config, services)
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
             .await
             .map(|host| (host, peer))
     }

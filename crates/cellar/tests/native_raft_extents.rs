@@ -10,11 +10,11 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
-    InitialMember, LogOpenMode, RaftCellsConfig, RaftCellsServices, RaftExtentLimits,
-    RaftExtentOptions, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
-    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftPeerNode,
-    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions,
-    VersionKeys, VersionSigningKey,
+    InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use futures_util::TryStreamExt as _;
@@ -188,61 +188,62 @@ async fn start(
         });
     }
     host.max_input_bytes = shared.dispatch.max_input_bytes;
-    node.start_raft_cells(
-        RaftCellsConfig {
-            infrastructure: NodeRaftConfig {
-                log,
-                consensus: RaftRuntimeOptions {
-                    max_groups: 2,
-                    tick_interval_ms: Some(20),
-                    ..Default::default()
+    NodeRaft::new(node)
+        .start_raft_cells(
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: 2,
+                        tick_interval_ms: Some(20),
+                        ..Default::default()
+                    },
+                    transport: TransportOptions::default(),
                 },
-                transport: TransportOptions::default(),
+                catalog: CatalogOptions::default(),
+                namespaces: groups
+                    .iter()
+                    .map(|group| group.config(host.extents.is_none()))
+                    .collect(),
+                groups: groups
+                    .iter()
+                    .take(attached)
+                    .map(|group| RaftGroupAssignment {
+                        history: group.birth.history,
+                        placement: RaftGroupPlacement::Replica,
+                    })
+                    .collect(),
+                peers: vec![peer],
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared,
             },
-            catalog: CatalogOptions::default(),
-            namespaces: groups
-                .iter()
-                .map(|group| group.config(host.extents.is_none()))
-                .collect(),
-            groups: groups
-                .iter()
-                .take(attached)
-                .map(|group| RaftGroupAssignment {
-                    history: group.birth.history,
-                    placement: RaftGroupPlacement::Replica,
-                })
-                .collect(),
-            peers: vec![peer],
-            query_origins: vec![],
-            command_origins: vec![],
-            host,
-            shared,
-        },
-        RaftCellsServices {
-            listeners,
-            tls: RaftTls::new(
-                vec![include_bytes!("../transport/tcp/fixtures/ca.der")
-                    .to_vec()
-                    .into()],
-                vec![include_bytes!("../transport/tcp/fixtures/server.der")
-                    .to_vec()
-                    .into()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(
-                    include_bytes!("../transport/tcp/fixtures/key.der").to_vec(),
-                )
-                .into(),
-            )?,
-            store,
-            application,
-            versions: VersionKeys::new(
-                VersionSigningKey::new([9; 32], u64::MAX)?,
-                vec![],
-                Duration::from_secs(60),
-            )?,
-            recovery: None,
-        },
-    )
-    .await
+            RaftCellsServices {
+                listeners,
+                tls: RaftTls::new(
+                    vec![include_bytes!("../transport/tcp/fixtures/ca.der")
+                        .to_vec()
+                        .into()],
+                    vec![include_bytes!("../transport/tcp/fixtures/server.der")
+                        .to_vec()
+                        .into()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        include_bytes!("../transport/tcp/fixtures/key.der").to_vec(),
+                    )
+                    .into(),
+                )?,
+                store,
+                application,
+                versions: VersionKeys::new(
+                    VersionSigningKey::new([9; 32], u64::MAX)?,
+                    vec![],
+                    Duration::from_secs(60),
+                )?,
+                recovery: None,
+            },
+        )
+        .await
 }
 
 fn counter(callbacks: Arc<Callbacks>) -> Result<RaftClass> {

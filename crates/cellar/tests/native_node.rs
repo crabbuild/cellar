@@ -33,6 +33,7 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::HttpResponse;
+use cellar::raft_hosting::{NodeRaft, NodeRaftConfig, NodeRaftListeners};
 use cellar::sdk::*;
 use std::{
     path::Path,
@@ -1167,7 +1168,7 @@ async fn embedded_node_joins_raft_service_with_retained_handles() -> Result<()> 
         )
         .into(),
     )?;
-    let service = node
+    let service = NodeRaft::new(&node)
         .start_raft_service(
             NodeRaftConfig {
                 log: ReplicaLogOptions::new(

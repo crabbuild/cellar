@@ -2,7 +2,7 @@
 
 //! Fence and erase only the disks owned by the managed host test.
 use super::*;
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::future::BoxFuture;
 use sha2::{Digest as _, Sha256};
@@ -296,7 +296,7 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
         let attempted = match config {
             Ok((mut config, services)) => {
                 crate::managed_fixture::archives::configure(&mut config);
-                Ok(Box::pin(node.start_raft_cells(config, services)).await)
+                Ok(Box::pin(NodeRaft::new(&node).start_raft_cells(config, services)).await)
             }
             Err(error) => Err(error),
         };

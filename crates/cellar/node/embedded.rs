@@ -399,6 +399,19 @@ pub struct Node {
     completion: Option<Result<NodeOutcome, String>>,
 }
 
+/// Raft cell hosting on an embedded [`Node`]: start its Raft cell host or the
+/// verification infrastructure, and submit fleet stop requests to its owned
+/// lifecycle task. The node keeps owning the work these operations start.
+pub struct NodeRaft<'a> {
+    node: &'a Node,
+}
+
+impl<'a> NodeRaft<'a> {
+    pub fn new(node: &'a Node) -> Self {
+        Self { node }
+    }
+}
+
 struct CloseOnDrop(Option<Arc<ExecutionDomain>>);
 
 impl Drop for CloseOnDrop {
@@ -729,37 +742,6 @@ impl Node {
         &self.info
     }
 
-    /// Start registered Raft cells on this node's executor. Namespace roots and
-    /// permanent member claims precede voting; the node owns command producers
-    /// and joins SQLite work even when client handles or waiters survive.
-    pub async fn start_raft_cells(
-        &self,
-        config: crate::raft_hosting::RaftCellsConfig,
-        services: crate::raft_hosting::RaftCellsServices,
-    ) -> anyhow::Result<crate::application::consensus::RaftCells> {
-        anyhow::ensure!(
-            !self.is_closed() && !self.app.is_draining(),
-            "node is closing"
-        );
-        // Keep the composite startup state machine out of application caller
-        // futures; deeply nested startup/recovery otherwise exhausts their stack.
-        self.domain
-            .run(Box::pin(async {
-                super::raft_startup::Startup {
-                    domain: self
-                        .domain
-                        .services()
-                        .domain_token()
-                        .ok_or(crate::asyncrt::DomainClosed)?,
-                    data_dir: &self.info.data_dir,
-                    auth: self.raft_auth.clone(),
-                }
-                .start(config, services)
-                .await
-            }))
-            .await?
-    }
-
     /// Reconcile this generation's declared event resources after installing
     /// Raft and provisioning its service groups. Public ingress remains closed
     /// until catalog/stream proof and named binding activation succeed.
@@ -781,55 +763,8 @@ impl Node {
             .await?
     }
 
-    /// Start opt-in verification infrastructure. Recovered groups remain parked;
-    /// callers own dispatch and must reconcile catalog claims before attachment.
-    #[doc(hidden)]
-    pub async fn start_raft_service(
-        &self,
-        config: super::NodeRaftConfig,
-        listeners: super::NodeRaftListeners,
-        tls: crate::raft_verification::RaftTls,
-    ) -> anyhow::Result<super::NodeRaftService> {
-        super::raft_startup::Startup {
-            domain: self
-                .domain
-                .services()
-                .domain_token()
-                .ok_or(crate::asyncrt::DomainClosed)?,
-            data_dir: &self.info.data_dir,
-            auth: self.raft_auth.clone(),
-        }
-        .infrastructure(config, listeners, tls, None, false)
-        .await
-    }
-
     pub fn services(&self) -> Arc<HostServices> {
         self.domain.services()
-    }
-
-    /// Submit exact-operation stop/fence work to this Node's owned lifecycle
-    /// task. Acceptance is not physical closure; dropped waiters do not undo an
-    /// admitted stop. Raw owner shutdown remains an unplanned local teardown.
-    pub async fn request_fleet_stop(
-        &self,
-        request: crate::raft_hosting::FleetStopRequest,
-        timeout: std::time::Duration,
-    ) -> Result<
-        crate::raft_hosting::FleetStopAcceptance,
-        crate::raft::fleet_catalog::FleetCatalogError,
-    > {
-        use crate::raft::fleet_catalog::FleetCatalogError;
-        self.domain
-            .run(async {
-                let reporter = crate::asyncrt::services()
-                    .raft_lifecycle()
-                    .stop_reporter()
-                    .map_err(|_| FleetCatalogError::Closed)?
-                    .ok_or(FleetCatalogError::Invalid("no managed fleet host"))?;
-                reporter.submit(request, timeout).await
-            })
-            .await
-            .map_err(|_| FleetCatalogError::Closed)?
     }
 
     /// Observe permanent sandbox-cell erasure outside the retired application.
@@ -962,6 +897,90 @@ impl Node {
                 .map_err(|error| format!("{error:#}")),
         );
         result
+    }
+}
+
+impl NodeRaft<'_> {
+    /// Start registered Raft cells on this node's executor. Namespace roots and
+    /// permanent member claims precede voting; the node owns command producers
+    /// and joins SQLite work even when client handles or waiters survive.
+    pub async fn start_raft_cells(
+        &self,
+        config: crate::raft_hosting::RaftCellsConfig,
+        services: crate::raft_hosting::RaftCellsServices,
+    ) -> anyhow::Result<crate::application::consensus::RaftCells> {
+        anyhow::ensure!(
+            !self.node.is_closed() && !self.node.app.is_draining(),
+            "node is closing"
+        );
+        // Keep the composite startup state machine out of application caller
+        // futures; deeply nested startup/recovery otherwise exhausts their stack.
+        self.node
+            .domain
+            .run(Box::pin(async {
+                super::raft_startup::Startup {
+                    domain: self
+                        .node
+                        .domain
+                        .services()
+                        .domain_token()
+                        .ok_or(crate::asyncrt::DomainClosed)?,
+                    data_dir: &self.node.info.data_dir,
+                    auth: self.node.raft_auth.clone(),
+                }
+                .start(config, services)
+                .await
+            }))
+            .await?
+    }
+
+    /// Start opt-in verification infrastructure. Recovered groups remain parked;
+    /// callers own dispatch and must reconcile catalog claims before attachment.
+    #[doc(hidden)]
+    pub async fn start_raft_service(
+        &self,
+        config: super::NodeRaftConfig,
+        listeners: super::NodeRaftListeners,
+        tls: crate::raft_verification::RaftTls,
+    ) -> anyhow::Result<super::NodeRaftService> {
+        super::raft_startup::Startup {
+            domain: self
+                .node
+                .domain
+                .services()
+                .domain_token()
+                .ok_or(crate::asyncrt::DomainClosed)?,
+            data_dir: &self.node.info.data_dir,
+            auth: self.node.raft_auth.clone(),
+        }
+        .infrastructure(config, listeners, tls, None, false)
+        .await
+    }
+
+    /// Submit exact-operation stop/fence work to this Node's owned lifecycle
+    /// task. Acceptance is not physical closure; dropped waiters do not undo an
+    /// admitted stop. Raw owner shutdown remains an unplanned local teardown.
+    pub async fn request_fleet_stop(
+        &self,
+        request: crate::raft_hosting::FleetStopRequest,
+        timeout: std::time::Duration,
+    ) -> Result<
+        crate::raft_hosting::FleetStopAcceptance,
+        crate::raft::fleet_catalog::FleetCatalogError,
+    > {
+        use crate::raft::fleet_catalog::FleetCatalogError;
+        self.node
+            .domain
+            .run(async {
+                let reporter = crate::asyncrt::services()
+                    .raft_lifecycle()
+                    .stop_reporter()
+                    .map_err(|_| FleetCatalogError::Closed)?
+                    .ok_or(FleetCatalogError::Invalid("no managed fleet host"))?;
+                reporter.submit(request, timeout).await
+            })
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
     }
 }
 

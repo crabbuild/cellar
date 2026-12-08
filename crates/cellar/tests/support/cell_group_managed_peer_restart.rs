@@ -3,7 +3,7 @@
 //! A stopped peer's authenticated endpoint remains in the managed directory.
 
 use super::*;
-use cellar::raft_hosting::FleetNodeState;
+use cellar::raft_hosting::{FleetNodeState, NodeRaft};
 
 pub async fn run(rooted: bool) -> Result<()> {
     let first = Fixture::new(rooted).await?;
@@ -19,7 +19,9 @@ pub async fn run(rooted: bool) -> Result<()> {
             let node = nodes.last().context("new managed peer")?;
             let (config, services) = fixture.config(node, LogOpenMode::Create, 24).await?;
             addresses.push(config.peers[0].control_address);
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(node)
+                .start_raft_cells(config, services)
+                .await?;
             previous.push(
                 host.observe_node(TIMEOUT)
                     .await?
@@ -48,7 +50,7 @@ pub async fn run(rooted: bool) -> Result<()> {
             .config_with_control_candidate(node, LogOpenMode::Resume, 25, Some(candidate))
             .await?;
         let selected = config.peers[0].control_address;
-        let host = node
+        let host = NodeRaft::new(node)
             .start_raft_cells(config, services)
             .await
             .context("retained boot after foreign loopback port reuse")?;

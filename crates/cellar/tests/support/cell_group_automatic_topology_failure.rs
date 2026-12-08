@@ -7,6 +7,7 @@ use cellar::raft_hosting::{
     FleetBootBinding, FleetCatalog, FleetCatalogError, FleetFailureRecoveryContext,
     FleetFailureRecoveryOptions, FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform,
     FleetIsolationAttestation, FleetPendingMovement, FleetPendingReservation, FleetTopologyPhase,
+    NodeRaft,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use sha2::{Digest, Sha256};
@@ -237,7 +238,9 @@ async fn start_controller(
     managed_fixture::archives::configure(&mut config);
     config.host.automatic_topology = Some(topology.clone());
     cluster.peers[index] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.hosts[index] = host.clone();
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, nonce).await?;
     movement::discover_survivors(cluster, stopped).await?;

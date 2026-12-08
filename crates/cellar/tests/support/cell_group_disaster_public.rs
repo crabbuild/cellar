@@ -4,14 +4,14 @@
 //! These are real files and quorum RPCs; fencing is a contract fixture.
 use super::*;
 use cellar::raft_hosting::{
-    CellGroupNodeArchiveOptions, DisasterFenceAuthority, RaftCellsConfig, RaftCellsServices,
-    RaftGroupAssignment, RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole,
-    RaftTls,
+    CellGroupNodeArchiveOptions, DisasterFenceAuthority, NodeRaft, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
+    RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
 };
 use cellar::sdk::{
     consensus::CommandOptions, consensus::QueryConsistency, consensus::QueryOptions,
     consensus::RaftCells, Application, Cell, CellIdentity, Context as AppContext, HandlerFuture,
-    Invocation, Node, NodeRaftConfig, NodeRaftListeners, Output, ShutdownMode,
+    Invocation, Node, Output, ShutdownMode,
 };
 
 #[path = "cell_group_disaster_public_node.rs"]
@@ -128,45 +128,46 @@ async fn start(
         uploads: Default::default(),
         tails: Default::default(),
     });
-    node.start_raft_cells(
-        RaftCellsConfig {
-            infrastructure: NodeRaftConfig {
-                log,
-                consensus: RaftRuntimeOptions {
-                    max_groups: 2,
-                    tick_interval_ms: Some(10),
-                    election_seed: Some([17 + ordinal as u8; 32]),
-                    ..Default::default()
+    NodeRaft::new(node)
+        .start_raft_cells(
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: 2,
+                        tick_interval_ms: Some(10),
+                        election_seed: Some([17 + ordinal as u8; 32]),
+                        ..Default::default()
+                    },
+                    transport: Default::default(),
                 },
-                transport: Default::default(),
+                catalog: CatalogOptions::default(),
+                namespaces: vec![RaftNamespaceConfig {
+                    namespace: s.cluster.directory.namespace_config().clone(),
+                    class: "RecoveryCounter".into(),
+                    initialize: None,
+                }],
+                groups: vec![RaftGroupAssignment {
+                    history: s.request.replacement().route().history,
+                    placement: RaftGroupPlacement::Replica,
+                }],
+                peers,
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared,
             },
-            catalog: CatalogOptions::default(),
-            namespaces: vec![RaftNamespaceConfig {
-                namespace: s.cluster.directory.namespace_config().clone(),
-                class: "RecoveryCounter".into(),
-                initialize: None,
-            }],
-            groups: vec![RaftGroupAssignment {
-                history: s.request.replacement().route().history,
-                placement: RaftGroupPlacement::Replica,
-            }],
-            peers,
-            query_origins: vec![],
-            command_origins: vec![],
-            host,
-            shared,
-        },
-        RaftCellsServices {
-            recovery: authority
-                .map(|a| a as Arc<dyn DisasterFenceAuthority<CellGroupDisasterFenceRequest>>),
-            listeners: endpoints,
-            tls: tls()?,
-            store: s.remote.clone(),
-            application: app,
-            versions: keys()?,
-        },
-    )
-    .await
+            RaftCellsServices {
+                recovery: authority
+                    .map(|a| a as Arc<dyn DisasterFenceAuthority<CellGroupDisasterFenceRequest>>),
+                listeners: endpoints,
+                tls: tls()?,
+                store: s.remote.clone(),
+                application: app,
+                versions: keys()?,
+            },
+        )
+        .await
 }
 
 async fn stopped(nodes: Vec<Node>, hosts: Vec<RaftCells>) -> Result<()> {

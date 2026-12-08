@@ -2,7 +2,7 @@
 
 //! A control-only host discovers an enrolled voter's retained process change.
 use super::*;
-use cellar::raft_hosting::LeadershipTransfer;
+use cellar::raft_hosting::{LeadershipTransfer, NodeRaft};
 use managed_fixture::{
     counter_class_with_callback, leader, movement, ArchiveSetup, FirstGroupSetup, ManagedCluster,
 };
@@ -60,7 +60,11 @@ async fn qualify(rooted: bool) -> Result<()> {
         nodes.push(node);
         let node = nodes.last().context("control-only sender")?;
         let (config, services) = sender.config(node, LogOpenMode::Create, 100).await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         let control = hosts.last().context("control-only sender host")?;
         ensure!(control.observe_node(TIMEOUT).await?.node.groups == 0);
         exercise(&mut cluster, &sender, control).await?;
@@ -168,7 +172,9 @@ async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBoot
     .await?;
     let opened = async {
         let (config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match opened {

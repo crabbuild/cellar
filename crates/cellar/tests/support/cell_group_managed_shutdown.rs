@@ -2,7 +2,7 @@
 
 //! Public shutdown while a shared group owns unarchived data or entered SQL.
 use super::*;
-use cellar::raft_hosting::RuntimeError;
+use cellar::raft_hosting::{NodeRaft, RuntimeError};
 use managed_fixture::{
     archives, counter_class, leader, movement, seed_cells, ArchiveSetup, FirstGroupSetup,
     ManagedCluster,
@@ -128,7 +128,7 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
     .await?;
     let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 60).await?;
     archives::configure(&mut config);
-    let resumed = Box::pin(node.start_raft_cells(config, services)).await?;
+    let resumed = Box::pin(NodeRaft::new(&node).start_raft_cells(config, services)).await?;
     cluster.nodes.insert(primary, node);
     cluster.hosts.insert(primary, resumed.clone());
     let returned = resumed

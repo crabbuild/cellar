@@ -172,8 +172,7 @@ pub use crate::daemon::{CompiledApplications, NativeRaftCells, NativeRaftNode};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::daemon::{
     ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,
-    NodeInfo, NodeMaintenancePolicy, NodeRaftConfig, NodeRaftListeners, NodeRaftService,
-    NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
+    NodeInfo, NodeMaintenancePolicy, NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
 };
 pub use crate::event_metrics::{EventBucket, EventCounter, EventHistogram, EventMetricsSnapshot};
 pub use crate::generation::DeploymentGraph;

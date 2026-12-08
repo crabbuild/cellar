@@ -7,7 +7,7 @@ use super::*;
 use cellar::raft_hosting::{
     FleetIsolationAttestation, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
     FleetMovementRequest, FleetNodeIsolationRequest, FleetRequestIdentity,
-    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember,
+    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, NodeRaft,
     RaftGroupAssignment, RaftGroupPlacement, RepairPlan,
 };
 use cellar::raft_verification::FleetTable;
@@ -142,7 +142,9 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             disk_digest(&disk)? == retained,
             "quarantine changed a joined engine before startup"
         );
-        let attempt = retry.start_raft_cells(stale, services).await;
+        let attempt = NodeRaft::new(&retry)
+            .start_raft_cells(stale, services)
+            .await;
         retry.shutdown(ShutdownMode::Preserve).await?;
         let refusal = match attempt {
             Ok(host) => {

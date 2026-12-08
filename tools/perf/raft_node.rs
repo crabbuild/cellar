@@ -23,9 +23,10 @@ use cellar::bucket::{Bucket, StorageBackend};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::raft_hosting::{
-    LeadershipTransfer, LogOpenMode, RaftArchiveOptions, RaftCellsConfig, RaftCellsServices,
-    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode,
-    RaftReplicaRole, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    LeadershipTransfer, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners,
+    RaftArchiveOptions, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode, RaftReplicaRole,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
@@ -578,7 +579,7 @@ async fn main() -> Result<()> {
     raft_config.infrastructure.consensus.max_groups = raft_config.host.max_groups;
     raft_limits::retention(&mut raft_config.infrastructure.log, archive_max_unarchived_bytes)?;
     let effective_log_bytes = raft_config.infrastructure.log.cell_group_retention.node.bytes;
-    let service = node
+    let service = NodeRaft::new(&node)
         .start_raft_cells(
             raft_config,
             RaftCellsServices {

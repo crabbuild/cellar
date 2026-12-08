@@ -8,8 +8,8 @@ use cellar::raft_hosting::{
     CellGroupCheckpointLimits, CellGroupControllerError, CellGroupStartupError, CellRange,
     DirectoryLimits, FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest,
     FleetCatalog, FleetCatalogError, FleetNodeState, FleetRequestIdentity, InitialMember,
-    LogOpenMode, RaftManagedFirstGroup, RaftManagedFirstGroupRequest, RaftPeerNode, RouteEpoch,
-    RuntimeError,
+    LogOpenMode, NodeRaft, RaftManagedFirstGroup, RaftManagedFirstGroupRequest, RaftPeerNode,
+    RouteEpoch, RuntimeError,
 };
 
 pub fn counter_class() -> Result<RaftClass> {
@@ -650,7 +650,8 @@ impl ManagedCluster {
                 });
                 peers.push(config.peers[0].clone());
                 hosts.push(
-                    node.start_raft_cells(config, services)
+                    NodeRaft::new(node)
+                        .start_raft_cells(config, services)
                         .await
                         .with_context(|| format!("start Raft cells on node {i}"))?,
                 );

@@ -39,6 +39,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    NodeRaft,
 };
 use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, *};
@@ -802,7 +803,9 @@ async fn exercise(
                 .await?;
             managed_fixture::archives::configure(&mut config);
             cluster.peers[i] = config.peers[0].clone();
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             cluster.nodes.insert(i, node);
             cluster.hosts.insert(i, host);
             if i < 2 {

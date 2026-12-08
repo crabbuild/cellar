@@ -3,7 +3,7 @@
 //! The committed compensation prefix survives restart and leader transfer.
 use super::*;
 use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";
@@ -90,7 +90,11 @@ async fn qualify_redeployment(
                 .config(&node, LogOpenMode::Resume, process)
                 .await?;
             managed_fixture::archives::configure(&mut config);
-            Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
+            Ok::<_, anyhow::Error>(
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await,
+            )
         })
         .await;
         node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;

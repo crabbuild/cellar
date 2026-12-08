@@ -5,11 +5,12 @@ use super::{public_node, Definition};
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupNodeLimits, CellRange, InitialMember, LogOpenMode,
-    RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
-    RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
-    ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
-use cellar::sdk::{consensus::*, Node, NodeRaftConfig, NodeRaftListeners, ShutdownMode};
+use cellar::sdk::{consensus::*, Node, ShutdownMode};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -179,7 +180,7 @@ impl Cluster {
             );
             log.max_groups = 1;
             services.push(
-                nodes[source]
+                NodeRaft::new(&nodes[source])
                     .start_raft_cells(
                         RaftCellsConfig {
                             infrastructure: NodeRaftConfig {

@@ -7,10 +7,11 @@ use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupCheckpointPolicy, CellGroupControllerLimits,
     CellGroupHostLimits, CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits,
     CellSqlLimits, DirectoryLimits, FleetCatalog, FleetMovementServiceOptions, FleetNodeSpec,
-    FleetRequestIdentity, LogOpenMode, ManifestLimits, RaftCellsConfig, RaftCellsServices,
-    RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
-    RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode, RaftRuntimeOptions, RaftTls,
-    ReplicaLogOptions, TransportOptions, VersionKeys, VersionSigningKey,
+    FleetRequestIdentity, LogOpenMode, ManifestLimits, NodeRaftConfig, RaftCellsConfig,
+    RaftCellsServices, RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig,
+    RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
 };
 use object_store::list::*;
 

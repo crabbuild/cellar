@@ -14,10 +14,11 @@ use cellar::raft_hosting::{
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
     CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits, CellRange,
     CellSqlLimits, DirectoryLimits, InitialMember, LogOpenMode, ManifestLimits,
-    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsConfig, RaftCellsServices,
-    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
-    RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions,
-    RaftTls, ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, NodeRaftConfig, NodeRaftListeners,
+    RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftPeerNode,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys,
+    VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use std::{sync::Arc, time::Duration};
@@ -525,7 +526,7 @@ pub async fn start_configured(
             )?,
         };
         cells.push(
-            nodes[index]
+            NodeRaft::new(&nodes[index])
                 .start_raft_cells(config, services)
                 .await
                 .with_context(|| format!("start shared group on {}", label(index)))?,

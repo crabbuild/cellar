@@ -4,7 +4,7 @@
 use super::*;
 use crate::managed_fixture::movement::*;
 use cellar::raft_hosting::{
-    CellGroupControllerError, CellGroupStartupError, LearnerActivation, RuntimeError,
+    CellGroupControllerError, CellGroupStartupError, LearnerActivation, NodeRaft, RuntimeError,
 };
 use std::sync::atomic::AtomicUsize;
 
@@ -120,9 +120,11 @@ async fn replacement_with_store(
                     && config.shared.controller.checkpoints.is_none()
             );
             cluster.peers[index] = config.peers[0].clone();
-            cluster
-                .hosts
-                .push(node.start_raft_cells(config, services).await?);
+            cluster.hosts.push(
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await?,
+            );
             cluster.nodes.push(node);
         }
         for (index, fixture) in cluster.fixtures.iter().enumerate() {
@@ -193,9 +195,11 @@ async fn replacement_with_store(
             .config(&node, LogOpenMode::Resume, 44 + i as u8)
             .await?;
         archives::configure(&mut config);
-        cluster
-            .hosts
-            .push(node.start_raft_cells(config, services).await?);
+        cluster.hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         cluster.nodes.push(node);
         members.push(i as u64 + 1);
         if i == 3 {

@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     FleetCatalog, FleetCatalogError, FleetMovementEvidence, FleetMovementService,
-    FleetMovementServiceOptions,
+    FleetMovementServiceOptions, NodeRaft,
 };
 use cellar::raft_verification::{FleetChange, FleetMutation, FleetTable};
 
@@ -286,7 +286,9 @@ async fn restart_and_qualify(
     managed_fixture::archives::configure(&mut config);
     config.host.member_cleanup = automatic.then(options);
     let peer = config.peers[0].clone();
-    let started = node.start_raft_cells(config, services).await;
+    let started = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await;
     let host = match started {
         Ok(host) => host,
         Err(error) => {

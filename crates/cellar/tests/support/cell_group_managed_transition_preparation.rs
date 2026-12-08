@@ -9,7 +9,7 @@ use cellar::management::{
     RaftFleetTransitionPublishRequest,
 };
 use cellar::raft_hosting::{
-    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode,
+    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft,
     ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft_verification::cell_groups::{
@@ -1893,7 +1893,9 @@ async fn reopen_transfer_destination(
             .await?;
         crate::managed_fixture::archives::configure(&mut config);
         let peer = config.peers[0].clone();
-        let host = node.start_raft_cells(config, services).await?;
+        let host = NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await?;
         Ok::<_, anyhow::Error>((peer, host))
     }
     .await;

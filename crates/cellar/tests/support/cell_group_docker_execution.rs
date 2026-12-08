@@ -3,7 +3,7 @@
 //! Normal native Container API, real processes and retained provider bytes.
 use super::{catalog_fault, configuration, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{LeadershipTransfer, LogOpenMode};
+use cellar::raft_hosting::{LeadershipTransfer, LogOpenMode, NodeRaft};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -410,7 +410,10 @@ pub(super) async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
             .await?;
         managed_fixture::archives::configure(&mut config);
         let peer = config.peers[0].clone();
-        let host = match node.start_raft_cells(config, services).await {
+        let host = match NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
+        {
             Ok(host) => host,
             Err(error) => {
                 node.shutdown(ShutdownMode::Preserve).await?;

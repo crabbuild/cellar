@@ -3,7 +3,7 @@
 //! Public native activation lifetime, node capacity and fencing checks.
 
 use super::*;
-use cellar::raft_hosting::LogOpenMode;
+use cellar::raft_hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::ShutdownMode;
 
 #[path = "cell_group_activation_conflicts.rs"]
@@ -364,7 +364,7 @@ async fn run_mode(
                         .await?;
                     managed_fixture::archives::configure(&mut config);
                     let peer = config.peers[0].clone();
-                    node.start_raft_cells(config, services)
+                    NodeRaft::new(&node).start_raft_cells(config, services)
                         .await
                         .map(|host| (host, peer))
                 }

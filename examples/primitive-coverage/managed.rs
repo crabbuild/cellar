@@ -14,15 +14,13 @@ use cellar::management::RaftFleetControl;
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogError, CellGroupControllerError,
     CellGroupStartupError, DirectoryLimits, FleetCapacityAttestation, FleetCatalog,
-    FleetCatalogError, FleetNodeSpec, FleetReplicaSeparation, FleetRequestIdentity,
-    RaftCellsConfig, RaftHostObservation, RaftHostOptions, RaftManagedHostOptions,
-    RaftNamespaceConfig, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
-    RaftRuntimeOptions, ReplicaLogOptions, RuntimeError, TransportOptions,
+    FleetCatalogError, FleetNodeSpec, FleetReplicaSeparation, FleetRequestIdentity, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftHostObservation, RaftHostOptions,
+    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
+    RaftNodeDirectoryOptions, RaftNodeProfile, RaftRuntimeOptions, ReplicaLogOptions, RuntimeError,
+    TransportOptions,
 };
-use cellar::sdk::{
-    consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
-    NodeRaftListeners,
-};
+use cellar::sdk::{consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 

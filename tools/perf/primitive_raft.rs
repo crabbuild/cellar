@@ -6,7 +6,7 @@ use super::*;
 use cellar::embedding::SignedPeerTransport;
 use cellar::raft_hosting::{
     CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
-    RaftExtentOptions, RaftNamespaceConfig,
+    NodeRaft, RaftExtentOptions, RaftNamespaceConfig,
 };
 use cellar::raft_verification::RootPrivateOptions;
 
@@ -499,7 +499,7 @@ async fn serve(
             catalog:raft_setup::catalog_options(),namespaces:vec![namespace(&layout,schema)?],
             groups:layout.groups.iter().map(|group|RaftGroupAssignment{history:group.history,placement:RaftGroupPlacement::Replica}).collect(), peers,host };
         raft.infrastructure.log.max_groups=layout.groups.len();raft.infrastructure.consensus.max_groups=layout.groups.len();
-        let service = node.start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
+        let service = NodeRaft::new(&node).start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
             versions:VersionKeys::new(VersionSigningKey::new([29;32],u64::MAX)?,vec![],Duration::from_secs(86400))? }).await?;
         // Wider populations get one additional second per frozen cell.
         let setup = Duration::from_secs(180 + u64::try_from(layout.total)?);

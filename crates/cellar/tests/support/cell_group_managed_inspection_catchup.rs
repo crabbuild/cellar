@@ -2,6 +2,7 @@
 
 //! A new Fleet revision must not require waiting for a voter's background poll.
 use super::*;
+use cellar::raft_hosting::NodeRaft;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
@@ -26,7 +27,11 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
         let (config, services) = fixture
             .config(&node, LogOpenMode::Create, generation)
             .await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         nodes.push(node);
         roots.push(root);
     }

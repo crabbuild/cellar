@@ -3,7 +3,7 @@
 //! A retained ingress returns with no local group after all birth voters retire.
 use super::*;
 use cellar::raft_hosting::{
-    FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
     RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode, RuntimeError,
 };
 
@@ -348,7 +348,9 @@ async fn open_router(
             placement: RaftGroupPlacement::QueryRouter,
         });
         let peer = config.peers[0].clone();
-        let ingress = node.start_raft_cells(config, services).await?;
+        let ingress = NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await?;
         ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
         Ok::<_, anyhow::Error>((ingress, peer))
     }

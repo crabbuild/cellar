@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     FleetDockerResources, FleetFailureDetectionOptions, FleetFailureRecoveryOptions,
     FleetFailureRecoveryPhase, FleetMovementService, FleetMovementServiceOptions,
     FleetMovementServiceStatus, FleetNodeHealth, FleetNodeState, FleetResourceBounds,
-    FleetTopologyPolicy, RaftCellsServices, RaftManagedHostOptions,
+    FleetTopologyPolicy, NodeRaft, RaftCellsServices, RaftManagedHostOptions,
 };
 
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_REPAIR_GATE";
@@ -126,18 +126,19 @@ pub(super) async fn start_observer(
                 operator.bucket.raft_store(),
             )
             .await?;
-        node.start_raft_cells(
-            prepared.config,
-            RaftCellsServices {
-                listeners: prepared.listeners,
-                tls: prepared.tls,
-                store: prepared.store,
-                application,
-                versions: prepared.versions,
-                recovery: None,
-            },
-        )
-        .await
+        NodeRaft::new(&node)
+            .start_raft_cells(
+                prepared.config,
+                RaftCellsServices {
+                    listeners: prepared.listeners,
+                    tls: prepared.tls,
+                    store: prepared.store,
+                    application,
+                    versions: prepared.versions,
+                    recovery: None,
+                },
+            )
+            .await
     }
     .await;
     match started {

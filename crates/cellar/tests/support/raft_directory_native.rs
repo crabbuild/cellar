@@ -6,11 +6,11 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControlError,
     CellGroupControllerError, CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember,
-    InspectionError, JoiningMember, LearnerActivation, LogOpenMode, NamespaceQueryOrigin,
-    RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
-    RaftInspectionScanOptions, RaftManagedHostOptions, RaftNamespaceConfig,
-    RaftNamespaceInitialization, RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode,
-    RaftPeerNodeObservation, RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan,
+    InspectionError, JoiningMember, LearnerActivation, LogOpenMode, NamespaceQueryOrigin, NodeRaft,
+    NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftInspectionScanOptions, RaftManagedHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNodeDirectoryOptions, RaftNodeProfile,
+    RaftPeerNode, RaftPeerNodeObservation, RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan,
     ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions, UnmanagedReplacementPreflight,
     VersionKeys, VersionSigningKey,
 };
@@ -329,78 +329,79 @@ impl Cluster {
             });
         }
         self.services[index] = Some(
-            node.start_raft_cells(
-                RaftCellsConfig {
-                    infrastructure: NodeRaftConfig {
-                        log,
-                        consensus: RaftRuntimeOptions {
-                            tick_interval_ms: Some(20),
+            NodeRaft::new(node)
+                .start_raft_cells(
+                    RaftCellsConfig {
+                        infrastructure: NodeRaftConfig {
+                            log,
+                            consensus: RaftRuntimeOptions {
+                                tick_interval_ms: Some(20),
+                                max_groups: GROUPS,
+                                ..Default::default()
+                            },
+                            transport: TransportOptions::default(),
+                        },
+                        catalog: catalog_options(),
+                        namespaces,
+                        groups,
+                        peers: if managed.is_some() {
+                            vec![peer.clone()]
+                        } else {
+                            self.peers.clone()
+                        },
+                        query_origins: if managed.is_none() && index == 0 {
+                            vec![NamespaceQueryOrigin {
+                                cluster: self.namespaces[0].cluster,
+                                namespace: self.namespaces[0].namespace,
+                                revision: 1,
+                                peer: self.peers[2].clone(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        command_origins: vec![],
+                        host: RaftHostOptions {
+                            managed,
                             max_groups: GROUPS,
+                            max_input_bytes: shared.dispatch.max_input_bytes,
+                            inspection_scan: RaftInspectionScanOptions {
+                                interval_ms: 20,
+                                groups_per_batch: 1,
+                                ..Default::default()
+                            },
+                            node_profile: Some(RaftNodeProfile {
+                                pool: "native".into(),
+                                region: "local".into(),
+                                zone: format!("zone-{index}"),
+                                group_capacity: GROUPS as u32,
+                                byte_capacity: storage * GROUPS as u64,
+                                bytes_per_group: storage,
+                                leader_capacity: GROUPS as u32,
+                                draining: false,
+                            }),
+                            node_directory: Some(RaftNodeDirectoryOptions {
+                                poll_ms: 20,
+                                timeout_ms: 5000,
+                                batch_nodes: 3,
+                            }),
                             ..Default::default()
                         },
-                        transport: TransportOptions::default(),
+                        shared,
                     },
-                    catalog: catalog_options(),
-                    namespaces,
-                    groups,
-                    peers: if managed.is_some() {
-                        vec![peer.clone()]
-                    } else {
-                        self.peers.clone()
+                    RaftCellsServices {
+                        recovery: None,
+                        listeners,
+                        tls: tls()?,
+                        store: self.store.clone(),
+                        application: self.applications[index].clone(),
+                        versions: VersionKeys::new(
+                            VersionSigningKey::new([31; 32], u64::MAX)?,
+                            vec![],
+                            Duration::from_secs(86400),
+                        )?,
                     },
-                    query_origins: if managed.is_none() && index == 0 {
-                        vec![NamespaceQueryOrigin {
-                            cluster: self.namespaces[0].cluster,
-                            namespace: self.namespaces[0].namespace,
-                            revision: 1,
-                            peer: self.peers[2].clone(),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    command_origins: vec![],
-                    host: RaftHostOptions {
-                        managed,
-                        max_groups: GROUPS,
-                        max_input_bytes: shared.dispatch.max_input_bytes,
-                        inspection_scan: RaftInspectionScanOptions {
-                            interval_ms: 20,
-                            groups_per_batch: 1,
-                            ..Default::default()
-                        },
-                        node_profile: Some(RaftNodeProfile {
-                            pool: "native".into(),
-                            region: "local".into(),
-                            zone: format!("zone-{index}"),
-                            group_capacity: GROUPS as u32,
-                            byte_capacity: storage * GROUPS as u64,
-                            bytes_per_group: storage,
-                            leader_capacity: GROUPS as u32,
-                            draining: false,
-                        }),
-                        node_directory: Some(RaftNodeDirectoryOptions {
-                            poll_ms: 20,
-                            timeout_ms: 5000,
-                            batch_nodes: 3,
-                        }),
-                        ..Default::default()
-                    },
-                    shared,
-                },
-                RaftCellsServices {
-                    recovery: None,
-                    listeners,
-                    tls: tls()?,
-                    store: self.store.clone(),
-                    application: self.applications[index].clone(),
-                    versions: VersionKeys::new(
-                        VersionSigningKey::new([31; 32], u64::MAX)?,
-                        vec![],
-                        Duration::from_secs(86400),
-                    )?,
-                },
-            )
-            .await?,
+                )
+                .await?,
         );
         Ok(())
     }

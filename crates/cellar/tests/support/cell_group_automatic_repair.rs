@@ -9,7 +9,7 @@ use cellar::raft_hosting::{
     FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
     FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
-    NamespaceCommandOrigin, NamespaceQueryOrigin,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
@@ -316,7 +316,9 @@ async fn exercise(
         }),
     });
     cluster.peers[5] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.hosts[5] = host.clone();
     nodes[5] = Some(node);
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, 170).await?;
@@ -431,7 +433,9 @@ async fn exercise(
     let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 92).await?;
     managed_fixture::archives::configure(&mut config);
     cluster.peers[1] = config.peers[0].clone();
-    cluster.hosts[1] = node.start_raft_cells(config, services).await?;
+    cluster.hosts[1] = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     nodes[1] = Some(node);
     managed_fixture::admit_capacity(fixture, &cluster.hosts[1], &cluster.directory, 175).await?;
     movement::discover_survivors(cluster, Some(0)).await?;

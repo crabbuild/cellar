@@ -2,6 +2,7 @@
 
 //! Enrolled callers and targets need process-view discovery at current trust.
 use super::*;
+use cellar::raft_hosting::NodeRaft;
 
 async fn start(
     fixture: &Fixture,
@@ -23,7 +24,11 @@ async fn start(
     let (config, services) = fixture
         .config(node, LogOpenMode::Create, generation)
         .await?;
-    hosts.push(node.start_raft_cells(config, services).await?);
+    hosts.push(
+        NodeRaft::new(node)
+            .start_raft_cells(config, services)
+            .await?,
+    );
     Ok(())
 }
 
