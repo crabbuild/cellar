@@ -51,6 +51,17 @@ durations for rebalancing. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
 `CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true`. Use these same settings when
 reproducing its bounded native campaign locally.
 
+Workflows run for pull requests and for pushes to `main`. Pushing any other
+branch starts no run, so each pull request commit is tested once. To test a
+branch without a pull request, dispatch the workflow with `gh workflow run`. A
+new commit cancels its pull request's older run. Runs on `main` share one
+group per workflow: the run holding the group always completes, even while its
+jobs wait for runners, and a newer merge replaces a run still waiting behind
+it. Each dispatched run has its own group, so back-to-back diagnostic
+dispatches are never cancelled. Aggregate gate jobs run on `!cancelled()`, not
+`always()`, so a cancelled run releases its group at once. The release
+workflow keeps its own `candidate` branch trigger.
+
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh
 store/process cases remain unchanged. CI builds the test artifact before the
@@ -209,8 +220,8 @@ Ordinary SDK qualification retains the same observation files from its private
 test directory, so evidence survives runner teardown. No cell databases,
 node directories or private keys are uploaded. A passing replay run covers only
 its selected fixtures; full release qualification still requires the regular
-Python ABI matrix and native examples. Ordinary push/PR runs and dispatch mode
-`qualification` retain the complete SDK checks.
+Python ABI matrix and native examples. Pull request and `main` runs and dispatch
+mode `qualification` retain the complete SDK checks.
 
 ## Application test layers
 
