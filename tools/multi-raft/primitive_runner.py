@@ -95,7 +95,7 @@ PROBE_COMPLETION = {
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
 RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
-MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
+MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
@@ -217,8 +217,8 @@ def voter_deployment(planned):
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     if queue_retry:
         deployment["physical_controls"] = True
-    if (planned["entry"] == "kv-operator-revisions" or queue_retry
-            or (planned["entry"], planned["scenario"]) == ("queue", "clock")):
+    # The Queue drivers read leases and dead letters through the signed operator.
+    if planned["entry"] in {"kv-operator-revisions", "queue"}:
         deployment["operator_credentials"] = True
     return deployment
 

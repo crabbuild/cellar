@@ -501,8 +501,14 @@ pub async fn run(mut execution: evidence::Execution) -> Result<()> {
     check_coverage(drivers[0].as_ref())?;
     let mut faults = Faults::default();
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
-    let replacements =
-        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?;
+    let replacements = primitive_leader::run(
+        execution.plan(),
+        &deployment,
+        &["probe", "sql"],
+        &mut drivers,
+        &mut faults,
+    )
+    .await?;
     let records = drivers[0].records(Path::Sdk)?;
     let voters: Vec<_> = initial.iter().map(|slot| slot.process.as_str()).collect();
     let ledger = &mut execution.cells_mut()[0];

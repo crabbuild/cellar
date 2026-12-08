@@ -907,6 +907,21 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.RunnerError, "still needs a fault driver"):
             runner.execution_slots(unmanaged[0])
 
+    def test_queue_managed_leader_has_a_standby_and_operator_access(self):
+        managed = runner.plan(self.inventory, ["queue"], ["leader"], ["managed"])
+        self.assertEqual(len(managed), 8)
+        for execution in managed:
+            self.assertEqual(execution["case"], "primitives_leader_loss_quorum_refusal_and_restart")
+            self.assertEqual(runner.execution_slots(execution), (4, 3))
+            self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]],
+                             ["sdk", "native", "axum"])
+            deployment = runner.voter_deployment(execution)
+            self.assertEqual(deployment["target"], "queue")
+            self.assertTrue(deployment["operator_credentials"])
+        unmanaged = runner.plan(self.inventory, ["queue"], ["leader"], ["unmanaged"])
+        with self.assertRaisesRegex(runner.RunnerError, "still needs a fault driver"):
+            runner.execution_slots(unmanaged[0])
+
     def test_ordinary_kv_bindings_and_revision_operator_keep_their_entry_points(self):
         for entry, paths in (("kv-binding", ["sdk", "native", "axum"]),
                              ("kv-operator-revisions", ["admin"])):

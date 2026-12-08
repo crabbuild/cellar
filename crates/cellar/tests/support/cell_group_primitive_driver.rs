@@ -780,8 +780,8 @@ pub(super) async fn run_execution(
         check_coverage(driver.as_ref())?;
     }
     let leader = scenario == "leader";
-    let use_operator = entries.contains("kv-operator-revisions")
-        || (matches!(scenario.as_str(), "clock" | "retry") && entries.contains("queue"));
+    // The Queue drivers read leases and dead letters through the signed operator.
+    let use_operator = entries.contains("kv-operator-revisions") || entries.contains("queue");
     let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
@@ -804,7 +804,14 @@ pub(super) async fn run_execution(
         .await?;
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
     let replacements = if leader {
-        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?
+        primitive_leader::run(
+            execution.plan(),
+            &deployment,
+            namespaces,
+            &mut drivers,
+            &mut faults,
+        )
+        .await?
     } else if scenario == "clock" {
         for driver in &mut drivers {
             driver

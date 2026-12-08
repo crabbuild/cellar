@@ -127,7 +127,10 @@ python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
 These commands validate the contract and synthetic refusal fixtures. They do
 not run public primitives, start voters, or qualify an SDK configuration. An
 acceptance report requires a reviewed catalog; the current partial catalog
-refuses it.
+refuses it. A reviewed catalog must also give a required cell to every CG-17
+case except the verifier's own, cases 20 and 31. Otherwise an ordinary pass of
+the case's named test would satisfy `plan.py`. `check-catalog` lists the other
+cases that still lack cells as `cases_without_cells`.
 
 ### Compiled export audit
 
