@@ -118,18 +118,20 @@ GUEST_QUEUE_SYMBOLS = {
 }
 # Each guest source queue by occupancy, with its dead-letter queue and batches
 # in delivery order. The original is acknowledged beside a message retried to
-# exhaustion; a pair is then retried and acknowledged as whole batches.
+# exhaustion, whose second delivery shares its batch with an acknowledged
+# filler; a pair is then retried and acknowledged as whole batches.
 GUEST_QUEUES = {
     "primitive-guest-q0": ("primitive-dlq0", (
         (("original", 1, "ack"), ("dead", 1, "retry")),
-        (("dead", 2, "retry"),),
+        (("dead", 2, "retry"), ("filler", 1, "ack")),
         (("pair-first", 1, "retry-all"), ("pair-second", 1, "retry-all")),
         (("pair-first", 2, "ack-all"), ("pair-second", 2, "ack-all")))),
     "primitive-guest-q1": ("primitive-dlq1", (
         (("neighbor-a", 1, "retry"), ("neighbor-b", 1, "retry")),
         (("neighbor-a", 2, "retry"), ("neighbor-b", 2, "retry")))),
 }
-GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("pair-first", "batch"), ("pair-second", "batch"))
+GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("filler", "ack"), ("pair-first", "batch"),
+                         ("pair-second", "batch"))
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",

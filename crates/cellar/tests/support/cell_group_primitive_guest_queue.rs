@@ -19,7 +19,7 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const JAVASCRIPT: &str = "javascript-queue";
@@ -46,11 +46,12 @@ const PYTHON_SYMBOLS: [(&str, &[&str]); 5] = [
     ("cellar.Batch.ack_all", &["ack-all"]),
 ];
 /// The source queue's batches in delivery order: the original is acknowledged
-/// beside a message retried to exhaustion, then a pair is retried and
-/// acknowledged as whole batches.
+/// beside a message retried to exhaustion, whose second delivery shares its
+/// batch with an acknowledged filler. A pair is then retried and acknowledged
+/// as whole batches.
 const DELIVERIES: [&[(&str, u64, &str)]; 4] = [
     &[("original", 1, "ack"), ("dead", 1, "retry")],
-    &[("dead", 2, "retry")],
+    &[("dead", 2, "retry"), ("filler", 1, "ack")],
     &[
         ("pair-first", 1, "retry-all"),
         ("pair-second", 1, "retry-all"),
@@ -61,8 +62,9 @@ const NEIGHBOR_DELIVERIES: [&[(&str, u64, &str)]; 2] = [
     &[("neighbor-a", 1, "retry"), ("neighbor-b", 1, "retry")],
     &[("neighbor-a", 2, "retry"), ("neighbor-b", 2, "retry")],
 ];
-/// A lone message waits five seconds for its batch; a dead letter then moves
-/// between brokers. The deadline bounds each settlement wait.
+/// Each batch fills when its second member becomes ready, so no delivery
+/// waits for the batch timeout; a dead letter then moves between brokers.
+/// The deadline bounds each settlement wait.
 const SETTLE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(250);
 
@@ -145,7 +147,6 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
             .post(format!("{base}{path}publish"))
             .json(&json!({"id": id, "settle": settle}))
     };
-    let state = |path: &str| client.get(format!("{}{path}state", endpoint(0)));
     let observe = |slot: usize, stage: &str| {
         client
             .get(format!(
@@ -155,6 +156,14 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
             .bearer_auth(token)
     };
     let record = |id: &str, settle: &str| json!({"id": id, "settle": settle});
+    let mut progress = Progress {
+        client: &client,
+        guest: endpoint(0),
+        observation: &slots[1].endpoints.observation,
+        token,
+        neighbor,
+        recorded: BTreeMap::new(),
+    };
 
     // The neighbor's pair exhausts into the second dead-letter queue while the
     // original runs, so every group holds the configured occupancy.
@@ -198,11 +207,30 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
         "the caller timed out instead of observing the dropped reply"
     );
     relay.settled(1)?;
-    // A full batch dispatches at once, so the retried message joins the original's.
+    // Each batch fills when its second member becomes ready, so none waits for
+    // the batch timeout. The retried message completes the original's batch.
     read_reply(
         publish(endpoint(1), PATH, "dead", "retry").send().await?,
         StatusCode::OK,
         &record("dead", "retry"),
+    )
+    .await?;
+    // The filler completes the retried message's second batch. Sending it
+    // only after the broker commits that retry fixes the batch order: the
+    // broker leases by visibility time, then sequence, and its clock never
+    // rewinds.
+    progress
+        .until("the broker did not commit the first retry", |sample| {
+            matches!(
+                sample.queues[QUEUE].as_array().map(Vec::as_slice),
+                Some([message]) if message["attempts"] == 1 && message["state"] == "visible"
+            )
+        })
+        .await?;
+    read_reply(
+        publish(endpoint(1), PATH, "filler", "ack").send().await?,
+        StatusCode::OK,
+        &record("filler", "ack"),
     )
     .await?;
     let original = get(observe(1, "original")).await?;
@@ -252,21 +280,13 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
     )
     .await?;
     // The pair forms its own batch only after the retried message is gone.
-    let started = Instant::now();
-    loop {
-        let queues = get(observe(1, "settlement")).await?;
-        if queues[DEAD_LETTERS]
-            .as_array()
-            .is_some_and(|messages| !messages.is_empty())
-        {
-            break;
-        }
-        ensure!(
-            started.elapsed() < SETTLE,
-            "the retried guest message was not dead-lettered: {queues}"
-        );
-        tokio::time::sleep(POLL).await;
-    }
+    progress
+        .until("the retried message was not dead-lettered", |sample| {
+            sample.queues[DEAD_LETTERS]
+                .as_array()
+                .is_some_and(|messages| !messages.is_empty())
+        })
+        .await?;
     for id in ["pair-first", "pair-second"] {
         read_reply(
             publish(endpoint(1), PATH, id, "batch").send().await?,
@@ -275,44 +295,39 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
         )
         .await?;
     }
-    let started = Instant::now();
-    let (source, sibling, queues) = loop {
-        let source = get(state(PATH)).await?;
-        let sibling = if neighbor {
-            Some(get(state(NEIGHBOR_PATH)).await?)
-        } else {
-            None
-        };
-        let queues = get(observe(1, "settlement")).await?;
-        let delivered = |state: &Value, plan: &[&[(&str, u64, &str)]]| {
-            state["deliveries"]
-                .as_array()
-                .is_some_and(|batches| batches.len() >= plan.len())
-        };
-        let drained = |queue: &str, dead: &str| {
-            queues[queue].as_array().is_some_and(Vec::is_empty)
-                && queues[dead]
+    let Sample {
+        source,
+        sibling,
+        queues,
+    } = progress
+        .until("guest Queue settlement did not complete", |sample| {
+            let delivered = |state: &Value, plan: &[&[(&str, u64, &str)]]| {
+                state["deliveries"]
                     .as_array()
-                    .is_some_and(|messages| !messages.is_empty())
-        };
-        if delivered(&source, &DELIVERIES)
-            && drained(QUEUE, DEAD_LETTERS)
-            && sibling.as_ref().is_none_or(|sibling| {
-                delivered(sibling, &NEIGHBOR_DELIVERIES)
-                    && drained(NEIGHBOR_QUEUE, NEIGHBOR_DEAD_LETTERS)
-            })
-        {
-            break (source, sibling, queues);
-        }
-        ensure!(
-            started.elapsed() < SETTLE,
-            "guest Queue settlement did not complete: {source} {queues}"
-        );
-        tokio::time::sleep(POLL).await;
-    };
+                    .is_some_and(|batches| batches.len() >= plan.len())
+            };
+            let drained = |queue: &str, dead: &str| {
+                sample.queues[queue].as_array().is_some_and(Vec::is_empty)
+                    && sample.queues[dead]
+                        .as_array()
+                        .is_some_and(|messages| !messages.is_empty())
+            };
+            delivered(&sample.source, &DELIVERIES)
+                && drained(QUEUE, DEAD_LETTERS)
+                && sample.sibling.as_ref().is_none_or(|sibling| {
+                    delivered(sibling, &NEIGHBOR_DELIVERIES)
+                        && drained(NEIGHBOR_QUEUE, NEIGHBOR_DEAD_LETTERS)
+                })
+        })
+        .await?;
+    progress.report(QUEUE, &source["deliveries"]);
+    if let Some(sibling) = &sibling {
+        progress.report(NEIGHBOR_QUEUE, &sibling["deliveries"]);
+    }
     let published = json!([
         record("original", "ack"),
         record("dead", "retry"),
+        record("filler", "ack"),
         record("pair-first", "batch"),
         record("pair-second", "batch"),
     ]);
@@ -451,6 +466,97 @@ pub(super) async fn run(mut execution: evidence::Execution) -> Result<()> {
 
 async fn get(request: RequestBuilder) -> Result<Value> {
     Ok(request.send().await?.error_for_status()?.json().await?)
+}
+
+/// One poll of the guest states and every broker's pinned peek.
+struct Sample {
+    source: Value,
+    sibling: Option<Value>,
+    queues: Value,
+}
+
+/// Polls the guest Queue settlement. The first poll that shows a recorded
+/// batch bounds that batch's dispatch from above.
+struct Progress<'a> {
+    client: &'a Client,
+    guest: &'a str,
+    observation: &'a str,
+    token: &'a str,
+    neighbor: bool,
+    recorded: BTreeMap<(&'static str, usize), u64>,
+}
+
+impl Progress<'_> {
+    /// Poll until `done` accepts a sample, within the settlement deadline.
+    async fn until(&mut self, failure: &str, done: impl Fn(&Sample) -> bool) -> Result<Sample> {
+        let started = Instant::now();
+        loop {
+            let state = |path: &str| self.client.get(format!("{}{path}state", self.guest));
+            let source = get(state(PATH)).await?;
+            let sibling = if self.neighbor {
+                Some(get(state(NEIGHBOR_PATH)).await?)
+            } else {
+                None
+            };
+            let peeks = self
+                .client
+                .get(format!("{}/queue-retry/settlement", self.observation))
+                .bearer_auth(self.token);
+            let queues = get(peeks).await?;
+            let at = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+            for (queue, state) in [(QUEUE, Some(&source)), (NEIGHBOR_QUEUE, sibling.as_ref())] {
+                let batches = state
+                    .and_then(|state| state["deliveries"].as_array())
+                    .map_or(0, Vec::len);
+                for batch in 0..batches {
+                    self.recorded.entry((queue, batch)).or_insert(at);
+                }
+            }
+            let sample = Sample {
+                source,
+                sibling,
+                queues,
+            };
+            if done(&sample) {
+                return Ok(sample);
+            }
+            ensure!(
+                started.elapsed() < SETTLE,
+                "{failure}: {} {}",
+                sample.source,
+                sample.queues
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Print, beside the evidence, how long each batch waited at most after
+    /// its later first delivery became ready. Members that one settlement
+    /// retried become ready together.
+    fn report(&self, queue: &'static str, deliveries: &Value) {
+        for (index, batch) in deliveries.as_array().into_iter().flatten().enumerate() {
+            let Some(recorded) = self.recorded.get(&(queue, index)) else {
+                continue;
+            };
+            let ready = batch
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|delivery| delivery["attempts"] == 1)
+                .filter_map(|delivery| delivery["timestamp_ms"].as_u64())
+                .max();
+            match ready {
+                Some(ready) => eprintln!(
+                    "guest Queue {queue} batch {index}: ready {ready} ms, recorded by {recorded} ms, \
+                     dispatched within {} ms",
+                    recorded.saturating_sub(ready)
+                ),
+                None => eprintln!(
+                    "guest Queue {queue} batch {index}: retried together, recorded by {recorded} ms"
+                ),
+            }
+        }
+    }
 }
 
 /// The stored `__queueSend` result for `reply`: the broker's structured reply

@@ -648,11 +648,14 @@ class GuestQueueRetryTests(unittest.TestCase):
 
     def test_refuses_deliveries_outside_the_settlement_plan(self):
         source = self.SETTLED + ("deliveries", "primitive-guest-q0")
-        dead = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["deliveries"][
-            "primitive-guest-q0"][0][1]["message"]
+        batches = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["deliveries"][
+            "primitive-guest-q0"]
+        dead = batches[0][1]["message"]
         self.refuse([(source + (3,), self.REMOVE), (source + (2, 1), self.REMOVE)], "batches differ")
+        # The filler follows the committed retry, so the retried message leads their batch.
         self.refuse([(source + (1, 0, "attempts"), 3), (source + (0, 1, "decision"), "ack"),
-                     (source + (1, 0, "message"), "other"), (source + (1, 0, "timestamp_ms"), 1)],
+                     (source + (1, 0, "message"), "other"), (source + (1, 0, "timestamp_ms"), 1),
+                     (source + (1,), batches[1][::-1])],
                     "delivery differs from its plan or changed its message identity")
         self.refuse([(source + (0, 0, "message"), dead)], "reuse a message ID")
         self.refuse([(source + (0, 0, "lease"), 1)], "Invalid guest Queue delivery fields")
@@ -676,6 +679,26 @@ class GuestQueueRetryTests(unittest.TestCase):
         report["observation"]["events"][1]["guest_queue"]["settlement"]["queues"]["primitive-guest-q1"] = []
         with self.assertRaisesRegex(coverage.CoverageError, "created the neighbor queues"):
             self.check(report, single)
+
+    def test_refuses_settlement_records_without_the_filler_acknowledgement(self):
+        for language in ("javascript", "python"):
+            self.entry = {"id": f"{language}-queue", "language": language, "native_entry": "queue",
+                          "symbols": list(coverage.GUEST_QUEUE_SYMBOLS[language])}
+            config = {**self.config, "feature": language}
+            report = self.report(config)
+            settled = list(itertools.chain(*report["observation"]["events"][1]["guest_queue"]["settlement"][
+                "deliveries"]["primitive-guest-q0"]))
+            for index, row in enumerate(report["records"]):
+                decisions = coverage.GUEST_QUEUE_SYMBOLS[language][row["symbol"]]
+                if "ack" not in decisions:
+                    continue
+                selected = [delivery for delivery in settled
+                            if delivery["decision"] in decisions and delivery["id"] != "filler"]
+                changed = copy.deepcopy(report)
+                for outcome in ("expected", "observed"):
+                    changed["records"][index][outcome]["result_sha256"] = coverage.sha(coverage.compact_json(selected))
+                with self.subTest(symbol=row["symbol"]), self.assertRaisesRegex(coverage.CoverageError, "does not bind"):
+                    self.check(changed, config)
 
     def test_refuses_ledger_records_unbound_to_the_receipt_or_settlement(self):
         self.refuse([(("records", 0, "observed", "result_sha256"), "f" * 64), (("records", 0, "proof"), "none"),

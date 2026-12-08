@@ -64,8 +64,9 @@ pub fn guest_bindings() -> Vec<QueueBinding> {
     ]
 }
 
-/// The guest consumers. A full batch of two dispatches at once, a lone
-/// message after five seconds, and one retry exhausts a message.
+/// The guest consumers. A full batch of two dispatches at once, and one retry
+/// exhausts a message. The longest batch timeout leaves a lone message a
+/// minute for its partner on a loaded host.
 pub fn guest_consumers() -> Vec<QueueConsumerConfig> {
     GUEST
         .into_iter()
@@ -73,7 +74,7 @@ pub fn guest_consumers() -> Vec<QueueConsumerConfig> {
         .map(|(queue, dead)| QueueConsumerConfig {
             queue: queue.into(),
             max_batch_size: 2,
-            max_batch_timeout: 5,
+            max_batch_timeout: 60,
             max_retries: 1,
             dead_letter_queue: Some(dead.into()),
             max_concurrency: Some(1),
