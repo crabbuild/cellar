@@ -10,7 +10,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::consensus::{CellId, LeadershipTransfer, MemberId};
+use cellar::raft_hosting::LeadershipTransfer;
+use cellar::sdk::consensus::{CellId, MemberId};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},

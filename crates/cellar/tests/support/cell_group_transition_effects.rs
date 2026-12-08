@@ -6,6 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
+use cellar::raft_hosting::{LeadershipTransfer, NamespaceCommandOrigin, RuntimeError};
 use futures_util::future::BoxFuture;
 use std::{
     cell::RefCell,

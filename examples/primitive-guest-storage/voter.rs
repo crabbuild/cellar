@@ -1,13 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::RaftNamespaceRegistration;
 use cellar::{
-    engine_api::WorkerConfigOptions,
-    fleet::LoadedDeployment,
-    sdk::{
-        consensus::{Durability, RaftImageStorage, RaftNamespaceRegistration},
-        Application, DeploymentGraph, Host,
-    },
+    engine_api::WorkerConfigOptions, fleet::LoadedDeployment, sdk::consensus::Durability,
+    sdk::consensus::RaftImageStorage, sdk::Application, sdk::DeploymentGraph, sdk::Host,
 };
 use cellar_primitive_coverage::{
     configuration::{self, Config, Mode, Namespace, Target, INITIAL_VOTERS},

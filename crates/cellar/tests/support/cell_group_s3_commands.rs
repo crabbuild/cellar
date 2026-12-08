@@ -20,6 +20,7 @@ mod receipts;
 #[path = "cell_group_s3_remote.rs"]
 mod remote;
 use super::*;
+use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
 #[path = "cell_group_archive_retirement_coalescing.rs"]
 mod retirement;
 pub(crate) use enrollment::{
@@ -457,10 +458,7 @@ impl Harness {
         Ok(self.controllers[0].command(invocation, options)?)
     }
 
-    fn command_phase(
-        &self,
-        name: &str,
-    ) -> Result<cellar::application::consensus::RaftOperationPerformance> {
+    fn command_phase(&self, name: &str) -> Result<cellar::raft_hosting::RaftOperationPerformance> {
         let snapshot = self.fixture.cluster.voters[0].log.performance_snapshot();
         anyhow::ensure!(
             snapshot.available && !snapshot.saturated,

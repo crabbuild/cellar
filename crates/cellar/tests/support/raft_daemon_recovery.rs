@@ -4,6 +4,7 @@
 //! Records the process campaign for both the dev store and RustFS.
 
 use super::*;
+use cellar::raft_hosting::{RaftGroupHandle, RaftReplicaRole};
 use std::{fs::OpenOptions, io::Write};
 
 pub(super) struct Ledger {

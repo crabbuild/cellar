@@ -2,6 +2,11 @@
 
 //! Managed voter lifecycle and exact typed permit operations for the native suite.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupQuorumMembership, FleetCatalog, FleetGroupAuthorization, FleetMembershipPermit,
+    FleetMembershipStatus, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
+    FleetPermitAuthorization, LearnerActivation, RaftGroupHandle, RepairPlan,
+};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 

@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::raft_hosting::RaftExtentOptions;
 use cellar_ltx::{
     internal::{NodeExtentStore, StoreError},
     DirectFileSystem,

@@ -2,6 +2,7 @@
 
 //! Cache and owned response-body conformance through the ordinary shared SDK.
 use super::*;
+use cellar::raft_hosting::RaftHostOptions;
 use cellar::sdk::{cache::MatchOptions, http::Response};
 use futures_util::Stream;
 use std::{

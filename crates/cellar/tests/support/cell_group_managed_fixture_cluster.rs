@@ -3,6 +3,14 @@
 //! Managed RF3 bootstrap, capacity and selected group fixture.
 
 use super::*;
+use cellar::raft_hosting::{
+    fleet_capacity_profile_digest, Catalog, CatalogOptions, CellGroupBirthSpec,
+    CellGroupCheckpointLimits, CellGroupControllerError, CellGroupStartupError, CellRange,
+    DirectoryLimits, FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest,
+    FleetCatalog, FleetCatalogError, FleetNodeState, FleetRequestIdentity, InitialMember,
+    LogOpenMode, RaftManagedFirstGroup, RaftManagedFirstGroupRequest, RaftPeerNode, RouteEpoch,
+    RuntimeError,
+};
 
 pub fn counter_class() -> Result<RaftClass> {
     counter_class_with_callback(|| {})

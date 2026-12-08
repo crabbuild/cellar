@@ -3,6 +3,10 @@
 //! One bounded controller step per process. Descriptive IDs reopen SDK proofs;
 //! no serialized receipt, observation or local cache grants serving authority.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupBirthSpec, CellGroupPermanentFenceAuthority, DirectoryPublication, InitialMember,
+    RouteEpoch,
+};
 use cellar::sdk::{consensus::*, fleet_operations::*};
 use serde::Deserialize;
 use std::io::Read as _;

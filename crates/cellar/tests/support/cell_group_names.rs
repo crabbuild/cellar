@@ -3,6 +3,7 @@
 //! Public name discovery selects an exact history through the shared runtime.
 
 use super::*;
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
 
 #[derive(Clone)]
 struct Target {

@@ -22,6 +22,12 @@ use anyhow::{ensure, Context, Result};
 use cellar::bucket::{Bucket, StorageBackend};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft_hosting::{
+    LeadershipTransfer, LogOpenMode, RaftArchiveOptions, RaftCellsConfig, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode,
+    RaftReplicaRole, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use std::{path::PathBuf, sync::Arc, time::Duration};

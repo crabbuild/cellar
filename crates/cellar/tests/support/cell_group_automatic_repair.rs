@@ -3,6 +3,14 @@
 //! Configured repair uses declared domains and real RF3/S3 owners. The joined
 //! fixture fence is not an independent-host or Docker launch-revocation proof.
 use super::*;
+use cellar::raft_hosting::{
+    FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetBootBinding, FleetCatalog,
+    FleetCatalogError, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
+    FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
+    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase,
+    NamespaceCommandOrigin, NamespaceQueryOrigin,
+};
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};

@@ -9,6 +9,11 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use cellar::raft_hosting::{
+    Catalog, DirectoryLimits, FleetCatalog, FleetMovementExecutionRequest, FleetMovementRequest,
+    FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest,
+    JoiningMember, RaftHostOptions, RaftNamespaceRegistration, RepairPlan,
+};
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;

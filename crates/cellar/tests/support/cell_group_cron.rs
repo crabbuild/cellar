@@ -4,6 +4,7 @@
 //! and resumes the same occurrence after every voter has joined shutdown.
 
 use super::*;
+use cellar::raft_hosting::LogOpenMode;
 use cellar::sdk::ShutdownMode;
 
 const SCRIPT: &str = "shared-cron-service";

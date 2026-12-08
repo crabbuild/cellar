@@ -2,6 +2,7 @@
 
 //! Shared catalog dispatch over the production query TLS lane and SQL owners.
 use super::*;
+use cellar::raft_hosting::{RaftPeerNode, VersionKeys, VersionSigningKey};
 use futures_util::FutureExt;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -128,7 +129,7 @@ pub(crate) async fn remote_execution_deadlines() -> Result<()> {
             cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         fixture.transports[0].grant_command_origin(
-            cellar::application::consensus::NamespaceCommandOrigin {
+            cellar::raft_hosting::NamespaceCommandOrigin {
                 cluster: cell.cluster,
                 namespace: cell.namespace,
                 revision: 1,

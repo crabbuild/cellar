@@ -3,6 +3,7 @@
 //! Independently replay an older public KV value after the live key changes.
 
 use super::*;
+use cellar::raft_hosting::{Catalog, CatalogOptions, DirectoryLimits};
 use cellar::raft_verification::cell_groups::{
     CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
     CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress, CellGroupPayloadError,

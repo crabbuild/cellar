@@ -2,6 +2,10 @@
 
 //! Public maintenance consent and paused retained startup across daemon processes.
 use super::*;
+use cellar::raft_hosting::{
+    fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, LeadershipTransfer,
+    RaftGroupHandle,
+};
 
 pub(super) const OPERATION: [u8; 16] = [130; 16];
 const NEXT_PROCESS: [u8; 16] = [135; 16];

@@ -2,6 +2,10 @@
 
 //! Rebuild a durable pre-copy from the same real managed archive hold.
 use super::*;
+use cellar::raft_hosting::{
+    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode,
+    ReopenedManagedCellGroupTransition, RuntimeError,
+};
 use cellar::raft_verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
     CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth, CellGroupCheckpointPool,

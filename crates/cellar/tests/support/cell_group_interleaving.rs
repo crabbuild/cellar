@@ -3,6 +3,7 @@
 //! Ordinary same-cell RPCs share an activation between proven transaction roots.
 
 use super::*;
+use cellar::raft_hosting::LogOpenMode;
 use cellar::sdk::ShutdownMode;
 
 struct Interleaved {

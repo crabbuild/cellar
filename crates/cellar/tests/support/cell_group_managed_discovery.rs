@@ -2,6 +2,7 @@
 
 //! One lost metadata reply must not consume a whole movement turn.
 use super::*;
+use cellar::raft_hosting::{FleetMovementPhase, FleetPermitPhase};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_movement_retries_one_lost_leader_observation() -> Result<()> {

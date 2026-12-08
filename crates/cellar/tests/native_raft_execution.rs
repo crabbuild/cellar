@@ -9,7 +9,7 @@ mod fault;
 mod images;
 
 use anyhow::{bail, Context as _, Result};
-use cellar::application::consensus::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft_hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
 use cellar::raft_verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;

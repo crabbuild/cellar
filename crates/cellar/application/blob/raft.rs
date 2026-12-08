@@ -49,7 +49,7 @@ async fn run<T: Send + 'static>(
         let action = move |timeout| async move {
             crate::asyncrt::timeout(timeout, future)
                 .await
-                .map_err(|_| crate::application::consensus::RuntimeError::DeadlineExceeded)?
+                .map_err(|_| crate::raft_hosting::RuntimeError::DeadlineExceeded)?
         };
         let call = if read_only {
             dispatch.schedule_read(action)

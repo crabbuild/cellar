@@ -7,10 +7,9 @@ use super::query_identity::QueryRoute as Route;
 use super::transport::TransportError;
 use super::transport_frame::{FrameHead, PREFIX};
 use super::transport_options::TransportOptions;
-use crate::application::consensus::{
-    CommandFailure, OperationContract, OperationKind, VersionKeys,
-};
+use crate::application::consensus::{CommandFailure, OperationContract, OperationKind};
 use crate::peer_auth::PeerAuth;
+use crate::raft_hosting::VersionKeys;
 use cellar_logic::consensus::{Durability, MemberId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

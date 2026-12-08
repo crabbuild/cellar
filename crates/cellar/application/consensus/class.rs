@@ -4,12 +4,15 @@
 
 use super::{
     native_cell::{CellRpcActivation, CellRpcFactory, CellRpcMethod, NativeCellFactory},
-    CommandId, CommittedVersion, Durability, RouteEpoch,
+    CommandId, CommittedVersion, Durability,
 };
 use crate::application::HandlerFuture;
 use crate::raft::version::CellVersionObservation;
 use crate::storage::{CommandInputs, CommandTransaction, ImmutableQuery, QueryFrame};
-use cellar_logic::{cell_group::CellHistory, NamespaceMode};
+use cellar_logic::{
+    cell_group::{CellHistory, RouteEpoch},
+    NamespaceMode,
+};
 use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
 use std::{

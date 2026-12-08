@@ -4,11 +4,12 @@
 //! startup proof; turns never select roots or relax the offline engine collector.
 use super::resources::CollectibleExtents;
 use crate::application::consensus::{
-    group_client::{resources::CollectionObserver, ControlServiceKind, ControlServiceLease},
-    CellGroupCollectionFailure, RaftCells,
+    group_client::resources::CollectionObserver, group_client::ControlServiceKind,
+    group_client::ControlServiceLease, RaftCells,
 };
 use crate::asyncrt::DomainToken;
 use crate::raft::budget::{Budget, Permit};
+use crate::raft_hosting::CellGroupCollectionFailure;
 use cellar_ltx::internal::StoreError;
 use std::{sync::Arc, time::Duration};
 

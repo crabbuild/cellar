@@ -96,10 +96,7 @@ fn submit(fixture: &Fixture, scope: &GroupScope, id: u8) -> anyhow::Result<Deliv
 
 type Stream = tokio_rustls::server::TlsStream<TcpStream>;
 
-fn timing(
-    fixture: &Fixture,
-    name: &str,
-) -> crate::application::consensus::RaftOperationPerformance {
+fn timing(fixture: &Fixture, name: &str) -> crate::raft_hosting::RaftOperationPerformance {
     fixture
         .transport
         .handle

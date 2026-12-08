@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use cellar::raft_hosting::{fleet_capacity_profile_digest, RaftPeerNode};
 use subtle::ConstantTimeEq;
 
 #[derive(Deserialize)]

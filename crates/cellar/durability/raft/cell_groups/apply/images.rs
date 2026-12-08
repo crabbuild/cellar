@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::application::consensus::{group_protocol::GroupLtx, ImageCommitment, LtxImage};
+use crate::application::consensus::group_protocol::GroupLtx;
+use crate::raft_hosting::{ImageCommitment, LtxImage};
 use cellar_logic::cell_group::CellHistory;
 use cellar_ltx::{
     apply::{ApplyLimits, ImageState, ImageUpdate, LtxSegment},

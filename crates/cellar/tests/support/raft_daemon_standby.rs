@@ -2,6 +2,9 @@
 
 //! A separately owned repair destination with public capacity admission.
 use super::*;
+use cellar::raft_hosting::{
+    FleetCapacityAttestation, FleetDockerIsolation, FleetNodeState, RaftManagedHostOptions,
+};
 
 pub(crate) const INDEX: u8 = 3;
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_STANDBY_GATE";

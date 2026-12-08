@@ -2,6 +2,7 @@
 
 //! Public SDK/HTTP callers share real TLS discovery in the original banks.
 use super::*;
+use cellar::raft_hosting::{LeadershipTransfer, RuntimeError, TransportOptions};
 use cellar::sdk::fleet_operations::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };

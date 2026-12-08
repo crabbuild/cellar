@@ -2,6 +2,7 @@
 
 //! Fence and erase only the disks owned by the managed host test.
 use super::*;
+use cellar::raft_hosting::LogOpenMode;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::future::BoxFuture;
 use sha2::{Digest as _, Sha256};
@@ -309,8 +310,8 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
             Err(error) => {
                 ensure!(
                     error.chain().any(|cause| matches!(
-                        cause.downcast_ref::<cellar::application::consensus::CatalogError>(),
-                        Some(cellar::application::consensus::CatalogError::LostStableState)
+                        cause.downcast_ref::<cellar::raft_hosting::CatalogError>(),
+                        Some(cellar::raft_hosting::CatalogError::LostStableState)
                     )),
                     "expected the permanent engine pin to refuse an old voter on empty storage: {error:#}"
                 );

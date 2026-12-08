@@ -2,6 +2,9 @@
 
 //! Compiled CLI namespace provisioning, capacity and joined daemon startup.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupPayloadLimits, FleetReplicaSeparation, FleetRequestIdentity, RaftManagedHostOptions,
+};
 
 fn operators(domain: Arc<ExecutionDomain>, root: &Path) -> Result<Vec<Arc<Operator>>> {
     let application = application::application()?;

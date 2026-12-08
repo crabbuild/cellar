@@ -22,6 +22,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use cellar::raft_hosting::{FleetCatalog, LeadershipTransfer, RuntimeError};
 use cellar::raft_verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;

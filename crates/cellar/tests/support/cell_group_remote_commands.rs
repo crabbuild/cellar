@@ -4,7 +4,7 @@
 use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
-use cellar::application::consensus::NamespaceCommandOrigin;
+use cellar::raft_hosting::NamespaceCommandOrigin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

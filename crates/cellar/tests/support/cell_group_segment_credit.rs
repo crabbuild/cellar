@@ -2,6 +2,7 @@
 
 //! Independent disk and Fleet observations after real checkpoint reclamation.
 use super::*;
+use cellar::raft_hosting::FleetCatalog;
 use cellar::raft_verification::{FleetTable, RaftSegmentId};
 use cellar::sdk::RaftClass;
 use raft_engine::FileNameExt as _;

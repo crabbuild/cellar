@@ -4,7 +4,7 @@
 
 use super::{
     native_configuration::AdmittedCellConfiguration, CellHistory, CommandFailure,
-    CommandTransaction, RouteEpoch,
+    CommandTransaction,
 };
 use crate::application::{
     Cell, CellIdentity, Context, EventState, Factory as ApplicationFactory, HandlerFuture,
@@ -13,6 +13,7 @@ use crate::application::{
 use crate::engine_api::RpcData;
 use crate::worker_config::{EgressPolicy, WorkerConfig};
 use anyhow::Result;
+use cellar_logic::cell_group::RouteEpoch;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]

@@ -3,6 +3,7 @@
 //! Dependent SDK dispatch waits for its source's exact durability proof.
 
 use super::*;
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
 
 type ChildCall = futures_util::future::BoxFuture<
     'static,

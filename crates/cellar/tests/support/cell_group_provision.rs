@@ -5,6 +5,7 @@ use super::super::catalog_fault;
 use super::apply_faults::physical;
 use super::remote_queries::{keys, wait_for};
 use super::*;
+use cellar::raft_hosting::RaftPeerNode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 async fn assignment(

@@ -290,7 +290,7 @@ impl VersionKeys {
         witness
             .validate(&version.history)
             .map_err(|_| VersionError::Invalid)?;
-        crate::application::consensus::LtxImage::try_from(version.image)
+        crate::raft_hosting::LtxImage::try_from(version.image)
             .map_err(|_| VersionError::Invalid)?;
         self.validate_retention(&[], now_ms)?;
         let mut bytes = Vec::with_capacity(CELL_FIXED_BYTES + version.history.cell.as_str().len());
@@ -436,8 +436,7 @@ impl VersionKeys {
             checksum,
             commitment,
         };
-        crate::application::consensus::LtxImage::try_from(image)
-            .map_err(|_| VersionError::Invalid)?;
+        crate::raft_hosting::LtxImage::try_from(image).map_err(|_| VersionError::Invalid)?;
         if input.array::<32>()? != schema {
             return Err(VersionError::WrongSchema);
         }

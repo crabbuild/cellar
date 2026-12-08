@@ -26,6 +26,12 @@ mod recovery;
 #[path = "support/raft_retained_disk.rs"]
 mod retained_disk;
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    CatalogOptions, CellGroupBirthSpec, CellRange, InitialMember, LogOpenMode, RaftCellsConfig,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use public_node::graph;
 use serde_json::Value;

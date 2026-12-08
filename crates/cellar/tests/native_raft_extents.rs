@@ -7,6 +7,15 @@
 mod public_node;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
+    CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
+    InitialMember, LogOpenMode, RaftCellsConfig, RaftCellsServices, RaftExtentLimits,
+    RaftExtentOptions, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftPeerNode,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions,
+    VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;

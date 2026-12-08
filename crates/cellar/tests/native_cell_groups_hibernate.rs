@@ -13,7 +13,11 @@ pub mod storage_fault;
 pub mod managed_fixture;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::FleetBootBinding;
+use cellar::raft_hosting::FleetBootBinding;
+use cellar::raft_hosting::{
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftNodeDirectoryOptions,
+    RuntimeError,
+};
 use cellar::raft_verification::{
     cell_groups::CellRoutingError, cell_groups::CellRoutingFailure, TransportError,
 };

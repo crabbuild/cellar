@@ -2,6 +2,7 @@
 
 //! Bounded control work over actual groups created by the standard planner.
 use super::*;
+use cellar::raft_hosting::{CellGroupRecoveryLimits, NamespaceCommandOrigin, NamespaceQueryOrigin};
 use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::{CellId, GroupHistory, GroupRoute};
 use std::sync::Arc;

@@ -2,7 +2,7 @@
 
 //! Waiting describes a read-only proof attempt, never an unknown mutation.
 use super::*;
-use crate::application::consensus::InspectionError;
+use crate::raft_hosting::InspectionError;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]

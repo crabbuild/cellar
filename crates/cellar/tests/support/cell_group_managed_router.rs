@@ -2,6 +2,9 @@
 
 //! A managed ingress learns replacement membership through the directory.
 use super::*;
+use cellar::raft_hosting::{
+    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftGroupAssignment, RaftGroupPlacement,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_router_learns_replacement_voter() -> Result<()> {

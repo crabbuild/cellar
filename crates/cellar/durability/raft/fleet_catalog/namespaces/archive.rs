@@ -3,7 +3,6 @@
 //! Archive setup over the declared namespace and its selected live histories.
 use super::super::deadline::Deadline;
 use super::*;
-use crate::application::consensus::RaftNamespaceRegistration;
 use crate::raft::{
     catalog::{Catalog, CellGroupArchiveBindingError},
     cell_groups::{
@@ -12,6 +11,7 @@ use crate::raft::{
     },
     group_host::RaftGroupArchiveInitialization,
 };
+use crate::raft_hosting::RaftNamespaceRegistration;
 use cellar_logic::cell_group::{CellRange, GroupHistory};
 
 const FIRST_GROUP_ARCHIVE_KIND: u8 = 103;

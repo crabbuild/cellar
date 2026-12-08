@@ -32,6 +32,7 @@ mod recovery;
 
 use anyhow::Result;
 use cellar::application::consensus::*;
+use cellar::raft_hosting::{CellRange, LtxImage, ManifestLimits, RouteEpoch};
 use cellar::raft_verification::{cell_groups::*, Catalog, CatalogOptions, CommittedImage};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{

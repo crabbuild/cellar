@@ -3,6 +3,7 @@
 //! Public native activation lifetime, node capacity and fencing checks.
 
 use super::*;
+use cellar::raft_hosting::LogOpenMode;
 use cellar::sdk::ShutdownMode;
 
 #[path = "cell_group_activation_conflicts.rs"]

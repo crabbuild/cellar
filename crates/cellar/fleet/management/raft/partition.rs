@@ -2,8 +2,8 @@
 
 //! Bounded adaptive sizing over live group observations and existing admission.
 use super::*;
-use crate::application::consensus::{CellGroupPartitionContext, CellGroupPartitionObservation};
 use crate::raft::cell_groups::TransitionPhase;
+use crate::raft_hosting::{CellGroupPartitionContext, CellGroupPartitionObservation};
 use cellar_logic::{
     cell_group::{CellKey, GroupHistory},
     cell_group_placement::{

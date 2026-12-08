@@ -2,6 +2,7 @@
 
 //! A committed child Ack does not make an interrupted parent's result known.
 use super::*;
+use cellar::raft_hosting::RaftPerformanceSnapshot;
 use futures_util::future::BoxFuture;
 
 #[derive(Default)]

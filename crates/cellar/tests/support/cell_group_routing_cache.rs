@@ -2,7 +2,8 @@
 
 //! Real catalog calls qualify bounded hints, not permission to serve a cell.
 use super::*;
-use cellar::application::consensus::{RaftClass, VersionKeys, VersionSigningKey};
+use cellar::application::consensus::RaftClass;
+use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
 use cellar_logic::consensus::{ClientId, CommandId, Durability};
 
 #[path = "cell_group_routing_cache_repair.rs"]

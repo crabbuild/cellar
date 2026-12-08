@@ -403,7 +403,7 @@ impl GroupLogRetention {
 
     pub(crate) fn reserve_execution(
         self: &Arc<Self>,
-        envelope: crate::application::consensus::EnvelopeLimits,
+        envelope: crate::raft_hosting::EnvelopeLimits,
     ) -> Result<Arc<LogReservation>, LogError> {
         let bytes = envelope
             .max_header_bytes

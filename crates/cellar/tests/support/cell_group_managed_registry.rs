@@ -2,6 +2,7 @@
 
 //! Declaration registry replay and corruption oracles on the managed fixture.
 use super::*;
+use cellar::raft_hosting::{Catalog, CatalogOptions};
 use cellar::raft_verification::{FleetChange, FleetMutation, FleetTable, NamespaceCatalog};
 use object_store::{path::Path as ObjectPath, ObjectStore};
 

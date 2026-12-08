@@ -2,7 +2,9 @@
 
 //! A partial source set must never create child engines or serving authority.
 use super::*;
-use cellar::application::consensus::FleetGroupArchiveVerifier;
+use cellar::raft_hosting::{
+    FleetCatalog, FleetGroupArchiveVerifier, ReopenedManagedCellGroupTransition, RuntimeError,
+};
 
 pub(super) async fn verify_operator_fence(
     cluster: &ManagedCluster,

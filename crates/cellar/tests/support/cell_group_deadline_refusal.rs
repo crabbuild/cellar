@@ -5,11 +5,11 @@
 //! no root checkpoint of the same cell RPC committed before it. A write that
 //! may have been submitted stays unknown.
 use super::*;
-use cellar::application::consensus::NamespaceCommandOrigin;
 use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
+use cellar::raft_hosting::NamespaceCommandOrigin;
 use cellar::raft_verification::cell_groups::{
     CellGroupNamespaceStorage, CellRemoteCommandResponse,
 };

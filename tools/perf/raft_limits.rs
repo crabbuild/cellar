@@ -3,6 +3,13 @@
 //! Explicit node-wide banks. Producer/job/batch settings are upper ceilings;
 //! the shared archive scheduler currently processes one physical group at a time.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
+    CellGroupCheckpointLimits, CellGroupCheckpointPolicy, CellGroupControllerLimits,
+    CellGroupHostLimits, CellGroupNodeArchiveOptions, CellGroupNodeLimits,
+    CellGroupProvisionLimits, CellSqlLimits, DirectoryLimits, GroupEntryLimits, ManifestLimits,
+    RaftExtentOptions,
+};
 
 pub fn shared(
     host: &RaftHostOptions,

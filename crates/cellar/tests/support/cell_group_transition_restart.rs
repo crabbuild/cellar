@@ -3,6 +3,9 @@
 //! Cancel a controller observation and resume solely from the rooted operation.
 //! Voter process-kill and independent-host schedules belong to CG-15.
 use super::*;
+use cellar::raft_hosting::{
+    Catalog, CatalogOptions, FleetCatalog, ReopenedManagedCellGroupTransition, RuntimeError,
+};
 use std::{cell::RefCell, collections::BTreeSet};
 
 const PHASES: &[TransitionPhase] = &[

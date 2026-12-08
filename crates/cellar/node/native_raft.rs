@@ -1,9 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Compiled-application Raft startup at the process boundary.
-use crate::application::consensus::{
-    RaftCells, RaftCellsConfig, RaftCellsServices, RaftTls, VersionKeys,
-};
+use crate::application::consensus::RaftCells;
+use crate::raft_hosting::{RaftCellsConfig, RaftCellsServices, RaftTls, VersionKeys};
 use futures_util::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
 

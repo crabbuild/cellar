@@ -2,6 +2,7 @@
 
 //! A cron-only application through compiled provisioning and three daemon voters.
 use super::*;
+use cellar::raft_hosting::RaftManagedHostOptions;
 use std::sync::{atomic::AtomicU64, Mutex};
 
 const SCRIPT: &str = "raft-cli";

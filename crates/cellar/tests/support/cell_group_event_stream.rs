@@ -3,6 +3,7 @@
 //! Public publication, leased delivery and source/inbox recovery on shared RF3.
 
 use super::*;
+use cellar::raft_hosting::RaftPerformanceSnapshot;
 
 #[path = "cell_group_event_ack_recovery.rs"]
 mod ack_recovery;

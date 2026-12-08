@@ -3,6 +3,11 @@
 //! Native admission and the lab operator wrapper share the canonical receipt.
 use super::*;
 use crate::public_node;
+use cellar::raft_hosting::{
+    fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
+    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState,
+    InspectionError, RaftPeerNodeObservation,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_capacity_retry_reconciles_before_platform_or_native_probes() -> Result<()> {

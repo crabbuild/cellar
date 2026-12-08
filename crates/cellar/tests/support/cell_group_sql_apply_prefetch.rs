@@ -4,6 +4,7 @@
 //! owning SQL pool closes. The original preparation is never a serving proof.
 
 use super::*;
+use cellar::raft_hosting::RaftPerformanceSnapshot;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy)]

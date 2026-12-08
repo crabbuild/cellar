@@ -2,8 +2,8 @@
 
 //! The receiving process independently resolves its current canonical permit.
 use super::*;
-use crate::application::consensus::LearnerActivation;
 use crate::raft::member_state::RepairStep;
+use crate::raft_hosting::LearnerActivation;
 use cellar_logic::consensus::{LogIndex, MemberId};
 
 impl FleetHostAuthorization {
@@ -231,11 +231,9 @@ impl FleetHostAuthorization {
     }
 }
 
-fn control_failure(
-    error: crate::application::consensus::CellGroupControlError,
-) -> FleetCatalogError {
-    use crate::application::consensus::CellGroupControlError;
+fn control_failure(error: crate::raft_hosting::CellGroupControlError) -> FleetCatalogError {
     use crate::raft::completion::RuntimeError;
+    use crate::raft_hosting::CellGroupControlError;
     match error {
         CellGroupControlError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,
         CellGroupControlError::Refused(RuntimeError::Overloaded) => FleetCatalogError::Overloaded,
@@ -249,11 +247,9 @@ fn control_failure(
     }
 }
 
-fn startup_failure(
-    error: crate::application::consensus::CellGroupStartupError,
-) -> FleetCatalogError {
-    use crate::application::consensus::CellGroupStartupError;
+fn startup_failure(error: crate::raft_hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
+    use crate::raft_hosting::CellGroupStartupError;
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

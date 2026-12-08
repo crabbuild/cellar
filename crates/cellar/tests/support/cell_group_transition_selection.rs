@@ -2,6 +2,9 @@
 
 //! Automatic discovery and rooted admission recovery feed the actual worker.
 use super::*;
+use cellar::raft_hosting::{
+    FleetCatalogError, PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason,
+};
 use cellar::raft_verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use sha2::Digest as _;
 

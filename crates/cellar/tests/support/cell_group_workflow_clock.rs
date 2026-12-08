@@ -3,8 +3,8 @@
 //! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
+use cellar::raft_hosting::MAX_ISSUER_CLOCK_LEAD_MS;
 use cellar::raft_verification::TransportError;
-use cellar::sdk::consensus::MAX_ISSUER_CLOCK_LEAD_MS;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
 pub(super) const INSTANCE: &str = "absolute-sleep";

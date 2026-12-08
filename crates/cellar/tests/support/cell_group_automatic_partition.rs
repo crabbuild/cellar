@@ -2,6 +2,7 @@
 
 //! Configured RF3 placement drives actual SQL, archives, split and merge.
 use super::*;
+use cellar::raft_hosting::{CellGroupRecoveryLimits, LeadershipTransfer, PartitionPolicy};
 use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;
 
@@ -714,7 +715,7 @@ async fn current_leader(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sampling_retains_fractional_write_pressure() -> Result<()> {
-    use cellar::application::consensus::CellGroupPartitionContext;
+    use cellar::raft_hosting::CellGroupPartitionContext;
     for rooted in [false, true] {
         let cluster = Box::pin(ManagedCluster::start(rooted, &[])).await?;
         let result = async {

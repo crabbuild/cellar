@@ -8,6 +8,11 @@ mod counter;
 use anyhow::{ensure, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft_hosting::{
+    CatalogOptions, LogOpenMode, NamespaceCommandOrigin, RaftCellsConfig, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions,
+    RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 

@@ -2,6 +2,7 @@
 
 //! Reconcile every acknowledged business command after both topology changes.
 use super::*;
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RuntimeError};
 
 #[derive(Clone)]
 struct Entry {

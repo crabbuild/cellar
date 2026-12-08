@@ -13,9 +13,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::consensus::{
-    CellGroupObservation, LeadershipTransfer, MemberId, NodeIdentity, RaftGroupHandle,
-};
+use cellar::raft_hosting::{CellGroupObservation, LeadershipTransfer, RaftGroupHandle};
+use cellar::sdk::consensus::{MemberId, NodeIdentity};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};

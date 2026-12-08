@@ -2,7 +2,9 @@
 
 //! Live split publications preserve unrelated cached routes and logical cells.
 use super::*;
-use cellar::application::consensus::{CellGroupRecoveryPool, NamespaceQueryOrigin};
+use cellar::raft_hosting::{
+    CellGroupRecoveryPool, CellRange, NamespaceCommandOrigin, NamespaceQueryOrigin,
+};
 use cellar::raft_verification::cell_groups::{cell_routing_key, GroupRoute, TransitionPhase};
 use cellar::sdk::fleet_operations::*;
 

@@ -30,6 +30,9 @@ mod reclamation;
 mod settlement;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
+};
 use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, fleet_operations::*, *};
 use managed_fixture::{leader, movement, seed_cells, ArchiveSetup, ManagedCluster, TIMEOUT};
@@ -864,7 +867,7 @@ async fn exercise(
             ensure!(row.source_retirement_applied() && row.parked_retired_source());
             ensure!(matches!(
                 host.group(cluster.history)?.status().await,
-                Err(cellar::application::consensus::RuntimeError::NotFound)
+                Err(cellar::raft_hosting::RuntimeError::NotFound)
             ));
             ensure!(!host.is_closed());
         }

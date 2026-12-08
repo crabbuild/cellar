@@ -3,6 +3,10 @@
 //! Refusing S3 bytes retains the exact nonserving learner, without peer fallback.
 use super::*;
 use crate::managed_fixture::seed_failures::{restart_seed_cleanup, retained_seed_debt};
+use cellar::raft_hosting::{
+    CellGroupControllerError, CellGroupStartupError, FleetMovementPhase, LearnerActivation,
+    RuntimeError,
+};
 use cellar::raft_verification::TransportError;
 use std::sync::atomic::AtomicUsize;
 
@@ -153,7 +157,7 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
             .fleet_status()
             .context("committed repair")?;
         ensure!(
-            status.phase == Some(cellar::application::consensus::FleetPermitPhase::Seeding)
+            status.phase == Some(cellar::raft_hosting::FleetPermitPhase::Seeding)
                 && proof.configuration().learners == vec![4]
         );
         let authorization = fixture

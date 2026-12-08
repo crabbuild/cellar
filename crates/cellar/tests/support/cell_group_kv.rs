@@ -2,6 +2,7 @@
 
 //! Ordinary KV APIs, large immutable values and operator edits on managed RF3.
 use super::*;
+use cellar::raft_hosting::CellGroupPayloadLimits;
 use cellar::sdk::kv::{ListOptions, PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]

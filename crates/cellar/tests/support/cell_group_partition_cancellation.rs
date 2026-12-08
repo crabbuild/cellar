@@ -2,6 +2,7 @@
 
 //! Root cancellation competes with actual delayed child reservation CAS writes.
 use super::*;
+use cellar::raft_hosting::{FleetCatalogError, FleetRequestIdentity};
 use cellar::raft_verification::{
     cell_groups::CellGroupBirthDisposition, cell_groups::CellGroupBirthSpec, InitialMember,
 };

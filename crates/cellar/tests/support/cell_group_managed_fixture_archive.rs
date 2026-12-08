@@ -3,6 +3,10 @@
 //! Explicit archive initialization for the managed fixture.
 
 use super::*;
+use cellar::raft_hosting::{
+    Catalog, CellGroupArchiveLimits, CellGroupNodeArchiveOptions, DirectoryLimits, RaftCellsConfig,
+    RaftManagedArchiveProvisioning,
+};
 use cellar::raft_verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
     CellGroupArchiveStore, CellGroupTransferTarget, GroupRoute, ManifestPageStore,

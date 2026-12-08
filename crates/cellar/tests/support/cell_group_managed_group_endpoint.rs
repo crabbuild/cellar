@@ -2,6 +2,7 @@
 
 //! A control-only host discovers an enrolled voter's retained process change.
 use super::*;
+use cellar::raft_hosting::LeadershipTransfer;
 use managed_fixture::{
     counter_class_with_callback, leader, movement, ArchiveSetup, FirstGroupSetup, ManagedCluster,
 };

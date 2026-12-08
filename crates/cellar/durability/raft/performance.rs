@@ -1,10 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Host/engine-lifetime observations with bounded storage and short lock scopes.
-use crate::application::consensus::{
+use crate::asyncrt::DomainToken;
+use crate::raft_hosting::{
     RaftDurationBucket, RaftOperationPerformance, RaftPerformanceCounter, RaftPerformanceSnapshot,
 };
-use crate::asyncrt::DomainToken;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,

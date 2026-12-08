@@ -3,11 +3,11 @@
 //! SDK first-group provisioning over the existing fleet and directory journals.
 use super::super::deadline::Deadline;
 use super::*;
-use crate::application::consensus::RaftNamespaceRegistration;
 use crate::raft::{
     catalog::Catalog,
     cell_groups::{CellGroupBirthSpec, DirectoryLimits, DirectoryMutation, RangeDirectory},
 };
+use crate::raft_hosting::RaftNamespaceRegistration;
 use cellar_logic::{cell_group::GroupRoute, consensus::ProposalId};
 
 /// Persist this exact setup before reserving the first group. Confirmation

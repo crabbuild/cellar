@@ -16,6 +16,7 @@
 //! either, so it refuses once the estimate reaches its deadline, well before
 //! the response deadline whose expiry would report the wait as ambiguous.
 use super::*;
+use cellar::raft_hosting::RuntimeError;
 use std::sync::{Condvar, Mutex};
 
 /// Holds the next command callback on its SQL worker until released.

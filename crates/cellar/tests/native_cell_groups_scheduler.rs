@@ -29,6 +29,10 @@ mod fanout;
 mod segment_credit;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    FleetCatalogError, FleetRequestIdentity, LogOpenMode, PartitionLimits, PartitionLoad,
+    PartitionPolicy, SplitReason, WaitReason,
+};
 use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::{consensus::*, fleet_operations::*};
 use managed_fixture::{

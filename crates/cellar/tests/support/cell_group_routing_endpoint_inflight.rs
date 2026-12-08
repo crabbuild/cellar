@@ -2,6 +2,7 @@
 
 //! An unrelated endpoint update cannot discard an unchanged leader's reply.
 use super::*;
+use cellar::raft_hosting::{Catalog, CatalogOptions, InspectionError};
 use std::sync::atomic::AtomicBool;
 
 struct Release {

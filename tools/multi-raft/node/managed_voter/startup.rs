@@ -2,6 +2,10 @@
 
 //! Real SDK node ownership; no unmanaged controller or per-cell log fallback.
 use super::*;
+use cellar::raft_hosting::{
+    RaftCellsConfig, RaftCellsServices, RaftHostOptions, RaftManagedHostOptions,
+    RaftNamespaceConfig, RaftNamespaceRegistration,
+};
 use cellar::{
     engine_api::{Compat, WorkerConfigOptions},
     fleet::LoadedDeployment,

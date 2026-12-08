@@ -2,6 +2,7 @@
 
 //! Explicit deployment inputs. Platform measurements are supplied separately.
 use super::*;
+use cellar::raft_hosting::{FleetDockerResourcePolicy, FleetRequestIdentity, RaftExtentOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

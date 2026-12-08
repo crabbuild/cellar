@@ -6,6 +6,12 @@
 //! listed explicitly in its configuration.
 use crate::configuration::{limits, Config, Namespace};
 use anyhow::{ensure, Result};
+use cellar::raft_hosting::{
+    CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsConfig,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftRuntimeOptions, ReplicaLogOptions,
+    TransportOptions,
+};
 use cellar::sdk::{
     consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
     NodeRaftListeners,

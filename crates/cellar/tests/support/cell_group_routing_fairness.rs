@@ -2,6 +2,7 @@
 
 //! Ordinary ingress retains consensus progress beside a real blocked SQL worker.
 use super::*;
+use cellar::raft_hosting::LeadershipTransfer;
 use std::sync::{
     atomic::AtomicBool,
     mpsc::{sync_channel, Receiver, SyncSender},

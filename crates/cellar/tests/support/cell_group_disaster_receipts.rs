@@ -3,6 +3,7 @@
 //! Registered receipts and non-reusable client floors across a cold group seed.
 use super::*;
 use anyhow::ensure;
+use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
 #[path = "cell_group_disaster_public.rs"]
 mod public;
 use cellar::storage::CommandInputs;

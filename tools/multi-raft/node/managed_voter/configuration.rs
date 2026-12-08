@@ -2,6 +2,7 @@
 
 //! Controller-supplied boot identities, private credentials and fixed capacities.
 use super::*;
+use cellar::raft_hosting::{CellGroupNodeArchiveOptions, CellGroupNodeLimits, RaftPeerNode};
 use cellar::sdk::fleet_operations::{RaftFleetConnection, RaftFleetNamespaceScope};
 use std::net::{IpAddr, SocketAddr};
 

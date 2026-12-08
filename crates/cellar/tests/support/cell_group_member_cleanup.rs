@@ -2,6 +2,10 @@
 
 //! Targeted durable cleanup after two moves, including an interrupted root CAS.
 use super::*;
+use cellar::raft_hosting::{
+    FleetCatalog, FleetCatalogError, FleetMovementEvidence, FleetMovementService,
+    FleetMovementServiceOptions,
+};
 use cellar::raft_verification::{FleetChange, FleetMutation, FleetTable};
 
 fn options() -> FleetMovementServiceOptions {

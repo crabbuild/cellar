@@ -139,7 +139,7 @@ pub(super) fn deadline(context: &Context) -> Result<u64> {
     };
     let deadline = crate::asyncrt::mono_ms()
         .checked_add(u64::try_from(timeout.as_millis())?)
-        .ok_or(super::super::consensus::RuntimeError::DeadlineExceeded)?;
+        .ok_or(crate::raft::completion::RuntimeError::DeadlineExceeded)?;
     Ok(context
         .io
         .rpc_deadline_ms
@@ -152,7 +152,7 @@ pub(crate) fn remaining(deadline: u64) -> Result<Duration> {
         deadline
             .checked_sub(crate::asyncrt::mono_ms())
             .filter(|ms| *ms != 0)
-            .ok_or(super::super::consensus::RuntimeError::DeadlineExceeded)?,
+            .ok_or(crate::raft::completion::RuntimeError::DeadlineExceeded)?,
     ))
 }
 
@@ -525,7 +525,7 @@ async fn transfer(
                 if let Err(error) = context.check_turn().and_then(|()| {
                     ensure!(
                         !owner.is_closed(),
-                        super::super::consensus::RuntimeError::Closed
+                        crate::raft::completion::RuntimeError::Closed
                     );
                     remaining(deadline).map(|_| ())
                 }) {
@@ -535,7 +535,7 @@ async fn transfer(
             }),
         )
         .await
-        .map_err(|_| super::super::consensus::RuntimeError::DeadlineExceeded)?
+        .map_err(|_| crate::raft::completion::RuntimeError::DeadlineExceeded)?
     }
 }
 
@@ -730,7 +730,7 @@ pub(super) async fn publish_admin_bytes(
     };
     ensure!(
         !owner.is_closed(),
-        super::super::consensus::RuntimeError::Closed
+        crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;
     Ok(reference)
@@ -755,7 +755,7 @@ pub(super) async fn fetch_admin_value(
     };
     ensure!(
         !owner.is_closed(),
-        super::super::consensus::RuntimeError::Closed
+        crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;
     Ok(bytes)

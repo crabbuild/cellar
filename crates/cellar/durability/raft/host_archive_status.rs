@@ -2,7 +2,7 @@
 
 //! Advisory clocks never participate in write acknowledgement or admission.
 use super::ArchiveError;
-use crate::application::consensus::{ArchiveFailure, ArchiveReadiness, ArchiveStatus};
+use crate::raft_hosting::{ArchiveFailure, ArchiveReadiness, ArchiveStatus};
 use cellar_logic::consensus::LogIndex;
 
 #[derive(Default)]

@@ -2,6 +2,7 @@
 
 //! An actual issuer restart fences its held, authenticated old-boot reply.
 use super::*;
+use cellar::raft_hosting::{FleetBootBinding, NamespaceCommandOrigin};
 
 fn boot_record(boot: &FleetBootBinding) -> serde_json::Value {
     json!({"catalog": hex::encode(boot.catalog), "fleet": hex::encode(boot.fleet),

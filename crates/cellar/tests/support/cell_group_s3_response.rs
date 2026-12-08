@@ -2,6 +2,7 @@
 
 //! A reachable S3 backend cannot substitute for an exact output durability proof.
 use super::*;
+use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn unproved_s3_responses(

@@ -8,6 +8,7 @@ mod startup;
 
 use crate::*;
 use anyhow::Context;
+use cellar::raft_hosting::{CellGroupRecoveryPool, FleetCatalog};
 use cellar::sdk::{consensus::*, fleet_operations::*, *};
 use serde::Deserialize;
 use std::sync::Mutex;

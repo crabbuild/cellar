@@ -3,6 +3,7 @@
 //! A stopped peer's authenticated endpoint remains in the managed directory.
 
 use super::*;
+use cellar::raft_hosting::FleetNodeState;
 
 pub async fn run(rooted: bool) -> Result<()> {
     let first = Fixture::new(rooted).await?;

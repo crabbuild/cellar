@@ -420,7 +420,7 @@ impl RaftCells {
         self.control_budget().acquire(bytes)
     }
 
-    pub fn performance(&self) -> super::RaftPerformanceSnapshot {
+    pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {
         self.handle.core.log.performance_snapshot()
     }
 

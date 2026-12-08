@@ -3,6 +3,10 @@
 //! Whole-group movement, exact debt reconciliation and owned drain.
 
 use super::*;
+use cellar::raft_hosting::{
+    FleetCatalogError, FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
+    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, RepairPlan,
+};
 
 pub async fn discover(cluster: &ManagedCluster) -> Result<()> {
     discover_survivors(cluster, None).await
@@ -230,7 +234,7 @@ pub async fn replace_with_retry(
                 continue;
             }
             Err(FleetCatalogError::Observation(
-                cellar::application::consensus::InspectionError::Unreachable,
+                cellar::raft_hosting::InspectionError::Unreachable,
             )) if stopped_source.is_some() => {
                 ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
                 Box::pin(seed_failures::verify_blocked_settlement(

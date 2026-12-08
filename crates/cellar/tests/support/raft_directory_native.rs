@@ -3,6 +3,17 @@
 //! Shared advertised endpoints and process fences across two physical groups.
 use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    CatalogOptions, CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControlError,
+    CellGroupControllerError, CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember,
+    InspectionError, JoiningMember, LearnerActivation, LogOpenMode, NamespaceQueryOrigin,
+    RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftInspectionScanOptions, RaftManagedHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode,
+    RaftPeerNodeObservation, RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan,
+    ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions, UnmanagedReplacementPreflight,
+    VersionKeys, VersionSigningKey,
+};
 use cellar::raft_verification::{cell_groups::CellGroupCheckpointError, TransportError};
 use cellar::sdk::{consensus::*, *};
 use std::{

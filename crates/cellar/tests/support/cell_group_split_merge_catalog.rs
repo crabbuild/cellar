@@ -4,6 +4,7 @@
 use crate::{managed_fixture::fault, route};
 use anyhow::{ensure, Result};
 use cellar::application::consensus::*;
+use cellar::raft_hosting::{CellRange, DirectoryLimits, RouteEpoch};
 use cellar::raft_verification::{
     cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
 };

@@ -3,6 +3,7 @@
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
+use cellar::raft_hosting::{RaftNamespaceConfig, RuntimeError};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(

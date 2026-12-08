@@ -134,7 +134,7 @@ pub(super) async fn expand_operator(
     }
     ensure!(
         !owner.is_closed(),
-        super::super::consensus::RuntimeError::Closed
+        crate::raft::completion::RuntimeError::Closed
     );
     raft_wire::remaining(deadline)?;
     Ok(value)

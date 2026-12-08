@@ -4,6 +4,7 @@
 //! Deployment bounds use fixture attestations; the full lifecycle gate is separate.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{FleetBootBinding, FleetCatalogError, FleetStopRequest, LogOpenMode};
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{

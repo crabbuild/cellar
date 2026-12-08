@@ -5,6 +5,7 @@
 
 use super::*;
 use cellar::application::consensus::{RaftAlarmLimits, RaftEffectOptions};
+use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn alarms_without_clients() -> Result<()> {

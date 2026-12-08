@@ -7,7 +7,8 @@
 use super::cache::{CommittedImage, GroupLog};
 use super::completion::{ApplyCompletion, ApplyTicket};
 use super::storage::LogError;
-use crate::application::consensus::{CellUpdate, EnvelopeLimits, LtxImage, ProtocolError};
+use crate::application::consensus::ProtocolError;
+use crate::raft_hosting::{CellUpdate, EnvelopeLimits, LtxImage};
 use ::raft::prelude::{Entry, EntryType};
 use cellar_logic::consensus::{GroupScope, LogPosition, ProposalId};
 use cellar_ltx::apply::{ImageState, ImageUpdate, LtxSegment};

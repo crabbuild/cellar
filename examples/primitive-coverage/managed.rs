@@ -10,6 +10,14 @@ use crate::configuration::{
     PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    fleet_capacity_profile_digest, Catalog, CatalogError, CellGroupControllerError,
+    CellGroupStartupError, DirectoryLimits, FleetCapacityAttestation, FleetCatalog,
+    FleetCatalogError, FleetNodeSpec, FleetReplicaSeparation, FleetRequestIdentity,
+    RaftCellsConfig, RaftHostObservation, RaftHostOptions, RaftManagedHostOptions,
+    RaftNamespaceConfig, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
+    RaftRuntimeOptions, ReplicaLogOptions, RuntimeError, TransportOptions,
+};
 use cellar::sdk::{
     consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
     NativeRaftNode, NodeRaftConfig, NodeRaftListeners,

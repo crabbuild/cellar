@@ -7,10 +7,11 @@
 //! Results keep only values the caller can predict: row contents, change
 //! counts, bookmarks and typed error families. Timing and placement metadata
 //! never appear in a result.
+use cellar::raft_hosting::RuntimeError;
 use cellar::sdk::{
-    consensus::{CellCommandError, CellDispatchError, CommandFailure, RuntimeError},
-    sql::{self, BindValue, Database, ExecResult, ReadMeta, ReadResultSet, ResultSet},
-    CellBindingCallError, CellBindingEnrollmentError, Context, SqlResult,
+    consensus::CellCommandError, consensus::CellDispatchError, consensus::CommandFailure, sql,
+    sql::BindValue, sql::Database, sql::ExecResult, sql::ReadMeta, sql::ReadResultSet,
+    sql::ResultSet, CellBindingCallError, CellBindingEnrollmentError, Context, SqlResult,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};

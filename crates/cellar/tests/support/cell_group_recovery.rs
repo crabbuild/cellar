@@ -547,8 +547,8 @@ async fn recover_and_check(path: &Path, mode: Mode, expected: Option<u64>) -> Re
             leaf.witness.proposal,
             ProposalId::new([if sequence == 1 { cell } else { cell + 32 }; 16])?
         );
-        let keys = cellar::application::consensus::VersionKeys::new(
-            cellar::application::consensus::VersionSigningKey::new([72; 32], 100_000)?,
+        let keys = cellar::raft_hosting::VersionKeys::new(
+            cellar::raft_hosting::VersionSigningKey::new([72; 32], 100_000)?,
             vec![],
             Duration::from_secs(10),
         )?;

@@ -1,9 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Validated Raft startup shared by embedded nodes and the process runner.
-use crate::application::consensus::{RaftCells, RaftCellsConfig, RaftCellsServices};
+use crate::application::consensus::RaftCells;
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
+use crate::raft_hosting::{RaftCellsConfig, RaftCellsServices};
 use anyhow::Context as _;
 use std::{path::Path, sync::Arc};
 
@@ -43,8 +44,8 @@ impl Startup<'_> {
 
     async fn inner(
         &self,
-        mut config: crate::application::consensus::RaftCellsConfig,
-        services: crate::application::consensus::RaftCellsServices,
+        mut config: crate::raft_hosting::RaftCellsConfig,
+        services: crate::raft_hosting::RaftCellsServices,
     ) -> anyhow::Result<(
         crate::application::consensus::RaftCells,
         Option<crate::raft::fleet_stop::Services>,

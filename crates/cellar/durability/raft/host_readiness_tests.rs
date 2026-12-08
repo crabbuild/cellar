@@ -72,8 +72,7 @@ fn readiness_refuses_a_missing_or_different_complete_image_marker() {
         match field {
             0 => marker.name = "other.sqlite".into(),
             1 => {
-                let crate::application::consensus::ImageCommitment::Sha256(digest) =
-                    &mut marker.commitment
+                let crate::raft_hosting::ImageCommitment::Sha256(digest) = &mut marker.commitment
                 else {
                     panic!("materialized fixture")
                 };

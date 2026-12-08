@@ -2,6 +2,10 @@
 
 //! A retained ingress returns with no local group after all birth voters retire.
 use super::*;
+use cellar::raft_hosting::{
+    FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode, RuntimeError,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_cold_router_returns_after_all_birth_voters_retire() -> Result<()> {

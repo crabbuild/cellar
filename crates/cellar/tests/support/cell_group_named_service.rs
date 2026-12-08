@@ -2,6 +2,11 @@
 
 //! Managed group activation, grants and retained restart for named services.
 use super::*;
+use cellar::raft_hosting::{
+    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftManagedFirstGroupRequest,
+    RaftPerformanceSnapshot, RouteEpoch,
+};
 
 pub async fn activate(cluster: &ManagedCluster, archive_name: &str) -> Result<GroupHistory> {
     activate_at(cluster, archive_name, 0).await

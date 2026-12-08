@@ -2,7 +2,7 @@
 
 //! Current authenticated advice cannot reinstall an actually removed voter.
 use super::*;
-use cellar::application::consensus::NamespaceQueryOrigin;
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
 
 fn stages(cluster: &ManagedCluster) -> Result<u64> {
     let mut started = 0;

@@ -3,6 +3,11 @@
 //! Root and attach both directories for authenticated inspection tests.
 use super::*;
 use cellar::bucket::Bucket;
+use cellar::raft_hosting::{
+    fleet_capacity_profile_digest, Catalog, FleetCapacityAction, FleetCapacityAttestation,
+    FleetCapacityRequest, FleetCatalog, FleetNodeSpec, FleetRequestIdentity,
+    RaftManagedFirstGroupRequest, RaftNamespaceRegistration,
+};
 use cellar::raft_verification::cell_groups::RangeDirectory;
 
 pub(super) struct Managed {

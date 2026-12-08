@@ -3,16 +3,14 @@
 //! Private, fresh recovery of the guest retry fixture's archived SQLite state.
 use crate::configuration::{limits, Config, Mode, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::Catalog;
 use cellar::raft_verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
     CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchivePool, CellGroupArchiveRegistry,
     CellGroupArchiveStore, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellId, CellImagePin,
     CellManifestLeaf, GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
 };
-use cellar::sdk::{
-    consensus::{Catalog, RaftCells, RaftImageStorage},
-    ExecutionDomain,
-};
+use cellar::sdk::{consensus::RaftCells, consensus::RaftImageStorage, ExecutionDomain};
 use cellar_ltx::{
     generation::{open_immutable, GenerationStore, ReadServices},
     internal::{open_extent_image, CacheLimits, NodeExtentStore, EXTENT_BYTES},

@@ -2,6 +2,7 @@
 
 //! Ordinary SDK bindings and Axum application handlers; no consensus dispatch here.
 use super::*;
+use cellar::raft_hosting::RaftReplicaRole;
 use cellar::sdk::{Cell, CellIdentity, Context, HandlerFuture, Invocation, Output, Registry};
 use futures_util::TryStreamExt;
 use serde_json::json;

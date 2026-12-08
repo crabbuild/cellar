@@ -3,6 +3,10 @@
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    RaftExtentOptions, RaftNamespaceConfig,
+};
 use cellar::raft_verification::RootPrivateOptions;
 
 const WRITER_WORKSPACES: usize = 8;

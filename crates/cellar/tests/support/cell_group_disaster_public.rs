@@ -3,14 +3,15 @@
 //! Public Node startup owns recovered activation and its shutdown lifetime.
 //! These are real files and quorum RPCs; fencing is a contract fixture.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupNodeArchiveOptions, DisasterFenceAuthority, RaftCellsConfig, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole,
+    RaftTls,
+};
 use cellar::sdk::{
-    consensus::{
-        CellGroupNodeArchiveOptions, CommandOptions, QueryConsistency, QueryOptions, RaftCells,
-        RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
-        RaftNamespaceConfig, RaftPeerNode, RaftTls,
-    },
-    Application, Cell, CellIdentity, Context as AppContext, HandlerFuture, Invocation, Node,
-    NodeRaftConfig, NodeRaftListeners, Output, ShutdownMode,
+    consensus::CommandOptions, consensus::QueryConsistency, consensus::QueryOptions,
+    consensus::RaftCells, Application, Cell, CellIdentity, Context as AppContext, HandlerFuture,
+    Invocation, Node, NodeRaftConfig, NodeRaftListeners, Output, ShutdownMode,
 };
 
 #[path = "cell_group_disaster_public_node.rs"]
@@ -99,14 +100,14 @@ async fn start(
         LogOpenMode::Resume,
     );
     log.max_groups = 2;
-    let mut host = cellar::sdk::consensus::RaftHostOptions {
+    let mut host = cellar::raft_hosting::RaftHostOptions {
         max_groups: 2,
         max_input_bytes: 1024,
         ..Default::default()
     };
     host.execution.envelope.max_payload_bytes = 1024 * 1024;
     host.archive.limits.envelope = host.execution.envelope;
-    host.node_profile = Some(cellar::sdk::consensus::RaftNodeProfile {
+    host.node_profile = Some(cellar::raft_hosting::RaftNodeProfile {
         pool: "recovery-fixture".into(),
         region: "local".into(),
         zone: format!("voter-{ordinal}"),
@@ -478,13 +479,13 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
                 .domain
                 .run(s.cluster.directory.cancel_transition(plan))
                 .await?,
-            Err(cellar::application::consensus::CatalogError::Conflict(_))
+            Err(cellar::raft_hosting::CatalogError::Conflict(_))
         ));
         assert!(s.alternate.transition().is_none());
         assert!(matches!(
             s.fence(&s.cluster.directory, &s.alternate).await,
             Err(CellGroupRecoveryError::Catalog(
-                cellar::application::consensus::CatalogError::Fenced
+                cellar::raft_hosting::CatalogError::Fenced
             ))
         ));
     }

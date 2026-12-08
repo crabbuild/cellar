@@ -3,9 +3,8 @@
 //! Catalog admission contracts. Pure decisions do not qualify a live group or
 //! catalog root publication; those have separate native integration gates.
 
-use cellar::application::consensus::{
-    ClusterId, GroupId, ImageCommitment, IncarnationId, LtxImage, NamespaceId, ProposalId,
-};
+use cellar::application::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId, ProposalId};
+use cellar::raft_hosting::{ImageCommitment, LtxImage};
 use cellar::raft_verification::cell_groups::*;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

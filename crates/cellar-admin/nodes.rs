@@ -73,16 +73,14 @@ pub(crate) async fn action(
             match &request.action {
                 NodeAction::Stop { .. } => "stop",
                 NodeAction::FleetStop { request } => match request.action() {
-                    cellar::sdk::consensus::FleetStopAction::Stop => "fleet_stop",
-                    cellar::sdk::consensus::FleetStopAction::Fence => "fleet_stop_fence",
-                    cellar::sdk::consensus::FleetStopAction::Quiesce => "fleet_quiesce",
-                    cellar::sdk::consensus::FleetStopAction::ObserveQuiescence => {
+                    cellar::raft_hosting::FleetStopAction::Stop => "fleet_stop",
+                    cellar::raft_hosting::FleetStopAction::Fence => "fleet_stop_fence",
+                    cellar::raft_hosting::FleetStopAction::Quiesce => "fleet_quiesce",
+                    cellar::raft_hosting::FleetStopAction::ObserveQuiescence => {
                         "fleet_observe_quiescence"
                     }
-                    cellar::sdk::consensus::FleetStopAction::ObserveResume => {
-                        "fleet_observe_resume"
-                    }
-                    cellar::sdk::consensus::FleetStopAction::Resume => "fleet_resume",
+                    cellar::raft_hosting::FleetStopAction::ObserveResume => "fleet_observe_resume",
+                    cellar::raft_hosting::FleetStopAction::Resume => "fleet_resume",
                 },
                 _ => label.as_str().unwrap_or("evict"),
             },

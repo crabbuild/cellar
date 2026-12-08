@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use cellar::raft_hosting::CellGroupPayloadLimits;
 use futures_util::TryStreamExt as _;
 use std::{future::Future, time::Instant};
 

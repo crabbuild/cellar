@@ -3,7 +3,10 @@
 //! Real operator CLI and admin admission for the managed fixture.
 
 use super::*;
-use cellar::application::consensus::{CellGroupRecoveryPool, FleetGroupArchiveVerifier};
+use cellar::raft_hosting::{
+    CellGroupRecoveryPool, CellGroupStartupError, FleetGroupArchiveVerifier,
+    FleetGroupAuthorization, RaftManagedFirstGroupRequest,
+};
 use cellar::sdk::fleet_operations::*;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;

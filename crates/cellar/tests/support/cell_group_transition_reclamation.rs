@@ -108,7 +108,7 @@ async fn assert_collected(host: &RaftCells, history: GroupHistory, colocated: bo
         .is_none());
     ensure!(matches!(
         host.group(history),
-        Err(cellar::application::consensus::RuntimeError::NotFound)
+        Err(cellar::raft_hosting::RuntimeError::NotFound)
     ));
     ensure!(!host.is_closed());
     Ok(())

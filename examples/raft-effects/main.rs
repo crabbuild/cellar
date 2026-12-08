@@ -7,6 +7,11 @@ mod effects;
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft_hosting::{
+    CatalogOptions, LogOpenMode, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions, RaftTls,
+    ReplicaLogOptions, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+};
 use cellar::raft_verification::ExecutionError;
 use cellar::sdk::{consensus::*, *};
 use std::{

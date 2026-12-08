@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::raft_hosting::{
+    FleetDockerResourcePolicy, FleetNodeState, FleetResourceBounds, FleetTopologyPolicy,
+};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
 #[path = "raft_fleet_capacity_tests.rs"]

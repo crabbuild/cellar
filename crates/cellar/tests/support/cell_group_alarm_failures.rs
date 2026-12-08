@@ -2,6 +2,7 @@
 
 //! Returned errors roll back private writes before durable retry publication.
 use super::*;
+use cellar::raft_hosting::LogOpenMode;
 use std::sync::atomic::AtomicI64;
 
 #[derive(Default)]

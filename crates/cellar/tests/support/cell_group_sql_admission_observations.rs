@@ -3,7 +3,7 @@
 //! Refusal observations distinguish admission from entered physical execution.
 
 use super::*;
-use cellar::sdk::consensus::RaftPerformanceSnapshot;
+use cellar::raft_hosting::RaftPerformanceSnapshot;
 use cellar_logic::consensus::CommandFailure;
 
 fn count(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {

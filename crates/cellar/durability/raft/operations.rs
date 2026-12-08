@@ -278,8 +278,7 @@ impl NodeLifecycle {
 
     pub(crate) fn performance(
         &self,
-    ) -> Result<Option<crate::application::consensus::RaftPerformanceSnapshot>, CommandFailure>
-    {
+    ) -> Result<Option<crate::raft_hosting::RaftPerformanceSnapshot>, CommandFailure> {
         Ok(self.sample_service()?.map(|service| service.performance()))
     }
 

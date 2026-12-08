@@ -101,11 +101,9 @@ impl FleetHostAuthorization {
     }
 }
 
-fn startup_failure(
-    error: crate::application::consensus::CellGroupStartupError,
-) -> FleetCatalogError {
-    use crate::application::consensus::CellGroupStartupError;
+fn startup_failure(error: crate::raft_hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
+    use crate::raft_hosting::CellGroupStartupError;
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

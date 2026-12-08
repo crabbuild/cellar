@@ -6,13 +6,12 @@ use crate::{
     guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{CellGroupObservation, LeadershipTransfer};
 use cellar::{
-    application::consensus::command_request_digest,
-    sdk::consensus::{
-        CellGroupObservation, CellHistory, CellId, CommandId, GroupHistory, LeadershipTransfer,
-        MemberId, NodeIdentity, ProcessGeneration, RaftCells,
-    },
-    sql_reply_loss_probe::{self, Arm},
+    application::consensus::command_request_digest, sdk::consensus::CellHistory,
+    sdk::consensus::CellId, sdk::consensus::CommandId, sdk::consensus::GroupHistory,
+    sdk::consensus::MemberId, sdk::consensus::NodeIdentity, sdk::consensus::ProcessGeneration,
+    sdk::consensus::RaftCells, sql_reply_loss_probe, sql_reply_loss_probe::Arm,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};

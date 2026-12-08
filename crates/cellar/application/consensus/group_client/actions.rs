@@ -222,7 +222,7 @@ impl RaftGroupHandle {
     /// not establish whether a handoff was admitted; observe the group again.
     pub fn transfer_leadership(
         &self,
-        transfer: super::super::LeadershipTransfer,
+        transfer: crate::raft::completion::LeadershipTransfer,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let deadline = self.control_deadline(timeout);

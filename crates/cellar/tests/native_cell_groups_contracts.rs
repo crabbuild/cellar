@@ -5,9 +5,11 @@
 use anyhow::Result;
 use cellar::application::consensus::{
     ClusterId, GroupId, IncarnationId, LogIndex, LogPosition, ProposalId, Term, VersionError,
-    VersionKeys, VersionSigningKey, VersionToken, MAX_ISSUER_CLOCK_LEAD_MS,
 };
 use cellar::application::consensus::{NamespaceConfig, NamespaceId, NamespaceMode};
+use cellar::raft_hosting::{
+    VersionKeys, VersionSigningKey, VersionToken, MAX_ISSUER_CLOCK_LEAD_MS,
+};
 use cellar::raft_verification::cell_groups::*;
 use cellar::raft_verification::{Catalog, CatalogOptions};
 use std::{
@@ -382,8 +384,8 @@ fn ltx_cut() -> image_fixture::Cut {
     image_fixture::Cut::new(&before, &after, 1, true, true)
 }
 
-fn image_value(image: cellar_ltx::apply::ImageState) -> cellar::application::consensus::LtxImage {
-    cellar::application::consensus::LtxImage {
+fn image_value(image: cellar_ltx::apply::ImageState) -> cellar::raft_hosting::LtxImage {
+    cellar::raft_hosting::LtxImage {
         epoch: image.epoch,
         txid: image.txid.0,
         checksum: image.checksum,
@@ -419,9 +421,8 @@ fn rehash(bytes: &mut [u8]) {
 
 #[test]
 fn envelope_rejects_wrong_cell_and_domain() {
-    use cellar::application::consensus::{
-        CellUpdate, EnvelopeLimits, GroupScope, LtxUpdate, ProtocolError,
-    };
+    use cellar::application::consensus::{GroupScope, ProtocolError};
+    use cellar::raft_hosting::{CellUpdate, EnvelopeLimits, LtxUpdate};
     let cut = ltx_cut();
     assert!(cellar_ltx::ltx::decode_file(&cut.bytes).is_ok());
     let route = group_route();
@@ -837,7 +838,8 @@ fn group_administration_roundtrips_and_golden() {
 
 #[test]
 fn group_enrollment_contains_replayable_initial_image() {
-    use cellar::application::consensus::{ImageCommitment, ProtocolError};
+    use cellar::application::consensus::ProtocolError;
+    use cellar::raft_hosting::ImageCommitment;
     use sha2::{Digest, Sha256};
     let initial = image_fixture::image(
         None,

@@ -2,6 +2,13 @@
 
 //! One fixed shared range; durable archive setup never runs as retained boot.
 use super::*;
+use cellar::raft_hosting::{
+    CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
+    CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControllerLimits, CellGroupHostLimits,
+    CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellGroupProvisionLimits, CellRange,
+    CellSqlLimits, DirectoryLimits, InitialMember, ManifestLimits, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftNamespaceProvisioning, RouteEpoch, RuntimeError,
+};
 use std::{io::Write as _, path::Path};
 
 pub fn group(cluster: ClusterId, namespace: NamespaceId) -> Result<GroupHistory> {

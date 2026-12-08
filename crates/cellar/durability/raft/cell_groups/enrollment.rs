@@ -4,9 +4,10 @@
 //! never proof of leadership, a committed enrollment or a published image.
 
 use crate::application::consensus::{
-    group_protocol::{CellGroupEntry, GroupCommand, GroupEntryLimits},
-    ImageCommitment, LtxImage, ProtocolError,
+    group_protocol::CellGroupEntry, group_protocol::GroupCommand, group_protocol::GroupEntryLimits,
+    ProtocolError,
 };
+use crate::raft_hosting::{ImageCommitment, LtxImage};
 use cellar_logic::{cell_group::*, consensus::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

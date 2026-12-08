@@ -734,8 +734,8 @@ impl Node {
     /// and joins SQLite work even when client handles or waiters survive.
     pub async fn start_raft_cells(
         &self,
-        config: crate::application::consensus::RaftCellsConfig,
-        services: crate::application::consensus::RaftCellsServices,
+        config: crate::raft_hosting::RaftCellsConfig,
+        services: crate::raft_hosting::RaftCellsServices,
     ) -> anyhow::Result<crate::application::consensus::RaftCells> {
         anyhow::ensure!(
             !self.is_closed() && !self.app.is_draining(),
@@ -812,10 +812,10 @@ impl Node {
     /// admitted stop. Raw owner shutdown remains an unplanned local teardown.
     pub async fn request_fleet_stop(
         &self,
-        request: crate::application::consensus::FleetStopRequest,
+        request: crate::raft_hosting::FleetStopRequest,
         timeout: std::time::Duration,
     ) -> Result<
-        crate::application::consensus::FleetStopAcceptance,
+        crate::raft_hosting::FleetStopAcceptance,
         crate::raft::fleet_catalog::FleetCatalogError,
     > {
         use crate::raft::fleet_catalog::FleetCatalogError;

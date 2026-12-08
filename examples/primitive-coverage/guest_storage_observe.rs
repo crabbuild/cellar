@@ -22,12 +22,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use cellar::raft_hosting::{FleetCapacityAttestation, RaftNamespaceRegistration, RuntimeError};
 use cellar::sdk::{
-    consensus::{
-        CellId, FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration,
-        RuntimeError,
-    },
-    ExecutionDomain,
+    consensus::CellId, consensus::NodeIdentity, consensus::RaftCells, ExecutionDomain,
 };
 use futures_util::future::{select, Either};
 use serde::Serialize;

@@ -3,6 +3,11 @@
 //! S3 seed failure, successor and physical archive-debt oracles.
 
 use super::{movement::*, *};
+use cellar::raft_hosting::{
+    CellGroupControllerError, CellGroupStartupError, FleetCatalogError,
+    FleetMovementExecutionRequest, FleetMovementPhase, LeadershipTransfer, LearnerActivation,
+    LogOpenMode, RaftGroupAssignment, RaftGroupPlacement, RuntimeError,
+};
 use cellar::raft_verification::TransportError;
 
 pub async fn refuse_then_failover(
@@ -33,11 +38,9 @@ pub async fn refuse_then_failover(
         .await
         .context("observe committed Seeding before S3 denial")?;
     ensure!(
-        current
-            .membership()
-            .fleet_status()
-            .is_some_and(|status| status.phase
-                == Some(cellar::application::consensus::FleetPermitPhase::Seeding)),
+        current.membership().fleet_status().is_some_and(
+            |status| status.phase == Some(cellar::raft_hosting::FleetPermitPhase::Seeding)
+        ),
         "S3 refusal fixture did not reach committed Seeding"
     );
     drop(current);
@@ -487,7 +490,7 @@ pub async fn verify_blocked_settlement(
         .membership()
         .fleet_status()
         .context("repaired fleet status")?;
-    ensure!(status.phase == Some(cellar::application::consensus::FleetPermitPhase::Complete));
+    ensure!(status.phase == Some(cellar::raft_hosting::FleetPermitPhase::Complete));
     drop(observed);
     let catalog = &cluster.fixtures[0].catalog;
     let cut = catalog.read(TIMEOUT).await?;

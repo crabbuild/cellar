@@ -3,6 +3,12 @@
 //! Public shared-group SDK startup with directional real TCP faults.
 use super::{public_node, Definition};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::{
+    CatalogOptions, CellGroupBirthSpec, CellGroupNodeLimits, CellRange, InitialMember, LogOpenMode,
+    RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
+    ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, Node, NodeRaftConfig, NodeRaftListeners, ShutdownMode};
 use std::{
     sync::{atomic::Ordering, Arc},
