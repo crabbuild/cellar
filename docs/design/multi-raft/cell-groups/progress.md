@@ -27658,3 +27658,71 @@ the imported scaffold image afterwards.
 - Independent voters, a real SIGKILL, RustFS, the remote TLS controller under
   RF3, Linux CI, the CG17-08 lifecycle matrix and
   `primitive_coverage.py audit-exports`.
+
+## CG-17 P0 blocker reruns — 2026-12-07
+
+Source: main `f73830937`, which includes #327 and #328. Each run used
+`cargo nextest run` for one test on the shared 12-CPU Mac, held the lab lock
+and started no VM. Load is the 1-minute average. A run that overlapped another
+checkout's build is marked as overlapped: it neither qualifies nor fails a
+gate.
+
+### Fixture fixes in #327 and #328
+
+| Test | Result on `f73830937` | Cause and fix |
+| --- | --- | --- |
+| `event_startup_refuses_missing_or_ambiguous_resource_owners` | Passed twice alone, in 0.51 s and 0.95 s, and twice in one process with its sibling | Before ownership validation, the fixture's four namespaces reserved 17.07 MiB with 2 MiB directory caches, over the 16 MiB node bank, after #312 added per-namespace binding banks. Admission refused with `Overloaded` first. #327 bounds each directory cache to 1 MiB. |
+| `admitted_s3_checkpoint_waits_for_held_output_capacity` | Passed all eight cases in 58.2 s: both image modes with `Release`, `Deadline`, `Cancel` and `Close` | The oracle predated #300, which settles an expired invocation in its receipt slot. #328 waits out the original deadline after a dropped response and requires the expired checkpoint to settle as `Interrupted` with one committed checkpoint. |
+
+The first checkpoint run was stopped by the coordinator at 31.1 s, after the
+materialized `Release`, `Deadline` and `Cancel` cases. It has no verdict.
+
+### EventStream initial activation
+
+The [11-30 failure](#the-two-open-failures) stays on record: node 0's first
+activation, with materialized images, passed its 3 s deadline after its catalog
+configure logged `prepared` and nothing more. Its log no longer exists, and
+other builds ran on the host during that run.
+
+It did not recur on `f73830937`:
+
+- Six traced runs of
+  `ordinary_event_streams_activate_deliver_and_recover_through_shared_quorum`
+  passed in 40.9–45.6 s at load 7.7–8.5. Node 0's first catalog configure went
+  from `prepared` to `lane_entered` in under 1 ms and enrolled the catalog in
+  50–62 ms.
+- 21 runs of the ignored `trace_cold_event_stream_quorum_activation` passed.
+  Node 0's cold activation took 203–286 ms at load up to 11.
+- From 00:22Z another checkout's release build ran. It overlapped five of the
+  six gate runs and 15 of the 21 cold activations.
+
+No product cause was found. The failure stays open without a reproduction;
+qualifying the gate still needs passing runs on a quiet host or Linux CI.
+
+### KV clock
+
+The managed extent-S3 clock execution cannot start on `f73830937`. The runner
+stops at the coverage check: the inventory lists the six
+`verification::cell_groups` expiry-witness symbols under `kv-binding`, and the
+KV driver does not declare them. #329 moves them to `unclassified`. The clock
+exercise requires the Docker platform. The `9a9ecb2fa` failure stays as
+recorded: a 21,637 ms readback with 1,344 ms left, during an overlapping host
+build.
+
+### Native SQL gates
+
+The two 11-30 SQL failures, `Raft storage: Closed` during Axum managed startup
+and a loaded public read without a response, have not recurred. Three runs of
+`axum_sql_bindings_and_operators_use_managed_shared_groups`:
+
+| Run | Load | Result |
+| --- | --- | --- |
+| 1 | 9.1 | Overlapped another checkout's release build. The materialized half failed in a new way, described below. The extent half passed. |
+| 2 | 7.4 | Overlapped the same build. Passed in 127.7 s. |
+| 3 | 7.2 | Stopped at 90.6 s when two more builds started. No verdict. |
+
+In run 1, the test moved SQL-group leadership and then sent node 0's first
+operator call. The call spent 2,404 ms enrolling the operator database and
+then returned HTTP 503 `DeadlineExceeded`, ambiguous with an unknown outcome,
+at its 3 s operation deadline. In runs 2 and 3 the same enrollment took 64 and
+34 ms, and 86 ms in run 1's extent half.
