@@ -27773,3 +27773,35 @@ operator call. The call spent 2,404 ms enrolling the operator database and
 then returned HTTP 503 `DeadlineExceeded`, ambiguous with an unknown outcome,
 at its 3 s operation deadline. In runs 2 and 3 the same enrollment took 64 and
 34 ms, and 86 ms in run 1's extent half.
+
+## CG-17 P0 KV clock rerun — 2026-12-08
+
+This is development evidence, not acceptance. Source: main `7804b1553`, which
+includes #329 and #336. #336 cuts idle object-store requests: retirement
+reads, recruitment and erasure scans. It can change S3 request timing.
+
+The runner used the Docker platform on a dedicated Colima lab: 8 CPUs, 16 GiB,
+Docker 29.5.2 and cgroup v2. The image was built from `git archive` of the
+revision, and the run held the lab lock. Deadlines and the rewind window are
+unchanged. As in the `9a9ecb2fa` runs, voters logged binding, SDK binding and
+resource-read phases.
+
+| Attempt | Host | Result |
+| --- | --- | --- |
+| `f4da0ed7d` | Not reached | Interrupted by a coordinator stop during the image build. No verdict. |
+| `kv-binding-clock-mes1-1` on `7804b1553` | Quiet at the start: load 4.69, no builds. From 07:02Z, other checkouts' Cargo builds ran through the readback, with up to five compiler processes, load up to 9.72 and swap at 6.70–6.87 GB. Overlapped. | **Failed** in 232.6 s with `absent readbacks missed the rewind window`. The absent readback batch took 1,943 ms with 1,600 ms left before the first original expiry. |
+
+Native HTTP and Axum completed their reads in 12 and 13 ms. The SDK readback
+took 1,941 ms, 1,530 ms of it in its callback:
+
+- 229 ms reaching source proof;
+- 456 ms on target reservation;
+- 365 ms reaching the dispatch proof;
+- 478 ms submitting the child and receiving its result.
+
+The two source-decision proofs took 20 and 18 ms. Earlier passes spent
+777–888 ms in the same callback, with 1,611–1,771 ms available.
+
+The failure matches the `9a9ecb2fa` failure, which had a 21,637 ms readback
+with 1,344 ms left, also under a host build. This overrun is smaller. Host load
+remains a hypothesis.
