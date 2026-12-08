@@ -27805,3 +27805,32 @@ The two source-decision proofs took 20 and 18 ms. Earlier passes spent
 The failure matches the `9a9ecb2fa` failure, which had a 21,637 ms readback
 with 1,344 ms left, also under a host build. This overrun is smaller. Host load
 remains a hypothesis.
+
+## CG-17 retirement receipt oracle — 2026-12-08
+
+`controller_retirement_confirmation_survives_lost_s3_proof` failed in #337's CI
+run on `77df8bf60` with `framework confirmation fabricated a business
+completion`. No completion existed. The oracle came with the
+[`57dc9e0d0` retirement custody](#cg-17-retirement-confirmation-and-maintenance-durability-custody)
+and required the original `MaintainRetirement` receipt to stay `Uncertain`.
+It predated #300. Past the original deadline, once retirement settles the
+binding intent, the shared effect owner records the invocation as
+`Interrupted` in its receipt slot, as the
+[unfinished-invocation contract](unfinished-invocations.md#contract) requires.
+
+The one-shot lookup raced that settlement. On `7804b1553`, two of six passes
+saw `Interrupted` with three checkpoints, 35–58 ms after retirement; both used
+extents. With a 2 s delay before the lookup, both materialized passes did.
+
+The oracle now waits with the shared `interrupted_receipt` helper. The original
+receipt must settle as `Interrupted` with the original command and a positive
+checkpoint count, within the helper's 60 s budget, and must never be a success.
+Four runs of the fix on `522885feb` passed both image modes, including the
+later `ReadRetirement`, while another checkout's release build ran:
+
+| Image mode | Deadline response to `ReadRetirement` |
+| --- | --- |
+| Materialized | 560–786 ms |
+| Extents | 637–992 ms |
+
+That window includes retirement confirmation and bounds the settlement wait.
