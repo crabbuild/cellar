@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Retained voter disks resume joint consensus through production TCP controllers.
+use super::retained_cluster::{disk_name, owned_disk, RetainedCluster, RetainedNode};
 use super::*;
 use raft::{
     prelude::{ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState},
@@ -84,15 +85,7 @@ pub(crate) async fn membership_process_fixture() -> Result<()> {
         configuration(&group.initial_state()?.conf_state, cut == "joint");
         assert_eq!(group.group_manifest()?.as_ref(), Some(&expected));
     }
-    let source_directory = fixture
-        .cluster
-        ._root
-        .path()
-        .file_name()
-        .context("fixture directory")?
-        .to_str()
-        .context("fixture directory name")?
-        .to_owned();
+    let source_directory = disk_name(&fixture)?;
     let objects = crash_fixture::capture_catalog(fixture.cluster.store.as_ref()).await?;
     crash_fixture::save(
         &root.join("oracle.json"),
@@ -108,14 +101,7 @@ pub(crate) async fn membership_process_fixture() -> Result<()> {
     crash_fixture::stop_at(&root).await
 }
 
-struct Node {
-    log: ReplicaLog,
-    runtime: CellGroupRuntime,
-    transport: RaftTransport,
-    controller: CellGroupController,
-}
-
-async fn applied(nodes: &[Node], history: GroupHistory, index: LogIndex) -> Result<()> {
+async fn applied(nodes: &[RetainedNode], history: GroupHistory, index: LogIndex) -> Result<()> {
     controller::wait_for(async || {
         for node in nodes {
             if node.runtime.status(history).await?.applied.index < index {
@@ -128,7 +114,7 @@ async fn applied(nodes: &[Node], history: GroupHistory, index: LogIndex) -> Resu
 }
 
 async fn enroll(
-    nodes: &[Node],
+    nodes: &[RetainedNode],
     leader: usize,
     route: &GroupRoute,
     rooted: bool,
@@ -151,161 +137,35 @@ async fn recover(root: &Path, rooted: bool, joint: bool) -> Result<()> {
     let oracle: Oracle = serde_json::from_slice(&std::fs::read(root.join("oracle.json"))?)?;
     assert_eq!(oracle.rooted, rooted);
     assert_eq!(oracle.joint, joint);
-    let name = Path::new(&oracle.source_directory);
-    anyhow::ensure!(
-        name.components().count() == 1
-            && matches!(
-                name.components().next(),
-                Some(std::path::Component::Normal(_))
-            ),
-        "owned source directory name"
-    );
-    let disk = root.join(name);
-    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let route = oracle.expected.route().clone();
-    let (directory, birth) =
-        crash_fixture::restore_catalog(oracle.objects, &route, &domain, oracle.image_storage)
-            .await?;
-    let mut nodes = Vec::new();
-    let mut peers = Vec::new();
-    for n in 1..=3u8 {
-        let base = disk.join(format!("node-{n}"));
-        let log = domain
-            .run(ReplicaLog::open(
-                ReplicaLogOptions::new(
-                    base.join("log"),
-                    NodeId::new([n; 16])?,
-                    DiskLineage::new([n + 10; 16])?,
-                    ProcessGeneration::new([n + 90; 16])?,
-                    LogOpenMode::Resume,
-                ),
-                Arc::new(DirectFileSystem),
-            ))
-            .await??;
-        let group = log.cell_group(&route.history)?;
-        assert_eq!(group.group_manifest()?.as_ref(), Some(&oracle.expected));
-        configuration(&group.initial_state()?.conf_state, joint);
+    let cluster = RetainedCluster::reopen(
+        owned_disk(root, &oracle.source_directory)?,
+        rooted,
+        route.clone(),
+        oracle.objects,
+        oracle.image_storage,
+    )
+    .await
+    .context("retained joint voters reopen without fresh quorum authority")?;
+    for node in &cluster.nodes {
+        let reopened = &node.reopened;
+        assert_eq!(reopened.selected, oracle.expected);
+        configuration(&reopened.conf, joint);
         assert_eq!(
-            group.membership()?.revision().get(),
+            reopened.membership_revision,
             oracle.expected.membership_revision()
         );
-        let permit = domain
-            .run(directory.bootstrap_group_member(&birth, &log))
-            .await??;
-        let filesystem = Arc::new(DirectFileSystem);
-        let pages = ManifestPageStore::open(
-            &base.join("pages"),
-            filesystem.clone(),
-            1024,
-            16 * 1024 * 1024,
-            16,
-        )?;
-        let images =
-            GenerationStore::open(base.join("images"), filesystem.clone(), Default::default())?;
-        let extents = if rooted {
-            Some(NodeExtentStore::open(
-                disk.join(format!("rooted-{}", n - 1)),
-                filesystem,
-                Default::default(),
-            )?)
-        } else {
-            None
-        };
-        let config = super::super::checkpoint_receive::config(images, extents, &base)?;
-        let recovering = group.clone();
-        let (applier, recovered) = domain
-            .blocking(move || {
-                CellGroupApplier::recover(
-                    recovering,
-                    pages,
-                    config,
-                    ManifestLimits::default(),
-                    GroupEntryLimits::default(),
-                    100,
-                )
-            })?
-            .await??;
-        assert_eq!(recovered.marker(), &oracle.expected);
-        assert_eq!(recovered.pinned_images(), 2);
-        let (runtime, events) = CellGroupRuntime::start(
-            log.clone(),
-            RaftRuntimeOptions {
-                tick_interval_ms: None,
-                ..Default::default()
-            },
-        )
-        .await?;
-        runtime.attach(permit, recovered).await?;
-        assert!(
-            !runtime.status(route.history).await?.ready,
-            "retained joint membership is not fresh quorum authority"
-        );
-        let transport = tcp::start(&runtime, usize::from(n - 1)).await?;
-        peers.push(RaftPeer {
-            replica: group.identity().clone(),
-            label: format!("node-{n}"),
-            server_name: "localhost".into(),
-            control_address: transport.control_address(),
-            data_address: transport.data_address(),
-            query_address: transport.query_address(),
-        });
-        let sql = CellGroupSqlPool::start(
-            &log,
-            CellSqlLimits {
-                workers: 1,
-                queue_per_worker: 1,
-                max_pending_cells: 2,
-                group_pending_cells: 2,
-                node_bytes: 1024 * 1024 * 1024,
-                group_bytes: 512 * 1024 * 1024,
-            },
-        )?;
-        let controller = CellGroupController::start(
-            runtime.clone(),
-            events,
-            transport.clone(),
-            sql,
-            vec![applier],
-            controller::limits(),
-        )
-        .await?;
-        nodes.push(Node {
-            log,
-            runtime,
-            transport,
-            controller,
-        });
+        assert_eq!(reopened.marker, oracle.expected);
+        assert_eq!(reopened.pinned_images, 2);
     }
-    let physical = cellar::application::consensus::verification::GroupRoute {
-        scope: route.history,
-        schema_digest: route.schema_digest,
-        revision: 1,
-        peers,
-    };
-    for node in &nodes {
-        node.transport.install_physical_group(physical.clone())?;
-    }
-    nodes[0].runtime.campaign(route.history).await?;
-    let mut leader = None;
-    controller::wait_for(async || {
-        for (i, node) in nodes.iter().enumerate() {
-            if node.runtime.status(route.history).await?.ready {
-                leader = Some(i);
-                return Ok(true);
-            }
-            node.runtime.tick().await?;
-        }
-        Ok(false)
-    })
-    .await
-    .context("retained voters regain current-term quorum")?;
-    let leader = leader.context("actual ready leader")?;
+    let leader = cluster.elect().await?;
+    let nodes = &cluster.nodes;
     assert!(
         leader < 2,
         "demoted/outgoing-only member cannot lead the incoming configuration"
     );
-    enroll(&nodes, leader, &route, rooted, "after-joint-restart").await?;
-    for node in &nodes {
+    enroll(nodes, leader, &route, rooted, "after-joint-restart").await?;
+    for node in nodes {
         configuration(
             &node
                 .log
@@ -327,9 +187,9 @@ async fn recover(root: &Path, rooted: bool, joint: bool) -> Result<()> {
             .runtime
             .configure(route.history, request)
             .await?;
-        applied(&nodes, route.history, left.position.index).await?;
+        applied(nodes, route.history, left.position.index).await?;
     }
-    for node in &nodes {
+    for node in nodes {
         configuration(
             &node
                 .log
@@ -339,8 +199,8 @@ async fn recover(root: &Path, rooted: bool, joint: bool) -> Result<()> {
             false,
         );
     }
-    let final_index = enroll(&nodes, leader, &route, rooted, "after-joint-completion").await?;
-    for node in &nodes {
+    let final_index = enroll(nodes, leader, &route, rooted, "after-joint-completion").await?;
+    for node in nodes {
         let manifest = node
             .log
             .cell_group(&route.history)?
@@ -356,7 +216,8 @@ async fn recover(root: &Path, rooted: bool, joint: bool) -> Result<()> {
         "after-joint-completion",
     ] {
         let cell = history(&route, name)?;
-        let deadline = domain
+        let deadline = cluster
+            .domain
             .run(async { cellar::asyncrt::mono_ms() + 5000 })
             .await?;
         let selected = nodes[leader]
@@ -373,10 +234,5 @@ async fn recover(root: &Path, rooted: bool, joint: bool) -> Result<()> {
     }
     assert!(!nodes[2].runtime.status(route.history).await?.ready);
     eprintln!("membership crash rooted={rooted} joint_at_kill={joint} killed=true recovered_replicas=3 final_cells=4 final_index={}", final_index.get());
-    for node in nodes {
-        node.controller.close().await?;
-        node.log.close().await?;
-    }
-    domain.shutdown().await;
-    Ok(())
+    cluster.close().await
 }

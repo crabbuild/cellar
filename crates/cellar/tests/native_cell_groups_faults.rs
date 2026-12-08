@@ -6,7 +6,7 @@
 use anyhow::{ensure, Context as _, Result};
 use cellar::application::consensus::verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
-use managed_fixture::{fault, limits, request, start_node, Fixture, TIMEOUT};
+use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -71,4 +71,24 @@ async fn seed_process_fixture() -> Result<()> {
 #[ignore = "owned process-kill child for group_install_and_membership_survive_process_crash"]
 async fn membership_process_fixture() -> Result<()> {
     source_fixture::group_membership_crash_child().await
+}
+
+// Kills hold a creation's or command's callback before its proposal, hold the
+// leader's publication after the write commits, or follow the acknowledgement.
+// All three voters reopen from retained disks; exact retries never re-execute
+// a committed callback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn registered_writes_survive_process_crash() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(source_fixture::group_enrollment_crash(rooted))
+            .await
+            .with_context(|| format!("registered write process cuts, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "owned process-kill child for registered_writes_survive_process_crash"]
+async fn enrollment_process_fixture() -> Result<()> {
+    source_fixture::group_enrollment_crash_child().await
 }

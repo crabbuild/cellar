@@ -76,3 +76,11 @@ pub(crate) async fn group_seed_crash_child() -> Result<()> {
 pub(crate) async fn group_membership_crash_child() -> Result<()> {
     Box::pin(runtime_fixture::membership_process_fixture()).await
 }
+
+pub(crate) async fn group_enrollment_crash(rooted: bool) -> Result<()> {
+    Box::pin(runtime_fixture::enrollment_crash(rooted)).await
+}
+
+pub(crate) async fn group_enrollment_crash_child() -> Result<()> {
+    Box::pin(runtime_fixture::enrollment_process_fixture()).await
+}
