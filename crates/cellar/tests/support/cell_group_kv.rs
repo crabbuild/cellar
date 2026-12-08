@@ -789,7 +789,10 @@ async fn run(
     fixture.external_http = http.clone();
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
-    fixture.max_client_identities = 4;
+    // The KV cell holds both lanes of the refused calls until recovery, the
+    // unconfirmed call's lane, the fixed ingress stream and its own
+    // maintenance client.
+    fixture.max_client_identities = 5;
     fixture.payloads = Some(PAYLOAD_LIMITS);
     let domain = fixture.domain.clone();
     let started = async {
