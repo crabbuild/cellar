@@ -108,6 +108,16 @@ pub(crate) trait Host: Send + Sync {
         method: &str,
     ) -> Result<Route>;
 
+    /// The KV get or list query behind the same binding authorization, with
+    /// any applied target locator. None keeps the call on its command.
+    fn kv_read_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+        method: &str,
+    ) -> Result<Option<Route>>;
+
     fn event_route(
         &self,
         source: &CellHistory,
@@ -183,6 +193,23 @@ pub(crate) struct Hint {
     _lease: BufferLease,
 }
 
+impl Source {
+    /// This invocation's last verified target when it is the routed cell. It
+    /// is only a locator: every later call still proves its own authority.
+    fn target_hint(&self, route: &Route) -> Option<CellHistory> {
+        self.hint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|hint| hint.history.clone())
+            .filter(|history| {
+                history.cluster == route.cluster
+                    && history.namespace == route.namespace
+                    && history.cell == route.cell
+            })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Intent {
     pub parent: CommandId,
@@ -244,18 +271,10 @@ impl Intent {
         let mut creation: [u8; 32] = hash.finalize().into();
         creation[0] |= 1;
         creation[16] |= 1;
-        let hint = source
-            .hint
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|hint| hint.history.clone())
-            .filter(|history| {
-                history.cluster == route.cluster
-                    && history.namespace == route.namespace
-                    && history.cell == route.cell
-            });
-        let hint = route.history_hint.clone().or(hint);
+        let hint = route
+            .history_hint
+            .clone()
+            .or_else(|| source.target_hint(&route));
         let enroll = hint.is_none();
         let candidate = hint.unwrap_or(CellHistory {
             cluster: route.cluster,
@@ -421,6 +440,8 @@ enum ReadAccess {
     Resource,
     Binding,
     Event(Box<super::consensus::native_event_rpc::Authority>),
+    /// A selected KV inline query route with its target locator.
+    Kv(Box<Route>),
 }
 
 pub(crate) fn read_operation(scope: &str, method: &str) -> Option<&'static str> {
@@ -509,6 +530,7 @@ fn rpc_read(
                     .host
                     .read_route(&source.history, source.configuration, &scope, &method)?
             }
+            ReadAccess::Kv(route) => Route::clone(route),
         };
         let (class, _) = scope
             .split_once(':')
@@ -540,7 +562,7 @@ fn rpc_read(
                 &args,
                 route.max_input_bytes,
             )?,
-            ReadAccess::Resource | ReadAccess::Binding => {
+            ReadAccess::Resource | ReadAccess::Binding | ReadAccess::Kv(_) => {
                 if super::consensus::native_queue_metrics::is_method(&scope, &method) {
                     super::consensus::native_queue_metrics::encode(
                         &scope,
@@ -619,6 +641,90 @@ pub(crate) fn rpc(
         );
     }
     rpc_admitted(context, scope, name, method, args, call_scope, None)
+}
+
+/// A stateful source's inline-sized Structured KV get or list. Its target
+/// callback is pure, so a known target history is read on the source-proven
+/// route without a journaled child. No route or locator, or the callback's
+/// fallback marker, keeps the original command; errors keep their cause.
+pub(crate) fn kv_read(
+    context: &Context,
+    scope: String,
+    name: Option<String>,
+    method: String,
+    args: RpcData,
+    deadline: u64,
+) -> HandlerFuture<RpcData> {
+    let call_scope = move |context: &Context| {
+        crate::host_rpc::CallScope::in_context(context, Some(deadline), None)
+    };
+    let selected = (|| -> Result<Option<(Route, u64)>> {
+        let dispatch = crate::storage::capture_raft_dispatch()?
+            .ok_or(CommandFailure::UnsupportedCapability)?;
+        let source = dispatch.binding_source()?;
+        let Some(mut route) =
+            source
+                .host
+                .kv_read_route(&source.history, source.configuration, &scope, &method)?
+        else {
+            return Ok(None);
+        };
+        route.history_hint = dispatch
+            .binding_hint(&route)?
+            .or(route.history_hint.take())
+            .or_else(|| source.target_hint(&route));
+        // Discovery and enrollment stay on the command path, which also warms
+        // the route metadata behind the next read's applied locator.
+        if route.history_hint.is_none() {
+            return Ok(None);
+        }
+        // A fallback keeps this call's program-order child identity.
+        Ok(Some((route, crate::storage::next_raft_binding_ordinal()?)))
+    })();
+    let (route, ordinal) = match selected {
+        Ok(Some(selected)) => selected,
+        Ok(None) => {
+            return rpc_admitted(
+                context,
+                scope,
+                name,
+                method,
+                args,
+                call_scope(context),
+                None,
+            )
+        }
+        Err(error) => return Box::pin(async move { Err(error) }),
+    };
+    let read = rpc_read(
+        context,
+        scope.clone(),
+        name.clone(),
+        method.clone(),
+        args.clone(),
+        call_scope(context),
+        ReadAccess::Kv(Box::new(route)),
+    );
+    let context = context.clone();
+    Box::pin(async move {
+        let reply = read.await?;
+        if !super::kv::read::is_fallback(&reply)? {
+            return Ok(reply);
+        }
+        // Release the selected image before the command needs the same banks.
+        drop(reply);
+        admitted(
+            &context,
+            scope,
+            name,
+            method,
+            BindingInput::Rpc { args, event: None },
+            call_scope(&context).already_charged(),
+            super::consensus::native_rpc::decode_response,
+            Some(ordinal),
+        )
+        .await
+    })
 }
 
 pub(crate) fn event_rpc(
@@ -861,7 +967,9 @@ fn admitted<T: Send + 'static>(
     let refuse_unadmitted = call_scope.refuse_unadmitted;
     let prepared = (|| -> Result<_> {
         context.check_binding_turn()?;
-        context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+        if !call_scope.charged {
+            context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+        }
         if let Some(signal) = &call_scope.signal {
             signal.throw_if_aborted()?;
         }

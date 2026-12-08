@@ -34,6 +34,54 @@ pub(super) async fn qualify(cluster: &mut ManagedCluster, group: GroupHistory) -
         "inline KV reads appended mutations"
     );
 
+    // A stateful source's eligible reads take the same pure query. Its writes,
+    // and every read the callback declines, keep their journaled commands.
+    let mut source = StatefulSource::enroll(cluster, "inline-source", 0x61).await?;
+    // The first call may still discover the target on its command path.
+    source.ok(cluster, "Read").await?;
+    let committed = handle.status().await?.committed;
+    for method in ["Read", "List", "ListPages", "ReadMetadata"] {
+        source.ok(cluster, method).await?;
+    }
+    ensure!(
+        handle.status().await?.committed == committed,
+        "stateful KV reads appended mutations"
+    );
+    source.ok(cluster, "WriteRead").await?;
+    public_ok(cluster, 0, "Boundary").await?;
+    public_ok(cluster, 0, "Large").await?;
+    // Enrolled but never opened: no schema exists for the callback to read.
+    cluster.hosts[leader]
+        .cell(CellHistory {
+            cluster: group.cluster,
+            namespace: group.namespace,
+            cell: CellId::new(cellar::engine_api::kv_cell_scope("shared/other-cache", 0))?,
+            incarnation: IncarnationId::new([0x62; 16])?,
+        })?
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([0x62; 16])?,
+                durability: Durability::Quorum,
+            },
+            TIMEOUT,
+        )
+        .await
+        .context("enroll the cold KV namespace")?;
+    for method in ["ReadBoundary", "ReadLarge", "ReadColdSide"] {
+        let committed = handle.status().await?.committed;
+        source.ok(cluster, method).await?;
+        ensure!(
+            handle.status().await?.committed > committed,
+            "stateful KV {method} did not keep its command"
+        );
+    }
+    let committed = handle.status().await?.committed;
+    source.ok(cluster, "ReadColdSide").await?;
+    ensure!(
+        handle.status().await?.committed == committed,
+        "stateful KV read of the initialized namespace appended mutations"
+    );
+
     let stopped = cluster.nodes.split_off(1);
     managed_fixture::close_group_nodes_with_groups(stopped, &cluster.hosts[1..], 2).await?;
     cluster.hosts.truncate(1);
@@ -85,6 +133,17 @@ pub(super) async fn qualify_boundaries(
     ensure!(
         handle.status().await?.committed == committed,
         "S3 KV reads appended mutations"
+    );
+    let mut source = StatefulSource::enroll(cluster, "s3-source", 0x63).await?;
+    // The first call may still discover the target on its command path.
+    source.ok(cluster, "Read").await?;
+    let warmed = handle.status().await?.committed;
+    for method in ["Read", "List"] {
+        source.ok(cluster, method).await?;
+    }
+    ensure!(
+        handle.status().await?.committed == warmed,
+        "stateful S3 KV reads appended mutations"
     );
     for (id, operation) in [
         (241, "__cellar_kv_inline_read"),
@@ -164,6 +223,14 @@ pub(super) async fn qualify_boundaries(
             );
         }
     }
+    // A stateful refusal is the read's own error, never its journaled command.
+    for method in ["Read", "List"] {
+        let reply = source.call(cluster, method).await;
+        ensure!(
+            !matches!(&reply, Ok(result) if result == b"true"),
+            "stateful S3 KV {method} bypassed missing coverage"
+        );
+    }
     ensure!(
         handle.status().await?.committed == committed,
         "S3 KV refusals appended mutations"
@@ -172,6 +239,9 @@ pub(super) async fn qualify_boundaries(
     for node in 0..3 {
         public_ok(cluster, node, "Read").await?;
         public_ok(cluster, node, "List").await?;
+    }
+    for method in ["Read", "List"] {
+        source.ok(cluster, method).await?;
     }
     named_service::restart(cluster).await?;
     managed_fixture::leader(&cluster.hosts, group).await?;

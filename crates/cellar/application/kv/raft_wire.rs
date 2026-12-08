@@ -207,6 +207,13 @@ pub(super) async fn call_at(
             .kv_wire_input_limit(&scope, method)?
     };
     let request = native_rpc::encode_request(Some(&name), &args, MAX_BYTES)?;
+    // Chosen before any publication: a stateful source reads an inline-sized
+    // Structured get or list on the source-proven route. JSON callers keep
+    // their command's response shaping.
+    let source_read = context.raft_storage.is_some()
+        && request.len() <= limit
+        && matches!(method, "__kvGet" | "__kvList")
+        && matches!(&args, RpcData::Structured(_));
     let (method, args) = if request.len() > limit {
         drop(args);
         let reference = publish_bytes(context, identity, request.into(), deadline).await?;
@@ -220,7 +227,19 @@ pub(super) async fn call_at(
         drop(request);
         (method, args)
     };
-    let result = raw(context, identity, method, args, deadline).await?;
+    let result = if source_read {
+        crate::application::cell_bindings::kv_read(
+            context,
+            scope,
+            Some(name),
+            method.into(),
+            args,
+            deadline,
+        )
+        .await?
+    } else {
+        raw(context, identity, method, args, deadline).await?
+    };
     let value = decode_rpc_result(&result)?;
     if let Some(encoded) = external_reply(&value)? {
         let reference = Reference::parse(&encoded)?;

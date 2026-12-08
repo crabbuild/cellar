@@ -23,6 +23,9 @@ pub(crate) struct CallScope {
     /// Only a caller whose durable obligation still owns the same work sets
     /// this: its own call chain can hold every slot on that node.
     pub(crate) refuse_unadmitted: bool,
+    /// The read that this command call follows already charged the one
+    /// subrequest: a KV read entering its command after the fallback marker.
+    pub(crate) charged: bool,
     reply_limit: Option<usize>,
 }
 
@@ -34,6 +37,11 @@ impl CallScope {
 
     pub(crate) fn refusing_unadmitted(mut self) -> Self {
         self.refuse_unadmitted = true;
+        self
+    }
+
+    pub(crate) fn already_charged(mut self) -> Self {
+        self.charged = true;
         self
     }
 
@@ -53,6 +61,7 @@ impl CallScope {
             ingress_cursor: None,
             kv_put_identity: None,
             refuse_unadmitted: false,
+            charged: false,
             reply_limit: None,
         }
     }

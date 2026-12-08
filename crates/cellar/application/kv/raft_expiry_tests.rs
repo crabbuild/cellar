@@ -254,3 +254,80 @@ fn busy_namespace_and_provider_sweep_require_the_ordinary_proven_path() -> Resul
     assert!(native_work::due(database.framework(), AT)?.is_some());
     Ok(())
 }
+
+#[test]
+fn inline_reads_hide_unswept_rows_behind_a_cutoff_ahead_of_the_member_clock() -> Result<()> {
+    use super::super::read::{self, InlineQuery};
+    use super::super::{inspection, wire};
+    use crate::application::consensus::{
+        native_rpc, CellHistory, CellId, ClusterId, IncarnationId, NamespaceId,
+    };
+
+    let root = tempfile::tempdir()?;
+    let mut database = CommandDatabase::open(&root.path().join("kv.sqlite"), None, 16 << 20)?;
+    let history = CellHistory {
+        cluster: ClusterId::new([1; 16])?,
+        namespace: NamespaceId::new([2; 16])?,
+        cell: CellId::new("kv:inline-cutoff")?,
+        incarnation: IncarnationId::new([3; 16])?,
+    };
+    // Another voter committed this cutoff; this member's clock still lags it.
+    let cutoff = now() + 600_000;
+    database.transaction(inputs(), |tx| {
+        let cell = cell(tx)?;
+        for key in 0..=cellar_logic::sweep::BATCH_ROWS {
+            cell.exec(
+                "INSERT INTO __sys_kv(name,value,size,tag,expires_at) VALUES(?,x'01',1,'bytes',?)",
+                &[format!("expired-{key:03}").into(), cutoff.into()],
+            )?;
+        }
+        cell.exec(
+            "INSERT INTO __sys_kv(name,value,size,tag,metadata,expires_at,revision) VALUES('later',x'02',1,'bytes','{\"m\":1}',?,7)",
+            &[(cutoff + 600_000).into()],
+        )?;
+        assert_eq!(
+            cell.sweep(cutoff, cellar_logic::sweep::BATCH_ROWS as i64)?,
+            cellar_logic::sweep::BATCH_ROWS
+        );
+        let leftover = cell.exec("SELECT name FROM __sys_kv WHERE expires_at=?", &[cutoff.into()])?;
+        let leftover = text(&leftover[0], "name")?;
+        let at = now();
+        assert!(at < cutoff && observe(&cell.storage, at)? == cutoff);
+        let query = |args: Value, operation| -> Result<StructuredValue> {
+            let args = encode_rpc(&StructuredValue::from_json(args)?)?;
+            let reply = read::query(&cell.storage, &history, args, 1 << 20, operation)?;
+            decode_rpc_result(&native_rpc::decode_response(&reply)?)
+        };
+
+        let graph = query(
+            json!([{"keys":[leftover.as_str(), "later"], "withMetadata":true, "withExpiration":true}]),
+            InlineQuery::Get,
+        )?;
+        let rows = wire::array(&graph, &graph.root)?;
+        let found =
+            |row: &CloneValue| matches!(wire::field(&graph, row, "found"), CloneValue::Boolean(true));
+        assert_eq!(wire::string(wire::field(&graph, &rows[0], "key"))?, leftover);
+        assert!(!found(&rows[0]), "an unswept row behind the cutoff was returned");
+        assert!(found(&rows[1]));
+        let field = |name: &str| wire::field(&graph, &rows[1], name);
+        assert_eq!(
+            wire::string(field("revision"))?,
+            inspection::raft_revision(&history, 7)
+        );
+        assert_eq!(wire::optional_string(field("metadata"))?.as_deref(), Some("{\"m\":1}"));
+        assert_eq!(wire::optional_number(field("expiration"))?, Some(cutoff + 600_000));
+        assert_eq!(wire::bytes(&graph, field("value"))?, vec![2]);
+
+        let page = query(
+            json!([{"prefix":"", "limit":100, "after":""}]),
+            InlineQuery::List,
+        )?
+        .to_json()?;
+        assert_eq!(
+            page,
+            json!({"keys":[{"name":"later","metadata":"{\"m\":1}","expiration":cutoff + 600_000}],"complete":true})
+        );
+        assert_eq!(page, cell.list(String::new(), 100, String::new(), now())?);
+        Ok(())
+    })
+}
