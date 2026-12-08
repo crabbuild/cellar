@@ -53,14 +53,14 @@ reproducing its bounded native campaign locally.
 
 Workflows run for pull requests and for pushes to `main`. Pushing any other
 branch starts no run, so each pull request commit is tested once. To test a
-branch without a pull request, dispatch the workflow with `gh workflow run`.
-A new commit cancels its pull request's older run. Runs on `main` share one
-group per workflow: a started run always completes, and a newer merge
-supersedes a run still waiting for a runner. Each dispatched run has its own
-group, so back-to-back diagnostic dispatches are never cancelled. Aggregate
-gate jobs run on `!cancelled()`, not `always()`, so a cancelled run releases
-its group at once. The release workflow keeps its own `candidate` branch
-trigger.
+branch without a pull request, dispatch the workflow with `gh workflow run`. A
+new commit cancels its pull request's older run. Runs on `main` share one
+group per workflow: the run holding the group always completes, even while its
+jobs wait for runners, and a newer merge replaces a run still waiting behind
+it. Each dispatched run has its own group, so back-to-back diagnostic
+dispatches are never cancelled. Aggregate gate jobs run on `!cancelled()`, not
+`always()`, so a cancelled run releases its group at once. The release
+workflow keeps its own `candidate` branch trigger.
 
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh
