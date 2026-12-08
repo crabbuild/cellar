@@ -126,8 +126,14 @@ const PENDING_RESCAN_MS: u64 = 1_000;
 /// A local request wakes the scan at once; only another node's request that
 /// its writer could not finish waits up to this long.
 const PENDING_IDLE_RESCAN_MS: u64 = 30_000;
-/// The audit rescans every retirement record at this period.
+/// The audit rescans every retirement record at this period while any exist.
 const AUDIT_RESCAN_MS: u64 = 30_000;
+/// The longest wait between audits that keep finding no record at all. A
+/// record appears only through `begin`, which wakes this node's audit, and
+/// a node whose audit finds a record keeps the short period, so only another
+/// node's new record waits for this cap here, well inside the qualified
+/// 300-second audit bound.
+const AUDIT_IDLE_RESCAN_MS: u64 = 120_000;
 
 #[derive(Default)]
 struct Scan {
@@ -142,14 +148,15 @@ struct Scan {
 impl Scan {
     /// The wait before the next listing, once this one is exhausted.
     fn exhausted_wait(&mut self, audit: bool) -> u64 {
-        self.idle_ms = if audit {
-            AUDIT_RESCAN_MS
-        } else if self.found {
-            PENDING_RESCAN_MS
+        let (base, cap) = if audit {
+            (AUDIT_RESCAN_MS, AUDIT_IDLE_RESCAN_MS)
         } else {
-            self.idle_ms
-                .saturating_mul(2)
-                .clamp(PENDING_RESCAN_MS, PENDING_IDLE_RESCAN_MS)
+            (PENDING_RESCAN_MS, PENDING_IDLE_RESCAN_MS)
+        };
+        self.idle_ms = if self.found {
+            base
+        } else {
+            self.idle_ms.saturating_mul(2).clamp(base, cap)
         };
         self.idle_ms
     }
@@ -162,10 +169,10 @@ pub(crate) struct Store {
     prefix: String,
     local: PathBuf,
     scans: [tokio::sync::Mutex<Scan>; 2],
-    /// A local request published while the pending scan was busy: the next
+    /// A local request published while a scan was busy, per scan: the next
     /// discovery resets its backoff, so a racing exhaustion cannot park the
     /// request behind the idle wait.
-    wake_pending: std::sync::atomic::AtomicBool,
+    wake: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl Store {
@@ -182,7 +189,7 @@ impl Store {
             prefix,
             local: data.join("cell-retirement.sqlite"),
             scans: Default::default(),
-            wake_pending: Default::default(),
+            wake: Default::default(),
         }
     }
 
@@ -266,12 +273,15 @@ impl Store {
         self.immutable(&self.pending_key(scope), record).await?;
         // An active provider listing must not delay durable publication. Only
         // an idle scan needs waking; a busy one rescans on its next discovery.
-        if let Ok(mut scan) = self.scans[0].try_lock() {
-            scan.resume_at_ms = 0;
-            scan.idle_ms = 0;
-        } else {
-            self.wake_pending
-                .store(true, std::sync::atomic::Ordering::Release);
+        // The audit is woken too, so a fleet with a record keeps auditing at
+        // its short period from the first record on.
+        for (scan, wake) in self.scans.iter().zip(&self.wake) {
+            if let Ok(mut scan) = scan.try_lock() {
+                scan.resume_at_ms = 0;
+                scan.idle_ms = 0;
+            } else {
+                wake.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         self.immutable(&key(&self.prefix, scope), record).await
     }
@@ -288,11 +298,7 @@ impl Store {
         let directory = if audit { "records" } else { "pending" };
         let prefix = format!("{}cell-retirement/{directory}/", self.prefix);
         let mut scan = self.scans[usize::from(audit)].lock().await;
-        if !audit
-            && self
-                .wake_pending
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        if self.wake[usize::from(audit)].swap(false, std::sync::atomic::Ordering::AcqRel) {
             scan.resume_at_ms = 0;
             scan.idle_ms = 0;
         }
@@ -313,9 +319,8 @@ impl Store {
                 Ok(Some(entry)) => entry,
                 Ok(None) => {
                     scan.stream = None;
-                    // Idle fleets avoid continuous full audits and back off
-                    // empty pending scans. Fresh local publication wakes
-                    // pending discovery immediately.
+                    // Idle fleets back off empty pending scans and audits.
+                    // Fresh local publication wakes both immediately.
                     let wait = scan.exhausted_wait(audit);
                     scan.resume_at_ms = now_ms.saturating_add(wait);
                     break;

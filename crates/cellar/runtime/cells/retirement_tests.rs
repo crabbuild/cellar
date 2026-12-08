@@ -167,3 +167,32 @@ async fn empty_pending_scans_back_off_and_a_local_request_wakes_them() -> Result
     assert!(!store.discover(false, 8, now + 2).await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn empty_audits_back_off_until_a_record_exists() -> Result<()> {
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let store = Store::new(
+        Some((objects.clone(), String::new())),
+        std::path::Path::new("unused"),
+    );
+    let mut now = 0;
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        assert!(store.discover(true, 8, now).await?.is_empty());
+        let resume = store.scans[1].lock().await.resume_at_ms;
+        waits.push(resume - now);
+        now = resume;
+    }
+    assert_eq!(waits, [30_000, 60_000, 120_000, 120_000]);
+    // A local record wakes the audit, which then keeps the short period.
+    store
+        .begin(&Record::new(Evidence::Parent {
+            scope: "Parent:audited".into(),
+            incarnation: "a".repeat(32),
+        })?)
+        .await?;
+    assert_eq!(store.discover(true, 8, now + 1).await?.len(), 1);
+    assert!(store.discover(true, 8, now + 1).await?.is_empty());
+    assert_eq!(store.scans[1].lock().await.resume_at_ms, now + 1 + 30_000);
+    Ok(())
+}
