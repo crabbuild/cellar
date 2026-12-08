@@ -6,6 +6,7 @@
 
 use anyhow::{ensure, Result};
 use cellar::bucket::Bucket;
+use cellar::embedding::SignedPeerTransport;
 use cellar::sdk::*;
 use fleetcare::{config::*, deployment};
 use serde_json::{json, Value};

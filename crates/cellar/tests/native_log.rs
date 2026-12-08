@@ -22,6 +22,7 @@ mod log_shutdown_publication;
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::bucket::Bucket;
+use cellar::embedding::{DurabilityOwner, FollowerStore, NodeLogManager, OwnLog, Replication};
 use cellar::ltx_repl::Shipper;
 use cellar::node_log::{
     decode_append, encode_tail_resp, serve_log_stream, serve_tail_stream, SealReq, TailReq,
@@ -29,9 +30,8 @@ use cellar::node_log::{
 use cellar::ownership_store::BucketOwnership;
 use cellar::replication::ActivationOptions;
 use cellar::sdk::{
-    DurabilityOwner, ExecutionDomain, FollowerStore, HedgeMode, LogOptions, LogStreamIo,
-    LogTransport, LogWindowOptions, NodeLogManager, OwnLog, ReplicaStorage, ReplicaStorageOptions,
-    Replication, ReplicationOptions,
+    ExecutionDomain, HedgeMode, LogOptions, LogStreamIo, LogTransport, LogWindowOptions,
+    ReplicaStorage, ReplicaStorageOptions, ReplicationOptions,
 };
 use cellar_logic::{CasGuard, LeaseCasOutcome, NodeLeaseRecord};
 use futures_util::TryStreamExt;

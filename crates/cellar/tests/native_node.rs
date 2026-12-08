@@ -31,6 +31,7 @@ mod node_preserve;
 mod node_retirement;
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
+use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::HttpResponse;
 use cellar::sdk::*;
 use std::{

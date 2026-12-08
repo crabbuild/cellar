@@ -227,7 +227,7 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
             bucket,
             replica_storage,
             replication: ReplicationOptions::default(),
-            log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
+            log_transport: Arc::new(cellar::embedding::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
             log: LogOptions::default(),

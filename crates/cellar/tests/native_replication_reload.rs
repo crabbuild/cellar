@@ -1,9 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+use cellar::embedding::Replication;
 use cellar::replication::ActivationOptions;
-use cellar::sdk::{
-    ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, Replication, ReplicationOptions,
-};
+use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
 use futures_util::{stream::BoxStream, FutureExt as _, TryStreamExt as _};
 use object_store::ObjectStore;
 use object_store::{

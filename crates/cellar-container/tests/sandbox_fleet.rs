@@ -4,6 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::embedding::SignedPeerTransport;
 use cellar::sdk::{containers::*, *};
 use cellar_container::ChildExecutor;
 use futures_util::{stream, StreamExt, TryStreamExt};

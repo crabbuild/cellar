@@ -5,6 +5,7 @@
 use anyhow::{ensure, Result};
 use cellar::bucket::Bucket;
 use cellar::dead_node_gc::{live_nodes, DeadNodeGc};
+use cellar::embedding::SignedPeerTransport;
 use cellar::node_log::{
     decode_tail_resp, encode_entry, encode_tail_resp, read_frame, write_frame, AppendResp, Entry,
     FollowerState, FollowerStore, SealResp, TailRange, TailReq, TailResp, TailWireReq,
@@ -13,7 +14,7 @@ use cellar::ownership_store::BucketOwnership;
 use cellar::peer_auth::{
     PeerAuth, PROTOCOL_VERSION, PROTOCOL_VERSION_TEXT, RESPONSE_VERSION_HEADER,
 };
-use cellar::sdk::{ExecutionDomain, LogTransport, SignedPeerTransport};
+use cellar::sdk::{ExecutionDomain, LogTransport};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},

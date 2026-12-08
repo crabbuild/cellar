@@ -30,7 +30,8 @@
 //! [`NodeOutcome::Fenced`] retains the core's [`FenceReason`]: an expired,
 //! missing or unrecognized lease. Losing the reporting channel returns
 //! [`NodeOutcome::CoreFailed`] without inventing an authority loss. Lower-level
-//! [`Actor`] constructors report actual fences through [`FenceReport`].
+//! [`Actor`](crate::embedding::Actor) constructors report actual fences through
+//! [`FenceReport`].
 //!
 //! ```no_run
 //! use cellar::sdk::{CompiledApplications, DeploymentGraph, Node, NodeConfig,
@@ -49,7 +50,8 @@
 //! [`Node::adopt`] installs compiled generations explicitly; a failed factory
 //! leaves the current generation serving. [`Host`] is the process-owning CLI
 //! runner. Lower-level hosts can configure an [`ExecutionDomain`] before building
-//! generations and constructing [`Actor`] on their own core executor.
+//! generations and constructing [`Actor`](crate::embedding::Actor) on their own
+//! core executor.
 //! [`ActorPolicy::max_cached_routes`] bounds idle, unowned routing history;
 //! zero disables caching. Ownership and unfinished work retain their records
 //! through their normal lifecycle, independently of this cache limit.
@@ -123,51 +125,10 @@
 //! }
 //! ```
 //!
-//! Replication uses the application's storage client and explicit policy.
-//! Start it inside the domain that will own its tasks and cell databases.
-//!
-//! ```no_run
-//! use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions,
-//!     Replication, ReplicationOptions};
-//! use object_store::ObjectStore;
-//! use std::{path::Path, sync::Arc, time::Duration};
-//!
-//! async fn replication(domain: &ExecutionDomain, watch: &Path,
-//!     client: Arc<dyn ObjectStore>) -> anyhow::Result<Replication>
-//! {
-//!     let storage = ReplicaStorage::new(client, ReplicaStorageOptions {
-//!         prefix: "fleets/accounts".into(), ..Default::default()
-//!     })?;
-//!     domain.run(async {
-//!         Replication::start(watch, storage, ReplicationOptions {
-//!             durability_timeout: Duration::from_secs(15),
-//!             sync_concurrency: 32, restore_concurrency: 16,
-//!             ..Default::default()
-//!         })
-//!     }).await?
-//! }
-//! ```
-//!
-//! [`ReplicaStorage::with_range_readers`] lets the application supply blocking
-//! page-fault readers and their transport. The generic storage path uses the
-//! supplied client on a helper executor; [`ReplicaStorage::s3`] explicitly
-//! selects the signed S3 fault reader and the supplied client's provider.
-//! [`crate::bucket::Bucket::from_clients`] accepts ordinary, CAS and paginated
-//! clients. Configure the CAS client without retries so ambiguous writes remain
-//! visible to the ownership protocol.
-//!
-//! Fleet logs take an immutable [`LogOptions`] and an authenticated
-//! [`LogTransport`]. [`SignedPeerTransport::from_clients`] retains the host's
-//! ordinary and ordered-stream HTTP pools. Custom implementations must verify
-//! peer identity and protocol at both ends. Every replacement ensemble retains
-//! the same host policy; [`NodeLogManager::from_environment`] is the CLI adapter.
-//! Construct the manager in the replication's domain and call
-//! [`NodeLogManager::recover_self`] before installing the node's lease. Retain
-//! one [`DurabilityOwner`] to own the coupled log and replication tasks.
-//! Its local shutdown joins those tasks after runtime admission has stopped;
-//! a complete application shutdown must first drain accepted writes and preserve
-//! ownership and recovery invariants. Closing an execution domain forcibly
-//! cancels its work and provides no durability drain proof.
+//! Library hosts that assemble the Fleet backend start replication, node logs
+//! and the embedded [`Actor`](crate::embedding::Actor) from [`crate::embedding`].
+//! The replica storage, log and host filesystem options they take are exported
+//! here, because node configuration names them.
 //!
 //! ```no_run
 //! use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, http::Response};
@@ -184,7 +145,7 @@
 //!     }
 //! }
 //! ```
-pub use crate::actor::{Actor, ActorIdentity, ActorOptions, ActorServices};
+pub use crate::actor::{ActorIdentity, ActorOptions};
 pub use crate::application::cell_bindings::{
     CallError as CellBindingCallError, EnrollmentCallError as CellBindingEnrollmentError,
     EnrollmentReconciliationError as CellBindingEnrollmentReconciliationError,
@@ -224,15 +185,11 @@ pub use crate::loader_policy::LoaderPolicy;
 pub use crate::log_options::{
     EvictionPolicy as LogEvictionPolicy, HedgeMode, LogOptions, LogWindowOptions,
 };
-pub use crate::ltx_replication::Replication;
 pub use crate::native_deploy::{ApplicationConfig, AssetProject, ContainerProject, Project};
 pub use crate::node_lifecycle::{
     FenceReason, FenceReport, NodeOutcome, ShutdownMode, ShutdownPolicy, ShutdownReport,
 };
-pub use crate::node_log::{
-    DurabilityOwner, FollowerStore, LogStreamIo, LogTransport, NodeLogManager, OwnLog,
-    SignedPeerTransport,
-};
+pub use crate::node_log::{LogStreamIo, LogTransport};
 pub use crate::peer_auth::PeerAuth;
 pub use crate::peer_probe::PeerProbeSigner;
 pub use crate::replica_storage::{
@@ -244,7 +201,7 @@ pub use cellar_logic::event_stream::Limits as EventLimits;
 pub use cellar_logic::queue::Limits as QueueLimits;
 pub use cellar_ltx::TimestampMetadataKey as ReplicaTimestampMetadataKey;
 pub use cellar_ltx::{
-    DirectFileSystem, FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostMetadata,
+    FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostMetadata,
 };
 pub use cellar_native as primitives;
 pub use cellar_native::{clone, compression, crypto, encoding, json, web};

@@ -26,6 +26,7 @@ pub use tokio_select::__asyncrt_select_support;
 pub mod actor;
 #[path = "application/mod.rs"]
 pub mod application;
+pub mod embedding;
 pub mod raft_hosting;
 #[doc(hidden)]
 pub mod raft_verification;

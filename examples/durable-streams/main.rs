@@ -9,6 +9,7 @@ mod owner_fault;
 mod replica_fault;
 
 use anyhow::{ensure, Result};
+use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::sdk::*;

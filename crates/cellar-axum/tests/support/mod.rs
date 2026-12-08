@@ -6,6 +6,7 @@ mod fixture;
 
 use anyhow::{ensure, Result};
 use axum::{routing::get, Router};
+use cellar::embedding::SignedPeerTransport;
 use cellar::sdk::*;
 use cellar_axum::{ApplicationDefinition, CellarService};
 use std::{path::Path, sync::Arc, time::Duration};

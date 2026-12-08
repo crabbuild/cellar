@@ -17,6 +17,7 @@
 mod fixture;
 use anyhow::Result;
 use cellar::bucket::Bucket;
+use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::HttpResponse;
 use cellar::sdk::*;
 use futures_util::{stream::BoxStream, TryStreamExt as _};

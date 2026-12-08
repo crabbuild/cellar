@@ -2,6 +2,7 @@
 
 //! Real authenticated fleet inputs for the all-language RPC qualification.
 use anyhow::{ensure, Context as _, Result};
+use cellar::embedding::SignedPeerTransport;
 use cellar::{bucket::Bucket, sdk::*};
 use std::{path::Path, sync::Arc, time::Duration};
 
