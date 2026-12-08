@@ -17,6 +17,13 @@ on:
 permissions:
   contents: read
 
+# A new commit cancels its pull request's older run. Main pushes share the
+# ref's group: a started run always completes and a newer merge supersedes
+# one still pending. Each dispatch has its own group and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   disaster:
     name: Managed transition disaster target

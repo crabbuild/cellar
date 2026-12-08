@@ -336,6 +336,48 @@ const BUNDLE_TRANSFER_CONCURRENCY: usize = 8;
 const BUNDLE_ROW_INDEX_CAPACITY: usize = 512;
 const BUNDLE_GC_EXAMINED_PER_TICK: usize = 512;
 
+/// How long bundle GC trusts a listing that found this session's bundle
+/// prefix empty while no bundle has been flushed since. Only this session
+/// writes that prefix and every flush advances `bundle_seq` before its PUT,
+/// so the trust is exact; the bound only catches a PUT whose response was
+/// lost yet landed later, which is an uncredited duplicate.
+const BUNDLE_GC_IDLE_RELIST_MS: u64 = 10 * 60 * 1000;
+
+/// The longest wait between historical-generation GC cycles that found no
+/// bundle or recovery checkpoint of another generation. New ones appear only
+/// when a peer's recovery of an older generation finishes late, and they are
+/// covered garbage, so the wait delays reclaiming space, never data.
+const OTHER_GENERATION_GC_IDLE_MS: u64 = 10 * 60 * 1000;
+
+/// A paged sweep that waits longer after cycles that found nothing to do.
+#[derive(Default)]
+struct IdleSweep {
+    /// Whether the current cycle has seen an object it may act on.
+    found: bool,
+    /// The wait applied after the last cycle that found nothing.
+    idle_ms: u64,
+    /// The monotonic time before which no new cycle starts.
+    resume_at_ms: u64,
+}
+
+impl IdleSweep {
+    fn due(&self, now_ms: u64) -> bool {
+        now_ms >= self.resume_at_ms
+    }
+
+    /// Close a cycle: one that found work keeps the caller's tick, and each
+    /// further empty cycle doubles the wait from `base_ms` up to `cap_ms`.
+    fn cycle_ended(&mut self, now_ms: u64, base_ms: u64, cap_ms: u64) {
+        if std::mem::take(&mut self.found) {
+            self.idle_ms = 0;
+            self.resume_at_ms = 0;
+        } else {
+            self.idle_ms = self.idle_ms.saturating_mul(2).clamp(base_ms, cap_ms);
+            self.resume_at_ms = now_ms.saturating_add(self.idle_ms);
+        }
+    }
+}
+
 struct IndexedBundle {
     epochs: BTreeSet<(String, u64)>,
     rows: Option<Vec<cellar_ltx::bundle::BundleRow>>,
@@ -4166,6 +4208,13 @@ pub struct NodeLogManager {
     bundle_gc_cursor: tokio::sync::Mutex<Option<String>>,
     /// Historical sessions share a bounded, independently covered sweep.
     other_generation_gc_cursor: tokio::sync::Mutex<Option<String>>,
+    /// The `bundle_seq` and monotonic time of the last bundle GC listing
+    /// that found this session's bundle prefix empty with no flush running.
+    bundle_gc_clean: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The historical-generation sweep's idle wait: whether the current
+    /// cycle saw a candidate, the wait applied after the last empty cycle,
+    /// and when the next cycle may start.
+    other_generation_gc_idle: std::sync::Mutex<IdleSweep>,
     /// Sessions whose bundle subtree one sweep pass confirmed empty:
     /// a permanent tombstone (dead-lease GC never deletes a folded
     /// record) must not cost a bundle LIST on every sweep tick forever
@@ -4209,6 +4258,10 @@ pub struct NodeLogManager {
     /// live lease, and an idle node with fewer than two eligible peers would
     /// otherwise pay that every second for as long as it runs.
     peer_shortfall: std::sync::atomic::AtomicBool,
+    /// When a pass last found that shortfall. The posture watch counts the
+    /// maintenance tick's pass as its own, so the two do not list `nodes/`
+    /// twice for the same answer.
+    peer_shortfall_at_ms: std::sync::atomic::AtomicU64,
     /// The shutdown latch: once set, the bundle sink refuses new flushes
     /// so the graceful seal's uncovered-scan cannot go stale between the
     /// LIST and the seal CAS.
@@ -4756,6 +4809,8 @@ impl NodeLogManager {
             bundle_scan_budget: bundle_budget::Budget::default(),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
             other_generation_gc_cursor: tokio::sync::Mutex::new(None),
+            bundle_gc_clean: std::sync::Mutex::new(None),
+            other_generation_gc_idle: std::sync::Mutex::new(IdleSweep::default()),
             bundle_cache: tokio::sync::Mutex::new(None),
             health: Arc::new(Mutex::new(
                 cellar_logic::log_evict::FollowerHealth::default(),
@@ -4765,6 +4820,7 @@ impl NodeLogManager {
             suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peer_shortfall: std::sync::atomic::AtomicBool::new(false),
+            peer_shortfall_at_ms: std::sync::atomic::AtomicU64::new(0),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, cellar_internal_tests))]
@@ -6029,6 +6085,11 @@ impl NodeLogManager {
     /// the message is an invitation: a second node acknowledges from a
     /// follower's disk instead of a storage round trip. Live peers that are
     /// all ineligible is a fault the operator can act on.
+    fn note_peer_shortfall(&self) {
+        self.peer_shortfall_at_ms.store(mono_ms(), Ordering::SeqCst);
+        self.peer_shortfall.store(true, Ordering::SeqCst);
+    }
+
     fn report_fleet_shortfall(&self, live_peers: usize, now_ms: u64) {
         const REPORT_INTERVAL_MS: u64 = 300_000;
         let last = match self.shortfall_logged_ms.load(Ordering::SeqCst) {
@@ -6153,7 +6214,7 @@ impl NodeLogManager {
             if let Some(current) = inner {
                 // Same strength available: nothing to improve.
                 if current.is_active() && members.len() <= current.members.len() {
-                    self.peer_shortfall.store(true, Ordering::SeqCst);
+                    self.note_peer_shortfall();
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
@@ -6173,7 +6234,7 @@ impl NodeLogManager {
             }
         }
         if members.is_empty() {
-            self.peer_shortfall.store(true, Ordering::SeqCst);
+            self.note_peer_shortfall();
             self.report_fleet_shortfall(live_peers, mono);
             return Ok(());
         }
@@ -6895,6 +6956,9 @@ impl NodeLogManager {
     /// checkpoint or generation mismatch is never deletion authority.
     /// Runs in both Bucket and Fleet postures, outside startup admission.
     pub async fn gc_other_generations(&self) -> anyhow::Result<()> {
+        if !self.other_generation_gc_idle.lock().unwrap().due(mono_ms()) {
+            return Ok(());
+        }
         crate::asyncrt::timeout(std::time::Duration::from_secs(2), async {
             let mut cursor = self.other_generation_gc_cursor.lock().await;
             let prefix = format!("log/{}/{}/", self.node, self.lineage);
@@ -6927,6 +6991,7 @@ impl NodeLogManager {
                 if !bundle && !tail.starts_with("recovered/") {
                     continue;
                 }
+                self.other_generation_gc_idle.lock().unwrap().found = true;
                 let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
                     continue;
                 };
@@ -6970,6 +7035,11 @@ impl NodeLogManager {
             }
             if !page.truncated {
                 *cursor = None;
+                self.other_generation_gc_idle.lock().unwrap().cycle_ended(
+                    mono_ms(),
+                    LOG_MAINTENANCE_TICK_MS,
+                    OTHER_GENERATION_GC_IDLE_MS,
+                );
             }
             if !deletable.is_empty() {
                 let gone = self.bucket.delete_many(&deletable).await;
@@ -6992,6 +7062,25 @@ impl NodeLogManager {
         const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
         let mut cursor = self.bundle_gc_cursor.lock().await;
         let started = mono_ms();
+        // Every flush sets `flush_in_flight` and then advances `bundle_seq`
+        // before its PUT, and only this session writes its bundle prefix. A
+        // listing that found the prefix empty with no flush running therefore
+        // stays exact until either changes. An idle node skips the LIST.
+        let seq = self.bundle_seq.load(Ordering::SeqCst);
+        let quiet = !self.flush_in_flight.load(Ordering::SeqCst);
+        if quiet
+            && cursor.is_none()
+            && self
+                .bundle_gc_clean
+                .lock()
+                .unwrap()
+                .is_some_and(|(clean, listed_at)| {
+                    clean == seq && started.saturating_sub(listed_at) < BUNDLE_GC_IDLE_RELIST_MS
+                })
+        {
+            return Ok(());
+        }
+        let from_start = cursor.is_none();
         let prefix = format!("log/{}/bundle/", self.session);
         let page = self
             .bucket
@@ -7002,6 +7091,12 @@ impl NodeLogManager {
                 None,
             )
             .await?;
+        let empty = from_start && page.objects.is_empty() && !page.truncated;
+        *self.bundle_gc_clean.lock().unwrap() = (empty
+            && quiet
+            && !self.flush_in_flight.load(Ordering::SeqCst)
+            && self.bundle_seq.load(Ordering::SeqCst) == seq)
+            .then_some((seq, started));
         let mut covered: HashMap<(String, u64), u64> = HashMap::new();
         let mut deletable: Vec<(String, usize)> = Vec::new();
         let mut exhausted = true;
@@ -7330,12 +7425,20 @@ fn spawn_maintenance(
                 repair_since = Some(mono_ms());
                 repair_interval = REPAIR_RETRY;
                 last_repair_try = 0;
+                watcher.peer_shortfall.store(false, Ordering::SeqCst);
             }
             // The first repair after a degrade is immediate — that is the
             // 0.7s swap — but successive failed repairs back off to the
             // swap rate cap: a full peer partition once opened seventeen
             // doomed epochs in twenty seconds at the flat retry rate.
-            if mono_ms().saturating_sub(last_repair_try) >= repair_interval.as_millis() as u64 {
+            // While no peer can be recruited, a maintenance-tick pass that
+            // reached the same answer counts as this watch's last try.
+            let last_try = if watcher.peer_shortfall.load(Ordering::SeqCst) {
+                last_repair_try.max(watcher.peer_shortfall_at_ms.load(Ordering::SeqCst))
+            } else {
+                last_repair_try
+            };
+            if mono_ms().saturating_sub(last_try) >= repair_interval.as_millis() as u64 {
                 last_repair_try = mono_ms();
                 let epoch_before = crate::ltx_repl::Shipper::epoch(&*watcher);
                 if let Err(error) = watcher.maintain().await {
