@@ -370,14 +370,17 @@ async fn routed_queries(rooted: bool, modes: std::ops::Range<usize>) -> Result<(
                     "mode={mode} error={error:?}"
                 );
             } else {
-                assert!(matches!(
-                    error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
-                        | CellDispatchError::Transport(
-                            TransportError::Timeout
-                                | TransportError::Query(CommandFailure::VersionUnavailable)
-                        )
-                ));
+                assert!(
+                    matches!(
+                        error.as_ref(),
+                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                            | CellDispatchError::Transport(
+                                TransportError::Timeout
+                                    | TransportError::Query(CommandFailure::VersionUnavailable)
+                            )
+                    ),
+                    "mode={mode} error={error:?}"
+                );
             }
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
