@@ -127,17 +127,19 @@ pub(super) fn callback_admissible(
     }
 }
 
-fn native_callback_only(class: &RaftClass, effects: EffectSummary) -> bool {
+fn native_callback_only(class: &RaftClass, effects: EffectSummary, now: u64) -> bool {
     // KV service operations and admitted KV bindings can journal payload
     // dependencies. Their retirement is not represented in EffectSummary, so
     // those cells must retain discovery even after their callback's SQL joins.
+    // Without a pending call, the call hint is an owned invocation's deadline:
+    // the scan's only work for it is that expiry, once due.
     class.name() != crate::deploy::KV_CLASS
         && class
             .cell_binding_classes()
             .is_none_or(|classes| !classes.contains(crate::deploy::KV_CLASS))
         && class.alarm_limits().is_none()
         && effects.next_alarm_unix_millis.is_some()
-        && effects.next_call_unix_millis.is_none()
+        && effects.next_call_unix_millis.is_none_or(|due| due > now)
         && effects.next_outbox_unix_millis.is_none()
         && effects.pending_calls == 0
         && effects.pending_outbox == 0
@@ -161,9 +163,10 @@ pub(super) async fn run(
     recovery_preference: &mut RecoveryScanPreference,
 ) -> Result<bool, Error> {
     open(shared)?;
+    let now = wall()?;
     let Some(execution) = shared
         .runtime
-        .next_effect(group, wall()?, after.clone())
+        .next_effect(group, now, after.clone())
         .await
         .map_err(Error::Runtime)?
     else {
@@ -190,7 +193,7 @@ pub(super) async fn run(
     // Independent alarm capabilities, possible KV payload retirement and any
     // binding/outbox/inbox work keep the ordinary scan; its exact callback
     // check and atomic slot admission remain below as well.
-    if native_callback_only(&registration.class, execution.cell().effects)
+    if native_callback_only(&registration.class, execution.cell().effects, now)
         && !callback_admissible(&shared.callback_cells, &cell, cursor)?
     {
         return Ok(false);
