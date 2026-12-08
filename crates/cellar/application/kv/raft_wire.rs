@@ -208,12 +208,10 @@ pub(super) async fn call_at(
     };
     let request = native_rpc::encode_request(Some(&name), &args, MAX_BYTES)?;
     // Chosen before any publication: a stateful source reads an inline-sized
-    // Structured get or list on the source-proven route. JSON callers keep
-    // their command's response shaping.
+    // get or list on the source-proven route.
     let source_read = context.raft_storage.is_some()
         && request.len() <= limit
-        && matches!(method, "__kvGet" | "__kvList")
-        && matches!(&args, RpcData::Structured(_));
+        && matches!(method, "__kvGet" | "__kvList");
     let (method, args) = if request.len() > limit {
         drop(args);
         let reference = publish_bytes(context, identity, request.into(), deadline).await?;

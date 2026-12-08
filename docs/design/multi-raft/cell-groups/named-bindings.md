@@ -385,11 +385,10 @@ sweep records its cutoff in the same transaction, and the recorded cutoff only
 increases.
 
 `call_at` chooses the route before any publication. The call needs a stateful
-source, a `__kvGet` or `__kvList` method, Structured arguments and an encoded
-request within the route's inline input limit. JSON callers keep their command's
-response shaping, and larger requests keep the published external input. The
-read also needs a target locator: the co-located fence hint, the applied route
-metadata or this invocation's last verified target. A locator grants no
+source, a `__kvGet` or `__kvList` method and an encoded request within the
+route's inline input limit. Larger requests keep the published external input.
+The read also needs a target locator: the co-located fence hint, the applied
+route metadata or this invocation's last verified target. A locator grants no
 authority. Without one, discovery and enrollment stay on the command, which also
 warms the applied metadata for the next read.
 

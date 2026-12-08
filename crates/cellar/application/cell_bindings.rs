@@ -643,10 +643,10 @@ pub(crate) fn rpc(
     rpc_admitted(context, scope, name, method, args, call_scope, None)
 }
 
-/// A stateful source's inline-sized Structured KV get or list. Its target
-/// callback is pure, so a known target history is read on the source-proven
-/// route without a journaled child. No route or locator, or the callback's
-/// fallback marker, keeps the original command; errors keep their cause.
+/// A stateful source's inline-sized KV get or list. Its target callback is
+/// pure, so a known target history is read on the source-proven route without
+/// a journaled child. No route or locator, or the callback's fallback marker,
+/// keeps the original command; errors keep their cause.
 pub(crate) fn kv_read(
     context: &Context,
     scope: String,
