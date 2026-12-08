@@ -27664,8 +27664,7 @@ the imported scaffold image afterwards.
 Source: main `f73830937`, which includes #327 and #328. Each run used
 `cargo nextest run` for one test on the shared 12-CPU Mac, held the lab lock
 and started no VM. Load is the 1-minute average. A run that overlapped another
-checkout's build is marked as overlapped: it neither qualifies nor fails a
-gate.
+checkout's build is marked as overlapped.
 
 ### Fixture fixes in #327 and #328
 
@@ -27717,9 +27716,9 @@ and a loaded public read without a response, have not recurred. Three runs of
 
 | Run | Load | Result |
 | --- | --- | --- |
-| 1 | 9.1 | Overlapped another checkout's release build. The materialized half failed in a new way, described below. The extent half passed. |
-| 2 | 7.4 | Overlapped the same build. Passed in 127.7 s. |
-| 3 | 7.2 | Stopped at 90.6 s when two more builds started. No verdict. |
+| 1 | 9.1 | Failed, overlapping another checkout's release build. The materialized half failed in a new way, described below; the extent half passed. |
+| 2 | 7.4 | Passed in 127.7 s, overlapping the same build. |
+| 3 | 7.2 | Stopped by me at 90.6 s when two more builds started. No verdict. |
 
 In run 1, the test moved SQL-group leadership and then sent node 0's first
 operator call. The call spent 2,404 ms enrolling the operator database and
