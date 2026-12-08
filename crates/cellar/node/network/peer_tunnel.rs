@@ -1136,7 +1136,10 @@ pub(crate) async fn rpc(
             Ok(inner.body(body)?)
         },
         crate::engine_api::RequestBody::Bytes(payload),
-        control.deadline_ms,
+        // Event authority never travels with a typed-RPC budget: `serve_rpc`
+        // refuses the pair. The dispatcher still bounds the exchange by the
+        // event budget and the caller's deadline, and aborts the owner at either.
+        control.deadline_ms.filter(|_| control.authority.is_none()),
     )
     .await
 }
