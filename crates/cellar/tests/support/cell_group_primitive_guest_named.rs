@@ -211,7 +211,7 @@ pub async fn run() -> Result<()> {
             read_reply(get(2, path).send().await?, StatusCode::OK, &read_zero).await?;
         }
     }
-    let groups = observe_rf3(&client, &slots, token, config).await?;
+    let groups = observe_rf3(&client, &slots, token, config, &["sql"]).await?;
     eprintln!(
         "guest named child groups {} and {}",
         groups[0].history, groups[1].history

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 pub fn register(source: Source) -> Result<Source> {
-    let mut source = source.events([EventKind::Fetch]);
+    let mut source = source.events([EventKind::Fetch, EventKind::Queue]);
     for class in [CLASS, PEER_CLASS] {
         let events: &[EventKind] = if class == CLASS {
             &[EventKind::Fetch, EventKind::Alarm]

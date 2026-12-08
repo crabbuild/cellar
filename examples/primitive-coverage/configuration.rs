@@ -377,6 +377,9 @@ pub enum Namespace {
     Sql,
     Kv,
     Queue,
+    /// The Queue group when a packaged guest consumes it. The broker class is
+    /// the guest deployment's own, so its schema differs from the native one.
+    GuestQueue,
     DeadLetter,
 }
 
@@ -386,7 +389,7 @@ impl Namespace {
             Self::Probe => [2; 16],
             Self::Sql => [3; 16],
             Self::Kv => [14; 16],
-            Self::Queue => [21; 16],
+            Self::Queue | Self::GuestQueue => [21; 16],
             Self::DeadLetter => [26; 16],
         })?)
     }
@@ -396,7 +399,7 @@ impl Namespace {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
             Self::Kv => cellar::deploy::KV_CLASS,
-            Self::Queue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+            Self::Queue | Self::GuestQueue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
         }
     }
 
@@ -412,7 +415,7 @@ impl Namespace {
             Self::Probe => "probe",
             Self::Sql => "sql",
             Self::Kv => "kv",
-            Self::Queue => "queue",
+            Self::Queue | Self::GuestQueue => "queue",
             Self::DeadLetter => "dlq",
         }
     }
@@ -423,7 +426,7 @@ impl Namespace {
             Self::Probe => ([5; 16], [4; 16]),
             Self::Sql => ([6; 16], [7; 16]),
             Self::Kv => ([15; 16], [16; 16]),
-            Self::Queue => ([22; 16], [23; 16]),
+            Self::Queue | Self::GuestQueue => ([22; 16], [23; 16]),
             Self::DeadLetter => ([27; 16], [28; 16]),
         };
         Ok(GroupHistory {
@@ -443,7 +446,7 @@ impl Namespace {
                 Self::Probe => [12; 16],
                 Self::Sql => [13; 16],
                 Self::Kv => [17; 16],
-                Self::Queue => [24; 16],
+                Self::Queue | Self::GuestQueue => [24; 16],
                 Self::DeadLetter => [29; 16],
             })?,
             voters: (0..INITIAL_VOTERS)

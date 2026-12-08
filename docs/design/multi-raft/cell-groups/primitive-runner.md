@@ -451,7 +451,7 @@ when run; the [case driver map](#case-driver-map) lists them.
 ## Case driver map
 
 This map records each formal case's entry point, planned cells, delivered
-drivers and blockers at main `f4da0ed7d`. The
+drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver. The
 counts come from `primitive_runner.py plan` over the partial
 inventory. A cell is driver-backed when the runner can deploy a driver for
 its execution. It still needs a passing source-pinned Docker and RustFS run.
@@ -470,7 +470,7 @@ them, and refuses entries without a driver. The gaps come from the
 | 1 `capability_inventory_and_deployment_bounds` | 0 | 0 | None. Ignored. | No required cells ([specification](#cells-for-cases-without-cells)). Deployment-bounds driver. |
 | 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
 | 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
-| 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 48 | Native Queue retry with owner-loss lease recovery | JavaScript and Python Queue drivers. Lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. |
+| 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry). | Docker evidence for the 32 guest Queue cells. Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
 | 5 `event_stream_outbox_inbox_replay` | 96 (32) | 0 | None. Ignored. | EventStream and outbox/inbox drivers. Cold EventStream activation misses its 3-second deadline. |
 | 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
 | 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
@@ -501,10 +501,10 @@ them, and refuses entries without a driver. The gaps come from the
 | 32 `fleet_bucket_regression_and_no_fallback` | 40 (40) | 0 | None. Ignored. | Fleet and bucket slot plans. |
 
 Each case name omits its `primitives_` prefix. Of the 6,560 planned cells,
-496 are driver-backed. The next drivers reuse the delivered ones. The guest
-KV and Queue retry drivers complete cases 26 and 4. The native storage retry
-driver completes case 2. Leader phases for the remaining stateful entries
-extend case 14.
+528 are driver-backed. The next drivers reuse the delivered ones. The guest
+KV retry driver completes case 26 once the KV receipt witness lands. The
+native storage retry driver completes case 2. Leader phases for the
+remaining stateful entries extend case 14.
 
 Without a plan, cases 14, 26, 30 and 31 pass at `f4da0ed7d`. #329 moved
 the six `KvExpiry*` witness symbols from `kv-binding` to `unclassified`, so

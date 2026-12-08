@@ -692,7 +692,10 @@ class PlanningTests(unittest.TestCase):
     def test_guest_named_retry_selects_the_inventory_case_with_a_qualification_image(self):
         self.assert_guest_binding_retry_driver("named", "named-cell-bindings", runner.guest_named_retry)
 
-    def assert_guest_binding_retry_driver(self, binding, entry_suffix, select):
+    def test_guest_queue_retry_selects_the_inventory_case_without_a_qualification_image(self):
+        self.assert_guest_binding_retry_driver("queue", "queue", runner.guest_queue_retry, sql_child_reply=False)
+
+    def assert_guest_binding_retry_driver(self, binding, entry_suffix, select, *, sql_child_reply=True):
         plan_key = f"guest_{binding}_retry"
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
@@ -703,7 +706,9 @@ class PlanningTests(unittest.TestCase):
                 with self.subTest(runtime=runtime, plan=plan["name"]):
                     compiled = select(plan, runtime)
                     self.assertEqual(compiled, {**plan, plan_key: runtime})
-                    self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
+                    deployment = runner.voter_deployment(compiled)
+                    self.assertTrue(deployment[f"guest_{binding}_binding"])
+                    self.assertEqual(deployment["target"], "queue" if binding == "queue" else "sql")
                     self.assertNotIn("diagnostic", compiled)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -728,7 +733,7 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 0)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
-                                                  guest_storage_retry=True, sql_child_reply=True)
+                                                  guest_storage_retry=True, sql_child_reply=sql_child_reply)
                 package.assert_called_once()
                 stage.assert_called_once()
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
@@ -742,6 +747,22 @@ class PlanningTests(unittest.TestCase):
 
     def test_guest_named_retry_evidence_requires_independent_verification_and_joined_voters(self):
         self.assert_guest_binding_retry_evidence("javascript-named-cell-bindings", runner.guest_named_retry)
+
+    def test_guest_queue_retry_evidence_requires_independent_verification_and_joined_voters(self):
+        self.assert_guest_binding_retry_evidence("javascript-queue", runner.guest_queue_retry)
+
+    def test_guest_queue_retry_refuses_other_queue_cells(self):
+        plan = runner.plan(self.inventory, ["javascript-queue"], ["retry"])[0]
+        cell, = plan["cells"]
+        leader = runner.plan(self.inventory, ["javascript-queue"], ["leader"])[0]
+        native = next(plan for plan in runner.plan(self.inventory, ["queue"], ["retry"])
+                      if plan["cells"][0]["configuration"]["path"] == "sdk")
+        for invalid, runtime in ((plan, "CPython"), (leader, "Node"), (native, "Node"),
+                                 ({**plan, "cells": [cell, cell]}, "Node"),
+                                 ({**plan, "case": "primitives_http_rpc_and_cross_cell_effects"}, "Node")):
+            with self.subTest(name=invalid["name"], runtime=runtime):
+                with self.assertRaisesRegex(lab.RunnerError, "guest Queue retry cell"):
+                    runner.guest_queue_retry(invalid, runtime)
 
     def assert_guest_binding_retry_evidence(self, entry, select):
         plans = runner.plan(self.inventory, [entry], ["retry"])
@@ -1484,6 +1505,7 @@ class DockerContractTests(unittest.TestCase):
 
     def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
         flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                 "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
                  "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
         for runtime, feature in docker.GUEST_FEATURES.items():
             for probe in (None, *flags):
@@ -1511,15 +1533,16 @@ class DockerContractTests(unittest.TestCase):
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
         profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2),
-                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding"), (3, 4))
+                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding", "guest_queue_binding"),
+                           (3, 4))
         for (runtime, feature), image, minimum, occupancy, probe, slots in profiles:
             with (
                 self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy,
                              probe=probe, slots=slots),
                 tempfile.TemporaryDirectory() as temporary,
             ):
-                deployment = {"feature": feature, "target": "sql", probe: True,
-                              "image": image, "minimum": minimum, "occupancy": occupancy}
+                deployment = {"feature": feature, "target": "queue" if probe == "guest_queue_binding" else "sql",
+                              probe: True, "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)
@@ -1537,7 +1560,8 @@ class DockerContractTests(unittest.TestCase):
                     return {"id": voter["container"], "cgroup": f"slot-{voter['slot']}"}
 
                 def operator(nodes, capacity, target):
-                    self.assertEqual((nodes, capacity, target), (["0", "1", "2"], platform.capacity, "sql"))
+                    self.assertEqual((nodes, capacity, target),
+                                     (["0", "1", "2"], platform.capacity, deployment["target"]))
                     self.assertEqual([voter["process"]["id"] for voter in platform.voters[:3]], nodes)
                     calls.append(("operator", None))
 

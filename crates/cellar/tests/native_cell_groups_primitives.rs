@@ -38,6 +38,8 @@ mod primitive_docker_lab;
 mod primitive_driver;
 #[path = "support/cell_group_primitive_guest_named.rs"]
 mod primitive_guest_named;
+#[path = "support/cell_group_primitive_guest_queue.rs"]
+mod primitive_guest_queue;
 #[path = "support/cell_group_primitive_guest_sql.rs"]
 mod primitive_guest_sql;
 #[path = "support/cell_group_primitive_guest_sql_child.rs"]
@@ -468,12 +470,26 @@ async fn primitives_http_rpc_and_cross_cell_effects() -> Result<()> {
     Ok(())
 }
 
-/// CG-17 case 4's Queue retry execution through all three public producer paths.
+/// CG-17 case 4's Queue retry through all three native producer paths, or a
+/// packaged guest's when the deployment plan selects one. Without a plan it
+/// checks both drivers' inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
-    primitive_driver::run_case(
-        "primitives_queue_leases_ack_retry_and_dead_letter",
+    let case = "primitives_queue_leases_ack_retry_and_dead_letter";
+    let execution = match evidence::Execution::from_env(case)? {
+        Some(execution) if primitive_guest_queue::targets(&execution) => {
+            return primitive_guest_queue::run(execution).await;
+        }
+        None => {
+            primitive_guest_queue::check()?;
+            None
+        }
+        execution => execution,
+    };
+    primitive_driver::run_execution(
+        case,
         vec![Box::new(primitive_queue::Queue::default())],
+        execution,
     )
     .await
 }

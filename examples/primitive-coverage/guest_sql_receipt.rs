@@ -2,22 +2,17 @@
 
 //! Read the original SQL child receipt without submitting another command.
 use crate::{
-    configuration::{cluster, Namespace, TIMEOUT},
-    guest_binding_receipt,
+    configuration::{cluster, Namespace},
+    guest_binding_receipt::{self, Child},
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
-    application::{decode_rpc_result, encode_rpc},
-    engine_api::{sql_cell_scope, RpcData},
-    sdk::consensus::{
-        CellHistory, CellId, CellReceiptRequest, CommandFailure, CommandId, Durability,
-        QueryOptions, RaftCells,
-    },
+    engine_api::sql_cell_scope,
+    sdk::consensus::{CellHistory, CellId, CommandId, Durability, QueryOptions, RaftCells},
 };
 use cellar_native::{clone::StructuredValue, sql::SqlPreparedResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const DATABASE: &str = "guest-db";
 const INSERT: &str = concat!(
@@ -41,61 +36,25 @@ pub(super) async fn observe(
 ) -> Result<Value> {
     let source = guest_binding_receipt::source_history(service, source).await?;
     let target = target_history(service).await?;
-    let target_incarnation = hex::encode(target.incarnation.bytes());
     if matches!(stage, Stage::BeforeWrite) {
         ensure!(source.is_none(), "guest source cell already exists");
+        let target_incarnation = hex::encode(target.incarnation.bytes());
         return Ok(json!({"source_absent":true, "target_incarnation":target_incarnation}));
     }
 
     let source = source.context("guest source history")?;
-    let id = child_id(&source)?;
-    let target = service.cell(target)?;
-    let changed = matches!(stage, Stage::ChangedInput);
-    let receipt = target
-        .receipt(
-            CellReceiptRequest {
-                id,
-                contract: target.contract("__sqlQuery")?,
-                input: insert_request(if changed { 3 } else { 2 })?,
-                durability: minimum,
-            },
-            TIMEOUT,
-        )
-        .await;
-    if changed {
-        let error = receipt
-            .err()
-            .context("changed SQL input returned a receipt")?;
-        ensure!(
-            error.refusal() == Some(&CommandFailure::CommandConflict),
-            "receipt lookup did not prove a conflicting SQL input"
-        );
-        return Ok(json!({"code":"CommandConflict"}));
+    let child = Child {
+        id: child_id(&source)?,
+        target,
+        contract: "__sqlQuery",
+    };
+    if matches!(stage, Stage::ChangedInput) {
+        return child.conflict(service, insert_request(3)?, minimum).await;
     }
-
-    let response = receipt?;
-    ensure!(
-        response.command() == id
-            && response.observation().version.history == *target.history()
-            && response.durability() == minimum,
-        "unexpected SQL child identity, history or durability"
-    );
-    let stored = response.receipt().context("original SQL child receipt")?;
-    ensure!(stored.command() == id && stored.minimum_durability() == minimum);
-    let bytes = stored.result();
-    let row = original_row(bytes)?;
-    Ok(json!({
-        "client": hex::encode(id.client.bytes()),
-        "sequence": id.sequence(),
-        "source_incarnation": hex::encode(source.incarnation.bytes()),
-        "target_incarnation": target_incarnation,
-        "minimum": match minimum {
-            Durability::Quorum => "quorum",
-            Durability::S3 => "s3",
-        },
-        "result_sha256": hex::encode(Sha256::digest(bytes)),
-        "row": row,
-    }))
+    let result = child.receipt(service, insert_request(2)?, minimum).await?;
+    let mut observed = child.identity(&source, minimum, &result);
+    observed["row"] = original_row(&result)?;
+    Ok(observed)
 }
 
 pub(super) async fn target_history(service: &RaftCells) -> Result<CellHistory> {
@@ -121,28 +80,12 @@ pub(super) fn insert_request(delta: u8) -> Result<Vec<u8>> {
     let args = StructuredValue::from_json(json!([[{
         "sql": INSERT, "params": ["original", delta, delta], "first": false,
     }]]))?;
-    let RpcData::Structured(args) = encode_rpc(&args)? else {
-        anyhow::bail!("expected structured SQL arguments");
-    };
-    // Match the native named-binding request framing for these fixed arguments.
-    let mut bytes = b"CRPC\x01\x01\x01".to_vec();
-    bytes.extend_from_slice(&u32::try_from(DATABASE.len())?.to_le_bytes());
-    bytes.extend_from_slice(DATABASE.as_bytes());
-    bytes.push(2);
-    bytes.extend_from_slice(&u32::try_from(args.len())?.to_le_bytes());
-    bytes.extend_from_slice(&args);
-    Ok(bytes)
+    guest_binding_receipt::named_request(DATABASE, &args)
 }
 
 fn original_row(bytes: &[u8]) -> Result<Value> {
-    let (length, value) = bytes
-        .strip_prefix(b"CRPC\x01\x02\x02")
-        .and_then(|bytes| bytes.split_at_checked(4))
-        .context("expected a structured SQL child result")?;
-    ensure!(u32::from_le_bytes(length.try_into()?) as usize == value.len());
-    let results: Vec<SqlPreparedResult> = serde_json::from_value(
-        decode_rpc_result(&RpcData::Structured(value.to_vec().into()))?.to_json()?,
-    )?;
+    let results: Vec<SqlPreparedResult> =
+        serde_json::from_value(guest_binding_receipt::named_reply(bytes)?)?;
     let [result] = results.as_slice() else {
         anyhow::bail!("expected one SQL statement result");
     };

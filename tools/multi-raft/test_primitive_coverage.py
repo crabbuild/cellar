@@ -2,6 +2,7 @@
 
 """Synthetic report fixtures exercise refusal, never qualify the runtime."""
 
+import base64
 import copy
 import itertools
 import json
@@ -213,6 +214,64 @@ def guest_named_child_rows(entry, voters, config=None):
                    "state_sha256": guest_result(9, 3), "error_code": None}
         records.append({"symbol": symbol, "identity": identity, "proof": minimum, "duplicate_commits": 0,
                         "expected": dict(outcome), "observed": dict(outcome)})
+    return events, records
+
+
+def guest_queue_settlement(source):
+    """The guest's batches for `source` and the dead letters of its exhausted publishes."""
+    _, plan = coverage.GUEST_QUEUES[source]
+    messages, batches = {}, []
+    for steps in plan:
+        batches.append([])
+        for ident, attempts, decision in steps:
+            message, timestamp = messages.setdefault(ident, (f"{source}/{ident}", 1000 + len(messages)))
+            batches[-1].append({"message": message, "id": ident, "attempts": attempts,
+                                "timestamp_ms": timestamp, "decision": decision})
+    final = {ident: decision for ident, _, decision in itertools.chain(*plan)}
+    letters = []
+    for ident, (message, _) in messages.items():
+        body = coverage.compact_json({"id": ident, "settle": "retry"})
+        if final[ident].startswith("retry"):
+            letters.append({"id": message, "bodyBase64": base64.b64encode(body).decode(), "contentType": "json",
+                            "size": len(body), "attempts": 0, "state": "visible", "transferTarget": None,
+                            "deadLetterSource": source, "enqueuedAt": 2000,
+                            "provenance": {"sourceQueue": source, "transferId": f"transfer/{ident}",
+                                           "kind": None, "targetQueue": None}})
+    return batches, letters
+
+
+def guest_queue_rows(language, voters, config):
+    """Both reply-loss events and the ledger of one guest Queue retry cell."""
+    receipt = {"client": "52434231" + "a" * 24, "sequence": 1, "source_incarnation": "1" * 32,
+               "target_incarnation": "2" * 32, "minimum": config["minimum"], "result_sha256": "e" * 64,
+               "reply": {"backlogCount": 1, "backlogBytes": 32, "oldestMessageTimestamp": 1000}}
+    deliveries, queues = {}, {}
+    for number, (source, (dead, _)) in enumerate(coverage.GUEST_QUEUES.items()):
+        queues[source] = queues[dead] = None
+        if number < config["occupancy"]:
+            deliveries[source], queues[dead] = guest_queue_settlement(source)
+            queues[source] = []
+    identity = f"queue-send/{receipt['client']}/1"
+    events = [{"sequence": 1, "kind": "commit-reply-lost", "subjects": [identity],
+               "guest_queue": {"observer": voters[1], "receipt": receipt}},
+              {"sequence": 2, "kind": "same-id-reconciled", "subjects": [identity],
+               "guest_queue": {"observer": voters[2], "receipt": copy.deepcopy(receipt),
+                               "settlement": {"deliveries": deliveries, "queues": queues}}}]
+    published = [{"id": ident, "settle": settle} for ident, settle in coverage.GUEST_QUEUE_PUBLISHED]
+    settled = list(itertools.chain(*deliveries["primitive-guest-q0"]))
+    records = []
+    for symbol, decisions in coverage.GUEST_QUEUE_SYMBOLS[language].items():
+        selected = [delivery for delivery in settled if delivery["decision"] in decisions]
+        if decisions:
+            identity_symbol, proof = f"queue-settlement/primitive-guest-q0/{symbol}", "none"
+            outcome = {"outcome": "observed", "result_sha256": coverage.sha(coverage.compact_json(selected)),
+                       "state_sha256": coverage.sha(coverage.compact_json(queues)), "error_code": None}
+        else:
+            identity_symbol, proof = f"{identity}/{symbol}", config["minimum"]
+            outcome = {"outcome": "committed", "result_sha256": receipt["result_sha256"],
+                       "state_sha256": coverage.sha(coverage.compact_json(published)), "error_code": None}
+        records.append({"symbol": symbol, "identity": identity_symbol, "proof": proof, "duplicate_commits": 0,
+                        "expected": outcome, "observed": dict(outcome)})
     return events, records
 
 
@@ -494,6 +553,148 @@ class GuestNamedChildRetryTests(unittest.TestCase):
             self.check(self.observation, records)
 
 
+class GuestQueueRetryTests(unittest.TestCase):
+    LOST = ("events", 0, "guest_queue")
+    RECONCILED = ("events", 1, "guest_queue")
+    SETTLED = ("events", 1, "guest_queue", "settlement")
+    REMOVE = object()
+
+    def setUp(self):
+        baseline = GuestSqlChildRetryTests()
+        baseline.setUp()
+        self.binaries, self.revision = baseline.binaries, baseline.revision
+        self.config = {**baseline.config, "feature": "python", "occupancy": 2}
+        self.case = "primitives_queue_leases_ack_retry_and_dead_letter"
+        self.entry = {"id": "python-queue", "language": "python", "native_entry": "queue",
+                      "symbols": list(coverage.GUEST_QUEUE_SYMBOLS["python"])}
+        self.voters = [process["id"] for process in baseline.observation["processes"]]
+        self.baseline = baseline.observation
+        self.valid = self.report(self.config)
+
+    def report(self, config):
+        observation = copy.deepcopy(self.baseline)
+        observation.update(case=self.case, configuration=config, groups=[
+            {"history": f"{name}/{index:032x}/{index:032x}", "cells": config["occupancy"], "voters": self.voters}
+            for index, name in enumerate(("probe", "queue", "dlq"), 1)])
+        observation["events"], records = guest_queue_rows(self.entry["language"], self.voters, config)
+        return {"observation": observation, "records": records}
+
+    def check(self, report, config=None):
+        config = self.config if config is None else config
+        observation = report["observation"]
+        coverage.check_observations(observation, config, self.binaries, self.revision, self.case,
+                                    {"commit-reply-lost", "same-id-reconciled"},
+                                    guest_queue=coverage.guest_queue_retry_profile(self.entry, "retry", config))
+        coverage.check_queue_groups(observation, self.entry, "retry", config)
+        coverage.check_guest_queue_retry({"records": report["records"]}, observation, self.entry, "retry", config)
+
+    def refuse(self, changes, pattern, config=None):
+        """Apply each (path, value) to a copy of the report; the copy must be refused with `pattern`."""
+        for path, value in changes:
+            report = copy.deepcopy(self.valid)
+            *parents, last = ("observation",) + path if path[0] == "events" else path
+            target = report
+            for key in parents:
+                target = target[key]
+            if value is self.REMOVE:
+                del target[last]
+            else:
+                target[last] = value
+            with self.subTest(path=path, value=value), self.assertRaisesRegex(coverage.CoverageError, pattern):
+                self.check(report, config)
+
+    def test_verifies_each_language_and_durable_retry_profile(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), ("quorum", "s3"), (1, 2))
+        for language, namespace, image, minimum, occupancy in profiles:
+            with self.subTest(language=language, namespace=namespace, image=image, minimum=minimum,
+                              occupancy=occupancy):
+                self.entry = {"id": f"{language}-queue", "language": language, "native_entry": "queue",
+                              "symbols": list(coverage.GUEST_QUEUE_SYMBOLS[language])}
+                config = {**self.config, "feature": language, "namespace": namespace, "image": image,
+                          "minimum": minimum, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_queue_retry_profile(self.entry, "retry", config))
+                self.check(self.report(config), config)
+
+    def test_keeps_other_profiles_and_the_native_entry_outside_the_guest_verifier(self):
+        for change in ({"path": "native"}, {"provider": "rustfs"}, {"feature": "javascript"},
+                       {"namespace": "ordinary"}, {"minimum": "none"}, {"occupancy": True}, {"occupancy": 3}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_queue_retry_profile(self.entry, "retry", {**self.config, **change}))
+        self.assertFalse(coverage.guest_queue_retry_profile(self.entry, "leader", self.config))
+        native = {"id": "queue", "symbols": []}
+        self.assertFalse(coverage.guest_queue_retry_profile(native, "retry", {**self.config, "feature": "native"}))
+
+    def test_refuses_a_missing_or_altered_send_receipt(self):
+        lost, reconciled = self.LOST, self.RECONCILED
+        receipt = lost + ("receipt",)
+        self.refuse([(lost, self.REMOVE)], "Invalid fault event fields")
+        self.refuse([(lost + ("settlement",), {})], "reply witness fields")
+        self.refuse([(reconciled + ("settlement",), self.REMOVE)], "reconciliation fields")
+        self.refuse([(receipt + ("reply", "metrics"), 1)], "send reply fields")
+        self.refuse([(receipt + ("client",), "9" * 32), (receipt + ("sequence",), True), (receipt + ("sequence",), 2),
+                     (receipt + ("minimum",), "s3"), (receipt + ("result_sha256",), "0" * 64),
+                     (receipt + ("source_incarnation",), "1" * 31), (receipt + ("reply", "backlogCount"), 2),
+                     (receipt + ("reply", "backlogCount"), True), (receipt + ("reply", "backlogBytes"), 31),
+                     (receipt + ("reply", "oldestMessageTimestamp"), 0)], "Invalid guest Queue send receipt")
+        self.refuse([(reconciled + ("receipt", "result_sha256"), "f" * 64), (reconciled + ("observer",), self.voters[1]),
+                     (reconciled + ("observer",), "f" * 64)], "Two voters must read")
+        other = f"queue-send/52434231{'b' * 24}/1"
+        report = copy.deepcopy(self.valid)
+        for event in report["observation"]["events"]:
+            event["subjects"] = [other]
+        with self.assertRaisesRegex(coverage.CoverageError, "must name the original send"):
+            self.check(report)
+
+    def test_refuses_deliveries_outside_the_settlement_plan(self):
+        source = self.SETTLED + ("deliveries", "primitive-guest-q0")
+        dead = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["deliveries"][
+            "primitive-guest-q0"][0][1]["message"]
+        self.refuse([(source + (3,), self.REMOVE), (source + (2, 1), self.REMOVE)], "batches differ")
+        self.refuse([(source + (1, 0, "attempts"), 3), (source + (0, 1, "decision"), "ack"),
+                     (source + (1, 0, "message"), "other"), (source + (1, 0, "timestamp_ms"), 1)],
+                    "delivery differs from its plan or changed its message identity")
+        self.refuse([(source + (0, 0, "message"), dead)], "reuse a message ID")
+        self.refuse([(source + (0, 0, "lease"), 1)], "Invalid guest Queue delivery fields")
+        self.refuse([(self.SETTLED + ("deliveries", "primitive-guest-q1"), self.REMOVE)], "deliveries fields")
+
+    def test_refuses_dead_letters_without_their_original_identity_payload_or_provenance(self):
+        letters = self.SETTLED + ("queues", "primitive-dlq0")
+        self.refuse([(self.SETTLED + ("queues", "primitive-guest-q0"), [{}])], "kept a settled message")
+        letter = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["queues"]["primitive-dlq0"][0]
+        self.refuse([(letters, []), (letters, [letter, {**letter, "id": "other"}])], "dead-lettered other messages")
+        self.refuse([(letters + (0, "id"), "other"), (letters + (0, "bodyBase64"), "e30="),
+                     (letters + (0, "size"), 31), (letters + (0, "attempts"), False),
+                     (letters + (0, "transferTarget"), "primitive-dlq1"), (letters + (0, "deadLetterSource"), self.REMOVE),
+                     (letters + (0, "provenance", "sourceQueue"), "primitive-guest-q1"),
+                     (letters + (0, "provenance", "transferId"), ""),
+                     (self.SETTLED + ("queues", "primitive-dlq1", 1, "provenance", "transferId"), "transfer/neighbor-a")],
+                    "lost its original identity, payload or provenance")
+        self.refuse([(self.SETTLED + ("queues", "primitive-dlq2"), [])], "broker peeks fields")
+        single = {**self.config, "occupancy": 1}
+        report = self.report(single)
+        report["observation"]["events"][1]["guest_queue"]["settlement"]["queues"]["primitive-guest-q1"] = []
+        with self.assertRaisesRegex(coverage.CoverageError, "created the neighbor queues"):
+            self.check(report, single)
+
+    def test_refuses_ledger_records_unbound_to_the_receipt_or_settlement(self):
+        self.refuse([(("records", 0, "observed", "result_sha256"), "f" * 64), (("records", 0, "proof"), "none"),
+                     (("records", 1, "expected", "state_sha256"), "f" * 64), (("records", 1, "proof"), "quorum"),
+                     (("records", 4, "identity"), "queue-settlement/primitive-guest-q1/cellar.Batch.ack_all")],
+                    "does not bind")
+        self.refuse([(("records", 4), self.REMOVE)], "record each public symbol once")
+
+    def test_shares_the_native_queue_group_and_voter_checks(self):
+        groups = ("observation", "groups")
+        self.refuse([(groups + (2,), self.REMOVE)], "separate probe, source and dead-letter histories")
+        report = copy.deepcopy(self.valid)
+        extra = dict(report["observation"]["processes"][0], id="f" * 64, disk="disk-extra", cgroup="cgroup-extra")
+        report["observation"]["processes"].append(extra)
+        report["observation"]["groups"][1]["voters"] = [*self.voters[:2], extra["id"]]
+        with self.assertRaisesRegex(coverage.CoverageError, "every group on the same three voters"):
+            self.check(report)
+
+
 class GuestArchiveRetryTests(unittest.TestCase):
     def setUp(self):
         self.entry = coverage.PYTHON_STORAGE_ENTRY
@@ -662,6 +863,7 @@ class CoverageTests(unittest.TestCase):
             guest_archive = coverage.guest_archive_retry_profile(entry["id"], scenario, config)
             guest_sql = coverage.guest_sql_child_retry_profile(entry["id"], scenario, config)
             guest_named = coverage.guest_named_child_retry_profile(entry["id"], scenario, config)
+            guest_queue = coverage.guest_queue_retry_profile(entry, scenario, config)
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
@@ -689,7 +891,9 @@ class CoverageTests(unittest.TestCase):
                 for group, history in zip(observations["groups"], (GUEST_PRIMARY, GUEST_PEER), strict=True):
                     group["history"] = history
                     group["voters"] = process_ids[:3]
-            queue = entry["id"] == "queue" and raft
+            if guest_queue:
+                observations["processes"] = observations["processes"][:3]
+            queue = entry.get("native_entry", entry["id"]) == "queue" and raft
             if queue and scenario in {"retry", "clock"}:
                 observations["groups"] = [
                     {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
@@ -760,6 +964,8 @@ class CoverageTests(unittest.TestCase):
                 observations["events"] = ordered
             if guest_named:
                 observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3], config)
+            if guest_queue:
+                observations["events"], records = guest_queue_rows(entry["language"], process_ids[:3], config)
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
                 clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]

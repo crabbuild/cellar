@@ -8,6 +8,16 @@ const FORBIDDEN = "lifecycle-forbidden";
 const PROFILE = "lifecycle-profile";
 const ALARM_PROBE = "alarm-probe";
 const SQL_NEIGHBOR_PREFIX = "/sql-retry/neighbor/";
+const QUEUE_PREFIX = "/queue-retry/";
+const QUEUE_NEIGHBOR_PREFIX = "/queue-retry/neighbor/";
+const QUEUE_PUBLISHED = "queue-retry/published";
+const QUEUE_DELIVERIES = "queue-retry/deliveries";
+const QUEUE_SETTLEMENTS = ["ack", "retry", "batch"];
+// Each guest queue's publishing and recording cell owns the queue's binding.
+/** @type {Record<string, string>} */
+const QUEUE_BINDINGS = { one: "QUEUE", two: "QUEUE_NEIGHBOR" };
+/** @type {Record<string, string>} */
+const QUEUE_OWNERS = { "primitive-guest-q0": "one", "primitive-guest-q1": "two" };
 // Keep the original handle to test that retirement revokes its authority.
 /** @type {import("@cellar/sdk").Context["storage"] | undefined} */
 let parkedStorage;
@@ -65,6 +75,92 @@ async function sqlBinding(path, req, ctx, neighbor = false) {
   if (!original || typeof original !== "object" || Array.isArray(original) || original.delta !== delta)
     return jsonResponse({ error: "operation identity conflict" }, { status: 409 });
   return jsonResponse(original);
+}
+
+/**
+ * @param {import("@cellar/sdk").Snapshot} snapshot
+ * @returns {import("@cellar/sdk").Json[]}
+ */
+function queueRecords(snapshot) {
+  if (!snapshot.present) return [];
+  if (!Array.isArray(snapshot.value)) throw new TypeError("invalid stored Queue retry records");
+  return snapshot.value;
+}
+
+/** @param {import("@cellar/sdk").Json} batch */
+function deliveryKeys(batch) {
+  if (!Array.isArray(batch)) throw new TypeError("invalid Queue delivery batch");
+  return batch.map((delivery) => {
+    if (delivery === null || typeof delivery !== "object" || Array.isArray(delivery))
+      throw new TypeError("invalid Queue delivery");
+    const { message, id, attempts, timestamp_ms, decision } = delivery;
+    return JSON.stringify([message, id, attempts, timestamp_ms, decision]);
+  });
+}
+
+/**
+ * The publishing and recording cell of one guest queue. A replayed publish
+ * returns its record and never sends again. Publishes and delivery records
+ * use separate keys, so a delivery can record while a publish is in flight.
+ * @param {string} path
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ */
+async function queueCell(path, req, ctx) {
+  const binding = QUEUE_BINDINGS[ctx.identity?.name ?? ""];
+  if (!binding) return jsonResponse({ error: "unknown Queue retry cell" }, { status: 404 });
+  const { storage } = ctx;
+  const action = `${req.method} ${path.slice(QUEUE_PREFIX.length)}`;
+  if (action === "GET state") {
+    return jsonResponse({
+      published: queueRecords(await storage.read(QUEUE_PUBLISHED)),
+      deliveries: queueRecords(await storage.read(QUEUE_DELIVERIES)),
+    });
+  }
+  const key = action === "POST publish" ? QUEUE_PUBLISHED
+    : action === "POST deliveries" ? QUEUE_DELIVERIES : undefined;
+  if (!key) return jsonResponse({ error: "unknown Queue operation" }, { status: 404 });
+  let input;
+  try {
+    input = req.json();
+  } catch {
+    return jsonResponse({ error: "invalid Queue operation" }, { status: 400 });
+  }
+  const snapshot = await storage.read(key);
+  const recorded = queueRecords(snapshot);
+  /** @type {import("@cellar/sdk").Json} */
+  let record;
+  if (key === QUEUE_PUBLISHED) {
+    if (input === null || typeof input !== "object" || Array.isArray(input) ||
+        typeof input.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(input.id) ||
+        typeof input.settle !== "string" || !QUEUE_SETTLEMENTS.includes(input.settle))
+      return jsonResponse({ error: "invalid Queue operation" }, { status: 400 });
+    const { id, settle } = input;
+    const original = recorded.find((published) =>
+      published !== null && typeof published === "object" && !Array.isArray(published) && published.id === id);
+    if (original !== undefined && original !== null && typeof original === "object" && !Array.isArray(original)) {
+      if (original.settle !== settle)
+        return jsonResponse({ error: "operation identity conflict" }, { status: 409 });
+      return jsonResponse(original);
+    }
+    // The receipt observer rebuilds this exact body.
+    await ctx.queue(binding).send({ id, settle });
+    record = { id, settle };
+  } else {
+    // A redelivered callback records its batch once, keyed by the first member.
+    const keys = deliveryKeys(input);
+    if (keys.length === 0) return jsonResponse({ error: "invalid Queue delivery" }, { status: 400 });
+    const original = recorded.find((batch) => deliveryKeys(batch)[0] === keys[0]);
+    if (original !== undefined) {
+      if (deliveryKeys(original).join("\n") !== keys.join("\n"))
+        return jsonResponse({ error: "delivery identity conflict" }, { status: 409 });
+      return jsonResponse(original);
+    }
+    record = input;
+  }
+  await storage.apply({ checks: { [key]: snapshot }, puts: { [key]: [...recorded, record] } });
+  await storage.sync();
+  return jsonResponse(record);
 }
 
 /**
@@ -326,6 +422,7 @@ class StorageProbe {
   async fetch(req, ctx) {
     const path = pathOf(req.url);
     if (path.startsWith("/sql-retry/")) return sqlBinding(path, req, ctx);
+    if (path.startsWith(QUEUE_PREFIX)) return queueCell(path, req, ctx);
     if (path.startsWith("/lifecycle/")) return lifecycleCell(`${req.method} ${path}`, ctx);
     const alarm = /^\/alarm-probe\/(arm|delete|state)$/.exec(path);
     if (alarm) return alarmCommand(req, ctx, alarm[1]);
@@ -382,6 +479,40 @@ class StorageProbe {
 }
 
 export const cells = { StorageProbe, StoragePeer: StorageProbe };
+
+/**
+ * Record each delivered batch in its queue's cell, then settle it as the
+ * publisher asked: per message, or the whole batch on its first and second
+ * attempts. A failed record throws before any settlement.
+ * @param {import("@cellar/sdk").QueueBatch} batch
+ * @param {import("@cellar/sdk").Context} ctx
+ */
+export async function queue(batch, ctx) {
+  const owner = QUEUE_OWNERS[batch.queue];
+  if (!owner) throw new Error("unexpected guest Queue");
+  const first = batch.messages.every(({ attempts }) => attempts === 1);
+  const deliveries = batch.messages.map(({ id: message, attempts, timestamp_ms, body }) => {
+    if (body === null || typeof body !== "object" || Array.isArray(body) || typeof body.id !== "string" ||
+        typeof body.settle !== "string" || !QUEUE_SETTLEMENTS.includes(body.settle))
+      throw new TypeError("invalid guest Queue message");
+    const decision = body.settle === "batch" ? (first ? "retry-all" : "ack-all") : body.settle;
+    return { message, id: body.id, attempts, timestamp_ms, decision };
+  });
+  const batchWide = deliveries.filter(({ decision }) => decision.endsWith("-all")).length;
+  if (batchWide !== 0 && batchWide !== deliveries.length) throw new Error("mixed guest Queue settlement");
+  const recorded = await ctx.cell("PROBES", owner).fetch(request("http://storage-probe/queue-retry/deliveries", {
+    method: "POST",
+    headers: [["content-type", "application/json"]],
+    body: JSON.stringify(deliveries),
+  }));
+  if (recorded.status !== 200) throw new Error("guest Queue delivery was not recorded");
+  if (batchWide !== 0) {
+    await ctx.settle(first ? { retry: true, delay_seconds: 0 } : { retry: false });
+    return;
+  }
+  for (const { message, decision } of deliveries)
+    await ctx.settle(decision === "ack" ? { retry: false, id: message } : { retry: true, id: message, delay_seconds: 0 });
+}
 
 /**
  * @param {import("@cellar/sdk").Request} req
@@ -462,7 +593,9 @@ export async function fetch(req, ctx) {
     if (action === "hold") return fetchCell(req, ctx, "PROBES", "one", path);
     return fetchCell(req, ctx, "PEERS", "one", `/lifecycle/${action}`);
   }
-  if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
+  if (path.startsWith(QUEUE_NEIGHBOR_PREFIX))
+    return fetchCell(req, ctx, "PROBES", "two", QUEUE_PREFIX + path.slice(QUEUE_NEIGHBOR_PREFIX.length));
+  if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/") || path.startsWith(QUEUE_PREFIX))
     return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);
   if (!route) return jsonResponse({ error: "unknown cell route" }, { status: 404 });
