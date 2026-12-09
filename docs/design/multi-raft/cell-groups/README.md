@@ -330,6 +330,7 @@ deliverable, not those implementation or deployment gates.
 | `facets.md` | Proposed compound cell images, execution ownership and recovery for nested facet databases |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
 | `production-qualification.md` | Team adoption gate: scope, lab baseline, added correctness checks and phased exit criteria over CG-17, CG-15 and CG-16 |
+| `lazy-apply-durability.md` | Proposed TiKV-style apply: the Raft log as the apply write-ahead log, lazy durable roots, recovery of unsynced files and the 2× target |
 | `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |
 | `rustfs-disaster-drivers.md` | The six CG-13 `rustfs_disaster` scenario drivers, their Docker steps, campaign run and delivery increments |

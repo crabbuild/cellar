@@ -1,0 +1,266 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Raft log as the apply write-ahead log
+
+Status: proposed design, 2026-12-05. Implementation tracking belongs in
+[optimization progress](optimization-progress.md).
+
+## Intent
+
+A cell group applies its committed entries one at a time, and every replica
+syncs each entry's image, manifest pages and engine root before the next can
+start. The leader also syncs a preview image before proposing. On the
+three-node 2-vCPU/4-GiB profile, a single-client write spends about 3.5 engine
+syncs in leader preparation and about 7 more before its receipt settles; group
+throughput is bounded by that serial chain. The
+[2026-12-05 measurements](optimization-progress.md#deferred-extent-syncs-in-image-publication--2026-12-05)
+record the breakdown.
+
+TiKV applies committed entries without making each one durable: the Raft log,
+already synced on a quorum, is the write-ahead log, and the applied state is
+persisted lazily and rebuilt from the log after a crash. This design brings
+that model to cell groups. The goal is at least **2× write throughput and at
+least 50 % lower median write latency** for SQL and KV in Quorum durability on
+the profile above, while every Cellar primitive keeps its correctness.
+
+## Durability contract
+
+This design changes the durability proof for Quorum cell-group writes. The
+owner of the decision approved the TiKV contract for this work.
+
+| | Today | After |
+| --- | --- | --- |
+| Quorum write acknowledged after | Commit, then the leader's image, manifest and root are synced | Commit (a quorum has the entry in its synced log), then the leader has applied it |
+| What survives any minority crash | Every acknowledged write | Every acknowledged write, rebuilt from the log on restart |
+| Local applied state after a node crash | Exactly the last applied root | The last **durable** root; later committed entries replay |
+| S3 durability receipts | After the archive covers the durable root | Unchanged; the archive still covers only durable roots |
+
+An acknowledged write is lost only if a quorum loses its synced Raft logs,
+the same condition as today. Apply must stay deterministic: replaying the
+same committed entries from the same durable root yields the same roots,
+images and receipts.
+
+The approved change covers Quorum writes and the reads that serve them.
+Every other consumer keeps its current guarantee, so each one is assigned to
+a root:
+
+| Root | Consumers |
+| --- | --- |
+| Applied | Execution, enrollment, read and reconciliation authorities; the owned command path; Quorum receipts; effect discovery from the `Applied` event; `CellGroupStatus.applied` |
+| Durable | Checkpoints and follower snapshots; S3 archive tails, coverage proofs and S3-durability receipts; log compaction; recovery; quorum membership observation and the fleet operations built on it (park admission and wake, repair, topology membership, maintenance proofs, evacuation, finalization survivors); fleet cuts; learner seeding |
+
+A durable-root consumer that finds the applied root ahead requests a flush
+and waits for the durable root to reach the index it needs, instead of
+returning `NotReady` until the two roots happen to meet. Status reports both
+roots. This keeps the fleet catalog's contract that a fleet cut matches the
+durable applied marker. The documented guarantees of every durable-root
+consumer are unchanged; only their latency under write load grows by one
+flush.
+
+## Goals
+
+- Remove image, manifest-page and root syncs from the per-entry apply path on
+  every replica, and the preview-image sync from leader preparation.
+- Persist the durable root lazily, in batches, after one flush of every file
+  it references, and combine that root write with the group's next Raft log
+  write when one is pending (item 3 of the request).
+- Keep the Raft log until the durable root covers it, and replay committed
+  entries above the durable root on restart.
+- Recover after a power loss that drops unsynced data: files written after the
+  durable root may be missing, short or wrong, and must never block recovery.
+- Measure each step on the lab profile and record it.
+
+## Non-goals
+
+- Faster S3-durability receipts. They keep waiting for durable, archived roots
+  and gain the flush latency, bounded as described under lazy flush.
+- Fleet and bucket modes, and single-cell pipelining of several unapplied
+  writes to the same cell.
+- Format changes beyond what recovery needs. Cellar-owned markers stay at 1;
+  any format change is a hard cutover with no legacy reader.
+
+## Anti-goals
+
+Any of these makes the work a failure even if it is faster:
+
+- An acknowledged write is lost or changed after any minority crash, power
+  loss included.
+- A node refuses to start because of a file written after its durable root.
+- A corrupted file that the durable root references is skipped or rebuilt
+  silently. Only verification of the durable closure may refuse recovery, and
+  it must still refuse.
+- A read or receipt observes a state that recovery would not reproduce.
+
+## Design
+
+### Applied and durable roots
+
+The owner keeps two roots. `current` becomes the applied root: it advances
+when physical apply completes, without an engine write. `durable` is the root
+in the engine cache (`group_manifest`, `applied`, manifest pins), which keeps
+its meaning. `GroupLog` publishes an applied view (marker plus pins) next to
+the cache. Execution, enrollment, read and reconciliation authorities and the
+owned command path check against that view instead of the cache, so serving
+proceeds from applied state. While both roots are equal, behaviour is
+unchanged; that equal state is the first implementation step.
+
+The engine root write may jump from the durable root to a later applied root.
+`CachedGroup::changed` accepts a root above `applied + 1` when every entry in
+the gap is committed, cached, and an ordinary mutation, and when the root's
+base chain is the one the owner applied. The persisted commit index is raised
+in the same write so that it never falls below the durable root.
+
+### Barrier entries
+
+Configuration changes, control entries (park, activate, seal, retire),
+checkpoint installation and snapshot receipt stay synchronous. Before such an
+entry applies, the owner flushes and persists the durable root up to the
+previous entry; the entry itself then applies and persists as today. The
+classification reuses the mutation-only rule of the existing commit deferral.
+
+### Unsynced physical apply
+
+- **Images.** Extent publication defers every file sync, including the root
+  file and directory barrier, to a group-level flush; the deferred-sync
+  machinery from the previous commit is extended from one publication to the
+  flush window. Materialized images skip their file and directory syncs and
+  join the same flush set. The leader's preview image is published the same
+  way.
+- **Manifest pages.** A pack is written and renamed without its file and
+  directory syncs, and joins the flush set.
+- **Readers.** Unsynced files are readable through the page cache, so the
+  applied view and receipts work before a flush.
+
+A failed deferred sync quarantines the store as today: the data may already
+be lost, so no reopened descriptor may re-establish the proof.
+
+### Lazy flush
+
+A flush syncs the group's flush set, runs the directory barriers once, then
+persists the durable root at the newest applied root whose files it covered.
+It runs on the blocking execution domain and is bounded per group to one in
+flight, which keeps the existing root-retention slots (current, pending,
+checkpoint) sufficient.
+
+The extent store is shared by the node and deduplicates by content, so a
+group's new root may reference an extent another group wrote and has not yet
+synced. A flush therefore syncs every object its root references that is not
+yet durable, not only the files its own group wrote.
+
+A flush starts when the first of these holds:
+
+- a barrier entry is next to apply;
+- a durable-root consumer needs a durable root at or above some index;
+- the applied root is a configured number of entries or bytes ahead of the
+  durable root, which bounds replay after a crash;
+- a configured interval has passed since the applied root moved.
+
+The defaults are a builder decision, recorded with measurements; replay
+length and log retention must stay within the existing log and memory bounds.
+
+### Combined root and log write
+
+When a flush has completed and the group has a Ready to persist, the durable
+root rides that Ready's `GroupWrite`: one `LogBatch` already holds entries,
+hard state and the group record atomically under one sync. Folding is allowed
+only for an election-stable Ready (no term or vote change, no snapshot, no
+configuration fence), and the folded entries must not rewrite any index at or
+below the root. Otherwise the root takes its own write in the next node batch.
+
+The owner accepts peer messages and proposals while only a root write is in
+flight; that write does not touch the Raft log. Ready collection stays
+serialized behind outstanding persistence.
+
+### Recovery and replay
+
+On open, the durable root is selected and verified as today. Then:
+
+- `page_store::open` deletes packs that fail validation and are not
+  referenced by the durable root, instead of refusing; a referenced pack that
+  fails still refuses. Validation covers page payloads, not only the pack's
+  framing.
+- Image and extent stores delete and rebuild a non-retained entry whose
+  verification fails when replay recreates it under the same deterministic
+  name.
+- Unreferenced files are reclaimed before the owner attaches, so replay never
+  meets a stale file. Reclaim retains every root that recovery keeps, not only
+  the durable root: retained checkpoints, archive and snapshot sources, and
+  topology-transition roots.
+
+RawNode starts with `applied` at the durable root and re-delivers the
+committed entries above it through ordinary apply.
+
+### Checkpoints, archive and compaction
+
+Checkpoint capture, follower snapshots, archive tails, coverage proofs and log
+compaction keep reading the durable root, which is now possibly behind
+`current`. The checkpoint trigger and the owner's capture switch from the
+applied root to the durable root, and may request a flush first.
+
+### Batched multi-entry apply
+
+Item 2 of the request batched several committed entries into one manifest pack
+and one root write. With lazy roots, root writes already cover many entries,
+and the only remaining per-entry cost is preparing and writing unsynced pages.
+Generalizing the prepared pair to a chain of entries is therefore deferred
+until measurements after the lazy flush show page preparation on the critical
+path. If needed, it follows the existing pair: distinct cells, a run ending at
+barrier entries, and the 96-page batch bound.
+
+## Implementation steps
+
+Each step is one commit on `perf/multi-raft-apply-throughput`, measured on
+the lab profile when it can change performance.
+
+1. Prefetch reservation sized without a second image workspace (done in
+   `8ed62fcf5`).
+2. Applied view, no behaviour change: the owner's applied root and `GroupLog`
+   applied view, with authorities switched to it.
+3. Recovery hygiene: tolerant pack open, rebuild of failed non-retained image
+   and extent entries, reclaim before attach. Testable before any sync is
+   removed.
+4. Lazy durability: unsynced apply and preview publication, the flush set,
+   flush triggers, the jumping root write, barrier entries, checkpoint and
+   archive at the durable root.
+5. Combined root and log write, and proposals and peer messages during a
+   root-only write.
+6. Re-measure; implement the multi-entry chain only if page preparation is on
+   the critical path.
+
+## Verification
+
+- **Crash cuts.** A fault filesystem that drops data not yet synced when a
+  node is killed, so torn and missing files are exercised; kill -9 alone keeps
+  the page cache. New cuts: applied but not durable; flush midway through file
+  syncs; flush synced but root not written; root written. The existing crash
+  tables and the batch-crash test are updated to accept a durable root at or
+  below the commit, never to weaken what they check about acknowledged
+  writes.
+- **Primitive correctness.** The existing SQL, KV and Queue conformance,
+  verified readback windows and managed daemon fault suites pass in both image
+  modes.
+- **Recovery after replay.** For every crash cut, every acknowledged write is
+  readable after restart and the replayed roots equal the roots applied
+  before the crash.
+- **Performance.** Interleaved base and candidate runs on the lab profile at
+  C1, C4 and C16 for SQL and KV Quorum, with every window verified. The
+  primary comparison is raw write throughput and median latency between
+  adjacent base and candidate runs. A fixed file-sync probe runs on the node
+  disk before each run, and a pair counts only if the two probes agree within
+  25 %; otherwise it is rerun. The candidate's own engine-sync mean is not a
+  normalizer, because it makes fewer and larger syncs. Success is at least 2×
+  write throughput at C4 and C16 and at least 50 % lower median latency at
+  C1.
+
+The 2× target is the goal of this work, not a merge gate on each step. If
+step 5 misses it, the measurements and the remaining bottleneck are recorded,
+and any further lever is proposed before it is built rather than added to
+this scope.
+
+## Documents to update
+
+The contract sentences in the [Raft durability README](../../../../crates/cellar/durability/raft/README.md),
+the cell-group protocols and design notes, the
+[cell-groups index](README.md) and [manifest page packs](manifest-page-packs.md)
+state that apply syncs its image, pages and root before settlement. They are
+updated in the step that changes the behaviour.
