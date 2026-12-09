@@ -28042,3 +28042,140 @@ The run's other failures do not trace to #342:
 - The fixture fix in #352 is a draft. Two other tests that use the fixture
   still fail on the USB-disk host, and their classification is open.
 - The run's 3.14t shards were still running when this record was written.
+
+## CG-17 cold EventStream activation under I/O load — 2026-12-09
+
+This is development evidence, not acceptance. Source: main `dfd5f1528`, using
+the primitives test binary built there.
+
+The [11-30 record](#the-two-open-failures) left one EventStream failure open:
+node 0's first activation, with materialized images, passed its 3 s operation
+deadline with only `prepared` logged. It did not recur in the
+[12-07 reruns](#eventstream-initial-activation). This slot ran the ignored
+`trace_cold_event_stream_quorum_activation`, node 0's cold materialized
+activation at minimum Quorum under the managed fixture's 3 s deadline, with
+synthetic I/O load on the USB volume. It reproduced the miss with traces.
+
+### Slot
+
+One lab slot, from 09:22:00 to 09:26:42Z, ran the test 14 times, alternating
+two TMPDIRs:
+
+- a 3 GiB RAM disk, `F_FULLFSYNC` median 0.13 ms (p90 0.31 ms) at slot start;
+- the USB volume, `F_FULLFSYNC` median 28.3 ms (p90 63.5 ms) at slot start.
+
+Four quiet runs came first and four last. Between them, from 09:23:00 to
+09:25:36Z, a synthetic load ran on the volume:
+
+- three writers each rewrote 256 MiB files at 20 MB/s, ending each with
+  `F_FULLFSYNC`;
+- two churners each wrote 400 files of 16–256 KiB at 5 MB/s, with a full
+  flush every 50 files, then read them back and deleted them.
+
+At those rates it wrote about 11 GB. Under it the volume's `F_FULLFSYNC`
+median was 198.5 ms (p90 359.5 ms); 20 s after it stopped, 14.4 ms (p90
+24.5 ms). As planned, the load phase ended once two activations over 1 s had
+been traced. The host's load average stayed at 1.7–3.7, but another
+checkout's throttled build and a VM shared the host, so every run is
+overlapped.
+
+| Start (UTC) | TMPDIR | Load | Activation | Catalog enrolled | Result |
+| --- | --- | --- | --- | --- | --- |
+| 09:22:07 | RAM disk | Quiet | 105 ms | 47 ms | Passed |
+| 09:22:15 | Volume | Quiet | 918 ms | 292 ms | Passed |
+| 09:22:34 | RAM disk | Quiet | 98 ms | 28 ms | Passed |
+| 09:22:41 | Volume | Quiet | 976 ms | 350 ms | Passed |
+| 09:23:34 | RAM disk | I/O | 913 ms | 278 ms | Passed |
+| 09:23:45 | Volume | I/O | 1,170 ms | 373 ms | Passed |
+| 09:24:21 | RAM disk | I/O | 89 ms | 25 ms | Passed |
+| 09:24:31 | Volume | I/O | — | — | **Failed** in managed startup |
+| 09:24:53 | RAM disk | I/O | 375 ms | 102 ms | Passed |
+| 09:25:03 | Volume | I/O | 3,006 ms | 912 ms | **Failed**: `Raft runtime: DeadlineExceeded` |
+| 09:25:56 | RAM disk | Quiet | 99 ms | 28 ms | Passed |
+| 09:26:04 | Volume | Quiet | 992 ms | 273 ms | Passed |
+| 09:26:19 | RAM disk | Quiet | 100 ms | 27 ms | Passed |
+| 09:26:28 | Volume | Quiet | 1,141 ms | 229 ms | Passed |
+
+Activation is the test's elapsed time for node 0's activation. Catalog
+enrolled, like every step time below, counts from the catalog configure's
+`prepared`.
+
+### The failed activation
+
+The 09:25:03 trace has no single stall; its longest gap between trace lines
+is 447 ms. Each step finished 2.6 to 4.3 times later than in the quiet volume
+runs:
+
+| Step | Failed run | Quiet volume runs |
+| --- | --- | --- |
+| Catalog cell enrolled (executed locally) | 912 ms | 229–350 ms |
+| Catalog checkpoint captured | 1,445 ms | 365–426 ms |
+| Catalog checkpoint applied | 2,353 ms | 546–608 ms |
+| Catalog read returned | Not by 3,006 ms | 913–1,078 ms |
+
+Between the checkpoint and the deadline, the stream's name discovery ran
+from 2,429 to 2,766 ms: a first attempt on the local replica ended `Ok(false)`
+after 75 ms and a second ended `Ok(true)` after 314 ms. The stream read
+returned at 2,978 ms. The catalog read was still pending when the activation
+failed at 3,006 ms with `Raft runtime: DeadlineExceeded`.
+
+### Diagnosis
+
+A cold activation is a chain of sequential durable steps: the catalog
+enrollment's quorum commit, the catalog checkpoint's capture and apply, the
+stream's name discovery and the reads. Its time follows the device's flush
+latency:
+
+- about 0.1 s on the RAM disk;
+- 0.2–0.3 s on the internal disk, in 21 runs at `f73830937`;
+- about 1 s on the USB volume;
+- more than 3 s once the volume's flush median reaches about 200 ms.
+
+This matches the 11-30 failure, a cold materialized first activation that
+passed 3 s while the host ran builds. At `e4abaa676` the ingress logged only
+`prepared`, so the whole chain was silent. It is a liveness failure, the
+fixture's 3 s operation deadline against device flush latency. No step hung,
+and the activation failed with a definite `DeadlineExceeded`.
+
+With test data on the RAM disk, the load still slowed one activation to
+913 ms, probably through the test binary and logs on the volume. No RAM-disk
+run exceeded 1 s.
+
+### Open: a missed first activation ends the node's Raft host
+
+Embedded nodes defer event activation to `Node::activate_event_resources`. If
+that first activation misses its deadline or is cancelled, the readiness
+latch finishes with the error, and the node driver returns it at
+[`crates/cellar/node/driver.rs:357`](https://github.com/crabbuild/cellar/blob/dfd5f1528a387a8b8feab8c0e108fc7667247b91/crates/cellar/node/driver.rs#L357).
+The driver then closes the node's whole Raft host, so node 0 stops voting in
+every group it hosts, and a retry is refused because the node is closing.
+Three other paths keep the node running:
+
+- a failed activation after a successful one;
+- a failed reload;
+- `RaftCells::activate_event_generation`.
+
+Whether a missed first activation should end the node, or leave it running
+with public ingress closed so the host can retry, is an open contract
+decision. This record changes no code.
+
+### Unanalysed: managed startup failure under load
+
+The 09:24:31 volume run failed before its activation with `activate the first
+group on node 1: group startup unconfirmed: cell-group controller:
+Transport(Timeout)`. Cleanup then reported `RaftCloseError` with `Closed` on
+all three nodes. It is not yet analysed or compared with the 11-30 managed
+startup failure. Its three retained disks are under
+`/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528/retained/092431-vol-ioload`.
+
+### Caveats
+
+- One slot: 1 failure in 3 loaded volume runs, and none in 3 loaded RAM-disk
+  runs.
+- The load was synthetic: the writer and churner rates above, not a build.
+- `iostat` sampled the APFS volume (`disk7`) instead of its physical store
+  (`disk6`) and recorded nothing, so the slot has flush probes but no
+  throughput series.
+
+Run logs, the slot log, the retained disks and the slot scripts are under
+`/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528`.
