@@ -20,7 +20,7 @@ use super::{
     primitive_relay::Relay,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::consensus::RaftEffectSigningKey;
+use cellar::sdk::consensus::{ClusterId, NamespaceId, RaftEffectSigningKey};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::{
@@ -90,12 +90,22 @@ const TARGET: &[&str] = &[
     "cellar::sdk::consensus::RaftEffectVerificationKey",
     "cellar::sdk::consensus::RaftEffectVerificationKey::new",
     "cellar::sdk::consensus::RaftEffectVerificationKey::public_bytes",
+    // The source grant names the probe's cluster and namespace.
+    "cellar::sdk::consensus::ClusterId",
+    "cellar::sdk::consensus::ClusterId::bytes",
+    "cellar::sdk::consensus::ClusterId::new",
+    "cellar::sdk::consensus::NamespaceId",
+    "cellar::sdk::consensus::NamespaceId::bytes",
+    "cellar::sdk::consensus::NamespaceId::new",
 ];
 
-/// The fixture's development keys and receiving operation, as
-/// examples/primitive-coverage declares them.
+/// The fixture's development keys, receiving operation, and the cluster and
+/// probe namespace its source grant names, as examples/primitive-coverage
+/// declares them.
 const SENDER_SEED: [u8; 32] = [61; 32];
 const RECEIVER_SEED: [u8; 32] = [62; 32];
+const CLUSTER: [u8; 16] = [1; 16];
+const PROBE_NAMESPACE: [u8; 16] = [2; 16];
 const RECEIVE: &str = "effects-receive";
 /// Each path emits one note before the seal.
 const NOTES: i64 = 3;
@@ -225,6 +235,10 @@ fn target(minimum: &str) -> Result<Value> {
         "durability": minimum,
         "receipt_key": key(RECEIVER_SEED)?,
         "sender_key": key(SENDER_SEED)?,
+        "source": {
+            "cluster": hex::encode(ClusterId::new(CLUSTER)?.bytes()),
+            "namespace": hex::encode(NamespaceId::new(PROBE_NAMESPACE)?.bytes()),
+        },
     }))
 }
 
@@ -283,6 +297,7 @@ async fn settle(
         "durability": configured["durability"],
         "receipt_key": configured["receipt_key"],
         "sender_key": configured["sender_key"],
+        "source": configured["source"],
     });
     Ok((observed, target))
 }

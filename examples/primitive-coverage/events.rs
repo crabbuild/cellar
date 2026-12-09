@@ -310,6 +310,11 @@ pub fn register(mut class: RaftClass, effects: &Arc<Effects>) -> Result<RaftClas
         "durability": durability_name(target.durability()),
         "receipt_key": hex::encode(receiver.verification_key().public_bytes()),
         "sender_key": hex::encode(source.public_bytes()),
+        // The source grant names the same cluster and namespace.
+        "source": {
+            "cluster": hex::encode(target.scope().cluster.bytes()),
+            "namespace": hex::encode(target.scope().namespace.bytes()),
+        },
     }));
     let outbox = RaftOutbox::new(sender, RaftOutboxLimits::default())?.binding(
         LANE,
