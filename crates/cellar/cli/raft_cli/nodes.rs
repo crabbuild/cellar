@@ -2,7 +2,7 @@
 
 //! Node receipts remain historical; validate their exact request before display.
 use super::*;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetNodeAcceptance, RaftFleetNodeAction, RaftFleetNodeCapacity, RaftFleetNodeStatus,
     RaftFleetRegisterNode,
 };

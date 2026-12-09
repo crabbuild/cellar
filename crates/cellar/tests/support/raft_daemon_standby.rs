@@ -2,7 +2,7 @@
 
 //! A separately owned repair destination with public capacity admission.
 use super::*;
-use cellar::management::{RaftFleetNodeDescriptor, RaftFleetNodeStatus};
+use cellar::fleet::management::{RaftFleetNodeDescriptor, RaftFleetNodeStatus};
 use cellar::raft::hosting::{
     FleetCapacityAttestation, FleetDockerIsolation, FleetNodeState, RaftCellsOperator,
     RaftManagedHostOptions,

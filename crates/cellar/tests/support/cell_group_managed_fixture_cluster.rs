@@ -306,7 +306,7 @@ pub enum FirstGroupSetup {
 
 #[derive(Default)]
 struct StartOptions {
-    partitions: Option<cellar::management::RaftFleetAutomaticPartitionOptions>,
+    partitions: Option<cellar::fleet::management::RaftFleetAutomaticPartitionOptions>,
     roots: Option<Vec<tempfile::TempDir>>,
     filesystems: Option<Vec<Arc<dyn cellar_ltx::FileSystem>>>,
 }
@@ -485,7 +485,7 @@ impl ManagedCluster {
         rooted: bool,
         spares: &[u8],
         store: Arc<fault::Store>,
-        partitions: cellar::management::RaftFleetAutomaticPartitionOptions,
+        partitions: cellar::fleet::management::RaftFleetAutomaticPartitionOptions,
     ) -> Result<Self> {
         let first = Fixture::with_store(rooted, counter_class()?, store).await?;
         Box::pin(Self::start_configured(
@@ -644,9 +644,9 @@ impl ManagedCluster {
                 config.host.automatic_partitions = options.partitions.clone().map(|mut options| {
                     options.service.transition.coordinate = i == 3;
                     options.service.execution = if i == 3 {
-                        cellar::management::RaftFleetPartitionExecutionPolicy::Complete
+                        cellar::fleet::management::RaftFleetPartitionExecutionPolicy::Complete
                     } else {
-                        cellar::management::RaftFleetPartitionExecutionPolicy::AdmissionOnly
+                        cellar::fleet::management::RaftFleetPartitionExecutionPolicy::AdmissionOnly
                     };
                     options
                 });

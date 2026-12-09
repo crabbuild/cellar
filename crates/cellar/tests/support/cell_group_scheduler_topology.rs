@@ -2,7 +2,7 @@
 
 //! Real shared histories through the rooted topology owner and movement worker.
 use super::*;
-use cellar::management::RaftFleetBegin;
+use cellar::fleet::management::RaftFleetBegin;
 use cellar::raft::hosting::{
     FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
     FleetMovementServiceOptions, FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation,

@@ -2,7 +2,7 @@
 
 //! A fixture admin with the same routed control and CLI as an operator.
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFirstGroupPlan, RaftFleetFirstGroupVoter, RaftFleetStatus,
 };
 use cellar::raft::hosting::RaftManagedFirstGroupRequest;
@@ -102,7 +102,7 @@ impl OperatorCli {
                         name: FLEET.into(),
                         environment: "fixture".into(),
                     },
-                    client: cellar::management::FleetClient::new(bucket, false)
+                    client: cellar::fleet::management::FleetClient::new(bucket, false)
                         .with_raft_fleet(control),
                 },
             )]),

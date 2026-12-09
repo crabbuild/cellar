@@ -2115,7 +2115,9 @@ async fn management_resource_writes_survive_forced_owner_closure() -> Result<()>
 
 async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
     use base64::Engine;
-    use cellar::management::{EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition};
+    use cellar::fleet::management::{
+        EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition,
+    };
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2319,7 +2321,7 @@ async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<()> {
-    use cellar::management::{FleetClient, PageRequest};
+    use cellar::fleet::management::{FleetClient, PageRequest};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2443,7 +2445,7 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_work() -> Result<()> {
-    use cellar::management::{FleetClient, NodeAction, StopMode};
+    use cellar::fleet::management::{FleetClient, NodeAction, StopMode};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());

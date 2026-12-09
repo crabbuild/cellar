@@ -2,7 +2,7 @@
 
 //! Node-owned automatic selection, cold recovery and joined cancellation.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetFailure, RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlanContext,
     RaftFleetPartitionPlanner, RaftFleetPartitionPressure, RaftFleetPartitionRecommendation,
     RaftFleetPartitionService, RaftFleetPartitionServiceOptions,

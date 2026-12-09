@@ -2,7 +2,7 @@
 
 //! Submit once, validate the exact human scope, then poll only read-only status.
 use super::*;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction, RaftFleetMaintenancePhase,
     RaftFleetMaintenanceStatus, RaftFleetNodeOperation,
 };

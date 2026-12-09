@@ -106,7 +106,7 @@ async fn fixture_with_cells(
                             name: id.into(),
                             environment: "test".into(),
                         },
-                        client: cellar::management::FleetClient::new(store, false),
+                        client: cellar::fleet::management::FleetClient::new(store, false),
                     },
                 );
             }
@@ -502,7 +502,7 @@ async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_wri
 
 #[tokio::test]
 async fn stop_receipt_reconciles_only_its_actor_target_and_joined_proof() {
-    use cellar::management::{StopMode, StopProof, StopReceipt};
+    use cellar::fleet::management::{StopMode, StopProof, StopReceipt};
     use sha2::{Digest, Sha256};
     let (dir, app, domain) = fixture().await;
     let audit = AuditStore::open(&dir.path().join("audit.sqlite")).unwrap();
@@ -552,7 +552,7 @@ async fn stop_receipt_reconciles_only_its_actor_target_and_joined_proof() {
         domain_joined: false,
         error: None,
         proof: Some(StopProof {
-            raft: cellar::management::RaftStopProof::NotRegistered,
+            raft: cellar::fleet::management::RaftStopProof::NotRegistered,
             mode: StopMode::Handoff,
             ingress_drained: true,
             application_work_drained: true,

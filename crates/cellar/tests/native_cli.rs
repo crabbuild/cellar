@@ -253,7 +253,7 @@ fn stream_operator_cli_refuses_invalid_inputs_before_fleet_access() -> Result<()
 /// route against a private local object store. No live fleet or user state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standalone_host_adopts_cron_configuration_and_joins_before_stop_receipt() -> Result<()> {
-    use cellar::management::{FleetClient, NodeAction, PageRequest, StopMode};
+    use cellar::fleet::management::{FleetClient, NodeAction, PageRequest, StopMode};
     use serde_json::json;
     use std::time::Duration;
     let directory = tempfile::tempdir()?;

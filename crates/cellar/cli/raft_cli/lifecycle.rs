@@ -2,7 +2,7 @@
 
 //! Advance acknowledged verification steps; never retry an unknown mutation.
 use super::*;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetEvacuationAcceptance, RaftFleetEvacuationPhase, RaftFleetEvacuationStatus,
 };
 

@@ -2,7 +2,7 @@
 
 //! Bounded control work over actual groups created by the standard planner.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetAutomaticPartitionOptions, RaftFleetPartitionExecutionPolicy,
     RaftFleetPartitionPlacementPolicy, RaftFleetPartitionServiceOptions,
     RaftFleetTransitionServiceOptions,

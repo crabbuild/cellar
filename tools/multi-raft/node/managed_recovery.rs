@@ -3,7 +3,7 @@
 //! One bounded controller step per process. Descriptive IDs reopen SDK proofs;
 //! no serialized receipt, observation or local cache grants serving authority.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode,
     RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
     RaftFleetOutcome, RaftFleetRegisterNode, RaftFleetStableRecoveryBasis,

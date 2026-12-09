@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetFailure, RaftFleetParkRequest, RaftFleetParkStatus, RaftFleetWakeStatus,
 };
 use serde::{Deserialize, Serialize};

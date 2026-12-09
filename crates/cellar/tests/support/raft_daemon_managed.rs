@@ -3,7 +3,7 @@
 //! Cold RF3 startup on the daemon's public SDK boundary with fixture capacity.
 use super::*;
 use cellar::bucket::{Bucket, StaticCredentials};
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFirstGroupStandby, RaftFleetNodeAcceptance, RaftFleetParkPhase,
     RaftFleetParkRequest, RaftFleetParkStatus, RaftFleetTransitionGroup, RaftFleetWakeStatus,
 };

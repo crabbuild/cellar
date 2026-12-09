@@ -25,7 +25,7 @@ mod archive_fault;
 #[allow(dead_code)]
 #[path = "cell_group_managed_stable_recovery.rs"]
 pub(crate) mod stable;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
     RaftFleetTransitionAdmission, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
@@ -1689,7 +1689,7 @@ pub(crate) async fn recover_selected(
         TIMEOUT,
     ))
     .await?;
-    let portable: cellar::management::RaftFleetTransitionRecoverySelection =
+    let portable: cellar::fleet::management::RaftFleetTransitionRecoverySelection =
         serde_json::from_slice(&serde_json::to_vec(&portable)?)?;
     let challenge: serde_json::Value = serde_json::from_slice(&challenge)?;
     ensure!(challenge["request_digest"] == portable.fence_digest);
@@ -3084,7 +3084,7 @@ async fn admit_merge(
     child: GroupHistory,
     operation: ProposalId,
 ) -> Result<(
-    cellar::management::RaftFleetTransitionAdmission,
+    cellar::fleet::management::RaftFleetTransitionAdmission,
     FleetSnapshot,
 )> {
     let fixture = &cluster.fixtures[0];
@@ -3780,7 +3780,7 @@ async fn start_voter(
 }
 
 fn assert_recovery_lineages(
-    restored: &cellar::management::RaftFleetVerifiedTransitionRecovery,
+    restored: &cellar::fleet::management::RaftFleetVerifiedTransitionRecovery,
     expected: &[(GroupHistory, usize, FleetNodeSpec)],
 ) -> Result<()> {
     let required = restored.required_voter_lineages();

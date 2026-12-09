@@ -29,7 +29,7 @@ mod fanout;
 mod segment_credit;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
     RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild, RaftFleetTransitionGroup,

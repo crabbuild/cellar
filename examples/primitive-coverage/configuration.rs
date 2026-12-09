@@ -301,8 +301,8 @@ impl Config {
     pub fn connection(
         &self,
         declarations: &[RaftNamespaceRegistration],
-    ) -> Result<cellar::management::RaftFleetConnection> {
-        use cellar::management::{
+    ) -> Result<cellar::fleet::management::RaftFleetConnection> {
+        use cellar::fleet::management::{
             RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
         };
         Ok(RaftFleetConnection {

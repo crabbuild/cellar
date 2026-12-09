@@ -107,7 +107,7 @@ pub struct RaftHostOptions {
     pub settle_periodic_raft_purges: bool,
     /// Standard RF3 split/merge planning and execution owned by this node. Uses
     /// compiled managed namespaces and the existing archive verifier resources.
-    pub automatic_partitions: Option<crate::management::RaftFleetAutomaticPartitionOptions>,
+    pub automatic_partitions: Option<crate::fleet::management::RaftFleetAutomaticPartitionOptions>,
     /// Whole-fleet replica balancing and optional permanently fenced repair.
     /// Shares the node's sole movement/cleanup worker and installed resources.
     pub automatic_topology: Option<super::fleet_catalog::FleetAutomaticTopologyOptions>,

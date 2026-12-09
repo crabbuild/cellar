@@ -2,7 +2,7 @@
 
 //! Rebuild a durable pre-copy from the same real managed archive hold.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
     RaftFleetTransitionChildStep, RaftFleetTransitionGroup, RaftFleetTransitionPrepareRequest,

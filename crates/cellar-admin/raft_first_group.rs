@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetFailure, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
     RaftFleetFirstGroupPublish,
 };

@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetEvacuationAcceptance, RaftFleetEvacuationProgress, RaftFleetFailure,
     RaftFleetNodeCancel, RaftFleetNodeOperation, RaftFleetNodeRemove, RaftFleetNodeStop,
 };

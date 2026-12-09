@@ -4,7 +4,7 @@
 //! the operator stopped waiting for the exact durable receipt.
 use super::*;
 use crate::{
-    management::RaftFleetPreparedRecoveryRange,
+    fleet::management::RaftFleetPreparedRecoveryRange,
     raft::{
         catalog::{CatalogError, CellGroupRecoveryError, ManagedRecoveryVoterSeed},
         completion::RuntimeError,

@@ -49,8 +49,8 @@ struct State {
     closing: bool,
     next: u64,
     slots: [Option<Entry>; 9],
-    partition: Option<crate::management::RaftFleetPartitionService>,
-    partition_config: Option<crate::management::ConfiguredPartition>,
+    partition: Option<crate::fleet::management::RaftFleetPartitionService>,
+    partition_config: Option<crate::fleet::management::ConfiguredPartition>,
     topology: Option<crate::raft::fleet_catalog::FleetMovementService>,
     topology_config: Option<crate::raft::fleet_catalog::ConfiguredAutomaticTopology>,
 }
@@ -212,8 +212,8 @@ impl RaftCells {
 
     pub(crate) fn configure_automatic_partitions(
         &self,
-        control: crate::management::RaftFleetControl,
-        options: crate::management::RaftFleetAutomaticPartitionOptions,
+        control: crate::fleet::management::RaftFleetControl,
+        options: crate::fleet::management::RaftFleetAutomaticPartitionOptions,
     ) -> Result<(), FleetCatalogError> {
         let mut state = self
             .handle
@@ -225,13 +225,14 @@ impl RaftCells {
         if state.closing || state.partition_config.is_some() {
             return Err(FleetCatalogError::Conflict);
         }
-        state.partition_config = Some(crate::management::ConfiguredPartition { control, options });
+        state.partition_config =
+            Some(crate::fleet::management::ConfiguredPartition { control, options });
         Ok(())
     }
 
     pub(crate) fn retain_partition_service(
         &self,
-        service: crate::management::RaftFleetPartitionService,
+        service: crate::fleet::management::RaftFleetPartitionService,
     ) -> Result<(), FleetCatalogError> {
         let mut state = self
             .handle
@@ -449,7 +450,7 @@ impl RaftCellsOperator<'_> {
     /// Advisory status for partition management started by host configuration.
     pub fn partition_service_status(
         &self,
-    ) -> Option<crate::management::RaftFleetPartitionServiceStatus> {
+    ) -> Option<crate::fleet::management::RaftFleetPartitionServiceStatus> {
         self.cells
             .handle
             .core
@@ -485,7 +486,7 @@ impl RaftCellsOperator<'_> {
     pub async fn resume_automatic_partitions(
         &self,
         timeout: Duration,
-    ) -> Result<(), crate::management::RaftFleetFailure> {
+    ) -> Result<(), crate::fleet::management::RaftFleetFailure> {
         let config = {
             let state = self
                 .cells

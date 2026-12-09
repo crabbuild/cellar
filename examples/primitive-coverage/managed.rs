@@ -10,7 +10,7 @@ use crate::configuration::{
     PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::RaftFleetControl;
+use cellar::fleet::management::RaftFleetControl;
 use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, CellGroupStartupError, DirectoryLimits,
     FleetCapacityAttestation, FleetCatalog, FleetNodeSpec, FleetReplicaSeparation,
@@ -370,7 +370,7 @@ pub async fn operator(
                     name: FLEET.into(),
                     environment: "primitive-coverage".into(),
                 },
-                client: cellar::management::FleetClient::new(bucket, false)
+                client: cellar::fleet::management::FleetClient::new(bucket, false)
                     .with_raft_fleet(control),
             },
         )]),

@@ -2,7 +2,7 @@
 
 //! Root cancellation competes with actual delayed child reservation CAS writes.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
 };
 use cellar::raft::hosting::FleetRequestIdentity;

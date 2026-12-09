@@ -2,7 +2,7 @@
 
 //! Public maintenance consent and paused retained startup across daemon processes.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetMaintenancePhase, RaftFleetMaintenanceStatus, RaftFleetNodeStatus,
 };
 use cellar::raft::hosting::{

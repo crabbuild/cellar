@@ -30,7 +30,7 @@ mod reclamation;
 mod settlement;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetTransitionAdmission,
     RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup, RaftFleetTransitionPartition,

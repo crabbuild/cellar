@@ -13,7 +13,7 @@ pub mod storage_fault;
 pub mod managed_fixture;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFirstGroupVoter, RaftFleetParkPhase, RaftFleetParkRequest,
     RaftFleetParkStatus, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionGroup, RaftFleetTransitionPartition,
@@ -576,7 +576,7 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
         .await
         .expect_err("lost admission confirmation must be an unknown result");
     ensure!(
-        lost.outcome == cellar::management::RaftFleetOutcome::Unknown,
+        lost.outcome == cellar::fleet::management::RaftFleetOutcome::Unknown,
         "wrong lost-confirmation outcome: {lost:?}"
     );
     let pending = control
@@ -873,10 +873,10 @@ async fn exercise_park_admission(
     ensure!(
         matches!(
             failure.code,
-            cellar::management::RaftFleetFailureCode::WaitTimeout
-                | cellar::management::RaftFleetFailureCode::Blocked
-                | cellar::management::RaftFleetFailureCode::Busy
-                | cellar::management::RaftFleetFailureCode::Unavailable
+            cellar::fleet::management::RaftFleetFailureCode::WaitTimeout
+                | cellar::fleet::management::RaftFleetFailureCode::Blocked
+                | cellar::fleet::management::RaftFleetFailureCode::Busy
+                | cellar::fleet::management::RaftFleetFailureCode::Unavailable
         ),
         "unexpected park refusal: {failure:?}"
     );
@@ -1041,9 +1041,9 @@ async fn exercise_topology_park_admission(cluster: &mut ManagedCluster) -> Resul
     ensure!(
         matches!(
             rejected.code,
-            cellar::management::RaftFleetFailureCode::Conflict
-                | cellar::management::RaftFleetFailureCode::Blocked
-                | cellar::management::RaftFleetFailureCode::Busy
+            cellar::fleet::management::RaftFleetFailureCode::Conflict
+                | cellar::fleet::management::RaftFleetFailureCode::Blocked
+                | cellar::fleet::management::RaftFleetFailureCode::Busy
         ),
         "unexpected topology park refusal: {rejected:?}"
     );

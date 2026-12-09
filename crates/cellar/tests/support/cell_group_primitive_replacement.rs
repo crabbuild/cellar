@@ -9,7 +9,7 @@ use super::{
     primitive_driver::{Deployment, ObservedGroup, Slot},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::management::{RaftFleetNodeCapacity, RaftFleetStatus};
+use cellar::fleet::management::{RaftFleetNodeCapacity, RaftFleetStatus};
 use cellar::raft::hosting::{
     FleetCapacityAttestation, FleetResourceAttestation, FleetResourceBounds,
 };

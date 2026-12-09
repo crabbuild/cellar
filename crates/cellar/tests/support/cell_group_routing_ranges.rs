@@ -2,7 +2,7 @@
 
 //! Live split publications preserve unrelated cached routes and logical cells.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFirstGroupVoter, RaftFleetTransitionAdmissionRequest,
     RaftFleetTransitionChild, RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup,
     RaftFleetTransitionPartition, RaftFleetTransitionService, RaftFleetTransitionServiceOptions,

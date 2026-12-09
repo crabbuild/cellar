@@ -3,7 +3,7 @@
 //! Filesystem isolation, transaction authority and retained RF3 recovery.
 
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
 use cellar::raft::hosting::RaftCellsOperator;

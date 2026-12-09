@@ -2,7 +2,7 @@
 
 //! Process-boundary input; credentials never enter canonical fleet requests.
 use super::*;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetBegin, RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation,
     RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
     RaftFleetMaintenanceAction, RaftFleetMaintenanceCancel, RaftFleetMaintenancePrepare,

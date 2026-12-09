@@ -10,7 +10,7 @@ mod maintenance;
 mod nodes;
 mod options;
 mod park;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetAcceptance, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupStage,
     RaftFleetMovements, RaftFleetOperation, RaftFleetOutcome, RaftFleetStatus,
     RaftFleetTransitionActivation, RaftFleetTransitionAdmission,

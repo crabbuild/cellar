@@ -3,7 +3,7 @@
 //! Real operator CLI and admin admission for the managed fixture.
 
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupPublish,
     RaftFleetFirstGroupStandby, RaftFleetOutcome, RaftFleetTransitionActivation,
     RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,

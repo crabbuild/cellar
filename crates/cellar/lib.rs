@@ -499,8 +499,5 @@ pub fn worker_compat(metadata: &serde_json::Value) -> engine_api::Compat {
     }
 }
 
-#[path = "fleet/management/mod.rs"]
-pub mod management;
-
 #[path = "deployment/cron.rs"]
 mod deployment_cron;

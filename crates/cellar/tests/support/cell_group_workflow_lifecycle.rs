@@ -2,7 +2,7 @@
 
 //! Public Workflow journals and streams across managed voter replacement and wake.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
 use cellar::raft::hosting::RaftCellsOperator;

@@ -8,7 +8,7 @@ mod startup;
 
 use crate::*;
 use anyhow::Context;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetPreparedRecoveryRange, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };

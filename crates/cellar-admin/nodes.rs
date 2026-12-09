@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     Extension, Json,
 };
-use cellar::management::NodeAction;
+use cellar::fleet::management::NodeAction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

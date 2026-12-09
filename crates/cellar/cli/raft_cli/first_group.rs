@@ -2,7 +2,7 @@
 
 //! Operator receipts must match the exact first-group request.
 use super::*;
-use crate::management::{
+use crate::fleet::management::{
     RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
     RaftFleetFirstGroupStandby,
 };

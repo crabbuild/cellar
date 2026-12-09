@@ -2,7 +2,7 @@
 
 //! Configured RF3 placement drives actual SQL, archives, split and merge.
 use super::*;
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetAutomaticPartitionOptions, RaftFleetPartitionExecutionPolicy,
     RaftFleetPartitionPlacementPolicy, RaftFleetPartitionPressure, RaftFleetPartitionScheduler,
     RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,

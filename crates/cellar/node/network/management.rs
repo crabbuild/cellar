@@ -3,7 +3,7 @@
 //! Generation-bound private management. Human permission checks belong to the
 //! management host; this listener accepts only authenticated fleet requests.
 use super::*;
-use crate::management::{NodeAction, NodeRequest};
+use crate::fleet::management::{NodeAction, NodeRequest};
 
 pub(super) async fn handle(
     request: Request<Incoming>,

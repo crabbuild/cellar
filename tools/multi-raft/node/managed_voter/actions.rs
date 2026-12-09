@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::management::{
+use cellar::fleet::management::{
     RaftFleetNodeCapacity, RaftFleetTransitionActivationRequest,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceSealRequest,
