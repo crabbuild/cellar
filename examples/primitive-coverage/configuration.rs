@@ -118,6 +118,16 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
+/// Which declared definition each events resource deploys. A redeploy after
+/// retiring the initial resources selects their declared successors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Selection {
+    #[default]
+    Initial,
+    Successor,
+}
+
 /// One deployment of the probe and its selected binding namespaces. All
 /// groups share the image form and durability minimum the runner selected.
 #[derive(Clone, Debug, Deserialize)]
@@ -144,6 +154,9 @@ pub struct Config {
     /// declares exactly this many resources.
     #[serde(default)]
     pub occupancy: Option<usize>,
+    /// The deployment the runner selected for the events target's resources.
+    #[serde(default)]
+    pub selection: Selection,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -197,6 +210,10 @@ impl Config {
                 config.occupancy.is_none()
             },
             "the events target, and only it, declares an occupancy of one or two"
+        );
+        ensure!(
+            config.selection == Selection::Initial || config.target == Target::Events,
+            "only the events target selects a successor deployment"
         );
         ensure!(
             !config.binding_capacity

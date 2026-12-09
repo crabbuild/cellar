@@ -383,8 +383,6 @@
         "cellar::sdk::event_stream::Subscription::ack",
         "cellar::sdk::event_stream::Subscription::retry",
         "cellar::sdk::event_stream::Subscription::extend_until",
-        "cellar::sdk::consensus::RaftCells::activate_event_generation",
-        "cellar::sdk::Node::activate_event_resources",
         "cellar::sdk::Application::raft_event_definitions",
         "cellar::sdk::Context::stream",
         "cellar::sdk::EventLimits",
@@ -408,12 +406,6 @@
         "cellar::sdk::event_stream::Binding::validate",
         "cellar::sdk::event_stream::BindingConfig",
         "cellar::sdk::event_stream::BindingConfig::validate",
-        "cellar::sdk::event_stream::CatalogEntry",
-        "cellar::sdk::event_stream::CatalogListOptions",
-        "cellar::sdk::event_stream::CatalogNamespace",
-        "cellar::sdk::event_stream::CatalogNamespace::validate",
-        "cellar::sdk::event_stream::CatalogPage",
-        "cellar::sdk::event_stream::CatalogState",
         "cellar::sdk::event_stream::Change",
         "cellar::sdk::event_stream::ChangeAction",
         "cellar::sdk::event_stream::Configuration",
@@ -453,7 +445,6 @@
         "cellar::sdk::event_stream::Retention",
         "cellar::sdk::event_stream::Retirement",
         "cellar::sdk::event_stream::RetirementMode",
-        "cellar::sdk::event_stream::RetirementProof",
         "cellar::sdk::event_stream::RetirementStatus",
         "cellar::sdk::event_stream::SealStatus",
         "cellar::sdk::event_stream::SourceListOptions",
@@ -526,6 +517,43 @@
       "proof": "Target namespace Quorum/S3 append or checkpoint receipt, independent of source outbox proof",
       "ordering": "Ordered lanes, stable deliveries and generation-specific settlement",
       "recovery": "Recover records, checkpoints and original subscription receipts",
+      "case": "primitives_event_stream_outbox_inbox_replay",
+      "refusals": {}
+    },
+    {
+      "id": "event-catalog",
+      "family": "event-stream",
+      "symbols": [
+        "cellar::sdk::event_stream::CatalogEntry",
+        "cellar::sdk::event_stream::CatalogListOptions",
+        "cellar::sdk::event_stream::CatalogNamespace",
+        "cellar::sdk::event_stream::CatalogNamespace::validate",
+        "cellar::sdk::event_stream::CatalogPage",
+        "cellar::sdk::event_stream::CatalogState",
+        "cellar::sdk::event_stream::RetirementProof"
+      ],
+      "owners": [
+        "crates/cellar/application/event_stream/catalog_inventory.rs",
+        "crates/cellar/application/event_stream/retirement_proof.rs",
+        "crates/cellar/runtime/catalog_control.rs",
+        "crates/cellar/node/catalog_operator.rs",
+        "crates/cellar/fleet/management/events.rs"
+      ],
+      "schemas": [
+        "Catalog pages and terminal retirement proofs"
+      ],
+      "bindings": [
+        "Authenticated EventStream catalog operator"
+      ],
+      "state": "ephemeral",
+      "provider": "none",
+      "paths": [
+        "admin"
+      ],
+      "permission": "Peer-authenticated operator with the exact catalog namespace",
+      "proof": "Read-only: catalog pages and retirement proofs read committed catalog rows through the catalog leader and acknowledge no mutation",
+      "ordering": "Pages ascend by resource identity, and a cursor continues only the catalog that issued it",
+      "recovery": "Re-read at the current catalog leader; a retired resource keeps its tombstone and terminal receipt",
       "case": "primitives_event_stream_outbox_inbox_replay",
       "refusals": {}
     },
@@ -2910,7 +2938,9 @@
         "cellar::sdk::consensus::RaftNodeShutdownReport",
         "cellar::sdk::consensus::VoterPolicy",
         "cellar::sdk::SignedPeerTransport",
-        "cellar::sdk::SignedPeerTransport::from_clients"
+        "cellar::sdk::SignedPeerTransport::from_clients",
+        "cellar::sdk::consensus::RaftCells::activate_event_generation",
+        "cellar::sdk::Node::activate_event_resources"
       ],
       "owners": [
         "crates/cellar/sdk.rs",
@@ -2931,7 +2961,9 @@
         "crates/cellar/node/mod.rs",
         "crates/cellar/observability/event_metrics.rs",
         "crates/cellar/runtime/generation.rs",
-        "crates/cellar/runtime/policy.rs"
+        "crates/cellar/runtime/policy.rs",
+        "crates/cellar/node/event_resources.rs",
+        "crates/cellar/application/consensus/group_client/event_activation.rs"
       ],
       "schemas": [],
       "bindings": [

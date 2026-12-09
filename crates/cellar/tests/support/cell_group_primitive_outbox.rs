@@ -16,7 +16,7 @@
 use super::{
     evidence::OutcomeKind,
     primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record},
-    primitive_events::{self as events, Call, Records},
+    primitive_events::{self as events, identity, send, Call, Records},
     primitive_relay::Relay,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -117,17 +117,6 @@ pub struct Outbox {
     pending: BTreeMap<Path, Call>,
     /// The source lane identity every path observed before the seal.
     lane: Option<Value>,
-}
-
-async fn send(
-    deployment: &Deployment,
-    slot: usize,
-    path: Path,
-    operation: &'static str,
-    fields: Value,
-) -> Result<Value> {
-    let call = Call::new(path, operation, fields)?;
-    call.send(deployment, call.base(deployment, slot)).await
 }
 
 /// The source page once the stream has accepted `settled` notes and none
@@ -411,10 +400,7 @@ impl Outbox {
     /// Every path seals the source lane with one operation, so the later
     /// paths replay the first seal. The stream must accept the terminal note.
     async fn seal(&mut self, deployment: &Deployment) -> Result<()> {
-        let mut operation = [0u8; 16];
-        getrandom::fill(&mut operation)
-            .map_err(|error| anyhow::anyhow!("seal operation identity: {error}"))?;
-        let operation = hex::encode(operation);
+        let operation = identity()?;
         let expected = json!({
             "seal": {"lane": self.lane.clone().context("unobserved source lane")?, "operation": operation, "terminal": NOTES},
             "page": lane(NOTES, "sealed", json!("accepted")),

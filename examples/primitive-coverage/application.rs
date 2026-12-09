@@ -124,7 +124,7 @@ pub fn deployment(
         // The stream and catalog classes are reserved and fleet-wide; the
         // script exports only the probe, as event applications do.
         primary.options.do_classes = vec![PROBE.into()];
-        primary.event_streams = events::definitions(occupancy);
+        primary.event_streams = events::deployed(occupancy, config.selection);
         primary.options.stream_bindings = events::stream_bindings(occupancy);
     }
     if target == Target::Queue {
@@ -400,11 +400,8 @@ pub fn application(
         ))
     })
     .raft_primitives()?;
-    for definition in effects
-        .as_ref()
-        .map_or_else(Vec::new, |effects| events::definitions(effects.occupancy()))
-    {
-        native = native.raft_event_stream(definition)?;
+    if let Some(effects) = &effects {
+        native = events::declare(native, effects.occupancy())?;
     }
     let native = native.raft_cell(
         probe(
@@ -437,6 +434,9 @@ pub fn application(
         }
         None => native,
     });
+    if let Some(effects) = &effects {
+        effects.observe(native.clone())?;
+    }
     let router = axum::Router::new()
         .fallback(axum_request)
         .layer(axum::Extension((token, target, case12, effects)));
