@@ -605,10 +605,10 @@ impl StatefulSource {
     }
 
     /// Sends the next command under the cell's sequence contract. A reply, or a
-    /// definite `Interrupted` with committed checkpoints, uses up its number.
-    /// Any other definite refusal did not commit, so the next command reuses
-    /// the number. An ambiguous outcome may have committed, and only the
-    /// identical command may resend its number, so the fixture stops there.
+    /// definite `Interrupted` of this command, uses up its number. Any other
+    /// definite refusal did not commit, so the next command reuses the number.
+    /// An ambiguous outcome may have committed, and only the identical command
+    /// may resend its number, so the fixture stops there.
     async fn call(&mut self, cluster: &ManagedCluster, method: &str) -> Result<Vec<u8>> {
         let sequence = self.sequence + 1;
         let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
@@ -637,9 +637,11 @@ impl StatefulSource {
             !error.ambiguous,
             "stateful KV {method}: ambiguous outcome at sequence {sequence}: {error}"
         );
+        // Only an interruption of this command commits its number, as in
+        // `CellCommandError::proves_interruption`.
         if matches!(
             error.cause.refusal(),
-            Some(CommandFailure::Interrupted { .. })
+            Some(CommandFailure::Interrupted { command, .. }) if *command == error.command
         ) {
             self.sequence = sequence;
         }
