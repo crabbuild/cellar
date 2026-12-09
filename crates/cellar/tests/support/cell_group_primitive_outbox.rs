@@ -133,8 +133,9 @@ async fn settled_page(
     loop {
         let page = send(deployment, slot, path, "outbox", json!({})).await?;
         let lane = &page["lanes"][0];
+        let through = lane["revision"]["settled_through"].as_str();
         if page["pending_rows"] == "0"
-            && lane["revision"]["settled_through"] == settled.to_string()
+            && through.and_then(|through| through.parse().ok()) == Some(settled)
             && (!sealed || lane["seal_state"] == "accepted")
         {
             return Ok(page);
