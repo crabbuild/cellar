@@ -3,12 +3,12 @@
 //! Rooted stop, return and resume after a whole-group repair.
 
 use super::{movement::*, *};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, FleetRequestIdentity,
     LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
     RaftGroupPlacement,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     FleetRestartGateRequest, FleetRestartHistoryProgress, FleetRestartOfflineRequest,
     FleetRestartReadyRequest, FleetRestartRequest, FleetRestartResumeCompleteRequest,
     FleetRestartResumePhase, FleetRestartResumeProgress, FleetRestartResumeRequest,

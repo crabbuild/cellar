@@ -2,8 +2,8 @@
 
 //! The receiving process independently resolves its current canonical permit.
 use super::*;
+use crate::raft::hosting::{LearnerActivation, RaftCellsOperator};
 use crate::raft::member_state::RepairStep;
-use crate::raft_hosting::{LearnerActivation, RaftCellsOperator};
 use cellar_logic::consensus::{LogIndex, MemberId};
 
 impl FleetHostAuthorization {
@@ -231,9 +231,9 @@ impl FleetHostAuthorization {
     }
 }
 
-fn control_failure(error: crate::raft_hosting::CellGroupControlError) -> FleetCatalogError {
+fn control_failure(error: crate::raft::hosting::CellGroupControlError) -> FleetCatalogError {
     use crate::raft::completion::RuntimeError;
-    use crate::raft_hosting::CellGroupControlError;
+    use crate::raft::hosting::CellGroupControlError;
     match error {
         CellGroupControlError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,
         CellGroupControlError::Refused(RuntimeError::Overloaded) => FleetCatalogError::Overloaded,
@@ -247,9 +247,9 @@ fn control_failure(error: crate::raft_hosting::CellGroupControlError) -> FleetCa
     }
 }
 
-fn startup_failure(error: crate::raft_hosting::CellGroupStartupError) -> FleetCatalogError {
+fn startup_failure(error: crate::raft::hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
-    use crate::raft_hosting::CellGroupStartupError;
+    use crate::raft::hosting::CellGroupStartupError;
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

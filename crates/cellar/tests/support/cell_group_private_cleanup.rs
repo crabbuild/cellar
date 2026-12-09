@@ -5,7 +5,7 @@
 
 use super::rpc_progress::physical;
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::{path::PathBuf, sync::atomic::AtomicBool, sync::Condvar};
 
 #[path = "cell_group_private_cleanup_lifecycle.rs"]

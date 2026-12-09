@@ -3,7 +3,7 @@
 //! Exact shared-group membership permits through rooted managed movement APIs.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftCellsOperator,
     RaftGroupAssignment, RaftGroupPlacement, RepairStep,
 };

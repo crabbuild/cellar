@@ -3,8 +3,8 @@
 //! Three physical runtimes use the production transport and real TLS sockets.
 use super::*;
 use cellar::peer_auth::PeerAuth;
-use cellar::raft_hosting::RaftPeerNode;
-use cellar::raft_verification::GroupRoute as TransportRoute;
+use cellar::raft::hosting::RaftPeerNode;
+use cellar::raft::verification::GroupRoute as TransportRoute;
 use tokio::net::TcpListener;
 
 pub(super) fn tls() -> Result<RaftTls> {

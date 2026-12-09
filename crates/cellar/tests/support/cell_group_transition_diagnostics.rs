@@ -2,7 +2,7 @@
 
 //! Retained diagnostics never supply admission, recovery or capacity proof.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 

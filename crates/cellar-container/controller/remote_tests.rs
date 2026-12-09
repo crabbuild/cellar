@@ -243,7 +243,7 @@ fn claim(identity: &BackendIdentity, namespace: u8, sequence: u64) -> Result<Exe
     };
     let mut hash = Sha256::new();
     hash.update(b"cellar-provider-execution-resource-1");
-    hash.update(cellar::raft_verification::cell_groups::cell_image_history_digest(&history));
+    hash.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     hash.update((identity.binding.len() as u16).to_be_bytes());
     hash.update(identity.binding.as_bytes());
     let key: [u8; 32] = hash.finalize().into();

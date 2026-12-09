@@ -3,7 +3,7 @@
 //! An admitted callback keeps its exact checkpoint while S3 output slots are held.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Clone, Copy, Debug)]
 pub enum End {

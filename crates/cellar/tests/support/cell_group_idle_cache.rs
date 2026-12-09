@@ -2,7 +2,7 @@
 
 //! Disposable SQL state is never a committed base or receipt authority.
 use super::*;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn idle_cache_reopens_exact_base() -> Result<()> {

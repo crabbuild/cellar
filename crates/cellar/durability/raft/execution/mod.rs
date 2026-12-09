@@ -33,7 +33,7 @@ use crate::application::consensus::{
     command_request_digest, CommandAdmission, CommittedVersion, OperationContract, OperationKind,
     ProtocolError, RaftClass, RegistrationError,
 };
-use crate::raft_hosting::EnvelopeLimits;
+use crate::raft::hosting::EnvelopeLimits;
 use crate::storage::{CommandInputs, CommandTransaction};
 use cellar_logic::consensus::Durability;
 use cellar_logic::consensus::{

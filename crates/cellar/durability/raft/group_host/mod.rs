@@ -26,7 +26,7 @@ pub(crate) mod test_support;
 
 use super::cell_groups::*;
 use crate::application::consensus::{RaftCells, RaftClass};
-use crate::raft_hosting::{RaftCellsOperator, VersionKeys};
+use crate::raft::hosting::{RaftCellsOperator, VersionKeys};
 use cellar_logic::cell_group::GroupHistory;
 use std::{path::PathBuf, sync::Arc};
 

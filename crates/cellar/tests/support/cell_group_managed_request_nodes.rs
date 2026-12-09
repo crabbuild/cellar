@@ -2,11 +2,11 @@
 
 //! Managed node owners and physical inventory for the public request drill.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
     RaftGroupAssignment, RaftGroupPlacement,
 };
-use cellar::raft_verification::cell_groups::cell_routing_key;
+use cellar::raft::verification::cell_groups::cell_routing_key;
 
 pub(super) const INGRESS: usize = 3;
 

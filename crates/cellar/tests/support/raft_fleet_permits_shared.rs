@@ -2,7 +2,7 @@
 
 //! Managed voter lifecycle and exact typed permit operations for the native suite.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupQuorumMembership, FleetCatalog, FleetGroupAuthorization, FleetMembershipPermit,
     FleetMembershipStatus, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
     FleetPermitAuthorization, LearnerActivation, NodeRaft, RaftCellsOperator, RaftGroupHandle,

@@ -3,7 +3,7 @@
 //! Retained event metadata selects history without a redundant name barrier.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn count(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     cluster.hosts.iter().try_fold(0, |total, host| {

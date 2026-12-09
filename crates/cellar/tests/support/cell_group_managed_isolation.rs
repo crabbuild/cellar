@@ -4,13 +4,13 @@
 //! The fixture joins the complete Node before attesting isolation; it does not
 //! qualify a deployment's permanent process/launch fencing mechanism.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetIsolationAttestation, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
     FleetMovementRequest, FleetNodeIsolationRequest, FleetRequestIdentity,
     FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, NodeRaft,
     RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RepairPlan,
 };
-use cellar::raft_verification::FleetTable;
+use cellar::raft::verification::FleetTable;
 
 fn intent(id: u8, revision: u64) -> FleetRequestIdentity {
     let mut identity = request(id, revision);

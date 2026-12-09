@@ -2,7 +2,7 @@
 
 //! Read-only S3 results at a later cut, with bounded payload allocation.
 use super::*;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 
 #[path = "cell_group_s3_covered_prefix.rs"]
 mod covered_prefix;
@@ -750,7 +750,7 @@ pub(crate) async fn s3_receipt_minimums(rooted: bool, store: Arc<dyn ObjectStore
             let gateway = h.fixture.transports[0].install_cell_command_gateway(
                 h.dispatcher.clone(),
                 h.controllers[0].clone(),
-                cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     h.fixture.cell_options(&h.cell).await?,
                 )?,
             )?;
@@ -760,7 +760,7 @@ pub(crate) async fn s3_receipt_minimums(rooted: bool, store: Arc<dyn ObjectStore
                 .install_cell_query_group(h.fixture.tcp_route(h.route.history)?)?;
             router.grant(&h.fixture, 1)?;
             h.fixture.transports[0].grant_command_origin(
-                cellar::raft_hosting::NamespaceCommandOrigin {
+                cellar::raft::hosting::NamespaceCommandOrigin {
                     cluster: h.route.history.cluster,
                     namespace: h.route.history.namespace,
                     revision: 1,

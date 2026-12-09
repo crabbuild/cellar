@@ -7,7 +7,7 @@ use super::{
     shared_lifecycle::{check_checkpoint, check_retired, publish_neighbor, response},
 };
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar_python::PythonApplication;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};

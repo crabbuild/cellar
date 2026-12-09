@@ -3,7 +3,7 @@
 //! Public Node startup owns recovered activation and its shutdown lifetime.
 //! These are real files and quorum RPCs; fencing is a contract fixture.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupNodeArchiveOptions, DisasterFenceAuthority, NodeRaft, NodeRaftConfig,
     NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
     RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
@@ -100,14 +100,14 @@ async fn start(
         LogOpenMode::Resume,
     );
     log.max_groups = 2;
-    let mut host = cellar::raft_hosting::RaftHostOptions {
+    let mut host = cellar::raft::hosting::RaftHostOptions {
         max_groups: 2,
         max_input_bytes: 1024,
         ..Default::default()
     };
     host.execution.envelope.max_payload_bytes = 1024 * 1024;
     host.archive.limits.envelope = host.execution.envelope;
-    host.node_profile = Some(cellar::raft_hosting::RaftNodeProfile {
+    host.node_profile = Some(cellar::raft::hosting::RaftNodeProfile {
         pool: "recovery-fixture".into(),
         region: "local".into(),
         zone: format!("voter-{ordinal}"),

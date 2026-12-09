@@ -5,7 +5,7 @@
 use crate::reference_workload::{apply, decode, Change, State, Transition, READ_SQL};
 use crate::{counter, raft_groups::Layout};
 use anyhow::{ensure, Result};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::sync::{

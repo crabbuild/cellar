@@ -24,7 +24,7 @@ pub struct CellEnrollmentState {
 impl CellEnrollmentState {
     pub(crate) fn reserve_log(
         &self,
-        envelope: crate::raft_hosting::EnvelopeLimits,
+        envelope: crate::raft::hosting::EnvelopeLimits,
     ) -> Result<Arc<super::log_retention::LogReservation>, RuntimeError> {
         self.group
             .log_retention()

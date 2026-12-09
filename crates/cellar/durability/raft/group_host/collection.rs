@@ -9,7 +9,7 @@ use crate::application::consensus::{
 };
 use crate::asyncrt::DomainToken;
 use crate::raft::budget::{Budget, Permit};
-use crate::raft_hosting::CellGroupCollectionFailure;
+use crate::raft::hosting::CellGroupCollectionFailure;
 use cellar_ltx::internal::StoreError;
 use std::{sync::Arc, time::Duration};
 

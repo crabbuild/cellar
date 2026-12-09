@@ -8,7 +8,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
     CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,

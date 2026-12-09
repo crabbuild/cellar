@@ -33,7 +33,7 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::HttpResponse;
-use cellar::raft_hosting::{NodeRaft, NodeRaftConfig, NodeRaftListeners};
+use cellar::raft::hosting::{NodeRaft, NodeRaftConfig, NodeRaftListeners};
 use cellar::sdk::*;
 use std::{
     path::Path,
@@ -1142,7 +1142,7 @@ async fn start(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_node_joins_raft_service_with_retained_handles() -> Result<()> {
-    use cellar::raft_verification::*;
+    use cellar::raft::verification::*;
     use cellar_logic::consensus::{DiskLineage, NodeId, ProcessGeneration};
     let directory = tempfile::tempdir()?;
     let core = Executor::new("raft-embedded-core")?;

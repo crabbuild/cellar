@@ -2,8 +2,8 @@
 
 //! Cached advice cannot replace a current namespace command-origin grant.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, RaftCellsOperator};
-use cellar::raft_verification::TransportError;
+use cellar::raft::hosting::{NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::verification::TransportError;
 
 #[derive(Clone, Copy, Debug)]
 enum Caller {

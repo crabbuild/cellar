@@ -5,7 +5,7 @@
 use super::{shared_cluster, storage_fixture};
 use anyhow::{ensure, Context as _, Result};
 use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application};
 use reqwest::StatusCode;
 use serde_json::{json, Value};

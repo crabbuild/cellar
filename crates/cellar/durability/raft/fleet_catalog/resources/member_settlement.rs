@@ -3,7 +3,7 @@
 //! Spend a joined local engine receipt once; unknown occupancy remains charged.
 use super::*;
 use crate::raft::fleet_catalog::{deadline::Deadline, managed_source_settlement::SlotRelease};
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::{application::consensus::RaftCells, raft::storage::MemberReclaimAck};
 
 const KIND: u8 = 237;

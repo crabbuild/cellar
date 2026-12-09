@@ -4,7 +4,7 @@
 use super::*;
 pub(super) use crate::managed_fixture::archives::configure;
 use crate::managed_fixture::archives::{initialize, open_provisioning};
-use cellar::raft_hosting::{Catalog, CatalogOptions, RaftCellsOperator};
+use cellar::raft::hosting::{Catalog, CatalogOptions, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_dynamic_group_archives_and_joins_on_close() -> Result<()> {

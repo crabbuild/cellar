@@ -4,8 +4,8 @@
 use super::super::histories::validate_request;
 use super::super::nodes::{NodeRecord, NODE_KIND};
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
-use crate::raft_hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 const KIND: u8 = 63;

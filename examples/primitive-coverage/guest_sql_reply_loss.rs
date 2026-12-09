@@ -6,7 +6,7 @@ use crate::{
     guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     application::consensus::command_request_digest,
     sdk::consensus::{

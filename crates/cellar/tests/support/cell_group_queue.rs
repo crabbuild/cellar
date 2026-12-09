@@ -3,7 +3,7 @@
 //! Ordinary Queue producer, callback, settlement and autonomous restart on RF3.
 
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
     RaftManagedFirstGroupRequest, RouteEpoch,

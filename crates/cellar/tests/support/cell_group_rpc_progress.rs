@@ -3,7 +3,7 @@
 //! A proven callback is independent of later apply work for another cell.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use sha2::{Digest, Sha256};
 use std::sync::Condvar;
 
@@ -411,7 +411,7 @@ async fn run_mode_with_workers(
             }
             let group_hash: [u8; 32] = hash.finalize().into();
             let source_hash =
-                cellar::raft_verification::cell_groups::cell_image_history_digest(
+                cellar::raft::verification::cell_groups::cell_image_history_digest(
                     &source_history,
                 );
             ensure!(
@@ -427,7 +427,7 @@ async fn run_mode_with_workers(
                     ..source_history.clone()
                 })
                 .find(|history| {
-                    let hash = cellar::raft_verification::cell_groups::cell_image_history_digest(history);
+                    let hash = cellar::raft::verification::cell_groups::cell_image_history_digest(history);
                     u64::from_le_bytes(hash[..8].try_into().unwrap()) % workers as u64
                         == u64::from_le_bytes(group_hash[..8].try_into().unwrap()) % workers as u64
                 })

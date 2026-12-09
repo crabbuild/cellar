@@ -10,7 +10,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::management::{RaftFleetNodeCapacity, RaftFleetStatus};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetCapacityAttestation, FleetResourceAttestation, FleetResourceBounds,
 };
 use serde_json::{json, Value};

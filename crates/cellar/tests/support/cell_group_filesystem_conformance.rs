@@ -3,7 +3,7 @@
 //! Run the public native filesystem assertions on real shared RF3 storage.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{
     filesystem::{Directory, Errno, Filesystem, Policy},
     Storage,

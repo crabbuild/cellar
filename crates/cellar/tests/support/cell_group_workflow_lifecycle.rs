@@ -5,7 +5,7 @@ use super::*;
 use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use managed_fixture::movement;
 
 const STREAM_BYTES: usize = 128 * 1024 + 17;
@@ -116,7 +116,7 @@ async fn replace(
                 break;
             }
             Ok(_) => (),
-            Err(cellar::raft_verification::FleetCatalogError::Unconfirmed) => {
+            Err(cellar::raft::verification::FleetCatalogError::Unconfirmed) => {
                 let cut = catalog.read(TIMEOUT).await?;
                 let pending = catalog.pending_reservations(&cut, TIMEOUT).await?;
                 ensure!(

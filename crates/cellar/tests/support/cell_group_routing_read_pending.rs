@@ -2,7 +2,7 @@
 
 //! A later public read arrives while the first follower barrier is still pending.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 impl Drill<'_> {
     pub(super) async fn pending_late(

@@ -5,8 +5,8 @@
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::fleet_stop::BootBinding;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 pub use cellar_logic::raft_fleet::NodeHealth as FleetNodeHealth;
 use cellar_logic::raft_fleet::{HealthObservation, HealthPolicy, HealthTracker};

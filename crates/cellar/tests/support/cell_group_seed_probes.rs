@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 pub(super) async fn source_protocol(
     fixture: &RuntimeCluster,
-    route: &cellar::raft_verification::GroupRoute<GroupHistory>,
+    route: &cellar::raft::verification::GroupRoute<GroupHistory>,
     pool: &CellGroupCheckpointPool,
     registration: &mut CellGroupCheckpointRegistration,
 ) -> Result<()> {

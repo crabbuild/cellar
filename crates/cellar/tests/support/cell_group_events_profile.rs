@@ -3,7 +3,7 @@
 //! Opt-in, request-boundary observations; never read during the timed request.
 
 use super::*;
-use cellar::raft_hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 
 pub(super) fn before(cluster: &ManagedCluster) -> Option<Vec<RaftPerformanceSnapshot>> {
     (std::env::var("CELLAR_PROFILE_EVENT_CONSUME").as_deref() == Ok("1")).then(|| {

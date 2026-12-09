@@ -2,7 +2,7 @@
 
 //! Host/engine-lifetime observations with bounded storage and short lock scopes.
 use crate::asyncrt::DomainToken;
-use crate::raft_hosting::{
+use crate::raft::hosting::{
     RaftDurationBucket, RaftOperationPerformance, RaftPerformanceCounter, RaftPerformanceSnapshot,
 };
 use std::sync::{

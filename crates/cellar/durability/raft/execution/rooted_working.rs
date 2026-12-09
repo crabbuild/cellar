@@ -7,7 +7,7 @@ use super::{
     images::{Images, Options, RootState},
     *,
 };
-use crate::raft_hosting::{CellUpdate, ImageCommitment, LtxImage};
+use crate::raft::hosting::{CellUpdate, ImageCommitment, LtxImage};
 use crate::storage::CommandDatabase;
 use anyhow::{ensure, Result};
 use cellar_ltx::{

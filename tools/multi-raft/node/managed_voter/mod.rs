@@ -12,8 +12,8 @@ use cellar::management::{
     RaftFleetControl, RaftFleetPreparedRecoveryRange, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };
-use cellar::raft_hosting::{CellGroupRecoveryPool, FleetCatalog, RaftCellsOperator};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{CellGroupRecoveryPool, FleetCatalog, RaftCellsOperator};
+use cellar::raft::hosting::{
     FleetFencedTransitionRecovery, FleetRecoveryRangeReservation,
     FleetTransitionRecoveryReplacement,
 };

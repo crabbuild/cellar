@@ -3,7 +3,7 @@
 //! Node-owned stop observations. These are not deployment-fencing certificates
 //! or permission to delete active replica disks, even with complete S3 coverage.
 use crate::application::consensus::{CommandFailure, RaftCells};
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug)]
@@ -279,7 +279,7 @@ impl NodeLifecycle {
 
     pub(crate) fn performance(
         &self,
-    ) -> Result<Option<crate::raft_hosting::RaftPerformanceSnapshot>, CommandFailure> {
+    ) -> Result<Option<crate::raft::hosting::RaftPerformanceSnapshot>, CommandFailure> {
         Ok(self
             .sample_service()?
             .map(|service| RaftCellsOperator::new(&service).performance()))

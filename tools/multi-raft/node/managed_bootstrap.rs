@@ -6,7 +6,7 @@ use super::*;
 use cellar::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetNamespace, RaftFleetNamespaceScope,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetReplicaSeparation,
     FleetRequestIdentity, RaftManagedHostOptions,
 };

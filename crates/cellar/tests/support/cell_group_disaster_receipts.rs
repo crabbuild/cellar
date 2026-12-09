@@ -3,7 +3,7 @@
 //! Registered receipts and non-reusable client floors across a cold group seed.
 use super::*;
 use anyhow::ensure;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 #[path = "cell_group_disaster_public.rs"]
 mod public;
 use cellar::storage::CommandInputs;
@@ -525,7 +525,7 @@ impl Serving {
         for (node, voter) in quorum.voters.iter().enumerate() {
             transports.push(runtime_fixture::tcp::start(&voter.runtime, node).await?);
         }
-        let route = cellar::raft_verification::GroupRoute {
+        let route = cellar::raft::verification::GroupRoute {
             scope: quorum.route.history,
             schema_digest: quorum.route.schema_digest,
             revision: 1,

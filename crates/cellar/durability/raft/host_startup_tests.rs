@@ -3,6 +3,7 @@
 //! A startup error owns infrastructure until actual file-lock release.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::storage_fault as fault;
 use crate::raft::{
     catalog::{Catalog, CatalogOptions, InitialMember, NamespaceConfig},
@@ -16,7 +17,6 @@ use crate::raft::{
     transport_options::{RaftTls, TransportOptions},
     version::{VersionKeys, VersionSigningKey},
 };
-use crate::raft_hosting::RaftCellsOperator;
 use anyhow::Context as _;
 use cellar_logic::{
     cell_group::{CellId, CellRange, GroupHistory, RouteEpoch},

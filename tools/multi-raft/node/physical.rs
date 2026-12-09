@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar::raft_hosting::EnvelopeLimits;
+use cellar::raft::hosting::EnvelopeLimits;
 
 pub(super) struct Physical {
     pub pages: ManifestPageStore,
@@ -46,7 +46,7 @@ impl Physical {
 
     pub fn archive(
         self,
-        route: cellar::raft_verification::cell_groups::GroupRoute,
+        route: cellar::raft::verification::cell_groups::GroupRoute,
     ) -> Result<CellGroupArchiveStore> {
         Ok(CellGroupArchiveStore::new(
             route,
@@ -60,7 +60,7 @@ impl Physical {
 
     pub fn recover(
         self,
-        group: cellar::raft_verification::GroupLog<GroupHistory>,
+        group: cellar::raft::verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         Ok(CellGroupApplier::recover(
             group,
@@ -74,7 +74,7 @@ impl Physical {
 
     pub fn initial(
         mut self,
-        group: cellar::raft_verification::GroupLog<GroupHistory>,
+        group: cellar::raft::verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         let marker = group.group_manifest()?.context("initial manifest")?;
         let tree = ManifestTree::new(marker.route().clone(), Default::default())?;

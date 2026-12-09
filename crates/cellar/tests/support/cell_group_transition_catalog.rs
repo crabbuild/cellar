@@ -4,7 +4,7 @@
 use crate::{managed_fixture::fault, route};
 use anyhow::{Context as _, Result};
 use cellar::application::consensus::*;
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
 };
 use cellar::sdk::ExecutionDomain;

@@ -4,7 +4,7 @@
 //! and namespace policy. Secrets stay in private files the runner names here.
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::{Bucket, StaticCredentials};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
     CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,

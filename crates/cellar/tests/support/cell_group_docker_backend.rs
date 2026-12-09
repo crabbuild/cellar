@@ -5,7 +5,7 @@
 use super::docker_execution::LostReply;
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::raft_verification::cell_groups::cell_image_history_digest;
+use cellar::raft::verification::cell_groups::cell_image_history_digest;
 use cellar::sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture};
 use cellar_container::{
     controller::{

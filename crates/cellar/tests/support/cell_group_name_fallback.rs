@@ -3,7 +3,7 @@
 //! Automatic discovery must use ready peers while a local replica cannot apply.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub async fn run(
     rooted: bool,

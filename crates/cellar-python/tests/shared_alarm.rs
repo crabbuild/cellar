@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::consensus::*;
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 use serde_json::{json, Value};

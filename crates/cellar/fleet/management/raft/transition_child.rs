@@ -3,12 +3,12 @@
 //! Operator setup for a pending managed transfer child on one reserved voter.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::CatalogError,
     cell_groups::{CellGroupControllerError, TransitionPhase},
     completion::RuntimeError,
 };
-use crate::raft_hosting::RaftCellsOperator;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

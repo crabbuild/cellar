@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{HostRaft, RaftNamespaceRegistration};
+use cellar::raft::hosting::{HostRaft, RaftNamespaceRegistration};
 use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,

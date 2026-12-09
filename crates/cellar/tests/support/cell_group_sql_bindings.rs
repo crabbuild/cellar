@@ -3,7 +3,7 @@
 //! Public SQL bindings across separately managed RF3 source/database groups.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[path = "cell_group_sql_operator.rs"]
 mod operator;

@@ -18,8 +18,8 @@ mod service;
 
 use anyhow::{ensure, Context, Result};
 use cellar::application::consensus::*;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
-use cellar::raft_verification::{cell_groups::*, *};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     generation::{GenerationStore, ReadServices},

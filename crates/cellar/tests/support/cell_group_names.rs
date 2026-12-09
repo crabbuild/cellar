@@ -3,7 +3,7 @@
 //! Public name discovery selects an exact history through the shared runtime.
 
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 #[derive(Clone)]
 struct Target {
@@ -485,7 +485,7 @@ pub async fn run(
                     CellDispatchError::Runtime(
                         RuntimeError::DeadlineExceeded | RuntimeError::NotReady
                     ) | CellDispatchError::Transport(
-                        cellar::raft_verification::TransportError::Timeout
+                        cellar::raft::verification::TransportError::Timeout
                     )
                 ),
                 "automatic minority discovery lost its availability failure: {refused:#}"

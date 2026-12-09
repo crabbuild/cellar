@@ -27,9 +27,6 @@ pub mod actor;
 #[path = "application/mod.rs"]
 pub mod application;
 pub mod embedding;
-pub mod raft_hosting;
-#[doc(hidden)]
-pub mod raft_verification;
 pub mod sdk;
 #[cfg(all(test, cellar_internal_tests))]
 mod conformance_core_loop_tests {
@@ -182,7 +179,7 @@ pub(crate) mod native_worker;
 #[path = "storage/object/multipart.rs"]
 mod object_multipart;
 #[path = "durability/raft/mod.rs"]
-mod raft;
+pub mod raft;
 
 #[cfg(feature = "qualification-sql-reply-loss")]
 /// Process-local fault control for the private binding settlement qualification.

@@ -2,7 +2,7 @@
 
 //! Diagnostic only: capture existing proof phases without terminal I/O in calls.
 use super::*;
-use cellar::raft_hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 use std::io::{self, Write};
 
 const MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;

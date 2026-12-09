@@ -2,7 +2,7 @@
 
 //! Physical replay amplification, independently of encoded tail byte limits.
 use super::*;
-use cellar::raft_hosting::ImageCommitment;
+use cellar::raft::hosting::ImageCommitment;
 
 fn restored_images(set: &ArchiveRecoverySet, expected: &[u8], value: i64) -> Result<usize> {
     let root = tempfile::tempdir()?;

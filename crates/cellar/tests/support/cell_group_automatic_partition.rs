@@ -7,10 +7,10 @@ use cellar::management::{
     RaftFleetPartitionPlacementPolicy, RaftFleetPartitionPressure, RaftFleetPartitionScheduler,
     RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupRecoveryLimits, LeadershipTransfer, PartitionPolicy, RaftCellsOperator,
 };
-use cellar::raft_verification::{FleetCatalog, FleetTable};
+use cellar::raft::verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;
 
 fn configuration(reserve: u32) -> RaftFleetAutomaticPartitionOptions {
@@ -737,7 +737,7 @@ async fn current_leader(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sampling_retains_fractional_write_pressure() -> Result<()> {
-    use cellar::raft_hosting::CellGroupPartitionContext;
+    use cellar::raft::hosting::CellGroupPartitionContext;
     for rooted in [false, true] {
         let cluster = Box::pin(ManagedCluster::start(rooted, &[])).await?;
         let result = async {
@@ -802,7 +802,7 @@ async fn replay_acknowledged(
     latest: &CommandReceipt,
 ) -> Result<()> {
     use cellar::application::consensus::{CellDispatchError, CellReceiptRequest};
-    use cellar::raft_verification::TransportError;
+    use cellar::raft::verification::TransportError;
     let started = std::time::Instant::now();
     let remaining = || {
         TIMEOUT

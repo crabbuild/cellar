@@ -2,7 +2,7 @@
 
 //! Fence and erase only the disks owned by the managed host test.
 use super::*;
-use cellar::raft_hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::future::BoxFuture;
 use sha2::{Digest as _, Sha256};

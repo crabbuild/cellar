@@ -774,7 +774,7 @@ fn restart_voters<'a>(
 }
 
 fn reopen_applier(
-    group: cellar::raft_verification::GroupLog<GroupHistory>,
+    group: cellar::raft::verification::GroupLog<GroupHistory>,
     base: std::path::PathBuf,
     rooted: bool,
 ) -> Result<(

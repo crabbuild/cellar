@@ -18,7 +18,7 @@ pub enum NodeAction {
         mode: super::StopMode,
     },
     FleetStop {
-        request: Box<crate::raft_hosting::FleetStopRequest>,
+        request: Box<crate::raft::hosting::FleetStopRequest>,
     },
     Evict {
         scope: String,

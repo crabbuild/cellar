@@ -22,7 +22,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration,
 };
 use cellar::sdk::{

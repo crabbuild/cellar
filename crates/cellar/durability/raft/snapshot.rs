@@ -10,7 +10,7 @@ use super::manifest;
 use super::recovery::{PENDING_SNAPSHOT_REFERENCE, SNAPSHOT_REFERENCE};
 use super::storage::LogError;
 use crate::application::consensus::protocol::WireScope;
-use crate::raft_hosting::ImageCommitment;
+use crate::raft::hosting::ImageCommitment;
 use ::raft::prelude::Snapshot;
 use cellar_logic::consensus::{GroupScope, LogIndex, LogPosition, Term};
 use cellar_ltx::apply::ApplyLimits;

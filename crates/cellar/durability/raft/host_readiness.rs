@@ -2,7 +2,7 @@
 
 //! Conservative local observations, separate from per-invocation proof gates.
 use super::*;
-use crate::raft_hosting::RaftReplicaRole;
+use crate::raft::hosting::RaftReplicaRole;
 
 fn role(cache: &super::super::cache::CachedGroup, status: &GroupStatus) -> RaftReplicaRole {
     if cache.membership.revision() != status.membership_revision

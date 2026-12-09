@@ -2,7 +2,7 @@
 
 //! Contention must park the writer using its exact original command proof.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Default)]
 pub(super) struct Wait {

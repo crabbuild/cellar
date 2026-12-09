@@ -4,7 +4,7 @@
 
 use super::workflow_contract as contract;
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::workflow::{Event, Step, WaitOptions};
 use cellar_native::clone::StructuredValue;
 

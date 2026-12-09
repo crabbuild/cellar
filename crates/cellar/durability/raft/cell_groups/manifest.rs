@@ -6,7 +6,7 @@
 use super::page_store::ManifestPageStore;
 use super::page_wire::{decode, encode, Page, PageRef};
 use crate::application::consensus::cell_routing_key;
-use crate::raft_hosting::LtxImage;
+use crate::raft::hosting::LtxImage;
 use cellar_logic::{cell_group::*, consensus::LogPosition};
 use std::cmp::Ordering;
 

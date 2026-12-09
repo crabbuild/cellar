@@ -2,14 +2,14 @@
 
 //! Explicit development provisioning, separate from retained member startup.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
     CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
     CellGroupNodeLimits, CellGroupProvisionLimits, CellRange, CellSqlLimits, DirectoryLimits,
     InitialMember, ManifestLimits, RaftNamespaceConfig, RouteEpoch,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
 };

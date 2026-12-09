@@ -13,7 +13,7 @@ use cellar::management::{
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceSealRequest,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, FleetRecoveryAttachRequest, RaftCellsOperator, RaftPeerNode,
 };
 use subtle::ConstantTimeEq;

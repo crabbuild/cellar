@@ -33,8 +33,8 @@ mod snapshots;
 mod streams;
 
 use anyhow::{bail, Result};
-use cellar::raft_hosting::{CellUpdate, EnvelopeLimits, ImageCommitment, LtxImage, LtxUpdate};
-use cellar::raft_verification::*;
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, ImageCommitment, LtxImage, LtxUpdate};
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::{

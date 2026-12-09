@@ -3,7 +3,7 @@
 //! Observe the unchanged drain reads without adding requests or changing proof.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use serde_json::Value;
 
 #[derive(Default, serde::Serialize)]

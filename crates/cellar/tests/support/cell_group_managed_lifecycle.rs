@@ -3,7 +3,9 @@
 //! Resource-backed whole-group replacement through the public managed APIs.
 use super::*;
 use crate::managed_fixture::movement::*;
-use cellar::raft_hosting::{CellGroupStartupError, LearnerActivation, NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{
+    CellGroupStartupError, LearnerActivation, NodeRaft, RaftCellsOperator,
+};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "cell_group_managed_discovery.rs"]

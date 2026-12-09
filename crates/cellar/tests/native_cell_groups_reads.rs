@@ -10,11 +10,11 @@ pub mod public_node;
 mod read_gate;
 
 use anyhow::{Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupNodeLimits, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle, RaftHostOptions,
 };
-use cellar::raft_verification::cell_groups::{CellRoutingError, CellRoutingFailure};
-use cellar::raft_verification::TransportError;
+use cellar::raft::verification::cell_groups::{CellRoutingError, CellRoutingFailure};
+use cellar::raft::verification::TransportError;
 use cellar::sdk::{consensus::*, Application, Output, Registry};
 use std::{
     sync::{
@@ -589,7 +589,7 @@ async fn minority_strong_read_refused() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()> {
-    use cellar::raft_hosting::RaftReplicaRole;
+    use cellar::raft::hosting::RaftReplicaRole;
 
     let definition = Definition::new(Some(Arc::new(get)))?;
     let definitions: [Definition; 4] = std::array::from_fn(|_| definition.clone());
@@ -913,7 +913,7 @@ async fn check_leadership_transfer(fixture: &Fixture) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_survives_protocol_only_leadership_transfer() -> Result<()> {
-    use cellar::raft_hosting::RaftReplicaRole;
+    use cellar::raft::hosting::RaftReplicaRole;
 
     let fixture = Fixture::start(Arc::new(get)).await?;
     let result = async {

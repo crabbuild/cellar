@@ -2,12 +2,12 @@
 
 //! Managed router membership discovery uses the existing joined directory owner.
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     fleet_catalog::{FleetGroupAuthorization, FleetTrustReader, FleetTrustSnapshot},
     storage::ReplicaLog,
     transport::{GroupRoute, RaftPeer, RaftTransport},
 };
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::ReplicaIdentity;
 use std::{collections::VecDeque, time::Duration};
 

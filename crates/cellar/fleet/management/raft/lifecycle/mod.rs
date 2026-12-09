@@ -10,7 +10,7 @@ use crate::raft::fleet_catalog::{
     FleetFinalizationAdmission, FleetRemovalAdmission, FleetRemovalAttempt, FleetRemovalRequest,
     FleetSnapshot,
 };
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProcessGeneration;
 pub use records::*;
 use verification::{Advance, Key, Session, Verification};

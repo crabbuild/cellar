@@ -3,7 +3,7 @@
 //! Bounded adaptive sizing over live group observations and existing admission.
 use super::*;
 use crate::raft::cell_groups::TransitionPhase;
-use crate::raft_hosting::{
+use crate::raft::hosting::{
     CellGroupPartitionContext, CellGroupPartitionObservation, RaftCellsOperator,
 };
 use cellar_logic::{

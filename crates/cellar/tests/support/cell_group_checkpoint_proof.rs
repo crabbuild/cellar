@@ -3,7 +3,7 @@
 //! Checkpoint proof observation progresses while unrelated SQL holds its owner.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::{future::Future, sync::Condvar};
 
 #[derive(Default)]

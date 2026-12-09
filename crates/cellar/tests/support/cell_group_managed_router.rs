@@ -2,7 +2,7 @@
 
 //! A managed ingress learns replacement membership through the directory.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
     RaftGroupPlacement,
 };
@@ -163,7 +163,7 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 if matches!(
                     old.as_ref().err().map(Arc::as_ref),
                     Some(CellDispatchError::Transport(
-                        cellar::raft_verification::TransportError::Identity
+                        cellar::raft::verification::TransportError::Identity
                     ))
                 ) {
                     let result = query(

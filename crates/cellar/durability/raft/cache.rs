@@ -5,7 +5,7 @@
 use super::cell_groups::{GroupManifest, ManifestPins, PreparedGroupManifest};
 use super::member_state::GroupMembership;
 use super::storage::LogError;
-use crate::raft_hosting::ImageCommitment;
+use crate::raft::hosting::ImageCommitment;
 use ::raft::prelude::{ConfState, Entry, EntryType, HardState, Snapshot};
 use ::raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use cellar_logic::cell_group::GroupHistory;

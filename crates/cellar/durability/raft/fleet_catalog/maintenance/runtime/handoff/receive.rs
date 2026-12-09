@@ -4,7 +4,7 @@
 use super::*;
 use crate::raft::completion::RestartLeadershipCheck;
 use crate::raft::fleet_catalog::maintenance::runtime::action::ActionHistory;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::{LogIndex, Term};
 
 impl FleetCatalog {

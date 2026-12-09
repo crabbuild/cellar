@@ -4,11 +4,11 @@
 #![allow(clippy::disallowed_methods)]
 use super::*;
 use cellar::embedding::SignedPeerTransport;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
     NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,
 };
-use cellar::raft_verification::RootPrivateOptions;
+use cellar::raft::verification::RootPrivateOptions;
 
 const WRITER_WORKSPACES: usize = 8;
 

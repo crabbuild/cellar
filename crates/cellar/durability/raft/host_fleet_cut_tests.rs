@@ -112,7 +112,7 @@ fn publication_requires_exact_applied_marker() {
 
 #[test]
 fn publication_preserves_extent_domain_and_refuses_materialized_substitution() {
-    use crate::raft_hosting::ImageCommitment;
+    use crate::raft::hosting::ImageCommitment;
     use cellar_ltx::internal::{ExtentRootReference, ImageRoot};
     let mut rooted = marker();
     rooted.commitment = ImageCommitment::Extents(

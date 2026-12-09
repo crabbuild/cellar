@@ -2,7 +2,7 @@
 
 //! Automatic preferences retain the destination's actual cell-version proof.
 use super::*;
-use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 

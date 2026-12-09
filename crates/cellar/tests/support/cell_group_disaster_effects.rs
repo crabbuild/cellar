@@ -6,7 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
@@ -333,7 +333,7 @@ pub(super) fn source_fenced(state: Option<&Arc<State>>) -> Result<()> {
 pub(super) async fn verify_recovered(
     state: Option<&Arc<State>>,
     hosts: &[RaftCells],
-    plan: &cellar::raft_hosting::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft::hosting::FleetTransitionRecoveryReplacement,
 ) -> Result<()> {
     let Some(state) = state else {
         return Ok(());

@@ -312,7 +312,7 @@ impl CellGroupController {
         route: GroupRoute,
         host: crate::raft::fleet_catalog::FleetHostAuthorization,
         authorization: crate::raft::fleet_catalog::FleetPermitAuthorization,
-        activation: crate::raft_hosting::LearnerActivation,
+        activation: crate::raft::hosting::LearnerActivation,
         deadline: u64,
     ) -> Result<CellGroupProvisionCall, CellGroupControllerError> {
         if activation.from_s3 {
@@ -345,7 +345,7 @@ impl CellGroupController {
         directory: RangeDirectory,
         route: GroupRoute,
         seed: UnmanagedRepairSeed,
-        activation: crate::raft_hosting::LearnerActivation,
+        activation: crate::raft::hosting::LearnerActivation,
         deadline: u64,
     ) -> Result<CellGroupProvisionCall, CellGroupControllerError> {
         let admission = learner::UnmanagedAdmission::new(seed, activation, deadline)?;

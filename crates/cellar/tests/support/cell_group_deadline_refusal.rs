@@ -9,8 +9,8 @@ use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
-use cellar::raft_hosting::NamespaceCommandOrigin;
-use cellar::raft_verification::cell_groups::{
+use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{
     CellGroupNamespaceStorage, CellRemoteCommandResponse,
 };
 use std::collections::BTreeMap;

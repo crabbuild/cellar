@@ -9,7 +9,7 @@
 use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},

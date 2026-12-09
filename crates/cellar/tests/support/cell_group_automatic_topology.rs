@@ -2,13 +2,13 @@
 
 //! Configured placement moves existing shared groups, retaining every cell.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait, FleetCatalog,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetRequestIdentity,
     FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyIntentRequest,
     FleetTopologyPhase, FleetTopologyPolicy, LearnerActivation, NodeRaft, RaftCellsOperator,
 };
-use cellar::raft_verification::FleetTable;
+use cellar::raft::verification::FleetTable;
 use cellar_logic::consensus::{MemberId, ProposalId};
 use managed_fixture::SeededCells;
 

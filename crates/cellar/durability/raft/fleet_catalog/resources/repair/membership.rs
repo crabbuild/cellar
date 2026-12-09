@@ -4,8 +4,8 @@
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::host::RaftPeerFleetMembershipObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::FleetPermitPhase;
-use crate::raft_hosting::RaftCellsOperator;
 use std::collections::BTreeSet;
 
 impl FleetCatalog {

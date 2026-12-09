@@ -2,7 +2,7 @@
 
 //! Physical packing, held readers and uncertain copy/deletion boundaries.
 use super::*;
-use cellar::raft_verification::{GroupLog, LogOpenMode, ReplicaLog};
+use cellar::raft::verification::{GroupLog, LogOpenMode, ReplicaLog};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering,

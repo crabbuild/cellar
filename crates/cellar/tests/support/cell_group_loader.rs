@@ -4,7 +4,7 @@
 //! increment 3. The cell's activation owns the loader, and every load, fetch
 //! and RPC is owned I/O after the invocation's source proof.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::clone::{decode, encode, StructuredValue};
 use cellar::sdk::events::{AbortReason, AbortSignal, DomException};
 use cellar::sdk::http::{Headers, Response};

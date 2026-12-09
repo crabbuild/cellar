@@ -5,7 +5,7 @@ use super::super::histories::validate_request;
 use super::super::nodes::{FleetHostAuthorization, NodeRecord, NODE_KIND};
 use super::*;
 use crate::raft::host::RaftPeerNodeObservation;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::{DiskLineage, EngineInstanceId, ProcessGeneration};
 use serde::Deserialize;
 

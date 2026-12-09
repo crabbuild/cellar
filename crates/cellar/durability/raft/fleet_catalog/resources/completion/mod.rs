@@ -8,7 +8,7 @@ use super::records::{Book, Record, Reference};
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::host::RaftPeerNodeObservation;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProposalId;
 use records::Completion;
 pub(super) use records::Floor;

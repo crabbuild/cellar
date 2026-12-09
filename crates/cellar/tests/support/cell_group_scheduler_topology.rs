@@ -3,7 +3,7 @@
 //! Real shared histories through the rooted topology owner and movement worker.
 use super::*;
 use cellar::management::RaftFleetBegin;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
     FleetMovementServiceOptions, FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation,
     FleetResourceBounds, FleetTopologyEvidence, FleetTopologyHistoryResources,
@@ -11,7 +11,7 @@ use cellar::raft_hosting::{
     FleetTopologyRequest, FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin,
     RaftCellsOperator,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::RangeDirectory, FleetChange, FleetMutation, FleetTable, RuntimeError,
 };
 use cellar::sdk::{NodeOutcome, ShutdownMode};
@@ -487,7 +487,7 @@ async fn run(
                             RuntimeError::NotReady | RuntimeError::Overloaded,
                         )) => tokio::time::sleep(Duration::from_millis(10)).await,
                         Err(CellGroupControllerError::Catalog(error)) if leg == 1 && !cluster.fixtures[0].store.fail_fleet_confirmation.load(Ordering::Acquire)
-                            && matches!(error.as_ref(), cellar::raft_verification::CatalogError::FleetAuthority(error) if matches!(error.as_ref(), FleetCatalogError::Unconfirmed | FleetCatalogError::Storage(_))) => {
+                            && matches!(error.as_ref(), cellar::raft::verification::CatalogError::FleetAuthority(error) if matches!(error.as_ref(), FleetCatalogError::Unconfirmed | FleetCatalogError::Storage(_))) => {
                             ensure!(!lost_settlement, "only the injected settlement confirmation may be lost");
                             ensure!(RaftCellsOperator::new(&cluster.hosts[source]).observe_node(TIMEOUT).await?.node.groups == 0);
                             ensure!(cluster.fixtures[0].catalog.read(TIMEOUT).await?.revision() == before_root + 1, "fault must follow the successful slot-settlement CAS");

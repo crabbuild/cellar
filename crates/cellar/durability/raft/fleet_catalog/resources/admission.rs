@@ -7,7 +7,7 @@ use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::catalog::RangeDirectory;
 use crate::raft::host::RaftPeerNodeObservation;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::{
     ClusterId, DiskLineage, EngineInstanceId, IncarnationId, NodeIdentity, ProcessGeneration,
     ProposalId,

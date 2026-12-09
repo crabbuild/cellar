@@ -3,7 +3,7 @@
 //! Refusal observations distinguish admission from entered physical execution.
 
 use super::*;
-use cellar::raft_hosting::RaftPerformanceSnapshot;
+use cellar::raft::hosting::RaftPerformanceSnapshot;
 use cellar_logic::consensus::CommandFailure;
 
 fn count(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {
@@ -112,7 +112,7 @@ pub(super) async fn node_and_callback(rooted: bool) -> Result<()> {
 }
 
 pub(super) async fn private_workspace() -> Result<()> {
-    use cellar::raft_verification::RootPrivateOptions;
+    use cellar::raft::verification::RootPrivateOptions;
     use cellar_ltx::internal::StoreError;
     let (fixture, route, a, _) = enrolled_sql_cells(true).await?;
     let log = fixture.cluster.voters[0].log.clone();

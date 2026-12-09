@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use cellar::peer_auth::PeerAuth;
-use cellar::raft_verification::*;
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::DirectFileSystem;

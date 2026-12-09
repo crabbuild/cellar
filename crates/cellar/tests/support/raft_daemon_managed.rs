@@ -7,14 +7,14 @@ use cellar::management::{
     RaftFleetControl, RaftFleetFirstGroupStandby, RaftFleetNodeAcceptance, RaftFleetParkPhase,
     RaftFleetParkRequest, RaftFleetParkStatus, RaftFleetTransitionGroup, RaftFleetWakeStatus,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, FleetCapacityAttestation, FleetCatalog,
     FleetGroupArchiveVerifier, FleetNodeSpec, FleetNodeState, FleetReplicaSeparation,
     FleetRequestIdentity, HostRaft, NativeRaftNode, RaftCellsOperator, RaftHostObservation,
     RaftManagedFirstGroupRequest, RaftManagedHostOptions, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions, RaftNodeProfile,
 };
-use cellar::raft_verification::cell_groups::{CellGroupArchiveTailLimits, RangeDirectory};
+use cellar::raft::verification::cell_groups::{CellGroupArchiveTailLimits, RangeDirectory};
 use std::io::Write;
 #[path = "raft_first_group_operator_cli.rs"]
 mod cli;

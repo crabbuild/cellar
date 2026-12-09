@@ -3,7 +3,7 @@
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
-use cellar::raft_hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
@@ -684,7 +684,7 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         ambiguous,
         cause: Box::new(cause),
     };
-    use cellar::raft_verification::ExecutionError;
+    use cellar::raft::verification::ExecutionError;
     use cellar_logic::consensus::CommandFailure;
     // Unknown or capacity-refused creations reissue the same deterministic request.
     assert!(retry_creation(&error(

@@ -2,7 +2,7 @@
 
 //! Independently restore the child outbox completion and receiver dedupe rows.
 use super::*;
-use cellar::raft_verification::cell_groups::{
+use cellar::raft::verification::cell_groups::{
     CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellImagePin,
 };
 use cellar_ltx::{

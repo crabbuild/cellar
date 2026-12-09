@@ -3,7 +3,7 @@
 //! Managed namespace capability and actual node startup fixture.
 
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupCheckpointPolicy, CellGroupControllerLimits,
     CellGroupHostLimits, CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits,
     CellSqlLimits, DirectoryLimits, FleetCatalog, FleetMovementServiceOptions, FleetNodeSpec,

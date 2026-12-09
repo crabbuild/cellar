@@ -97,7 +97,7 @@ pub(super) async fn publication_deadline(context: &Context) -> Result<()> {
             "submitted streaming failure lost its target or ambiguity: {failure:?}"
         );
     } else {
-        use cellar::raft_verification::cell_groups::CellGroupPayloadError;
+        use cellar::raft::verification::cell_groups::CellGroupPayloadError;
         ensure!(
             matches!(
                 error.downcast_ref::<RuntimeError>(),

@@ -1157,7 +1157,7 @@ impl CellGroupOwner {
         &self,
         queued_linearizable_reads: usize,
     ) -> Result<super::CellGroupObservation, RuntimeError> {
-        use crate::raft_hosting::RaftReplicaRole;
+        use crate::raft::hosting::RaftReplicaRole;
         self.live()?;
         let cache = self.group.read()?;
         let replica = self.group.identity().clone();

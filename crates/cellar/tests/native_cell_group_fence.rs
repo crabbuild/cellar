@@ -1,8 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Public receipt verification; platform permanence is qualified separately.
-use cellar::raft_hosting::FleetTransitionRecoveryFenceRequest;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::FleetTransitionRecoveryFenceRequest;
+use cellar::raft::hosting::{
     CellGroupDisasterFenceRequest, CellGroupPermanentFenceAuthority, DisasterFenceAuthority,
 };
 use ed25519_dalek::{Signer as _, SigningKey};

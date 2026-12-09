@@ -5,7 +5,7 @@
 use super::apply::{image_position, PublishedImage};
 use super::execution::PrivateOptions;
 use super::receipts;
-use crate::raft_hosting::{CellUpdate, LtxImage, LtxUpdate};
+use crate::raft::hosting::{CellUpdate, LtxImage, LtxUpdate};
 use crate::storage::CommandDatabase;
 use anyhow::{bail, ensure, Context as _, Result};
 use cellar_logic::consensus::{GroupScope, ProposalId};

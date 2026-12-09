@@ -2,7 +2,7 @@
 
 //! Current authenticated advice cannot reinstall an actually removed voter.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 fn stages(cluster: &ManagedCluster) -> Result<u64> {
     let mut started = 0;

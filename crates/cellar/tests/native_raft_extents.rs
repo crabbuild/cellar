@@ -7,7 +7,7 @@
 mod public_node;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
     InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,

@@ -5,7 +5,7 @@ use super::super::histories::validate_request;
 use super::super::nodes::{NodeRecord, NODE_KIND};
 use super::*;
 use crate::raft::fleet_stop::FleetStopAction;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProcessGeneration;
 use serde::Deserialize;
 

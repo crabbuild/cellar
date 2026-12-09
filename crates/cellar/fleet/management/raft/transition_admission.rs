@@ -3,12 +3,12 @@
 //! Reserve fresh children and admit one exact managed split or merge.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::{CatalogError, InitialMember},
     cell_groups::{CellGroupBirthSpec, DirectoryMutation, TransitionPhase},
     fleet_catalog::TransitionOperatorStep,
 };
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::{
     cell_group::{CellId, GroupHistory, GroupRoute, RouteEpoch},
     cell_group_placement::{PartitionBasis, PartitionDecision},

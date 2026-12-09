@@ -2,7 +2,7 @@
 
 //! Authenticated bad advice remains guidance and cannot admit a producer.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetBootBinding, LeadershipTransfer, NamespaceCommandOrigin, RaftCellsOperator, RaftPeerNode,
 };
 use serde_json::json;

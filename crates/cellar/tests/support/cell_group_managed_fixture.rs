@@ -4,7 +4,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::{Bucket, StorageBackend};
-use cellar::raft_verification::cell_groups::RangeDirectory;
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use cellar::sdk::{consensus::*, *};
 use std::{
     path::Path,

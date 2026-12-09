@@ -14,8 +14,8 @@ mod public_node;
 pub mod store;
 
 use anyhow::{ensure, Result};
-use cellar::raft_hosting::RaftPeerNode;
-use cellar::raft_verification::*;
+use cellar::raft::hosting::RaftPeerNode;
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::{consensus::*, NamespaceMode};
 use cellar_ltx::{DirectFileSystem, FileSystem};

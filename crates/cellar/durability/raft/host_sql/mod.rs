@@ -188,7 +188,7 @@ pub(crate) struct ResourceObserver {
 }
 
 impl ResourceObserver {
-    pub(crate) fn capture(&self) -> Option<crate::raft_hosting::RaftSqlUsage> {
+    pub(crate) fn capture(&self) -> Option<crate::raft::hosting::RaftSqlUsage> {
         let work_capacity = self.slots.len().checked_mul(self.per_worker_capacity)?;
         let work_reservations = self.slots.iter().try_fold(0usize, |sum, slots| {
             sum.checked_add(
@@ -206,7 +206,7 @@ impl ResourceObserver {
                 None if self.stopped.load(Ordering::Acquire) => (0, 0, self.activation_capacity),
                 None => return None,
             };
-        Some(crate::raft_hosting::RaftSqlUsage {
+        Some(crate::raft::hosting::RaftSqlUsage {
             running_workers,
             worker_capacity: self.slots.len(),
             work_reservations,

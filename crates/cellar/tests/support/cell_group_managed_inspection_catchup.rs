@@ -2,7 +2,7 @@
 
 //! A new Fleet revision must not require waiting for a voter's background poll.
 use super::*;
-use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {

@@ -3,12 +3,12 @@
 //! Operator status and exact continuation of managed range transitions.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     cell_groups::{CellGroupControllerError, CellGroupTransferActivation, TransitionPhase},
     completion::RuntimeError,
     fleet_catalog::ReopenedManagedCellGroupTransition,
 };
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::{
     cell_group::GroupHistory,
     consensus::{GroupId, IncarnationId, LogPosition},

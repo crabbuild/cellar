@@ -2,7 +2,7 @@
 
 //! Repeated progress must not requeue SQL for the same live pending producer.
 use super::*;
-use cellar::raft_hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn calls(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {

@@ -7,11 +7,11 @@ use cellar::management::{
     RaftFleetTransitionChild, RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup,
     RaftFleetTransitionPartition, RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupRecoveryPool, CellRange, NamespaceCommandOrigin, NamespaceQueryOrigin,
     RaftCellsOperator,
 };
-use cellar::raft_verification::cell_groups::{cell_routing_key, GroupRoute, TransitionPhase};
+use cellar::raft::verification::cell_groups::{cell_routing_key, GroupRoute, TransitionPhase};
 
 const NAMES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
 

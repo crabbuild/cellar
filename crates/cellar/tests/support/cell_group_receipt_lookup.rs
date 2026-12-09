@@ -4,7 +4,7 @@
 use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
-use cellar::raft_hosting::NamespaceCommandOrigin;
+use cellar::raft::hosting::NamespaceCommandOrigin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -91,7 +91,7 @@ pub(crate) async fn receipt_lookup_ingress() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&a).await?,
             )?,
         )?;
@@ -411,7 +411,7 @@ pub(crate) async fn receipt_lookup_cancelled() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&a).await?,
             )?,
         )?;

@@ -3,7 +3,7 @@
 //! Recover expired binding obligations while all original hosts keep running.
 
 use super::*;
-use cellar::raft_hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 
 const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
 

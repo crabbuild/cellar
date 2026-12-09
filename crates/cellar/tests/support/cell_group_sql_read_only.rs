@@ -3,7 +3,7 @@
 //! Ordinary read-only SQL preserves target history and source proof admission.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn verify(
     cluster: &ManagedCluster,

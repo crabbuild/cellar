@@ -3,6 +3,7 @@
 //! Operator dispatch to the current managed parent voter.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::RangeDirectory,
     cell_groups::{
@@ -11,7 +12,6 @@ use crate::raft::{
     completion::RuntimeError,
     fleet_catalog::ReopenedManagedCellGroupTransition,
 };
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupHistory;
 use serde::{Deserialize, Serialize};
 

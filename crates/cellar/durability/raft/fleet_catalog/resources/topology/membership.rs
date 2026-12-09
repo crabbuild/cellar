@@ -2,8 +2,8 @@
 
 //! Rooted terminal intent locates voters; actual quorum calls prove their state.
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::FleetPermitPhase;
-use crate::raft_hosting::RaftCellsOperator;
 
 impl FleetTopologyVerification {
     pub(super) async fn verify_group(

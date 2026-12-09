@@ -7,13 +7,13 @@ mod manifest_pages;
 
 use anyhow::{Context, Result};
 use cellar::application::consensus::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, GroupEntryLimits,
     ImageCommitment, InitialMember, LogOpenMode, LtxImage, ManifestLimits, RaftRuntimeOptions,
     ReplicaLogOptions, RouteEpoch,
 };
-use cellar::raft_verification::cell_groups::GroupRoute;
-use cellar::raft_verification::{cell_groups::*, *};
+use cellar::raft::verification::cell_groups::GroupRoute;
+use cellar::raft::verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     apply::{ImageState, ImageUpdate, LtxSegment},

@@ -3,7 +3,7 @@
 //! Explicit node-wide banks. Producer/job/batch settings are upper ceilings;
 //! the shared archive scheduler currently processes one physical group at a time.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
     CellGroupCheckpointLimits, CellGroupCheckpointPolicy, CellGroupControllerLimits,
     CellGroupHostLimits, CellGroupNodeArchiveOptions, CellGroupNodeLimits,
@@ -104,7 +104,7 @@ pub fn shared(
 /// Back one shared live-image bank plus the actual rooted writer workspace.
 /// The generic 64-GiB extent default is not a lab disk reservation.
 pub fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
-    use cellar::raft_verification::RootPrivateOptions;
+    use cellar::raft::verification::RootPrivateOptions;
     let workspace = RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?;
     let mut options = RaftExtentOptions::default();
     options.inventory.max_bytes = workspace
@@ -130,7 +130,7 @@ pub fn retention(log: &mut ReplicaLogOptions, requested_bytes: u64) -> Result<()
 /// The apply charge follows both configured image backends, including their
 /// one-extent scratch buffer, instead of reserving an unrelated 128 MiB.
 fn tail_limits(host: &RaftHostOptions, occupancy: usize) -> Result<CellGroupArchiveTailLimits> {
-    use cellar::raft_verification::cell_groups::CellGroupArchiveTailPool;
+    use cellar::raft::verification::cell_groups::CellGroupArchiveTailPool;
     let decoded = host
         .images
         .apply

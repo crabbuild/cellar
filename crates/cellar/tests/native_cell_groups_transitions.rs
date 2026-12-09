@@ -5,8 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{CellRange, RouteEpoch};
-use cellar::raft_verification::cell_groups::*;
+use cellar::raft::hosting::{CellRange, RouteEpoch};
+use cellar::raft::verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{

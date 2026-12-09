@@ -22,7 +22,7 @@ use anyhow::{ensure, Context, Result};
 use cellar::bucket::{Bucket, StorageBackend};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     LeadershipTransfer, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners,
     RaftArchiveOptions, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode, RaftReplicaRole,

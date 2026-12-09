@@ -2,7 +2,7 @@
 
 //! Public request identities and owner observations for the RO-11 history.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) fn emit(mut event: serde_json::Value) {
     event["case"] = "read_cohort_has_fresh_barrier".into();

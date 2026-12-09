@@ -7,7 +7,7 @@ use crate::configuration::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::raft_verification::cell_groups::cell_image_history_digest;
+use cellar::raft::verification::cell_groups::cell_image_history_digest;
 use cellar::sdk::{consensus::*, Cell, Context, HandlerFuture, Invocation, Output, Storage};
 use cellar_native::cell_id::Namespace as CellNamespace;
 use serde_json::{json, Value};

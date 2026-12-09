@@ -2,7 +2,7 @@
 
 //! Public HTTP requests over cold managed birth, failover and retained restart.
 use super::*;
-use cellar::raft_hosting::{CellGroupPartitionContext, NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{CellGroupPartitionContext, NamespaceCommandOrigin, RaftCellsOperator};
 use nodes::INGRESS;
 
 #[path = "../../../../examples/raft-counter/counter.rs"]

@@ -9,7 +9,7 @@
 //! `cell_group_docker_ports.rs`.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},

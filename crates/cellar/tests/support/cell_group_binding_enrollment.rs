@@ -2,7 +2,7 @@
 
 //! Existing named targets remain discoverable while mutation admission is full.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 const SCRIPT: &str = "binding-admission-service";
 

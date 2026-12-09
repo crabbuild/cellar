@@ -3,7 +3,7 @@
 //! A lost S3 birth response retains the original, independently recoverable ID.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 struct ReleaseArchive(Arc<catalog_fault::Store>);
 

@@ -26,7 +26,7 @@ mod recovery;
 #[path = "support/raft_retained_disk.rs"]
 mod retained_disk;
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupBirthSpec, CellRange, HostRaft, InitialMember, LogOpenMode,
     NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
     RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
@@ -259,7 +259,7 @@ fn child(root: PathBuf, mode: String) -> Result<()> {
                 let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
                 let opened = domain
                     .run(async {
-                        let log = cellar::raft_verification::ReplicaLog::open(
+                        let log = cellar::raft::verification::ReplicaLog::open(
                             ReplicaLogOptions::new(
                                 verify_directory,
                                 NodeId::new([3; 16])?,

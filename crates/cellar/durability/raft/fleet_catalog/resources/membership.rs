@@ -3,8 +3,8 @@
 //! Rooted settled intent locates voters; it does not replace fresh quorum proof.
 use super::completion::Settlement;
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::FleetMembershipPermit;
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::MemberId;
 use std::collections::{BTreeMap, BTreeSet};
 

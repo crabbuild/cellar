@@ -5,7 +5,7 @@
 use super::shared_cluster::{self, Cluster, Deployment, Ingress, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application};
 use serde_json::{json, Value};
 use std::sync::Arc;

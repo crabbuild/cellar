@@ -5,6 +5,7 @@ use super::disruption::{Disruption, SLOT_KEY};
 use super::histories::{catalog_error, history_mutation, validate_request, Origin};
 use super::*;
 use crate::application::consensus::RaftCells;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::{CatalogError, ManagedRecoveryOwner},
     cell_groups::{
@@ -20,7 +21,6 @@ use crate::raft::{
     group_host::RaftGroupArchiveInitialization,
     member_state::FleetGroupBinding,
 };
-use crate::raft_hosting::RaftCellsOperator;
 
 use cellar_logic::{
     cell_group::{GroupHistory, GroupRoute},

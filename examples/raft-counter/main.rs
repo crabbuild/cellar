@@ -8,7 +8,7 @@ mod counter;
 use anyhow::{ensure, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, LogOpenMode, NamespaceCommandOrigin, NodeRaft, NodeRaftConfig,
     NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions, RaftTls,

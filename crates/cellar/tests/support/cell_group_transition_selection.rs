@@ -5,8 +5,8 @@ use super::*;
 use cellar::management::{
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
 };
-use cellar::raft_hosting::{PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason};
-use cellar::raft_verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
+use cellar::raft::hosting::{PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason};
+use cellar::raft::verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use sha2::Digest as _;
 
 pub(super) fn policy() -> PartitionPolicy {
@@ -320,7 +320,7 @@ pub(super) async fn admit(
 pub(super) async fn verify_discovery(
     cluster: &ManagedCluster,
     coordinator: &RaftFleetControl,
-    children: &[cellar::raft_verification::cell_groups::GroupRoute],
+    children: &[cellar::raft::verification::cell_groups::GroupRoute],
 ) -> Result<()> {
     Box::pin(settle_cursor(cluster))
         .await

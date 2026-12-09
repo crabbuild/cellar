@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupObservation, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle,
 };
 use cellar::sdk::consensus::{MemberId, NodeIdentity};

@@ -11,7 +11,7 @@ use crate::{
     primitive_leader::{select_leader, settled, view},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_verification::cell_groups::{KvExpiryRow, KvExpiryWitness};
+use cellar::raft::verification::cell_groups::{KvExpiryRow, KvExpiryWitness};
 use futures_util::future::{join_all, try_join_all};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, time::Duration};

@@ -6,7 +6,7 @@
 use super::native::CompiledApplications;
 use crate::cli_options::{FleetFlags, Storage};
 use crate::cli_output::{Format, Output};
-use crate::raft_hosting::{
+use crate::raft::hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetRequestIdentity,
 };
 use crate::sdk::{consensus::*, ExecutionDomain};

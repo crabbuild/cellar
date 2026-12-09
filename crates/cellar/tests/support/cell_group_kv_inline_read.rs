@@ -2,7 +2,7 @@
 
 //! Public SDK observations retain fresh quorum without publishing a receipt.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn qualify(cluster: &mut ManagedCluster, group: GroupHistory) -> Result<()> {
     public_ok(cluster, 2, "SeedListPages").await?;

@@ -3,7 +3,7 @@
 //! Observe a filesystem checkpoint across a held archive proof and lost output.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::filesystem::OpenOptions;
 
 pub(super) const METHOD: &str = "HoldAfterSync";

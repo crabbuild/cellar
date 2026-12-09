@@ -97,9 +97,9 @@ pub use native_raft::{NativeRaftCells, NativeRaftNode};
 /// Explicit configuration for the node's shared Raft infrastructure. Cell
 /// registration and namespace routing remain separate application contracts.
 pub struct NodeRaftConfig {
-    pub log: crate::raft_hosting::ReplicaLogOptions,
-    pub consensus: crate::raft_hosting::RaftRuntimeOptions,
-    pub transport: crate::raft_hosting::TransportOptions,
+    pub log: crate::raft::hosting::ReplicaLogOptions,
+    pub consensus: crate::raft::hosting::RaftRuntimeOptions,
+    pub transport: crate::raft::hosting::TransportOptions,
 }
 
 /// Caller-bound peer endpoints with independent control, data and query capacity.

@@ -4,8 +4,8 @@
 use super::remote_queries::{dispatcher, gateways, invocation, keys, wait_for};
 use super::*;
 use cellar::peer_auth::PeerAuth;
-use cellar::raft_hosting::RaftPeerNode;
-use cellar::raft_verification::cell_groups::CellQueryRouting;
+use cellar::raft::hosting::RaftPeerNode;
+use cellar::raft::verification::cell_groups::CellQueryRouting;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

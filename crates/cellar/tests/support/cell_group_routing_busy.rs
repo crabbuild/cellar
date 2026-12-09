@@ -2,7 +2,7 @@
 
 //! Real destination admission refusal retries inside the existing invocation.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 struct ArchivePause(Arc<fault::Store>);
 

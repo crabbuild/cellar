@@ -2,7 +2,7 @@
 
 //! Failed voter replacement owned by a surviving Active voter in the lab.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetBootBinding, FleetDockerIsolation, FleetDockerResourcePolicy, FleetDockerResources,
     FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
     FleetMovementService, FleetMovementServiceOptions, FleetMovementServiceStatus, FleetNodeHealth,

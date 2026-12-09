@@ -3,7 +3,7 @@
 //! Receiving authority is the current gate plus the immutable admitted birth.
 use super::*;
 use crate::raft::fleet_stop::BootBinding;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 
 impl FleetCatalog {
     pub(super) async fn restart_genesis_history(
@@ -102,9 +102,9 @@ impl FleetHostAuthorization {
     }
 }
 
-fn startup_failure(error: crate::raft_hosting::CellGroupStartupError) -> FleetCatalogError {
+fn startup_failure(error: crate::raft::hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
-    use crate::raft_hosting::CellGroupStartupError;
+    use crate::raft::hosting::CellGroupStartupError;
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

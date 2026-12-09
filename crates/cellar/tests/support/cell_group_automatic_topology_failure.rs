@@ -2,13 +2,13 @@
 
 //! An automatically admitted movement keeps its debt through fenced recovery.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait,
     FleetBootBinding, FleetCatalog, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
     FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
     FleetPendingMovement, FleetPendingReservation, FleetTopologyPhase, NodeRaft, RaftCellsOperator,
 };
-use cellar::raft_verification::cell_groups::RangeDirectory;
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,

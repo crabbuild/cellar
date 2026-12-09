@@ -3,7 +3,7 @@
 //! Ordinary alarm APIs, generation visibility and autonomous RF3 restart.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::TryStreamExt;
 use std::sync::atomic::AtomicBool;
 

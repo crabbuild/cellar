@@ -18,11 +18,11 @@ use cellar::management::{
     RaftFleetParkStatus, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionGroup, RaftFleetTransitionPartition,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetBootBinding, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
     RaftCellsOperator, RaftNodeDirectoryOptions,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::{CellRoutingError, CellRoutingFailure},
     TransportError,
 };

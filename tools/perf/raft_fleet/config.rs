@@ -2,7 +2,7 @@
 
 //! Explicit deployment inputs. Platform measurements are supplied separately.
 use super::*;
-use cellar::raft_hosting::{FleetDockerResourcePolicy, FleetRequestIdentity, RaftExtentOptions};
+use cellar::raft::hosting::{FleetDockerResourcePolicy, FleetRequestIdentity, RaftExtentOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,8 +81,8 @@ impl Config {
             self.extent_bytes >= group_charge && self.replay_extent_bytes >= group_charge,
             "extent inventories cannot cover image work"
         );
-        let workspace = cellar::raft_verification::RootPrivateOptions::workspace_bounds(
-            cellar::raft_verification::ExecutionLimits {
+        let workspace = cellar::raft::verification::RootPrivateOptions::workspace_bounds(
+            cellar::raft::verification::ExecutionLimits {
                 max_image_bytes: self.image_bytes,
                 ..Default::default()
             },

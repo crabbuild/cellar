@@ -6,8 +6,8 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
-use cellar::raft_verification::ExecutionError;
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::verification::ExecutionError;
 use cellar::sdk::{
     consensus::*, Application, Cell, Context, HandlerFuture, Invocation, Output, RaftClass,
     Registry, Storage,

@@ -4,8 +4,8 @@
 pub mod fault;
 
 use anyhow::{ensure, Result};
-use cellar::raft_hosting::{BirthDisposition, BirthProposal, InitialMember};
-use cellar::raft_verification::{Catalog, CatalogError, CatalogOptions, NamespaceCatalog};
+use cellar::raft::hosting::{BirthDisposition, BirthProposal, InitialMember};
+use cellar::raft::verification::{Catalog, CatalogError, CatalogOptions, NamespaceCatalog};
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use object_store::{path::Path, ObjectStore};
 use sha2::{Digest, Sha256};

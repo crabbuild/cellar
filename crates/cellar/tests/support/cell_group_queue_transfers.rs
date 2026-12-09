@@ -4,7 +4,7 @@
 
 use super::*;
 use base64::Engine as _;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn submit(cluster: &ManagedCluster, transfers: serde_json::Value) -> Result<(u16, String)> {
     let response = reqwest::Client::builder()

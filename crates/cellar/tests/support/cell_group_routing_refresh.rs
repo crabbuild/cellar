@@ -2,7 +2,7 @@
 
 //! Cold public ingress shares actual directory work through cancellation/close.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn command_id(ordinal: u8) -> CommandId {
     CommandId::new(ClientId::new([166 + ordinal; 16]).unwrap(), 1).unwrap()

@@ -6,11 +6,11 @@ use crate::managed_fixture::{
     admit_capacity, close_group_nodes, counter_class, inspect_current, leader, peer_fixture,
     seed_cells, ArchiveSetup, FirstGroupSetup, ManagedCluster, SeededCells,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
     NodeRaft, RaftCellsOperator, RouteEpoch,
 };
-use cellar::raft_verification::cell_groups::{CellGroupArchivePool, RangeDirectory};
+use cellar::raft::verification::cell_groups::{CellGroupArchivePool, RangeDirectory};
 
 #[path = "cell_group_managed_first_group_operator.rs"]
 mod first_group_operator;

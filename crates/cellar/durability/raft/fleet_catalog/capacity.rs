@@ -9,8 +9,8 @@ use crate::application::consensus::RaftCells;
 use crate::raft::catalog::RangeDirectory;
 use crate::raft::fleet_stop::BootBinding;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::RaftNodeProfile;
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 use serde::Deserialize;
 

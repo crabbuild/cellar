@@ -11,7 +11,7 @@ use super::*;
 use crate::raft::fleet_stop::{
     FleetStopAction, FleetStopRequest, StopSelector, VerifiedFleetClosure,
 };
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 pub use offline::{FleetRestartOfflineAdmission, FleetRestartOfflineRequest};
 pub(in crate::raft::fleet_catalog::maintenance) use records::Consent;
 pub use refresh::FleetRestartStopRefreshRequest;

@@ -2,7 +2,7 @@
 
 //! Authenticated seed grants cross the real engine queue and filesystem fence.
 use super::*;
-use cellar::raft_verification::JoiningMember;
+use cellar::raft::verification::JoiningMember;
 use cellar_logic::consensus::OperationId;
 use raft::prelude::{ConfChangeTransition, ConfChangeType};
 use raft::Storage;

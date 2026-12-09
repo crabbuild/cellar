@@ -9,7 +9,7 @@ use crate::application::consensus::{native_rpc, CellHistory, CommandFailure, Inc
 use crate::raft::cell_groups::{
     CellGroupPayloadBytes, CellGroupPayloadReference, CellGroupPayloadStore,
 };
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

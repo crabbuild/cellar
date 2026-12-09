@@ -11,7 +11,7 @@ use cellar::application::{
     sockets::{Socket, SocketOptions},
     websocket::{SocketEvent, UpgradeResponse, WebSocket},
 };
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 const HTTP: u16 = 8080;
 const CLOSED: u16 = 8099;

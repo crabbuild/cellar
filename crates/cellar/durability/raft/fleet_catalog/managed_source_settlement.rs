@@ -4,7 +4,7 @@
 use super::{histories::catalog_error, *};
 use crate::application::consensus::RaftCells;
 use crate::raft::cell_groups::{RangeDirectory, TransitionPhase};
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 use serde::Deserialize;
 use std::collections::BTreeMap;

@@ -3,7 +3,7 @@
 //! Original waiter expiry and real cleanup failure keep their physical owner.
 
 use super::*;
-use cellar::raft_hosting::{RaftCellsOperator, RaftExtentUsage};
+use cellar::raft::hosting::{RaftCellsOperator, RaftExtentUsage};
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io};

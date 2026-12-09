@@ -26,7 +26,7 @@ use crate::raft::cell_groups::{
     CellGroupArchiveTailPool,
 };
 use crate::raft::host::FleetPublishedCut;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::{NodeId, ProposalId};
 use receipts::{Basis, Book, Candidate, Entry, Evidence, LiveEvidence};
 

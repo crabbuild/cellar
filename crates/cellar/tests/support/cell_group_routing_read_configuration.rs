@@ -2,7 +2,7 @@
 
 //! A real learner configuration overtakes reads queued behind follower apply.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn admitted_data(host: &RaftCells) -> Result<u64> {
     let observation = RaftCellsOperator::new(host).performance();

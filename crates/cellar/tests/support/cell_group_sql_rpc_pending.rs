@@ -6,7 +6,7 @@ use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CheckpointCell {

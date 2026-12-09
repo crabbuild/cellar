@@ -2,8 +2,8 @@
 
 //! A real voter replacement repairs membership without discarding cell placement.
 use super::*;
-use cellar::raft_hosting::{FleetMovementPhase, LeadershipTransfer, RaftCellsOperator};
-use cellar::raft_verification::TransportError;
+use cellar::raft::hosting::{FleetMovementPhase, LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::verification::TransportError;
 
 fn evidence(rooted: bool, caller: Caller, event: &str, mut value: serde_json::Value) {
     value["schema"] = 1.into();

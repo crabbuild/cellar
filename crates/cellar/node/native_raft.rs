@@ -2,7 +2,7 @@
 
 //! Compiled-application Raft startup at the process boundary.
 use crate::application::consensus::RaftCells;
-use crate::raft_hosting::{RaftCellsConfig, RaftCellsServices, RaftTls, VersionKeys};
+use crate::raft::hosting::{RaftCellsConfig, RaftCellsServices, RaftTls, VersionKeys};
 use futures_util::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
 

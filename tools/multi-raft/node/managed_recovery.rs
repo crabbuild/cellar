@@ -13,11 +13,11 @@ use cellar::management::{
     RaftFleetTransitionRecoveryBasis, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionSourceSealRequest,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupBirthSpec, CellGroupPermanentFenceAuthority, DirectoryPublication, InitialMember,
     RouteEpoch,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryReplacement,
 };
 use cellar::sdk::consensus::*;

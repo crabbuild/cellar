@@ -2,7 +2,7 @@
 
 //! Public SDK observation and guarded control of a shared physical group.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupArchiveStatus, CellGroupObservation, LeadershipTransfer, RaftCellsOperator,
     RaftReplicaRole,
 };

@@ -14,7 +14,7 @@ use super::{
     cache::{CommittedImage, GroupLog},
     completion::{ApplyCompletion, ApplyTicket},
 };
-use crate::raft_hosting::{EnvelopeLimits, ImageCommitment, LtxImage};
+use crate::raft::hosting::{EnvelopeLimits, ImageCommitment, LtxImage};
 use cellar_logic::consensus::{GroupScope, LogPosition, ProposalId};
 use cellar_ltx::{
     apply::{ApplyLimits, LtxSegment},

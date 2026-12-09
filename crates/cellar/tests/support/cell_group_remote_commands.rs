@@ -4,7 +4,7 @@
 use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
-use cellar::raft_hosting::NamespaceCommandOrigin;
+use cellar::raft::hosting::NamespaceCommandOrigin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -74,7 +74,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
             fixture.transports[0].install_cell_command_gateway(
                 dispatch.clone(),
                 controllers[1].clone(),
-                cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -83,7 +83,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         let router = Router::start(&fixture).await?;
         router
@@ -154,7 +154,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
         let follower_gateway = fixture.transports[1].install_cell_command_gateway(
             dispatch.clone(),
             controllers[1].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&a, 1).await?,
             )?,
         )?;
@@ -411,7 +411,7 @@ pub(crate) async fn remote_command_lifecycle(revoke: bool) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&a).await?,
             )?,
         )?;
@@ -566,7 +566,7 @@ async fn receipt_reconciliation(case: ReceiptCase) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             inbound.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 options.clone(),
             )?,
         )?;

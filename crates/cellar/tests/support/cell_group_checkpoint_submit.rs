@@ -3,7 +3,7 @@
 //! Checkpoint replication starts before unrelated queued SQL occupies its worker.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::{future::Future, sync::Condvar};
 
 #[derive(Default)]

@@ -270,7 +270,7 @@ async fn connection_resources_count_handshakes_until_physical_exit() -> anyhow::
                 loop {
                     let usage = observer.capture().unwrap();
                     if usage.incoming_connections
-                        == (crate::raft_hosting::RaftConnectionReservations {
+                        == (crate::raft::hosting::RaftConnectionReservations {
                             control: 1,
                             data: 1,
                             query: 1,
@@ -278,7 +278,7 @@ async fn connection_resources_count_handshakes_until_physical_exit() -> anyhow::
                     {
                         assert_eq!(
                             usage.incoming_connection_limits,
-                            crate::raft_hosting::RaftConnectionReservations {
+                            crate::raft::hosting::RaftConnectionReservations {
                                 control: 1,
                                 data: 1,
                                 query: 1
@@ -301,7 +301,7 @@ async fn connection_resources_count_handshakes_until_physical_exit() -> anyhow::
                 loop {
                     let usage = observer.capture().unwrap();
                     if usage.incoming_connections
-                        == (crate::raft_hosting::RaftConnectionReservations {
+                        == (crate::raft::hosting::RaftConnectionReservations {
                             control: 0,
                             data: 0,
                             query: 0,

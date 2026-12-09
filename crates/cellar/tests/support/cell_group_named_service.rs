@@ -2,7 +2,7 @@
 
 //! Managed group activation, grants and retained restart for named services.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
     RaftManagedFirstGroupRequest, RaftPerformanceSnapshot, RouteEpoch,

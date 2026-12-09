@@ -35,11 +35,11 @@ use cellar::management::{
     RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild, RaftFleetTransitionGroup,
     RaftFleetTransitionPartition,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad, PartitionPolicy,
     RaftCellsOperator, SplitReason, WaitReason,
 };
-use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
+use cellar::raft::verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::consensus::*;
 use managed_fixture::{
     leader, movement, request, seed_cells, ManagedCluster, SeededCells, TIMEOUT,
@@ -67,7 +67,7 @@ async fn raft_segment_settlement_replays_after_root_cas_uncertainty() -> Result<
         ))
         .await?;
         let result = Box::pin(async {
-            use cellar::raft_verification::{
+            use cellar::raft::verification::{
                 FleetCatalogError, FleetChange, FleetMutation, FleetTable,
             };
 
@@ -813,7 +813,7 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
                     if matches!(
                         error.cause.as_ref(),
                         CellDispatchError::Execution(
-                            cellar::raft_verification::ExecutionError::Busy
+                            cellar::raft::verification::ExecutionError::Busy
                         )
                     ) =>
                 {

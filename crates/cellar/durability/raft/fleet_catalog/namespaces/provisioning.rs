@@ -4,11 +4,11 @@
 use super::super::deadline::Deadline;
 use super::*;
 use crate::application::consensus::RaftClass;
+use crate::raft::hosting::RaftNamespaceRegistration;
 use crate::raft::{
     catalog::{Catalog, CatalogError, NamespaceConfig},
     cell_groups::{DirectoryLimits, RangeDirectory},
 };
-use crate::raft_hosting::RaftNamespaceRegistration;
 use cellar_logic::{
     consensus::{ClusterId, NamespaceId, ProposalId},
     NamespaceMode,

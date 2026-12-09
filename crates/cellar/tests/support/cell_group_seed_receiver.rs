@@ -3,8 +3,8 @@
 //! An independent authenticated peer sends adversarial replies to the production receiver.
 use super::super::network_probes::Connection;
 use super::*;
-use cellar::raft_hosting::RaftPeerNode;
-use cellar::raft_verification::JoiningMember;
+use cellar::raft::hosting::RaftPeerNode;
+use cellar::raft::verification::JoiningMember;
 use protobuf::Message as _;
 use raft::prelude::{ConfChangeTransition, ConfChangeType};
 use serde_json::{json, Value};

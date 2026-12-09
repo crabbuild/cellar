@@ -4,7 +4,7 @@
 
 use super::{relay, shared_cluster, storage_fixture};
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{
     consensus::{GroupHistory, MemberId, Term},
     Application,

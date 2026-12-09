@@ -2,7 +2,7 @@
 
 //! Compiled CLI namespace provisioning, capacity and joined daemon startup.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupPayloadLimits, FleetReplicaSeparation, FleetRequestIdentity, HostRaft,
     RaftCellsOperator, RaftManagedHostOptions,
 };

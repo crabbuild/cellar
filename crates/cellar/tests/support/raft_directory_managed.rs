@@ -3,12 +3,12 @@
 //! Root and attach both directories for authenticated inspection tests.
 use super::*;
 use cellar::bucket::Bucket;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, FleetCapacityAction, FleetCapacityAttestation,
     FleetCapacityRequest, FleetCatalog, FleetNodeSpec, FleetRequestIdentity, RaftCellsOperator,
     RaftManagedFirstGroupRequest, RaftNamespaceRegistration,
 };
-use cellar::raft_verification::cell_groups::RangeDirectory;
+use cellar::raft::verification::cell_groups::RangeDirectory;
 
 pub(super) struct Managed {
     _root: tempfile::TempDir,

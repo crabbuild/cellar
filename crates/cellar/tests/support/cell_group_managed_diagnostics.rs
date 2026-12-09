@@ -2,7 +2,7 @@
 
 //! Bounded observations after failure; these never reconcile or retry a mutation.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub async fn record(cluster: &ManagedCluster, label: &str) {
     record_parts(&cluster.hosts, &cluster.fixtures, cluster.history, label).await;

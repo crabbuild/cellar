@@ -3,7 +3,7 @@
 //! Required consumers bound the committed broker's retention frontier.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use serde_json::Value;
 use std::collections::BTreeMap;
 

@@ -11,7 +11,7 @@ use crate::configuration::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::management::RaftFleetControl;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, CellGroupStartupError, DirectoryLimits,
     FleetCapacityAttestation, FleetCatalog, FleetNodeSpec, FleetReplicaSeparation,
     FleetRequestIdentity, NativeRaftCells, NativeRaftNode, NodeRaftConfig, NodeRaftListeners,

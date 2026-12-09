@@ -2,7 +2,7 @@
 
 //! Cross-deployment ownership, callback lifetimes and bounded public load.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 

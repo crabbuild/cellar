@@ -2,8 +2,8 @@
 
 //! Recovery settles the original parent receipt without replaying the callback.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
-use cellar::raft_verification::cell_groups::{cell_image_history_digest, CellImageCommitment};
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{cell_image_history_digest, CellImageCommitment};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -37,11 +37,11 @@ use cellar::management::{
     RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
     RaftFleetTransitionSourceSealRequest,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
     NodeRaft, RaftCellsOperator,
 };
-use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
+use cellar::raft::verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{leader, movement, seed_cells, ArchiveSetup, ManagedCluster, TIMEOUT};
 use std::{
@@ -384,7 +384,7 @@ async fn split_request(
     cluster: &ManagedCluster,
     coordinator: &RaftFleetControl,
     destinations: [usize; 2],
-    pivot: cellar::raft_verification::cell_groups::CellKey,
+    pivot: cellar::raft::verification::cell_groups::CellKey,
 ) -> Result<RaftFleetTransitionAdmissionRequest> {
     let namespace = hex::encode(cluster.history.namespace.bytes());
     let basis = coordinator.transition_basis(&namespace, TIMEOUT).await?;

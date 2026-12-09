@@ -2,7 +2,7 @@
 
 //! Real source collection preserves colocated child serving and retained restart.
 use super::*;
-use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 
 pub(super) async fn expect_refusal(
     endpoint: &RaftFleetControl,

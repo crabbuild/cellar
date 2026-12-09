@@ -3,7 +3,7 @@
 //! A durable SQL child survives a parent whose completion was never published.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Default)]
 struct Stage {

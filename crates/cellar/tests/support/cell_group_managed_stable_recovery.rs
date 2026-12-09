@@ -9,8 +9,8 @@ use cellar::management::{
     RaftFleetFailure, RaftFleetStableRecoveryBasis, RaftFleetStableRecoveryRequest,
     RaftFleetTransitionGroup as Group, RaftFleetVerifiedTransitionRecovery,
 };
-use cellar::raft_hosting::FleetTransitionRecoveryIntent;
-use cellar::raft_verification::cell_groups::CellGroupArchiveIntent;
+use cellar::raft::hosting::FleetTransitionRecoveryIntent;
+use cellar::raft::verification::cell_groups::CellGroupArchiveIntent;
 
 // The shared recovery driver attaches replacement voters as the managed
 // fixture principal, so the stable admission uses the same principal.

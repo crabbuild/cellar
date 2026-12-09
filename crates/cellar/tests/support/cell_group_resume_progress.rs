@@ -3,7 +3,7 @@
 //! A blocked writer reacquisition must not hide another cell's ready work.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::{atomic::AtomicBool, Condvar};
 

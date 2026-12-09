@@ -3,7 +3,7 @@
 //! The actual frozen CLI reaches the same managed KV namespace as the SDK.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn run(cluster: &ManagedCluster, backend: &rustfs::StoreConfig) -> Result<()> {
     configure(cluster).await?;

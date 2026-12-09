@@ -2,7 +2,7 @@
 
 //! A partial source set must never create child engines or serving authority.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetCatalog, FleetGroupArchiveVerifier, RaftCellsOperator, ReopenedManagedCellGroupTransition,
 };
 

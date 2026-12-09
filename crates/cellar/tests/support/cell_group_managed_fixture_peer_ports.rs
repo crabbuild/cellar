@@ -6,7 +6,7 @@
 //! metadata only; listeners remain owned and closed by the actual node.
 
 use super::*;
-use cellar::raft_hosting::NodeRaftListeners;
+use cellar::raft::hosting::NodeRaftListeners;
 use std::{
     collections::BTreeMap,
     sync::{atomic::AtomicUsize, Mutex},

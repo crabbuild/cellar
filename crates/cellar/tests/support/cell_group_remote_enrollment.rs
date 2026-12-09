@@ -5,7 +5,7 @@ use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
 use anyhow::ensure;
-use cellar::raft_hosting::NamespaceCommandOrigin;
+use cellar::raft::hosting::NamespaceCommandOrigin;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -69,7 +69,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;
@@ -115,7 +115,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let follower_gateway = fixture.transports[1].install_cell_command_gateway(
             dispatch.clone(),
             controllers[1].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&cell, 1).await?,
             )?,
         )?;
@@ -278,7 +278,7 @@ pub(crate) async fn remote_enrollment_writer_contention() -> Result<()> {
             let gateway = fixture.transports[0].install_cell_command_gateway(
                 dispatch.clone(),
                 controllers[0].clone(),
-                cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     fixture.cell_options(&cell).await?,
                 )?,
             )?;
@@ -444,7 +444,7 @@ pub(crate) async fn remote_enrollment_lifecycle(mode: u8) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;

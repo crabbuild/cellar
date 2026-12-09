@@ -2,7 +2,7 @@
 
 //! A certificate outside enrolled trust cannot become routing advice.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{NamespaceCommandOrigin, RaftCellsOperator};
 
 fn observation(server: &Server) -> Result<(u64, Vec<String>, usize)> {
     let state = server

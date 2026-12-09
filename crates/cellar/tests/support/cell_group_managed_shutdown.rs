@@ -2,7 +2,7 @@
 
 //! Public shutdown while a shared group owns unarchived data or entered SQL.
 use super::*;
-use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 use managed_fixture::{
     archives, counter_class, leader, movement, seed_cells, ArchiveSetup, FirstGroupSetup,
     ManagedCluster,

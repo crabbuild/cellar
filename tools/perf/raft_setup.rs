@@ -3,10 +3,10 @@
 //! Explicit setup runs before voter launch. Ordinary and retained startup open
 //! existing bindings only. Unknown initialization never allocates another nonce.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupNodeLimits, InitialMember, RaftCellsOperator, RaftNamespaceConfig,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
 };

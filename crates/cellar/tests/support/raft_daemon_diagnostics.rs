@@ -2,7 +2,7 @@
 
 //! Read-only snapshots after a failed process boundary, without retrying work.
 use super::*;
-use cellar::raft_hosting::{RaftCellsOperator, RaftGroupHandle};
+use cellar::raft::hosting::{RaftCellsOperator, RaftGroupHandle};
 
 const DIAGNOSTICS: &str = "/fixture/raft-diagnostics";
 

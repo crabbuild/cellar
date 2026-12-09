@@ -3,7 +3,7 @@
 //! Execute at most one local step and one coordination step per rooted round.
 use super::*;
 use crate::raft::fleet_catalog::{ReopenedManagedCellGroupTransition, TransitionOperatorStep};
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupRoute;
 use sha2::{Digest, Sha256};
 

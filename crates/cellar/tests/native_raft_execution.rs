@@ -9,8 +9,8 @@ mod fault;
 mod images;
 
 use anyhow::{bail, Context as _, Result};
-use cellar::raft_hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
-use cellar::raft_verification::*;
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::generation::{GenerationLimits, GenerationStore};

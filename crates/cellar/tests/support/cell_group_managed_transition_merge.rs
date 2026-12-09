@@ -2,14 +2,14 @@
 
 //! Merge the live children of a closed split and retire both sources.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetFencedTransitionRecovery,
     FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
     FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, NodeRaft, PartitionBasis,
     PartitionDecision, RaftCellsOperator, RaftPeerNode, ReopenedManagedCellGroupTransition,
     SplitReason,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::{
         CellGroupArchiveHold, CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth,
         CellGroupCheckpointPool, CellGroupTransitionSource, CellImagePin, CellRoutingError,
@@ -1538,7 +1538,7 @@ async fn run_inner(
 }
 
 pub(crate) struct SelectedDisasterRecovery {
-    pub(crate) intent: cellar::raft_hosting::FleetTransitionRecoveryIntent,
+    pub(crate) intent: cellar::raft::hosting::FleetTransitionRecoveryIntent,
     pub(crate) principal: String,
     pub(crate) routed: Vec<(CellHistory, i64)>,
     pub(crate) receipts: Vec<CommandReceipt>,
@@ -2032,7 +2032,7 @@ async fn check_recovery_voter_reservations(
     fresh: &RaftFleetControl,
     namespace: &str,
     fenced: &Arc<FleetFencedTransitionRecovery>,
-    plan: &Arc<cellar::raft_hosting::FleetTransitionRecoveryReplacement>,
+    plan: &Arc<cellar::raft::hosting::FleetTransitionRecoveryReplacement>,
     sql: &RecoveryScenario<'_>,
 ) -> Result<()> {
     let routed = sql.routed;
@@ -2595,7 +2595,7 @@ async fn restart_recovery_voter(
 
 async fn check_recovered_sql(
     voters: &[RecoveryVoter],
-    plan: &cellar::raft_hosting::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft::hosting::FleetTransitionRecoveryReplacement,
     fenced: &FleetFencedTransitionRecovery,
     sql: &RecoveryScenario<'_>,
     activations: &[(GroupHistory, LogPosition)],

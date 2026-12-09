@@ -16,7 +16,7 @@ use cellar::management::{
     RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSeal,
     RaftFleetTransitionSourceSealRequest, RaftFleetTransitionStatus,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupRecoveryPool, CellGroupStartupError, FleetGroupArchiveVerifier,
     FleetGroupAuthorization, RaftCellsOperator, RaftManagedFirstGroupRequest,
 };

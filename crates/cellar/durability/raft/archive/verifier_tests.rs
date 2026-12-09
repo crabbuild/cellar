@@ -3,8 +3,8 @@
 #![allow(clippy::disallowed_methods)]
 use super::*;
 use crate::application::consensus::protocol::WireScope;
+use crate::raft::hosting::EnvelopeLimits;
 use crate::raft::{archive::ArchiveReference, manifest, member_state::GroupMembership};
-use crate::raft_hosting::EnvelopeLimits;
 use anyhow::{ensure, Context, Result};
 use cellar_logic::consensus::*;
 use cellar_ltx::{apply::ImageState, stream_snapshot, DirectFileSystem, TXID};

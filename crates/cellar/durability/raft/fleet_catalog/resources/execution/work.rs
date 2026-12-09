@@ -3,8 +3,8 @@
 //! Reconstruct exact admitted work; cached descriptors never mint a lease.
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::MemberId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

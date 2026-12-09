@@ -3,13 +3,13 @@
 //! Real public closure must join collection past its physical deletion barrier.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::Catalog,
     group_host::{collection::Collection, startup_tests::StartupNode},
     storage_fault as fault,
     version::{VersionKeys, VersionSigningKey},
 };
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::{
     consensus::{ClusterId, NamespaceId},
     NamespaceMode,

@@ -8,17 +8,17 @@ use cellar::management::{
     RaftFleetTransitionChildStep, RaftFleetTransitionGroup, RaftFleetTransitionPrepareRequest,
     RaftFleetTransitionPublishRequest,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetCatalog, FleetRequestIdentity, LogOpenMode, NodeRaft, RaftCellsOperator,
     ReopenedManagedCellGroupTransition,
 };
-use cellar::raft_verification::cell_groups::{
+use cellar::raft::verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
     CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth, CellGroupCheckpointPool,
     CellGroupRecoveryLimits, CellGroupRecoveryPool, CellGroupTransitionPreparationInputs,
     CellGroupTransitionSource, DirectoryMutation, GroupRoute, TransitionJournal,
 };
-use cellar::raft_verification::FleetHistoryState;
+use cellar::raft::verification::FleetHistoryState;
 pub(super) use managed_fixture::archives::{acquire_hold, store, store_with_filesystem};
 
 pub(super) fn retry_deadline() -> Result<u64> {

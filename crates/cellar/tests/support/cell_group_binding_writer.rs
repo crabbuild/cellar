@@ -4,7 +4,7 @@
 
 use super::rpc_progress::physical;
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicBool;
 
 const SCRIPT: &str = "binding-writer-service";

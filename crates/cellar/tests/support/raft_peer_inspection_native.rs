@@ -2,7 +2,7 @@
 
 //! Authenticated physical metadata for current voters and an empty standby.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn revision(cluster: &Cluster) -> Result<u64> {
     let managed = cluster

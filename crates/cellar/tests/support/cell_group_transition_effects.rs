@@ -6,7 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
-use cellar::raft_hosting::{LeadershipTransfer, NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, NamespaceCommandOrigin, RaftCellsOperator};
 use futures_util::future::BoxFuture;
 use std::{
     cell::RefCell,
@@ -428,7 +428,7 @@ pub(super) async fn command_with_pending_effects(
 fn retryable_probe(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Execution(cellar::raft_verification::ExecutionError::Busy)
+        CellDispatchError::Execution(cellar::raft::verification::ExecutionError::Busy)
             | CellDispatchError::Runtime(
                 RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded
             )

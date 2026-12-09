@@ -3,7 +3,7 @@
 //! Normal native Container API, real processes and retained provider bytes.
 use super::{catalog_fault, configuration, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},

@@ -5,7 +5,7 @@
 //! proof of its preceding writes, and the transport closes when the invocation
 //! ends or its fence changes.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::sockets::{Socket, SocketOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

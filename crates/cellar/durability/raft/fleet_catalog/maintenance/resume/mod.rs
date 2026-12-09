@@ -16,8 +16,8 @@ use crate::raft::fleet_catalog::resources::Authority;
 use crate::raft::fleet_stop::{
     FleetStopAction, FleetStopRequest, LocalResume, ResumeMode, StopSelector,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::physical_inventory::RaftPhysicalInventory;
-use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupHistory;
 use cellar_logic::consensus::MemberId;
 use futures_util::future::BoxFuture;

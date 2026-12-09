@@ -6,7 +6,7 @@ use super::*;
 use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
 
 struct Files {
@@ -350,7 +350,7 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
             .await
         {
             Ok(progress) => progress,
-            Err(cellar::raft_verification::FleetCatalogError::Unconfirmed) => {
+            Err(cellar::raft::verification::FleetCatalogError::Unconfirmed) => {
                 let current = catalog.read(TIMEOUT).await?;
                 let pending = catalog.pending_reservations(&current, TIMEOUT).await?;
                 ensure!(

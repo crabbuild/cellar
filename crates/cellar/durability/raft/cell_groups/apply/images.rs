@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::application::consensus::group_protocol::GroupLtx;
-use crate::raft_hosting::{ImageCommitment, LtxImage};
+use crate::raft::hosting::{ImageCommitment, LtxImage};
 use cellar_logic::cell_group::CellHistory;
 use cellar_ltx::{
     apply::{ApplyLimits, ImageState, ImageUpdate, LtxSegment},

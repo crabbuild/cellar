@@ -7,10 +7,10 @@ use cellar::management::{
     RaftFleetPartitionPlacementPolicy, RaftFleetPartitionServiceOptions,
     RaftFleetTransitionServiceOptions,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupRecoveryLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator,
 };
-use cellar::raft_verification::{FleetCatalog, FleetTable};
+use cellar::raft::verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::{CellId, GroupHistory, GroupRoute};
 use std::sync::Arc;
 

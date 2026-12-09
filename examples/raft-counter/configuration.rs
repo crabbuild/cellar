@@ -2,7 +2,7 @@
 
 //! One fixed shared range; durable archive setup never runs as retained boot.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
     CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControllerLimits, CellGroupHostLimits,
     CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellGroupProvisionLimits, CellRange,

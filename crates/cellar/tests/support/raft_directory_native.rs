@@ -3,7 +3,7 @@
 //! Shared advertised endpoints and process fences across two physical groups.
 use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControlError,
     CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember, JoiningMember,
     LearnerActivation, LogOpenMode, NamespaceQueryOrigin, NodeRaft, NodeRaftConfig,
@@ -14,7 +14,7 @@ use cellar::raft_hosting::{
     ReplicaLogOptions, RouteEpoch, TransportOptions, UnmanagedReplacementPreflight, VersionKeys,
     VersionSigningKey,
 };
-use cellar::raft_verification::{cell_groups::CellGroupCheckpointError, TransportError};
+use cellar::raft::verification::{cell_groups::CellGroupCheckpointError, TransportError};
 use cellar::sdk::{consensus::*, *};
 use std::{
     sync::{

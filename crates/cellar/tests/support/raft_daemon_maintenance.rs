@@ -5,7 +5,7 @@ use super::*;
 use cellar::management::{
     RaftFleetMaintenancePhase, RaftFleetMaintenanceStatus, RaftFleetNodeStatus,
 };
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, LeadershipTransfer,
     RaftCellsOperator, RaftGroupHandle,
 };

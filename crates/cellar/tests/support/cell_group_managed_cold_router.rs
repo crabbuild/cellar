@@ -2,7 +2,7 @@
 
 //! A retained ingress returns with no local group after all birth voters retire.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
     RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode,
 };

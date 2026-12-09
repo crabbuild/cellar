@@ -22,7 +22,7 @@ mod replacement_diagnostic;
 mod sql;
 
 use anyhow::{Context as _, Result};
-use cellar::raft_hosting::HostRaft;
+use cellar::raft::hosting::HostRaft;
 use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,

@@ -6,7 +6,7 @@
 
 use super::*;
 use anyhow::{bail, ensure, Context};
-use cellar::raft_verification::{GroupLog, LogOpenMode, ReplicaLog};
+use cellar::raft::verification::{GroupLog, LogOpenMode, ReplicaLog};
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::OperationId;
 use cellar_ltx::{
@@ -24,8 +24,8 @@ use std::{
     time::Duration,
 };
 
-fn engine_bootstrap() -> cellar::raft_verification::CellGroupBootstrap {
-    cellar::raft_verification::CellGroupBootstrap {
+fn engine_bootstrap() -> cellar::raft::verification::CellGroupBootstrap {
+    cellar::raft::verification::CellGroupBootstrap {
         route: route(),
         member: MemberId::new(1).unwrap(),
         voters: vec![MemberId::new(1).unwrap()],
@@ -547,8 +547,8 @@ async fn recover_and_check(path: &Path, mode: Mode, expected: Option<u64>) -> Re
             leaf.witness.proposal,
             ProposalId::new([if sequence == 1 { cell } else { cell + 32 }; 16])?
         );
-        let keys = cellar::raft_hosting::VersionKeys::new(
-            cellar::raft_hosting::VersionSigningKey::new([72; 32], 100_000)?,
+        let keys = cellar::raft::hosting::VersionKeys::new(
+            cellar::raft::hosting::VersionSigningKey::new([72; 32], 100_000)?,
             vec![],
             Duration::from_secs(10),
         )?;

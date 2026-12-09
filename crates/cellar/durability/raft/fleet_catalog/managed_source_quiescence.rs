@@ -5,7 +5,7 @@ use super::histories::{catalog_error, validate_request};
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::cell_groups::RangeDirectory;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::{cell_group::GroupHistory, consensus::NodeId};
 
 impl FleetCatalog {

@@ -8,7 +8,7 @@ use crate::{
     guest_sql_reply_loss::{Cells, Probe},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_verification::cell_groups::{
+use cellar::raft::verification::cell_groups::{
     cell_image_history_digest, CellManifestLeaf, GroupManifest,
 };
 use cellar::{

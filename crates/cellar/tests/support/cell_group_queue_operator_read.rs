@@ -3,7 +3,7 @@
 //! Signed read admission, archive coverage and fresh quorum refusal.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn request(
     cluster: &ManagedCluster,

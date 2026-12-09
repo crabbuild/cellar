@@ -2,7 +2,7 @@
 
 //! Explicit resource inputs stay separate from authenticated runtime evidence.
 use super::*;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::raft_fleet::{LedgerPolicy, LedgerSnapshot, PhysicalSample, TopologyNode};
 
 type Validated = (

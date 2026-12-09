@@ -2,7 +2,7 @@
 
 //! One original group-inspection request owns trust discovery and cancellation.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use managed_fixture::{ArchiveSetup, FirstGroupSetup, ManagedCluster};
 use std::sync::atomic::AtomicUsize;
 

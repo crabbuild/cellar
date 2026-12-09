@@ -4,7 +4,7 @@
 
 use super::{relay, shared_cluster};
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{
     consensus::{Durability, RaftImageStorage},
     Application,

@@ -4,8 +4,8 @@
 use super::*;
 use crate::raft::fleet_stop::FleetStopAction;
 use crate::raft::host::{FleetMembershipConfiguration, RaftHostObservation};
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{FleetMembershipPermit, FleetMembershipStatus};
-use crate::raft_hosting::RaftCellsOperator;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Preserve the existing fleet physical-evidence freshness envelope.

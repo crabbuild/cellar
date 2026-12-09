@@ -7,7 +7,7 @@
 
 use super::*;
 use cellar::engine_api::RequestBody;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::websocket::Message;
 use cellar::sdk::{NodeOutcome, Request, ShutdownMode};
 use cellar_native::clone::StructuredValue;

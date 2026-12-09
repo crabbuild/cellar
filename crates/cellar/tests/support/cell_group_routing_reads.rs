@@ -4,7 +4,7 @@
 use super::read_gate as gate;
 use super::*;
 use crate::storage_fault;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 

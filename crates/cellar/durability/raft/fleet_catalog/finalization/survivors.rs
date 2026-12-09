@@ -5,8 +5,8 @@ use super::*;
 use crate::raft::host::{
     FleetMembershipConfiguration, FleetPublishedCut, RaftPeerFleetMembershipObservation,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{FleetMembershipPermit, FleetMembershipStatus};
-use crate::raft_hosting::RaftCellsOperator;
 use receipts::{Publication, Survivor};
 use std::collections::BTreeSet;
 

@@ -906,8 +906,8 @@ impl NodeRaft<'_> {
     /// and joins SQLite work even when client handles or waiters survive.
     pub async fn start_raft_cells(
         &self,
-        config: crate::raft_hosting::RaftCellsConfig,
-        services: crate::raft_hosting::RaftCellsServices,
+        config: crate::raft::hosting::RaftCellsConfig,
+        services: crate::raft::hosting::RaftCellsServices,
     ) -> anyhow::Result<crate::application::consensus::RaftCells> {
         anyhow::ensure!(
             !self.node.is_closed() && !self.node.app.is_draining(),
@@ -941,7 +941,7 @@ impl NodeRaft<'_> {
         &self,
         config: super::NodeRaftConfig,
         listeners: super::NodeRaftListeners,
-        tls: crate::raft_verification::RaftTls,
+        tls: crate::raft::verification::RaftTls,
     ) -> anyhow::Result<super::NodeRaftService> {
         super::raft_startup::Startup {
             domain: self
@@ -962,10 +962,10 @@ impl NodeRaft<'_> {
     /// admitted stop. Raw owner shutdown remains an unplanned local teardown.
     pub async fn request_fleet_stop(
         &self,
-        request: crate::raft_hosting::FleetStopRequest,
+        request: crate::raft::hosting::FleetStopRequest,
         timeout: std::time::Duration,
     ) -> Result<
-        crate::raft_hosting::FleetStopAcceptance,
+        crate::raft::hosting::FleetStopAcceptance,
         crate::raft::fleet_catalog::FleetCatalogError,
     > {
         use crate::raft::fleet_catalog::FleetCatalogError;

@@ -2,7 +2,7 @@
 
 //! Force the real observer to refresh trust while its original admission is live.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) struct HeldInspection {
     stores: Vec<Arc<fault::Store>>,

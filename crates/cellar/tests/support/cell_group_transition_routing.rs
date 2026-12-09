@@ -2,7 +2,7 @@
 
 //! A first mutation must repair cached source placement before submission.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 pub(super) struct Cached {
     origin: usize,

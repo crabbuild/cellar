@@ -3,7 +3,7 @@
 //! The committed compensation prefix survives restart and leader transfer.
 use super::*;
 use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
-use cellar::raft_hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";

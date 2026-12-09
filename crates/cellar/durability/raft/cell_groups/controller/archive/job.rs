@@ -571,7 +571,7 @@ pub(super) async fn drive(
                 .await
                 .map_err(Error::Runtime)?
                 .role
-                == crate::raft_hosting::RaftReplicaRole::Leader;
+                == crate::raft::hosting::RaftReplicaRole::Leader;
         let allocation = context
             .registry
             .prepare_archive_allocation(execution, publishing, |selected| {

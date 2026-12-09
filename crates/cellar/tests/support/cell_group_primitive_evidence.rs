@@ -386,7 +386,7 @@ pub(super) struct KvTtlExpiry {
     pub prior_index: u64,
     pub observed_wall_ms: i64,
     pub observed_mono_ms: u64,
-    pub witness: cellar::raft_verification::cell_groups::KvExpiryWitness,
+    pub witness: cellar::raft::verification::cell_groups::KvExpiryWitness,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

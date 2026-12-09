@@ -3,7 +3,7 @@
 //! Separate public requests may reuse only an exact positive receipt hint.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub async fn qualify(rooted: bool) -> Result<()> {
     let s = Scenario::start(

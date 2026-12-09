@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{NamespaceCommandOrigin, RaftCellsOperator};
 
 pub(super) async fn send(
     cluster: &ManagedCluster,

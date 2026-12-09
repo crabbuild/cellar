@@ -8,7 +8,7 @@ use super::super::{
 use super::gate::Gate;
 use super::*;
 use crate::raft::fleet_stop::{FleetStopAction, FleetStopRequest};
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 const KIND: u8 = 79;

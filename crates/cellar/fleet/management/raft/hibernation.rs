@@ -3,13 +3,13 @@
 //! Reconcile the fleet's park reservation with physical voter evidence.
 
 use super::*;
+use crate::raft::hosting::{RaftCellsOperator, RaftGroupHandle};
 use crate::raft::{
     cell_groups::CellGroupControllerError,
     completion::RuntimeError,
     fleet_catalog::{ManagedParkOperation, ManagedParkPhase, ManagedParkSettlement},
     transport::TransportError,
 };
-use crate::raft_hosting::{RaftCellsOperator, RaftGroupHandle};
 use cellar_logic::cell_group::GroupHistory;
 use serde::{Deserialize, Serialize};
 

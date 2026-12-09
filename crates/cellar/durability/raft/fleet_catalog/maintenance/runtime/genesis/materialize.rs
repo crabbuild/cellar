@@ -4,7 +4,7 @@
 use super::*;
 use crate::raft::fleet_catalog::FleetExecutionCommand;
 use crate::raft::host::RaftPeerNodeObservation;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use std::collections::BTreeMap;
 
 pub(in crate::raft::fleet_catalog::maintenance::runtime) async fn next(

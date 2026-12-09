@@ -6,7 +6,7 @@ use crate::application::consensus::group_client::{
     ControlServiceCompletion, ControlServiceKind, ControlServiceLease,
 };
 use crate::raft::fleet_catalog::deadline::Deadline;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 
 pub(crate) struct RestartServiceWork {
     driver: FleetRestartOperatorDriver,

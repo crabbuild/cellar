@@ -7,7 +7,7 @@ use crate::application::{
 };
 use crate::fleet::LoadedDeployment;
 use crate::generation::GenerationId;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use std::collections::{BTreeSet, HashMap};
 
 type ApplicationFactory = dyn Fn() -> anyhow::Result<Arc<dyn Application>> + Send + Sync;
@@ -70,7 +70,7 @@ pub struct NativeDaemon {
 ///
 /// The view owns the host because the host's builder steps take it by value:
 /// each step consumes it and returns it, so call sites stay chains.
-/// [`NodeRaft`](crate::raft_hosting::NodeRaft) borrows instead, because a
+/// [`NodeRaft`](crate::raft::hosting::NodeRaft) borrows instead, because a
 /// node's methods take `&self`. Keep the two receivers as they are.
 pub struct HostRaft {
     host: NativeDaemon,
@@ -271,7 +271,7 @@ impl HostRaft {
 
     /// Run asynchronous application readiness after starting the node-owned
     /// Raft transport and before opening public ingress. For the first managed
-    /// group, call [`RaftCellsOperator::start_managed_first_group`](crate::raft_hosting::RaftCellsOperator::start_managed_first_group)
+    /// group, call [`RaftCellsOperator::start_managed_first_group`](crate::raft::hosting::RaftCellsOperator::start_managed_first_group)
     /// with the planned history. It can wait while the operator provisions the
     /// group. Failure or cancellation closes the installed Raft owner and joins
     /// its work. Node-lease renewal and log maintenance continue while readiness

@@ -3,7 +3,7 @@
 //! Native admission and the lab operator wrapper share the canonical receipt.
 use super::*;
 use crate::public_node;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState, NodeRaft,
     RaftCellsOperator, RaftPeerNodeObservation,

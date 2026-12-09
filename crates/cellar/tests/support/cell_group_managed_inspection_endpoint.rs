@@ -2,7 +2,7 @@
 
 //! Enrolled callers and targets need process-view discovery at current trust.
 use super::*;
-use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 
 async fn start(
     fixture: &Fixture,

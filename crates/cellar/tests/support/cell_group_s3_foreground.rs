@@ -3,7 +3,7 @@
 //! A live S3 invocation coalesces intermediate same-group background cuts.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Default)]
 struct Control {

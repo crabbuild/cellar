@@ -2,7 +2,7 @@
 
 //! Authenticated inventory and actual synced admission mode, including empty nodes.
 use super::*;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 
 pub(super) struct Context<'a> {
     pub catalog: &'a FleetCatalog,

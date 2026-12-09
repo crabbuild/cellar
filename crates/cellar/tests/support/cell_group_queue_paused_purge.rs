@@ -3,7 +3,7 @@
 //! A paused Queue still retires an expired purge obligation on its successor.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn exercise(s: &Scenario) -> Result<()> {
     let _release = ReleaseBatch(s.signals.clone());

@@ -6,7 +6,7 @@ use super::*;
 use cellar::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetTransitionRecoverySelection,
 };
-use cellar::raft_hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
+use cellar::raft::hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 use serde::Deserialize;
 
 /// The verification and recovery envelope a managed deployment selects. Voters

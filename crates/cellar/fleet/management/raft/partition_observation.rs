@@ -2,8 +2,8 @@
 
 //! Targeted partition telemetry for an adjacent range with no local replica.
 use super::*;
+use crate::raft::hosting::{CellGroupPartitionObservation, RaftCellsOperator};
 use crate::raft::inspection::InspectionError;
-use crate::raft_hosting::{CellGroupPartitionObservation, RaftCellsOperator};
 use cellar_logic::cell_group::GroupHistory;
 
 pub(super) async fn remote(

@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::sdk::consensus::{CellId, MemberId};
 use serde::{Deserialize, Serialize};
 use std::{

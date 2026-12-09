@@ -6,7 +6,7 @@
 mod network;
 
 use anyhow::{bail, ensure, Result};
-use cellar::raft_verification::*;
+use cellar::raft::verification::*;
 use cellar_logic::consensus::{GroupId, IncarnationId, ProcessGeneration};
 use network::*;
 use raft::prelude::{Entry, Message, MessageType};

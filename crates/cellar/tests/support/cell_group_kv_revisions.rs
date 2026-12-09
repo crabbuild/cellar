@@ -3,7 +3,7 @@
 //! Conditional edits cannot borrow another logical cell's revision, including
 //! when both valid histories deliberately share an incarnation and counter.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicI64;
 
 const OTHER: &str = "shared/other-cache";

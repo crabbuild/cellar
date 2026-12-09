@@ -3,7 +3,7 @@
 //! Ordinary declared bindings route through durable shared-group commands.
 
 use super::*;
-use cellar::raft_hosting::{LogOpenMode, NodeRaft};
+use cellar::raft::hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::clone::{Object, StructuredValue, Value};
 use std::sync::atomic::AtomicBool;
 

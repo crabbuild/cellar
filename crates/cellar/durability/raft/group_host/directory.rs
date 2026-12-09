@@ -4,6 +4,7 @@
 //! Endpoints and rooted membership are independent of current-term Raft authority.
 use super::*;
 use crate::application::consensus::group_client::ControlServiceKind;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::NodeRegistration,
     fleet_catalog::{FleetHostAuthorization, FleetTrustReader, FleetTrustSnapshot},
@@ -12,7 +13,6 @@ use crate::raft::{
     transport::RaftTransport,
     transport_options::RaftPeerNode,
 };
-use crate::raft_hosting::RaftCellsOperator;
 use rand::RngCore;
 use std::{collections::BTreeMap, time::Duration};
 

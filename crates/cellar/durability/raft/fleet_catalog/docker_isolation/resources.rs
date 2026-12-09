@@ -4,7 +4,7 @@
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::fleet_catalog::deadline::Deadline;
-use crate::raft_hosting::RaftCellsOperator;
+use crate::raft::hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 /// Explicit conservative bounds for a homogeneous deployment. No disk/RSS

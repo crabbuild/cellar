@@ -5,7 +5,7 @@
 use super::fetch_bindings::{identity, FetchCell, BODY, SCRIPT};
 use super::*;
 use cellar::engine_api::RequestBody;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{http::Response, Request};
 
 #[path = "cell_group_fetch_enrollment.rs"]

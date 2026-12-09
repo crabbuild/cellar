@@ -3,7 +3,7 @@
 //! Whole-group movement, exact debt reconciliation and owned drain.
 
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
     FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember,
     RaftCellsOperator, RepairPlan,

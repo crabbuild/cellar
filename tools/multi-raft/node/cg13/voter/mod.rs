@@ -326,9 +326,9 @@ fn route(
     generation: usize,
     hosted: &Hosted,
     schema: [u8; 32],
-) -> Result<cellar::raft_verification::GroupRoute<GroupHistory>> {
+) -> Result<cellar::raft::verification::GroupRoute<GroupHistory>> {
     let index = index_of(config, &hosted.history).context("unplanned hosted group")?;
-    Ok(cellar::raft_verification::GroupRoute {
+    Ok(cellar::raft::verification::GroupRoute {
         scope: hosted.history,
         schema_digest: schema,
         revision: 1,

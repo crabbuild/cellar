@@ -3,7 +3,7 @@
 //! A frozen population is partitioned by complete canonical routing keys. Cell
 //! identity, physical group identity and placement remain separate quantities.
 use super::*;
-use cellar::raft_hosting::{CellBound, CellGroupBirthSpec, CellRange, InitialMember, RouteEpoch};
+use cellar::raft::hosting::{CellBound, CellGroupBirthSpec, CellRange, InitialMember, RouteEpoch};
 use cellar_logic::cell_group::CellKey;
 use sha2::{Digest, Sha256};
 

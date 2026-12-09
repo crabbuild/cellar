@@ -3,7 +3,7 @@
 //! The Node-owned failure service drives shared-group repair and terminal S3
 //! verification. Platform/occupancy assertions are fixtures, not Docker fences.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetFailureDetectionOptions,
     FleetFailureRecoveryContext, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
     FleetFailureRecoveryPlatform, FleetGroupArchiveVerifier, FleetIsolatedRepairContext,
@@ -14,7 +14,7 @@ use cellar::raft_hosting::{
     FleetTopologyNodeResources, FleetTopologyPolicy, NodeRaft, RaftCellsOperator,
     RaftHostObservation,
 };
-use cellar::raft_verification::cell_groups::RangeDirectory;
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use std::{
     future::Future,
     pin::Pin,
@@ -28,8 +28,8 @@ type CatalogResult<T> = std::result::Result<T, FleetCatalogError>;
 
 fn service_usage(
     host: &RaftCells,
-    limits: cellar::raft_hosting::RaftBudgetUsage,
-) -> Result<cellar::raft_hosting::CellGroupControlServiceUsage> {
+    limits: cellar::raft::hosting::RaftBudgetUsage,
+) -> Result<cellar::raft::hosting::CellGroupControlServiceUsage> {
     let usage = RaftCellsOperator::new(host).resource_usage();
     ensure!(
         usage.control.bytes <= limits.max_bytes

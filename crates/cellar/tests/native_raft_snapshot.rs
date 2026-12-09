@@ -12,8 +12,8 @@ mod images;
 #[allow(dead_code)]
 mod log_fault;
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
-use cellar::raft_verification::*;
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::generation::{GenerationPin, GenerationStore};
@@ -376,7 +376,7 @@ impl Fixture {
             }
             LogOpenMode::Resume => log.group(&scope())?,
         };
-        let limits = cellar::raft_hosting::RaftHostOptions::default().images;
+        let limits = cellar::raft::hosting::RaftHostOptions::default().images;
         let images = GenerationStore::open(root.join("images"), image_fs, limits)?;
         Ok(Self {
             domain,
@@ -1072,7 +1072,7 @@ async fn maximum_image_retained_snapshot_and_archive_roundtrip() -> Result<()> {
         GenerationStore::open(
             root.path().join("verifier"),
             Arc::new(DirectFileSystem),
-            cellar::raft_hosting::RaftHostOptions::default().images,
+            cellar::raft::hosting::RaftHostOptions::default().images,
         )?,
         images::id(91),
     )?;
@@ -1156,7 +1156,7 @@ async fn maximum_image_retained_snapshot_and_archive_roundtrip() -> Result<()> {
     let restored = GenerationStore::open(
         root.path().join("isolated-restore"),
         Arc::new(DirectFileSystem),
-        cellar::raft_hosting::RaftHostOptions::default().images,
+        cellar::raft::hosting::RaftHostOptions::default().images,
     )?;
     let pin = set.restore(&restored, images::id(93))?;
     assert_eq!(value(pin.clone())?, 2);

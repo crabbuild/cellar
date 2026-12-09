@@ -2,8 +2,8 @@
 
 //! Real TLS output proofs, original deadlines and physical response ownership.
 use super::*;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
-use cellar::raft_verification::cell_groups::{
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{
     CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
     CellRemoteReceiptResponse,
 };
@@ -29,7 +29,7 @@ impl Remote {
             .install_cell_query_group(h.fixture.tcp_route(h.route.history)?)?;
         router.grant(&h.fixture, 1)?;
         h.fixture.transports[0].grant_command_origin(
-            cellar::raft_hosting::NamespaceCommandOrigin {
+            cellar::raft::hosting::NamespaceCommandOrigin {
                 cluster: h.route.history.cluster,
                 namespace: h.route.history.namespace,
                 revision: 1,
@@ -60,7 +60,7 @@ impl Remote {
         Ok(h.fixture.transports[0].install_cell_command_gateway(
             dispatcher,
             h.controllers[0].clone(),
-            cellar::raft_verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?)
     }
 

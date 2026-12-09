@@ -4,7 +4,7 @@ use super::*;
 use crate::raft::cell_groups::{CellDispatchError, CellEnrollmentError, CellQueryConsistency};
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::ExecutionError;
-use crate::raft_hosting::VersionSigningKey;
+use crate::raft::hosting::VersionSigningKey;
 use cellar_logic::cell_group::{CellHistory, CellId, GroupHistory};
 use cellar_logic::consensus::*;
 use std::time::Duration;

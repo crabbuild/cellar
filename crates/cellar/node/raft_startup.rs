@@ -4,7 +4,7 @@
 use crate::application::consensus::RaftCells;
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
-use crate::raft_hosting::{RaftCellsConfig, RaftCellsOperator, RaftCellsServices};
+use crate::raft::hosting::{RaftCellsConfig, RaftCellsOperator, RaftCellsServices};
 use anyhow::Context as _;
 use std::{path::Path, sync::Arc};
 
@@ -44,8 +44,8 @@ impl Startup<'_> {
 
     async fn inner(
         &self,
-        mut config: crate::raft_hosting::RaftCellsConfig,
-        services: crate::raft_hosting::RaftCellsServices,
+        mut config: crate::raft::hosting::RaftCellsConfig,
+        services: crate::raft::hosting::RaftCellsServices,
     ) -> anyhow::Result<(
         crate::application::consensus::RaftCells,
         Option<crate::raft::fleet_stop::Services>,
@@ -139,7 +139,7 @@ impl Startup<'_> {
         &self,
         config: super::NodeRaftConfig,
         listeners: super::NodeRaftListeners,
-        tls: crate::raft_verification::RaftTls,
+        tls: crate::raft::verification::RaftTls,
         performance: Option<Arc<crate::raft::performance::Registry>>,
         settle_periodic_purges: bool,
     ) -> anyhow::Result<super::NodeRaftService> {

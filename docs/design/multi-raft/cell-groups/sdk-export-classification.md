@@ -181,7 +181,7 @@ added ledger rows.
 ### `consensus::verification`
 
 - **A. Move it out of `cellar::sdk`.** For example, publish it as
-  `cellar::raft_verification`. Its documentation already calls it unstable,
+  `cellar::raft::verification`. Its documentation already calls it unstable,
   every item is hidden, and the 18 files that use it are tests and
   `tools/perf`.
   This removes 1,526 required exports and changes no cells.

@@ -2,7 +2,7 @@
 
 //! A stateless KV write keeps its original identity across a lost reply.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::kv::PutIdentity;
 use futures_util::TryStreamExt as _;
 use serde::{Deserialize, Serialize};

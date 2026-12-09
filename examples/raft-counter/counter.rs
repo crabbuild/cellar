@@ -2,7 +2,7 @@
 
 //! Shared business operations and HTTP normalization for both example hosts.
 use anyhow::{ensure, Result};
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application, Invocation, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::{

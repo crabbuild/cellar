@@ -2,7 +2,7 @@
 
 //! Restarted voters resume an exact move on their retained engines.
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     CellGroupStartupError, FleetMovementExecutionRequest, FleetMovementPhase, LearnerActivation,
     NodeRaft, RaftCellsOperator,
 };
@@ -90,7 +90,7 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         .quorum_membership(TIMEOUT)
         .await?;
     ensure!(proof.membership().fleet_status().is_some_and(|status| {
-        status.phase == Some(cellar::raft_hosting::FleetPermitPhase::Seeding)
+        status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Seeding)
             && status
                 .permit
                 .as_ref()
@@ -352,7 +352,7 @@ async fn enter_joint(
         if let Some(status) = proof
             .membership()
             .fleet_status()
-            .filter(|status| status.phase == Some(cellar::raft_hosting::FleetPermitPhase::Joint))
+            .filter(|status| status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Joint))
         {
             ensure!(
                 status

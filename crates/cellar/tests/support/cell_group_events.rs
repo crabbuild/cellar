@@ -3,7 +3,7 @@
 //! Ordinary named EventStream activation, outbox, public reads and inbox/ack.
 
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::event_stream::{self as events, Event};
 use serde::{Deserialize, Serialize};
 

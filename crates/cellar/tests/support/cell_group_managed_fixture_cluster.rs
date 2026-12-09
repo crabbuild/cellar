@@ -3,7 +3,7 @@
 //! Managed RF3 bootstrap, capacity and selected group fixture.
 
 use super::*;
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogOptions, CellGroupBirthSpec,
     CellGroupCheckpointLimits, CellGroupStartupError, CellRange, DirectoryLimits,
     FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest, FleetCatalog,
@@ -907,7 +907,7 @@ async fn verify_first_group_replay(
                     let winner = f.domain.run(directory.cancel_fleet_group_birth(
                         &reservation, ProposalId::new([124; 16])?,
                     )).await??;
-                    ensure!(matches!(winner, cellar::raft_verification::cell_groups::CellGroupBirthDisposition::Live(birth) if birth.route() == reservation.route()));
+                    ensure!(matches!(winner, cellar::raft::verification::cell_groups::CellGroupBirthDisposition::Live(birth) if birth.route() == reservation.route()));
                     Ok::<_, anyhow::Error>(())
                 }.await;
                 gate.resume.notify_one();

@@ -2,7 +2,7 @@
 
 //! Catalog-selected invocations use real Raft reads and registered SQL workers.
 use super::*;
-use cellar::raft_hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

@@ -2,7 +2,7 @@
 
 //! A newer heartbeat cannot renew an entered query's source proof or free its image.
 use super::*;
-use cellar::raft_hosting::RaftCellsOperator;
+use cellar::raft::hosting::RaftCellsOperator;
 
 const SOURCE_AGE: Duration = Duration::from_millis(500);
 

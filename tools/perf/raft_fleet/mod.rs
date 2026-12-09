@@ -3,14 +3,14 @@
 //! Opt-in managed lab deployment. The ordinary performance fixture stays static.
 use super::*;
 use cellar::docker::{ContainerId, Docker};
-use cellar::raft_hosting::{
+use cellar::raft::hosting::{
     fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetCapacityAction,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetMovementService,
     FleetNodeSpec, FleetNodeState, FleetReplicaSeparation, FleetRequestIdentity, InitialMember,
     RaftCellsOperator, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions,
 };
-use cellar::raft_verification::{
+use cellar::raft::verification::{
     cell_groups::RangeDirectory, Catalog, FleetCatalog, NamespaceCatalog,
 };
 use serde::Deserialize;
