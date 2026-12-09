@@ -28100,3 +28100,57 @@ The run's other failures do not trace to #342:
 - The fixture fix in #352 is a draft. Two other tests that use the fixture
   still fail on the USB-disk host, and their classification is open.
 - The run's 3.14t shards were still running when this record was written.
+
+## CG-17 held-callback discovery skip — 2026-12-09
+
+#351 merged as `152b12bcf` with its local proof unchecked, and no CI job ran
+on it: its head's checks stayed queued and the merge commit's runs were
+cancelled. Both proofs had passed at its head `c52a1648b` ten minutes before
+the merge. That head's tree equals `152b12bcf`'s. Since then, main has changed
+only tests and docs (#352, #353, #356), so the results hold at main
+`dfd5f1528`. The one fixture change, `node_lease_ttl_ms`, defaults to the
+same 1,000 ms node lease.
+
+- `cargo nextest run -p cellar-main --lib --locked -E 'test(/effects::turn::tests::/)'`
+  passed all 17 tests, including the new
+  `owned_invocation_deadline_keeps_discovery_only_once_due` and the changed
+  `independent_work_keeps_discovery_behind_an_owned_callback`. Nothing
+  compiled during the run.
+- `owned_queue_callbacks_do_not_repeat_discovery_sql` passed both image modes
+  in 20.6 s, on the first attempt. Before #351 it failed on main `522885feb`
+  in both modes, at load 10.8–15.7.
+
+Both ran in one lab slot at 05:02 UTC, with `TMPDIR` on a 4 GiB RAM disk
+(`F_FULLFSYNC` median 0.33 ms) at load 3.0. A check every second saw no build
+during the oracle. The test binary was built at `c52a1648b` with the
+huacnlee/cargo fork.
+
+### Control run without #351
+
+A later slot ran the oracle without the fix and with it, interleaved, three
+times each. The control binary was built at `4f9820e97`, the parent of
+`152b12bcf`, with the huacnlee/cargo fork. Its SHA-256 is
+`c52befeca07856bbb79cb6b1fdde3da873801ce916785ec60011f76ae1084770`. The
+oracle test is identical at both revisions; #351 changed only
+`effects/turn.rs` and `turn_tests.rs`. The slot ran from 09:43 to 09:45 UTC
+on a 4 GiB RAM-disk `TMPDIR` (`F_FULLFSYNC` median 0.32 ms before, 0.43 ms
+after) at load 1.6 to 2.2. A check every second saw no build during any
+sample.
+
+| Sample | Revision | Result | Discovery queries, `extents=false` / `true` |
+| --- | --- | --- | --- |
+| control 1 | `4f9820e97` | Failed in 20.4 s | 6 → 9 / 6 → 9 |
+| fixed 1 | `c52a1648b` | Passed in 20.0 s | — |
+| control 2 | `4f9820e97` | Failed in 19.4 s | 5 → 8 / 6 → 9 |
+| fixed 2 | `c52a1648b` | Passed in 17.7 s | — |
+| control 3 | `4f9820e97` | Failed in 18.3 s | 6 → 9 / 5 → 8 |
+| fixed 3 | `c52a1648b` | Passed in 21.5 s | — |
+
+Every control sample failed in both image modes with "owned callback repeated
+discovery SQL" after three completed discovery turns. On this quiet host the
+oracle fails without #351 and passes with it, so the earlier pass is not an
+artifact of low load.
+
+### Not run or not closed
+
+- CI for #351.
