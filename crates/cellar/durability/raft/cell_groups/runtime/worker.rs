@@ -44,6 +44,8 @@ struct Group {
     read_collection_remaining: usize,
     completion: Option<Request>,
     park_write: Option<Request>,
+    // Root persistence requests and the applied index each must see durable.
+    root_waiters: Vec<(u64, Request)>,
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
@@ -167,9 +169,27 @@ impl Group {
         if let Some(request) = self.park_write.take() {
             reply(request, Err(error.clone()));
         }
+        for (_, request) in self.root_waiters.drain(..) {
+            reply(request, Err(error.clone()));
+        }
         if let Some(request) = self.completion.take() {
             reply(request, Err(error));
         }
+    }
+
+    fn answer_root_waiters(&mut self) -> Result<(), RuntimeError> {
+        if self.root_waiters.is_empty() {
+            return Ok(());
+        }
+        let durable = self.owner.durable_index()?;
+        let (done, waiting) = std::mem::take(&mut self.root_waiters)
+            .into_iter()
+            .partition(|(index, _)| *index <= durable);
+        self.root_waiters = waiting;
+        for (_, request) in done {
+            reply(request, Ok(Response::Unit));
+        }
+        Ok(())
     }
 }
 
@@ -341,6 +361,7 @@ impl Worker {
                 read_collection_remaining: 0,
                 completion: None,
                 park_write: None,
+                root_waiters: Vec::new(),
                 snapshot_hints: BTreeMap::new(),
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
@@ -385,6 +406,16 @@ impl Worker {
         }
         if let Some(error) = &group.failed {
             reply(request, Err(error.clone()));
+            return;
+        }
+        if matches!(request.command, Command::PersistRoot) {
+            match group.owner.persist_root() {
+                Ok(Some(index)) => {
+                    group.root_waiters.push((index, request));
+                    group.wake(history, &mut self.order);
+                }
+                result => reply(request, result.map(|_| Response::Unit)),
+            }
             return;
         }
         if group.retiring
@@ -1272,6 +1303,7 @@ impl Worker {
                         ticket: job.work.ticket,
                         sequence: receipt.sequence,
                     })?;
+                    group.answer_root_waiters()?;
                     if let Some(LocalParkChange::Close(generation)) = job.work.write.local_park {
                         let campaign = std::mem::take(&mut group.wake_due)
                             || group.deferred.front().is_some_and(|request| {
@@ -1566,6 +1598,19 @@ impl Worker {
             let batch = io.await;
             batch.2.as_ref().map_err(Clone::clone)?;
             self.finish_batch(batch)?;
+        }
+        // A closing root that cannot be written leaves its entries to replay;
+        // the final fence below still reports a failed log.
+        for group in self.groups.values_mut() {
+            if group.write.is_some() || group.failed.is_some() {
+                continue;
+            }
+            let Ok(Some(work)) = group.owner.closing_root() else {
+                continue;
+            };
+            if let Ok(done) = work.run().await {
+                let _ = group.owner.complete_persist(done);
+            }
         }
         let operation = self.operation()?;
         self.log.persist_cells(operation, Vec::new()).await?;

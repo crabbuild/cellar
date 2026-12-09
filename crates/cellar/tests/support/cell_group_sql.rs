@@ -324,6 +324,7 @@ pub(super) async fn cell_receipts(rooted: bool) -> Result<()> {
             Ok(())
         })?
         .await??;
+    fixture.persist_roots(route.history).await?;
     for (cell, expected, value) in [
         (&a, b"a-result".as_slice(), 1),
         (&b, b"b-result".as_slice(), 7),

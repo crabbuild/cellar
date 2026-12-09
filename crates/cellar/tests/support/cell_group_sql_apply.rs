@@ -365,14 +365,25 @@ pub(crate) async fn apply_images(rooted: bool) -> Result<()> {
         Some(&before)
     );
 
-    // Completion only queues publication. Retention outlives the caller and a
-    // blocked physical log sync; the old root remains selected until sync ends.
-    let gate = fixture.cluster.voters[0].gate.clone();
-    let release = gate.arm(fault::HOLD_SYNC);
+    // Completion only queues publication. The owner releases its retention
+    // once the applied root serves the synced preparation; the caller's clone
+    // outlives it. A blocked root flush keeps the old durable root selected.
     prepared.complete(&fixture.runtimes[0]).await?;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
-    drop(retained);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.runtimes[0].status(route.history).await?.applied != accepted.position {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     assert_eq!(pool.usage()?.apply_retained_operations, 1);
+    let release = fixture.hold_flush(0).await?;
+    drop(retained);
+    assert_eq!(pool.usage()?.apply_retained_operations, 0);
+    assert_eq!(
+        fixture.runtimes[0].status(route.history).await?.applied,
+        accepted.position
+    );
     assert_eq!(
         fixture.cluster.voters[0]
             .log
@@ -383,6 +394,15 @@ pub(crate) async fn apply_images(rooted: bool) -> Result<()> {
     );
     drop(release);
     fixture.drive(Some(accepted.position.index)).await?;
+    fixture.persist_roots(route.history).await?;
+    assert_eq!(
+        fixture.cluster.voters[0]
+            .log
+            .cell_group(&route.history)?
+            .group_manifest()?
+            .map(|root| root.position()),
+        Some(accepted.position)
+    );
     assert_eq!(pool.usage()?.apply_retained_operations, 0);
     assert!(pool.prepare_apply(&applier, work).await.is_err());
     for runtime in &fixture.runtimes {

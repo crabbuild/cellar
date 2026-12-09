@@ -273,9 +273,16 @@ async fn run_with_store(
                         holder_start.notify_one();
                         cellar::asyncrt::timeout(TIMEOUT, query_gate.entered.notified()).await.context("admitted holder occupies SQL before root publication")?;
                         stage(rooted, durability, "sql-owner-held");
-                        ensure!(cluster.hosts[0].group(group)?.status().await?.applied == before,
-                            "checkpoint applied before its selected engine fence was released");
-                        ensure!(!completed.load(Ordering::Acquire) && resumed.load(Ordering::Acquire) == 0,
+                        // An ordinary mutation may serve before its root write;
+                        // only that write waits behind the held engine fence.
+                        let durable = cluster.hosts[0].group(group)?.status().await?.durable
+                            .context("local durable root")?;
+                        ensure!(durable.index <= before.index,
+                            "checkpoint root persisted before its selected engine fence was released");
+                        // A Quorum checkpoint proof follows its apply; only an
+                        // S3 proof waits for the root write and its coverage.
+                        let s3 = matches!(durability, Durability::S3);
+                        ensure!(!s3 || (!completed.load(Ordering::Acquire) && resumed.load(Ordering::Acquire) == 0),
                             "checkpoint continued or acknowledged before root publication");
                         drop(release_log);
                         stage(rooted, durability, "source-engine-released");
@@ -295,7 +302,7 @@ async fn run_with_store(
                         }).await;
                         let proven = matches!(progress, Ok(Ok(())));
                         stage(rooted, durability, "proof-progress-window-ended");
-                        ensure!(!completed.load(Ordering::Acquire) && resumed.load(Ordering::Acquire) == 0,
+                        ensure!(!s3 || (!completed.load(Ordering::Acquire) && resumed.load(Ordering::Acquire) == 0),
                             "proof observation resumed or acknowledged while SQL owner was held");
                         query_gate.release();
                         Ok::<_, anyhow::Error>(proven)

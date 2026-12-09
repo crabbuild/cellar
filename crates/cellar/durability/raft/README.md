@@ -37,9 +37,15 @@ mutations on followers can join the exact applied-root sync. The log append is
 already durable; the live, engine-bound apply ticket supplies preparation only.
 Joined commit metadata and the selected root become visible after that fence.
 A deferred commit can also join an intervening ordinary persistence write;
-local checkpoint publication preserves its preceding durable cut. Serving still
-requires the selected, durably applied root. Term/vote changes, enrollment,
+local checkpoint publication preserves its preceding durable cut. An ordinary
+cell-group mutation may serve from its applied root before the engine persists
+that root: the log entry is already durable and committed, and replay from the
+durable root reproduces it. The durable root follows within a bounded number of
+entries, on an idle tick, before any barrier entry, or inside a later
+election-stable log write. Checkpoints, archive, control proposals, park and
+transfer still require the durable root. Term/vote changes, enrollment,
 configuration and topology work keep their separate persistence gates.
+See [lazy apply durability](../../../../docs/design/multi-raft/cell-groups/lazy-apply-durability.md).
 The exclusive ownership lease remains with queued engine work after cancellation,
 so a replacement owner cannot start while that write is still in flight.
 

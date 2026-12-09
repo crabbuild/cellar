@@ -210,7 +210,7 @@ impl RuntimeCluster {
                         self.applied.get_mut(&scope).context("applied")?[n] =
                             manifest.position().index
                     }
-                    CellGroupEffect::ReadIndex { .. } => (),
+                    CellGroupEffect::ReadIndex { .. } | CellGroupEffect::RootPersisted { .. } => (),
                     CellGroupEffect::Persist(_) => anyhow::bail!("node worker leaked persistence"),
                 }
             }
@@ -356,6 +356,68 @@ impl RuntimeCluster {
                 }
                 tokio::task::yield_now().await;
             }
+        })
+        .await?
+    }
+
+    /// Persist every voter's lazily applied root. These runtimes have no
+    /// automatic clock, so the idle tick that flushes the root is explicit and
+    /// paced at the production cadence to keep election clocks unexpired.
+    /// Tick one voter and pump until its root flush enters the held engine sync.
+    async fn hold_flush(&mut self, node: usize) -> Result<fault::Release> {
+        let gate = self.cluster.voters[node].gate.clone();
+        let release = gate.arm(fault::HOLD_SYNC);
+        self.runtimes[node].tick().await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                self.pump(&[], &mut BTreeMap::new()).await?;
+                if tokio::time::timeout(Duration::from_millis(5), gate.entered.notified())
+                    .await
+                    .is_ok()
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        Ok(release)
+    }
+
+    /// Persist every voter's lazily applied root, pumping its events meanwhile.
+    async fn persist_roots(&mut self, history: GroupHistory) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for n in 0..3 {
+                loop {
+                    let applied = self.runtimes[n].status(history).await?.applied;
+                    let durable = self.cluster.voters[n]
+                        .log
+                        .cell_group(&history)?
+                        .group_manifest()?
+                        .context("durable root")?;
+                    if durable.position() == applied {
+                        break;
+                    }
+                    let runtime = self.runtimes[n].clone();
+                    if self.events.is_empty() {
+                        // Started controllers own and drain the event streams.
+                        runtime.persist_root(history).await?;
+                        continue;
+                    }
+                    let mut persisted =
+                        Box::pin(async move { runtime.persist_root(history).await });
+                    loop {
+                        if let std::task::Poll::Ready(result) =
+                            futures_util::poll!(persisted.as_mut())
+                        {
+                            result?;
+                            break;
+                        }
+                        self.pump(&[], &mut BTreeMap::new()).await?;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await?
     }

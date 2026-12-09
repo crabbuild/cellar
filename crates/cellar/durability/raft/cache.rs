@@ -349,13 +349,58 @@ impl<S> GroupLog<S> {
         match self.cache.write() {
             Ok(mut cache) => {
                 cache.manifest_pins.take();
+                cache.applied_root.take();
                 Ok(())
             }
             Err(error) => {
-                error.into_inner().manifest_pins.take();
+                let mut cache = error.into_inner();
+                cache.manifest_pins.take();
+                cache.applied_root.take();
                 Err(LogError::Corrupt("closed group cache poisoned".into()))
             }
         }
+    }
+
+    /// Serve the successor of the current serving root before its engine
+    /// write. The entry must be committed, cached and ordinary; a later
+    /// flush persists this root, and replay from the durable root after a
+    /// crash reproduces it exactly.
+    pub(crate) fn publish_applied(
+        &self,
+        prepared: &PreparedGroupManifest,
+        commit: u64,
+    ) -> Result<(), LogError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LogError::Closed);
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| LogError::Corrupt("group cache poisoned".into()))?;
+        let marker = prepared.marker();
+        let index = marker.position().index.get();
+        let commit = commit.max(cache.hard_state.commit);
+        let serving = cache
+            .serving_manifest()
+            .ok_or_else(|| LogError::Invalid("applied root lacks a durable root".into()))?;
+        if !Arc::ptr_eq(&prepared.engine_owner, &self.owner)
+            || prepared.base.as_ref() != Some(serving)
+            || serving.position().index.get().checked_add(1) != Some(index)
+            || marker.route() != serving.route()
+            || index > commit
+            || cache.entries.get(&index).is_none_or(|entry| {
+                entry.term != marker.position().term.get()
+                    || entry.get_entry_type() != EntryType::EntryNormal
+            })
+        {
+            return Err(LogError::Invalid("applied root binding".into()));
+        }
+        cache.applied_root = Some(AppliedRoot {
+            marker: marker.clone(),
+            pins: prepared.images.clone(),
+            commit,
+        });
+        Ok(())
     }
 
     pub(crate) fn log_retention(
@@ -1094,6 +1139,26 @@ impl CachedGroup {
         }
         if let Some(prepared) = &write.group_manifest {
             let marker = prepared.marker();
+            // A flush persists the published applied root across committed
+            // ordinary entries whose roots the owner applied in sequence.
+            let flush = self
+                .applied_root
+                .as_ref()
+                .is_some_and(|root| root.marker == *marker);
+            if flush {
+                let last = marker.position().index.get();
+                if last > next.hard_state.commit
+                    || (self.applied.position.index.get() + 1..=last).any(|index| {
+                        next.entries
+                            .get(&index)
+                            .is_none_or(|entry| entry.get_entry_type() != EntryType::EntryNormal)
+                    })
+                    || next.entries.get(&last).map(|entry| entry.term)
+                        != Some(marker.position().term.get())
+                {
+                    return Err(LogError::Invalid("applied root flush range".into()));
+                }
+            }
             if let Some(base) = &prepared.base {
                 let fresh = self.group_manifest.is_none()
                     && base.root().cells() == 0
@@ -1102,6 +1167,7 @@ impl CachedGroup {
                 if self.group_manifest.as_ref() != Some(marker)
                     && self.group_manifest.as_ref() != Some(base)
                     && !fresh
+                    && !flush
                 {
                     return Err(LogError::Invalid(
                         "cell-group preparation base changed".into(),
@@ -1118,7 +1184,8 @@ impl CachedGroup {
                     && self.group_manifest.as_ref() != Some(marker))
                 || (marker.position().index > self.applied.position.index
                     && self.applied.position.index.get().checked_add(1)
-                        != Some(marker.position().index.get()))
+                        != Some(marker.position().index.get())
+                    && !flush)
                 || self.applied.image.is_some()
             {
                 return Err(LogError::Invalid(

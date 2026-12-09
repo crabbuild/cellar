@@ -141,10 +141,9 @@ impl CellGroupApplier {
     pub(crate) fn effect_hint(
         &self,
     ) -> Result<(cellar_logic::consensus::LogIndex, Option<u64>), ExecutionError> {
-        let marker = self
-            .group
-            .group_manifest()
-            .map_err(storage)?
+        let cache = self.group.read().map_err(storage)?;
+        let marker = cache
+            .serving_manifest()
             .ok_or(ExecutionError::Invalid("effect group manifest missing"))?;
         Ok((
             marker.position().index,
@@ -210,7 +209,7 @@ impl CellGroupApplier {
             return Err(ExecutionError::Invalid("group apply identity/entry"));
         }
         let cache = self.group.read().map_err(storage)?;
-        if cache.group_manifest.as_ref() != Some(work.base.marker())
+        if cache.serving_manifest() != Some(work.base.marker())
             || !work.ticket.covers_committed_entry(&self.group, &cache)
             || cache.entries.get(&work.entry.index) != Some(&work.entry)
             || !cache.membership.permits_group(self.group.identity())

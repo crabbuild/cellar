@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Commit metadata joins the exact applied-root sync, never its acknowledgement.
+//! Commit metadata stays deferred through lazy apply and joins the root flush.
 
 use super::*;
 use raft::{GetEntriesContext, Storage as _};
@@ -57,22 +57,24 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
             .context("follower applier")?;
         let next = pool.prepare_apply(applier, apply).await?;
         anyhow::ensure!(next.manifest().position() == proposal.position);
-        let gate = fixture.cluster.voters[1].gate.clone();
-        let release = gate.arm(fault::HOLD_SYNC);
         next.complete(&fixture.runtimes[1]).await?;
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
-        // The exact physical root barrier, not submission or Raft's volatile
-        // commit observation, publishes both the commit and this follower root.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.runtimes[1].status(route.history).await?.applied != proposal.position {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        // The follower serves its applied root while root and commit stay
+        // volatile; one later flush publishes both through the same barrier.
+        let lazy_root = group.group_manifest()?.as_ref() == Some(&before);
+        let lazy_commit = group.initial_state()?.hard_state.commit == before.position().index.get();
+        let release = fixture.hold_flush(1).await?;
         let held_root = group.group_manifest()?.as_ref() == Some(&before);
         let held_commit = group.initial_state()?.hard_state.commit == before.position().index.get();
-        let held_apply = fixture.runtimes[1]
-            .status(route.history)
-            .await?
-            .applied
-            .index
-            == before.position().index;
         drop(release);
         fixture.drive(Some(proposal.position.index)).await?;
+        fixture.persist_roots(route.history).await?;
         anyhow::ensure!(group.initial_state()?.hard_state.commit == proposal.position.index.get());
         anyhow::ensure!(
             group
@@ -109,8 +111,12 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
         );
         anyhow::ensure!(root_unpublished, "preparation published the follower root");
         anyhow::ensure!(
-            held_root && held_commit && held_apply,
-            "held root sync published follower commit or apply state"
+            lazy_root && lazy_commit,
+            "follower lazy apply wrote its root or commit"
+        );
+        anyhow::ensure!(
+            held_root && held_commit,
+            "held root flush published follower commit or root"
         );
         Ok::<_, anyhow::Error>(())
     })
@@ -208,26 +214,35 @@ async fn publication(rooted: bool, checkpoint_before_apply: bool) -> Result<()> 
         let next = pool.prepare_apply(applier, apply).await?;
         anyhow::ensure!(next.manifest().position() == proposal.position);
         anyhow::ensure!(group.group_manifest()?.as_ref() == Some(&before));
-        let gate = fixture.cluster.voters[0].gate.clone();
-        let release = gate.arm(fault::HOLD_SYNC);
-        // Submission is not durable application. Hold the actual engine sync,
-        // then test the execution proof needed to settle the producer's receipt.
+        // An ordinary committed mutation serves from its applied root. Its
+        // root and the deferred commit stay volatile until one later flush.
         next.complete(&fixture.runtimes[0]).await?;
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
-        anyhow::ensure!(group.group_manifest()?.as_ref() == Some(&before));
-        anyhow::ensure!(group.initial_state()?.hard_state.commit == before.position().index.get());
-        let mut observed = Box::pin(fixture.runtimes[0].execution_authority(route.history, cell.clone()));
-        anyhow::ensure!(tokio::time::timeout(Duration::from_millis(30), &mut observed).await.is_err(),
-            "held root sync granted execution authority");
+        let authority = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match fixture.runtimes[0].execution_authority(route.history, cell.clone()).await {
+                    Err(RuntimeError::NotReady) => tokio::task::yield_now().await,
+                    result => return result,
+                }
+            }
+        }).await??;
+        anyhow::ensure!(group.group_manifest()?.as_ref() == Some(&before),
+            "lazy apply wrote its root");
+        anyhow::ensure!(group.initial_state()?.hard_state.commit == before.position().index.get(),
+            "lazy apply wrote its commit metadata");
         executor = fixture.cluster.domain.blocking(move || -> Result<_> {
             anyhow::ensure!(matches!(executor.finish(prior),
                 Err(ExecutionError::Invalid("committed cell proposal/image"))),
-                "producer settled with the previous root while publication sync was held");
+                "producer settled with the previous root after its successor applied");
             Ok(executor)
         })?.await??;
+        // The flush publishes root and commit through one held engine sync.
+        let release = fixture.hold_flush(0).await?;
+        let held_root = group.group_manifest()?.as_ref() == Some(&before);
+        let held_commit = group.initial_state()?.hard_state.commit == before.position().index.get();
         drop(release);
-        let authority = tokio::time::timeout(Duration::from_secs(5), observed).await??;
+        anyhow::ensure!(held_root && held_commit, "held root flush published root or commit");
         fixture.drive(Some(proposal.position.index)).await?;
+        fixture.persist_roots(route.history).await?;
         anyhow::ensure!(group.initial_state()?.hard_state.commit == proposal.position.index.get());
         anyhow::ensure!(group.group_manifest()?.context("published root")?.position() == proposal.position);
         fixture.cluster.domain.blocking(move || -> Result<_> {

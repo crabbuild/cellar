@@ -33,7 +33,7 @@ owner of the decision approved the TiKV contract for this work.
 | Quorum write acknowledged after | Commit, then the leader's image, manifest and root are synced | Commit (a quorum has the entry in its synced log), then the leader has applied it |
 | What survives any minority crash | Every acknowledged write | Every acknowledged write, rebuilt from the log on restart |
 | Local applied state after a node crash | Exactly the last applied root | The last **durable** root; later committed entries replay |
-| S3 durability receipts | After the archive covers the durable root | Unchanged; the archive still covers only durable roots |
+| S3 durability receipts | After the archive covers the durable root | Unchanged; the archive still covers only durable roots, and its job requests the root flush |
 
 An acknowledged write is lost only if a quorum loses its synced Raft logs,
 the same condition as today. Apply must stay deterministic: replaying the
@@ -158,8 +158,35 @@ A flush starts when the first of these holds:
   durable root, which bounds replay after a crash;
 - a configured interval has passed since the applied root moved.
 
-The defaults are a builder decision, recorded with measurements; replay
-length and log retention must stay within the existing log and memory bounds.
+The owner implements these as follows. Only an entry that decodes as an
+ordinary cell mutation, applied while no park, seal, wake, configuration or
+snapshot fence is pending, publishes its root lazily (`GroupLog::publish_applied`);
+every other entry first persists the applied root and then applies with its own
+synchronous root write. The applied root may lead by at most 32 entries. A
+tick that finds the apply queue empty while the roots differ schedules a
+root-only write. Durable-root consumers (checkpoint capture and snapshot
+receipt, control proposals, source seal, park preparation and acknowledgement,
+and transfer quorum) refuse with `NotReady` while the roots differ; the refusal
+makes every apply persist its root for the next four ticks, so the consumer's
+retry cannot starve behind later lazy entries. `Applied` reports whether its
+root is durable, and `RootPersisted` reports a later root write. A local
+`CellGroupStatus` reports both positions: `applied` for the serving root and
+`durable` for the persisted one. Cell checkpoint proofs are ordinary mutations:
+a Quorum invocation resumes once its checkpoint applies, before the root write,
+while an S3 acknowledgement still waits for archive coverage of a durable root. Archive
+coverage follows only durable roots: each archive publication job, including
+one that settles S3-durability waiters, first asks the owner to persist its
+root and waits until the root applied at the request is durable
+(`CellGroupRuntime::persist_root`). Archive cadence and S3 receipts then do
+not wait for an idle tick; a refused request falls back to that tick. The
+controller's checkpoint trigger starts a capture only when its base is the
+durable root. A graceful runtime close writes the leading root of every idle
+owner before its final log fence, so a clean restart has nothing to replay; a
+close root that cannot be written leaves its entries to replay.
+
+Replay length and log retention must stay within the existing log and memory
+bounds. Entries above the durable root stay cached for the flush check because
+log compaction follows only a checkpoint, which is captured at the durable root.
 
 ### Combined root and log write
 
@@ -229,9 +256,11 @@ the lab profile when it can change performance.
 3. Recovery hygiene: tolerant pack open, rebuild of failed non-retained image
    and extent entries, reclaim before attach. Testable before any sync is
    removed.
-4. Lazy durability: unsynced apply and preview publication, the flush set,
-   flush triggers, the jumping root write, barrier entries, checkpoint and
-   archive at the durable root.
+4. Lazy durability, in two commits. First the lazy root: flush triggers, the
+   jumping root write, barrier entries, root folding into an election-stable
+   Ready, and checkpoint and archive at the durable root, while every file is
+   still synced before its root is applied. Then unsynced apply and preview
+   publication with the flush set.
 5. Combined root and log write, and proposals and peer messages during a
    root-only write.
 6. Re-measure; implement the multi-entry chain only if page preparation is on

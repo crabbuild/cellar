@@ -31,7 +31,7 @@ use rand::RngCore as _;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Weak,
     },
 };
@@ -209,11 +209,19 @@ pub enum CellGroupEffect {
     Applied {
         ticket: CellGroupTicket,
         manifest: Box<GroupManifest>,
+        /// The engine persists this root. Otherwise a later `RootPersisted`
+        /// reports it, or a root above it.
+        durable: bool,
     },
     CheckpointInstalled {
         manifest: Box<GroupManifest>,
     },
     CheckpointPublished {
+        manifest: Box<GroupManifest>,
+    },
+    /// The engine now persists this previously applied root. Durable-root
+    /// consumers such as archive may advance; serving state is unchanged.
+    RootPersisted {
         manifest: Box<GroupManifest>,
     },
     /// A barrier to wait for, not permission to serve a cell. The dispatcher
@@ -234,7 +242,8 @@ impl CellGroupEffect {
             Self::ReadIndex { context, .. } => context.len(),
             Self::Applied { .. }
             | Self::CheckpointInstalled { .. }
-            | Self::CheckpointPublished { .. } => 1024,
+            | Self::CheckpointPublished { .. }
+            | Self::RootPersisted { .. } => 1024,
         }
     }
 }
@@ -258,6 +267,11 @@ pub struct CellGroupStatus {
     /// status decoded from a peer, which does not carry it. A local
     /// observation only: it grants no authority and proves no archive coverage.
     pub reclaimed: Option<LogIndex>,
+    /// Position of the root this replica has persisted locally; `applied` may
+    /// lead it while ordinary mutations await their root write. `None` for a
+    /// status decoded from a peer. A local observation only: it grants no
+    /// authority and proves no archive coverage.
+    pub durable: Option<LogPosition>,
 }
 
 /// A historical witness that a pending child committed and durably applied
@@ -307,7 +321,16 @@ enum Phase {
         bool,
         Arc<super::archive_compaction::ArchiveCompactionAdmission>,
     ),
+    /// Persist the applied root, then continue with the held phase, if any.
+    Root(bool, Option<Box<Phase>>),
 }
+
+/// Applied roots that may lead the durable root. This bounds replay after a
+/// crash and the committed log suffix a flush must find cached.
+const MAX_LAZY_ENTRIES: u64 = 32;
+
+/// Ticks for which a refused durable-root consumer keeps every root durable.
+const DURABLE_WANTED_TICKS: u8 = 4;
 
 struct ConfigurationFence {
     index: u64,
@@ -389,6 +412,17 @@ pub struct CellGroupOwner {
     // One prior self-vote or the unvoted genesis minimum selects a candidate.
     // This is only a bounded hint; campaigning needs PreVote and quorum votes.
     startup_candidate: bool,
+    // Durable ticks left after a durable-root consumer was refused while the
+    // applied root led. Apply persists every root meanwhile, so a retry cannot
+    // starve behind later lazy entries.
+    durable_wanted: AtomicU8,
+    // An idle tick found the applied root leading, or a durable-root
+    // consumer requested its flush.
+    flush_due: bool,
+    // A Ready write carrying the applied root, and a persisted root not yet
+    // reported to the controller.
+    folded_root: Option<GroupManifest>,
+    persisted_root: Option<Box<GroupManifest>>,
 }
 
 impl CellGroupOwner {
@@ -532,6 +566,10 @@ impl CellGroupOwner {
             parked: None,
             waking_after,
             startup_candidate,
+            durable_wanted: AtomicU8::new(0),
+            flush_due: false,
+            folded_root: None,
+            persisted_root: None,
         })
     }
 
@@ -736,6 +774,10 @@ impl CellGroupOwner {
     ) -> Result<super::CellGroupCheckpoint, super::CellGroupCheckpointError> {
         self.live()
             .map_err(super::CellGroupCheckpointError::Authority)?;
+        self.require_durable().map_err(|error| match error {
+            RuntimeError::NotReady => super::CellGroupCheckpointError::NotReady,
+            error => super::CellGroupCheckpointError::Authority(error),
+        })?;
         pool.capture_owner(&self.group, &self.current)
     }
 
@@ -899,7 +941,7 @@ impl CellGroupOwner {
         }
         let cache = self.group.read()?;
         let root = self.current.marker();
-        if cache.group_manifest.as_ref() != Some(root)
+        if cache.serving_manifest() != Some(root)
             || root.membership_revision() != cache.membership.revision().get()
             || cache.membership.revision() > index
         {
@@ -1107,6 +1149,7 @@ impl CellGroupOwner {
                 && self.protocol_ready(cache)
                 && self.incoming_voter(),
             reclaimed: Some(LogIndex::new(cache.snapshot.get_metadata().index)),
+            durable: cache.group_manifest.as_ref().map(GroupManifest::position),
         }
     }
 
@@ -1161,7 +1204,7 @@ impl CellGroupOwner {
         self.live()?;
         let cache = self.group.read()?;
         let marker = self.current.marker();
-        if cache.group_manifest.as_ref() != Some(marker) {
+        if cache.serving_manifest() != Some(marker) {
             return Err(RuntimeError::NotReady);
         }
         let pins = &self.current.images;
@@ -1291,11 +1334,12 @@ impl CellGroupOwner {
                 .contains(self.node.raft.id)
             && self.current.marker().position().term.get() == self.node.raft.term
             && cache.hard_state.term == self.node.raft.term
-            && cache.group_manifest.as_ref() == Some(self.current.marker())
+            && cache.serving_manifest() == Some(self.current.marker())
     }
 
     pub(super) fn pending_transfer_quorum(&self) -> Result<TransferChildQuorum, RuntimeError> {
         self.live()?;
+        self.require_durable()?;
         let marker = self.current.marker();
         let cache = self.group.read()?;
         if marker.transfer_origin().is_none()
@@ -1415,6 +1459,7 @@ impl CellGroupOwner {
     }
 
     fn require_control_prefix(&self) -> Result<(), RuntimeError> {
+        self.require_durable()?;
         let cache = self.group.read()?;
         if self.park_fenced()
             || !self.protocol_ready(&cache)
@@ -1439,8 +1484,8 @@ impl CellGroupOwner {
         if let Some(seal) = marker.source_seal() {
             let cache = self.group.read()?;
             if !permit.matches(seal)
-                || cache.group_manifest.as_ref() != Some(marker)
-                || cache.hard_state.commit < seal.position().index.get()
+                || cache.serving_manifest() != Some(marker)
+                || cache.serving_commit() < seal.position().index.get()
             {
                 return Err(RuntimeError::StaleCompletion);
             }
@@ -1457,6 +1502,7 @@ impl CellGroupOwner {
             }
             return Err(RuntimeError::StaleCompletion);
         }
+        self.require_durable()?;
         let cache = self.group.read()?;
         let index = marker.position().index.get();
         if self.park_fenced()
@@ -1513,6 +1559,7 @@ impl CellGroupOwner {
                 Err(RuntimeError::NotReady)
             };
         }
+        self.require_durable()?;
         let cache = self.group.read()?;
         let marker = self.current.marker();
         let at = marker.position();
@@ -1726,6 +1773,41 @@ impl CellGroupOwner {
         Ok(proposal)
     }
 
+    /// Flushes a lazily applied root without waiting for an idle tick.
+    /// Returns the applied index the flush must reach, if the root leads.
+    pub fn persist_root(&mut self) -> Result<Option<u64>, RuntimeError> {
+        self.live()?;
+        if self.durable_lag()? == 0 {
+            return Ok(None);
+        }
+        self.flush_due = true;
+        Ok(Some(self.current.marker().position().index.get()))
+    }
+
+    /// The root write a graceful close issues while an idle owner's applied
+    /// root leads, so a clean restart has nothing to replay.
+    pub(super) fn closing_root(&mut self) -> Result<Option<Box<CellGroupPersist>>, RuntimeError> {
+        if self.failed.is_some()
+            || self.phase.is_some()
+            || self.applying.is_some()
+            || self.waiting.is_some()
+            || self.durable_lag()? == 0
+        {
+            return Ok(None);
+        }
+        let mut write = GroupWrite::new(&self.group);
+        write.group_manifest = Some(self.current.clone());
+        self.phase = Some(Phase::Root(true, None));
+        self.prepare_persistence(write).map(Some)
+    }
+
+    pub(super) fn durable_index(&self) -> Result<u64, RuntimeError> {
+        Ok(self
+            .group
+            .group_manifest()?
+            .map_or(0, |root| root.position().index.get()))
+    }
+
     pub fn campaign(&mut self) -> Result<(), RuntimeError> {
         self.live()?;
         if !self.incoming_voter()
@@ -1838,6 +1920,15 @@ impl CellGroupOwner {
             return Err(RuntimeError::NotReady);
         }
         self.expire_park_preparation()?;
+        if self.durable_lag()? == 0 {
+            let _ =
+                self.durable_wanted
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
+                        ticks.checked_sub(1)
+                    });
+        } else if self.apply.is_empty() && self.applying.is_none() {
+            self.flush_due = true;
+        }
         let incoming = self.incoming_voter();
         let protocol_leader = self.node.raft.state == StateRole::Leader;
         let admission = if protocol_leader || !incoming {
@@ -2004,6 +2095,7 @@ impl CellGroupOwner {
         if !self.idle() || self.applying.is_some() || !self.apply.is_empty() {
             return Err(RuntimeError::NotReady);
         }
+        self.require_durable()?;
         self.validate_peer_message(&message, true)?;
         let root = checkpoint.manifest();
         if message.get_msg_type() != MessageType::MsgSnapshot
@@ -2654,7 +2746,7 @@ impl CellGroupOwner {
             && self.checkpoint.is_none()
             && cache.hard_state.term == self.node.raft.term
             && self.current.marker().position().term.get() == self.node.raft.term
-            && cache.group_manifest.as_ref() == Some(self.current.marker())
+            && cache.serving_manifest() == Some(self.current.marker())
             && cache.membership.permits_group(self.group.identity()))
     }
 
@@ -2833,6 +2925,7 @@ impl CellGroupOwner {
         {
             return Err(RuntimeError::NotReady);
         }
+        self.require_durable()?;
         let cache = self.group.read()?;
         let voter = self.group.identity();
         if cache.group_manifest.as_ref() != Some(self.current.marker())
@@ -3014,7 +3107,62 @@ impl CellGroupOwner {
     }
 
     pub(super) fn retirement_idle(&self) -> bool {
-        self.idle() && self.apply.is_empty() && self.applying.is_none()
+        self.idle()
+            && self.apply.is_empty()
+            && self.applying.is_none()
+            && self.durable_lag().is_ok_and(|lag| lag == 0)
+    }
+
+    /// Applied entries whose roots the engine does not yet persist.
+    fn durable_lag(&self) -> Result<u64, RuntimeError> {
+        let durable = self.group.group_manifest()?.ok_or(RuntimeError::NotReady)?;
+        if &durable == self.current.marker() {
+            return Ok(0);
+        }
+        Ok(self
+            .current
+            .marker()
+            .position()
+            .index
+            .get()
+            .saturating_sub(durable.position().index.get())
+            .max(1))
+    }
+
+    /// Refuse a durable-root consumer while the applied root leads. Apply then
+    /// persists every root for a few ticks, so a retry finds both roots equal.
+    fn require_durable(&self) -> Result<(), RuntimeError> {
+        if self.durable_lag()? == 0 {
+            return Ok(());
+        }
+        self.durable_wanted
+            .store(DURABLE_WANTED_TICKS, Ordering::Release);
+        Err(RuntimeError::NotReady)
+    }
+
+    /// An ordinary cell mutation whose root may serve before its engine write.
+    /// Configuration, control, enrollment and topology entries keep their
+    /// synchronous root, as do entries applied under a pending protocol fence.
+    fn lazy_entry(&self, entry: &Entry) -> bool {
+        self.durable_wanted.load(Ordering::Acquire) == 0
+            && self.pending_park.is_none()
+            && self.pending_seal.is_none()
+            && self.waking_after.is_none()
+            && self.configuration_fence.is_none()
+            && self.checkpoint.is_none()
+            && entry.get_entry_type() == EntryType::EntryNormal
+            && !entry.data.is_empty()
+            && matches!(
+                CellGroupEntry::decode(
+                    &entry.data,
+                    self.current.marker().route(),
+                    GroupEntryLimits::default(),
+                ),
+                Ok(CellGroupEntry {
+                    command: GroupCommand::Mutation(_),
+                    ..
+                })
+            )
     }
 
     pub(super) fn waiting(&self) -> bool {
@@ -3074,6 +3222,7 @@ impl CellGroupOwner {
                 entries(light.committed_entries()) + messages(light.messages())
             }
             Some(Phase::Apply(_, next, _)) => next.reserved_bytes() + 4096,
+            Some(Phase::Root(..)) => self.current.reserved_bytes() + 4096,
             Some(Phase::Checkpoint(checkpoint, _, _)) => {
                 checkpoint.root().reserved_bytes()
                     + checkpoint.snapshot().compute_size() as usize
@@ -3422,6 +3571,12 @@ impl CellGroupOwner {
             }
             match self.phase.take() {
                 Some(Phase::Ready(mut ready, term)) => {
+                    if let Some(marker) = self.folded_root.take() {
+                        if self.group.group_manifest()?.as_ref() != Some(&marker) {
+                            return Err(RuntimeError::StaleCompletion);
+                        }
+                        self.persisted_root = Some(Box::new(marker));
+                    }
                     let installed = if !ready.snapshot().is_empty() {
                         let checkpoint = self
                             .checkpoint
@@ -3511,6 +3666,31 @@ impl CellGroupOwner {
                     self.messages(light.take_messages())?;
                     self.enqueue(light.take_committed_entries())?;
                 }
+                Some(Phase::Root(submitted, then)) => {
+                    if !submitted {
+                        if self.durable_lag()? == 0 {
+                            self.phase = then.map(|phase| *phase);
+                            continue;
+                        }
+                        let mut write = GroupWrite::new(&self.group);
+                        write.group_manifest = Some(self.current.clone());
+                        self.phase = Some(Phase::Root(true, then));
+                        return self.persistence(write).map(Some);
+                    }
+                    if self.group.group_manifest()?.as_ref() != Some(self.current.marker()) {
+                        return Err(RuntimeError::StaleCompletion);
+                    }
+                    self.persisted_root = Some(Box::new(self.current.marker().clone()));
+                    self.phase = then.map(|phase| *phase);
+                }
+                Some(Phase::Checkpoint(checkpoint, false, admission))
+                    if self.durable_lag()? != 0 =>
+                {
+                    self.phase = Some(Phase::Root(
+                        false,
+                        Some(Box::new(Phase::Checkpoint(checkpoint, false, admission))),
+                    ));
+                }
                 Some(Phase::Checkpoint(checkpoint, submitted, admission)) => {
                     if !submitted {
                         let mut write = GroupWrite::new(&self.group);
@@ -3536,7 +3716,27 @@ impl CellGroupOwner {
                     }));
                 }
                 Some(Phase::Apply(mut ticket, next, submitted)) => {
-                    if !submitted {
+                    let lag = if submitted { 0 } else { self.durable_lag()? };
+                    let lazy = !submitted && lag < MAX_LAZY_ENTRIES && {
+                        let entry = &self
+                            .apply
+                            .front()
+                            .ok_or(RuntimeError::StaleCompletion)?
+                            .entry;
+                        self.lazy_entry(entry)
+                    };
+                    if !submitted && !lazy && lag != 0 {
+                        // A synchronous root needs the durable root as its base.
+                        self.phase = Some(Phase::Root(
+                            false,
+                            Some(Box::new(Phase::Apply(ticket, next, false))),
+                        ));
+                        continue;
+                    }
+                    if lazy {
+                        self.group
+                            .publish_applied(&next, self.node.raft.raft_log.committed)?;
+                    } else if !submitted {
                         let mut write = GroupWrite::new(&self.group);
                         write.group_manifest = Some((*next).clone());
                         let entry = &self
@@ -3558,7 +3758,7 @@ impl CellGroupOwner {
                         self.phase = Some(Phase::Apply(ticket, next, true));
                         return self.persistence(write).map(Some);
                     }
-                    if self.group.group_manifest()?.as_ref() != Some(next.marker()) {
+                    if self.group.read()?.serving_manifest() != Some(next.marker()) {
                         return Err(RuntimeError::StaleCompletion);
                     }
                     let entry = &self
@@ -3629,6 +3829,7 @@ impl CellGroupOwner {
                     return Ok(Some(CellGroupEffect::Applied {
                         ticket,
                         manifest: Box::new(self.current.marker().clone()),
+                        durable: !lazy,
                     }));
                 }
                 None => {
@@ -3638,6 +3839,9 @@ impl CellGroupOwner {
                     if emit {
                         if let Some(event) = self.effects.pop_front() {
                             return Ok(Some(event));
+                        }
+                        if let Some(manifest) = self.persisted_root.take() {
+                            return Ok(Some(CellGroupEffect::RootPersisted { manifest }));
                         }
                     } else {
                         return Ok(None);
@@ -3737,12 +3941,34 @@ impl CellGroupOwner {
                                 }
                                 write.hard_state = Some(hard);
                             }
+                            let durable = self.group.initial_state()?.hard_state;
+                            if write.snapshot.is_none()
+                                && write.hard_state.as_ref().is_none_or(|hard| {
+                                    hard.term == durable.term && hard.vote == durable.vote
+                                })
+                                && self.durable_lag()? != 0
+                            {
+                                write.group_manifest = Some(self.current.clone());
+                                self.folded_root = Some(self.current.marker().clone());
+                            }
                             return self.persistence(write).map(Some);
                         }
                         continue;
                     }
                     if self.applying.is_some() {
                         return Ok(None);
+                    }
+                    let due = std::mem::take(&mut self.flush_due);
+                    let lag = self.durable_lag()?;
+                    if lag != 0
+                        && (due
+                            || self.durable_wanted.load(Ordering::Acquire) != 0
+                            || self.apply.front().is_some_and(|pending| {
+                                lag >= MAX_LAZY_ENTRIES || !self.lazy_entry(&pending.entry)
+                            }))
+                    {
+                        self.phase = Some(Phase::Root(false, None));
+                        continue;
                     }
                     if let Some(index) = configuration_index {
                         if self
