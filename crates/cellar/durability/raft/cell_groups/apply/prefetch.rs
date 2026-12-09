@@ -37,6 +37,11 @@ impl CellGroupApplier {
         })
     }
 
+    /// The successor decodes its image only after the first update has dropped
+    /// its decode workspace, within the same task and under the first entry's
+    /// still-held reservation. The extra reservation therefore covers only the
+    /// successor's input, its prepared root and the shared page batch, which
+    /// remain retained until the successor applies.
     fn prefetch_reservation_bytes(
         &self,
         work: &CellGroupApply,
@@ -44,7 +49,6 @@ impl CellGroupApplier {
         let Some(next) = work.ticket.prefetch.as_ref().and_then(|slot| slot.get()) else {
             return Ok(None);
         };
-        let owner = self.preparation_storage()?;
         let bytes = work
             .base
             .reserved_bytes()
@@ -54,7 +58,6 @@ impl CellGroupApplier {
                     .checked_mul(2)
                     .and_then(|input| n.checked_add(input))
             })
-            .and_then(|n| n.checked_add(owner.images.memory_bound()))
             .and_then(|n| n.checked_add(super::super::page_store::DIRECTORY_BATCH_BYTES * 2))
             .and_then(|n| n.checked_add(65536))
             .ok_or(ExecutionError::Invalid("prefetch reservation overflow"))?;

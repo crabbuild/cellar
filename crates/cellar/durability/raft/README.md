@@ -1215,8 +1215,11 @@ Raft still publishes each exact next-index marker separately. Recovery,
 configuration changes and same-cell edits keep their ordinary path.
 
 The prepared successor retains an additional item/byte reservation in the
-existing apply bank, conservatively including another image workspace and both
-metadata closures. If that reservation cannot fit, preparation stays single.
+existing apply bank covering both metadata closures, its input and the shared
+page batch. It adds no second image workspace: the successor decodes only
+after the first update has released its own, within the same task and under
+the first entry's still-held reservation. If that reservation cannot fit,
+preparation stays single.
 Discardable cached successors are evicted before refusing ordinary apply
 admission, fenced on retirement and cleared after worker joins on close.
 The live owner may fill one fixed-size hint after emitting the first apply,

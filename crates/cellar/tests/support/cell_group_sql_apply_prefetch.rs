@@ -46,23 +46,22 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
     };
     let fixture = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
     let (mut fixture, route, _, _) = enroll_sql_cells(fixture, rooted, filesystem).await?;
+    // Under pressure the bank holds the retained first apply (71,320,449 bytes)
+    // and the successor's fresh apply (71,324,898), but not also the
+    // 99,202-byte prefetch that reusing it would keep, so the successor must
+    // evict the prefetch.
+    let bank = if matches!(check, Check::Pressure) {
+        142_695_000
+    } else {
+        512 * 1024 * 1024
+    };
     let limits = CellSqlLimits {
         workers: 1,
         queue_per_worker: 4,
         max_pending_cells: 4,
         group_pending_cells: 4,
-        node_bytes: if matches!(check, Check::Pressure) {
-            200
-        } else {
-            512
-        } * 1024
-            * 1024,
-        group_bytes: if matches!(check, Check::Pressure) {
-            200
-        } else {
-            512
-        } * 1024
-            * 1024,
+        node_bytes: bank,
+        group_bytes: bank,
     };
     let cells = [
         history(&route, "prefetch-trigger")?,
