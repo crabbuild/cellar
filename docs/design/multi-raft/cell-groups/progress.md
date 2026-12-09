@@ -27894,6 +27894,64 @@ On that volume, `F_FULLFSYNC` of a 4 KiB write took a median 12.9 ms, against
 2.9 ms on the internal disk; Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
 The RustFS variants did not run.
 
+### Same-disk source A/B for #345's variants
+
+To separate the source from the disk, one quiet lab slot ran both tests at
+#345's head `a61fc260e` and at main `d94025001`, with the test disks on the
+same USB SSD volume. Agents held off new builds during the slot. Each run
+started both tests at once, as `cargo nextest run` does, in the order A, B, A,
+B. Both binaries came from detached checkouts built with the huacnlee/cargo
+fork. `d94025001` built through the Kache rustc wrapper, which the host retired
+before `a61fc260e` built.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `a61fc260e` 1 | 3.2 | Passed in 58.7 s | **Failed** in 20.4 s |
+| `d94025001` 1 | 1.9 | Passed in 49.7 s | **Failed** in 15.5 s |
+| `a61fc260e` 2 | 2.1 | **Failed** in 15.5 s with `Raft runtime: DeadlineExceeded` | **Failed** in 18.9 s |
+| `d94025001` 2 | 2.4 | Passed in 56.6 s | **Failed** in 45.6 s |
+
+Each retained-activation failure was node 0's initial retained-metadata
+activation. Two more runs, one per revision, overlapped another session's
+build; they were labelled and repeated. They match: the outbox test passed in
+70.6 and 55.0 s, and the retained activation failed. At the slot's start and
+end, the volume's `F_FULLFSYNC` medians were 15.7 and 11.6 ms.
+
+On the internal disk, `a61fc260e` passed both tests, the outbox test in 33.4 s.
+On the volume it fails them as `d94025001` does, so the `d94025001` failures
+come from disk latency, not from #341 to #347. These tests need a faster disk
+than this volume to pass locally. The RustFS variants did not run.
+
+### RAM-disk rerun of #345's variants
+
+One lab slot on 2026-12-09, 05:02:27–05:06:03 UTC, reran the A/B's two
+binaries with `TMPDIR`, where the tests keep their nodes' local data, on a
+4 GiB RAM disk. Their SHA-256 digests were checked before the slot. On the RAM
+disk, `F_FULLFSYNC` of a 4 KiB write took a median 0.33 ms at the slot's start
+and 0.35 ms at its end. Builds were allowed to overlap, but a check every
+second saw none during any test. Each run again started both tests at once.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `d94025001` 1 | 3.6 | Passed in 23.3 s | Passed in 29.8 s |
+| `a61fc260e` 1 | 2.5 | Passed in 24.1 s | Passed in 31.2 s |
+| `d94025001` 2 | 2.2 | Passed in 24.3 s | Passed in 33.1 s |
+
+With flush latency near zero, both revisions pass both tests on the first
+attempt. This confirms the A/B: the volume's latency caused the `d94025001`
+failures.
+
+The same slot ran #345's two RustFS variants for the first time, with the
+`d94025001` binary, one at a time. The backend was an owned RustFS server in
+the lab's Colima VM, profile `cellar-multi-raft-fc`, and `TMPDIR` stayed on the
+RAM disk. `rustfs_outbox_claim_and_intent_share_the_first_source_proof` passed
+in 33.6 s at load 2.1, and
+`rustfs_retained_event_activation_uses_locators_but_requires_current_quorum`
+passed in 37.6 s at load 2.5. RustFS kept its objects in a Docker volume on the
+VM's data disk. In the VM, `fsync` of a 4 KiB write in the runner's directory
+on the root disk took a median 0.99 ms (p90 3.0 ms); the data disk was not
+probed.
+
 ## CG-17 source-proven KV reads — 2026-12-08
 
 This is development evidence, not acceptance. Source: `claude/cg17-kv-source-read`
