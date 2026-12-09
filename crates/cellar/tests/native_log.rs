@@ -22,10 +22,11 @@ mod log_shutdown_publication;
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::bucket::Bucket;
-use cellar::fleet::hosting::{DurabilityOwner, FollowerStore, NodeLogManager, OwnLog, Replication};
 use cellar::ltx_repl::Shipper;
+use cellar::ltx_replication::Replication;
 use cellar::node_log::{
-    decode_append, encode_tail_resp, serve_log_stream, serve_tail_stream, SealReq, TailReq,
+    decode_append, encode_tail_resp, serve_log_stream, serve_tail_stream, DurabilityOwner,
+    FollowerStore, NodeLogManager, OwnLog, SealReq, TailReq,
 };
 use cellar::ownership_store::BucketOwnership;
 use cellar::replication::ActivationOptions;

@@ -2,7 +2,7 @@
 
 //! The production close/fold gather must not retain every bundle's body.
 use super::*;
-use crate::fleet::hosting::Replication;
+use crate::ltx_replication::Replication;
 use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
 use cellar_ltx::{
     bundle::{self, BundleEntry},

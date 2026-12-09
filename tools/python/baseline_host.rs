@@ -2,7 +2,6 @@
 
 //! Same real node/fleet policy for both measured application implementations.
 use super::*;
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

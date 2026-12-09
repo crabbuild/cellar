@@ -3,7 +3,6 @@
 //! Real-node adapter contract, on the process main thread (one interpreter).
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::*;
 use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, Source};
 use pyo3::types::PyAnyMethods;

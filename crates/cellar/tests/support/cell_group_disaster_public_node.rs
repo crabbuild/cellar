@@ -2,7 +2,6 @@
 
 //! Public recovered-node fixture with the ordinary Node lifecycle and limits.
 use anyhow::Result;
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::raft::hosting::{
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeLimits, CellGroupProvisionLimits,
     CellSqlLimits, DirectoryLimits, ManifestLimits,

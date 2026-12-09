@@ -4,7 +4,6 @@
 #![cfg(feature = "node")]
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Result};
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::{
     bucket::{Bucket, MultipartMaintenancePolicy},
     sdk::*,

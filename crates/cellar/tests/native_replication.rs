@@ -3,7 +3,7 @@
 //! Caller-configured production storage, paging, and credential providers.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::hosting::Replication;
+use cellar::ltx_replication::Replication;
 use cellar::replication::{ActivationOptions, SyncWait};
 use cellar::sdk::{
     CompactionConfig, ExecutionDomain, ReplicaRangeReaderFactory, ReplicaStorage,

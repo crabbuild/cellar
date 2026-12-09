@@ -7,7 +7,6 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

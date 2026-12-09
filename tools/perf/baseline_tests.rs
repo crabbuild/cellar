@@ -6,7 +6,6 @@
 use super::*;
 use anyhow::ensure;
 use cellar::bucket::Bucket;
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::*;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};

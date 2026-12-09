@@ -8,11 +8,11 @@
 mod fixture;
 
 use anyhow::{ensure, Result};
-use cellar::fleet::hosting::DirectFileSystem;
 use cellar::sdk::{
     AssetCache, AssetCacheOptions, ExecutionDomain, FileSystem, HostDirEntry, HostFile, HostFileIo,
     HostMetadata, HostServices,
 };
+use cellar_ltx::DirectFileSystem;
 use http_body_util::BodyExt as _;
 use std::{
     io,

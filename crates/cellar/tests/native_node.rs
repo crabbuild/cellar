@@ -32,7 +32,6 @@ mod node_retirement;
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::engine_api::HttpResponse;
-use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::raft::hosting::{NodeRaft, NodeRaftConfig, NodeRaftListeners};
 use cellar::sdk::*;
 use std::{

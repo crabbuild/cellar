@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use cellar::fleet::hosting::Replication;
+use cellar::ltx_replication::Replication;
 use cellar::replication::ActivationOptions;
 use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
 use futures_util::{stream::BoxStream, FutureExt as _, TryStreamExt as _};
