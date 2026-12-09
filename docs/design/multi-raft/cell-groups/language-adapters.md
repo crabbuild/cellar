@@ -839,8 +839,9 @@ of the source and dead-letter brokers must match every delivery the guest
 recorded. The dead letter must keep its message ID, payload, content type
 and source provenance. At occupancy two, a neighbor queue exhausts a second
 pair into the second dead-letter queue. The independent verifier keys these
-checks on the Queue contract that guest and native entries share. Docker
-evidence is pending.
+checks on the Queue contract that guest and native entries share. At
+`28875f213`, all 16 Node and 16 CPython cells passed on Docker
+([evidence](progress.md#guest-queue-retry-cells-of-case-4)).
 
 #### Packaged alarm owner loss
 
