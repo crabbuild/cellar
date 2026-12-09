@@ -8,7 +8,7 @@ uses the public `context.fs()` and `tx.fs()` primitive. Each profile has its own
 private development bucket, nodes, cell and temporary data. It requires no mount,
 container or external service.
 
-Run with the checkout-specific target directory from [AGENTS.md](../../AGENTS.md):
+Run under the build rules in [AGENTS.md](../../AGENTS.md):
 
 ```sh
 CELLAR_FS_CAPACITY_MIB=10,100,1024 \

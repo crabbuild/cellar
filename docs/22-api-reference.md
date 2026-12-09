@@ -56,8 +56,8 @@ Rust documentation, run the command below from the repository root.
 | Host observations | `HostMetricsSample`, `MetricsSampler`, `ApplicationWorkSnapshot` | [services](../crates/cellar/execution/services.rs) |
 | Process runner / packaging | `Host`, `Project`, `ApplicationConfig`, `AssetProject`, `ContainerProject` | [native host](../crates/cellar/node/native.rs), [package](../crates/cellar/cli/native_deploy/mod.rs) |
 
-Build the crate's Rust documentation using your checkout-specific target
-directory:
+Build the crate's Rust documentation under the
+[repository build rules](../AGENTS.md#build-and-validation):
 
 ```sh
 cargo doc -p cellar-main --no-deps --locked

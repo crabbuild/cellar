@@ -57,7 +57,7 @@ CELLAR_PERF_DOCKER_TEST=1 python3 -m unittest discover \
   -s tools/perf -p test_build_freshness.py
 ```
 
-Use the intended Docker host and the checkout's writable `CARGO_TARGET_DIR`.
+Use the intended Docker host.
 The test builds tiny fixtures, creates unique target caches and removes its
 tagged images. A revision comparison must stop if the deployed executable does
 not match the verified build; revision labels alone do not establish identity.

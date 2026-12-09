@@ -5,8 +5,8 @@
 Run the same small application on Cellar's native transport with your preferred
 language. No external services, API credentials, or npm socket packages are
 needed. Node 24+ is used for the shared client, and Python requires the adapter's
-CPython 3.14 build prerequisites. Use the repository Rust toolchain and a unique
-`CARGO_TARGET_DIR` as described in [AGENTS.md](../../AGENTS.md).
+CPython 3.14 build prerequisites. Use the repository Rust toolchain and the build
+rules in [AGENTS.md](../../AGENTS.md).
 
 ## What to try
 

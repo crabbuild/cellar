@@ -49,14 +49,13 @@ qualify native admission, cold recovery or a production latency percentile.
 
 ## Run a pilot
 
-Choose a Cargo target directory on the workspace volume, unique to this checkout.
+Follow the build rules in [AGENTS.md](../../AGENTS.md).
 The runner builds an optimized test executable before starting measurements.
 It requires a new private output directory and lists the exact selected test
 before launching any trial. Supply `--toolchain VERSION` when choosing an
 installed Rust toolchain explicitly.
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-recovery-my-checkout"
 python3 tools/perf/recovery.py --backend peer --profile small-peer-regression \
   --repetitions 3 --output /tmp/cellar-recovery-small-001
 python3 tools/perf/analyze_recovery.py /tmp/cellar-recovery-small-001 \

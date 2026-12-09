@@ -295,8 +295,8 @@ npm run --prefix examples/javascript build
 cargo build --locked -p cellar-javascript --features embed --bin cellar-javascript-example
 ```
 
-Use the repository Rust toolchain and a checkout-specific `CARGO_TARGET_DIR`, as
-required by the contributor guide. For Node, use the corresponding
+Use the repository Rust toolchain and the build rules in the contributor guide.
+For Node, use the corresponding
 [Node build commands](../../examples/node/README.md#build-and-verify).
 TypeScript types disappear during compilation; both backends execute JavaScript.
 

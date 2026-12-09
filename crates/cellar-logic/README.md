@@ -118,8 +118,7 @@ keeps the owned-cell count unknown; retirement does not establish a complete cou
 ## Validate changes
 
 Check the crate and run its ordinary integration tests from the repository root,
-using the checkout-specific target directory in
-[repository guidance](../../AGENTS.md#build-and-validation):
+following [repository guidance](../../AGENTS.md#build-and-validation):
 
 ```sh
 cargo check -p cellar-logic --locked

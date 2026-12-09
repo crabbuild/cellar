@@ -35,7 +35,7 @@ still accept identical retries of existing IDs.
 ## Run end to end
 
 Prerequisites: the repository Rust toolchain, native C/C++ build tools and curl.
-Follow [AGENTS.md](../../AGENTS.md) for the checkout-specific target directory.
+Follow [AGENTS.md](../../AGENTS.md) for local builds.
 From the repository root:
 
 ```sh

@@ -17,7 +17,7 @@ are shared with the [container host guide](../native-container/README.md).
 Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools, curl and
 a running Linux Docker/Podman engine with network/iptables support. Run from
 the repository root. Base-image builds require network access. Follow
-[AGENTS.md](../../AGENTS.md) for the target directory. With Docker/Colima:
+[AGENTS.md](../../AGENTS.md) for local builds. With Docker/Colima:
 
 ```sh
 docker info

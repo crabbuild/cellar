@@ -61,8 +61,8 @@ process/filesystem restoration.
 
 ## Reproduce
 
-Use Rust 1.98.1 and a private workspace-volume `CARGO_TARGET_DIR`, as described
-in [the repository guide](../../AGENTS.md). Run serially, with unrelated load
+Use Rust 1.98.1 and the local build setup described in
+[the repository guide](../../AGENTS.md). Run serially, with unrelated load
 stopped; the fixture itself retains concurrent work.
 
 ```sh

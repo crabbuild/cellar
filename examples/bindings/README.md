@@ -51,8 +51,7 @@ storage; recreating a language object does not reset it.
 ## Start a server
 
 Run commands from the repository root. Use the Rust toolchain required by the
-repository and a checkout-specific `CARGO_TARGET_DIR` on the workspace volume, as
-described in [AGENTS.md](../../AGENTS.md). Python 3 is sufficient for the clients.
+repository and the build rules in [AGENTS.md](../../AGENTS.md). Python 3 is sufficient for the clients.
 Node variants require Node 24+; embedded Python requires CPython 3.14.
 
 Choose one backend at a time. `dev` uses port 9876, `--no-watch` builds once,

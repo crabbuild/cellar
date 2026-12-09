@@ -29,7 +29,6 @@ Start a private VM first when using
 Docker from macOS. The runner does not start or reconfigure the VM.
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-9dea"
 python3 tools/sandbox/egress/qualify.py \
   --context colima-cellar-sandbox-9dea \
   --output /tmp/cellar-egress-evidence
@@ -47,8 +46,8 @@ amd64/arm64 platform. Cleanup removes only that alias, preserving the original i
 Evidence uses this captured input even when BuildKit does not retain the source
 tag in the daemon. `rust-input.json` records the selected build source.
 The host also builds the native `cellar` Engine qualification target with
-`--locked`; its target directory must belong to this checkout. No Python runtime
-or JavaScript engine is embedded in that native host test.
+`--locked` and runs the test executable that Cargo reports for it. No Python
+runtime or JavaScript engine is embedded in that native host test.
 
 ## Acceptance checks
 
