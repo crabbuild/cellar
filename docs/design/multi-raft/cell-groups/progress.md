@@ -27834,3 +27834,62 @@ later `ReadRetirement`, while another checkout's release build ran:
 | Extents | 637–992 ms |
 
 That window includes retirement confirmation and bounds the settlement wait.
+
+## CG-17 guest Queue cells and #345's EventStream variants — 2026-12-08
+
+This is development evidence for #341 and #345, which merged without it.
+Deadlines, oracles and fixtures are unchanged. Each test and cell below ran
+once, and no run was repeated.
+
+### Guest Queue retry cells of case 4
+
+Source: #341's head `28875f213`, which merged as `d94025001`. Between them,
+main gained #342 to #347, including #342's KV read route in
+`application/cell_bindings.rs`, so these runs do not cover main.
+
+The runner used the Docker platform on the dedicated Colima lab: 8 CPUs and
+16 GiB, restarted at each slot's start, with one network and one RustFS
+container per execution. Both images were built from `git archive` of the
+revision with `QUALIFICATION_SQL_REPLY_LOSS=0`. Each runtime ran its 16 cells
+once in its own slot under the lab lock. Node ran the JavaScript cells; V8
+serves the same cells and has no run. Load is the 1-minute average. An earlier
+smoke at the same source passed `mes2` on both runtimes and Node's SQL binding
+retry.
+
+| Runtime | Slot (UTC) | Result | Host |
+| --- | --- | --- | --- |
+| CPython | 12-08 22:46–22:54 | **16 of 16 passed** in 443 s | Overlapped: another checkout's nice-19 Clippy ran throughout, and another repository's build for a minute. Load 3.0–3.7. |
+| Node | 12-09 02:15–02:23 | **16 of 16 passed** in 486 s | Overlapped: another repository's nice-0 release build ran 02:15–02:22. Load 3.8–8.5. |
+
+| Runtime | Image | Attempt manifest SHA-256 |
+| --- | --- | --- |
+| CPython | `sha256:5864501bc43270b022de52b04e243e3a9f2bd5a31cfc401d92f4409a16db16e5` | `3d568aac3b6f71312babb8207746b319badf31f305b7ee2b9a3739ee4d01854e` |
+| Node | `sha256:7a8a1da81a781aca2be6c1927407eae43e1e677d63a034e801149dd13728b2ef` | `5432efdd06b792ff283a07af23e46575ab7c09c09ffda5dab1000dd7f4b18cc6` |
+
+In each runtime's 16 cells, the delivery log matches the driver's design:
+
+- the source queue's second batch was always the exhausted message's second
+  delivery with the filler;
+- every retried pair came back as one batch: 16 source pairs and eight
+  neighbor pairs at occupancy two;
+- the driver recorded each filled batch within 4,528 ms (CPython) and
+  4,573 ms (Node) of its later member's enqueue time, far inside the
+  60-second batch timeout.
+
+### #345's EventStream variants at `d94025001`
+
+Source: main `d94025001`, which contains #345 as `7314a43ac`. Before the
+RustFS slot, the build check ran the two default variants once under
+`cargo nextest run`, at load 3.5. Another checkout's nice-19 test build
+started 5 s into the run. Both failed:
+
+| Test | Result |
+| --- | --- |
+| `retained_event_activation_uses_locators_but_requires_current_quorum` | **Failed** in 19.2 s: node 0's initial retained-metadata activation returned `DeadlineExceeded` from cell enrollment reconciliation, ambiguous. |
+| `outbox_claim_and_intent_share_the_first_source_proof` | **Failed** in 19.5 s with `Raft runtime: DeadlineExceeded`. |
+
+Both passed on #345's head `a61fc260e`. Since then the source gained #341 to
+#347, and the test disks moved from the internal disk to a USB SSD volume.
+On that volume, `F_FULLFSYNC` of a 4 KiB write took a median 12.9 ms, against
+2.9 ms on the internal disk; Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
+The RustFS variants did not run.
