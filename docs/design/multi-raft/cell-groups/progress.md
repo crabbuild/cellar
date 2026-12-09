@@ -27921,3 +27921,33 @@ On the internal disk, `a61fc260e` passed both tests, the outbox test in 33.4 s.
 On the volume it fails them as `d94025001` does, so the `d94025001` failures
 come from disk latency, not from #341 to #347. These tests need a faster disk
 than this volume to pass locally. The RustFS variants did not run.
+
+### RAM-disk rerun of #345's variants
+
+One lab slot on 2026-12-09, 05:02:27–05:06:03 UTC, reran the A/B's two
+binaries with `TMPDIR`, where the tests keep their nodes' local data, on a
+4 GiB RAM disk. Their SHA-256 digests were checked before the slot. On the RAM
+disk, `F_FULLFSYNC` of a 4 KiB write took a median 0.33 ms at the slot's start
+and 0.35 ms at its end. Builds were allowed to overlap, but a check every
+second saw none during any test. Each run again started both tests at once.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `d94025001` 1 | 3.6 | Passed in 23.3 s | Passed in 29.8 s |
+| `a61fc260e` 1 | 2.5 | Passed in 24.1 s | Passed in 31.2 s |
+| `d94025001` 2 | 2.2 | Passed in 24.3 s | Passed in 33.1 s |
+
+With flush latency near zero, both revisions pass both tests on the first
+attempt. This confirms the A/B: the volume's latency caused the `d94025001`
+failures.
+
+The same slot ran #345's two RustFS variants for the first time, with the
+`d94025001` binary, one at a time. The backend was an owned RustFS server in
+the lab's Colima VM, profile `cellar-multi-raft-fc`, and `TMPDIR` stayed on the
+RAM disk. `rustfs_outbox_claim_and_intent_share_the_first_source_proof` passed
+in 33.6 s at load 2.1, and
+`rustfs_retained_event_activation_uses_locators_but_requires_current_quorum`
+passed in 37.6 s at load 2.5. RustFS kept its objects in a Docker volume on the
+VM's data disk. In the VM, `fsync` of a 4 KiB write in the runner's directory
+on the root disk took a median 0.99 ms (p90 3.0 ms); the data disk was not
+probed.
