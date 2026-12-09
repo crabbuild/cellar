@@ -28042,3 +28042,78 @@ The run's other failures do not trace to #342:
 - The fixture fix in #352 is a draft. Two other tests that use the fixture
   still fail on the USB-disk host, and their classification is open.
 - The run's 3.14t shards were still running when this record was written.
+
+## CG-17 KV clock drill on the production node lease — 2026-12-09
+
+This is development evidence, not acceptance. Source: main `dfd5f1528` (#356)
+against `0a0576982`, main before #356.
+
+`kv_ttl_uses_receiving_voter_across_clock_changes` steps every voter back by
+2.5 to 5.5 s after a committed expiry. That budget assumes case 30's production
+10-second node lease, but the managed fixture's voters held 1 s. A voter
+stepped back by its lease TTL or more cannot renew, so every voter fenced
+within 1 s of the step, and the drill passed only while its reads beat that
+fence. #356 gives only the drill's voters the 10-second lease
+([design](named-bindings.md#ttl-monotonicity)). Its steps, read window, lag,
+oracles and deadlines are unchanged. #356 merged before it was built, so its
+proof ran at main.
+
+### Verified at `dfd5f1528`
+
+- `cargo check -p cellar-main --all-targets` passes. None of its warnings come
+  from a file that #351 to #356 changed.
+- The primitives test binary builds. The `0a0576982` binary was built from the
+  same tree with #356's four files restored, which is `0a0576982`'s tree.
+
+### A/B on a RAM disk
+
+The two binaries ran the drill alternately in one lab slot from 08:12 to
+08:50Z. Test data used a RAM-disk TMPDIR, whose `F_FULLFSYNC` median was
+0.30 ms against 12.9 ms on the USB volume. The last four runs shared the
+12-core host with 11 busy loops. Other agents' throttled builds also ran, so
+every run is overlapped. Each run covers four variants: extents off and on,
+at minimum Quorum and S3.
+
+| Start (UTC) | Binary | Host load | Result |
+| --- | --- | --- | --- |
+| 08:12:27 | `0a0576982` | 1.4–2.7 | 4 of 4 passed in 265.9 s |
+| 08:16:54 | `dfd5f1528` | 3.0–5.2 | 4 of 4 passed in 267.0 s |
+| 08:21:21 | `0a0576982` | 2.9–5.6 | 4 of 4 passed in 266.0 s |
+| 08:25:47 | `dfd5f1528` | 2.3–5.3 | 4 of 4 passed in 268.1 s |
+| 08:30:36 | `0a0576982` | 7.7–20.1 with busy loops | 4 of 4 passed in 271.3 s |
+| 08:35:27 | `dfd5f1528` | 19.0–32.1 with busy loops | 4 of 4 passed in 270.4 s |
+| 08:40:18 | `0a0576982` | 16.7–24.8 with busy loops | **Failed** at extents on, minimum Quorum, in 270.5 s |
+| 08:45:10 | `dfd5f1528` | 17.4–25.8 with busy loops | 4 of 4 passed in 271.6 s |
+
+- In the failed variant, the lagging leader's public read took 307 ms. A voter
+  then logged `node_lease_watchdog_fence`, its lease not renewed within the
+  1-second TTL, before the stateful read returned. The variant then failed
+  with `Raft runtime: Closed`.
+- No `dfd5f1528` voter fenced in any run. Its loaded reads were no faster: the
+  slowest took 264 ms public and 359 ms stateful, against 307 and 124 ms in
+  the failed run.
+- The 10-second lease did not lengthen the drill. Both binaries took 266 to
+  272 s per run.
+
+The failure matches the one #356 traced at `4f9820e97` under load 11.1, where
+voters fenced 0.55 to 0.85 s after the step in two variants.
+
+### Shard 3 failures of run 48132236106
+
+The [#342 record](#cg-17-source-proven-kv-reads--2026-12-08) lists
+`outbox_claim_and_intent_share_the_first_source_proof` and
+`retained_event_activation_uses_locators_but_requires_current_quorum` among
+the run's failures. The run tested #342's merge ref, `582e0fe8c` on
+`522885feb`. In both image modes, each test failed 41 to 51 ms after it
+started, while node 0 assembled its Raft cell host, with
+`cell dispatch: Runtime(Overloaded)`. #345 (`7314a43ac`) found the cause: the
+fixtures' producer, broker and catalog namespaces overflow the fixture's
+16-MiB namespace bank before the host finishes startup, so the refusal is
+deterministic. #345 fits both fixtures, and `522885feb` does not contain it.
+These failures are unrelated to the clock drill.
+
+### Not run or not closed
+
+- Workspace Clippy at `dfd5f1528`.
+- CI at `dfd5f1528`: Cellar SDK run 48234575516 has been pending since 05:15Z.
+- Case 30 at `dfd5f1528`.
