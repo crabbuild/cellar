@@ -162,11 +162,11 @@ impl Cell for RpcCell {
     }
 }
 
-/// Hold the next physical page-directory sync of node 0 until released.
+/// Hold the next physical page-directory write of node 0 until released.
 fn hold_next_apply(faults: &physical::Faults) -> (tokio::sync::oneshot::Receiver<()>, Release) {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = held.recv_timeout(Duration::from_secs(30));
     }));

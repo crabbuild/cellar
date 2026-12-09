@@ -603,9 +603,54 @@ impl GroupManifest {
     }
 }
 
-/// A complete, synced closure. Image pins remain alive while the engine request
-/// is queued or syncing. Durable-root retention must also survive uncertain
-/// outcomes; physical stores must reconcile engine roots before any reclamation.
+/// Physical syncs that a live apply deferred and a prepared root still owes. No
+/// engine write may select the root before they settle; serving it needs none.
+#[derive(Clone, Default)]
+pub(crate) struct RootBarriers {
+    pages: Option<super::page_store::PageBarrier>,
+    images: Option<cellar_ltx::internal::ExtentBarrier>,
+}
+
+impl RootBarriers {
+    pub(crate) fn new(
+        pages: super::page_store::PageBarrier,
+        images: Option<cellar_ltx::internal::ExtentBarrier>,
+    ) -> Self {
+        Self {
+            pages: Some(pages),
+            images,
+        }
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.pages
+            .as_ref()
+            .is_none_or(super::page_store::PageBarrier::settled)
+            && self
+                .images
+                .as_ref()
+                .is_none_or(cellar_ltx::internal::ExtentBarrier::settled)
+    }
+
+    /// Sync on the caller's blocking owner. A failure leaves the failed store
+    /// refusing, so the root stays unselectable.
+    pub(crate) fn settle(&self) -> Result<(), ManifestError> {
+        if let Some(images) = &self.images {
+            images
+                .settle()
+                .map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
+        }
+        if let Some(pages) = &self.pages {
+            pages.settle()?;
+        }
+        Ok(())
+    }
+}
+
+/// A complete closure, synced except for any syncs `barriers` still owes.
+/// Image pins remain alive while the engine request is queued or syncing.
+/// Durable-root retention must also survive uncertain outcomes; physical
+/// stores must reconcile engine roots before any reclamation.
 #[derive(Clone)]
 pub struct PreparedGroupManifest {
     pub(crate) marker: GroupManifest,
@@ -617,6 +662,7 @@ pub struct PreparedGroupManifest {
     pub(super) recovery_admission: Option<Arc<crate::raft::budget::Permit>>,
     pub(super) page_owner: Arc<super::page_store::PageOwner>,
     retention: Arc<super::retention::RootRetentions>,
+    pub(crate) barriers: RootBarriers,
 }
 
 /// Private storage identity for archive preparation, with no Raft engine,
@@ -731,6 +777,7 @@ impl PreparedGroupManifest {
             recovery_admission: None,
             page_owner: store.owner.clone(),
             retention: store.retention.clone(),
+            barriers: RootBarriers::default(),
         })
     }
 
@@ -976,6 +1023,7 @@ impl ManifestTree {
             recovery_admission: None,
             page_owner: store.owner.clone(),
             retention: store.retention.clone(),
+            barriers: RootBarriers::default(),
         })
     }
 
@@ -1049,6 +1097,7 @@ impl ManifestTree {
             recovery_admission: previous.recovery_admission.clone(),
             page_owner: store.owner.clone(),
             retention: store.retention.clone(),
+            barriers: previous.barriers.clone(),
         })
     }
 

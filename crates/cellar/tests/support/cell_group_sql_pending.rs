@@ -305,7 +305,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::sync_channel(1);
     let release = ReleaseWork(Some(release));
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = wait.recv_timeout(Duration::from_secs(15));
     }));

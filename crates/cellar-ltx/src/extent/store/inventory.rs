@@ -171,6 +171,8 @@ impl NodeExtentStore {
                 state: Mutex::new(state),
                 idle: Condvar::new(),
                 serialized,
+                settled: std::sync::atomic::AtomicU64::new(0),
+                settling: Mutex::new(()),
                 _lock: lock,
             }),
         })

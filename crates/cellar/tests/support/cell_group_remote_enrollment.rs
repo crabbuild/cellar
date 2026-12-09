@@ -451,7 +451,7 @@ pub(crate) async fn remote_enrollment_lifecycle(mode: u8) -> Result<()> {
             .install_cell_query_group(fixture.tcp_route(route.history)?)?;
         grant(&fixture, &router, 0, 1)?;
         if mode == 2 {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered
                     .lock()
                     .unwrap()

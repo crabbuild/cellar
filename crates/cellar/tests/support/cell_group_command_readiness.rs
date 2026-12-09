@@ -70,7 +70,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(1);
         let release = Release(Some(release));
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             let _ = held.recv_timeout(Duration::from_secs(15));
         }));
@@ -90,7 +90,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             async {
                 tokio::time::timeout(Duration::from_secs(5), started)
                     .await
-                    .context("actual manifest sync entered")??;
+                    .context("actual manifest write entered")??;
                 let status = fixture.runtimes[0].status(route.history).await?;
                 assert!(
                     status.committed >= accepted.position.index

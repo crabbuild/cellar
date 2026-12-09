@@ -221,7 +221,10 @@ creation operation, original cell history, schema and initial image commitment;
 it is retained even after that original image is reclaimed. Use a content-addressed paged tree with bounded copy-on-write paths, not
 an O(cell-count) full manifest rewrite for every update. An engine transaction
 publishes the durable root and contiguous apply position after referenced image
-and manifest pages are synced. Readers pin a published root and exact cell image.
+and manifest pages are synced. An ordinary mutation's applied root may serve
+before that transaction, which then covers several entries at once
+([lazy apply durability](lazy-apply-durability.md)). Readers pin a published
+root and exact cell image.
 
 Configuration/no-op entries advance the group prefix without changing cell versions.
 A missing earlier cell update prevents later group publication. Parallel staging

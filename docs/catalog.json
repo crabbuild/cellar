@@ -926,6 +926,16 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/lazy-apply-durability.md",
+      "title": "Raft log as the apply write-ahead log",
+      "summary": "Apply committed cell-group entries without per-entry syncs, persist durable roots lazily and rebuild applied state from the Raft log after a crash.",
+      "roles": [
+        "builder",
+        "platform"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/production-qualification.md",
       "title": "Production qualification plan",
       "summary": "Phase the correctness, resilience, performance and operational work that qualifies cell groups for a team's production use.",

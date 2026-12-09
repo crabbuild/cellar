@@ -289,6 +289,18 @@ pub(super) enum Maintenance {
     PublicationRequired,
 }
 
+/// The durable root after persisting any lazily applied successor, so a quiet
+/// decision never misses an applied update its next intent could combine.
+async fn persisted_root(runtime: &CellGroupRuntime, group: GroupHistory) -> Result<GroupManifest> {
+    let _ = runtime.persist_root(group).await;
+    runtime
+        .log()
+        .cell_group(&group)
+        .and_then(|group| group.group_manifest())
+        .map_err(|error| Error::Runtime(error.into()))?
+        .ok_or(Error::Runtime(RuntimeError::NotReady))
+}
+
 /// Quiet predecessor release owns no new ticket, image or archive proof. Clear
 /// its durable debt while still quiet; if apply advances during I/O, the next
 /// intent combines that update with its existing barrier. A crash retries the
@@ -307,12 +319,7 @@ pub(super) async fn maintain(
         return Ok(Maintenance::PublicationRequired);
     };
     let retirement = retire(context, execution, &mut record).await?;
-    let current = runtime
-        .log()
-        .cell_group(&context.registry.route().history)
-        .and_then(|group| group.group_manifest())
-        .map_err(|error| Error::Runtime(error.into()))?
-        .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+    let current = persisted_root(runtime, context.registry.route().history).await?;
     if current.position().index <= published.position().index {
         retirement.flush(context, execution, &record).await?;
     }
@@ -421,12 +428,7 @@ pub(super) async fn drive(
             .as_ref()
             .filter(|coverage| record.head.as_ref() == Some(coverage.hold()))
         {
-            let current = runtime
-                .log()
-                .cell_group(&registration.birth.route().history)
-                .and_then(|group| group.group_manifest())
-                .map_err(|error| Error::Runtime(error.into()))?
-                .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+            let current = persisted_root(runtime, registration.birth.route().history).await?;
             if coverage.marker().position().index >= current.position().index {
                 retirement.flush(context, execution, &record).await?;
                 return Ok(Outcome::Verified(Driven {
@@ -505,12 +507,7 @@ pub(super) async fn drive(
         retirement = Retirement::Unchanged;
     }
     if matches!(record.pending, Pending::None) {
-        let current = runtime
-            .log()
-            .cell_group(&registration.birth.route().history)
-            .and_then(|group| group.group_manifest())
-            .map_err(|error| Error::Runtime(error.into()))?
-            .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+        let current = persisted_root(runtime, registration.birth.route().history).await?;
         if let Some(head) = &record.head {
             // Only this owner's prior physical verification enables the quiet
             // maintenance path. Restart/initial activation has no observation,
@@ -616,12 +613,7 @@ pub(super) async fn drive(
                 if !renewed =>
             {
                 context.authority.require_current().await?;
-                let current = runtime
-                    .log()
-                    .cell_group(&registration.birth.route().history)
-                    .and_then(|group| group.group_manifest())
-                    .map_err(|error| Error::Runtime(error.into()))?
-                    .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+                let current = persisted_root(runtime, registration.birth.route().history).await?;
                 let Some(successor) = context
                     .registry
                     .renew_superseded_reservation(execution, &intent, &current)

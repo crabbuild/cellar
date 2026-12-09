@@ -36,9 +36,23 @@ impl ManifestPageStore {
             return Err(ManifestError::Limit);
         }
         self.retention.can_reclaim()?;
+        // Relocation and unlink reason only about packs whose barriers completed.
+        self.barriers.settle_all()?;
         let mut report = ManifestReclaimReport::default();
         let mut removed_pages = 0;
         let mut removed_bytes = 0;
+        while report.files < file_limit {
+            let Some((_, discarded)) = self.discarded.pop_first() else {
+                break;
+            };
+            self.quarantined = true;
+            self.filesystem.remove_file(&discarded.path)?;
+            removed_pages += discarded.pages;
+            removed_bytes += discarded.bytes;
+            report.pages += discarded.pages;
+            report.files += 1;
+            report.bytes += discarded.bytes;
+        }
         while report.scanned < scan_limit && report.files < file_limit {
             let mut scan = match self.collection_scan.take() {
                 Some(scan) => scan,
@@ -139,7 +153,7 @@ impl ManifestPageStore {
                     }
                     copied_pages = records.len();
                     copied_bytes = length;
-                    let opened = self.finish_pack(Pending {
+                    let (opened, _) = self.finish_pack(Pending {
                         path,
                         file: Mutex::new(file),
                         records,

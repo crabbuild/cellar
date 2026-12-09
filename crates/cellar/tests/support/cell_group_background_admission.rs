@@ -59,7 +59,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
 
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, hold) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = hold.recv_timeout(Duration::from_secs(15));
     }));
@@ -73,7 +73,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         .await?;
     tokio::time::timeout(Duration::from_secs(5), started)
         .await
-        .context("background apply entered physical page sync")??;
+        .context("background apply entered physical page write")??;
     let pool = fixture.appliers[&(0, route.history)].0.clone();
     let held = pool.usage()?;
     assert_eq!(held.limits.workers, 1);

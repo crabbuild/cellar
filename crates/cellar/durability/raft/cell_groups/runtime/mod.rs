@@ -153,6 +153,7 @@ enum Command {
     Quarantine,
     QuiesceRetired(Box<super::controller::RetiredSource>),
     Campaign,
+    PersistRoot,
     TransferLeader(u64),
     TransferLeadership(crate::raft::completion::LeadershipTransfer),
     TransferLeadershipBefore(crate::raft::completion::LeadershipTransfer, u64),
@@ -1036,6 +1037,14 @@ impl CellGroupRuntime {
         member: u64,
     ) -> Result<(), RuntimeError> {
         self.call(Some(history), Command::TransferLeader(member), 4096)
+            .await
+            .map(|_| ())
+    }
+
+    /// Flushes the group's lazily applied root and waits until the root
+    /// applied at the request is durable.
+    pub async fn persist_root(&self, history: GroupHistory) -> Result<(), RuntimeError> {
+        self.call(Some(history), Command::PersistRoot, 4096)
             .await
             .map(|_| ())
     }

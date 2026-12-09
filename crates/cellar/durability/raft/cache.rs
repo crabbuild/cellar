@@ -60,6 +60,68 @@ impl CommittedImage {
 }
 
 #[cfg(test)]
+mod applied_root_tests {
+    use super::*;
+    use cellar_logic::cell_group::{CellRange, GroupRoute, RouteEpoch};
+    use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
+
+    fn marker(index: u64) -> GroupManifest {
+        let genesis = GroupManifest::genesis(GroupRoute {
+            history: GroupHistory {
+                cluster: ClusterId::new([1; 16]).unwrap(),
+                namespace: NamespaceId::new([2; 16]).unwrap(),
+                group: GroupId::new([3; 16]).unwrap(),
+                incarnation: IncarnationId::new([4; 16]).unwrap(),
+            },
+            range: CellRange::all(),
+            epoch: RouteEpoch::new(1).unwrap(),
+            birth_digest: [5; 32],
+            schema_digest: [6; 32],
+        })
+        .unwrap();
+        let mut wire = serde_json::to_value(genesis).unwrap();
+        wire["index"] = index.into();
+        wire["term"] = 1.into();
+        serde_json::from_value(wire).unwrap()
+    }
+
+    #[test]
+    fn serving_view_follows_applied_root_until_durable_root_catches_up() {
+        let mut cache = genesis(ConfState {
+            voters: vec![1],
+            ..Default::default()
+        });
+        cache.group_manifest = Some(marker(1));
+        assert_eq!(cache.serving_manifest(), Some(&marker(1)));
+        assert!(cache.serving_pins().is_none());
+        assert_eq!(cache.serving_commit(), 1);
+
+        cache.applied_root = Some(AppliedRoot {
+            marker: marker(3),
+            pins: ManifestPins::default(),
+            commit: 4,
+        });
+        assert_eq!(cache.serving_manifest(), Some(&marker(3)));
+        assert!(cache.serving_pins().is_some());
+        assert_eq!(cache.serving_commit(), 4);
+        cache.hard_state.commit = 5;
+        assert_eq!(cache.serving_commit(), 5);
+
+        cache.applied.position.index = LogIndex::new(2);
+        cache.retire_applied_root();
+        assert_eq!(cache.serving_manifest(), Some(&marker(3)));
+
+        cache.applied.position.index = LogIndex::new(3);
+        cache.group_manifest = Some(marker(3));
+        cache.retire_applied_root();
+        assert!(cache.applied_root.is_none());
+        assert_eq!(cache.serving_manifest(), Some(&marker(3)));
+        assert!(cache.serving_pins().is_none());
+        assert_eq!(cache.serving_commit(), 5);
+    }
+}
+
+#[cfg(test)]
 mod image_limit_tests {
     use super::*;
 
@@ -287,13 +349,58 @@ impl<S> GroupLog<S> {
         match self.cache.write() {
             Ok(mut cache) => {
                 cache.manifest_pins.take();
+                cache.applied_root.take();
                 Ok(())
             }
             Err(error) => {
-                error.into_inner().manifest_pins.take();
+                let mut cache = error.into_inner();
+                cache.manifest_pins.take();
+                cache.applied_root.take();
                 Err(LogError::Corrupt("closed group cache poisoned".into()))
             }
         }
+    }
+
+    /// Serve the successor of the current serving root before its engine
+    /// write. The entry must be committed, cached and ordinary; a later
+    /// flush persists this root, and replay from the durable root after a
+    /// crash reproduces it exactly.
+    pub(crate) fn publish_applied(
+        &self,
+        prepared: &PreparedGroupManifest,
+        commit: u64,
+    ) -> Result<(), LogError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LogError::Closed);
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| LogError::Corrupt("group cache poisoned".into()))?;
+        let marker = prepared.marker();
+        let index = marker.position().index.get();
+        let commit = commit.max(cache.hard_state.commit);
+        let serving = cache
+            .serving_manifest()
+            .ok_or_else(|| LogError::Invalid("applied root lacks a durable root".into()))?;
+        if !Arc::ptr_eq(&prepared.engine_owner, &self.owner)
+            || prepared.base.as_ref() != Some(serving)
+            || serving.position().index.get().checked_add(1) != Some(index)
+            || marker.route() != serving.route()
+            || index > commit
+            || cache.entries.get(&index).is_none_or(|entry| {
+                entry.term != marker.position().term.get()
+                    || entry.get_entry_type() != EntryType::EntryNormal
+            })
+        {
+            return Err(LogError::Invalid("applied root binding".into()));
+        }
+        cache.applied_root = Some(AppliedRoot {
+            marker: marker.clone(),
+            pins: prepared.images.clone(),
+            commit,
+        });
+        Ok(())
     }
 
     pub(crate) fn log_retention(
@@ -562,6 +669,10 @@ pub(crate) struct CachedGroup {
     /// Derived from the immutable mapping; never supplied by a write/snapshot.
     pub recovery_genesis: Option<Arc<GroupManifest>>,
     pub manifest_pins: Option<ManifestPins>,
+    /// The owner's applied root while it is ahead of the durable one. Serving
+    /// checks read it through the `serving_*` accessors; checkpoints, archive,
+    /// compaction and recovery keep using the durable fields.
+    pub applied_root: Option<AppliedRoot>,
     pub checkpoint_manifest: Option<GroupManifest>,
     /// Local receipt; never imported from another node's checkpoint.
     pub group_seed: Option<u64>,
@@ -571,7 +682,53 @@ pub(crate) struct CachedGroup {
     pub(crate) local_park: Option<super::cell_groups::LocalParkRecord>,
 }
 
+/// A root applied from committed ordinary mutations but not yet persisted.
+/// Replaying those entries from the durable root reproduces it exactly.
+#[derive(Clone)]
+pub(crate) struct AppliedRoot {
+    pub marker: GroupManifest,
+    pub pins: ManifestPins,
+    /// The Raft commit index the owner had observed, at least the marker's.
+    pub commit: u64,
+}
+
 impl CachedGroup {
+    /// The root that serves reads and receipts: the applied root when one is
+    /// ahead, otherwise the durable root.
+    pub(crate) fn serving_manifest(&self) -> Option<&GroupManifest> {
+        self.applied_root
+            .as_ref()
+            .map(|root| &root.marker)
+            .or(self.group_manifest.as_ref())
+    }
+
+    pub(crate) fn serving_pins(&self) -> Option<&ManifestPins> {
+        self.applied_root
+            .as_ref()
+            .map(|root| &root.pins)
+            .or(self.manifest_pins.as_ref())
+    }
+
+    /// The commit index known to cover the serving root.
+    pub(crate) fn serving_commit(&self) -> u64 {
+        self.applied_root
+            .as_ref()
+            .map_or(self.hard_state.commit, |root| {
+                root.commit.max(self.hard_state.commit)
+            })
+    }
+
+    /// Drop an applied root that the durable root has caught up with.
+    fn retire_applied_root(&mut self) {
+        if self
+            .applied_root
+            .as_ref()
+            .is_some_and(|root| root.marker.position().index <= self.applied.position.index)
+        {
+            self.applied_root = None;
+        }
+    }
+
     /// Advance a verified image view across durable protocol-only entries. The
     /// complete marker must remain identical; an older or uncommitted position
     /// cannot relabel this image. The caller already owns its verified pin.
@@ -982,6 +1139,26 @@ impl CachedGroup {
         }
         if let Some(prepared) = &write.group_manifest {
             let marker = prepared.marker();
+            // A flush persists the published applied root across committed
+            // ordinary entries whose roots the owner applied in sequence.
+            let flush = self
+                .applied_root
+                .as_ref()
+                .is_some_and(|root| root.marker == *marker);
+            if flush {
+                let last = marker.position().index.get();
+                if last > next.hard_state.commit
+                    || (self.applied.position.index.get() + 1..=last).any(|index| {
+                        next.entries
+                            .get(&index)
+                            .is_none_or(|entry| entry.get_entry_type() != EntryType::EntryNormal)
+                    })
+                    || next.entries.get(&last).map(|entry| entry.term)
+                        != Some(marker.position().term.get())
+                {
+                    return Err(LogError::Invalid("applied root flush range".into()));
+                }
+            }
             if let Some(base) = &prepared.base {
                 let fresh = self.group_manifest.is_none()
                     && base.root().cells() == 0
@@ -990,6 +1167,7 @@ impl CachedGroup {
                 if self.group_manifest.as_ref() != Some(marker)
                     && self.group_manifest.as_ref() != Some(base)
                     && !fresh
+                    && !flush
                 {
                     return Err(LogError::Invalid(
                         "cell-group preparation base changed".into(),
@@ -1006,7 +1184,8 @@ impl CachedGroup {
                     && self.group_manifest.as_ref() != Some(marker))
                 || (marker.position().index > self.applied.position.index
                     && self.applied.position.index.get().checked_add(1)
-                        != Some(marker.position().index.get()))
+                        != Some(marker.position().index.get())
+                    && !flush)
                 || self.applied.image.is_some()
             {
                 return Err(LogError::Invalid(
@@ -1122,6 +1301,7 @@ impl CachedGroup {
             write.group.identity().member,
             write.group.identity().node_identity(),
         )?;
+        next.retire_applied_root();
         next.validate(max_entries)
             .map_err(|error| LogError::Invalid(error.to_string()))?;
         Ok(next)
@@ -1183,6 +1363,7 @@ pub(crate) fn genesis(conf_state: ConfState) -> CachedGroup {
         group_manifest: None,
         recovery_genesis: None,
         manifest_pins: None,
+        applied_root: None,
         checkpoint_manifest: None,
         group_seed: None,
         seed_anchor: None,

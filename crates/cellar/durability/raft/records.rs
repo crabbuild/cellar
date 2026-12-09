@@ -460,6 +460,7 @@ impl GroupRecord {
                 ApplicationRecord::Image(_) => None,
             },
             manifest_pins: None,
+            applied_root: None,
             checkpoint_manifest,
             applied: DurableApply {
                 position: LogPosition {

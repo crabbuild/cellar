@@ -86,7 +86,7 @@ pub(crate) async fn group_quarantine_retains_producer_and_serves_healthy_group()
             .await?;
         faults
             .mode
-            .store(physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+            .store(physical::FAIL_FILE_CREATE, Ordering::Release);
         let call = controllers[0].command(
             controller_commands::invocation(
                 &dispatcher,

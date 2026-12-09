@@ -982,6 +982,10 @@ impl Cluster {
                     .map_err(|_| ManifestError::Invalid("fixture recovery image"))
             },
         )?;
+        // As startup adoption does: replay recreates images above the durable
+        // root under deterministic names.
+        images.retain_only(&[])?;
+        while images.reclaim(4096)?.files != 0 {}
         let owner = self
             .domain
             .run(CellGroupOwner::start(
@@ -1109,6 +1113,104 @@ async fn three_cells_one_rawnode_per_voter() -> Result<()> {
                 .marker()
                 .position()
                 .index));
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn ordinary_mutations_serve_before_their_root_and_replay_after_restart() -> Result<()> {
+    let mut cluster = Cluster::new().await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let mut bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let cut = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 1, &cut)?)?;
+    cluster.drive(false).await?;
+    let enrolled = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    for voter in &cluster.voters {
+        assert_eq!(
+            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
+            Some(&enrolled)
+        );
+    }
+    for sequence in 2..=6u64 {
+        let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+        let cut = images::Cut::new(&bytes, &after, sequence - 1, true, false);
+        cluster.voters[0].owner.as_mut().unwrap().propose(request(
+            &route,
+            cell.clone(),
+            sequence,
+            &cut,
+        )?)?;
+        cluster.drive_with_flush(false, None, false).await?;
+        bytes = after;
+    }
+    let applied = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    for voter in &cluster.voters {
+        assert_eq!(voter.owner.as_ref().unwrap().manifest().marker(), &applied);
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert!(durable.position().index < applied.position().index);
+        let (leaf, CellImagePin::Materialized(pin)) = voter
+            .owner
+            .as_ref()
+            .unwrap()
+            .manifest()
+            .pin_cell(&cell.cell)
+            .context("cell")?
+        else {
+            anyhow::bail!("image")
+        };
+        assert_eq!(leaf.version.sequence.get(), 6);
+        assert_eq!(images::read(&pin)?, bytes);
+    }
+
+    // A restarted follower replays from its durable root to the same root.
+    cluster.restart(2).await?;
+    cluster.drive_with_flush(false, None, false).await?;
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .read_index(b"replayed".to_vec())?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let replayed = cluster.voters[2].owner.as_ref().unwrap();
+    assert_eq!(replayed.manifest().marker(), &applied);
+    let (_, CellImagePin::Materialized(pin)) =
+        replayed.manifest().pin_cell(&cell.cell).context("cell")?
+    else {
+        anyhow::bail!("image")
+    };
+    assert_eq!(images::read(&pin)?, bytes);
+
+    // An idle tick persists every applied root.
+    for voter in &mut cluster.voters {
+        voter.owner.as_mut().unwrap().tick()?;
+    }
+    cluster.drive_with_flush(false, None, false).await?;
+    for voter in &cluster.voters {
+        assert_eq!(
+            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
+            Some(&applied)
+        );
+    }
     cluster.close().await
 }
 
@@ -1637,6 +1739,16 @@ async fn shared_apply_sync_failure_preserves_selected_root() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn rooted_shared_apply_sync_failure_preserves_selected_root() -> Result<()> {
     runtime_fixture::apply_failure(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn deferred_apply_barrier_failure_refuses_root_write() -> Result<()> {
+    runtime_fixture::deferred_apply_failure(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_deferred_apply_barrier_failure_refuses_root_write() -> Result<()> {
+    runtime_fixture::deferred_apply_failure(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

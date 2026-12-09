@@ -457,6 +457,8 @@ async fn run(
     assert_eq!(h.calls.load(Ordering::SeqCst) as u64, OFFLINE_COMMANDS);
 
     let checkpoints = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    // Capture reads the durable root, which follows lazily applied mutations.
+    h.fixture.persist_roots(h.route.history).await?;
     let source = h.fixture.runtimes[0]
         .capture_checkpoint(h.route.history, &checkpoints)
         .await?;
@@ -550,6 +552,7 @@ async fn run(
     h.fixture.runtimes[0]
         .publish_checkpoint(h.route.history, prepared)
         .await?;
+    h.fixture.persist_roots(h.route.history).await?;
     for node in 0..3 {
         if node != 0 {
             controller::wait_for(async || Ok(checkpoints.usage().sources == 0)).await?;

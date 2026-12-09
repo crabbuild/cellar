@@ -872,6 +872,10 @@ impl Manager {
                 group = ?group.group, stage = "launch", waiters = count);
         settlement::prune(&mut waiters, now);
         let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(async move {
+            // Jobs cover only persisted roots. A refused request leaves the
+            // lazily applied root to the owner's idle tick flush; failures
+            // surface through the job's own runtime reads.
+            let _ = runtime.persist_root(group).await;
             let mut maintenance_pending = false;
             let mut completed_coverage = None;
             let result = std::panic::AssertUnwindSafe(async {

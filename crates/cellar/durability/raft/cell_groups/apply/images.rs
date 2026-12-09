@@ -41,9 +41,22 @@ pub(super) struct ImageApply<'a> {
     pub files: &'a [GroupLtx<'a>],
     pub max_effect_rows: u32,
     pub observations: ApplyObservations<'a>,
+    /// Extent syncs join the store's owed set; the prepared root owes them.
+    pub deferred: bool,
 }
 
 impl CellGroupApplyImages {
+    /// The extent barrier a root prepared now owes; materialized images sync
+    /// before their root returns.
+    pub(super) fn barrier(
+        &self,
+    ) -> Result<Option<cellar_ltx::internal::ExtentBarrier>, ExecutionError> {
+        match self {
+            Self::Materialized { .. } => Ok(None),
+            Self::Extents { images, .. } => images.barrier().map(Some).map_err(storage),
+        }
+    }
+
     pub(in crate::raft::cell_groups) fn verify_facet_images(
         &self,
         pin: &CellImagePin,
@@ -143,6 +156,7 @@ impl CellGroupApplyImages {
             files,
             max_effect_rows,
             observations,
+            deferred,
         } = request;
         if image.txid == 0 {
             if base.is_some()
@@ -318,22 +332,25 @@ impl CellGroupApplyImages {
                             // Recheck actual root and extent bytes on this same live
                             // inventory. The original input proof supplies the exact
                             // delta relation, never current serving/commit authority.
-                            images
-                                .seal_image_root(
-                                    pin.manifest().clone(),
-                                    &mut vec![0; EXTENT_BYTES as usize],
-                                )
-                                .map_err(storage)?
+                            let manifest = pin.manifest().clone();
+                            let buffer = &mut vec![0; EXTENT_BYTES as usize];
+                            if deferred {
+                                images.recheck_image_root(manifest, buffer)
+                            } else {
+                                images.seal_image_root(manifest, buffer)
+                            }
+                            .map_err(storage)?
                         } else {
-                            images
-                                .prepare_transient_image_root(
-                                    base,
-                                    &update,
-                                    limits,
-                                    &mut vec![0; EXTENT_BYTES as usize],
+                            let buffer = &mut vec![0; EXTENT_BYTES as usize];
+                            if deferred {
+                                images.prepare_deferred_transient_image_root(
+                                    base, &update, limits, buffer,
                                 )
-                                .map_err(storage)?
-                                .image
+                            } else {
+                                images.prepare_transient_image_root(base, &update, limits, buffer)
+                            }
+                            .map_err(storage)?
+                            .image
                         };
                         CellImagePin::Extents(Arc::new(prepared))
                     }

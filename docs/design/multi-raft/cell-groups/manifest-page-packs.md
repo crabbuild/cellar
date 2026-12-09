@@ -23,8 +23,14 @@ includes the bounded writer/sealed-index overlap. This avoids retaining the
 maximum writer capacity for every one-page checkpoint container. Reads during
 the update use a separate injected file handle; the writer's cursor never moves.
 The final footer precedes a single file sync, final rename and directory sync.
-Only then may the root escape the update scope. Quota, I/O failure or unwind after
-any physical change quarantines the owner and releases no physical quota.
+Only then may the root escape the update scope. Live committed apply instead
+starts the pack's writeback, renames it, and registers the open descriptor and
+the directory barrier with the owner's owed set; its root escapes carrying that
+barrier, which the storage worker settles before persisting the root. A page
+lookup does not resync an owed pack, collection settles the owed set before it
+relocates or deletes any pack, and a failed settle quarantines the owner.
+Quota, I/O failure or unwind after any physical change quarantines the owner
+and releases no physical quota.
 
 The local marker-1 container begins with `CLRCMP01`. Each frame contains the
 unchanged logical page digest, a big-endian u32 byte length and the unchanged page

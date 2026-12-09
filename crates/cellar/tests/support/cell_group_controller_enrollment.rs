@@ -159,7 +159,7 @@ pub(crate) async fn owned_enrollment(phase: u8, mode: u8) -> Result<()> {
         assert!(!rejected.ambiguous);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         if phase == 1 {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered
                     .lock()
                     .unwrap()

@@ -2190,6 +2190,17 @@ impl Worker {
                 grant.check_lifecycle(self.lifecycle.guard.as_ref())?;
             }
         }
+        // Live apply defers the file and directory syncs of the packs and
+        // extents a root references. Complete them before this batch can make
+        // that root the recovery selection.
+        for write in writes {
+            if let Some(prepared) = write.prepared_group_manifest() {
+                prepared
+                    .barriers
+                    .settle()
+                    .map_err(|e| LogError::Invalid(e.to_string()))?;
+            }
+        }
         // Estimates do not replace a check of the actual serialized metadata.
         // Bound the complete encoded batch, including its nonempty root fence,
         // before arming publications or entering physical I/O. An oversized

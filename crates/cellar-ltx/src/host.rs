@@ -65,6 +65,16 @@ pub trait HostFileIo: Send {
         ))
     }
 
+    /// Submit this file's dirty data for writeback without waiting. This is a
+    /// scheduling hint that supplies no persistence proof: the caller still
+    /// syncs the file. Providers may return Unsupported.
+    fn start_writeback(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "writeback hint is unsupported",
+        ))
+    }
+
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
@@ -163,6 +173,12 @@ impl HostFile {
     /// providers retain normal I/O; a successful hint proves no data property.
     pub fn advise_streaming(&mut self) -> io::Result<()> {
         self.inner.advise_streaming()
+    }
+
+    /// Request early writeback ahead of a later sync. A successful hint proves
+    /// no data property; unsupported providers keep ordinary sync behavior.
+    pub fn start_writeback(&mut self) -> io::Result<()> {
+        self.inner.start_writeback()
     }
 
     pub fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -495,6 +511,32 @@ impl HostFileIo for DirectFile {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "native streaming cache advice is unsupported",
+            ))
+        }
+    }
+
+    fn start_writeback(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: this live file owns the descriptor for the synchronous
+            // call. A zero offset and length cover the whole file, and
+            // SYNC_FILE_RANGE_WRITE only submits writeback: it neither waits
+            // nor changes file data, and borrows no pointer.
+            let result = unsafe {
+                libc::sync_file_range(self.file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
+            };
+            if result == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native writeback hint is unsupported",
             ))
         }
     }

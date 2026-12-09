@@ -37,9 +37,20 @@ mutations on followers can join the exact applied-root sync. The log append is
 already durable; the live, engine-bound apply ticket supplies preparation only.
 Joined commit metadata and the selected root become visible after that fence.
 A deferred commit can also join an intervening ordinary persistence write;
-local checkpoint publication preserves its preceding durable cut. Serving still
-requires the selected, durably applied root. Term/vote changes, enrollment,
+local checkpoint publication preserves its preceding durable cut. An ordinary
+cell-group mutation may serve from its applied root before the engine persists
+that root: the log entry is already durable and committed, and replay from the
+durable root reproduces it. The durable root follows within a bounded number of
+entries, on an idle tick, before any barrier entry, or inside a later
+election-stable log write. Live apply and the leader's cell-group preview defer
+their extent and manifest-pack file and directory syncs. Every root that live
+apply returns carries the barriers that cover them. The runtime settles them
+on a per-group blocking task before the root's engine write joins a batch, and
+a failed settle fails the group, so no durable root names a file a crash can
+lose. Checkpoints, archive, control proposals, park and
+transfer still require the durable root. Term/vote changes, enrollment,
 configuration and topology work keep their separate persistence gates.
+See [lazy apply durability](../../../../docs/design/multi-raft/cell-groups/lazy-apply-durability.md).
 The exclusive ownership lease remains with queued engine work after cancellation,
 so a replacement owner cannot start while that write is still in flight.
 
@@ -1215,8 +1226,11 @@ Raft still publishes each exact next-index marker separately. Recovery,
 configuration changes and same-cell edits keep their ordinary path.
 
 The prepared successor retains an additional item/byte reservation in the
-existing apply bank, conservatively including another image workspace and both
-metadata closures. If that reservation cannot fit, preparation stays single.
+existing apply bank covering both metadata closures, its input and the shared
+page batch. It adds no second image workspace: the successor decodes only
+after the first update has released its own, within the same task and under
+the first entry's still-held reservation. If that reservation cannot fit,
+preparation stays single.
 Discardable cached successors are evicted before refusing ordinary apply
 admission, fenced on retirement and cleared after worker joins on close.
 The live owner may fill one fixed-size hint after emitting the first apply,

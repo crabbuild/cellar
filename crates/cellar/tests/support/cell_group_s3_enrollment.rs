@@ -112,7 +112,7 @@ pub(crate) async fn enrollment_output_during_apply(
             }
         }
         let unblock = Unblock(release);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             let _ = held.recv_timeout(Duration::from_secs(8));
         }));

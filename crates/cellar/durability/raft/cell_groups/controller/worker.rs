@@ -301,6 +301,7 @@ impl Worker {
             return Err(error);
         }
         if self.quarantined.insert(group) {
+            tracing::warn!(?group, %error, "quarantining cell group");
             // Stop application admission first. Runtime revocation then bypasses
             // any waiting apply, fences captured leader authority and refuses
             // new direct/transport work without dropping the RawNode claim.
@@ -558,10 +559,16 @@ impl Worker {
                                     }
                                 }
                             }
+                            // An archive job persists a lazily applied root before
+                            // covering it.
                             self.archives.applied(group, manifest.position().index);
                             self.effects.observe(group, manifest.position().index, manifest.root().next_due_unix_millis())?;
                             // Only this post-sync event advances the published count.
                             self.shared.applied.fetch_add(1, Ordering::Relaxed);
+                            self.progress.send_replace(());
+                        }
+                        CellGroupEffect::RootPersisted { manifest } => {
+                            self.archives.applied(group, manifest.position().index);
                             self.progress.send_replace(());
                         }
                         CellGroupEffect::CheckpointPublished { manifest } => {
