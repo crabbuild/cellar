@@ -35,7 +35,8 @@ LANGUAGE_ROOTS = {
                    "packages/cellar-sdk/rpc/client.d.ts"},
     "python": {"crates/cellar-python/python/cellar.py", "crates/cellar-python/python/cellar_rpc.pyi"},
 }
-SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}.union(*LANGUAGE_ROOTS.values())
+SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs",
+             "crates/cellar/application/consensus/mod.rs"}.union(*LANGUAGE_ROOTS.values())
 DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}

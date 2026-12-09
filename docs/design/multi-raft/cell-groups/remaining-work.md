@@ -156,19 +156,25 @@ No required cell names eight CG-17 cases: 1, 3, 8, 22, 23, 24, 28 and 29.
 refuses until each has cells. Only the verifier's own cases, 20 and 31, need
 none.
 
-The export audit passes in all three feature modes on macOS: 9,726 compiled
-symbols, 5,299 of them required. #333 classifies the 64 exports outside the
-four groups that await an
-[owner decision](sdk-export-classification.md#unclassified-exports-and-options)
+The export audit passes in all three feature modes on macOS. #333 classified
+the 64 exports outside the four groups that then awaited an owner decision,
 under the [same rules](sdk-export-classification.md#later-classifications).
-The 46 Cloudflare, Daytona, Modal and Runloop provider exports join
-`container`, the nine native SSE session exports join `websocket`, eight
-shared-facet database interfaces join `raft-sql-effects` and
-`RaftClass::facet_class` joins `auxiliary`. The catalog then lists 2,683
-classified symbols and 2,814 unclassified exports, with 6,560 required cells
-unchanged. Every unclassified export is in one of the four groups:
-`consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
-operator types 797, and Fleet durability, actor and host filesystem 164.
+The 46 Cloudflare, Daytona, Modal and Runloop provider exports joined
+`container`, the nine native SSE session exports joined `websocket`, eight
+shared-facet database interfaces joined `raft-sql-effects` and
+`RaftClass::facet_class` joined `auxiliary`. That left 2,814 unclassified
+exports in the four groups: `consensus::verification` 1,538,
+`fleet_operations` 315, Raft hosting and operator types 797, and Fleet
+durability, actor and host filesystem 164. The
+[owner decisions](sdk-export-classification.md#owner-decisions) moved them out
+of `cellar::sdk`: to `cellar::raft::verification`, `cellar::fleet::management`
+and `cellar::raft::hosting`, and the Fleet durability and actor interfaces to
+the modules that define them. The 168 exports that application contracts
+name stay and join the entries that name them, and `SignedPeerTransport` stays
+as node configuration in `public-ingress`. The
+audit then compiles 4,784 symbols, 2,683 of them required, and
+the catalog lists 2,881 classified symbols and no unclassified
+exports, with 6,560 required cells unchanged.
 
 The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
 supported. Their container cells need real provider accounts and stay open,
@@ -262,15 +268,16 @@ expiry-witness symbols that #318 had placed in the `kv-binding` entry.
 Every `kv-binding` execution stopped there, and the KV binding probe failed
 without a deployment. The symbols are harness instruments, not KV binding
 operations: the coverage app's ingress calls them to read each voter's KV
-expiry rows, and they live in the hidden `consensus::verification` module of
-unstable verification interfaces. A driver claim on its SDK, native and Axum
-paths would be false. The
+expiry rows, and they live in the hidden module of unstable verification
+interfaces, now `cellar::raft::verification`. A driver claim on its SDK, native
+and Axum paths would be false. The
 [catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody)
-moves `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
-`unclassified` with the other verification exports, which await an owner
-decision. The enum's three variants leave the catalog, because the audit
-requires an enum's variants only when one of them is classified. The probe
-now passes without a deployment; the Docker rerun is pending.
+moved `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
+`unclassified` with the other verification exports, and the
+[owner decisions](sdk-export-classification.md#owner-decisions) then moved
+them out of `cellar::sdk`. The enum's three variants left the catalog, because
+the audit requires an enum's variants only when one of them is classified. The
+probe now passes without a deployment; the Docker rerun is pending.
 
 The private S3 settlement output-loss fixture now arms the archive write
 fault at the committed command's typed output handoff. The old fixture
