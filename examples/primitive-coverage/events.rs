@@ -161,6 +161,20 @@ pub fn stream_bindings(occupancy: usize) -> Vec<events::BindingConfig> {
         .collect()
 }
 
+/// The EventStream cell that holds `E0`'s partition, as the stream group names it.
+#[cfg(feature = "qualification-sql-reply-loss")]
+pub fn stream_cell() -> Result<CellId> {
+    let resource = binding(0).resource;
+    let name =
+        serde_json::to_string(&(&resource.tenant, &resource.application, &resource.id, 0u32))?;
+    let id = cellar_native::cell_id::for_name("cells:v1:event-stream:__EventStream", &name);
+    Ok(CellId::new(format!(
+        "{}:{}",
+        cellar::deploy::EVENT_STREAM_CLASS,
+        cellar_native::cell_id::encode_hex(&id)
+    ))?)
+}
+
 /// The named probe that stateless handlers and command ingress both address.
 pub fn probe(name: &str) -> Result<CellHistory> {
     ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
@@ -540,16 +554,17 @@ pub async fn execute(context: &Context, request: Request) -> Result<Value> {
                     },
                 )
                 .await?;
-            let record = page
-                .records
-                .iter()
-                .find(|record| record.event.key == key)
+            let mut records = page.records.iter().filter(|record| record.event.key == key);
+            let record = records
+                .next()
                 .context("the stream has not delivered the event")?;
+            // A lost append reply must not leave a second record of the note.
+            let copies = 1 + records.count();
             let (first, repeat) = storage.tx(|tx| {
                 let inbox = tx.inbox(&inbox)?;
                 Ok((inbox.accept(record)?, inbox.accept(record)?))
             })?;
-            json!({"key": key, "id": record.event.id, "first": first, "repeat": repeat})
+            json!({"key": key, "id": record.event.id, "copies": copies, "first": first, "repeat": repeat})
         }
         "prune" => json!({
             "pruned": storage.tx(|tx| tx.inbox(&inbox)?.prune_before(i64::MAX, 16))?

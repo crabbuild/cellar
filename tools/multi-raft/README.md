@@ -337,6 +337,11 @@ label is `HEAD` and its embedded source manifest matches the checkout; and each
 executable's digest inside it. The runner copies the executables into the
 report and into the guest, checking each digest.
 
+Outbox and inbox cells cut one stream append reply on their voters, so build
+their image with `--build-arg QUALIFICATION_SQL_REPLY_LOSS=1` and run them
+without other entries. Every other native run needs the default `0` build;
+preflight checks the image's label.
+
 To run the native case 12 retry probe, use the same Docker image and replace
 the entry and scenario arguments with
 `--entry auxiliary --entry codecs --scenario retry --probe case12-retry`.
