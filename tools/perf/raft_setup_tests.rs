@@ -126,14 +126,26 @@ async fn leader(services: &[RaftCells], history: GroupHistory) -> Result<usize> 
     .await?
 }
 
+/// Returns the checkout's Cargo target directory for retained evidence:
+/// `CARGO_TARGET_DIR` where stock Cargo honours it, otherwise the workspace
+/// `target` directory, which a Cargo fork with a fixed build layout always uses.
+fn checkout_target_directory() -> Result<PathBuf> {
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        return Ok(PathBuf::from(target));
+    }
+    let package =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").context("Cargo package directory")?);
+    let workspace = package.ancestors().nth(2).context("workspace directory")?;
+    Ok(workspace.join("target"))
+}
+
 async fn run(
     total: usize,
     occupancy: usize,
     root_limit: Option<usize>,
     warm_cache: bool,
 ) -> Result<()> {
-    let target =
-        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").context("checkout target directory")?);
+    let target = checkout_target_directory()?;
     let retained = target.join("qualification-evidence/perf-runner-native");
     std::fs::create_dir_all(&retained)?;
     let root = tempfile::Builder::new()

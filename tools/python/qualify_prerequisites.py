@@ -99,6 +99,12 @@ opt-level = 3
     inventory["prerequisites"] = native_prerequisites.capture(inventory, args.native_host, [extra])
     environment = dict(os.environ, PYO3_PYTHON=inventory["executable"])
     target_dir = args.target_dir.resolve()
+    # Stock Cargo honours --target-dir; a Cargo fork with a fixed build layout
+    # ignores it, so copy the fixture from the directory Cargo reports.
+    binaries = Path(json.loads(subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", str(manifest)],
+        env=dict(environment, CARGO_TARGET_DIR=str(target_dir)), capture_output=True, text=True,
+        check=True).stdout)["target_directory"])
     library_dirs = sorted({str(Path(path).parent) for path, entry in inventory["files"].items()
                            if entry["kind"] == "file" and Path(path).name.startswith("libpython3.14")
                            and (".so" in Path(path).name or path.endswith(".dylib"))})
@@ -116,7 +122,7 @@ opt-level = 3
                             "--bin", "cellar-python-prerequisite-fixture", "--", *linker],
                            env=dict(environment, CELLAR_PYTHON_INVENTORY=str(file)), stdout=log, stderr=subprocess.STDOUT, check=True)
         executable = output / name
-        shutil.copy2(target_dir / "debug/cellar-python-prerequisite-fixture", executable)
+        shutil.copy2(binaries / "debug/cellar-python-prerequisite-fixture", executable)
         return executable
 
     def run(executable, refuse):

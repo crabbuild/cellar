@@ -356,6 +356,12 @@ async fn scenario(root: &Path) -> Result<()> {
         "fixture dependency resolution failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The fixture binary lands where Cargo reports, even when Cargo ignores
+    // CARGO_TARGET_DIR and keeps the project's own target directory.
+    let binaries = serde_json::from_slice::<Value>(&output.stdout)?["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .context("fixture target directory")?;
     let project_path = directory.join("project.json");
     let mut project = json!({"cargo_manifest":"Cargo.toml", "package":"native-dev-fixture", "binary":"native-dev-fixture", "profile":"dev",
         "primary":{"script_name":"native-dev-fixture", "application_version":"v1", "cells":["Counter"],
@@ -425,7 +431,7 @@ async fn scenario(root: &Path) -> Result<()> {
     assert_eq!(counter(&client, &origin, false).await?.0, 1);
 
     let snapshot = root.join("checked-application");
-    std::fs::copy(target.join("debug/native-dev-fixture"), &snapshot)?;
+    std::fs::copy(binaries.join("debug/native-dev-fixture"), &snapshot)?;
     check_packages(&snapshot, root, &project["primary"])?;
 
     std::fs::write(directory.join(".dev.vars"), "GREETING=\n")?;

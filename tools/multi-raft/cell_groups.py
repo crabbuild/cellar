@@ -1595,6 +1595,18 @@ def sha(path):
     return digest.hexdigest()
 
 
+def cargo_target_directory(env):
+    """Return the directory whose binaries `CARGO_BIN_EXE_*` names for this checkout.
+
+    Stock Cargo reports `CARGO_TARGET_DIR` when it is set; a Cargo fork with a
+    fixed build layout ignores that variable and reports the checkout's `target`.
+    """
+    metadata = subprocess.run(
+        ["cargo", "+1.98.1", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        cwd=ROOT, env=env, check=True, capture_output=True, text=True)
+    return Path(json.loads(metadata.stdout)["target_directory"])
+
+
 def sources(suite):
     if suite not in SUITES:
         raise ValueError("unknown qualification suite")
@@ -1679,8 +1691,9 @@ def main():
                         help="fixed required RustFS case set; archive preserves the existing gate")
     parser.add_argument("--backend", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--target-directory", type=Path, required=True,
-                        help="absolute checkout-private Cargo target on the workspace volume")
+    parser.add_argument("--target-directory", type=Path,
+                        help="absolute checkout-private target for stock Cargo; "
+                             "a Cargo fork with a fixed build layout ignores it")
     parser.add_argument("--keep-going", action="store_true",
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
@@ -1689,7 +1702,7 @@ def main():
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
-    if not args.target_directory.is_absolute():
+    if args.target_directory and not args.target_directory.is_absolute():
         parser.error("--target-directory must be absolute and unique to this checkout")
     subprocess.run(["git", "diff", "--exit-code", "HEAD", "--", ".",
                     ":(exclude)docs/**", ":(exclude)plans/**"], cwd=ROOT, check=True,
@@ -1747,20 +1760,25 @@ def main():
             CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=remote["endpoint"],
             CELLAR_CELL_GROUPS_RUSTFS_BUCKET=bucket,
             CELLAR_CELL_GROUPS_RUSTFS_PREFIX=prefix,
-            CARGO_TARGET_DIR=str(args.target_directory),
             CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
             CARGO_PROFILE_TEST_OPT_LEVEL="1",
             CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
             CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true",
             CARGO_BUILD_JOBS="1", CARGO_TERM_COLOR="never",
         )
+        if args.target_directory:
+            env["CARGO_TARGET_DIR"] = str(args.target_directory)
         record["cargo_environment"] = {
             key: env[key] for key in (
                 "CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
                 "CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
                 "CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "CARGO_BUILD_JOBS", "CARGO_TERM_COLOR",
-            )
+            ) if key in env
         }
+        # Integration tests run binaries from the target directory that Cargo
+        # reports, which need not contain the test executable itself.
+        binaries = cargo_target_directory(env) / "debug"
+        record["target_directory"] = str(binaries.parent)
         if docker_suite:
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
@@ -1840,7 +1858,7 @@ def main():
                 "managed-ingress", "managed-lifecycle", "ordinary-sql-bindings",
                 "ordinary-kv-bindings", "queue-primitives", *ROUTING_SUITES
             ) and result.returncode == 0:
-                current_cli = executable.parent.parent / "cellar" if match else None
+                current_cli = binaries / "cellar" if match else None
                 if current_cli is None or not current_cli.is_file():
                     raise RuntimeError("missing managed operator CLI provenance")
                 cli_hash = sha(current_cli)
@@ -1858,7 +1876,7 @@ def main():
                 if args.suite == "ordinary-kv-bindings":
                     env["CELLAR_CELL_GROUPS_KV_CLI"] = str(operator_cli)
             if args.suite in ("managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry"):
-                current_operator = executable.parent.parent / "cellar-perf-cell-group" if match else None
+                current_operator = binaries / "cellar-perf-cell-group" if match else None
                 if current_operator is None or not current_operator.is_file():
                     raise RuntimeError("missing cold managed recovery operator provenance")
                 operator_hash = sha(current_operator)
