@@ -5,9 +5,9 @@
 use crate::configuration::{
     worker_options, Config, Namespace, Target, FORWARDED_CAPACITY_CLASS, PROBE, SCRIPT,
 };
+use crate::events;
 use crate::kv;
 use crate::queue;
-use crate::events;
 use crate::sql::{self, Request};
 use crate::{binding_capacity, case12, container_outbound, container_port};
 use anyhow::{Context as _, Result};
@@ -121,12 +121,11 @@ pub fn deployment(
     }
     if let Some(occupancy) = config.occupancy.filter(|_| target == Target::Events) {
         let primary = &mut graph.primary;
+        // The stream and catalog classes are reserved and fleet-wide; the
+        // script exports only the probe, as event applications do.
+        primary.options.do_classes = vec![PROBE.into()];
         primary.event_streams = events::definitions(occupancy);
         primary.options.stream_bindings = events::stream_bindings(occupancy);
-        primary
-            .options
-            .bindings
-            .push((events::BINDING.into(), PROBE.into()));
     }
     if target == Target::Queue {
         graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]

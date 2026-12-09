@@ -8,15 +8,13 @@
 //! also owns a Raft effect lane whose receiver inbox is its own: the effect
 //! payload, its business marker and the outbox row commit in one command.
 //! The `sdk` path sends canonical commands; the native and Axum handlers reach
-//! the same probes through a namespace binding, and send the effect command
-//! through this voter's `RaftCells` handle with the caller's identity.
+//! the same named probes through the exported class, and send the effect
+//! command through this voter's `RaftCells` handle with the caller's identity.
 use crate::application::digest;
 use crate::configuration::{Config, Namespace, PROBE, SCRIPT};
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::sdk::{
-    consensus::*, event_stream as events, Context, OutboxOptions, OutboxRevision,
-};
+use cellar::sdk::{consensus::*, event_stream as events, Context, OutboxOptions, OutboxRevision};
 use cellar_native::cell_id::Namespace as CellNamespace;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -25,8 +23,6 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-/// The namespace binding through which stateless handlers reach the probes.
-pub const BINDING: &str = "PROBES";
 /// The probe's storage operations, each a JSON cell RPC.
 pub const OPERATIONS: &[&str] = &[
     "events-emit",
@@ -112,7 +108,7 @@ pub fn stream_bindings(occupancy: usize) -> Vec<events::BindingConfig> {
         .collect()
 }
 
-/// The named probe that both the namespace binding and command ingress address.
+/// The named probe that stateless handlers and command ingress both address.
 pub fn probe(name: &str) -> Result<CellHistory> {
     ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
     let scope = CellNamespace::new(PROBE, format!("cells:v1:{}:{SCRIPT}:{PROBE}", SCRIPT.len()));
@@ -180,9 +176,14 @@ impl Effects {
             Duration::from_secs(5),
             60_000,
         )?;
-        *self.sink.write().map_err(|_| anyhow::anyhow!("effect sink poisoned"))? = Some(sink);
-        *self.cells.write().map_err(|_| anyhow::anyhow!("effect cells poisoned"))? =
-            Some(cells.clone());
+        *self
+            .sink
+            .write()
+            .map_err(|_| anyhow::anyhow!("effect sink poisoned"))? = Some(sink);
+        *self
+            .cells
+            .write()
+            .map_err(|_| anyhow::anyhow!("effect cells poisoned"))? = Some(cells.clone());
         Ok(())
     }
 
@@ -328,7 +329,10 @@ fn emit(context: &CommandContext<'_>, input: &[u8]) -> Result<Vec<u8>> {
     let payload = label(input)?;
     let storage = context.storage()?;
     let mut sent = storage.get_json(SENT)?.unwrap_or_else(|| json!({}));
-    ensure!(sent.get(payload).is_none(), "payload {payload} was already emitted");
+    ensure!(
+        sent.get(payload).is_none(),
+        "payload {payload} was already emitted"
+    );
     let sequence = context.emit(LANE, input)?;
     sent[payload] = json!(sequence);
     storage.put_json(SENT, &sent)?;
@@ -338,13 +342,19 @@ fn emit(context: &CommandContext<'_>, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The inbox commits the receipt with this business change. The count proves
-/// a delivery replay never applied twice.
+/// a delivery replay never applied twice; the first order proves lane order.
 fn receive(context: &CommandContext<'_>, input: &[u8]) -> Result<Vec<u8>> {
     let payload = label(input)?;
     let storage = context.storage()?;
     let mut received = storage.get_json(RECEIVED)?.unwrap_or_else(|| json!({}));
+    let next = received.as_object().map_or(0, |payloads| payloads.len()) as u64 + 1;
     let applied = received[payload]["applied"].as_u64().unwrap_or(0) + 1;
-    received[payload] = json!({"command": command_text(context.command()), "applied": applied});
+    let order = received[payload]["order"].as_u64().unwrap_or(next);
+    received[payload] = json!({
+        "command": command_text(context.command()),
+        "applied": applied,
+        "order": order,
+    });
     storage.put_json(RECEIVED, &received)?;
     Ok(input.to_vec())
 }
@@ -472,7 +482,7 @@ pub async fn respond(
     } else {
         async {
             let reply = context
-                .namespace(BINDING)?
+                .exported_namespace(PROBE)?
                 .get_by_name("p0")
                 .rpc(
                     context,

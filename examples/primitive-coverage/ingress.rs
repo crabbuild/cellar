@@ -384,7 +384,11 @@ async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap
     if let Err(reply) = ingress.authorized(&headers) {
         return reply;
     }
-    match ingress.effects.as_ref().map(|effects| effects.observation()) {
+    match ingress
+        .effects
+        .as_ref()
+        .map(|effects| effects.observation())
+    {
         Some(Ok(observed)) => (StatusCode::OK, Json(observed)),
         Some(Err(error)) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
         None => failure(StatusCode::NOT_FOUND, "events target required", false),
@@ -410,7 +414,7 @@ async fn probe_query(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(operation)?;
         let id = header(&headers, "x-query-id").context("x-query-id")?;
         let invocation = ProposalId::new(crate::configuration::id(id)?)?;

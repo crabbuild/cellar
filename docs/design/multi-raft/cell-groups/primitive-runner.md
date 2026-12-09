@@ -451,10 +451,10 @@ when run; the [case driver map](#case-driver-map) lists them.
 ## Case driver map
 
 This map records each formal case's entry point, planned cells, delivered
-drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver. The
-counts come from `primitive_runner.py plan` over the partial
-inventory. A cell is driver-backed when the runner can deploy a driver for
-its execution. It still needs a passing source-pinned Docker and RustFS run.
+drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver
+and case 5's outbox and inbox driver. The counts come from
+`primitive_runner.py plan` over the partial inventory. A cell is
+driver-backed when the runner can deploy a driver for its execution. It still needs a passing source-pinned Docker and RustFS run.
 
 Every case is a named test in `native_cell_groups_primitives`. A case with
 no delivered driver is ignored with its blocker and fails when run. `plan.py`
@@ -471,7 +471,7 @@ them, and refuses entries without a driver. The gaps come from the
 | 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
 | 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
 | 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry), whose 32 cells passed on Docker at `28875f213` ([evidence](progress.md#guest-queue-retry-cells-of-case-4)). | Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
-| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 0 | None. Ignored. | EventStream and outbox/inbox drivers. Cold EventStream activation misses its 3-second deadline. |
+| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 48 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. | EventStream driver. The inbox receipt's lost destination reply, stale subscription generations, slow consumers, retained-reader GC, checkpoint pruning, resource deletion and recreation, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
 | 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
 | 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
 | 8 `blob_filesystem_recovery_closure` | 0 | 0 | None. Ignored. | No required cells. Payload closure driver. |

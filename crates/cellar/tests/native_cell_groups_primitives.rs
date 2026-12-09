@@ -36,6 +36,8 @@ mod primitive_case12;
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_events.rs"]
+mod primitive_events;
 #[path = "support/cell_group_primitive_guest_named.rs"]
 mod primitive_guest_named;
 #[path = "support/cell_group_primitive_guest_queue.rs"]
@@ -58,6 +60,8 @@ mod primitive_lab;
 mod primitive_leader;
 #[path = "support/cell_group_primitive_operator.rs"]
 mod primitive_operator;
+#[path = "support/cell_group_primitive_outbox.rs"]
+mod primitive_outbox;
 #[path = "support/cell_group_primitive_queue.rs"]
 mod primitive_queue;
 #[path = "support/cell_group_primitive_relay.rs"]
@@ -494,6 +498,18 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     .await
 }
 
+/// CG-17 case 5's outbox and inbox retry through all three public paths. Its
+/// EventStream cells have no driver yet, so a plan naming them is refused.
+/// Without a plan it checks the driver's inventory coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_event_stream_outbox_inbox_replay",
+        vec![Box::new(primitive_outbox::Outbox::default())],
+    )
+    .await
+}
+
 /// CG-17 case 30 exercises public KV and Queue timers in the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> {
@@ -557,8 +573,6 @@ blocked_cases! {
         "blocked: no required cells or deployment-bounds driver",
     primitives_async_callbacks_commit_and_retry =>
         "blocked: no required cells or async callback driver",
-    primitives_event_stream_outbox_inbox_replay =>
-        "blocked: no EventStream or outbox driver; cold activation misses its deadline",
     primitives_workflow_steps_waits_retries_and_cancel =>
         "blocked: no Workflow driver",
     primitives_alarms_cron_occurrence_identity =>
