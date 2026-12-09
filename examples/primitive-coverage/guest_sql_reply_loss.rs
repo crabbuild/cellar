@@ -402,7 +402,7 @@ impl Fault {
             source: source_node,
             target: target_replica,
             history: target_history,
-            input_digest: command_request_digest(&input),
+            input_digest: Some(command_request_digest(&input)),
             durability: config.durability()?,
         };
         let armed = Armed {
