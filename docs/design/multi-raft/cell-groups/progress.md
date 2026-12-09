@@ -28253,7 +28253,7 @@ With test data on the RAM disk, the load still slowed one activation to
 913 ms, probably through the test binary and logs on the volume. No RAM-disk
 run exceeded 1 s.
 
-### Open: a missed first activation ends the node's Raft host
+### A missed first activation ends the node's Raft host
 
 Embedded nodes defer event activation to `Node::activate_event_resources`. If
 that first activation misses its deadline or is cancelled, the readiness
@@ -28267,9 +28267,9 @@ Three other paths keep the node running:
 - a failed reload;
 - `RaftCells::activate_event_generation`.
 
-Whether a missed first activation should end the node, or leave it running
-with public ingress closed so the host can retry, is an open contract
-decision. This record changes no code.
+Decision on 2026-12-09: keep this behaviour and document it.
+[EventStream durability](event-stream-durability.md#remaining-public-adapters)
+now states it. This record changes no code.
 
 ### Managed startup failure under load
 
