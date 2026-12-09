@@ -28042,3 +28042,34 @@ The run's other failures do not trace to #342:
 - The fixture fix in #352 is a draft. Two other tests that use the fixture
   still fail on the USB-disk host, and their classification is open.
 - The run's 3.14t shards were still running when this record was written.
+
+## CG-17 held-callback discovery skip — 2026-12-09
+
+#351 merged as `152b12bcf` with its local proof unchecked, and no CI job ran
+on it: its head's checks stayed queued and the merge commit's runs were
+cancelled. Both proofs had passed at its head `c52a1648b` ten minutes before
+the merge. That head's tree equals `152b12bcf`'s. Since then, main has changed
+only tests and docs (#352, #353, #356), so the results hold at main
+`dfd5f1528`. The one fixture change, `node_lease_ttl_ms`, defaults to the
+same 1,000 ms node lease.
+
+- `cargo nextest run -p cellar-main --lib --locked -E 'test(/effects::turn::tests::/)'`
+  passed all 17 tests, including the new
+  `owned_invocation_deadline_keeps_discovery_only_once_due` and the changed
+  `independent_work_keeps_discovery_behind_an_owned_callback`. Nothing
+  compiled during the run.
+- `owned_queue_callbacks_do_not_repeat_discovery_sql` passed both image modes
+  in 20.6 s, on the first attempt. Before #351 it failed on main `522885feb`
+  in both modes, at load 10.8–15.7.
+
+Both ran in one lab slot at 05:02 UTC, with `TMPDIR` on a 4 GiB RAM disk
+(`F_FULLFSYNC` median 0.33 ms) at load 3.0. A check every second saw no build
+during the oracle. The test binary was built at `c52a1648b` with the
+huacnlee/cargo fork.
+
+### Not run or not closed
+
+- A control run of the oracle before #351 on the same RAM disk. The failures
+  before the fix were on a loaded host, so this record does not show the
+  oracle failing on this host without the fix.
+- CI for #351.
