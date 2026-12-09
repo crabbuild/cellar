@@ -9,7 +9,17 @@
 // Diagnose used to split by verdict rather than by kind, so a redirect kept
 // the passes and lost the failures. Every check now goes through `Output`.
 
-//! Production bucket deployment adapters reused by the clean-sheet host.
+//! Fleet hosting and the production bucket deployment adapters.
+//!
+//! Library hosts that assemble the Fleet backend use [`hosting`] alongside
+//! [`crate::sdk`]. The rest of this module holds the production bucket
+//! deployment adapters reused by the clean-sheet host.
+
+// The allowance above covers the deployment adapters only; child modules keep
+// the crate's disallowed-method check.
+#[warn(clippy::disallowed_methods)]
+#[path = "../fleet/hosting.rs"]
+pub mod hosting;
 
 use crate::bucket::{Bucket, StorageProbeVerdict};
 use crate::deploy;

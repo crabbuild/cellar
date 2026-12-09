@@ -205,7 +205,7 @@ pub(super) fn run_observed(
             bucket,
             replica_storage,
             replication: ReplicationOptions::default(),
-            log_transport: Arc::new(cellar::embedding::SignedPeerTransport::from_clients(
+            log_transport: Arc::new(cellar::fleet::hosting::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
             log: LogOptions::default(),

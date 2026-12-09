@@ -30,7 +30,7 @@
 //! [`NodeOutcome::Fenced`] retains the core's [`FenceReason`]: an expired,
 //! missing or unrecognized lease. Losing the reporting channel returns
 //! [`NodeOutcome::CoreFailed`] without inventing an authority loss. Lower-level
-//! [`Actor`](crate::embedding::Actor) constructors report actual fences through
+//! [`Actor`](crate::fleet::hosting::Actor) constructors report actual fences through
 //! [`FenceReport`].
 //!
 //! ```no_run
@@ -50,7 +50,7 @@
 //! [`Node::adopt`] installs compiled generations explicitly; a failed factory
 //! leaves the current generation serving. [`Host`] is the process-owning CLI
 //! runner. Lower-level hosts can configure an [`ExecutionDomain`] before building
-//! generations and constructing [`Actor`](crate::embedding::Actor) on their own
+//! generations and constructing [`Actor`](crate::fleet::hosting::Actor) on their own
 //! core executor.
 //! [`ActorPolicy::max_cached_routes`] bounds idle, unowned routing history;
 //! zero disables caching. Ownership and unfinished work retain their records
@@ -126,7 +126,7 @@
 //! ```
 //!
 //! Library hosts that assemble the Fleet backend start replication, node logs
-//! and the embedded [`Actor`](crate::embedding::Actor) from [`crate::embedding`].
+//! and the embedded [`Actor`](crate::fleet::hosting::Actor) from [`crate::fleet::hosting`].
 //! The replica storage, log and host filesystem options they take are exported
 //! here, because node configuration names them.
 //!

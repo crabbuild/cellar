@@ -26,7 +26,6 @@ pub use tokio_select::__asyncrt_select_support;
 pub mod actor;
 #[path = "application/mod.rs"]
 pub mod application;
-pub mod embedding;
 pub mod sdk;
 #[cfg(all(test, cellar_internal_tests))]
 mod conformance_core_loop_tests {

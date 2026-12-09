@@ -3,7 +3,7 @@
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::embedding::SignedPeerTransport;
+use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::raft::hosting::{
     CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
     NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,

@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)] // Finite external campaign joins its own host.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::embedding::SignedPeerTransport;
+use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::{
     bucket::{Bucket, MultipartMaintenancePolicy},
     sdk::*,

@@ -9,8 +9,8 @@ mod owner_fault;
 mod replica_fault;
 
 use anyhow::{ensure, Result};
-use cellar::embedding::SignedPeerTransport;
 use cellar::engine_api::{Compat, WorkerConfigOptions};
+use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::fleet::LoadedDeployment;
 use cellar::sdk::*;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};

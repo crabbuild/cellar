@@ -3,7 +3,7 @@
 //! Authenticated child routing and exact Engine deletion through a running host.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Result};
-use cellar::embedding::SignedPeerTransport;
+use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::{containers::*, *};
 use cellar_container::{ChildExecutor, Native};
 use serde_json::{json, Value};

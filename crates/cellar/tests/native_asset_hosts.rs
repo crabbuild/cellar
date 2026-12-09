@@ -8,7 +8,7 @@
 mod fixture;
 
 use anyhow::{ensure, Result};
-use cellar::embedding::DirectFileSystem;
+use cellar::fleet::hosting::DirectFileSystem;
 use cellar::sdk::{
     AssetCache, AssetCacheOptions, ExecutionDomain, FileSystem, HostDirEntry, HostFile, HostFileIo,
     HostMetadata, HostServices,

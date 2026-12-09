@@ -225,7 +225,7 @@ added ledger rows.
 ### Fleet durability, actor and host filesystem
 
 - **A. Move them to an embedding path outside the SDK.** For example,
-  `cellar::embedding`. They stay public for library hosts that assemble the
+  `cellar::fleet::hosting`. They stay public for library hosts that assemble the
   Fleet backend.
 - **B. Add them to `public-ingress`.** It adds 54,448 rows. That entry's proof
   would then have to describe node-log and LTX durability, but its RF3 cells

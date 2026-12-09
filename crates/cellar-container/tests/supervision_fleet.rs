@@ -3,7 +3,7 @@
 //! Real fleet wake discovery and replication, with local cloud protocol peers.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::embedding::SignedPeerTransport;
+use cellar::fleet::hosting::SignedPeerTransport;
 use cellar::sdk::{containers::*, *};
 use cellar_container::{Adapter, Limits, Operation, Provider};
 use serde_json::{json, Value};

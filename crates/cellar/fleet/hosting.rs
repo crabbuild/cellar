@@ -11,7 +11,7 @@
 //! Start it inside the domain that will own its tasks and cell databases.
 //!
 //! ```no_run
-//! use cellar::embedding::Replication;
+//! use cellar::fleet::hosting::Replication;
 //! use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions,
 //!     ReplicationOptions};
 //! use object_store::ObjectStore;

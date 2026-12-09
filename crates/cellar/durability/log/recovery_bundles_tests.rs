@@ -2,7 +2,7 @@
 
 use super::super::{log_to_wire, read_record, DurabilityOwner, LogState, OwnLog, RecoverMode};
 use super::*;
-use crate::embedding::Replication;
+use crate::fleet::hosting::Replication;
 use crate::{
     bucket::Bucket,
     ownership_store::BucketOwnership,
