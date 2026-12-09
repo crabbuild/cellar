@@ -4,6 +4,7 @@
 
 use super::shared_cluster::{history_at, Cluster, TIMEOUT};
 use anyhow::{bail, ensure, Context as _, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar_javascript::JavaScriptApplication;
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ pub(super) async fn exercise(app: &JavaScriptApplication, cluster: &Cluster) -> 
 async fn parked_writer(app: &JavaScriptApplication, cluster: &Cluster) -> Result<()> {
     let client = Client::builder().no_proxy().timeout(TIMEOUT).build()?;
     let leader = cluster.leader().await?;
-    let term = cluster.cells[leader]
+    let term = RaftCellsOperator::new(&cluster.cells[leader])
         .group(history_at(0)?)?
         .status()
         .await?
@@ -53,7 +54,7 @@ async fn parked_writer(app: &JavaScriptApplication, cluster: &Cluster) -> Result
 
     let (successor, original) = tokio::join!(cluster.move_leader(), &mut held);
     let successor = successor?;
-    let status = cluster.cells[successor]
+    let status = RaftCellsOperator::new(&cluster.cells[successor])
         .group(history_at(0)?)?
         .status()
         .await?;
