@@ -1160,7 +1160,7 @@ pub(super) use sql::committed_apply_reuses_verified_preview;
 pub(super) use sql::pipeline_unrelated_mutation;
 pub(super) use sql::{owned_image_recheck_guards, verified_preparation_handoff, PreparationCase};
 
-pub(super) use sql::{apply_cancellation, apply_failure};
+pub(super) use sql::{apply_cancellation, apply_failure, deferred_apply_failure};
 
 pub(super) use sql::recover_apply;
 

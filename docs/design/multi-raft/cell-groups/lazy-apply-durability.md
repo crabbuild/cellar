@@ -123,32 +123,56 @@ classification reuses the mutation-only rule of the existing commit deferral.
 
 ### Unsynced physical apply
 
-- **Images.** Extent publication defers every file sync, including the root
-  file and directory barrier, to a group-level flush; the deferred-sync
-  machinery from the previous commit is extended from one publication to the
-  flush window. Materialized images skip their file and directory syncs and
-  join the same flush set. The leader's preview image is published the same
-  way.
-- **Manifest pages.** A pack is written and renamed without its file and
-  directory syncs, and joins the flush set.
+Live committed apply runs its image and page work in a deferred scope
+(`Storage::live`). Each store keeps an owed set: the descriptors whose file
+syncs have not run, and whether a directory barrier is owed. A deferred
+publication registers its files under a new generation of the owed set
+instead of syncing them; a barrier is a store and a generation, and settling
+it syncs every file registered at or before that generation, then the
+directory once.
+
+- **Images.** A deferred extent publication starts writeback on each new
+  extent and on its root file, and registers them with the node extent
+  store. A deferred recheck of an existing image accepts an extent or root
+  that is still written but owed. The leader's cell-group preview
+  (`preview_cell`) publishes the same way, because only committed apply,
+  which rechecks that image, can make it durable. Initial enrollment and
+  single-cell previews, archive replay, recovery, checkpoint receipt and
+  every other writer stay synchronous. Materialized images also stay
+  synchronous.
+- **Manifest pages.** A pack is written and renamed after starting its
+  writeback, and joins the page store's owed set, which also owes the batch's
+  directory barrier. A page lookup does not resync an owed pack.
 - **Readers.** Unsynced files are readable through the page cache, so the
-  applied view and receipts work before a flush.
+  applied view and receipts work before a flush. A cached read of an owed
+  extent rechecks every block against the proof this process verified and
+  leaves the extent owed, rather than syncing it on the read path.
+
+Every root that live apply returns carries `RootBarriers`: the page store's
+barrier and, in extent mode, the extent store's, taken after its last
+registration. A seal that promises local durability (`seal_image_root`,
+`seal_root`) and both collectors settle the owed set first, so neither a
+durable closure nor a deleted and recreated filename can bypass an owed
+sync.
 
 A failed deferred sync quarantines the store as today: the data may already
 be lost, so no reopened descriptor may re-establish the proof.
 
 ### Lazy flush
 
-A flush syncs the group's flush set, runs the directory barriers once, then
-persists the durable root at the newest applied root whose files it covered.
-It runs on the blocking execution domain and is bounded per group to one in
+The runtime settles a root's barriers before its write joins a storage batch,
+so the engine never selects a root whose files may still be lost. Because a
+barrier covers every earlier registration in its store, one settle covers the
+newest applied root and every root before it, including the files other
+groups wrote into the shared extent store. Each group settles on its own
+blocking task, because the runtime keeps one storage batch in flight for all
+of its groups: a settle inside the batch would delay every other group's log
+sync. A failed settle fails the group without arming any publication. The
+storage worker settles again before it prepares the batch fence; that check
+finds the barriers settled and only refuses a write that bypassed the
+runtime. A flush is bounded per group to one in
 flight, which keeps the existing root-retention slots (current, pending,
 checkpoint) sufficient.
-
-The extent store is shared by the node and deduplicates by content, so a
-group's new root may reference an extent another group wrote and has not yet
-synced. A flush therefore syncs every object its root references that is not
-yet durable, not only the files its own group wrote.
 
 A flush starts when the first of these holds:
 
@@ -194,7 +218,8 @@ When a flush has completed and the group has a Ready to persist, the durable
 root rides that Ready's `GroupWrite`: one `LogBatch` already holds entries,
 hard state and the group record atomically under one sync. Folding is allowed
 only for an election-stable Ready (no term or vote change, no snapshot, no
-configuration fence), and the folded entries must not rewrite any index at or
+configuration fence) whose root barriers have already settled, so a settle
+never delays a log sync; the folded entries must not rewrite any index at or
 below the root. Otherwise the root takes its own write in the next node batch.
 
 The owner accepts peer messages and proposals while only a root write is in

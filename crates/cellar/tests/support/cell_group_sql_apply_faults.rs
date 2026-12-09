@@ -72,10 +72,10 @@ pub(crate) async fn cancellation(rooted: bool) -> Result<()> {
         let (pool, applier) = fixture.appliers.remove(&(0, history)).context("applier")?;
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::sync_channel(1);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             wait.recv_timeout(Duration::from_secs(10))
-                .expect("release physical apply barrier");
+                .expect("release physical apply write");
         }));
         let caller = pool.clone();
         let worker = applier.clone();
@@ -99,7 +99,7 @@ pub(crate) async fn cancellation(rooted: bool) -> Result<()> {
             Some(&before)
         );
         // Cancel a close waiter too. Cleanup still owns the entered worker and
-        // the exclusive SQL-pool lease until the physical barrier is released.
+        // the exclusive SQL-pool lease until the physical write is released.
         assert!(
             tokio::time::timeout(Duration::from_millis(30), pool.close())
                 .await
@@ -156,13 +156,13 @@ pub(crate) async fn failure(rooted: bool) -> Result<()> {
         let (pool, applier) = &fixture.appliers[&(0, history)];
         faults
             .mode
-            .store(physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+            .store(physical::FAIL_FILE_CREATE, Ordering::Release);
         let phase_before = fixture.cluster.voters[0].log.performance_snapshot();
         assert!(pool.prepare_apply(applier, work).await.is_err());
         let phase_after = fixture.cluster.voters[0].log.performance_snapshot();
         assert!(phase_before.available && phase_after.available);
         assert!(!phase_before.saturated && !phase_after.saturated);
-        // The real injected directory barrier decides which phase fails.
+        // The real injected file creation decides which phase fails.
         // Later phases must not start after image preparation has failed.
         for name in [
             "sql_image_prepare",
@@ -222,6 +222,67 @@ pub(crate) async fn failure(rooted: bool) -> Result<()> {
         assert_eq!(status.applied, before.position());
         assert!(status.committed > before.position().index);
         fixture.close().await?;
+    }
+    Ok(())
+}
+
+/// Live apply defers its extent and manifest barriers to the root write that
+/// selects them. A failed deferred barrier refuses that write and fails the
+/// group; the selected root stays, and the failed store refuses a retry.
+/// Materialized images keep their barriers inside apply (see `failure`).
+pub(crate) async fn deferred_failure(rooted: bool) -> Result<()> {
+    for manifest in [false, true] {
+        if !rooted && !manifest {
+            continue;
+        }
+        let (mut fixture, faults, work, _) = Box::pin(pending(rooted, manifest)).await?;
+        let history = fixture.cluster.birth.route().history;
+        let before = work.base.marker().clone();
+        let (pool, applier) = fixture.appliers[&(0, history)].clone();
+        let retry = work.clone();
+        faults
+            .mode
+            .store(physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+        pool.prepare_apply(&applier, work)
+            .await?
+            .complete(&fixture.runtimes[0])
+            .await?;
+        assert_eq!(
+            faults.mode.load(Ordering::Acquire),
+            physical::FAIL_DIRECTORY_SYNC,
+            "live apply ran a deferred barrier"
+        );
+        let group = fixture.cluster.voters[0].log.cell_group(&history)?;
+        assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
+        // An enrollment keeps its synchronous root write. The failed group
+        // answers later requests, and reports its effects, with that failure.
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Err(error) = fixture.runtimes[0].status(history).await {
+                    break Ok::<_, anyhow::Error>(error.to_string());
+                }
+                anyhow::ensure!(
+                    group.group_manifest()?.as_ref() == Some(&before),
+                    "a failed deferred barrier published a root"
+                );
+                if let Err(error) = fixture.pump(&[], &mut BTreeMap::new()).await {
+                    break Ok(error.to_string());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        assert!(refused.contains("deferred apply sync"), "{refused}");
+        assert_eq!(
+            faults.mode.load(Ordering::Acquire),
+            0,
+            "the root write must reach the owed barrier"
+        );
+        assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
+        assert!(pool.prepare_apply(&applier, retry).await.is_err());
+        assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
+        drop((pool, applier));
+        let _ = fixture.close().await;
     }
     Ok(())
 }

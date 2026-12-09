@@ -1742,6 +1742,16 @@ async fn rooted_shared_apply_sync_failure_preserves_selected_root() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn deferred_apply_barrier_failure_refuses_root_write() -> Result<()> {
+    runtime_fixture::deferred_apply_failure(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_deferred_apply_barrier_failure_refuses_root_write() -> Result<()> {
+    runtime_fixture::deferred_apply_failure(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn shared_apply_recovers_selected_images_before_replay() -> Result<()> {
     runtime_fixture::recover_apply(false).await
 }

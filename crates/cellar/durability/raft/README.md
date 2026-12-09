@@ -42,7 +42,12 @@ cell-group mutation may serve from its applied root before the engine persists
 that root: the log entry is already durable and committed, and replay from the
 durable root reproduces it. The durable root follows within a bounded number of
 entries, on an idle tick, before any barrier entry, or inside a later
-election-stable log write. Checkpoints, archive, control proposals, park and
+election-stable log write. Live apply and the leader's cell-group preview defer
+their extent and manifest-pack file and directory syncs. Every root that live
+apply returns carries the barriers that cover them. The runtime settles them
+on a per-group blocking task before the root's engine write joins a batch, and
+a failed settle fails the group, so no durable root names a file a crash can
+lose. Checkpoints, archive, control proposals, park and
 transfer still require the durable root. Term/vote changes, enrollment,
 configuration and topology work keep their separate persistence gates.
 See [lazy apply durability](../../../../docs/design/multi-raft/cell-groups/lazy-apply-durability.md).

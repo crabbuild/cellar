@@ -618,7 +618,10 @@ pub(crate) use prepared_apply::{
 #[path = "cell_group_sql_apply_faults.rs"]
 mod apply_faults;
 pub(crate) use apply_faults::physical::{FaultFileSystem, Faults};
-pub(crate) use apply_faults::{cancellation as apply_cancellation, failure as apply_failure};
+pub(crate) use apply_faults::{
+    cancellation as apply_cancellation, deferred_failure as deferred_apply_failure,
+    failure as apply_failure,
+};
 
 #[path = "cell_group_sql_apply_recovery.rs"]
 mod apply_recovery;

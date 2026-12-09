@@ -95,3 +95,45 @@ fn a_torn_page_that_is_leased_or_covered_by_a_barrier_still_refuses() {
     });
     assert!(store.put_batch(&pages()).is_err());
 }
+
+fn persisted(store: &ManifestPageStore) -> Vec<bool> {
+    store
+        .packs
+        .values()
+        .map(|pack| pack.persisted.load(Ordering::Acquire))
+        .collect()
+}
+
+#[test]
+fn a_deferred_pack_stays_unpersisted_until_its_barrier_settles() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open(temp.path());
+    assert!(!store.defer_barriers(true));
+    store.put_batch(&pages()).unwrap();
+    assert!(store.defer_barriers(false));
+    let barrier = store.barrier().unwrap();
+    assert!(!barrier.settled());
+    assert_eq!(persisted(&store), [false]);
+    for (key, page) in pages() {
+        assert_eq!(store.read(key).unwrap(), page);
+    }
+
+    barrier.settle().unwrap();
+    assert!(barrier.settled());
+    assert_eq!(persisted(&store), [true]);
+    assert!(store.barrier().unwrap().settled());
+    drop(store);
+    let store = open(temp.path());
+    for (key, page) in pages() {
+        assert_eq!(store.read(key).unwrap(), page);
+    }
+}
+
+#[test]
+fn an_undeferred_batch_owes_no_barrier() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open(temp.path());
+    store.put_batch(&pages()).unwrap();
+    assert!(store.barrier().unwrap().settled());
+    assert_eq!(persisted(&store), [true]);
+}

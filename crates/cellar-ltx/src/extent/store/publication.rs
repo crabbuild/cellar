@@ -348,6 +348,7 @@ impl NodeExtentStore {
         &self,
         manifest: ExtentManifest,
     ) -> Result<SealedRoot, StoreError> {
+        self.settle_closure(&manifest)?;
         let state = self.inner.state()?;
         for index in 0..manifest.geometry().extent_count() {
             let id = manifest.extent(index).ok_or(StoreError::Layout)?;
@@ -373,21 +374,30 @@ impl NodeExtentStore {
     }
 
     fn stage_inner(&self, manifest: ExtentManifest) -> Result<RootView, StoreError> {
-        self.stage_with_sync(manifest, DirectorySync::Immediate, true)
+        Ok(self
+            .stage_with_sync(manifest, DirectorySync::Immediate, true)?
+            .0)
     }
 
     /// One bounded image operation already owns the inventory mutation lane.
-    /// No data or root seal escapes before its common directory barrier. The
-    /// intermediate file observations cannot satisfy seal_root or cached reads.
-    /// The root's own sync runs before the deferred extent syncs, so one
+    /// No data or root seal escapes before its common directory barrier, or,
+    /// when `sync` is `Deferred`, before every owed sync joined the owed set.
+    /// The intermediate file observations cannot satisfy seal_root or cached
+    /// reads. The root's own sync runs before the deferred extent syncs, so one
     /// journal commit can cover every file this publication created.
     pub(super) fn seal_prepared_image_root(
         &self,
         manifest: ExtentManifest,
         transient: bool,
         deferred: &mut DeferredSyncs,
+        sync: DirectorySync,
     ) -> Result<SealedRoot, StoreError> {
-        let view = self.stage_with_sync(manifest, DirectorySync::ImagePublication, !transient)?;
+        if sync == DirectorySync::Deferred {
+            return self.seal_deferred_image_root(manifest, transient, deferred);
+        }
+        self.settle_closure(&manifest)?;
+        let (view, _) =
+            self.stage_with_sync(manifest, DirectorySync::ImagePublication, !transient)?;
         deferred.sync(&view.data.objects)?;
         let needs_barrier = {
             let state = self.inner.state()?;
@@ -440,12 +450,61 @@ impl NodeExtentStore {
         Ok(SealedRoot(view))
     }
 
+    /// Every closure object is verified: durable, file-synced, or written and
+    /// owed by this publication or an earlier deferred one. Their remaining
+    /// syncs and the directory barrier join the owed set under one generation.
+    fn seal_deferred_image_root(
+        &self,
+        manifest: ExtentManifest,
+        transient: bool,
+        deferred: &mut DeferredSyncs,
+    ) -> Result<SealedRoot, StoreError> {
+        let (view, created) =
+            self.stage_with_sync(manifest, DirectorySync::Deferred, !transient)?;
+        let mut state = self.inner.state()?;
+        let mut owed = Vec::new();
+        for id in &view.data.objects {
+            let entry = state.objects.get(id).ok_or(StoreError::Missing)?;
+            if entry.bytes != u64::from(id.length()) {
+                return Err(StoreError::Unverified);
+            }
+            match entry.persistence {
+                ObjectPersistence::Durable => (),
+                ObjectPersistence::FileSynced => {
+                    if !state.owed.owes_object(id) {
+                        owed.push(owed::OwedFile::Object(*id, None));
+                    }
+                }
+                ObjectPersistence::Written if deferred.holds(id) || state.owed.owes_object(id) => {}
+                _ => return Err(StoreError::Unverified),
+            }
+        }
+        for (id, file) in deferred.take(&view.data.objects, &state) {
+            owed.push(owed::OwedFile::Object(id, Some(file)));
+        }
+        let root = state
+            .roots
+            .get(&view.reference.root)
+            .ok_or(StoreError::Missing)?;
+        if !root.persisted && !state.owed.owes_root(&view.reference.root) {
+            owed.push(owed::OwedFile::Root(view.reference.root, created));
+        }
+        let full = !owed.is_empty() && state.owed.register(owed);
+        drop(state);
+        if full {
+            self.settle_owed()?;
+        }
+        Ok(SealedRoot(view))
+    }
+
+    /// A root file this call created under `Deferred` returns its unsynced
+    /// descriptor, whose writeback has started.
     fn stage_with_sync(
         &self,
         manifest: ExtentManifest,
         sync: DirectorySync,
         retained: bool,
-    ) -> Result<RootView, StoreError> {
+    ) -> Result<(RootView, Option<HostFile>), StoreError> {
         let bytes = manifest.encode()?;
         let reference = ExtentRootReference::new(manifest.root(), bytes.len() as u32)?;
         let path = self.inner.directory.join(root_name(reference.root));
@@ -453,7 +512,12 @@ impl NodeExtentStore {
         if exists {
             let data = match sync {
                 DirectorySync::Immediate => self.read_root_synced(reference)?,
-                DirectorySync::ImagePublication => self.read_root_for_image(reference)?,
+                DirectorySync::Deferred if self.inner.state()?.owed.owes_root(&reference.root) => {
+                    self.read_root_file(reference)?
+                }
+                DirectorySync::ImagePublication | DirectorySync::Deferred => {
+                    self.read_root_for_image(reference)?
+                }
             };
             self.inner
                 .state()?
@@ -461,7 +525,7 @@ impl NodeExtentStore {
                 .get_mut(&reference.root)
                 .ok_or(StoreError::Missing)?
                 .data = Some(data.clone());
-            return self.view(reference, data);
+            return Ok((self.view(reference, data)?, None));
         }
         let slots = manifest.geometry().extent_count() as usize;
         {
@@ -508,7 +572,16 @@ impl NodeExtentStore {
             for (index, bytes) in bytes.chunks(65536).enumerate() {
                 file.write_all_at(index as u64 * 65536, bytes)?;
             }
-            file.sync_all()?;
+            if sync == DirectorySync::Deferred {
+                match file.start_writeback() {
+                    Err(error) if error.kind() != io::ErrorKind::Unsupported => {
+                        return Err(error.into())
+                    }
+                    _ => (),
+                }
+            } else {
+                file.sync_all()?;
+            }
             // Read the owned destination, not a pathname which might replace it.
             let mut observed = Vec::with_capacity(bytes.len());
             while observed.len() < bytes.len() {
@@ -528,7 +601,7 @@ impl NodeExtentStore {
             }
             Ok(())
         })();
-        drop(file);
+        let created = (sync == DirectorySync::Deferred && result.is_ok()).then_some(file);
         if let Err(error) = result {
             let error = self.cleanup_created(&path, error)?;
             let mut state = self.inner.state()?;
@@ -553,7 +626,7 @@ impl NodeExtentStore {
             entry.persisted = sync == DirectorySync::Immediate;
             entry.data = Some(data.clone());
         }
-        self.view(reference, data)
+        Ok((self.view(reference, data)?, created))
     }
 }
 
@@ -572,6 +645,26 @@ impl DeferredSyncs {
             inner: store.inner.clone(),
             files: Vec::new(),
         }
+    }
+
+    fn holds(&self, id: &ExtentId) -> bool {
+        self.files.iter().any(|(held, _)| held == id)
+    }
+
+    /// Release this closure's still-written extents with their descriptors,
+    /// for the owed set. The rest return to Unverified when this is dropped.
+    fn take(&mut self, objects: &BTreeSet<ExtentId>, state: &State) -> Vec<(ExtentId, HostFile)> {
+        let (taken, kept) = std::mem::take(&mut self.files)
+            .into_iter()
+            .partition(|(id, _)| {
+                objects.contains(id)
+                    && state
+                        .objects
+                        .get(id)
+                        .is_some_and(|entry| entry.persistence == ObjectPersistence::Written)
+            });
+        self.files = kept;
+        taken
     }
 
     /// Sync this closure's deferred extents. A failed sync leaves the bytes on

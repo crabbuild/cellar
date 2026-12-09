@@ -1,0 +1,121 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Deferred publications owe their file and directory syncs to the inventory's
+//! barrier; no durable seal may select their closure before it settles.
+use super::*;
+
+#[test]
+fn a_deferred_publication_owes_its_syncs_until_the_barrier_settles() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, true, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, true);
+    let update = fixture.update(&base, &encoded, &after, 2, true);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    metrics.sync_log.lock().unwrap().clear();
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    assert!(fixture.store.barrier().unwrap().settled());
+    let prepared = fixture
+        .store
+        .prepare_deferred_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    assert_eq!(*metrics.sync_log.lock().unwrap(), "");
+    assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), directories);
+    fixture.query(&prepared.image, 8);
+    let barrier = fixture.store.barrier().unwrap();
+    assert!(barrier.same_inventory(&fixture.store));
+    assert!(!barrier.settled());
+
+    // A recheck on the same inventory reuses the owed proof without syncing.
+    let rechecked = fixture
+        .store
+        .recheck_image_root(prepared.image.manifest().clone(), &mut buffer)
+        .unwrap();
+    assert_eq!(rechecked.reference(), prepared.image.reference());
+    assert_eq!(*metrics.sync_log.lock().unwrap(), "");
+    assert!(!fixture.store.barrier().unwrap().settled());
+
+    barrier.settle().unwrap();
+    assert!(barrier.settled());
+    let mut log = metrics.sync_log.lock().unwrap().chars().collect::<Vec<_>>();
+    log.sort_unstable();
+    assert_eq!(log, ['e', 'r']);
+    assert_eq!(
+        metrics.dir_sync_calls.load(Ordering::Acquire) - directories,
+        1
+    );
+    // Settling covers every registration so far, including the recheck's.
+    assert!(fixture.store.barrier().unwrap().settled());
+    barrier.settle().unwrap();
+    assert_eq!(
+        metrics.dir_sync_calls.load(Ordering::Acquire) - directories,
+        1
+    );
+    // The settled closure now supplies a durable seal without another sync.
+    fixture
+        .store
+        .seal_root(manifest(&after, 4096, 2, true))
+        .unwrap();
+    assert_eq!(metrics.sync_log.lock().unwrap().len(), 2);
+    fixture.query(&rechecked, 8);
+    fixture.query(&base, 7);
+}
+
+#[test]
+fn a_durable_seal_settles_the_deferred_closure_it_selects() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    metrics.sync_log.lock().unwrap().clear();
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    let prepared = fixture
+        .store
+        .prepare_deferred_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    let barrier = fixture.store.barrier().unwrap();
+    assert!(!barrier.settled());
+    let sealed = fixture
+        .store
+        .seal_image_root(prepared.image.manifest().clone(), &mut buffer)
+        .unwrap();
+    assert!(barrier.settled());
+    assert_eq!(metrics.sync_log.lock().unwrap().len(), 2);
+    assert!(metrics.dir_sync_calls.load(Ordering::Acquire) > directories);
+    fixture.query(&sealed, 8);
+}
+
+#[test]
+fn a_failed_owed_sync_quarantines_the_inventory() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let expected = manifest(&after, 4096, 2, false);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    fixture
+        .store
+        .prepare_deferred_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    let barrier = fixture.store.barrier().unwrap();
+    metrics.fail_file_sync_countdown.store(1, Ordering::Release);
+    assert!(barrier.settle().is_err());
+    assert!(!barrier.settled());
+    assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), directories);
+    assert!(fixture.store.usage().unwrap().quarantined);
+    assert!(matches!(barrier.settle(), Err(StoreError::Quarantined)));
+    assert!(matches!(
+        fixture.store.seal_root(expected),
+        Err(StoreError::Quarantined)
+    ));
+}

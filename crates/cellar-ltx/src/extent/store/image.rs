@@ -127,8 +127,34 @@ impl NodeExtentStore {
     }
 
     /// The caller admits the 4 MiB buffer separately from shared disk capacity.
-    /// Every extent must already have its own verified and synced local closure.
+    /// Every extent must already have its own verified and synced local closure;
+    /// owed syncs of a deferred publication are settled first.
     pub fn seal_image_root(
+        &self,
+        manifest: ExtentManifest,
+        buffer: &mut [u8],
+    ) -> Result<SealedImageRoot, StoreError> {
+        check_buffer(buffer)?;
+        let operation = self.begin()?;
+        let result = (|| {
+            self.settle_closure(&manifest)?;
+            self.check_image(
+                &manifest,
+                buffer,
+                &mut RootApplyWork::default(),
+                DirectorySync::Immediate,
+            )?;
+            Ok(SealedImageRoot(self.seal_root_inner(manifest)?))
+        })();
+        operation.finish()?;
+        result
+    }
+
+    /// Re-read and verify an image this inventory already holds, like
+    /// `seal_image_root`, but defer the syncs it still owes to the owed set.
+    /// The result is durable only after a later barrier from this inventory
+    /// settles.
+    pub fn recheck_image_root(
         &self,
         manifest: ExtentManifest,
         buffer: &mut [u8],
@@ -140,9 +166,14 @@ impl NodeExtentStore {
                 &manifest,
                 buffer,
                 &mut RootApplyWork::default(),
-                DirectorySync::Immediate,
+                DirectorySync::Deferred,
             )?;
-            Ok(SealedImageRoot(self.seal_root_inner(manifest)?))
+            Ok(SealedImageRoot(self.seal_prepared_image_root(
+                manifest,
+                true,
+                &mut DeferredSyncs::new(self),
+                DirectorySync::Deferred,
+            )?))
         })();
         operation.finish()?;
         result
@@ -212,7 +243,33 @@ impl NodeExtentStore {
         limits: &ApplyLimits,
         buffer: &mut [u8],
     ) -> Result<PreparedImageRoot, StoreError> {
-        self.prepare_image_root_retention(base, update, limits, buffer, false)
+        self.prepare_image_root_retention(
+            base,
+            update,
+            limits,
+            buffer,
+            false,
+            DirectorySync::ImagePublication,
+        )
+    }
+
+    /// `prepare_image_root` whose syncs join the owed set. The image is durable
+    /// only after a later barrier from this inventory settles.
+    pub fn prepare_deferred_image_root(
+        &self,
+        base: Option<&SealedImageRoot>,
+        update: &ImageRootUpdate<'_>,
+        limits: &ApplyLimits,
+        buffer: &mut [u8],
+    ) -> Result<PreparedImageRoot, StoreError> {
+        self.prepare_image_root_retention(
+            base,
+            update,
+            limits,
+            buffer,
+            false,
+            DirectorySync::Deferred,
+        )
     }
 
     /// Prepare an image whose complete host graph will own the returned pin.
@@ -226,7 +283,33 @@ impl NodeExtentStore {
         limits: &ApplyLimits,
         buffer: &mut [u8],
     ) -> Result<PreparedImageRoot, StoreError> {
-        self.prepare_image_root_retention(base, update, limits, buffer, true)
+        self.prepare_image_root_retention(
+            base,
+            update,
+            limits,
+            buffer,
+            true,
+            DirectorySync::ImagePublication,
+        )
+    }
+
+    /// `prepare_transient_image_root` whose syncs join the owed set. The image
+    /// is durable only after a later barrier from this inventory settles.
+    pub fn prepare_deferred_transient_image_root(
+        &self,
+        base: Option<&SealedImageRoot>,
+        update: &ImageRootUpdate<'_>,
+        limits: &ApplyLimits,
+        buffer: &mut [u8],
+    ) -> Result<PreparedImageRoot, StoreError> {
+        self.prepare_image_root_retention(
+            base,
+            update,
+            limits,
+            buffer,
+            true,
+            DirectorySync::Deferred,
+        )
     }
 
     fn prepare_image_root_retention(
@@ -236,6 +319,7 @@ impl NodeExtentStore {
         limits: &ApplyLimits,
         buffer: &mut [u8],
         transient: bool,
+        sync: DirectorySync,
     ) -> Result<PreparedImageRoot, StoreError> {
         check_buffer(buffer)?;
         let mut current = match base {
@@ -324,6 +408,7 @@ impl NodeExtentStore {
                 current,
                 transient,
                 &mut deferred,
+                sync,
             )?);
             Ok(PreparedImageRoot { image, work })
         })();

@@ -128,16 +128,16 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
             let pairs_before = count("cell_apply_prepared_pairs")?;
             let snapshot = log.performance_snapshot();
             let failed_before = snapshot.operations.iter().find(|operation| operation.name == "sql_manifest_prepare").context("manifest phase")?.failed;
-            faults.mode.store(super::super::apply_faults::physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+            faults.mode.store(super::super::apply_faults::physical::FAIL_FILE_CREATE, Ordering::Release);
             assert!(pool.prepare_apply(&applier, first_work.clone()).await.is_err());
-            assert_eq!(faults.mode.load(Ordering::Acquire), 0, "pair did not reach the real manifest barrier");
+            assert_eq!(faults.mode.load(Ordering::Acquire), 0, "pair did not reach the real manifest write");
             assert_eq!(count("cell_apply_prepared_pairs")?, pairs_before);
             let snapshot = log.performance_snapshot();
             assert_eq!(snapshot.operations.iter().find(|operation| operation.name == "sql_manifest_prepare").context("manifest phase")?.failed - failed_before, 1);
             assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
             assert_eq!(pool.usage()?.apply_retained_operations, 0);
             assert_eq!(pool.usage()?.apply_retained_bytes, 0);
-            // A failed persistence barrier quarantines this page owner. It
+            // A failed physical write quarantines this page owner. It
             // must not issue a preparation or publication proof on retry.
             assert!(pool.prepare_apply(&applier, first_work).await.is_err());
             assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
@@ -148,7 +148,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
         let pairs_before = count("cell_apply_prepared_pairs")?;
         let ready = pool.prepare_apply(&applier, first_work).await?;
         assert_eq!(count("cell_apply_prepared_pairs")? - pairs_before, 1, "committed backlog did not prepare a pair");
-        assert_eq!(barriers() - before_barrier, 1, "two committed closures must share one actual directory barrier");
+        assert_eq!(barriers(), before_barrier, "live apply must defer its directory barrier to the root write");
         let mut retained_first = matches!(check, Check::Pressure | Check::ItemPressure | Check::ItemPressureReadFailure).then(|| ready.clone());
         ready.complete(&fixture.runtimes[0]).await?;
         let work = tokio::time::timeout(Duration::from_secs(10), async {
@@ -160,6 +160,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
         }).await??;
         let before = group.group_manifest()?.context("selected root before successor")?;
         assert_eq!(before.position().index.get() + 1, work.ticket.position().index.get());
+        assert_eq!(barriers() - before_barrier, 1, "two committed closures must share one actual directory barrier");
         assert!(pool.usage()?.apply_retained_operations > 0, "prepared successor was not charged");
         if matches!(check, Check::Close) {
             pool.close().await?;

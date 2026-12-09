@@ -3947,6 +3947,8 @@ impl CellGroupOwner {
                                     hard.term == durable.term && hard.vote == durable.vote
                                 })
                                 && self.durable_lag()? != 0
+                                // Settling deferred syncs would delay this Ready's log sync.
+                                && self.current.barriers.settled()
                             {
                                 write.group_manifest = Some(self.current.clone());
                                 self.folded_root = Some(self.current.marker().clone());

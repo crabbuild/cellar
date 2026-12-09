@@ -3,6 +3,7 @@
 //! Exclusively owned, bounded immutable page packs. Filesystem work stays on
 //! the supplied host and the owning blocking execution-domain worker.
 
+mod barrier;
 mod collection;
 mod pack;
 #[cfg(test)]
@@ -14,6 +15,7 @@ use super::{
     retention::RootRetentions,
     PreparedGroupManifest,
 };
+pub(crate) use barrier::PageBarrier;
 use cellar_ltx::{FileSystem, HostFileLock};
 use pack::{Pack, Pending, Record, FOOTER_BYTES, FRAME_BYTES, HEADER_BYTES};
 use std::{
@@ -54,6 +56,10 @@ pub struct ManifestPageStore {
     collection_cursor: Option<[u8; 32]>,
     collection_scan: Option<collection::Scan>,
     directory_batch: Option<Batch>,
+    barriers: Arc<barrier::PackBarriers>,
+    // Set by `defer_barriers`: a new pack's file and directory syncs join
+    // `barriers` instead of completing before its root returns.
+    defer: bool,
 }
 
 pub(super) struct PageOwner {
@@ -167,11 +173,24 @@ impl ManifestPageStore {
     }
 
     pub(super) fn require_live(&self) -> Result<(), ManifestError> {
-        if self.quarantined {
+        if self.quarantined || self.barriers.failed() {
             Err(ManifestError::Quarantined)
         } else {
             Ok(())
         }
+    }
+
+    /// The barrier every deferred page batch so far must settle before a root
+    /// referencing its pages may become durable. Performs no I/O.
+    pub(crate) fn barrier(&self) -> Result<PageBarrier, ManifestError> {
+        self.barriers.barrier()
+    }
+
+    /// Defer each later pack's syncs to this store's barrier, or stop deferring.
+    /// Returns the previous setting. Only live apply defers; every other writer
+    /// returns roots with no barrier and needs completed syncs.
+    pub(in crate::raft::cell_groups) fn defer_barriers(&mut self, defer: bool) -> bool {
+        std::mem::replace(&mut self.defer, defer)
     }
 
     pub fn open(
@@ -188,6 +207,11 @@ impl ManifestPageStore {
             owner: Arc::new(PageOwner { _lock: lock }),
             retention: Arc::new(RootRetentions::new(max_retained_roots)),
             directory: directory.to_owned(),
+            barriers: Arc::new(barrier::PackBarriers::new(
+                directory.to_owned(),
+                filesystem.clone(),
+            )),
+            defer: false,
             filesystem,
             inventory: BTreeMap::new(),
             packs: BTreeMap::new(),
@@ -362,12 +386,25 @@ impl ManifestPageStore {
             .pending
             .map(|pending| self.finish_pack(pending))
             .transpose()?;
-        self.filesystem.sync_all(&self.directory)?;
-        for pack in batch.synced {
-            pack.persisted.store(true, Ordering::Release);
-        }
+        let opened = if self.defer {
+            let mut owed: Vec<_> = batch.synced.into_iter().map(|pack| (pack, None)).collect();
+            let opened = opened.map(|(pack, file)| {
+                owed.push((pack.clone(), file));
+                pack
+            });
+            self.barriers.register(owed)?;
+            opened
+        } else {
+            self.filesystem.sync_all(&self.directory)?;
+            for pack in batch.synced {
+                pack.persisted.store(true, Ordering::Release);
+            }
+            opened.map(|(pack, _)| {
+                pack.persisted.store(true, Ordering::Release);
+                pack
+            })
+        };
         if let Some(opened) = opened {
-            opened.persisted.store(true, Ordering::Release);
             for record in opened.records.iter() {
                 self.inventory.insert(
                     record.key,
@@ -386,8 +423,12 @@ impl ManifestPageStore {
     }
 
     // The caller has already charged the complete file and quarantined the owner.
-    // Publication overwrites no destination except a discarded container.
-    fn finish_pack(&mut self, pending: Pending) -> Result<Arc<Pack>, ManifestError> {
+    // Publication overwrites no destination except a discarded container. A
+    // deferred pack returns its unsynced descriptor, whose writeback has started.
+    fn finish_pack(
+        &mut self,
+        pending: Pending,
+    ) -> Result<(Arc<Pack>, Option<cellar_ltx::HostFile>), ManifestError> {
         let id = pack::identity(&pending.records, pending.data_end);
         let path = self.directory.join(format!("{}.pack", hex::encode(id)));
         match self.filesystem.symlink_metadata(&path) {
@@ -408,16 +449,28 @@ impl ManifestPageStore {
             .into_inner()
             .map_err(|_| ManifestError::Quarantined)?;
         file.write_all(&pack::footer(&pending.records, pending.data_end))?;
-        file.sync_all()?;
-        drop(file);
+        let file = if self.defer {
+            match file.start_writeback() {
+                Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
+                    return Err(error.into())
+                }
+                _ => Some(file),
+            }
+        } else {
+            file.sync_all()?;
+            None
+        };
         self.filesystem.rename(&pending.path, &path)?;
-        Ok(Arc::new(Pack {
-            id,
-            path,
-            length: pending.data_end + FOOTER_BYTES,
-            records: pending.records.into_boxed_slice(),
-            persisted: AtomicBool::new(false),
-        }))
+        Ok((
+            Arc::new(Pack {
+                id,
+                path,
+                length: pending.data_end + FOOTER_BYTES,
+                records: pending.records.into_boxed_slice(),
+                persisted: AtomicBool::new(false),
+            }),
+            file,
+        ))
     }
 
     pub fn usage(&self) -> ManifestStoreUsage {
@@ -560,7 +613,7 @@ impl ManifestPageStore {
             .ok_or(ManifestError::Invalid("missing page"))?
             .pack
             .clone();
-        if pack.persisted.load(Ordering::Acquire) {
+        if pack.persisted.load(Ordering::Acquire) || self.defer && self.barriers.owes(&pack)? {
             return Ok(());
         }
         if let Some(batch) = self.directory_batch.as_ref() {

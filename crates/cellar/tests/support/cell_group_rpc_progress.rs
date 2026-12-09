@@ -85,7 +85,7 @@ fn hold_private_preparation(
     // Opening an extent workspace uses the same inventory directory. Arm only
     // after SQL has run so that this gate selects immutable image persistence.
     *preparation.lock().unwrap() = Some(Box::new(move || {
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             let _ = held.recv_timeout(Duration::from_secs(15));
         }));
@@ -134,7 +134,7 @@ impl Drop for DenyReopen {
 fn hold_apply(faults: &physical::Faults) -> (Release, tokio::sync::oneshot::Receiver<()>) {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = held.recv_timeout(Duration::from_secs(15));
     }));
@@ -452,7 +452,7 @@ async fn run_mode_with_workers(
             if matches!(mode, Mode::FailedPreview | Mode::FailedCheckpointPreview) {
                 let fault = faults.clone();
                 *preparation.lock().unwrap() = Some(Box::new(move || {
-                    *fault.before_directory_sync.lock().unwrap() = Some(Box::new(|| {
+                    *fault.before_file_create.lock().unwrap() = Some(Box::new(|| {
                         panic!("injected RPC image capture task failure");
                     }));
                 }));
@@ -646,7 +646,7 @@ async fn run_mode_with_workers(
                     let (entered, started) = tokio::sync::oneshot::channel();
                     let (release, held) = std::sync::mpsc::sync_channel(1);
                     let release = Release(Some(release));
-                    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+                    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                         let _ = entered.send(());
                         let _ = held.recv_timeout(Duration::from_secs(15));
                     }));

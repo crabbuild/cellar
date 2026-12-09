@@ -429,9 +429,9 @@ pub(crate) async fn controller_apply_faults(rooted: bool) -> Result<()> {
         if mode == 0 {
             faults
                 .mode
-                .store(physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+                .store(physical::FAIL_FILE_CREATE, Ordering::Release);
         } else {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered.send(());
                 held.recv_timeout(Duration::from_secs(15))
                     .expect("physical apply release");
@@ -468,7 +468,7 @@ pub(crate) async fn controller_apply_faults(rooted: bool) -> Result<()> {
             assert_eq!(
                 faults.mode.load(Ordering::Acquire),
                 0,
-                "real manifest sync fault consumed"
+                "real manifest write fault consumed"
             );
             assert!(controllers[0].usage().closing);
         } else {

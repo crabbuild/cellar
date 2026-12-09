@@ -6,7 +6,7 @@ use super::{park_deadlines::ParkDeadlines, *};
 use crate::raft::execution::{CellPreparedCommand, CellSubmissionOutcome};
 use crate::raft::storage::{LogError, SyncReceipt};
 use cellar_logic::consensus::OperationId;
-use futures_util::future::BoxFuture;
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const PARK_WAKE_BATCH: usize = 32;
@@ -237,6 +237,10 @@ pub(super) struct Worker {
     proposals: Arc<Budget>,
     inflight: Option<BoxFuture<'static, Batch>>,
     inflight_bytes: usize,
+    // Root writes whose deferred apply syncs settle before they may join a
+    // batch, so one group's slow sync never holds another group's log write.
+    settles: FuturesUnordered<BoxFuture<'static, (GroupHistory, Result<(), RuntimeError>)>>,
+    settling: BTreeSet<GroupHistory>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
     retry_at: u64,
@@ -271,6 +275,8 @@ impl Worker {
             outbox: VecDeque::new(),
             inflight: None,
             inflight_bytes: 0,
+            settles: FuturesUnordered::new(),
+            settling: BTreeSet::new(),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,
@@ -1192,6 +1198,67 @@ impl Worker {
         Ok(OperationId::new(self.sequence))
     }
 
+    /// Move every queued root write that still owes deferred apply syncs to
+    /// its own blocking settle; it rejoins the write queue when that finishes.
+    fn settle_writes(&mut self) -> Result<bool, RuntimeError> {
+        let mut made = false;
+        let mut index = 0;
+        while index < self.writes.len() {
+            let history = self.writes[index];
+            let barriers = self
+                .groups
+                .get(&history)
+                .and_then(|group| group.write.as_ref())
+                .and_then(|work| work.write.prepared_group_manifest())
+                .map(|root| root.barriers.clone())
+                .filter(|barriers| !barriers.settled());
+            let Some(barriers) = barriers else {
+                index += 1;
+                continue;
+            };
+            self.writes.remove(index);
+            made = true;
+            if !self.settling.insert(history) {
+                continue;
+            }
+            let task = self
+                .domain
+                .blocking(move || barriers.settle())
+                .map_err(|_| RuntimeError::Closed)?;
+            self.settles.push(Box::pin(async move {
+                let result = match task.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(RuntimeError::Invalid(format!(
+                        "deferred apply sync: {error}"
+                    ))),
+                    Err(error) => Err(RuntimeError::Invalid(format!(
+                        "deferred apply sync: {error:?}"
+                    ))),
+                };
+                (history, result)
+            }));
+        }
+        Ok(made)
+    }
+
+    fn finish_settle(&mut self, history: GroupHistory, result: Result<(), RuntimeError>) {
+        self.settling.remove(&history);
+        let Some(group) = self.groups.get_mut(&history) else {
+            return;
+        };
+        if group.failed.is_some() || group.write.is_none() {
+            return;
+        }
+        match result {
+            Ok(()) => self.writes.push_back(history),
+            Err(error) => {
+                group.fail(error);
+                group.wake(history, &mut self.order);
+            }
+        }
+        self.refresh(history);
+    }
+
     fn start_batch(&mut self) -> Result<bool, RuntimeError> {
         if self.inflight.is_some()
             || self.domain.mono_ms().map_err(|_| RuntimeError::Closed)? < self.retry_at
@@ -1404,7 +1471,8 @@ impl Worker {
             }
             let wake_at = self.schedule_park_wakes()?;
             self.wake_admitted_replication()?;
-            let mut made = self.progress()? | self.start_batch()? | self.flush();
+            let mut made = self.progress()?;
+            made |= self.settle_writes()? | self.start_batch()? | self.flush();
             let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
             made |= self.cell_reads.progress(
                 now,
@@ -1579,6 +1647,7 @@ impl Worker {
                 }
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
+                Some((history, result)) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(history, result),
                 _ = timer => { let now=self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?; if now>=tick_at { if self.options.tick_interval_ms.is_some() { self.tick(); } tick_at=now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000)); } }
                 _ = events.closed() => return Ok(()),
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }

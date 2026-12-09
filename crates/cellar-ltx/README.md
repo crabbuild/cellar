@@ -124,6 +124,20 @@ pages may already be lost, so no reopened descriptor may re-establish the
 proof in this process. A failed hint removes its new file like a failed sync.
 Providers without the hint keep the immediate file sync.
 
+A deferred publication (`prepare_deferred_image_root`,
+`prepare_deferred_transient_image_root`, `recheck_image_root`) skips even the
+seal's syncs. It registers its descriptors, its new root file and the
+directory barrier with the inventory's owed set under a new generation, and
+returns a verified root that is not yet durable. `NodeExtentStore::barrier`
+captures the current generation; settling an `ExtentBarrier` syncs every file
+registered at or before it, then the directory once, and only then marks
+those files durable. The host must settle the barrier before any durable
+record selects the root. A seal that promises durability and reclamation
+settle the owed set first, and a cached read of an owed extent rechecks its
+block proof without syncing it. The owed set holds at most 1,024 descriptors;
+a publication that fills it settles inline. A failed settle quarantines the
+inventory.
+
 Each committed LTX cut independently checks its physical SQLite header and
 lock-page geometry. The last cut supplies the final geometry check before the
 exact result binding and commitment are sealed. Empty chains are refused, and a

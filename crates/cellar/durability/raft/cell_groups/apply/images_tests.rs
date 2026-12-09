@@ -110,6 +110,7 @@ fn cached_result_without_live_preparation_still_replays_exact_input() -> anyhow:
                 }],
                 max_effect_rows: 100,
                 observations: ApplyObservations::default(),
+                deferred: false,
             },
             false,
             None,

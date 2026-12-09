@@ -145,7 +145,7 @@ pub(crate) async fn command_admission_starts_before_poll() -> Result<()> {
     Ok(())
 }
 
-// phase=0 holds callback execution; phase=1 holds the committed manifest sync.
+// phase=0 holds callback execution; phase=1 holds the committed manifest write.
 // mode=0 disconnects, mode=1 expires the response, mode=2 cancels node close.
 pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
     for rooted in [false, true] {
@@ -209,7 +209,7 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
             },
         )?;
         if phase == 1 {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered
                     .lock()
                     .unwrap()
@@ -545,7 +545,7 @@ pub(crate) async fn owned_command_failure(lost_reply: bool) -> Result<()> {
                     if lost_reply {
                         // Application panics are contained by the transaction.
                         // Lose the worker reply during subsequent physical capture.
-                        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(|| {
+                        *faults.before_file_create.lock().unwrap() = Some(Box::new(|| {
                             panic!("injected lost SQL stage reply during image capture");
                         }));
                     } else {
