@@ -454,7 +454,8 @@ This map records each formal case's entry point, planned cells, delivered
 drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver
 and case 5's outbox and inbox driver. The counts come from
 `primitive_runner.py plan` over the partial inventory. A cell is
-driver-backed when the runner can deploy a driver for its execution. It still needs a passing source-pinned Docker and RustFS run.
+driver-backed when the runner can deploy a driver for its execution. It
+still needs a passing source-pinned Docker and RustFS run.
 
 Every case is a named test in `native_cell_groups_primitives`. A case with
 no delivered driver is ignored with its blocker and fails when run. `plan.py`
