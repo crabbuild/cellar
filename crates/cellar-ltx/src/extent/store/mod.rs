@@ -144,12 +144,15 @@ impl ExtentRootReference {
     }
 }
 
-// FileSynced and Durable both follow full independent identity verification.
-// Only Durable includes the completed directory barrier. FileSynced cannot
-// supply a local closure seal; reopening or a failed read clears observations.
+// Written, FileSynced and Durable all follow full independent identity
+// verification. Written still owes its file sync, which only an image
+// publication defers to its seal. Only Durable includes the completed directory
+// barrier, and only Durable supplies a local closure seal. Reopening or a failed
+// read clears observations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ObjectPersistence {
     Unverified,
+    Written,
     FileSynced,
     Durable,
 }

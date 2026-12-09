@@ -4,8 +4,8 @@
 
 `primitive_compare.py` measures the public SQL, KV and Queue bindings against
 shared local RustFS. Each case launches three independent node containers, each
-limited to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
-have separate containers, each also limited to 1 vCPU and 2 GiB. CPU sets isolate
+limited by default to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
+have separate containers, each also limited to 1 vCPU and 2 GiB. By default, CPU sets isolate
 the three nodes (0–2), store (3) and client (4). The Colima VM needs at least five
 CPUs and 11 GiB available memory; the measured VM capacity is recorded.
 

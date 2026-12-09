@@ -5,6 +5,7 @@
 //! receive a separate capability before a native owner can publish a marker.
 
 use super::super::tree::{Geometry, ImageBinding, EXTENT_BYTES};
+use super::publication::DeferredSyncs;
 use super::*;
 use crate::{
     apply::{ApplyError, ApplyLimits, LtxSegment},
@@ -257,6 +258,7 @@ impl NodeExtentStore {
         preflight(&current, update, limits)?;
         let operation = self.begin()?;
         let result = (|| {
+            let mut deferred = DeferredSyncs::new(self);
             let mut work = RootApplyWork::default();
             let mut rolling =
                 (current.binding().checksum != 0).then_some(current.binding().checksum);
@@ -297,8 +299,14 @@ impl NodeExtentStore {
                 actual_decoded = actual_decoded
                     .checked_add(file.decoded_bytes())
                     .ok_or(ApplyError::Limit)?;
-                current =
-                    self.apply_image_file(&current, &file, buffer, &mut rolling, &mut work)?;
+                current = self.apply_image_file(
+                    &current,
+                    &file,
+                    buffer,
+                    &mut rolling,
+                    &mut work,
+                    &mut deferred,
+                )?;
             }
             // Preflight requires a nonempty chain. Every apply_image_file,
             // including the final cut, has independently checked its physical
@@ -312,7 +320,11 @@ impl NodeExtentStore {
             // The serialized publication pins the entire closure and preserves
             // existing retention. A fresh transient root acquires no independent
             // permanent reference, including when its final seal is refused.
-            let image = SealedImageRoot(self.seal_prepared_image_root(current, transient)?);
+            let image = SealedImageRoot(self.seal_prepared_image_root(
+                current,
+                transient,
+                &mut deferred,
+            )?);
             Ok(PreparedImageRoot { image, work })
         })();
         operation.finish()?;
@@ -345,6 +357,7 @@ impl NodeExtentStore {
         buffer: &mut [u8],
         rolling: &mut Option<u64>,
         work: &mut RootApplyWork,
+        deferred: &mut DeferredSyncs,
     ) -> Result<ExtentManifest, StoreError> {
         let header = file.header();
         let geometry = Geometry::new(
@@ -483,7 +496,7 @@ impl NodeExtentStore {
             }
             let id = ExtentId::of(&buffer[..length])?;
             let exists = self.inner.state()?.objects.contains_key(&id);
-            self.put_extent_bytes_for_image(id, &buffer[..length])?;
+            self.put_extent_bytes_for_image(id, &buffer[..length], deferred)?;
             work.extents_prepared = work
                 .extents_prepared
                 .checked_add(1)

@@ -175,6 +175,143 @@ fn a_contiguous_ltx_chain_shares_its_final_directory_barrier() {
 }
 
 #[test]
+fn deferred_extent_syncs_follow_the_root_sync_before_the_shared_barrier() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, true, &mut buffer);
+    let middle = fixture.mutate("UPDATE counter SET value=8");
+    let encoded2 = delta(&before, &middle, 4096, 2, true);
+    let after = fixture.mutate("UPDATE counter SET value=9");
+    let encoded3 = delta(&middle, &after, 4096, 3, true);
+    let mut update = fixture.update(&base, &encoded2, &middle, 2, true);
+    let next = fixture.update(&base, &encoded3, &after, 3, true);
+    update.result = next.result;
+    update.binding = next.binding;
+    update.geometry = next.geometry;
+    update.segments.extend(next.segments);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    metrics.sync_log.lock().unwrap().clear();
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    let prepared = fixture
+        .store
+        .prepare_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    assert_eq!(prepared.work.extents_prepared, 2);
+    assert_eq!(metrics.writeback_calls.load(Ordering::Acquire), 2);
+    // The superseded intermediate extent owes no sync; the final extent's
+    // sync follows the root's and precedes the one shared barrier.
+    assert_eq!(*metrics.sync_log.lock().unwrap(), "re");
+    assert_eq!(
+        metrics.dir_sync_calls.load(Ordering::Acquire) - directories,
+        1
+    );
+    fixture.query(&prepared.image, 9);
+    fixture
+        .store
+        .seal_root(manifest(&after, 4096, 3, true))
+        .unwrap();
+    assert!(
+        matches!(
+            fixture.store.seal_root(manifest(&middle, 4096, 2, true)),
+            Err(StoreError::Unverified)
+        ),
+        "an unsynced intermediate extent supplied a closure seal"
+    );
+    fixture.query(&base, 7);
+}
+
+#[test]
+fn a_failed_deferred_extent_sync_quarantines_until_recovery() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let expected = manifest(&after, 4096, 2, false);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    metrics.sync_log.lock().unwrap().clear();
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    // The root sync succeeds; the deferred extent sync is the second.
+    metrics.fail_file_sync_countdown.store(2, Ordering::Release);
+    assert!(fixture
+        .store
+        .prepare_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .is_err());
+    assert_eq!(*metrics.sync_log.lock().unwrap(), "re");
+    assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), directories);
+    // A failed sync may have discarded the written pages, so no reopened
+    // descriptor may re-establish this file's proof in the same process.
+    let failed = fixture.store.usage().unwrap();
+    assert!(failed.quarantined && !failed.busy);
+    assert!(matches!(
+        fixture.store.seal_root(expected.clone()),
+        Err(StoreError::Quarantined)
+    ));
+    fixture.query(&base, 7);
+    drop(base);
+    let Fixture {
+        root,
+        path,
+        files,
+        store,
+        page_size,
+    } = fixture;
+    drop(store);
+    files.metrics.writeback_mode.store(0, Ordering::Release);
+    let store = NodeExtentStore::open(root.path().join("store"), files.clone(), Default::default())
+        .unwrap();
+    assert!(matches!(
+        store.seal_root(expected.clone()),
+        Err(StoreError::Unverified)
+    ));
+    store.open_root(reference(&expected)).unwrap();
+    for index in 0..expected.geometry().extent_count() {
+        store
+            .verify_extent(expected.extent(index).unwrap())
+            .unwrap();
+    }
+    let recovered = store.seal_image_root(expected, &mut buffer).unwrap();
+    let fixture = Fixture {
+        root,
+        path,
+        files,
+        store,
+        page_size,
+    };
+    fixture.query(&recovered, 8);
+}
+
+#[test]
+fn a_failed_writeback_hint_removes_its_extent_and_remains_retryable() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let metrics = &fixture.files.metrics;
+    let initial = fixture.store.usage().unwrap();
+    metrics.writeback_mode.store(2, Ordering::Release);
+    assert!(fixture
+        .store
+        .prepare_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .is_err());
+    let failed = fixture.store.usage().unwrap();
+    assert!(!failed.quarantined && !failed.busy);
+    assert_eq!(failed.objects, initial.objects);
+    metrics.writeback_mode.store(1, Ordering::Release);
+    let prepared = fixture
+        .store
+        .prepare_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    fixture.query(&prepared.image, 8);
+    fixture.query(&base, 7);
+}
+
+#[test]
 fn file_barrier_failures_never_produce_an_image_and_preserve_retry_verification() {
     for failed_file in 1..=3 {
         let (fixture, before) = Fixture::new(4096, 5 * 1024 * 1024);
@@ -286,10 +423,22 @@ fn failed_shared_directory_barrier_quarantines_all_charges_until_recovery() {
 
 #[test]
 fn readers_establish_their_own_barrier_and_failed_reads_revoke_pending_seals() {
-    for (corrupt, cached) in [(false, false), (false, true), (true, false)] {
+    for (corrupt, cached, writeback) in [
+        (false, false, 0),
+        (false, true, 0),
+        (true, false, 0),
+        (false, false, 1),
+        (false, true, 1),
+        (true, false, 1),
+    ] {
         let (fixture, before) = Fixture::new(4096, 4096);
         let mut buffer = vec![0; EXTENT_BYTES as usize];
         let base = fixture.seal(&before, false, &mut buffer);
+        fixture
+            .files
+            .metrics
+            .writeback_mode
+            .store(writeback, Ordering::Release);
         let after = fixture.mutate("UPDATE counter SET value=8");
         let encoded = delta(&before, &after, 4096, 2, false);
         let update = fixture.update(&base, &encoded, &after, 2, false);

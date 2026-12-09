@@ -16,6 +16,66 @@ the old raw media or privacy caches are still available. The current campaign
 starts a fresh private evidence baseline and keeps generated outputs outside
 this tree.
 
+## Deferred extent syncs in image publication — 2026-12-05
+
+Source: branch `perf/multi-raft-apply-throughput` on main `5d96ef324`. The
+profile used three RF3 voters, each with 2 vCPU, 4 GiB RAM and a fixed 20-GiB
+loop-backed ext4 disk, plus RustFS and a load client with 2 vCPU each, all on
+one shared Docker Desktop VM. It ran 24 cells in three groups of eight. Every
+window passed with readback verified. Other agents' containers shared the
+VM's disk, and the mean engine file sync ranged from 3.5 to 15.7 ms
+between runs. For that reason, the results below are given in engine-sync
+units (phase time divided by the same run's mean `engine_file_sync`), and
+throughput is compared only between adjacent, interleaved runs.
+
+On the measured profile, each committed entry pays its syncs serially. The
+leader's command preparation publishes a durable preview image before
+proposing. Every replica's apply then publishes or rechecks the image, writes
+a manifest page pack (a pack sync and a directory sync), and writes its engine
+root. At C1 the KV and SQL cases paid about 2.4–2.85 units for image
+preparation and 2.1 for manifest preparation. Command preparation took
+4.3–5.2 units and settlement 6.8–8.1. Most optional prefetch pairs were
+refused by the apply bank: 281 refusals against 94 hits on one node, because
+each prefetch conservatively reserves another full image workspace, including
+its 68-MiB decode bound.
+
+The change syncs the result root first and then the publication's new extents,
+which keep their original descriptors and receive a writeback hint when
+written. The shared directory barrier still follows; see the
+[LTX guide](../../../../crates/cellar-ltx/README.md). On a loop-backed probe
+the deferred sequence cost about one engine sync, because ext4 coalesced the
+files into one journal commit. In the cluster at C1, image preparation fell
+to about 1.9 units and leader command preparation to 3.0–3.5 units, about 30%
+lower. Settlement stayed near 7 units. Across two interleaved C1/C4/C16
+rounds, image preparation fell from 4.9 to 3.4 units, leader preparation from
+13.9 to 10.1 and settlement from 20.9 to 18.7. The SQL write rate rose
+1.22–1.31×. Raw KV throughput was lower for the candidate (0.52–0.91×), but
+one baseline KV run had a disk about three times faster (5.0 ms against
+12–15 ms per sync), so this pair cannot resolve a KV throughput change. A
+single `syncfs` per publication was no faster than the deferred per-file
+syncs on the probe, so it was not adopted.
+
+This is not the 2× target. Settlement is now the larger cost, and each group
+still applies one entry at a time through manifest and root syncs. The
+remaining levers, in measured order of impact:
+
+1. Batch several committed entries into one manifest pack and one engine root
+   write (item 3 of the earlier campaign in
+   [remaining work](remaining-work.md)), generalizing prepared pairs.
+2. Treat the Raft log as the apply write-ahead log (item 4 there). This removes
+   per-entry image and manifest syncs on every replica.
+3. Size a prefetch reservation from what it retains rather than another full
+   image workspace. The successor is prepared in the same admitted task after
+   the first image releases its decode and extent scratch. The prefetch
+   pressure control must first be recalibrated, because its eviction case
+   depends on today's reservation size.
+4. Fold a pending log append into the apply root write, so one engine sync
+   covers both while a follower is also applying.
+
+The manifest pack cannot use the same reordering: `pack::open` refuses a
+malformed pack, so a pack renamed before its data was durable could block
+recovery after a crash.
+
 ## Updated-main workspace qualification
 
 Main has since advanced to `b23ec563f` with merged #186. Its integration with
