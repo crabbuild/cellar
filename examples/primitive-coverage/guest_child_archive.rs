@@ -12,11 +12,11 @@ use cellar::raft::verification::cell_groups::{
     cell_image_history_digest, CellManifestLeaf, GroupManifest,
 };
 use cellar::{
+    raft::verification::sql_reply_loss_probe::{verify_archive_receipt, ArchiveWitness},
     sdk::{
         consensus::{CellReceiptRequest, Durability, RaftCells},
         ExecutionDomain,
     },
-    sql_reply_loss_probe::{verify_archive_receipt, ArchiveWitness},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};

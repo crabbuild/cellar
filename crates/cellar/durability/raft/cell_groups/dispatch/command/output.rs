@@ -36,7 +36,10 @@ impl CellCommandInvocation {
             .max(receipt.receipt().receipt.minimum_durability());
         if required == Durability::S3 {
             #[cfg(feature = "qualification-sql-reply-loss")]
-            crate::binding_settlement_probe::before_archive(&self.cell, &self.request);
+            crate::raft::verification::binding_settlement_probe::before_archive(
+                &self.cell,
+                &self.request,
+            );
             let owner = self
                 .dispatcher
                 .s3

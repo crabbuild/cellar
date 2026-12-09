@@ -483,7 +483,7 @@ async fn observe_reply_loss(
 struct ChildArchiveRequest {
     #[serde(default)]
     probe: reply_loss::Probe,
-    dropped: cellar::sql_reply_loss_probe::ArchiveWitness,
+    dropped: cellar::raft::verification::sql_reply_loss_probe::ArchiveWitness,
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]

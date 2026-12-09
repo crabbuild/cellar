@@ -88,7 +88,7 @@ async fn run_case(
             #[cfg(feature = "qualification-sql-reply-loss")]
             let settlement = lose_settlement.then(|| {
                 let store = observed_store.clone();
-                cellar::binding_settlement_probe::Arm::new(
+                cellar::raft::verification::binding_settlement_probe::Arm::new(
                     source.history().clone(),
                     original.id,
                     Box::new(move || store.deny_group_archive_writes.store(true, Ordering::Release)),

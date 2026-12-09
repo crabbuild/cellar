@@ -9,11 +9,11 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     application::consensus::command_request_digest,
+    raft::verification::sql_reply_loss_probe::{self, Arm},
     sdk::consensus::{
         CellHistory, CellId, CommandId, GroupHistory, MemberId, NodeIdentity, ProcessGeneration,
         RaftCells,
     },
-    sql_reply_loss_probe::{self, Arm},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};

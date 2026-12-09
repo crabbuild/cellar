@@ -190,7 +190,7 @@ pub(super) async fn resume(
     #[cfg(feature = "qualification-sql-reply-loss")]
     if minimum == Durability::S3 {
         if let Some(parent) = qualification_parent(pending) {
-            crate::binding_settlement_probe::receipt_proved(cell, parent, id);
+            crate::raft::verification::binding_settlement_probe::receipt_proved(cell, parent, id);
         }
     }
     let proven = Proven(Confirmation {

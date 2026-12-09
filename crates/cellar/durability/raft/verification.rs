@@ -79,6 +79,16 @@ pub use crate::raft::transport_options::{
     NamespaceCommandOrigin, NamespaceInspectionOrigin, NamespaceQueryOrigin, RaftTls,
     TransportOptions,
 };
+#[cfg(feature = "qualification-sql-reply-loss")]
+/// Process-local fault control for the private binding settlement qualification.
+#[path = "binding_settlement_probe.rs"]
+pub mod binding_settlement_probe;
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+/// One-shot diagnostics for packaged SQL and named Fetch reply-loss qualification.
+#[path = "sql_reply_loss_probe.rs"]
+pub mod sql_reply_loss_probe;
+
 /// Contracts under integration into the replacement group runtime.
 pub mod cell_groups {
     pub use crate::application::consensus::group_client::kv_expiry_observation::{
