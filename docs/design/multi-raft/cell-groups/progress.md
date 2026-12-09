@@ -27893,3 +27893,31 @@ Both passed on #345's head `a61fc260e`. Since then the source gained #341 to
 On that volume, `F_FULLFSYNC` of a 4 KiB write took a median 12.9 ms, against
 2.9 ms on the internal disk; Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
 The RustFS variants did not run.
+
+### Same-disk source A/B for #345's variants
+
+To separate the source from the disk, one quiet lab slot ran both tests at
+#345's head `a61fc260e` and at main `d94025001`, with the test disks on the
+same USB SSD volume. Agents held off new builds during the slot. Each run
+started both tests at once, as `cargo nextest run` does, in the order A, B, A,
+B. Both binaries came from detached checkouts built with the huacnlee/cargo
+fork. `d94025001` built through the Kache rustc wrapper, which the host retired
+before `a61fc260e` built.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `a61fc260e` 1 | 3.2 | Passed in 58.7 s | **Failed** in 20.4 s |
+| `d94025001` 1 | 1.9 | Passed in 49.7 s | **Failed** in 15.5 s |
+| `a61fc260e` 2 | 2.1 | **Failed** in 15.5 s with `Raft runtime: DeadlineExceeded` | **Failed** in 18.9 s |
+| `d94025001` 2 | 2.4 | Passed in 56.6 s | **Failed** in 45.6 s |
+
+Each retained-activation failure was node 0's initial retained-metadata
+activation. Two more runs, one per revision, overlapped another session's
+build; they were labelled and repeated. They match: the outbox test passed in
+70.6 and 55.0 s, and the retained activation failed. At the slot's start and
+end, the volume's `F_FULLFSYNC` medians were 15.7 and 11.6 ms.
+
+On the internal disk, `a61fc260e` passed both tests, the outbox test in 33.4 s.
+On the volume it fails them as `d94025001` does, so the `d94025001` failures
+come from disk latency, not from #341 to #347. These tests need a faster disk
+than this volume to pass locally. The RustFS variants did not run.
