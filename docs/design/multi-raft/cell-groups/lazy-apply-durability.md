@@ -99,9 +99,12 @@ The owner keeps two roots. `current` becomes the applied root: it advances
 when physical apply completes, without an engine write. `durable` is the root
 in the engine cache (`group_manifest`, `applied`, manifest pins), which keeps
 its meaning. `GroupLog` publishes an applied view (marker plus pins) next to
-the cache. Execution, enrollment, read and reconciliation authorities and the
-owned command path check against that view instead of the cache, so serving
-proceeds from applied state. While both roots are equal, behaviour is
+the cache (`CachedGroup::applied_root`, read through the `serving_*`
+accessors). Execution, effect, enrollment and reconciliation authorities check
+cell pins and commit coverage against that view, so serving proceeds from
+applied state. The read authority and the owned command path check only the
+group's route and activation, which change only at barrier entries, so they
+keep reading the durable root. While both roots are equal, behaviour is
 unchanged; that equal state is the first implementation step.
 
 The engine root write may jump from the durable root to a later applied root.
