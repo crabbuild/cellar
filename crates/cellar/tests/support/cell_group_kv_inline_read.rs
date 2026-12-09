@@ -223,12 +223,26 @@ pub(super) async fn qualify_boundaries(
             );
         }
     }
-    // A stateful refusal is the read's own error, never its journaled command.
+    // A stateful refusal is the read's own error, never its journaled command:
+    // the read's deadline expires without the selected image's archive proof,
+    // and the source command definitely did not commit.
     for method in ["Read", "List"] {
-        let reply = source.call(cluster, method).await;
+        let error = source
+            .call(cluster, method)
+            .await
+            .err()
+            .with_context(|| format!("stateful S3 KV {method} bypassed missing coverage"))?;
         ensure!(
-            !matches!(&reply, Ok(result) if result == b"true"),
-            "stateful S3 KV {method} bypassed missing coverage"
+            error
+                .downcast_ref::<Arc<CellCommandError>>()
+                .is_some_and(|error| matches!(
+                    &*error.cause,
+                    CellDispatchError::Execution(ExecutionError::Storage(cause))
+                        if cause.chain().any(|cause| {
+                            cause.downcast_ref::<RuntimeError>() == Some(&RuntimeError::DeadlineExceeded)
+                        })
+                )),
+            "stateful S3 KV {method} was not refused for missing coverage: {error:#}"
         );
     }
     ensure!(
