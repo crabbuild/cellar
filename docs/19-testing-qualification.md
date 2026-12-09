@@ -75,6 +75,14 @@ intervals. This limits interference between buffered writes and FULL-sync
 commits; it does not disable syncs or filesystem barriers. An always-run cleanup
 step restores the runner's original writeback policy.
 
+As a measured experiment, the live RPC campaigns and the dense filesystem
+cold-recovery qualification keep their fixture stores on the runner's separate
+local disk at `/mnt`, through `TMPDIR`. Lease-store commits on the root disk
+occasionally stalled for longer than the one-second lease. The step fails
+when `/mnt` is missing or shares the root disk's device. A
+[flush probe](../tools/perf/flush_probe.py) prints both disks' flush latency
+for the same window. Syncs, barriers, leases and deadlines are unchanged.
+
 The [shared durable fixture bucket](../tools/qualification/durable_bucket.rs)
 keeps node-record CAS independent of application-data writers using FULL-sync
 SQLite stores. Ordinary reads, CAS, listings and recovery use one coherent

@@ -114,6 +114,24 @@ jobs:
           sudo sysctl -w vm.dirty_background_bytes=4194304 vm.dirty_bytes=16777216 \
             vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=50
           sync -f "$CARGO_TARGET_DIR"
+      - name: Put live fixture stores on the runner's local disk
+        run: |
+          # Measured experiment: FULL-sync lease commits on the root disk stalled
+          # past the one-second lease. Fixtures take their stores from TMPDIR;
+          # the probe prints both disks' flush latency for the same window.
+          mountpoint -q /mnt || { echo "::error::/mnt is not a mount point"; exit 1; }
+          if [ "$(stat -c %d /mnt)" = "$(stat -c %d "$RUNNER_TEMP")" ]; then
+            echo "::error::/mnt shares RUNNER_TEMP's device"
+            exit 1
+          fi
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/cellar-tmp
+          findmnt -T "$RUNNER_TEMP"
+          findmnt -T /mnt/cellar-tmp
+          df -h "$RUNNER_TEMP" /mnt/cellar-tmp
+          echo "TMPDIR=/mnt/cellar-tmp" >> "$GITHUB_ENV"
+          python3 tools/perf/flush_probe.py "$RUNNER_TEMP" /mnt/cellar-tmp \
+            < /dev/null > "$RUNNER_TEMP/flush-probe.log" 2>&1 &
+          echo "FLUSH_PROBE_PID=$!" >> "$GITHUB_ENV"
       - name: Live portable Protobuf profile
         if: matrix.campaign == 'focused'
         run: |
@@ -161,6 +179,14 @@ jobs:
           python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" .cellar/rpc/all.json
           python3 tools/rpc/check_provenance.py .cellar/rpc/all.json
           python3 tools/rpc/check_provider_limits.py .cellar/rpc/all.json
+      - name: Report disk flush latency
+        if: always()
+        run: |
+          if [ -n "${FLUSH_PROBE_PID:-}" ]; then
+            kill -TERM "$FLUSH_PROBE_PID" 2>/dev/null || echo "::warning::flush probe exited early"
+            while kill -0 "$FLUSH_PROBE_PID" 2>/dev/null; do sleep 0.2; done
+            cat "$RUNNER_TEMP/flush-probe.log"
+          fi
       - name: Restore runner writeback policy
         if: always()
         run: |
