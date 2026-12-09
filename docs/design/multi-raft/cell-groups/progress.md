@@ -28159,13 +28159,79 @@ Whether a missed first activation should end the node, or leave it running
 with public ingress closed so the host can retry, is an open contract
 decision. This record changes no code.
 
-### Unanalysed: managed startup failure under load
+### Managed startup failure under load
 
 The 09:24:31 volume run failed before its activation with `activate the first
 group on node 1: group startup unconfirmed: cell-group controller:
-Transport(Timeout)`. Cleanup then reported `RaftCloseError` with `Closed` on
-all three nodes. It is not yet analysed or compared with the 11-30 managed
-startup failure. Its three retained disks are under
+Transport(Timeout)`. The fixture gives each node's managed first-group
+activation 5 s, and `Transport(Timeout)` is that deadline, not a peer or
+network timeout. The whole activation runs inside the transport's deadline
+wrapper `seed_control_until`, which reports expiry as
+`TransportError::Timeout`. The provision request had already been submitted,
+so the result is `Unconfirmed`.
+
+Modification times on the three retained disks show where the time went. The
+object store is in memory, and its reads were sub-millisecond.
+
+- Node 0's activation created its archive verifier's page store from
+  09:24:42.969 to 43.400. Its group page store's directories followed by
+  43.582, and that store's `LOCK` appeared at 47.602. Node 0 opened its group
+  owner at 47.606, at least 4.6 s into its 5 s.
+- Node 1 started between 47.61 and 47.93. It created the six directory levels
+  of its verifier store from 47.934 to 49.845, 185–550 ms per level, and that
+  store's `LOCK` appeared at 52.023. Its group store's directories took until
+  52.917 and its `LOCK` appeared at 52.953, after the deadline. Node 1 never
+  opened its group owner.
+- Node 2 never began its activation.
+
+Both nodes spent nearly all of their activation opening the two page stores.
+`ManifestPageStore::open` creates its directory with
+[`create_dir_all_durable`](https://github.com/crabbuild/cellar/blob/dfd5f1528a387a8b8feab8c0e108fc7667247b91/crates/cellar-ltx/src/host.rs#L370-L412).
+That helper calls `sync_all` twice for each directory it creates. Then, on
+every call, it calls `sync_all` on each ancestor up to `/`, because an
+existing directory is no evidence that its entry was synced. On macOS, Rust's
+`sync_all` issues `F_FULLFSYNC`. Under this run's TMPDIR, node 1's two new
+six-level stores cost 57 full flushes. Their cost was bursty: the final
+ancestor syncs took 4.0 s for node 0's group store, 2.2 s for node 1's
+verifier store and 36 ms for node 1's group store.
+
+In the other runs, the gap between successive nodes opening their first-group
+owners, about one node's activation, was:
+
+- 27–144 ms on the RAM disk;
+- 0.36–1.18 s on the quiet volume;
+- 0.89–2.78 s on the loaded volume.
+
+Cleanup's `RaftCloseError` with `Closed` on all three nodes is expected, not a
+second fault. After a failed startup the fixture cancels each node before
+closing its Raft host. Cancellation closes the node's execution domain, so the
+controller, the close-time inventory and the log all report `Closed`.
+
+This is the same liveness class as the activation miss: the fixture's 5 s
+deadline against device flush latency. No match with the 11-30 Axum SQL
+managed startup failure can be shown. That failure's primary error was
+`Raft storage: Closed` and named no step. Here the primary error names node
+1's activation, and `Closed` appears only in cleanup. Earlier records of
+managed startup failing with `Transport(Timeout)` and a `Closed` cleanup
+established no cause, and this record does not attribute them.
+
+The helper has 12 non-test calls. It could change in three ways:
+
+- Sync each directory once, from the new directory up to the node's data
+  root, and none above it. Node 1's activation here would take about 17 full
+  flushes instead of 57. The node's data root must then already be durable.
+- Sync a directory again only if it changed since this process last synced
+  it. Node startup had already synced every ancestor above the new
+  directories, so this activation would take about 24. It keeps the current
+  guarantee only if every change to a synced directory is detected.
+- Flatten the page stores' four group-identity directory levels into one.
+  This activation would take about 39, and the on-disk layout changes.
+
+None of them makes a 5 s deadline safe at a 200 ms flush median: even 17 full
+flushes take about 3.4 s there, before the Raft engine's own syncs. This
+record changes no code.
+
+The three retained disks are under
 `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528/retained/092431-vol-ioload`.
 
 ### Caveats
@@ -28176,6 +28242,8 @@ startup failure. Its three retained disks are under
 - `iostat` sampled the APFS volume (`disk7`) instead of its physical store
   (`disk6`) and recorded nothing, so the slot has flush probes but no
   throughput series.
+- The startup timeline comes from modification times on the retained disks,
+  not traces. A directory's time marks its last entry change.
 
 Run logs, the slot log, the retained disks and the slot scripts are under
 `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528`.
