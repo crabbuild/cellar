@@ -16,6 +16,7 @@ mod binding_capacity;
 mod case12;
 mod container_outbound;
 mod container_port;
+mod events;
 mod ingress;
 mod kv;
 mod replacement_diagnostic;
@@ -85,12 +86,16 @@ fn provision(directory: PathBuf) -> Result<()> {
                     config.binding_capacity_forwarded,
                 ))
             });
+            let effects = (config.target == Target::Events)
+                .then(|| events::Effects::new(&config))
+                .transpose()?;
             let application = application::application(
                 config.token()?.into(),
                 config.target,
                 ports,
                 cut,
                 config.case12_peer,
+                effects,
             )?;
             if config.case12_peer.is_some() {
                 case12::publish_assets(&config.bucket()?).await?;
@@ -143,12 +148,16 @@ fn serve() -> Result<()> {
             config.binding_capacity_forwarded,
         ))
     });
+    let effects = (config.target == Target::Events)
+        .then(|| events::Effects::new(&config))
+        .transpose()?;
     let ingress = ingress::Ingress::new(
         &config,
         &domain,
         token.clone(),
         observed.clone(),
         cut.clone(),
+        effects.clone(),
     )?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
@@ -161,6 +170,7 @@ fn serve() -> Result<()> {
     } else {
         None
     };
+    let factory_effects = effects.clone();
     let mut host = Host::local(application::deployment(&config, outbound, assets)).register(
         SCRIPT,
         VERSION,
@@ -171,6 +181,7 @@ fn serve() -> Result<()> {
                 ports.clone(),
                 cut.clone(),
                 case12_peer,
+                factory_effects.clone(),
             )
         },
     )?;
@@ -206,6 +217,9 @@ fn serve() -> Result<()> {
         let (config, domain, servers) = (config.clone(), domain.clone(), servers.clone());
         let handle = runtime.handle().clone();
         move |service: cellar::sdk::consensus::RaftCells| async move {
+            if let Some(effects) = &effects {
+                effects.install(&service)?;
+            }
             // The host has started and rooted this boot. The ingress answers
             // 503 until every group is served, which tells the runner it may
             // start the next voter without racing this boot's catalog update.

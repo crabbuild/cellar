@@ -38,6 +38,8 @@ fn namespace(
                         Namespace::Sql | Namespace::Kv => [11; 16],
                         Namespace::Queue | Namespace::GuestQueue => [12; 16],
                         Namespace::DeadLetter => [13; 16],
+                        Namespace::Events => [14; 16],
+                        Namespace::EventCatalog => [15; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -145,6 +147,7 @@ pub async fn prepare_namespaces(
     let mut host = RaftHostOptions {
         max_groups: shared.controller.max_groups,
         max_input_bytes: shared.dispatch.max_input_bytes,
+        effects: crate::configuration::effects(config.target),
         ..Default::default()
     };
     if config.image_storage()? == RaftImageStorage::Extents {

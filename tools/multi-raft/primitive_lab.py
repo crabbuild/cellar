@@ -49,6 +49,8 @@ TARGET_FIRST_GROUPS = {
     "kv": (("0e" * 16, "0f" * 16, "10" * 16),),
     "queue": (("15" * 16, "16" * 16, "17" * 16),
               ("1a" * 16, "1b" * 16, "1c" * 16)),
+    "events": (("1f" * 16, "20" * 16, "21" * 16),
+               ("24" * 16, "25" * 16, "26" * 16)),
 }
 # A voter that exits before it serves is restarted on its retained disk at
 # most this many times. Its startup may refuse on an unconfirmed fleet write.
@@ -135,6 +137,10 @@ def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, vot
               "store": store, "ingress": ingress, "voters": voters}
     if deployment.get("binding") == "kv":
         config["binding"] = "kv"
+    # Startup activation creates one stream and one catalog cell per declared
+    # resource, so the events voter declares one resource per occupied cell.
+    if config["target"] == "events":
+        config["occupancy"] = deployment["occupancy"]
     if deployment.get("binding_capacity"):
         config["binding_capacity"] = True
         if deployment.get("binding_capacity_forwarded"):

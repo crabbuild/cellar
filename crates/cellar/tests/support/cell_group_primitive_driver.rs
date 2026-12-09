@@ -790,6 +790,8 @@ pub(super) async fn run_execution(
     // Occupancy is verified by observation before any scenario step.
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
+    } else if entries.contains("outbox-inbox") {
+        &["probe", "events", "catalog"]
     } else if entries.contains("sql-binding") {
         &["probe", "sql"]
     } else {

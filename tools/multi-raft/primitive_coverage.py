@@ -1568,6 +1568,27 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
                 and records[0]["observed"]["state_sha256"] == sha(state),
                 "Queue batch member lacks its successor settlement")
 
+def check_outbox_retry(ledger, observations, entry, scenario, config):
+    """The probe sources its own stream and catalog groups, and one effect
+    command lost its committed reply and replayed under its original identity."""
+    if (entry["id"], scenario, config["backend"]) != ("outbox-inbox", "retry", "cell-group-raft"):
+        return
+    groups = [group["history"].split("/") for group in observations["groups"]]
+    require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
+            and {group[0] for group in groups} == {"probe", "events", "catalog"}
+            and len({group[1] for group in groups}) == 3,
+            "Outbox coverage needs separate probe, stream and catalog histories")
+    expected = ["commit-reply-lost", "same-id-reconciled"]
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected
+            and len(events[0]["subjects"]) == 1 and events[1]["subjects"] == events[0]["subjects"],
+            "Outbox reply loss must precede the replay of one original effect command")
+    symbol = "cellar::sdk::CommandContext::emit"
+    require(any(row["symbol"] == symbol and row["identity"] == f'{events[0]["subjects"][0]}/{symbol}'
+                and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+            "Outbox replay identity lacks its original committed effect")
+
+
 def check_queue_clock(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
         return
@@ -1689,6 +1710,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_queue_groups(observations, entry, scenario, config)
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
+        check_outbox_retry(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -1908,6 +1930,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_queue_groups(observations, entry, scenario, config)
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
+    check_outbox_retry(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

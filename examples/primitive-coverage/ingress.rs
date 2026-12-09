@@ -46,6 +46,7 @@ pub struct Ingress {
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
+    effects: Option<Arc<crate::events::Effects>>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -68,6 +69,7 @@ impl Ingress {
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
         binding_capacity: Option<Arc<binding_capacity::Cut>>,
+        effects: Option<Arc<crate::events::Effects>>,
     ) -> anyhow::Result<Arc<Self>> {
         let standby_origin = if config.mode == Mode::Managed
             && !config.is_standby()
@@ -102,12 +104,18 @@ impl Ingress {
             started_at: Instant::now(),
             queue,
             binding_capacity,
+            effects,
             standby_origin,
             deployment,
         }))
     }
 
     fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
+        // Stateless handlers reach the events probes by name, so commands
+        // and enrollment address the same named cells.
+        if self.effects.is_some() {
+            return crate::events::probe(name);
+        }
         match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
             Some(false) if name == "p1" => binding_capacity::target(false),
             Some(true) if name == "t0" => binding_capacity::target(true),
@@ -368,6 +376,29 @@ async fn container_socket_state(
     probe_query(ingress, name, headers, crate::container_port::SOCKET_STATE).await
 }
 
+async fn effects_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::events::STATE).await
+}
+
+async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    match ingress
+        .effects
+        .as_ref()
+        .map(|effects| effects.observation())
+    {
+        Some(Ok(observed)) => (StatusCode::OK, Json(observed)),
+        Some(Err(error)) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+        None => failure(StatusCode::NOT_FOUND, "events target required", false),
+    }
+}
+
 async fn facet_state(
     State(ingress): State<Arc<Ingress>>,
     Path(name): Path<String>,
@@ -387,7 +418,7 @@ async fn probe_query(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(operation)?;
         let id = header(&headers, "x-query-id").context("x-query-id")?;
         let invocation = ProposalId::new(crate::configuration::id(id)?)?;
@@ -871,6 +902,11 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
             "/fixture/binding-capacity/{operation}",
             get(capacity_observation),
         );
+    }
+    if ingress.effects.is_some() {
+        router = router
+            .route("/sdk/{cell}/effects-state", get(effects_state))
+            .route("/observe-effects", get(observe_effects));
     }
     router
         .route("/sdk/{cell}/{operation}", post(command))

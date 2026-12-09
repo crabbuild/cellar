@@ -923,6 +923,13 @@ class CoverageTests(unittest.TestCase):
                      "cells": config["occupancy"]}
                     for index, name in enumerate(("probe", "queue", "dlq"))
                 ]
+            outbox = (entry["id"], scenario) == ("outbox-inbox", "retry") and raft
+            if outbox:
+                observations["groups"] = [
+                    {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
+                     "cells": config["occupancy"]}
+                    for index, name in enumerate(("probe", "events", "catalog"))
+                ]
             if "voter-replaced" in faults:
                 for group in observations["groups"]:
                     group["voters"] = process_ids[:3]
@@ -940,6 +947,7 @@ class CoverageTests(unittest.TestCase):
             if sql_child is not None and config["minimum"] == "s3":
                 sql_child["s3"] = guest_s3_child_witness(sql_child, process_ids, config, named=False)
             replay = ((coverage.GUEST_SQL_SYMBOLS[entry["id"]], "committed") if guest_sql
+                      else ("cellar::sdk::CommandContext::emit", "committed") if outbox
                       else coverage.sql_kv_reply_record(entry["id"], config["path"]))
             if replay and scenario in ("retry", "leader"):
                 symbol, kind = replay
@@ -1974,6 +1982,29 @@ class RunCheckTests(unittest.TestCase):
         observations["groups"].pop()
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
             coverage.check_queue_groups(observations, entry, "retry", config)
+
+    def test_outbox_retry_needs_its_own_stream_groups_and_one_replayed_effect(self):
+        symbol = "cellar::sdk::CommandContext::emit"
+        records = [{"symbol": symbol, "identity": f"c:1/{symbol}", "observed": {"outcome": "committed"}}]
+        observation = {"groups": [{"history": name} for name in ("probe/a/1", "events/b/1", "catalog/c/1")],
+                       "events": [{"kind": kind, "subjects": ["c:1"]}
+                                  for kind in ("commit-reply-lost", "same-id-reconciled")]}
+        entry, config = {"id": "outbox-inbox"}, {"backend": "cell-group-raft"}
+
+        def check():
+            coverage.check_outbox_retry({"records": records}, observation, entry, "retry", config)
+
+        check()
+        for change, expected in (
+                (lambda: observation["groups"][2].update(history="catalog/b/2"), "stream and catalog histories"),
+                (lambda: observation["events"].reverse(), "precede the replay"),
+                (lambda: observation["events"][1].update(subjects=["d:1"]), "one original effect"),
+                (lambda: records[0].update(identity=f"d:1/{symbol}"), "original committed effect")):
+            saved = copy.deepcopy((observation, records))
+            change()
+            with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
+                check()
+            observation, records = saved
 
     def test_queue_owner_loss_requires_both_original_members_and_the_original_restart(self):
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (

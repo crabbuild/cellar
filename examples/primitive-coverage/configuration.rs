@@ -57,6 +57,8 @@ pub enum Target {
     Sql,
     Kv,
     Queue,
+    /// EventStream resources and signed Raft effects, sourced by the probe.
+    Events,
 }
 
 impl Target {
@@ -65,6 +67,7 @@ impl Target {
             Self::Sql => Namespace::Sql,
             Self::Kv => Namespace::Kv,
             Self::Queue => Namespace::Queue,
+            Self::Events => Namespace::Events,
         }
     }
 
@@ -73,6 +76,7 @@ impl Target {
             Self::Sql => &[Namespace::Probe, Namespace::Sql],
             Self::Kv => &[Namespace::Probe, Namespace::Kv],
             Self::Queue => &[Namespace::Probe, Namespace::Queue, Namespace::DeadLetter],
+            Self::Events => &[Namespace::Probe, Namespace::Events, Namespace::EventCatalog],
         }
     }
 }
@@ -135,6 +139,11 @@ pub struct Config {
     /// Place the dependent capacity target in the fixture's second group.
     #[serde(default)]
     pub binding_capacity_forwarded: bool,
+    /// Cells per group of the events target. Activation creates one stream
+    /// and one catalog cell per declared resource at startup, so the voter
+    /// declares exactly this many resources.
+    #[serde(default)]
+    pub occupancy: Option<usize>,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -180,6 +189,14 @@ impl Config {
         ensure!(
             !config.binding_capacity_forwarded || config.binding_capacity,
             "forwarded capacity requires the binding capacity diagnostic"
+        );
+        ensure!(
+            if config.target == Target::Events {
+                matches!(config.occupancy, Some(1 | 2))
+            } else {
+                config.occupancy.is_none()
+            },
+            "the events target, and only it, declares an occupancy of one or two"
         );
         ensure!(
             !config.binding_capacity
@@ -389,6 +406,10 @@ pub enum Namespace {
     /// the guest deployment's own, so its schema differs from the native one.
     GuestQueue,
     DeadLetter,
+    /// EventStream partitions of the events target's resources.
+    Events,
+    /// The EventStream catalog of each resource's application.
+    EventCatalog,
 }
 
 impl Namespace {
@@ -399,6 +420,8 @@ impl Namespace {
             Self::Kv => [14; 16],
             Self::Queue | Self::GuestQueue => [21; 16],
             Self::DeadLetter => [26; 16],
+            Self::Events => [31; 16],
+            Self::EventCatalog => [36; 16],
         })?)
     }
 
@@ -408,6 +431,8 @@ impl Namespace {
             Self::Sql => cellar::deploy::SQL_CLASS,
             Self::Kv => cellar::deploy::KV_CLASS,
             Self::Queue | Self::GuestQueue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+            Self::Events => cellar::deploy::EVENT_STREAM_CLASS,
+            Self::EventCatalog => cellar::deploy::EVENT_CATALOG_CLASS,
         }
     }
 
@@ -425,6 +450,8 @@ impl Namespace {
             Self::Kv => "kv",
             Self::Queue | Self::GuestQueue => "queue",
             Self::DeadLetter => "dlq",
+            Self::Events => "events",
+            Self::EventCatalog => "catalog",
         }
     }
 
@@ -436,6 +463,8 @@ impl Namespace {
             Self::Kv => ([15; 16], [16; 16]),
             Self::Queue | Self::GuestQueue => ([22; 16], [23; 16]),
             Self::DeadLetter => ([27; 16], [28; 16]),
+            Self::Events => ([32; 16], [33; 16]),
+            Self::EventCatalog => ([37; 16], [38; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -456,6 +485,8 @@ impl Namespace {
                 Self::Kv => [17; 16],
                 Self::Queue | Self::GuestQueue => [24; 16],
                 Self::DeadLetter => [29; 16],
+                Self::Events => [34; 16],
+                Self::EventCatalog => [39; 16],
             })?,
             voters: (0..INITIAL_VOTERS)
                 .map(|index| {
@@ -471,6 +502,12 @@ impl Namespace {
 }
 
 /// Bounds for the selected single-group namespaces.
+/// EventStream sources and the effect lane run on the shared durable work
+/// scheduler; the other targets leave it off.
+pub fn effects(target: Target) -> Option<RaftEffectOptions> {
+    (target == Target::Events).then(RaftEffectOptions::default)
+}
+
 pub fn limits(target: Target) -> CellGroupNodeLimits {
     let groups = target.namespaces().len();
     CellGroupNodeLimits {
