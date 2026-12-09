@@ -33,10 +33,7 @@ impl Call {
     /// A source operation `events-{operation}`, or the effect command, with
     /// `fields` beside the path and operation.
     pub fn new(path: Path, operation: &'static str, fields: Value) -> Result<Self> {
-        let mut client = [0u8; 16];
-        getrandom::fill(&mut client)
-            .map_err(|error| anyhow::anyhow!("events command identity: {error}"))?;
-        let identity = format!("{}:1", hex::encode(client));
+        let identity = format!("{}:1", identity()?);
         let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
         let mut body = json!({"path": path.name(), "operation": operation});
         if operation == EFFECT {
@@ -152,10 +149,27 @@ impl Call {
     }
 }
 
+/// A fresh 128-bit identity in the stream protocol's lowercase hex.
+pub fn identity() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("operation identity: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Send one fresh request through `slot`'s route for `path`.
+pub async fn send(
+    deployment: &Deployment,
+    slot: usize,
+    path: Path,
+    operation: &'static str,
+    fields: Value,
+) -> Result<Value> {
+    let call = Call::new(path, operation, fields)?;
+    call.send(deployment, call.base(deployment, slot)).await
+}
+
 /// The probe's committed effect state, read linearizably through `slot`.
 pub async fn state(deployment: &Deployment, slot: usize) -> Result<Value> {
-    let mut query = [0u8; 16];
-    getrandom::fill(&mut query).map_err(|error| anyhow::anyhow!("query identity: {error}"))?;
     let response = deployment
         .client
         .get(format!(
@@ -163,7 +177,7 @@ pub async fn state(deployment: &Deployment, slot: usize) -> Result<Value> {
             deployment.slots[slot].command
         ))
         .bearer_auth(&deployment.token)
-        .header("x-query-id", hex::encode(query))
+        .header("x-query-id", identity()?)
         .send()
         .await?;
     let status = response.status();
@@ -207,6 +221,7 @@ pub struct Records(BTreeMap<Path, Vec<Record>>);
 
 impl Records {
     /// Record `symbols` for one checked step: `expected` must equal `actual`.
+    /// A refused step carries the probe's typed refusal code.
     pub fn push(
         &mut self,
         path: Path,
@@ -221,6 +236,14 @@ impl Records {
             "{} events {step}: {actual}",
             path.name()
         );
+        let code = match kind {
+            OutcomeKind::Refused => Some(
+                actual["refused"]["code"]
+                    .as_str()
+                    .context("refusal without a typed code")?,
+            ),
+            _ => None,
+        };
         let bytes = serde_json::to_vec(actual)?;
         self.0
             .entry(path)
@@ -228,8 +251,8 @@ impl Records {
             .extend(symbols.iter().map(|&symbol| Record {
                 symbol,
                 identity: format!("{step}/{symbol}"),
-                expected: Outcome::new(kind, &bytes, &bytes, None),
-                observed: Outcome::new(kind, &bytes, &bytes, None),
+                expected: Outcome::new(kind, &bytes, &bytes, code),
+                observed: Outcome::new(kind, &bytes, &bytes, code),
                 proof: proof.into(),
                 duplicate_commits: 0,
             }));

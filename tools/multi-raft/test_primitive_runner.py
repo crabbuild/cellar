@@ -908,6 +908,16 @@ class PlanningTests(unittest.TestCase):
             self.assertTrue(deployment["operator_credentials"])
             self.assertNotIn("clock_control", deployment)
 
+    def test_case5_retry_deploys_the_events_target(self):
+        for entry, redeploys in (("outbox-inbox", False), ("event-stream", True)):
+            executions = runner.plan(self.inventory, [entry], ["retry"])
+            self.assertEqual(len(executions), 16)
+            for execution in executions:
+                deployment = runner.voter_deployment(execution)
+                with self.subTest(entry):
+                    self.assertEqual(deployment["target"], "events")
+                    self.assertEqual(deployment.get("physical_controls", False), redeploys)
+
     def test_identified_kv_retry_has_two_stateless_paths(self):
         executions = runner.plan(self.inventory, ["kv-stateless-identity"], ["retry"])
         self.assertEqual(len(executions), 16)
@@ -1471,6 +1481,70 @@ class FaultControlTests(unittest.TestCase):
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "within one day"):
                 control.request_fields(encoded({**request, "offset_ms": offset}), 1)
 
+    def test_only_a_redeploy_selects_a_known_deployment(self):
+        request = {"sequence": 1, "action": "redeploy", "slot": 0, "process": "c" * 64}
+        encoded = lambda value: json.dumps(value).encode()
+        self.assertEqual(control.request_fields(encoded({**request, "selection": "successor"}), 1),
+                         ("redeploy", 0, "c" * 64, None, "successor"))
+        for selection in ("initial", None, ["successor"]):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, "Unknown deployment"):
+                control.request_fields(encoded({**request, "selection": selection}), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded(request), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded({**request, "action": "stop", "selection": "successor"}), 1)
+
+    def test_development_redeploy_stops_every_voter_before_any_starts(self):
+        events = []
+
+        class Child:
+            def __init__(self, slot):
+                self.slot, self.code = slot, None
+
+            def poll(self):
+                return self.code
+
+            def send_signal(self, number):
+                events.append(("signal", self.slot, number))
+                self.code = 0
+
+            def wait(self, timeout):
+                return self.code
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = lab.Development(Path(directory) / "private", {}, None, "managed", {"target": "events"})
+            voters = []
+            for slot in range(3):
+                config = platform.private / f"slot-{slot}.json"
+                lab.write_json(config, {"slot": slot, "target": "events"})
+                voters.append({"slot": slot, "plan": {"id": f"{slot}" * 64}, "config": config,
+                               "process": Child(slot)})
+            platform.voters = voters
+            def started(voter):
+                selection = json.loads(voter["config"].read_text())["selection"]
+                events.append(("start", voter["slot"], selection))
+                voter["process"] = Child(voter["slot"])
+
+            def waited(voter, deadline, ready, restart_exits):
+                events.append(("wait", voter["slot"], ready, restart_exits))
+            with patch.object(platform, "start", side_effect=started), \
+                    patch.object(platform, "wait", side_effect=waited):
+                with self.assertRaisesRegex(lab.RunnerError, "slot 0 of an events deployment"):
+                    platform.control_voter("redeploy", 1, "1" * 64, None, "successor")
+                with self.assertRaisesRegex(lab.RunnerError, "Only a redeploy selects"):
+                    platform.control_voter("stop", 0, "0" * 64, None, "successor")
+                self.assertEqual(events, [])
+                result = platform.control_voter("redeploy", 0, "0" * 64, None, "successor")
+        stops = [("signal", slot, signal.SIGTERM) for slot in range(3)]
+        starts = [("start", slot, "successor") for slot in range(3)]
+        waits = [("wait", slot, True, False) for slot in range(3)]
+        self.assertEqual(events, stops + starts + waits)
+        self.assertEqual(result["process"], "0" * 64)
+        timing = result["redeploy"]
+        self.assertEqual(timing["selection"], "successor")
+        self.assertLessEqual(timing["stopped_ns"], timing["started_ns"])
+        self.assertLessEqual(timing["started_ns"], timing["ready_ns"])
+
     def test_guest_mailbox_consumes_an_atomic_request_and_refuses_symlinks(self):
         class Lab:
             def run(self, script, data=None, timeout=10):
@@ -1715,6 +1789,52 @@ class DockerContractTests(unittest.TestCase):
         docker.require_lab_capacity(Lab(), 3)
         with self.assertRaisesRegex(lab.RunnerError, "6 CPUs and 14.5 GiB for 4 voters"):
             docker.require_lab_capacity(Lab(), 4)
+
+    def test_docker_redeploy_stops_every_voter_before_pushing_the_selection(self):
+        commands, pushed = [], []
+        containers = [char * 64 for char in "abc"]
+        states = dict.fromkeys(containers, "running")
+
+        class Lab:
+            def docker(self, *args, timeout):
+                commands.append(args)
+                if args[0] == "inspect":
+                    return "\n".join(
+                        f"{name} {states[name]} "
+                        + json.dumps({docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: str(slot)})
+                        for slot, name in enumerate(args[-3:]))
+                return "0" if args[0] == "wait" else ""
+
+            def push(self, root, files):
+                commands.append(("push",))
+                pushed.append((root, {name: json.loads(data) for name, (data, _) in files.items()}))
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "unused", "/guest", Path(directory) / "private",
+                                     "managed", {"target": "events"}, "owned")
+            platform.voters = [{"slot": slot, "container": name, "configuration": {"slot": slot},
+                                "plan": {"id": name, "voter_sha256": "v"}}
+                               for slot, name in enumerate(containers)]
+            waits = []
+            identity = lambda voter, digest: voter["plan"]
+            with patch.object(platform, "wait", side_effect=lambda voter, *args, **kwargs: waits.append(
+                    (voter["slot"], args, kwargs))), patch.object(platform, "identity", side_effect=identity):
+                states[containers[2]] = "exited"
+                with self.assertRaisesRegex(lab.RunnerError, "Slot 2 is not an owned running voter"):
+                    platform.control_voter("redeploy", 0, containers[0], None, "successor")
+                self.assertEqual([args[0] for args in commands], ["inspect"])
+                states[containers[2]] = "running"
+                commands.clear()
+                result = platform.control_voter("redeploy", 0, containers[0], None, "successor")
+        stops = [(command, name) for name in containers for command in ("stop", "wait")]
+        self.assertEqual([(args[0], args[-1]) for args in commands[1:7]], stops)
+        self.assertEqual(commands[7], ("push",))
+        self.assertEqual([args for args in commands[8:]], [("start", name) for name in containers])
+        self.assertEqual(pushed, [(platform.root, {f"slot-{slot}/config.json": {"slot": slot, "selection": "successor"}
+                                                   for slot in range(3)})])
+        self.assertEqual(waits, [(slot, (120,), {"ready": True, "restart_exits": False}) for slot in range(3)])
+        self.assertEqual(result["process"], containers[0])
+        self.assertEqual(result["redeploy"]["selection"], "successor")
 
     def test_control_checks_the_plan_container_and_network_before_acting(self):
         commands = []

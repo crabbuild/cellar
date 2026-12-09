@@ -717,7 +717,8 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     for event in events:
         kind = event.get("kind") if isinstance(event, dict) else None
         require(isinstance(kind, str), "Invalid fault event kind")
-        details = " clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS else ""
+        details = (" clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS
+                   else " redeploy" if kind == "successor-selected" else "")
         if guest_archive and kind in ("commit-reply-lost", "same-id-reconciled"):
             details = " guest_archive"
         if guest_sql_child and kind in ("commit-reply-lost", "same-id-reconciled"):
@@ -1568,25 +1569,71 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
                 and records[0]["observed"]["state_sha256"] == sha(state),
                 "Queue batch member lacks its successor settlement")
 
-def check_outbox_retry(ledger, observations, entry, scenario, config):
-    """The probe sources its own stream and catalog groups, and one effect
-    command lost its committed reply and replayed under its original identity."""
-    if (entry["id"], scenario, config["backend"]) != ("outbox-inbox", "retry", "cell-group-raft"):
+# Case 5's entries each lose one committed reply and replay it under its
+# original identity: an outbox effect command or a stream acknowledgment.
+EVENT_REPLAYS = {"outbox-inbox": "cellar::sdk::CommandContext::emit",
+                 "event-stream": "cellar::sdk::event_stream::Subscription::ack"}
+STREAM_SUCCESSOR = "cellar::sdk::Registry::raft_event_stream_successor"
+STREAM_RESOURCE = re.compile(r"[0-9a-f]{32}")
+
+
+def check_event_retry(ledger, observations, entry, scenario, config):
+    """The probe sources its own stream and catalog groups, and one command
+    lost its committed reply and replayed under its original identity."""
+    symbol = EVENT_REPLAYS.get(entry["id"])
+    if symbol is None or (scenario, config["backend"]) != ("retry", "cell-group-raft"):
         return
     groups = [group["history"].split("/") for group in observations["groups"]]
     require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
             and {group[0] for group in groups} == {"probe", "events", "catalog"}
             and len({group[1] for group in groups}) == 3,
-            "Outbox coverage needs separate probe, stream and catalog histories")
+            "Event coverage needs separate probe, stream and catalog histories")
     expected = ["commit-reply-lost", "same-id-reconciled"]
     events = [event for event in observations["events"] if event["kind"] in expected]
     require([event["kind"] for event in events] == expected
             and len(events[0]["subjects"]) == 1 and events[1]["subjects"] == events[0]["subjects"],
-            "Outbox reply loss must precede the replay of one original effect command")
-    symbol = "cellar::sdk::CommandContext::emit"
+            "A lost reply must precede the replay of one original command")
     require(any(row["symbol"] == symbol and row["identity"] == f'{events[0]["subjects"][0]}/{symbol}'
                 and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
-            "Outbox replay identity lacks its original committed effect")
+            "Replay identity lacks its original committed command")
+
+
+def check_stream_successor(ledger, observations, entry, scenario, config):
+    """After the replay every stream voter restarted onto the declared
+    successor, activated it under the class schemas admitted before the
+    restart, and the path then served the successor."""
+    if (entry["id"], scenario, config["backend"]) != ("event-stream", "retry", "cell-group-raft"):
+        return
+    kinds = [event["kind"] for event in observations["events"]]
+    require(kinds.count("successor-selected") == 1 and "same-id-reconciled" in kinds
+            and kinds.index("successor-selected") > kinds.index("same-id-reconciled"),
+            "Stream recovery needs one successor redeploy after the replay")
+    event = observations["events"][kinds.index("successor-selected")]
+    cut = event["redeploy"]
+    fields(cut, "selection stopped_ns started_ns ready_ns retired selected admitted voters", "successor redeploy")
+    times = [cut[name] for name in ("stopped_ns", "started_ns", "ready_ns")]
+    require(cut["selection"] == "successor" and all(type(time) is int for time in times)
+            and 0 < times[0] < times[1] < times[2]
+            and matches(cut["retired"], STREAM_RESOURCE) and matches(cut["selected"], STREAM_RESOURCE)
+            and cut["retired"] != cut["selected"],
+            "Invalid successor redeploy cut")
+    admitted = cut["admitted"]
+    require(isinstance(admitted, dict) and set(admitted) == {"probe", "events", "catalog"}
+            and all(matches(digest, SHA) for digest in admitted.values()),
+            "Successor redeploy lacks the class schemas admitted before it")
+    stream = next(group for group in observations["groups"] if group["history"].startswith("events/"))
+    voters = array(cut["voters"], 3, "redeployed voters")
+    for voter in voters:
+        fields(voter, "process resource state schemas", "redeployed voter")
+        require(voter["resource"] == cut["selected"] and voter["state"] == "active"
+                and voter["schemas"] == admitted,
+                "A redeployed voter did not activate the successor under its admitted schemas")
+    require(len(voters) == 3 and event["subjects"] == [voter["process"] for voter in voters]
+            and set(event["subjects"]) == set(stream["voters"]),
+            "Successor redeploy must restart every stream voter")
+    require(any(row["symbol"] == STREAM_SUCCESSOR and row["identity"] == f"successor-admin/{STREAM_SUCCESSOR}"
+                and row["observed"]["outcome"] == "observed" for row in ledger["records"]),
+            "Stream recovery lacks the successor's observation")
 
 
 def check_queue_clock(ledger, observations, entry, scenario, config):
@@ -1710,7 +1757,8 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_queue_groups(observations, entry, scenario, config)
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
-        check_outbox_retry(ledger, observations, entry, scenario, config)
+        check_event_retry(ledger, observations, entry, scenario, config)
+        check_stream_successor(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -1732,6 +1780,7 @@ JOURNAL_RULES = {
     "process-resumed": ((("container", "unpause", None, None),),),
     "old-writers-fenced": ((("container", "destroy", None, None),),),
     "joined-close": ((("container", "die", "exitCode", {"0"}),),),
+    "successor-selected": ((("container", "die", "exitCode", {"0"}), ("container", "start", None, None)),),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
@@ -1930,7 +1979,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_queue_groups(observations, entry, scenario, config)
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
-    check_outbox_retry(ledger, observations, entry, scenario, config)
+    check_event_retry(ledger, observations, entry, scenario, config)
+    check_stream_successor(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

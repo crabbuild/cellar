@@ -320,6 +320,14 @@ ingress. It can confirm the boot before the group has quorum. A successful
 first standby start returns the capacity attestation and operator endpoint
 for the membership step.
 
+Both platforms also handle `redeploy` on slot 0 of an `events` deployment.
+It stops the three original voters with SIGTERM and requires each to exit 0,
+selects the declared successor in each voter's deployment configuration, then
+starts all three and waits for each to serve. No voter starts until all have
+stopped, so the members never run mixed deployments. The reply carries the
+stop, start and ready times. Docker checks each container's identity and
+labels before it acts.
+
 A suspension leaves the voter container and its disk in place. Resume can
 thaw a process that then exits because its lease expired. A lost pause reply
 keeps cleanup responsible for checking the owned container and thawing it
@@ -377,6 +385,7 @@ needs to be paired with this physical run.
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
 | `voter-disk-erased` | `erase` each fenced slot's disk | Every source process ID | The runner finds each disk absent |
 | `joined-close` | `stop` with SIGTERM, then check the joined shutdown | Process IDs | `die` with exit code 0 |
+| `successor-selected` | `redeploy` the three original voters onto the declared successor. Each must bind the active successor under the class schemas it admitted before the restart. | The three process IDs | `die` with exit code 0, then `start`, of each |
 
 The remaining faults are application-level observations: movement, archive debt,
 reclamation, restoration, tokens and cancellation. Each scenario slice defines
@@ -452,7 +461,7 @@ when run; the [case driver map](#case-driver-map) lists them.
 
 This map records each formal case's entry point, planned cells, delivered
 drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver
-and case 5's outbox and inbox driver. The counts come from
+and case 5's outbox, inbox and EventStream drivers. The counts come from
 `primitive_runner.py plan` over the partial inventory. A cell is
 driver-backed when the runner can deploy a driver for its execution. It
 still needs a passing source-pinned Docker and RustFS run.
@@ -472,7 +481,7 @@ them, and refuses entries without a driver. The gaps come from the
 | 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
 | 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
 | 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry), whose 32 cells passed on Docker at `28875f213` ([evidence](progress.md#guest-queue-retry-cells-of-case-4)). | Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
-| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 48 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. | EventStream driver. The inbox receipt's lost destination reply, stale subscription generations, slow consumers, retained-reader GC, checkpoint pruning, resource deletion and recreation, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
+| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 48 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. Native EventStream retry: each path pages, leases, delays and acknowledges, resets past a lease so the old generation's receipt is refused, and loses and replays one acknowledgment. Recovery holds retention behind a required reader, expires and resets the slower readers once it drains, seals and retires the resource, and redeploys every voter onto its declared successor. | The EventStream driver's 48 cells are not driver-backed yet: its coverage check refuses the entry until `CatalogEntry`, `CatalogListOptions`, `CatalogNamespace` and its `validate`, `CatalogPage`, `CatalogState` and `RetirementProof` are placed. The inbox receipt's lost destination reply, source settlement after restart or transfer, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
 | 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
 | 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
 | 8 `blob_filesystem_recovery_closure` | 0 | 0 | None. Ignored. | No required cells. Payload closure driver. |

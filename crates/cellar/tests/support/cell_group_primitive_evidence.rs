@@ -494,6 +494,41 @@ pub(super) struct GuestQueueEvidence {
     pub settlement: Option<serde_json::Value>,
 }
 
+/// The runner's redeploy of the three original voters: the selection it
+/// wrote and the wall times at which it stopped the first voter, started the
+/// first voter and saw all three serve.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RedeployTiming {
+    pub selection: String,
+    pub stopped_ns: u64,
+    pub started_ns: u64,
+    pub ready_ns: u64,
+}
+
+/// One voter's own view after a redeploy: the resource its activated binding
+/// resolved, that resource's catalog state and the class schema digests the
+/// voter admitted.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct RedeployedVoter {
+    pub process: String,
+    pub resource: String,
+    pub state: String,
+    pub schemas: serde_json::Value,
+}
+
+/// A redeploy that selected the declared successor of a retired resource.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct RedeployCut {
+    #[serde(flatten)]
+    pub timing: RedeployTiming,
+    pub retired: String,
+    pub selected: String,
+    /// The class schemas every voter admitted before the restart.
+    pub admitted: serde_json::Value,
+    pub voters: Vec<RedeployedVoter>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum EventEvidence {
@@ -514,6 +549,9 @@ pub(super) enum EventEvidence {
     },
     GuestQueue {
         guest_queue: GuestQueueEvidence,
+    },
+    Redeploy {
+        redeploy: RedeployCut,
     },
 }
 

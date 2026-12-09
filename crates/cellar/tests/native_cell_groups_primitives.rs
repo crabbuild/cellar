@@ -71,6 +71,8 @@ mod primitive_relay;
 mod primitive_replacement;
 #[path = "support/cell_group_primitive_sql.rs"]
 mod primitive_sql;
+#[path = "support/cell_group_primitive_stream.rs"]
+mod primitive_stream;
 
 /// The validator's negative suite. Lowering it requires reviewing case 31.
 const COVERAGE_REJECTION_TESTS: usize = 15;
@@ -499,14 +501,16 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     .await
 }
 
-/// CG-17 case 5's outbox and inbox retry through all three public paths. Its
-/// EventStream cells have no driver yet, so a plan naming them is refused.
-/// Without a plan it checks the driver's inventory coverage.
+/// CG-17 case 5's outbox, inbox and EventStream retry through all three
+/// public paths. Without a plan it checks both drivers' inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
     primitive_driver::run_case(
         "primitives_event_stream_outbox_inbox_replay",
-        vec![Box::new(primitive_outbox::Outbox::default())],
+        vec![
+            Box::new(primitive_outbox::Outbox::default()),
+            Box::new(primitive_stream::Stream::default()),
+        ],
     )
     .await
 }

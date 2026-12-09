@@ -14,6 +14,9 @@ import threading
 CONTROL_ENV = "CELLAR_PRIMITIVE_CONTROL"
 REQUEST_BYTES = 4096
 CLOCK_OFFSET_LIMIT_MS = 86_400_000
+# Deployments a redeploy may select. Each names definitions the voter
+# declared before its first admission, so the class schema is unchanged.
+SELECTIONS = ("successor",)
 
 
 class LocalMailbox:
@@ -50,20 +53,31 @@ def clock_offset(value):
     return value
 
 
+def deployment_selection(value):
+    if value not in SELECTIONS:
+        raise ValueError("Unknown deployment selection")
+    return value
+
+
 def request_fields(data, sequence):
     if len(data) > REQUEST_BYTES:
         raise ValueError("Primitive control request exceeds its size limit")
     value = json.loads(data)
     fields = {"sequence", "action", "slot", "process"}
     setting_clock = isinstance(value, dict) and value.get("action") in ("clock-offset", "clock-offset-voters")
+    redeploying = isinstance(value, dict) and value.get("action") == "redeploy"
     if setting_clock:
         fields.add("offset_ms")
+    if redeploying:
+        fields.add("selection")
     if (not isinstance(value, dict) or set(value) != fields
             or type(value["sequence"]) is not int or value["sequence"] != sequence
             or type(value["slot"]) is not int or not isinstance(value["action"], str)
             or not isinstance(value["process"], str)):
         raise ValueError("Invalid or out-of-order primitive control request")
     args = value["action"], value["slot"], value["process"]
+    if redeploying:
+        return (*args, None, deployment_selection(value["selection"]))
     return (*args, clock_offset(value["offset_ms"])) if setting_clock else args
 
 def planned_voter(voters, slot, process):

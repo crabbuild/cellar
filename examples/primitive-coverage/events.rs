@@ -11,10 +11,13 @@
 //! the same named probes through the exported class, and send the effect
 //! command through this voter's `RaftCells` handle with the caller's identity.
 use crate::application::digest;
-use crate::configuration::{Config, Namespace, PROBE, SCRIPT};
+use crate::configuration::{Config, Namespace, Selection, PROBE, SCRIPT};
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::sdk::{consensus::*, event_stream as events, Context, OutboxOptions, OutboxRevision};
+use cellar::sdk::{
+    consensus::*, event_stream as events, Application, Context, OutboxOptions, OutboxRevision,
+    Registry,
+};
 use cellar_native::cell_id::Namespace as CellNamespace;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -36,8 +39,16 @@ pub const OPERATIONS: &[&str] = &[
 pub const EMIT: &str = "effects-emit";
 pub const RECEIVE: &str = "effects-receive";
 pub const STATE: &str = "effects-state";
+/// A stateless route that answers from the serving voter's own binding.
+pub const VOTER: &str = "stream-voter";
 const LANE: &str = "effects";
-const STREAM: &str = "E0";
+/// The binding of the first resource, the one every stream operation uses.
+pub(crate) const STREAM: &str = "E0";
+/// The first resource's successor identity, beyond every initial identity.
+const SUCCESSOR_ID: usize = 0x11;
+/// Each public path consumes its own subscription, so one path's progress
+/// never changes another's expected acknowledgment.
+const READERS: [&str; 3] = ["sdk", "native", "axum"];
 const SENT: &str = "effects/sent";
 const RECEIVED: &str = "effects/received";
 /// Development-only deployment keys shared by every voter of the fixture.
@@ -45,8 +56,8 @@ pub const SENDER_SEED: [u8; 32] = [61; 32];
 pub const RECEIVER_SEED: [u8; 32] = [62; 32];
 
 #[derive(Serialize, Deserialize)]
-struct Note {
-    key: String,
+pub(crate) struct Note {
+    pub(crate) key: String,
 }
 
 impl events::Event for Note {
@@ -58,7 +69,7 @@ impl events::Event for Note {
     }
 }
 
-fn binding(index: usize) -> events::Binding {
+pub(crate) fn binding(index: usize) -> events::Binding {
     events::Binding {
         environment: format!("E{index}"),
         resource: events::Resource {
@@ -72,29 +83,71 @@ fn binding(index: usize) -> events::Binding {
         grant: "owner".into(),
         publish: true,
         read: true,
-        subscriptions: vec!["consumer".into()],
+        // One reader per public path, and the required reader revision 2 adds.
+        subscriptions: READERS
+            .iter()
+            .chain([&crate::streams::PINNED])
+            .map(|&name| name.into())
+            .collect(),
         administer: true,
+    }
+}
+
+/// Revision 1 of a resource's definition under the given identity.
+pub(crate) fn definition(index: usize, id: String) -> events::Definition {
+    let mut resource = binding(index).resource;
+    resource.id = id;
+    events::Definition {
+        resource,
+        revision: 1,
+        retention: events::Retention::Bounded,
+        max_bytes: 64 << 10,
+        max_records: 100,
+        max_age_ms: 3_600_000,
+        grants: vec![events::Grant::from_binding(&binding(index))],
+        subscriptions: READERS
+            .iter()
+            .map(|&name| events::SubscriptionDefinition {
+                name: name.into(),
+                start: events::Start::Earliest,
+                required: false,
+            })
+            .collect(),
     }
 }
 
 /// One initial definition per probe cell, in the registry's sorted order.
 pub fn definitions(occupancy: usize) -> Vec<events::Definition> {
     (0..occupancy)
-        .map(|index| events::Definition {
-            resource: binding(index).resource,
-            revision: 1,
-            retention: events::Retention::Bounded,
-            max_bytes: 64 << 10,
-            max_records: 100,
-            max_age_ms: 3_600_000,
-            grants: vec![events::Grant::from_binding(&binding(index))],
-            subscriptions: vec![events::SubscriptionDefinition {
-                name: "consumer".into(),
-                start: events::Start::Earliest,
-                required: false,
-            }],
-        })
+        .map(|index| definition(index, binding(index).resource.id))
         .collect()
+}
+
+/// The first resource's declared successor: the same name in the same catalog
+/// under a new identity. Only a redeploy after retiring the first resource
+/// selects it.
+pub(crate) fn successor() -> events::Definition {
+    definition(0, format!("{SUCCESSOR_ID:032x}"))
+}
+
+/// The definitions a deployment activates for the runner's selection. The
+/// other resources keep their initial definitions across a redeploy.
+pub fn deployed(occupancy: usize, selection: Selection) -> Vec<events::Definition> {
+    let mut definitions = definitions(occupancy);
+    if selection == Selection::Successor {
+        definitions[0] = successor();
+    }
+    definitions
+}
+
+/// Declare every resource and the first one's successor before any
+/// deployment is admitted, so a redeploy changes the selection but not the
+/// class schema.
+pub fn declare(mut registry: Registry, occupancy: usize) -> Result<Registry> {
+    for initial in definitions(occupancy) {
+        registry = registry.raft_event_stream(initial)?;
+    }
+    registry.raft_event_stream_successor(&binding(0).resource, successor())
 }
 
 /// Name-resolved bindings, as an application declares them.
@@ -147,6 +200,9 @@ fn label(bytes: &[u8]) -> Result<&str> {
 pub struct Effects {
     durability: Durability,
     occupancy: usize,
+    selection: Selection,
+    /// The admitted registry, whose stream class schema a redeploy keeps.
+    registry: Mutex<Option<Arc<Registry>>>,
     cells: RwLock<Option<RaftCells>>,
     sink: RwLock<Option<Arc<RaftNativeEffectSink>>>,
     configured: Mutex<Option<Value>>,
@@ -158,6 +214,8 @@ impl Effects {
         Ok(Arc::new(Self {
             durability: config.durability()?,
             occupancy: config.occupancy.context("events occupancy")?,
+            selection: config.selection,
+            registry: Mutex::new(None),
             cells: RwLock::new(None),
             sink: RwLock::new(None),
             configured: Mutex::new(None),
@@ -187,6 +245,44 @@ impl Effects {
         Ok(())
     }
 
+    pub fn observe(&self, registry: Arc<Registry>) -> Result<()> {
+        *self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("effect registry poisoned"))? = Some(registry);
+        Ok(())
+    }
+
+    /// The compiled initial resources, the deployed ones and the class
+    /// schemas the host admitted. A redeploy changes only the deployed ones.
+    fn deployment(&self) -> Result<Value> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("effect registry poisoned"))?
+            .clone()
+            .context("unadmitted registry")?;
+        let mut schemas = serde_json::Map::new();
+        for namespace in [Namespace::Probe, Namespace::Events, Namespace::EventCatalog] {
+            let class = registry.resolve_raft_class(namespace.class())?;
+            schemas.insert(
+                namespace.name().into(),
+                json!(hex::encode(class.schema_digest())),
+            );
+        }
+        let ids = |definitions: &[events::Definition]| -> Vec<String> {
+            definitions
+                .iter()
+                .map(|definition| definition.resource.id.clone())
+                .collect()
+        };
+        Ok(json!({
+            "definitions": ids(registry.raft_event_definitions()),
+            "resources": ids(&deployed(self.occupancy, self.selection)),
+            "schemas": schemas,
+        }))
+    }
+
     /// The configured target and keys, and every delivery attempt, in order.
     pub fn observation(&self) -> Result<Value> {
         let configured = self
@@ -199,7 +295,11 @@ impl Effects {
             .lock()
             .map_err(|_| anyhow::anyhow!("effect deliveries poisoned"))?
             .clone();
-        Ok(json!({"configured": configured, "deliveries": deliveries}))
+        Ok(json!({
+            "configured": configured,
+            "deliveries": deliveries,
+            "deployment": self.deployment()?,
+        }))
     }
 
     /// Send the effect command with the caller's identity. A replay of the same
@@ -275,7 +375,7 @@ impl RaftEffectSink for Effects {
 
 /// Add the storage operations and the self-addressed effect lane to the probe.
 pub fn register(mut class: RaftClass, effects: &Arc<Effects>) -> Result<RaftClass> {
-    for &operation in OPERATIONS {
+    for &operation in OPERATIONS.iter().chain(crate::streams::OPERATIONS) {
         class = class.json_cell_rpc(operation, digest(operation))?;
     }
     let sender = Arc::new(RaftEffectSigningKey::new(SENDER_SEED)?);
@@ -473,32 +573,37 @@ pub async fn respond(
     operation: &str,
     body: &[u8],
 ) -> (u16, Value) {
-    let request = match serde_json::from_slice::<Request>(body) {
-        Ok(request) if request.path == adapter && request.operation == operation => request,
+    let routed = serde_json::from_slice::<Value>(body)
+        .is_ok_and(|request| request["path"] == adapter && request["operation"] == operation);
+    if !routed {
+        return (
+            400,
+            json!({"error": "request names another events operation or path"}),
+        );
+    }
+    let result = match operation {
+        EMIT => match serde_json::from_slice::<Request>(body) {
+            Ok(request) => effects.command(&request).await,
+            Err(error) => Err(error.into()),
+        },
+        // Redeploy evidence comes from this voter's own binding, not the probe's.
+        VOTER => crate::streams::voter(context).await,
         _ => {
-            return (
-                400,
-                json!({"error": "request names another events operation or path"}),
-            )
+            async {
+                let reply = context
+                    .exported_namespace(PROBE)?
+                    .get_by_name("p0")
+                    .rpc(
+                        context,
+                        format!("events-{operation}"),
+                        RpcData::Json(std::str::from_utf8(body)?.into()),
+                    )
+                    .await?;
+                let mut reply = cellar::sdk::decode_rpc_result(&reply)?.to_json()?;
+                reply.get_mut("ok").map(Value::take).context("probe result")
+            }
+            .await
         }
-    };
-    let result = if operation == EMIT {
-        effects.command(&request).await
-    } else {
-        async {
-            let reply = context
-                .exported_namespace(PROBE)?
-                .get_by_name("p0")
-                .rpc(
-                    context,
-                    format!("events-{operation}"),
-                    RpcData::Json(std::str::from_utf8(body)?.into()),
-                )
-                .await?;
-            let mut reply = cellar::sdk::decode_rpc_result(&reply)?.to_json()?;
-            reply.get_mut("ok").map(Value::take).context("probe result")
-        }
-        .await
     };
     match result {
         Ok(value) => (200, json!({"ok": value})),
@@ -508,6 +613,9 @@ pub async fn respond(
 
 /// The probe's JSON operations: the method names the request's operation.
 pub async fn invoke(context: &Context, method: &str, input: &str) -> Result<Value> {
+    if method.starts_with("events-stream-") {
+        return crate::streams::invoke(context, method, input).await;
+    }
     let request: Request = serde_json::from_str(input)?;
     ensure!(
         method.strip_prefix("events-") == Some(request.operation.as_str()),

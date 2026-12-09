@@ -21,6 +21,7 @@ mod ingress;
 mod kv;
 mod replacement_diagnostic;
 mod sql;
+mod streams;
 
 use anyhow::{Context as _, Result};
 use cellar::raft::hosting::HostRaft;

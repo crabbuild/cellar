@@ -137,6 +137,21 @@ impl Faults {
         });
     }
 
+    /// The successor deployment every original voter activated, attached to
+    /// every cell because the runner restarted all three.
+    pub(super) fn redeploy(&mut self, cut: evidence::RedeployCut) {
+        self.events.push(Fault {
+            path: None,
+            kind: "successor-selected",
+            subjects: cut
+                .voters
+                .iter()
+                .map(|voter| voter.process.clone())
+                .collect(),
+            evidence: Some(evidence::EventEvidence::Redeploy { redeploy: cut }),
+        });
+    }
+
     pub(super) fn kv_ttl(
         &mut self,
         path: Path,
@@ -790,7 +805,7 @@ pub(super) async fn run_execution(
     // Occupancy is verified by observation before any scenario step.
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
-    } else if entries.contains("outbox-inbox") {
+    } else if entries.contains("outbox-inbox") || entries.contains("event-stream") {
         &["probe", "events", "catalog"]
     } else if entries.contains("sql-binding") {
         &["probe", "sql"]

@@ -383,8 +383,6 @@
         "cellar::sdk::event_stream::Subscription::ack",
         "cellar::sdk::event_stream::Subscription::retry",
         "cellar::sdk::event_stream::Subscription::extend_until",
-        "cellar::sdk::consensus::RaftCells::activate_event_generation",
-        "cellar::sdk::Node::activate_event_resources",
         "cellar::sdk::Application::raft_event_definitions",
         "cellar::sdk::Context::stream",
         "cellar::sdk::EventLimits",
@@ -2910,7 +2908,9 @@
         "cellar::sdk::consensus::RaftNodeShutdownReport",
         "cellar::sdk::consensus::VoterPolicy",
         "cellar::sdk::SignedPeerTransport",
-        "cellar::sdk::SignedPeerTransport::from_clients"
+        "cellar::sdk::SignedPeerTransport::from_clients",
+        "cellar::sdk::consensus::RaftCells::activate_event_generation",
+        "cellar::sdk::Node::activate_event_resources"
       ],
       "owners": [
         "crates/cellar/sdk.rs",
@@ -2931,7 +2931,9 @@
         "crates/cellar/node/mod.rs",
         "crates/cellar/observability/event_metrics.rs",
         "crates/cellar/runtime/generation.rs",
-        "crates/cellar/runtime/policy.rs"
+        "crates/cellar/runtime/policy.rs",
+        "crates/cellar/node/event_resources.rs",
+        "crates/cellar/application/consensus/group_client/event_activation.rs"
       ],
       "schemas": [],
       "bindings": [

@@ -30,6 +30,21 @@ UNSPECIFIED_CASES = frozenset({
 })
 
 
+def successor_cut(voters):
+    schemas = {name: coverage.sha(name.encode()) for name in ("probe", "events", "catalog")}
+    return {"selection": "successor", "stopped_ns": 1, "started_ns": 2, "ready_ns": 3,
+            "retired": f"{1:032x}", "selected": f"{0x11:032x}", "admitted": schemas,
+            "voters": [{"process": voter, "resource": f"{0x11:032x}", "state": "active", "schemas": dict(schemas)}
+                       for voter in voters]}
+
+
+def successor_record():
+    symbol = coverage.STREAM_SUCCESSOR
+    observed = {"outcome": "observed", "result_sha256": "a" * 64, "state_sha256": "b" * 64, "error_code": None}
+    return {"symbol": symbol, "identity": f"successor-admin/{symbol}", "expected": observed,
+            "observed": dict(observed), "proof": "none", "duplicate_commits": 0}
+
+
 def docker_event(kind, action, subject, *, time_ns=1, **attributes):
     if kind == "network":
         actor = {"ID": "f" * 64, "Attributes": {"container": subject, **attributes}}
@@ -923,8 +938,8 @@ class CoverageTests(unittest.TestCase):
                      "cells": config["occupancy"]}
                     for index, name in enumerate(("probe", "queue", "dlq"))
                 ]
-            outbox = (entry["id"], scenario) == ("outbox-inbox", "retry") and raft
-            if outbox:
+            event_retry = entry["id"] in coverage.EVENT_REPLAYS and scenario == "retry" and raft
+            if event_retry:
                 observations["groups"] = [
                     {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
                      "cells": config["occupancy"]}
@@ -947,7 +962,7 @@ class CoverageTests(unittest.TestCase):
             if sql_child is not None and config["minimum"] == "s3":
                 sql_child["s3"] = guest_s3_child_witness(sql_child, process_ids, config, named=False)
             replay = ((coverage.GUEST_SQL_SYMBOLS[entry["id"]], "committed") if guest_sql
-                      else ("cellar::sdk::CommandContext::emit", "committed") if outbox
+                      else (coverage.EVENT_REPLAYS[entry["id"]], "committed") if event_retry
                       else coverage.sql_kv_reply_record(entry["id"], config["path"]))
             if replay and scenario in ("retry", "leader"):
                 symbol, kind = replay
@@ -993,6 +1008,11 @@ class CoverageTests(unittest.TestCase):
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered
+            if event_retry and entry["id"] == "event-stream":
+                events = observations["events"]
+                events.append({"sequence": len(events) + 1, "kind": "successor-selected",
+                               "subjects": process_ids[:3], "redeploy": successor_cut(process_ids[:3])})
+                records.append(successor_record())
             if guest_named:
                 observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3], config)
             if guest_queue:
@@ -1983,23 +2003,64 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
             coverage.check_queue_groups(observations, entry, "retry", config)
 
-    def test_outbox_retry_needs_its_own_stream_groups_and_one_replayed_effect(self):
-        symbol = "cellar::sdk::CommandContext::emit"
-        records = [{"symbol": symbol, "identity": f"c:1/{symbol}", "observed": {"outcome": "committed"}}]
-        observation = {"groups": [{"history": name} for name in ("probe/a/1", "events/b/1", "catalog/c/1")],
+    def test_event_retry_needs_its_own_stream_groups_and_one_replayed_command(self):
+        for entry_id, symbol in coverage.EVENT_REPLAYS.items():
+            records = [{"symbol": symbol, "identity": f"c:1/{symbol}", "observed": {"outcome": "committed"}}]
+            observation = {"groups": [{"history": name} for name in ("probe/a/1", "events/b/1", "catalog/c/1")],
+                           "events": [{"kind": kind, "subjects": ["c:1"]}
+                                      for kind in ("commit-reply-lost", "same-id-reconciled")]}
+            entry, config = {"id": entry_id}, {"backend": "cell-group-raft"}
+
+            def check():
+                coverage.check_event_retry({"records": records}, observation, entry, "retry", config)
+
+            check()
+            for change, expected in (
+                    (lambda: observation["groups"][2].update(history="catalog/b/2"), "stream and catalog histories"),
+                    (lambda: observation["events"].reverse(), "precede the replay"),
+                    (lambda: observation["events"][1].update(subjects=["d:1"]), "one original command"),
+                    (lambda: records[0].update(identity=f"d:1/{symbol}"), "original committed command")):
+                saved = copy.deepcopy((observation, records))
+                change()
+                with self.subTest(entry_id, expected=expected), \
+                        self.assertRaisesRegex(coverage.CoverageError, expected):
+                    check()
+                observation, records = saved
+
+    def test_stream_successor_needs_every_voter_on_the_successor_under_its_admitted_schemas(self):
+        voters = ["p1", "p2", "p3"]
+        observation = {"groups": [{"history": "events/b/1", "voters": list(voters)}],
                        "events": [{"kind": kind, "subjects": ["c:1"]}
-                                  for kind in ("commit-reply-lost", "same-id-reconciled")]}
-        entry, config = {"id": "outbox-inbox"}, {"backend": "cell-group-raft"}
+                                  for kind in ("commit-reply-lost", "same-id-reconciled")]
+                       + [{"kind": "successor-selected", "subjects": list(voters), "redeploy": successor_cut(voters)}]}
+        records = [successor_record()]
+        entry, config = {"id": "event-stream"}, {"backend": "cell-group-raft"}
 
         def check():
-            coverage.check_outbox_retry({"records": records}, observation, entry, "retry", config)
+            coverage.check_stream_successor({"records": records}, observation, entry, "retry", config)
+
+        def cut():
+            return observation["events"][2]["redeploy"]
 
         check()
+        coverage.check_stream_successor({"records": []}, observation, {"id": "outbox-inbox"}, "retry", config)
         for change, expected in (
-                (lambda: observation["groups"][2].update(history="catalog/b/2"), "stream and catalog histories"),
-                (lambda: observation["events"].reverse(), "precede the replay"),
-                (lambda: observation["events"][1].update(subjects=["d:1"]), "one original effect"),
-                (lambda: records[0].update(identity=f"d:1/{symbol}"), "original committed effect")):
+                (lambda: observation["events"].pop(), "one successor redeploy after the replay"),
+                (lambda: observation["events"].insert(1, observation["events"].pop()),
+                 "one successor redeploy after the replay"),
+                (lambda: cut().update(selection="initial"), "Invalid successor redeploy cut"),
+                (lambda: cut().update(started_ns=1), "Invalid successor redeploy cut"),
+                (lambda: cut().update(selected=cut()["retired"]), "Invalid successor redeploy cut"),
+                (lambda: cut().update(extra=1), "Invalid successor redeploy fields"),
+                (lambda: cut()["admitted"].pop("catalog"), "class schemas admitted before it"),
+                (lambda: cut()["voters"][1]["schemas"].update(events="0" * 64), "under its admitted schemas"),
+                (lambda: cut()["voters"][2].update(state="updating"), "under its admitted schemas"),
+                (lambda: cut()["voters"][0].update(resource=cut()["retired"]), "under its admitted schemas"),
+                (lambda: cut()["voters"].pop(), "restart every stream voter"),
+                (lambda: observation["events"][2].update(subjects=["p1", "p2", "p4"]), "restart every stream voter"),
+                (lambda: observation["groups"][0].update(voters=["p1", "p2", "p4"]), "restart every stream voter"),
+                (lambda: records[0].update(identity="admin/" + coverage.STREAM_SUCCESSOR),
+                 "lacks the successor's observation")):
             saved = copy.deepcopy((observation, records))
             change()
             with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
