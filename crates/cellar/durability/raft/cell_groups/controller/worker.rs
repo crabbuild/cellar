@@ -301,6 +301,7 @@ impl Worker {
             return Err(error);
         }
         if self.quarantined.insert(group) {
+            tracing::warn!(?group, %error, "quarantining cell group");
             // Stop application admission first. Runtime revocation then bypasses
             // any waiting apply, fences captured leader authority and refuses
             // new direct/transport work without dropping the RawNode claim.
