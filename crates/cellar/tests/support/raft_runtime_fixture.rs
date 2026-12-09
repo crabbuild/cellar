@@ -5,7 +5,7 @@
 
 use super::fault::{FaultFileSystem, Gate};
 use anyhow::{bail, ensure, Result};
-use cellar::application::consensus::verification::*;
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};

@@ -3,7 +3,7 @@
 //! Archive setup over the declared namespace and its selected live histories.
 use super::super::deadline::Deadline;
 use super::*;
-use crate::application::consensus::RaftNamespaceRegistration;
+use crate::raft::hosting::RaftNamespaceRegistration;
 use crate::raft::{
     catalog::{Catalog, CellGroupArchiveBindingError},
     cell_groups::{

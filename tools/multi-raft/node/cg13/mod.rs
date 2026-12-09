@@ -26,7 +26,7 @@ const NAMESPACE: [u8; 16] = [2; 16];
 const SOURCE_CELLS: [u8; 16] = [8; 16];
 
 /// A group's directory route: history, range and epoch.
-pub(super) type BirthRoute = cellar::application::consensus::verification::cell_groups::GroupRoute;
+pub(super) type BirthRoute = cellar::raft::verification::cell_groups::GroupRoute;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

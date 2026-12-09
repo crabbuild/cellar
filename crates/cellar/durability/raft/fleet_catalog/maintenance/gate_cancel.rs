@@ -8,6 +8,7 @@ use super::super::{
 use super::gate::Gate;
 use super::*;
 use crate::raft::fleet_stop::{FleetStopAction, FleetStopRequest};
+use crate::raft::hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 const KIND: u8 = 79;
@@ -214,12 +215,11 @@ impl FleetCatalog {
         };
         let fence = FleetStopRequest::new(gate.selector(record.fence)?, FleetStopAction::Fence)
             .map_err(|_| FleetCatalogError::Corrupt("restart cancellation selector"))?;
-        let accepted = observer
-            .ok_or(FleetCatalogError::Invalid(
-                "restart cancellation requires observer",
-            ))?
-            .request_peer_fleet_stop(fence, snapshot.revision(), deadline.remaining()?)
-            .await?;
+        let accepted = RaftCellsOperator::new(observer.ok_or(FleetCatalogError::Invalid(
+            "restart cancellation requires observer",
+        ))?)
+        .request_peer_fleet_stop(fence, snapshot.revision(), deadline.remaining()?)
+        .await?;
         if accepted.action() != FleetStopAction::Fence
             || accepted.request() != record.fence
             || accepted.operation() != request.identity.operation

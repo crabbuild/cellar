@@ -2,6 +2,7 @@
 
 //! Returned errors roll back private writes before durable retry publication.
 use super::*;
+use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use std::sync::atomic::AtomicI64;
 
 #[derive(Default)]
@@ -168,7 +169,7 @@ async fn restart_pending(cluster: &mut ManagedCluster, control: &Control) -> Res
         .map(|error| error.to_string())
         .collect::<Vec<_>>();
     for host in &old_hosts {
-        match host.close().await {
+        match RaftCellsOperator::new(host).close().await {
             Ok(report)
                 if report.groups_total == 1
                     && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers => {
@@ -193,7 +194,8 @@ async fn restart_pending(cluster: &mut ManagedCluster, control: &Control) -> Res
                 .await?;
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            node.start_raft_cells(config, services)
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
                 .await
                 .map(|host| (host, peer))
         }
@@ -411,7 +413,7 @@ async fn case(
         }
     }
     for host in &cluster.hosts {
-        match host.close().await {
+        match RaftCellsOperator::new(host).close().await {
             Ok(report)
                 if report.groups_total == 1
                     && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers => {

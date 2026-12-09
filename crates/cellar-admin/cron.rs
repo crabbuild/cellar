@@ -145,7 +145,7 @@ pub(crate) async fn propagation(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
     Path((fleet, application)): Path<(String, String)>,
-    axum::extract::Query(page): axum::extract::Query<cellar::management::PageRequest>,
+    axum::extract::Query(page): axum::extract::Query<cellar::fleet::management::PageRequest>,
 ) -> Result<Json<Value>, ApiError> {
     principal.require(&fleet, Permission::MetadataRead)?;
     let client = &console

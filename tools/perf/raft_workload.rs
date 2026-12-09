@@ -5,6 +5,7 @@
 use crate::reference_workload::{apply, decode, Change, State, Transition, READ_SQL};
 use crate::{counter, raft_groups::Layout};
 use anyhow::{ensure, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -163,7 +164,7 @@ impl Api {
             .map_err(|_| anyhow::anyhow!("query identity exhausted"))?;
         let mut digest = Sha256::new();
         digest.update(b"cellar-perf-reference-query-1\0");
-        digest.update(cells.identity().process.bytes());
+        digest.update(RaftCellsOperator::new(&cells).identity().process.bytes());
         digest.update(sequence.to_be_bytes());
         let invocation = ProposalId::new(digest.finalize()[..16].try_into()?)?;
         match cell.query(invocation, &self.query, vec![], options).await {

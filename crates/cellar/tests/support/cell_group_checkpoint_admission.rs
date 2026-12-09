@@ -3,6 +3,7 @@
 //! An admitted callback keeps its exact checkpoint while S3 output slots are held.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Clone, Copy, Debug)]
 pub enum End {
@@ -65,7 +66,7 @@ fn expired(error: &CellDispatchError) -> bool {
 async fn retired(host: &RaftCells, proofs: Option<usize>) -> Result<()> {
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
-            let usage = host.resource_usage();
+            let usage = RaftCellsOperator::new(host).resource_usage();
             let controller = &usage.host.controller;
             if usage.sql.as_ref().is_some_and(|sql| sql.active_cells == 0)
                 && proofs.is_none_or(|proofs| {
@@ -80,7 +81,7 @@ async fn retired(host: &RaftCells, proofs: Option<usize>) -> Result<()> {
     })
     .await
     .with_context(|| {
-        let usage = host.resource_usage();
+        let usage = RaftCellsOperator::new(host).resource_usage();
         format!(
             "checkpoint retained admission after its waiter ended: SQL active={:?}, queued={:?}; archive={:?}; ordinary={:?}; retained_s3={}",
             usage.sql.as_ref().map(|sql| sql.active_cells),
@@ -180,7 +181,7 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
         let first = holder.receipt(request_for(1)?, TIMEOUT).await?;
         let second = holder.receipt(request_for(2)?, TIMEOUT).await?;
         ensure!(first.receipt().is_some() && second.receipt().is_some());
-        let usage = host.resource_usage().host.controller;
+        let usage = RaftCellsOperator::new(host).resource_usage().host.controller;
         ensure!(usage.archive_settlement.items == 2 && usage.archive_settlement.max_items == 2);
         eprintln!("checkpoint admission: extents={rooted} end={end:?} held_proofs=2");
         let request = options(1)?;
@@ -204,7 +205,7 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
             result = cellar::asyncrt::timeout(TIMEOUT, observed) => { result??; }
         }
         ensure!(calls.load(Ordering::Acquire) == 1 && continued.load(Ordering::Acquire) == 0);
-        ensure!(host.resource_usage().host.controller.archive_settlement.items == 2);
+        ensure!(RaftCellsOperator::new(host).resource_usage().host.controller.archive_settlement.items == 2);
         eprintln!("checkpoint admission: partial root committed, callback_calls=1 continued=0");
         ensure!(
             cellar::asyncrt::timeout(Duration::from_millis(50), pending.as_mut()).await.is_err(),
@@ -246,7 +247,7 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 ensure!(continued.load(Ordering::Acquire) == 0, "cancelled callback resumed");
             }
             End::Close => {
-                let (closed, refused) = tokio::join!(host.close(), async {
+                let (closed, refused) = tokio::join!(RaftCellsOperator::new(host).close(), async {
                     let result = pending.await;
                     ensure!(result.is_err(), "closing owner produced S3 output");
                     ensure!(continued.load(Ordering::Acquire) == 0, "closed callback resumed");

@@ -2,6 +2,7 @@
 
 use super::reconciliation::apply_through;
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use raft::prelude::Entry;
 
 #[path = "cell_group_change_reads.rs"]

@@ -297,7 +297,9 @@ impl RaftCells {
                 .map_err(|_| CellGroupControllerError::Runtime(RuntimeError::DeadlineExceeded))?
         }
     }
+}
 
+impl RaftCellsOperator<'_> {
     /// Attach this boot's exact installed voter to the pending child. The
     /// majority of install receipts and current capacity are revalidated before
     /// attachment. The child can vote but cannot serve application requests.
@@ -308,9 +310,10 @@ impl RaftCells {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CellGroupControllerError>> + Send + 'static {
         let admitted = self
+            .cells
             .metadata_admission(timeout, 4096)
             .map_err(super::startup::admission_error);
-        let owner = self.internal_observer();
+        let owner = self.cells.internal_observer();
         async move {
             let (deadline, _memory) = admitted?;
             let core = &owner.handle.core;
@@ -370,9 +373,10 @@ impl RaftCells {
     ) -> impl Future<Output = Result<InstalledTransferVoter, CellGroupControllerError>> + Send + 'static
     {
         let admitted = self
+            .cells
             .metadata_admission(timeout, 4096)
             .map_err(super::startup::admission_error);
-        let owner = self.internal_observer();
+        let owner = self.cells.internal_observer();
         async move {
             let (deadline, _memory) = admitted?;
             let core = &owner.handle.core;

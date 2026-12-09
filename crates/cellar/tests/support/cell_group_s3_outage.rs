@@ -2,6 +2,7 @@
 
 //! A complete backend outage bounds Quorum admission without inventing S3 proof.
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use raft::Storage as _;
 use std::path::PathBuf;
 

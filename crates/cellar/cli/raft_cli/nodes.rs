@@ -2,6 +2,10 @@
 
 //! Node receipts remain historical; validate their exact request before display.
 use super::*;
+use crate::fleet::management::{
+    RaftFleetNodeAcceptance, RaftFleetNodeAction, RaftFleetNodeCapacity, RaftFleetNodeStatus,
+    RaftFleetRegisterNode,
+};
 
 pub(super) async fn status(
     client: &http::Client,

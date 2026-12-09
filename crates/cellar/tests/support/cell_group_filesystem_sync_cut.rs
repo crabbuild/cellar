@@ -3,6 +3,7 @@
 //! Observe a filesystem checkpoint across a held archive proof and lost output.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::filesystem::OpenOptions;
 
 pub(super) const METHOD: &str = "HoldAfterSync";
@@ -155,7 +156,8 @@ impl Receipt {
             )
             .await?;
         ensure!(
-            result.served_by_node.node == follower.identity().node && result.result == BYTES,
+            result.served_by_node.node == RaftCellsOperator::new(follower).identity().node
+                && result.result == BYTES,
             "independent voter lost the interrupted file or business checkpoint"
         );
         Ok(())
@@ -170,7 +172,7 @@ pub(super) async fn lose_response(
 ) -> Result<Receipt> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let cell = cluster.hosts[leader].cell(history.clone())?;
-    let group = cluster.hosts[leader].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
     let before = group.status().await?.applied.index;
     let options = CommandOptions {
         durability: Durability::S3,

@@ -213,7 +213,7 @@ The following limits apply to the console unless stated otherwise.
 
 `GET /api/v1/fleets/{fleet}/cells/{scope}/filesystem` requires that fleet's
 `data_read` permission and samples the current owner through a signed RPC.
-`cellar::management::FleetClient::filesystem(scope)` exposes the same owner
+`cellar::fleet::management::FleetClient::filesystem(scope)` exposes the same owner
 route for application-owned management services, which supply operator
 authentication and permission checks themselves.
 

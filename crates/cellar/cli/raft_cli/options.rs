@@ -2,6 +2,17 @@
 
 //! Process-boundary input; credentials never enter canonical fleet requests.
 use super::*;
+use crate::fleet::management::{
+    RaftFleetBegin, RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation,
+    RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
+    RaftFleetMaintenanceAction, RaftFleetMaintenanceCancel, RaftFleetMaintenancePrepare,
+    RaftFleetNodeCancel, RaftFleetNodeCapacity, RaftFleetNodeDescriptor, RaftFleetNodeOperation,
+    RaftFleetNodeRemove, RaftFleetNodeStop, RaftFleetParkRequest, RaftFleetRegisterNode,
+    RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmissionRequest,
+    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionPrepareRequest,
+    RaftFleetTransitionPublishRequest, RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
+    RaftFleetTransitionSourceSealRequest,
+};
 use std::io::Read;
 
 pub(super) const HELP: &str = "cellar raft fleet nodes stop-maintenance NODE --operation-id OP --request-id REQUEST --expected-revision R --expected-process PROCESS --stop-id STOP [--wait]

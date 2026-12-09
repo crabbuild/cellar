@@ -2,6 +2,7 @@
 
 //! Read-only snapshots after a failed process boundary, without retrying work.
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftGroupHandle};
 
 const DIAGNOSTICS: &str = "/fixture/raft-diagnostics";
 
@@ -26,8 +27,8 @@ pub(super) fn with_diagnostics(
                 {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
-                let usage = cells.resource_usage();
-                let performance = cells.performance();
+                let usage = RaftCellsOperator::new(&cells).resource_usage();
+                let performance = RaftCellsOperator::new(&cells).performance();
                 let observed = match group.observe(Duration::from_millis(500)).await {
                     Ok(sample) => serde_json::json!({
                         "member": sample.replica.member.get(),
@@ -58,7 +59,7 @@ pub(super) fn with_diagnostics(
                     Err(error) => serde_json::json!({"error": error.to_string()}),
                 };
                 Ok(axum::Json(serde_json::json!({
-                    "closed": cells.is_closed(),
+                    "closed": RaftCellsOperator::new(&cells).is_closed(),
                     "observed": observed,
                     "archive": archive,
                     "resources": usage,

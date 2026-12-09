@@ -2,7 +2,8 @@
 
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use crate::application::consensus::{protocol::WireScope, EnvelopeLimits};
+use crate::application::consensus::protocol::WireScope;
+use crate::raft::hosting::EnvelopeLimits;
 use crate::raft::{archive::ArchiveReference, manifest, member_state::GroupMembership};
 use anyhow::{ensure, Context, Result};
 use cellar_logic::consensus::*;

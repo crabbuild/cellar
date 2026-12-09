@@ -3,7 +3,10 @@
 //! Explicit setup runs before voter launch. Ordinary and retained startup open
 //! existing bindings only. Unknown initialization never allocates another nonce.
 use super::*;
-use cellar::sdk::consensus::verification::{
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupNodeLimits, InitialMember, RaftCellsOperator, RaftNamespaceConfig,
+};
+use cellar::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
 };
@@ -239,7 +242,7 @@ async fn enroll_group(
     loop {
         let mut backoff = Duration::from_millis(20);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let observed = service
+        let observed = RaftCellsOperator::new(service)
             .group(planned.history)?
             .observe(remaining.min(Duration::from_secs(5)))
             .await?;

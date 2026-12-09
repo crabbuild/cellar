@@ -843,10 +843,10 @@ impl State {
                                     disk: local.disk,
                                     process: local.process,
                                 };
-                                crate::sql_reply_loss_probe::observe_receipt(
+                                crate::raft::verification::sql_reply_loss_probe::observe_receipt(
                                     (source, &request.peer.replica, &request.cell),
                                     &call.request,
-                                    crate::sql_reply_loss_probe::ReceivedReceipt {
+                                    crate::raft::verification::sql_reply_loss_probe::ReceivedReceipt {
                                         durability: value.value.durability,
                                         minimum: value.minimum_durability,
                                         result: &value.value.value.result,
@@ -942,7 +942,7 @@ impl State {
     ) -> Result<super::query_replies::Reply, TransportError> {
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let probe = crate::sql_reply_loss_probe::matches_receipt(
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_receipt(
             (route_identity.0, &route_identity.1, &route_identity.2),
             &call.request,
         );
@@ -990,7 +990,10 @@ impl State {
         .await;
         #[cfg(feature = "qualification-sql-reply-loss")]
         let witness = probe.and_then(|probe| {
-            crate::sql_reply_loss_probe::completed_receipt(probe, result.as_ref().ok()?)
+            crate::raft::verification::sql_reply_loss_probe::completed_receipt(
+                probe,
+                result.as_ref().ok()?,
+            )
         });
         let reply =
             super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)?;
@@ -1150,7 +1153,7 @@ impl State {
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
         let probe = if admission == CommandAdmission::Binding {
-            crate::sql_reply_loss_probe::matches_command(
+            crate::raft::verification::sql_reply_loss_probe::matches_command(
                 (route_identity.0, &route_identity.1, &route_identity.2),
                 &call.request,
             )
@@ -1267,7 +1270,7 @@ impl State {
         #[cfg(feature = "qualification-sql-reply-loss")]
         let drop_candidate = match (probe, &result, disposition) {
             (Some(probe), Ok(result), MutationDisposition::Applied) => {
-                crate::sql_reply_loss_probe::completed(probe, command, result)
+                crate::raft::verification::sql_reply_loss_probe::completed(probe, command, result)
             }
             _ => None,
         };

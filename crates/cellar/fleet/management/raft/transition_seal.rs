@@ -3,6 +3,7 @@
 //! Operator dispatch to the current managed parent voter.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::RangeDirectory,
     cell_groups::{
@@ -117,7 +118,7 @@ impl RaftFleetControl {
                 outcome: RaftFleetOutcome::NotSubmitted,
                 message: "Use a managed endpoint with a voter for the selected parent.".into(),
             })?;
-        let voter = observer
+        let voter = RaftCellsOperator::new(observer)
             .group(history)
             .map_err(|error| source_failure(CellGroupControllerError::Runtime(error)))?;
         let applied = match voter
@@ -238,7 +239,7 @@ impl RaftFleetControl {
                 outcome: RaftFleetOutcome::NotSubmitted,
                 message: "Use a managed endpoint with a voter for the selected parent.".into(),
             })?;
-        let voter = observer
+        let voter = RaftCellsOperator::new(observer)
             .group(history)
             .map_err(|error| source_failure(CellGroupControllerError::Runtime(error)))?;
         match voter

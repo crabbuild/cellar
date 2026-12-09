@@ -2,6 +2,7 @@
 
 //! Bounded observations after failure; these never reconcile or retry a mutation.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub async fn record(cluster: &ManagedCluster, label: &str) {
     record_parts(&cluster.hosts, &cluster.fixtures, cluster.history, label).await;
@@ -16,8 +17,8 @@ pub(crate) async fn record_parts(
     // Capture all owner counters before awaiting any actor observation. A later
     // status response may arrive after the failed request's owner has unwound.
     let mut samples: Vec<_> = hosts.iter().enumerate().map(|(index, host)| {
-        let usage = host.resource_usage();
-        let performance = host.performance();
+        let usage = RaftCellsOperator::new(host).resource_usage();
+        let performance = RaftCellsOperator::new(host).performance();
         let counters: std::collections::BTreeMap<_, _> = performance.counters.into_iter()
             .filter(|counter| counter.name.starts_with("cell_"))
             .map(|counter| (counter.name, counter.value)).collect();
@@ -30,7 +31,7 @@ pub(crate) async fn record_parts(
             }))).collect();
         let store = &fixtures[index].store;
         serde_json::json!({
-            "node": hex::encode(host.identity().node.bytes()),
+            "node": hex::encode(RaftCellsOperator::new(host).identity().node.bytes()),
             "controller": usage.host.controller, "runtime": usage.runtime,
             "sql": usage.sql, "control": usage.control, "services": usage.control_services,
             "transport": usage.transport.map(|transport| serde_json::json!({
@@ -46,7 +47,7 @@ pub(crate) async fn record_parts(
         })
     }).collect();
     let observed = futures_util::future::join_all(hosts.iter().map(|host| async move {
-        let group = match host.group(history) {
+        let group = match RaftCellsOperator::new(host).group(history) {
             Ok(group) => group,
             Err(error) => return serde_json::json!({"group_error": format!("{error:?}")}),
         };

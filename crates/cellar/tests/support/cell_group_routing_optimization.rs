@@ -3,6 +3,7 @@
 //! One actual ingress RPC per warm write, with exact SDK and HTTP receipts.
 use super::*;
 use crate::storage_fault;
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "cell_group_routing_advice.rs"]
@@ -50,7 +51,7 @@ const COUNTERS: [&str; 6] = [
 fn sample(cluster: &nodes::Cluster) -> Result<[u64; 6]> {
     let mut result = [0; 6];
     for host in &cluster.managed.hosts {
-        let performance = host.performance();
+        let performance = RaftCellsOperator::new(host).performance();
         ensure!(performance.available && !performance.saturated);
         for (index, name) in COUNTERS.iter().enumerate() {
             result[index] += performance
@@ -371,7 +372,8 @@ async fn exercise_election(cluster: &mut nodes::Cluster, callbacks: &AtomicUsize
         .await?;
     ensure!(original.result == 1i64.to_be_bytes() && callbacks.load(Ordering::Acquire) == 1);
 
-    let previous = cluster.managed.hosts[initial].group(cluster.managed.history)?;
+    let previous =
+        RaftCellsOperator::new(&cluster.managed.hosts[initial]).group(cluster.managed.history)?;
     let progress = previous.replication_status(TIMEOUT).await?;
     let target = (initial + 1) % INGRESS;
     previous
@@ -387,7 +389,7 @@ async fn exercise_election(cluster: &mut nodes::Cluster, callbacks: &AtomicUsize
     tokio::time::timeout(TIMEOUT, async {
         loop {
             let old = previous.status().await?;
-            let new = cluster.managed.hosts[target]
+            let new = RaftCellsOperator::new(&cluster.managed.hosts[target])
                 .group(cluster.managed.history)?
                 .status()
                 .await?;
@@ -404,7 +406,7 @@ async fn exercise_election(cluster: &mut nodes::Cluster, callbacks: &AtomicUsize
     .await
     .context("new leader and authenticated former-leader observation")??;
     let before = sample(cluster)?;
-    let refused = ingress
+    let refused = RaftCellsOperator::new(ingress)
         .performance()
         .counters
         .iter()
@@ -417,7 +419,7 @@ async fn exercise_election(cluster: &mut nodes::Cluster, callbacks: &AtomicUsize
     let after = sample(cluster)?;
     let delta: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
     ensure!(delta[..5] == [2, 0, 0, 0, 2], "handoff routing {delta:?}");
-    let refusals = ingress
+    let refusals = RaftCellsOperator::new(ingress)
         .performance()
         .counters
         .iter()
@@ -469,7 +471,7 @@ async fn exercise_election(cluster: &mut nodes::Cluster, callbacks: &AtomicUsize
     );
     ensure!(callbacks.load(Ordering::Acquire) == 3);
     ensure!(
-        cluster.managed.hosts[INGRESS]
+        RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
             .observe_node(TIMEOUT)
             .await?
             .node
@@ -501,9 +503,26 @@ async fn exercise(
         )
         .await?;
     let ingress = &cluster.managed.hosts[INGRESS];
-    ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
-    ensure!(ingress.resource_usage().host.controller.groups == 0);
-    ensure!(matches!(ingress.group(group), Err(RuntimeError::NotFound)));
+    ensure!(
+        RaftCellsOperator::new(ingress)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+    );
+    ensure!(
+        RaftCellsOperator::new(ingress)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
+    );
+    ensure!(matches!(
+        RaftCellsOperator::new(ingress).group(group),
+        Err(RuntimeError::NotFound)
+    ));
     let cell = ingress.cell(history.clone())?;
     let increment = cell.contract("Increment")?;
     let retry = u64::try_from(
@@ -692,6 +711,13 @@ async fn exercise(
         ensure!(response.result == (expected as i64).to_be_bytes());
     }
     ensure!(callbacks.load(Ordering::Acquire) == expected);
-    ensure!(ingress.resource_usage().host.controller.groups == 0);
+    ensure!(
+        RaftCellsOperator::new(ingress)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
+    );
     Ok(())
 }

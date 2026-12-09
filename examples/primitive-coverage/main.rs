@@ -22,6 +22,7 @@ mod replacement_diagnostic;
 mod sql;
 
 use anyhow::{Context as _, Result};
+use cellar::raft::hosting::HostRaft;
 use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
@@ -272,7 +273,7 @@ fn serve() -> Result<()> {
             Ok(())
         }
     };
-    let result = host
+    let result = HostRaft::new(host)
         .raft_cells_with_startup(SCRIPT, prepare, bind)?
         .run_until(std::future::pending());
     let _ = stop.send(true);

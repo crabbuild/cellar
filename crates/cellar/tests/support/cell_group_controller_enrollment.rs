@@ -4,6 +4,7 @@
 use super::apply_faults::physical;
 use super::*;
 use anyhow::ensure;
+use cellar::raft::hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

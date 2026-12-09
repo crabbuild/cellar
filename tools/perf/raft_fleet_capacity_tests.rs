@@ -3,6 +3,11 @@
 //! Native admission and the lab operator wrapper share the canonical receipt.
 use super::*;
 use crate::public_node;
+use cellar::raft::hosting::{
+    fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
+    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState, NodeRaft,
+    RaftCellsOperator, RaftPeerNodeObservation,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_capacity_retry_reconciles_before_platform_or_native_probes() -> Result<()> {
@@ -73,7 +78,7 @@ async fn capacity_retry() -> Result<()> {
     managed.configure(&mut options, id).await?;
     options = options
         .with_extent_image_limit(managed.config.image_bytes, managed.config.extent_options())?;
-    let cells = node
+    let cells = NodeRaft::new(&node)
         .start_raft_cells(
             options,
             RaftCellsServices {
@@ -233,7 +238,10 @@ async fn wait_trust(
         .domain
         .run(cellar::asyncrt::timeout(TIMEOUT, async {
             loop {
-                match cells.inspect_peer_node(node, revision, TIMEOUT).await {
+                match RaftCellsOperator::new(cells)
+                    .inspect_peer_node(node, revision, TIMEOUT)
+                    .await
+                {
                     Ok(view) => return Ok(view),
                     Err(InspectionError::StalePeer | InspectionError::Refused) => {
                         cellar::asyncrt::sleep(Duration::from_millis(10)).await;

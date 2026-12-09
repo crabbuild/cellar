@@ -30,7 +30,8 @@
 //! [`NodeOutcome::Fenced`] retains the core's [`FenceReason`]: an expired,
 //! missing or unrecognized lease. Losing the reporting channel returns
 //! [`NodeOutcome::CoreFailed`] without inventing an authority loss. Lower-level
-//! [`Actor`] constructors report actual fences through [`FenceReport`].
+//! [`Actor`](crate::actor::Actor) constructors report actual fences through
+//! [`FenceReport`].
 //!
 //! ```no_run
 //! use cellar::sdk::{CompiledApplications, DeploymentGraph, Node, NodeConfig,
@@ -49,7 +50,8 @@
 //! [`Node::adopt`] installs compiled generations explicitly; a failed factory
 //! leaves the current generation serving. [`Host`] is the process-owning CLI
 //! runner. Lower-level hosts can configure an [`ExecutionDomain`] before building
-//! generations and constructing [`Actor`] on their own core executor.
+//! generations and constructing [`Actor`](crate::actor::Actor) on their own core
+//! executor.
 //! [`ActorPolicy::max_cached_routes`] bounds idle, unowned routing history;
 //! zero disables caching. Ownership and unfinished work retain their records
 //! through their normal lifecycle, independently of this cache limit.
@@ -123,31 +125,8 @@
 //! }
 //! ```
 //!
-//! Replication uses the application's storage client and explicit policy.
-//! Start it inside the domain that will own its tasks and cell databases.
-//!
-//! ```no_run
-//! use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions,
-//!     Replication, ReplicationOptions};
-//! use object_store::ObjectStore;
-//! use std::{path::Path, sync::Arc, time::Duration};
-//!
-//! async fn replication(domain: &ExecutionDomain, watch: &Path,
-//!     client: Arc<dyn ObjectStore>) -> anyhow::Result<Replication>
-//! {
-//!     let storage = ReplicaStorage::new(client, ReplicaStorageOptions {
-//!         prefix: "fleets/accounts".into(), ..Default::default()
-//!     })?;
-//!     domain.run(async {
-//!         Replication::start(watch, storage, ReplicationOptions {
-//!             durability_timeout: Duration::from_secs(15),
-//!             sync_concurrency: 32, restore_concurrency: 16,
-//!             ..Default::default()
-//!         })
-//!     }).await?
-//! }
-//! ```
-//!
+//! [`NodeFleet`] supplies the Fleet backend's buckets, replica storage,
+//! replication policy and authenticated log transport.
 //! [`ReplicaStorage::with_range_readers`] lets the application supply blocking
 //! page-fault readers and their transport. The generic storage path uses the
 //! supplied client on a helper executor; [`ReplicaStorage::s3`] explicitly
@@ -159,15 +138,7 @@
 //! Fleet logs take an immutable [`LogOptions`] and an authenticated
 //! [`LogTransport`]. [`SignedPeerTransport::from_clients`] retains the host's
 //! ordinary and ordered-stream HTTP pools. Custom implementations must verify
-//! peer identity and protocol at both ends. Every replacement ensemble retains
-//! the same host policy; [`NodeLogManager::from_environment`] is the CLI adapter.
-//! Construct the manager in the replication's domain and call
-//! [`NodeLogManager::recover_self`] before installing the node's lease. Retain
-//! one [`DurabilityOwner`] to own the coupled log and replication tasks.
-//! Its local shutdown joins those tasks after runtime admission has stopped;
-//! a complete application shutdown must first drain accepted writes and preserve
-//! ownership and recovery invariants. Closing an execution domain forcibly
-//! cancels its work and provides no durability drain proof.
+//! peer identity and protocol at both ends.
 //!
 //! ```no_run
 //! use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, http::Response};
@@ -184,77 +155,20 @@
 //!     }
 //! }
 //! ```
-pub use crate::actor::{Actor, ActorIdentity, ActorOptions, ActorServices};
+pub use crate::actor::{ActorIdentity, ActorOptions};
 pub use crate::application::cell_bindings::{
     CallError as CellBindingCallError, EnrollmentCallError as CellBindingEnrollmentError,
     EnrollmentReconciliationError as CellBindingEnrollmentReconciliationError,
 };
 pub use crate::application::consensus::{
-    CellGroupPartitionCell, CellGroupPartitionContext, CellGroupPartitionObservation,
-    CellGroupPartitionWriter, CellGroupWorkload, CommandContext, OperationContract, OperationKind,
-    QueryContext, QueryVersion, RaftClass, RegistrationError,
+    CommandContext, OperationContract, OperationKind, QueryContext, QueryVersion, RaftClass,
+    RegistrationError,
 };
 pub use crate::application::filesystem::FilesystemLimits;
 pub use crate::application::limits::{
     BlobLimits, CellLimits, KvLimits, SqlLimits, SqliteLimits, WorkflowLimits,
 };
 pub use crate::application::*;
-/// Rooted managed-Raft operator contracts, independent of the HTTP adapter.
-pub mod fleet_operations {
-    pub use crate::management::{
-        FleetRestartService, FleetRestartServiceOptions, FleetRestartServiceStatus,
-        RaftFleetAcceptance, RaftFleetAutomaticPartitionOptions, RaftFleetBegin,
-        RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation,
-        RaftFleetConnection, RaftFleetControl, RaftFleetEvacuationAcceptance,
-        RaftFleetEvacuationDebt, RaftFleetEvacuationPhase, RaftFleetEvacuationProgress,
-        RaftFleetEvacuationStatus, RaftFleetFailure, RaftFleetFailureCode,
-        RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
-        RaftFleetFirstGroupPublish, RaftFleetFirstGroupStage, RaftFleetFirstGroupStandby,
-        RaftFleetFirstGroupVoter, RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction,
-        RaftFleetMaintenanceCancel, RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare,
-        RaftFleetMaintenanceReturnContext, RaftFleetMaintenanceStatus, RaftFleetMovement,
-        RaftFleetMovements, RaftFleetNamespace, RaftFleetNamespaceScope, RaftFleetNodeAcceptance,
-        RaftFleetNodeAction, RaftFleetNodeAdmission, RaftFleetNodeCancel, RaftFleetNodeCapacity,
-        RaftFleetNodeDescriptor, RaftFleetNodeOperation, RaftFleetNodeRemove, RaftFleetNodeState,
-        RaftFleetNodeStatus, RaftFleetNodeStop, RaftFleetOperation, RaftFleetOutcome,
-        RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetParkStatus,
-        RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
-        RaftFleetPartitionPlanContext, RaftFleetPartitionPlanner, RaftFleetPartitionPressure,
-        RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler, RaftFleetPartitionService,
-        RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
-        RaftFleetPreparedRecoveryRange, RaftFleetRegisterNode, RaftFleetStatus,
-        RaftFleetTransitionActivation, RaftFleetTransitionActivationPosition,
-        RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
-        RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
-        RaftFleetTransitionBasis, RaftFleetTransitionChild, RaftFleetTransitionChildSetup,
-        RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
-        RaftFleetTransitionChildStep, RaftFleetTransitionExecutionRequest,
-        RaftFleetTransitionGroup, RaftFleetTransitionPartition, RaftFleetTransitionPreparation,
-        RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublication,
-        RaftFleetTransitionPublishRequest, RaftFleetTransitionRecoveryBasis,
-        RaftFleetTransitionRecoverySelection, RaftFleetTransitionResume,
-        RaftFleetTransitionResumeAcceptance, RaftFleetTransitionResumeStep,
-        RaftFleetTransitionSealAuthorization, RaftFleetTransitionSealRequest,
-        RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
-        RaftFleetTransitionServiceStatus, RaftFleetTransitionSourceArchive,
-        RaftFleetTransitionSourceCut, RaftFleetTransitionSourceRetirement,
-        RaftFleetTransitionSourceSeal, RaftFleetTransitionSourceSealRequest,
-        RaftFleetTransitionStatus, RaftFleetVerificationBlocker, RaftFleetVerificationReason,
-        RaftFleetVerificationStage, RaftFleetVerifiedTransitionRecovery, RaftFleetWakeStatus,
-    };
-    pub use crate::management::{
-        RaftFleetStableRecoveryAdmission, RaftFleetStableRecoveryBasis,
-        RaftFleetStableRecoveryRequest, RaftFleetStableRecoverySources,
-    };
-    pub use crate::raft::catalog::{ManagedRecoverySeedQuorum, ManagedRecoveryVoterSeed};
-    pub use crate::raft::fleet_catalog::{
-        FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetRecoveryRangeReservation,
-        FleetRecoveryRetirement, FleetRecoverySeedQuorums, FleetRecoverySettlement,
-        FleetRecoveryVoterLineage, FleetStableRecoveryAdmission, FleetTopologyPolicy,
-        FleetTransitionRecoveryBarrier, FleetTransitionRecoveryFenceRequest,
-        FleetTransitionRecoveryIntent, FleetTransitionRecoveryReplacement,
-    };
-}
 pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::asyncrt::{DomainClosed, ExecutionDomain, WallClock};
@@ -262,14 +176,13 @@ pub use crate::container::CapacityLimits as ContainerCapacityLimits;
 pub use crate::container::EngineOptions as ContainerEngineOptions;
 pub use crate::container::HttpsInterceptionOptions as ContainerHttpsInterceptionOptions;
 pub use crate::container::NetworkHelperOptions as ContainerNetworkHelperOptions;
+pub use crate::daemon::CompiledApplications;
 /// The process-owning command-line runner.
 pub use crate::daemon::NativeDaemon as Host;
-pub use crate::daemon::{CompiledApplications, NativeRaftCells, NativeRaftNode};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::daemon::{
     ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,
-    NodeInfo, NodeMaintenancePolicy, NodeRaftConfig, NodeRaftListeners, NodeRaftService,
-    NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
+    NodeInfo, NodeMaintenancePolicy, NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
 };
 pub use crate::event_metrics::{EventBucket, EventCounter, EventHistogram, EventMetricsSnapshot};
 pub use crate::generation::DeploymentGraph;
@@ -281,15 +194,11 @@ pub use crate::loader_policy::LoaderPolicy;
 pub use crate::log_options::{
     EvictionPolicy as LogEvictionPolicy, HedgeMode, LogOptions, LogWindowOptions,
 };
-pub use crate::ltx_replication::Replication;
 pub use crate::native_deploy::{ApplicationConfig, AssetProject, ContainerProject, Project};
 pub use crate::node_lifecycle::{
     FenceReason, FenceReport, NodeOutcome, ShutdownMode, ShutdownPolicy, ShutdownReport,
 };
-pub use crate::node_log::{
-    DurabilityOwner, FollowerStore, LogStreamIo, LogTransport, NodeLogManager, OwnLog,
-    SignedPeerTransport,
-};
+pub use crate::node_log::{LogStreamIo, LogTransport, SignedPeerTransport};
 pub use crate::peer_auth::PeerAuth;
 pub use crate::peer_probe::PeerProbeSigner;
 pub use crate::replica_storage::{
@@ -301,7 +210,7 @@ pub use cellar_logic::event_stream::Limits as EventLimits;
 pub use cellar_logic::queue::Limits as QueueLimits;
 pub use cellar_ltx::TimestampMetadataKey as ReplicaTimestampMetadataKey;
 pub use cellar_ltx::{
-    DirectFileSystem, FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostMetadata,
+    FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostMetadata,
 };
 pub use cellar_native as primitives;
 pub use cellar_native::{clone, compression, crypto, encoding, json, web};

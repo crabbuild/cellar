@@ -12,7 +12,7 @@ mod registration_storage;
 use ::raft::prelude::{Entry, HardState, Snapshot};
 use ::raft::{GetEntriesContext, Storage};
 use anyhow::{bail, ensure, Result};
-use cellar::application::consensus::verification::{
+use cellar::raft::verification::{
     DurableApply, GroupBootstrap, GroupLog, GroupWrite, JoiningMember, LogError, LogOpenMode,
     ReplicaLog, ReplicaLogOptions, SnapshotChange,
 };

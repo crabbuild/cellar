@@ -16,6 +16,7 @@
 //! either, so it refuses once the estimate reaches its deadline, well before
 //! the response deadline whose expiry would report the wait as ambiguous.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::sync::{Condvar, Mutex};
 
 /// Holds the next command callback on its SQL worker until released.
@@ -94,7 +95,8 @@ impl Drop for ArchivePause {
 }
 
 fn counter(host: &RaftCells, name: &str) -> Result<u64> {
-    host.performance()
+    RaftCellsOperator::new(host)
+        .performance()
         .counters
         .iter()
         .find(|counter| counter.name == name)
@@ -104,7 +106,14 @@ fn counter(host: &RaftCells, name: &str) -> Result<u64> {
 
 async fn ordinary_items(host: &RaftCells, items: usize) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
-        while host.resource_usage().host.controller.ordinary.items != items {
+        while RaftCellsOperator::new(host)
+            .resource_usage()
+            .host
+            .controller
+            .ordinary
+            .items
+            != items
+        {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })

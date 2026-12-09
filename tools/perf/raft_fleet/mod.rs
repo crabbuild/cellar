@@ -3,7 +3,14 @@
 //! Opt-in managed lab deployment. The ordinary performance fixture stays static.
 use super::*;
 use cellar::docker::{ContainerId, Docker};
-use cellar::sdk::consensus::verification::{
+use cellar::raft::hosting::{
+    fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetCapacityAction,
+    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetMovementService,
+    FleetNodeSpec, FleetNodeState, FleetReplicaSeparation, FleetRequestIdentity, InitialMember,
+    RaftCellsOperator, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
+    RaftNodeDirectoryOptions,
+};
+use cellar::raft::verification::{
     cell_groups::RangeDirectory, Catalog, FleetCatalog, NamespaceCatalog,
 };
 use serde::Deserialize;
@@ -418,8 +425,7 @@ impl Api {
             Command::ActivateInitial { history } => {
                 let scope = history.scope(m)?;
                 let auth = m.catalog.authorize_group(&cut, &scope, TIMEOUT).await?;
-                let guard = self
-                    .cells
+                let guard = RaftCellsOperator::new(&self.cells)
                     .activate_managed_initial_group(auth, TIMEOUT)
                     .await?;
                 Ok(
@@ -436,8 +442,7 @@ impl Api {
             .catalog
             .authorize_host(&cut, self.node, TIMEOUT)
             .await?;
-        let view = self
-            .cells
+        let view = RaftCellsOperator::new(&self.cells)
             .inspect_peer_node(self.node, cut.revision(), TIMEOUT)
             .await?
             .view;

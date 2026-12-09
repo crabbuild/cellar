@@ -2,13 +2,14 @@
 
 //! Cold public ingress shares actual directory work through cancellation/close.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn command_id(ordinal: u8) -> CommandId {
     CommandId::new(ClientId::new([166 + ordinal; 16]).unwrap(), 1).unwrap()
 }
 
 fn discovery(host: &RaftCells) -> Result<[u64; 3]> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     let mut result = [0; 3];
     for (index, name) in [
@@ -52,8 +53,15 @@ pub(super) async fn exercise(
         )
         .await?;
     let ingress = cluster.managed.hosts[INGRESS].clone();
-    ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
-    let usage = ingress.resource_usage();
+    ensure!(
+        RaftCellsOperator::new(&ingress)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+    );
+    let usage = RaftCellsOperator::new(&ingress).resource_usage();
     let control = usage.control;
     let ordinary = usage.host.controller.ordinary;
     let services = usage.control_services;
@@ -114,7 +122,7 @@ pub(super) async fn exercise(
     })
     .await
     .context("both public invocations share discovery")??;
-    let held = ingress.resource_usage();
+    let held = RaftCellsOperator::new(&ingress).resource_usage();
     ensure!(
         held.control.max_bytes == control.max_bytes && held.control.max_items == control.max_items
     );
@@ -163,7 +171,7 @@ pub(super) async fn exercise(
     // Cancelling the first caller cannot release its entered producer/discovery.
     sdk.abort();
     ensure!(sdk.await.unwrap_err().is_cancelled());
-    let retained = ingress.resource_usage().control;
+    let retained = RaftCellsOperator::new(&ingress).resource_usage().control;
     ensure!(retained.bytes >= services.bytes + 32 * 1024);
     ensure!(callbacks.load(Ordering::Acquire) == 0);
     if close_cut {
@@ -175,13 +183,25 @@ pub(super) async fn exercise(
                 .is_err()
         );
         drop(observing);
-        ensure!(ingress.resource_usage().control_services.workers > 0);
-        ensure!(ingress.resource_usage().control.bytes >= 32 * 1024);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .control_services
+                .workers
+                > 0
+        );
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .control
+                .bytes
+                >= 32 * 1024
+        );
         gate.resume.notify_one();
         let first_report = tokio::time::timeout(TIMEOUT, closing).await???;
         let receipt = http.await??.success()?;
-        let repeated_report = ingress.close().await?;
-        let after_close = ingress.resource_usage();
+        let repeated_report = RaftCellsOperator::new(&ingress).close().await?;
+        let after_close = RaftCellsOperator::new(&ingress).resource_usage();
         ensure!(first_report == repeated_report);
         ensure!(first_report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
         ensure!(callbacks.load(Ordering::Acquire) == 2);

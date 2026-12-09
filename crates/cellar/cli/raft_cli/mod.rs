@@ -10,7 +10,17 @@ mod maintenance;
 mod nodes;
 mod options;
 mod park;
-use crate::sdk::fleet_operations::*;
+use crate::fleet::management::{
+    RaftFleetAcceptance, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupStage,
+    RaftFleetMovements, RaftFleetOperation, RaftFleetOutcome, RaftFleetStatus,
+    RaftFleetTransitionActivation, RaftFleetTransitionAdmission,
+    RaftFleetTransitionArchiveVerification, RaftFleetTransitionBasis,
+    RaftFleetTransitionChildSetup, RaftFleetTransitionChildSetupResult,
+    RaftFleetTransitionChildStep, RaftFleetTransitionPreparation, RaftFleetTransitionPublication,
+    RaftFleetTransitionResumeAcceptance, RaftFleetTransitionSealAuthorization,
+    RaftFleetTransitionSourceArchive, RaftFleetTransitionSourceRetirement,
+    RaftFleetTransitionSourceSeal, RaftFleetTransitionStatus,
+};
 use serde_json::{json, Value};
 use std::time::Duration;
 

@@ -4,6 +4,14 @@
 //! and namespace policy. Secrets stay in private files the runner names here.
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::{Bucket, StaticCredentials};
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
+    CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
+    CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
+    CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits, CellRange,
+    CellSqlLimits, DirectoryLimits, FleetCatalog, InitialMember, LogOpenMode, ManifestLimits,
+    RaftNamespaceRegistration, RaftPeerNode, RaftTls, RouteEpoch, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use std::{
@@ -293,8 +301,8 @@ impl Config {
     pub fn connection(
         &self,
         declarations: &[RaftNamespaceRegistration],
-    ) -> Result<cellar::sdk::fleet_operations::RaftFleetConnection> {
-        use cellar::sdk::fleet_operations::{
+    ) -> Result<cellar::fleet::management::RaftFleetConnection> {
+        use cellar::fleet::management::{
             RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
         };
         Ok(RaftFleetConnection {

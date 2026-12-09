@@ -8,6 +8,7 @@ use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
 use crate::raft::cell_groups::CellRoutingLimits;
+use crate::raft::completion::RuntimeError;
 use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, TargetOperation};
 use anyhow::Result;
 use sha2::{Digest, Sha256};

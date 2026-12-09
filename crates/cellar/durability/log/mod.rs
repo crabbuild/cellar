@@ -13,6 +13,15 @@
 //! a complete retained range from a sealed follower before certifying its data.
 //! The original entries-only tail protocol is unsupported. Policy and peer
 //! transport are fixed at construction for every replacement ensemble.
+//!
+//! [`NodeLogManager::from_environment`] is the CLI adapter. Construct the
+//! manager in the replication's domain and call [`NodeLogManager::recover_self`]
+//! before installing the node's lease. Retain one [`DurabilityOwner`] to own the
+//! coupled log and replication tasks. Its local shutdown joins those tasks after
+//! runtime admission has stopped; a complete application shutdown must first
+//! drain accepted writes and preserve ownership and recovery invariants. Closing
+//! an execution domain forcibly cancels its work and provides no durability
+//! drain proof.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

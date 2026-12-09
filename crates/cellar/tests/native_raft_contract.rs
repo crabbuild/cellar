@@ -4,9 +4,8 @@
 #[path = "support/raft_model.rs"]
 mod model;
 
-use cellar::application::consensus::{
-    CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate, ProtocolError,
-};
+use cellar::application::consensus::ProtocolError;
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
 use cellar_logic::consensus::*;
 use cellar_logic::NamespaceMode;
 use model::*;

@@ -3,6 +3,7 @@
 //! A startup error owns infrastructure until actual file-lock release.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::storage_fault as fault;
 use crate::raft::{
     catalog::{Catalog, CatalogOptions, InitialMember, NamespaceConfig},
@@ -490,7 +491,7 @@ async fn peer_traffic_waits_until_all_local_groups_attach() -> anyhow::Result<()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("startup failed: {error:#}"))?;
         for scope in [&first, &second] {
-            anyhow::ensure!(host.group(*scope).is_ok());
+            anyhow::ensure!(RaftCellsOperator::new(host).group(*scope).is_ok());
             // The active host's background inspection shares this fixture's
             // single request slot. Read-only overload is temporary contention,
             // not evidence that startup failed to attach the group.
@@ -536,9 +537,9 @@ async fn peer_traffic_waits_until_all_local_groups_attach() -> anyhow::Result<()
     }
     .await;
     if let Ok(host) = started {
-        host.close().await?;
+        RaftCellsOperator::new(&host).close().await?;
     }
-    remote_host.close().await?;
+    RaftCellsOperator::new(&remote_host).close().await?;
     remote.close().await?;
     third.close().await?;
     local.close().await?;

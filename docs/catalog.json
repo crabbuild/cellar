@@ -1108,7 +1108,7 @@
     {
       "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
       "title": "SDK export classification",
-      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the options for those still unclassified.",
+      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the owner decisions that moved the others out of `cellar::sdk`.",
       "roles": [
         "builder",
         "platform",

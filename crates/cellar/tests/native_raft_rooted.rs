@@ -33,12 +33,9 @@ mod snapshots;
 mod streams;
 
 use anyhow::{bail, Result};
-use cellar::{
-    application::consensus::{
-        verification::*, CellUpdate, EnvelopeLimits, ImageCommitment, LtxImage, LtxUpdate,
-    },
-    sdk::ExecutionDomain,
-};
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, ImageCommitment, LtxImage, LtxUpdate};
+use cellar::raft::verification::*;
+use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::{
     generation::ReadServices,

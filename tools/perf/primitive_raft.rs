@@ -3,7 +3,11 @@
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::sdk::consensus::verification::RootPrivateOptions;
+use cellar::raft::hosting::{
+    CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,
+};
+use cellar::raft::verification::RootPrivateOptions;
 
 const WRITER_WORKSPACES: usize = 8;
 
@@ -354,7 +358,7 @@ async fn convergence(
     let position = |position: LogPosition| serde_json::json!({"index": position.index.get(), "term": position.term.get()});
     let mut groups = Vec::with_capacity(layout.groups.len());
     for group in &layout.groups {
-        let observed = service
+        let observed = RaftCellsOperator::new(service)
             .group(group.history)?
             .observe(Duration::from_secs(5))
             .await?;
@@ -494,7 +498,7 @@ async fn serve(
             catalog:raft_setup::catalog_options(),namespaces:vec![namespace(&layout,schema)?],
             groups:layout.groups.iter().map(|group|RaftGroupAssignment{history:group.history,placement:RaftGroupPlacement::Replica}).collect(), peers,host };
         raft.infrastructure.log.max_groups=layout.groups.len();raft.infrastructure.consensus.max_groups=layout.groups.len();
-        let service = node.start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
+        let service = NodeRaft::new(&node).start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
             versions:VersionKeys::new(VersionSigningKey::new([29;32],u64::MAX)?,vec![],Duration::from_secs(86400))? }).await?;
         // Wider populations get one additional second per frozen cell.
         let setup = Duration::from_secs(180 + u64::try_from(layout.total)?);
@@ -513,7 +517,7 @@ async fn serve(
                 }
                 let result:Result<()> = async {
                     let selected=layout.groups.get(ordinal).context("group outside population")?;
-                    let group=service.group(selected.history)?;
+                    let group=RaftCellsOperator::new(&service).group(selected.history)?;
                     let observed=group.observe(Duration::from_secs(5)).await?;
                     let target=MemberId::new((ordinal % 3 + 1) as u64)?;
                     ensure!(observed.status.ready && observed.status.leader==Some(u64::from(i)),"only ready local leader can balance");
@@ -533,10 +537,10 @@ async fn serve(
                 let result:Result<_> = async {
                     let mut groups=Vec::new();
                     for group in &layout.groups {
-                        let status=service.group(group.history)?.observe(Duration::from_secs(5)).await?;
+                        let status=RaftCellsOperator::new(&service).group(group.history)?.observe(Duration::from_secs(5)).await?;
                         groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,"term":status.status.term.get()}));
                     }
-                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":service.performance()}))
+                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":RaftCellsOperator::new(&service).performance()}))
                 }.await;
                 match result {Ok(value)=>(axum::http::StatusCode::OK,axum::Json(value)),Err(error)=>(axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:#}")})))}
             }
@@ -569,7 +573,7 @@ async fn serve(
         .await;
     admin.abort();
     let _ = admin.await;
-    let report = service
+    let report = RaftCellsOperator::new(&service)
         .close()
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;

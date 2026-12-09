@@ -1,10 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::application::consensus::VersionSigningKey;
 use crate::raft::cell_groups::{CellDispatchError, CellEnrollmentError, CellQueryConsistency};
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::ExecutionError;
+use crate::raft::hosting::VersionSigningKey;
 use cellar_logic::cell_group::{CellHistory, CellId, GroupHistory};
 use cellar_logic::consensus::*;
 use std::time::Duration;

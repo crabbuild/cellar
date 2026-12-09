@@ -4,6 +4,7 @@
 //! Endpoints and rooted membership are independent of current-term Raft authority.
 use super::*;
 use crate::application::consensus::group_client::ControlServiceKind;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::NodeRegistration,
     fleet_catalog::{FleetHostAuthorization, FleetTrustReader, FleetTrustSnapshot},
@@ -270,7 +271,7 @@ impl Directory {
                 // operation finishes. Shutdown never drops it at a select edge.
                 if let Err(error) = directory.refresh(&log, &transport, &observer, None).await {
                     tracing::debug!(%error, "shared node directory fenced local owner");
-                    drop(observer.close()); // requests independently owned joined closure
+                    drop(RaftCellsOperator::new(&observer).close()); // requests independently owned joined closure
                     break;
                 }
                 let sleep = crate::asyncrt::sleep(Duration::from_millis(directory.options.poll_ms));
@@ -325,7 +326,7 @@ impl Directory {
         remaining(log, deadline).map_err(|_| RuntimeError::DeadlineExceeded)?;
         if let Err(error) = self.refresh(log, transport, observer, Some(deadline)).await {
             tracing::debug!(%error, "targeted directory refresh fenced local owner");
-            drop(observer.close());
+            drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
         }
         let (Some(routers), Some(reader), Some(trust)) =
@@ -383,7 +384,7 @@ impl Directory {
         );
         if let Err(error) = self.refresh_trust(log, transport, deadline).await {
             tracing::debug!(%error, "targeted endpoint refresh fenced local owner");
-            drop(observer.close());
+            drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
         }
         let trusted = self

@@ -5,6 +5,7 @@
 use super::fetch_bindings::{identity, FetchCell, BODY, SCRIPT};
 use super::*;
 use cellar::engine_api::RequestBody;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{http::Response, Request};
 
 #[path = "cell_group_fetch_enrollment.rs"]
@@ -19,7 +20,7 @@ enum Scenario {
 
 fn name_selections(cluster: &ManagedCluster) -> Result<u64> {
     cluster.hosts.iter().try_fold(0u64, |total, host| {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         let value = sample
             .counters

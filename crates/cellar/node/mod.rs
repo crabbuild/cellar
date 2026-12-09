@@ -91,15 +91,15 @@ mod native;
 mod native_namespace;
 mod native_raft;
 use native::Backend;
-pub use native::{CompiledApplications, NativeDaemon};
+pub use native::{CompiledApplications, HostRaft, NativeDaemon};
 pub use native_raft::{NativeRaftCells, NativeRaftNode};
 
 /// Explicit configuration for the node's shared Raft infrastructure. Cell
 /// registration and namespace routing remain separate application contracts.
 pub struct NodeRaftConfig {
-    pub log: crate::application::consensus::ReplicaLogOptions,
-    pub consensus: crate::application::consensus::RaftRuntimeOptions,
-    pub transport: crate::application::consensus::TransportOptions,
+    pub log: crate::raft::hosting::ReplicaLogOptions,
+    pub consensus: crate::raft::hosting::RaftRuntimeOptions,
+    pub transport: crate::raft::hosting::TransportOptions,
 }
 
 /// Caller-bound peer endpoints with independent control, data and query capacity.

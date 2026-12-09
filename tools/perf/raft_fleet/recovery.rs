@@ -2,7 +2,13 @@
 
 //! Explicit owned recovery startup; evidence and physical archive replay remain mandatory.
 use super::*;
-use cellar::sdk::consensus::verification::cell_groups::{
+use cellar::raft::hosting::{
+    CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupCheckpointLimits,
+    FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetGroupArchiveReplayOptions,
+    FleetGroupArchiveVerifier, FleetMovementServiceOptions, FleetNodeState, ManifestLimits,
+    RaftExtentLimits,
+};
+use cellar::raft::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
 };
 use cellar_ltx::{

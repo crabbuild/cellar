@@ -2,6 +2,7 @@
 
 //! A control-only host discovers an enrolled voter's retained process change.
 use super::*;
+use cellar::raft::hosting::{LeadershipTransfer, NodeRaft, RaftCellsOperator};
 use managed_fixture::{
     counter_class_with_callback, leader, movement, ArchiveSetup, FirstGroupSetup, ManagedCluster,
 };
@@ -19,7 +20,7 @@ async fn rooted_membership_inspection_discovers_retained_voter_with_one_original
 }
 
 fn endpoint_owners(host: &RaftCells) -> Result<u64> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     Ok(sample
         .counters
@@ -59,9 +60,20 @@ async fn qualify(rooted: bool) -> Result<()> {
         nodes.push(node);
         let node = nodes.last().context("control-only sender")?;
         let (config, services) = sender.config(node, LogOpenMode::Create, 100).await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         let control = hosts.last().context("control-only sender host")?;
-        ensure!(control.observe_node(TIMEOUT).await?.node.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(control)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0
+        );
         exercise(&mut cluster, &sender, control).await?;
         ensure!(
             calls.load(Ordering::Acquire) == 0,
@@ -81,7 +93,7 @@ async fn qualify(rooted: bool) -> Result<()> {
             sender_failures.push(format!("sender {i}: node shutdown failed"));
         }
         if let Some(host) = hosts.get(i) {
-            match host.close().await {
+            match RaftCellsOperator::new(host).close().await {
                 Ok(report)
                     if report.groups_total == 0
                         && report.mutation_outcomes
@@ -110,7 +122,7 @@ async fn transfer(cluster: &ManagedCluster, target: usize) -> Result<()> {
     if source == target {
         return Ok(());
     }
-    let group = cluster.hosts[source].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[source]).group(cluster.history)?;
     let member = MemberId::new(target as u64 + 1)?;
     let progress =
         tokio::time::timeout(TIMEOUT, async {
@@ -150,7 +162,7 @@ async fn transfer(cluster: &ManagedCluster, target: usize) -> Result<()> {
 }
 
 async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBootBinding> {
-    let previous = cluster.hosts[index]
+    let previous = RaftCellsOperator::new(&cluster.hosts[index])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -167,7 +179,9 @@ async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBoot
     .await?;
     let opened = async {
         let (config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match opened {
@@ -179,7 +193,7 @@ async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBoot
     };
     cluster.nodes.insert(index, node);
     cluster.hosts.insert(index, host.clone());
-    let boot = host
+    let boot = RaftCellsOperator::new(&host)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -226,7 +240,7 @@ async fn exercise(
     movement::discover(cluster).await?;
     transfer(cluster, target).await?;
     let cut = cluster.fixtures[0].catalog.read(TIMEOUT).await?;
-    let local = control
+    let local = RaftCellsOperator::new(control)
         .inspect_peer_node(sender.spec.node, cut.revision(), TIMEOUT)
         .await?;
     ensure!(local
@@ -239,7 +253,7 @@ async fn exercise(
         .authorize_group(&cut, &cluster.history, TIMEOUT)
         .await?;
     let before = endpoint_owners(control)?;
-    let request = control.observe_peer_fleet_membership(
+    let request = RaftCellsOperator::new(control).observe_peer_fleet_membership(
         cluster.fixtures[target].spec.node,
         authorization.clone(),
         cut.revision(),
@@ -273,7 +287,7 @@ async fn exercise(
         .as_ref()
         .is_some_and(|member| member.is_leader));
     ensure!(endpoint_owners(control)? == before + 1);
-    let cached = control
+    let cached = RaftCellsOperator::new(control)
         .observe_peer_fleet_membership(
             cluster.fixtures[target].spec.node,
             authorization,

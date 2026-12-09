@@ -2,6 +2,7 @@
 
 //! Retained diagnostics never supply admission, recovery or capacity proof.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 
@@ -11,11 +12,11 @@ pub(crate) async fn observations(cluster: &ManagedCluster) -> Result<()> {
         .hosts
         .first()
         .context("transition diagnostics have no retained source host")?;
-    let control = observer.resource_usage().control;
+    let control = RaftCellsOperator::new(observer).resource_usage().control;
     let catalog = cluster.fixtures[0].catalog.read(timeout).await;
     let nodes = futures_util::future::join_all(cluster.hosts.iter().enumerate().map(
         |(ordinal, host)| async move {
-            match host.observe_node(timeout).await {
+            match RaftCellsOperator::new(host).observe_node(timeout).await {
                 Ok(view) => serde_json::json!({
                     "ordinal": ordinal,
                     "available": true,
@@ -40,7 +41,7 @@ pub(crate) async fn observations(cluster: &ManagedCluster) -> Result<()> {
         // while observing the failure. Each probe retains its original bound.
         for (ordinal, fixture) in cluster.fixtures.iter().enumerate() {
             rows.push({
-                match observer
+                match RaftCellsOperator::new(observer)
                     .inspect_peer_physical_inventory(fixture.spec.node, cut.revision(), timeout)
                     .await
                 {

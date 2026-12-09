@@ -254,7 +254,7 @@ impl CellQueryExecution {
                 .observe(attempt.route().history)
                 .await
                 .map_err(CellDispatchError::Runtime)?;
-            if observation.role != crate::application::consensus::RaftReplicaRole::Leader {
+            if observation.role != crate::raft::hosting::RaftReplicaRole::Leader {
                 return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
             }
             Some(observation.status.term)
@@ -337,7 +337,7 @@ impl CellQueryExecution {
                 .observe(attempt.route().history)
                 .await
                 .map_err(CellDispatchError::Runtime)?;
-            if observation.role != crate::application::consensus::RaftReplicaRole::Leader
+            if observation.role != crate::raft::hosting::RaftReplicaRole::Leader
                 || observation.status.term != term
             {
                 return Err(CellDispatchError::Runtime(RuntimeError::NotReady));

@@ -3,8 +3,8 @@
 //! Shared managed fixtures for the lifecycle and public request targets.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
 use cellar::bucket::{Bucket, StorageBackend};
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use cellar::sdk::{consensus::*, *};
 use std::{
     path::Path,

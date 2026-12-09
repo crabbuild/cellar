@@ -1117,7 +1117,7 @@ The 12 MiB peer preflight passes all nine correctness checks and all six phase w
 
 ### Phase-associated API work observations
 
-- The follow-up qualification fixture retains `RaftCells::performance()` snapshots before fault injection, around seed installation, after verified write/payload checks and around joined cleanup.
+- The follow-up qualification fixture retains `RaftCellsOperator::performance()` snapshots before fault injection, around seed installation, after verified write/payload checks and around joined cleanup.
 - Startup source identity keys the captures; service-vector ordinals can shift when the failed voter is removed.
 - Retained closed handles keep that startup's final counters visible without retaining its physical inventory.
 - Controller-clock bounds record the capture overhead, which is not subtracted from RTO.

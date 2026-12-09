@@ -6,10 +6,13 @@
 //! listed explicitly in its configuration.
 use crate::configuration::{limits, Config, Namespace};
 use anyhow::{ensure, Result};
-use cellar::sdk::{
-    consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
-    NodeRaftListeners,
+use cellar::raft::hosting::{
+    CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, NativeRaftCells,
+    NativeRaftNode, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNamespaceProvisioning, RaftRuntimeOptions, ReplicaLogOptions, TransportOptions,
 };
+use cellar::sdk::{consensus::*, Application, ExecutionDomain};
 use std::{io::Write as _, path::Path, sync::Arc};
 
 fn namespace(

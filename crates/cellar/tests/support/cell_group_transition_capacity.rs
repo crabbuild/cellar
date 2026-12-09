@@ -2,7 +2,11 @@
 
 //! Capacity refusal precedes sealing, retains reservations and leaves SQL live.
 use super::*;
-use cellar::application::consensus::verification::FleetHistoryState;
+use cellar::fleet::management::RaftFleetTransitionSealRequest;
+use cellar::raft::hosting::{
+    CellGroupBirthSpec, FleetRequestIdentity, InitialMember, RaftCellsOperator, RouteEpoch,
+};
+use cellar::raft::verification::FleetHistoryState;
 use cellar_logic::raft_fleet::{LedgerError, ResourceKind};
 
 #[derive(Clone, Copy, Debug)]
@@ -300,8 +304,12 @@ async fn exercise(
             == before
     );
     for (i, host) in cluster.hosts.iter().enumerate() {
-        let sample = host
-            .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+        let sample = RaftCellsOperator::new(host)
+            .inspect_peer_physical_inventory(
+                RaftCellsOperator::new(host).identity().node,
+                1,
+                TIMEOUT,
+            )
             .await?;
         ensure!(sample.view.node.groups == u32::from(i < 3));
         let inventory = sample.inventory.context("complete physical inventory")?;

@@ -219,7 +219,7 @@ archive-backed merge protocol; admission still revalidates both source quorums,
 routes, placement and recovery capacity.
 Configured whole-group balancing uses the controller described below.
 
-`RaftCells::partition_service_status` reports bounded progress, failures and
+`RaftCellsOperator::partition_service_status` reports bounded progress, failures and
 remote sample counts. `suspend_automatic_partitions` joins the configured owner;
 `resume_automatic_partitions` rebuilds it from configuration and restores rooted
 work before planning. Identity and physical debt remain with their journals.
@@ -377,7 +377,7 @@ than adding an unbounded queue. Cancellation, the original deadline and shutdown
 release the pending read; barrier retries do not extend that deadline. Business
 write acknowledgement does not call this API or the fleet catalog.
 
-`RaftCells::observe_peer_fleet_membership(node, authorization, minimum_revision,
+`RaftCellsOperator::observe_peer_fleet_membership(node, authorization, minimum_revision,
 timeout)` obtains this barrier from an exact enrolled remote process. An empty
 origin needs no dormant registration. A separate purpose and TLS exporter bind
 the rooted history, catalog fingerprint, nonce and both physical endpoints. The
@@ -509,7 +509,7 @@ cannot release that slot.
 
 `FleetFinalizationAdmission::stop_request` produces untrusted request data for
 one operation, finalization request, stop request, node epoch and exact boot,
-process, disk and engine. `Node::request_fleet_stop` submits it to the actual
+process, disk and engine. `NodeRaft::request_fleet_stop` submits it to the actual
 Node's bounded lifecycle task. The receiving host verifies the canonical active
 Finalizing projection, permanent journal, disruption slot and target row against
 the current root. New stops also require unchanged policy, history, admission
@@ -559,7 +559,7 @@ adapter requires Operate permission and identical guard/audit request IDs, and
 records acceptance rather than terminal success. Its discovery still depends on
 the legacy Actor lease; complete operator workflows remain pending.
 
-`RaftCells::request_peer_fleet_stop` supplies the standalone Raft control path.
+`RaftCellsOperator::request_peer_fleet_stop` supplies the standalone Raft control path.
 Its origin and target may both have zero business groups. The origin resolves
 only rooted exact node views at the requested minimum trust cut. A distinct TLS
 exporter and MAC purpose bind the request/reply, body digest and exact physical
@@ -1060,7 +1060,7 @@ timeout never creates that evidence.
 
 ## Complete physical history observation
 
-`RaftCells::inspect_peer_physical_inventory` uses the authenticated node-control
+`RaftCellsOperator::inspect_peer_physical_inventory` uses the authenticated node-control
 route and an explicit MAC-bound request mode. It does not need a business-cell
 registration, Actor lease, SQL image or live Raft quorum. Its compact sorted
 entries contain the full-scope digest, immutable birth digest, physical member
@@ -1126,7 +1126,7 @@ their rooted/committed group enrollment. Fresh managed roots use guarded genesis
 this startup path cannot bootstrap an unguarded voter. The legacy group controller stays disabled on these hosts until
 fleet-aware reconciliation is integrated.
 
-`RaftCells::observe_node` uses bounded node control admission independently of
+`RaftCellsOperator::observe_node` uses bounded node control admission independently of
 cell handles. It returns actual engine identity, occupied and unattached history
 counts, configured profile and the explicitly named startup enrollment cut.
 It also reports `fleet_trust_revision` and `current_enrollment`, the last complete
@@ -1862,7 +1862,7 @@ retains two MiB of control admission; collection has its own bounded reservation
 Co-hosted partition control must have the declared combined headroom. Defaults
 and physical resource limits are not raised to admit configuration.
 
-`RaftCells::automatic_topology_status` exposes diagnostic movement, topology and
+`RaftCellsOperator::automatic_topology_status` exposes diagnostic movement, topology and
 recovery progress. `suspend_automatic_topology` joins the configured worker;
 `resume_automatic_topology` rebuilds it from stored configuration. Neither call
 cancels durable intent, grants membership authority or releases physical debt.

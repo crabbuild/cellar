@@ -6,6 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
@@ -46,10 +47,13 @@ impl Endpoint {
                     let member = self
                         .members
                         .iter()
-                        .find(|(node, _)| *node == host.identity().node)
+                        .find(|(node, _)| *node == RaftCellsOperator::new(host).identity().node)
                         .context("recovery host is absent from the selected birth")?
                         .1;
-                    let status = host.group(self.group)?.status().await?;
+                    let status = RaftCellsOperator::new(host)
+                        .group(self.group)?
+                        .status()
+                        .await?;
                     if status.ready
                         && status.leader == Some(member)
                         && status.applied.term == status.term
@@ -329,7 +333,7 @@ pub(super) fn source_fenced(state: Option<&Arc<State>>) -> Result<()> {
 pub(super) async fn verify_recovered(
     state: Option<&Arc<State>>,
     hosts: &[RaftCells],
-    plan: &cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft::hosting::FleetTransitionRecoveryReplacement,
 ) -> Result<()> {
     let Some(state) = state else {
         return Ok(());

@@ -22,6 +22,13 @@ use anyhow::{ensure, Context, Result};
 use cellar::bucket::{Bucket, StorageBackend};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft::hosting::{
+    LeadershipTransfer, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners,
+    RaftArchiveOptions, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode, RaftReplicaRole,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -123,11 +130,11 @@ fn peer_directory(
 }
 
 async fn resource_snapshot(service: &RaftCells) -> Result<serde_json::Value> {
-    let observation = service
+    let observation = RaftCellsOperator::new(service)
         .observe_node(Duration::from_secs(5))
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let mut resources = serde_json::json!(service.resource_usage());
+    let mut resources = serde_json::json!(RaftCellsOperator::new(service).resource_usage());
     resources["physical_counts"] = serde_json::json!({
         "durable_groups":observation.node.groups,
         "attached_groups":observation.registered_histories,
@@ -572,7 +579,7 @@ async fn main() -> Result<()> {
     raft_config.infrastructure.consensus.max_groups = raft_config.host.max_groups;
     raft_limits::retention(&mut raft_config.infrastructure.log, archive_max_unarchived_bytes)?;
     let effective_log_bytes = raft_config.infrastructure.log.cell_group_retention.node.bytes;
-    let service = node
+    let service = NodeRaft::new(&node)
         .start_raft_cells(
             raft_config,
             RaftCellsServices {
@@ -629,7 +636,7 @@ async fn main() -> Result<()> {
                 return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error":"unauthorized"})));
             }
             match resource_snapshot(&metrics).await {
-                Ok(resources) => (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":metrics.performance()}))),
+                Ok(resources) => (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()}))),
                 Err(error) => (axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:?}")}))),
             }
         }
@@ -666,7 +673,7 @@ async fn main() -> Result<()> {
     );
     let probe_domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let admin_domain = probe_domain.clone();
-    let probes = raft_probe::Probes::new(service.performance().source);
+    let probes = raft_probe::Probes::new(RaftCellsOperator::new(&service).performance().source);
     let probe_reader = probes.clone();
     let probe_secret = secret.clone();
     let router = router.route(
@@ -718,10 +725,10 @@ async fn main() -> Result<()> {
                         probe = Some(probes.start(&probe_id, id)?);
                     }
                     let selected = layout.group(id)?;
-                    let group = match service.group(selected.history) {
+                    let group = match RaftCellsOperator::new(&service).group(selected.history) {
                         Ok(group) => group,
                         Err(error) => {
-                            ensure!(!transfer && !service.is_closed(), "unavailable registration: {error:?}");
+                            ensure!(!transfer && !RaftCellsOperator::new(&service).is_closed(), "unavailable registration: {error:?}");
                             return Ok(serde_json::json!({"cell":id,"node":i,"registered":false,
                                 "group_ordinal":layout.group_ordinal(id)?, "group_cells":selected.cells,
                                 "group":hex::encode(selected.history.group.bytes()),
@@ -821,7 +828,7 @@ async fn main() -> Result<()> {
     }
     let service = result?;
     shutdown.context("node shutdown")?;
-    let report = service
+    let report = RaftCellsOperator::new(&service)
         .close()
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;

@@ -1,10 +1,10 @@
 //! Fixed complete-group roots pair durable membership with all cell state.
 //! Authenticated mutation summaries distinguish data from protocol-only apply.
 use super::*;
-use crate::application::consensus::ImageCommitment;
 use crate::raft::cache::CommittedImage;
 #[cfg(test)]
 use crate::raft::cache::DurableApply;
+use crate::raft::hosting::ImageCommitment;
 use crate::raft::member_state::FleetGroupBinding;
 use cellar_ltx::{apply::ImageState, TXID};
 use serde::{Deserialize, Serialize};

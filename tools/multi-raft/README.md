@@ -158,16 +158,16 @@ feature conditions.
 
 The audit fails on inventory symbols the compiler no longer exports. It also
 fails on exports that neither an entry nor the inventory's `unclassified` list
-names, and on list entries that are classified or absent. The list only records
-exports that predate the audit; classify a new export into its entry. The one
-exception is a group whose placement awaits an owner decision.
-[SDK export classification](../../docs/design/multi-raft/cell-groups/sdk-export-classification.md#unclassified-exports-and-options)
-lists the four groups: `consensus::verification`, `fleet_operations`, the Raft
-hosting and operator types in `consensus`, and the Fleet durability, actor and
-host-filesystem types. A new export in one of them joins its group in the list
-until that decision. A `reviewed` inventory must have an empty list. To audit the same source again
-without rebuilding, keep the JSON with `--save-rustdoc DIR` and pass
-`--rustdoc DIR`.
+names, and on list entries that are classified or absent. The list is empty;
+classify a new export into its entry. Interfaces that are not application
+contracts stay outside `cellar::sdk`: the
+[owner decisions](../../docs/design/multi-raft/cell-groups/sdk-export-classification.md#owner-decisions)
+moved verification, Raft hosting and fleet management interfaces to
+`cellar::raft::verification`, `cellar::raft::hosting` and
+`cellar::fleet::management`, and the Fleet durability and actor interfaces to
+the modules that define them. A `reviewed`
+inventory must have an empty list. To audit the same source again without
+rebuilding, keep the JSON with `--save-rustdoc DIR` and pass `--rustdoc DIR`.
 
 The [format-1 schema](../../docs/design/multi-raft/cell-groups/primitive-coverage.schema.json)
 defines the report envelope. `plan.py` reads the three contracts from the tested
@@ -1170,14 +1170,14 @@ python3 tools/perf/raft.py --context colima-cellar-multi-raft --port-base 19900 
 python3 tools/perf/analyze_raft.py /tmp/cellar-raft-nodes-001
 ```
 
-This harness uses embedded SDK startup. Production `NativeDaemon::raft_cells`
+This harness uses embedded SDK startup. Production `HostRaft::raft_cells`
 has a separate process qualification; physical CLI/RustFS recovery drills remain
 part of the operating qualification.
 
 ## Remaining qualification
 
 An additional vertical slice must launch a compiled native application through
-`NativeDaemon::raft_cells`, using real RustFS clients, authenticated TLS links,
+`HostRaft::raft_cells`, using real RustFS clients, authenticated TLS links,
 unique persistent node disks and fresh process identities. Each group needs
 three voters; on five nodes, rotate voter placement between groups and use the
 remaining nodes as learners so all five can serve follower reads. Ordinary

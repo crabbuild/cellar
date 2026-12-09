@@ -5,8 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{bail, ensure, Context, Result};
-use cellar::application::consensus::verification::*;
 use cellar::peer_auth::PeerAuth;
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
 use cellar_ltx::DirectFileSystem;

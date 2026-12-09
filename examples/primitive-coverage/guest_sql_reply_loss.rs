@@ -6,13 +6,14 @@ use crate::{
     guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     application::consensus::command_request_digest,
+    raft::verification::sql_reply_loss_probe::{self, Arm},
     sdk::consensus::{
-        CellGroupObservation, CellHistory, CellId, CommandId, GroupHistory, LeadershipTransfer,
-        MemberId, NodeIdentity, ProcessGeneration, RaftCells,
+        CellHistory, CellId, CommandId, GroupHistory, MemberId, NodeIdentity, ProcessGeneration,
+        RaftCells,
     },
-    sql_reply_loss_probe::{self, Arm},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};
@@ -184,7 +185,7 @@ fn verify_local_member(
     identity: NodeIdentity,
 ) -> Result<()> {
     let configured = configured_node(config, config.slot)?;
-    let local = service.identity();
+    let local = RaftCellsOperator::new(service).identity();
     ensure!(
         local.node == configured.node
             && local.disk == configured.disk
@@ -209,7 +210,7 @@ async fn remote_voter(
     }
     // Managed boot chooses its process, and the fleet can permute the initial
     // member IDs. Check the selected remote voter over authenticated transport.
-    let observed = service
+    let observed = RaftCellsOperator::new(service)
         .inspect_peer_physical_inventory(configured.node, 1, TIMEOUT)
         .await?;
     let actual = observed.view.node.identity;
@@ -237,7 +238,7 @@ async fn selected_node(
     history: GroupHistory,
 ) -> Result<NodeIdentity> {
     let node = if owner.slot == config.slot {
-        service.identity()
+        RaftCellsOperator::new(service).identity()
     } else {
         remote_voter(config, service, owner.slot, member, history).await?
     };
@@ -254,7 +255,10 @@ async fn observation(
     namespace: Namespace,
 ) -> Result<CellGroupObservation> {
     let history = namespace.group()?;
-    let observation = service.group(history)?.observe(TIMEOUT).await?;
+    let observation = RaftCellsOperator::new(service)
+        .group(history)?
+        .observe(TIMEOUT)
+        .await?;
     ensure!(
         observation.replica.scope == history,
         "unexpected guest fault group history"
@@ -294,7 +298,7 @@ impl Fault {
             "guest fault already armed"
         );
         let history = Namespace::Probe.group()?;
-        let probe = service.group(history)?;
+        let probe = RaftCellsOperator::new(service).group(history)?;
         let membership = async { Ok::<_, anyhow::Error>(probe.quorum_membership(TIMEOUT).await?) };
         let (proof, _) = tokio::try_join!(
             membership,

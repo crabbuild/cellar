@@ -10,10 +10,17 @@ use crate::configuration::{
     PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
-    consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
-    NativeRaftNode, NodeRaftConfig, NodeRaftListeners,
+use cellar::fleet::management::RaftFleetControl;
+use cellar::raft::hosting::{
+    fleet_capacity_profile_digest, Catalog, CellGroupStartupError, DirectoryLimits,
+    FleetCapacityAttestation, FleetCatalog, FleetNodeSpec, FleetReplicaSeparation,
+    FleetRequestIdentity, NativeRaftCells, NativeRaftNode, NodeRaftConfig, NodeRaftListeners,
+    RaftCellsConfig, RaftCellsOperator, RaftHostObservation, RaftHostOptions,
+    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
+    RaftNodeDirectoryOptions, RaftNodeProfile, RaftRuntimeOptions, ReplicaLogOptions,
+    TransportOptions,
 };
+use cellar::sdk::{consensus::*, Application, ExecutionDomain};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
@@ -270,7 +277,7 @@ async fn inspect(service: &RaftCells, node: NodeId, revision: u64) -> Result<Raf
             !remaining.is_zero(),
             "node {node:?} was not observable at fleet revision {revision}"
         );
-        if let Ok(observed) = service
+        if let Ok(observed) = RaftCellsOperator::new(service)
             .inspect_peer_node(node, revision, remaining.min(TIMEOUT))
             .await
         {
@@ -363,7 +370,7 @@ pub async fn operator(
                     name: FLEET.into(),
                     environment: "primitive-coverage".into(),
                 },
-                client: cellar::management::FleetClient::new(bucket, false)
+                client: cellar::fleet::management::FleetClient::new(bucket, false)
                     .with_raft_fleet(control),
             },
         )]),
@@ -412,8 +419,18 @@ pub async fn grant_origins(
     inspect(service, node, revision).await?;
     let cluster = crate::configuration::cluster()?;
     for &namespace in namespaces {
-        service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
-        service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
+        RaftCellsOperator::new(service).grant_managed_query_origin(
+            cluster,
+            namespace.id()?,
+            node,
+            1,
+        )?;
+        RaftCellsOperator::new(service).grant_managed_command_origin(
+            cluster,
+            namespace.id()?,
+            node,
+            1,
+        )?;
     }
     Ok(())
 }
@@ -429,7 +446,7 @@ async fn start_first_groups(config: &Config, service: &RaftCells) -> Result<()> 
                 "startup expired before {} first group",
                 namespace.name()
             );
-            match service
+            match RaftCellsOperator::new(service)
                 .start_managed_first_group(history, remaining.min(STARTUP))
                 .await
             {

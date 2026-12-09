@@ -8,6 +8,12 @@ mod counter;
 use anyhow::{ensure, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft::hosting::{
+    CatalogOptions, LogOpenMode, NamespaceCommandOrigin, NodeRaft, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions, RaftTls,
+    ReplicaLogOptions, TransportOptions, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -183,7 +189,7 @@ async fn main() -> Result<()> {
         } else {
             LogOpenMode::Create
         };
-        let service = nodes[i]
+        let service = NodeRaft::new(&nodes[i])
             .start_raft_cells(
                 RaftCellsConfig {
             query_origins: vec![],
@@ -228,8 +234,8 @@ async fn main() -> Result<()> {
     configuration::enroll(&services, cluster, namespace, cells).await?;
     let mut inventory = Vec::new();
     for service in &services {
-        let usage = service.resource_usage();
-        let observed = service.group(configuration::group(cluster, namespace)?)?
+        let usage = RaftCellsOperator::new(service).resource_usage();
+        let observed = RaftCellsOperator::new(service).group(configuration::group(cluster, namespace)?)?
             .observe(Duration::from_secs(5)).await?;
         inventory.push(serde_json::json!({
             "groups": usage.host.controller.groups,
@@ -276,7 +282,7 @@ async fn main() -> Result<()> {
         failed |= node.shutdown(ShutdownMode::Preserve).await.is_err();
     }
     for service in services {
-        failed |= !matches!(service.close().await, Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
+        failed |= !matches!(RaftCellsOperator::new(&service).close().await, Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
     }
     serving?;
     ensure!(

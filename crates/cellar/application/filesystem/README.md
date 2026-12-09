@@ -200,7 +200,7 @@ which could lose integer precision at extreme logical sizes. There is no
 automatic legacy migration or destructive reset.
 
 Owner-routed aggregate inspection is available through
-`cellar::management::FleetClient::filesystem(scope)` and the authenticated
+`cellar::fleet::management::FleetClient::filesystem(scope)` and the authenticated
 [console filesystem endpoint](../../../cellar-admin/README.md#cell-filesystem-usage).
 Sampling never initializes the primitive or returns paths/content. It reports
 captured quotas, revision, retained allocation and live handle/pin counts,

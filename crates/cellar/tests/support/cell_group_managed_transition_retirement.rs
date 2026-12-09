@@ -2,9 +2,11 @@
 
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
-use cellar::application::consensus::verification::{
-    cell_groups::TransitionJournal, FleetHistoryState,
+use cellar::raft::hosting::{
+    FleetRequestIdentity, LogOpenMode, NodeRaft, RaftCellsOperator,
+    ReopenedManagedCellGroupTransition,
 };
+use cellar::raft::verification::{cell_groups::TransitionJournal, FleetHistoryState};
 use std::time::Instant;
 
 #[path = "cell_group_retirement_qualification.rs"]
@@ -69,9 +71,25 @@ pub(super) async fn reopen_and_retire(
     restart_source(cluster, 0, 112).await?;
     let fixture = &cluster.fixtures[0];
     let reopened = &cluster.hosts[0];
-    ensure!(reopened.observe_node(TIMEOUT).await?.node.groups == 1);
-    ensure!(!reopened.group(source)?.status().await?.ready);
-    ensure!(reopened.group(source)?.archive_status()?.is_none());
+    ensure!(
+        RaftCellsOperator::new(reopened)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 1
+    );
+    ensure!(
+        !RaftCellsOperator::new(reopened)
+            .group(source)?
+            .status()
+            .await?
+            .ready
+    );
+    ensure!(RaftCellsOperator::new(reopened)
+        .group(source)?
+        .archive_status()?
+        .is_none());
     ensure!(fixture
         .domain
         .run(directory.materialize_selected_history(source))
@@ -81,7 +99,13 @@ pub(super) async fn reopen_and_retire(
     let voters = &cluster.hosts[..3];
     let tombstone = commit_on_all(voters, source, &selected).await?;
     ensure!(tombstone.tombstone().publication() == publication.journal_digest());
-    ensure!(!reopened.group(source)?.status().await?.ready);
+    ensure!(
+        !RaftCellsOperator::new(reopened)
+            .group(source)?
+            .status()
+            .await?
+            .ready
+    );
     let retained = fixture
         .catalog
         .reopen_managed_transition(directory, transition.plan.operation(), TIMEOUT)
@@ -113,7 +137,12 @@ async fn release_parent(
     let observer = &cluster.hosts[3];
     let revision = fleet.read(TIMEOUT).await?.revision();
     for source in &cluster.hosts[..3] {
-        inspect_current(observer, source.identity().node, revision).await?;
+        inspect_current(
+            observer,
+            RaftCellsOperator::new(source).identity().node,
+            revision,
+        )
+        .await?;
     }
     ensure!(matches!(
         fleet
@@ -146,7 +175,12 @@ async fn release_parent(
     let observer = &cluster.hosts[3];
     let revision = fleet.read(TIMEOUT).await?.revision();
     for source in &cluster.hosts[..3] {
-        inspect_current(observer, source.identity().node, revision).await?;
+        inspect_current(
+            observer,
+            RaftCellsOperator::new(source).identity().node,
+            revision,
+        )
+        .await?;
     }
     if let Some(check) = check {
         check.before_release(cluster, directory, transition).await?;
@@ -293,9 +327,9 @@ async fn complete_fleet_transfer(
     restart_source(cluster, 0, 119).await?;
     let revision = fleet.read(TIMEOUT).await?.revision();
     let observer = &cluster.hosts[3];
-    let node = cluster.hosts[0].identity().node;
+    let node = RaftCellsOperator::new(&cluster.hosts[0]).identity().node;
     inspect_current(observer, node, revision).await?;
-    let retained = observer
+    let retained = RaftCellsOperator::new(observer)
         .inspect_peer_physical_inventory(node, revision, TIMEOUT)
         .await?;
     ensure!(
@@ -314,8 +348,8 @@ async fn complete_fleet_transfer(
 async fn reopen_parked_source(cluster: &mut ManagedCluster, index: usize) -> Result<()> {
     let source = cluster.history;
     let host = &cluster.hosts[index];
-    let identity = host.identity();
-    let attached = host
+    let identity = RaftCellsOperator::new(host).identity();
+    let attached = RaftCellsOperator::new(host)
         .inspect_peer_physical_inventory(identity.node, 1, TIMEOUT)
         .await?;
     ensure!(attached.view.registered_histories == 1);
@@ -330,7 +364,7 @@ async fn reopen_parked_source(cluster: &mut ManagedCluster, index: usize) -> Res
     let observer = &cluster.hosts[3];
     let revision = cluster.fixtures[0].catalog.read(TIMEOUT).await?.revision();
     inspect_current(observer, identity.node, revision).await?;
-    let parked = observer
+    let parked = RaftCellsOperator::new(observer)
         .inspect_peer_physical_inventory(identity.node, revision, TIMEOUT)
         .await?;
     let boot = parked
@@ -360,7 +394,10 @@ async fn reopen_parked_source(cluster: &mut ManagedCluster, index: usize) -> Res
         .context("retained retired source")?;
     ensure!(row.parked_retired_source() && row.in_configuration());
     ensure!(matches!(
-        cluster.hosts[index].group(source)?.status().await,
+        RaftCellsOperator::new(&cluster.hosts[index])
+            .group(source)?
+            .status()
+            .await,
         Err(RuntimeError::NotFound)
     ));
     Ok(())
@@ -370,12 +407,12 @@ async fn restart_source(cluster: &mut ManagedCluster, index: usize, generation: 
     let fixture = &cluster.fixtures[index];
     let old = cluster.nodes.remove(index);
     let previous = cluster.hosts.remove(index);
-    let identity = previous.identity();
+    let identity = RaftCellsOperator::new(&previous).identity();
     ensure!(matches!(
         old.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = previous.close().await?;
+    let report = RaftCellsOperator::new(&previous).close().await?;
     ensure!(
         report.groups_total == 1
             && report.groups.len() == 1
@@ -399,7 +436,8 @@ async fn restart_source(cluster: &mut ManagedCluster, index: usize, generation: 
             .await?;
         crate::managed_fixture::archives::configure(&mut config);
         let peer = config.peers[0].clone();
-        node.start_raft_cells(config, services)
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
             .await
             .map(|host| (host, peer))
     }
@@ -411,7 +449,7 @@ async fn restart_source(cluster: &mut ManagedCluster, index: usize, generation: 
             return Err(error.context(format!("retained source startup, shutdown={stopped:?}")));
         }
     };
-    ensure!(host.identity().process != identity.process);
+    ensure!(RaftCellsOperator::new(&host).identity().process != identity.process);
     cluster.nodes.insert(index, node);
     cluster.peers[index] = peer;
     cluster.hosts.insert(index, host);
@@ -441,7 +479,7 @@ async fn commit(
         for voter in voters {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "sealed source did not retire");
-            match voter
+            match RaftCellsOperator::new(voter)
                 .group(source)?
                 .retire_managed_source(transition, remaining)
                 .await

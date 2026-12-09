@@ -5,6 +5,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::consensus::*;
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 use serde_json::{json, Value};
@@ -85,7 +86,10 @@ async fn history(cluster: &Cluster, voter: usize, id: &str) -> Result<CellHistor
 async fn exercise(cluster: &mut Cluster, events: &mut mpsc::Receiver<Value>) -> Result<()> {
     let group = shared_cluster::history_at(0)?;
     let leader = cluster.leader().await?;
-    let original = cluster.cells[leader].group(group)?.status().await?;
+    let original = RaftCellsOperator::new(&cluster.cells[leader])
+        .group(group)?
+        .status()
+        .await?;
     let member = cluster.members[leader];
     ensure!(original.ready && original.leader == Some(member));
     let client = reqwest::Client::builder()
@@ -130,7 +134,7 @@ async fn exercise(cluster: &mut Cluster, events: &mut mpsc::Receiver<Value>) -> 
         let deleted = request(&client, &url, post, "/cancelled/delete").await?;
         ensure!(deleted == json!({"scope": cancelled_id, "due": due, "alarm": null, "calls": [], "completed": null}));
 
-        let before = cluster.cells[leader].group(group)?.status().await?;
+        let before = RaftCellsOperator::new(&cluster.cells[leader]).group(group)?.status().await?;
         ensure!(
             before.ready && before.leader == Some(member) && before.term == original.term,
             "alarm leader changed before the fault"
@@ -138,7 +142,7 @@ async fn exercise(cluster: &mut Cluster, events: &mut mpsc::Receiver<Value>) -> 
         ensure!(now()? < due, "the alarm became due before owner stop");
         cluster.stop(leader).await?;
         let successor = cluster.leader().await?;
-        let ready = cluster.cells[successor].group(group)?.status().await?;
+        let ready = RaftCellsOperator::new(&cluster.cells[successor]).group(group)?.status().await?;
         ensure!(ready.ready && ready.leader == Some(cluster.members[successor]));
         ensure!(
             ready.leader != Some(member) && ready.term > original.term && now()? < due,

@@ -335,7 +335,7 @@ deliverable, not those implementation or deployment gates.
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |
 | `rustfs-disaster-drivers.md` | The six CG-13 `rustfs_disaster` scenario drivers, their Docker steps, campaign run and delivery increments |
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
-| `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
+| `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the owner decisions that moved the others out of `cellar::sdk` |
 | `primitive-runner.md` | How CG-17 runs exact cases against constrained voter processes: executions, plans, faults, drivers and report assembly, with the first SQL slice |
 | `language-adapters.md` | JavaScript and Python cells on shared groups: declaration, composed `Registry` admission, bridge API mapping, execution model and delivery increments |
 | `unfinished-invocations.md` | The durable owner that settles unfinished cell invocations, what a same-identity resend returns at each stage, dependent-call retry by identity and delivery increments |

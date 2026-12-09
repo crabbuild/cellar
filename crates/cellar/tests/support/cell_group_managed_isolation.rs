@@ -4,7 +4,13 @@
 //! The fixture joins the complete Node before attesting isolation; it does not
 //! qualify a deployment's permanent process/launch fencing mechanism.
 use super::*;
-use cellar::application::consensus::verification::FleetTable;
+use cellar::raft::hosting::{
+    FleetIsolationAttestation, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
+    FleetMovementRequest, FleetNodeIsolationRequest, FleetRequestIdentity,
+    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, NodeRaft,
+    RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RepairPlan,
+};
+use cellar::raft::verification::FleetTable;
 
 fn intent(id: u8, revision: u64) -> FleetRequestIdentity {
     let mut identity = request(id, revision);
@@ -53,12 +59,17 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         let obsolete = (index + 1) % 3;
         let failed = &cluster.fixtures[obsolete];
         let host = &cluster.hosts[obsolete];
-        let boot = host
+        let boot = RaftCellsOperator::new(host)
             .observe_node(TIMEOUT)
             .await?
             .fleet_boot
             .context("obsolete boot")?;
-        ensure!(host.resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(host)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         // Retain an authorization and listeners minted before quarantine. The
         // startup path must recheck them, rather than treating them as a lease.
         let (mut stale, services) = failed
@@ -90,9 +101,9 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             node.shutdown(ShutdownMode::Preserve).await?,
             NodeOutcome::Stopped(_)
         ));
-        let closure = host.close().await?;
+        let closure = RaftCellsOperator::new(host).close().await?;
         ensure!(
-            host.is_closed()
+            RaftCellsOperator::new(host).is_closed()
                 && closure.groups_total == 1
                 && closure.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
         );
@@ -136,11 +147,13 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             disk_digest(&disk)? == retained,
             "quarantine changed a joined engine before startup"
         );
-        let attempt = retry.start_raft_cells(stale, services).await;
+        let attempt = NodeRaft::new(&retry)
+            .start_raft_cells(stale, services)
+            .await;
         retry.shutdown(ShutdownMode::Preserve).await?;
         let refusal = match attempt {
             Ok(host) => {
-                host.close().await?;
+                RaftCellsOperator::new(&host).close().await?;
                 anyhow::bail!("saved pre-isolation startup authority reopened the voter");
             }
             Err(error) => error,
@@ -168,11 +181,13 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         );
         discover_survivors(&cluster, Some(obsolete)).await?;
         let observer = &cluster.hosts[index];
-        let membership = observer
+        let membership = RaftCellsOperator::new(observer)
             .group(cluster.history)?
             .quorum_membership(TIMEOUT)
             .await?;
-        let target = cluster.hosts[3].observe_node(TIMEOUT).await?;
+        let target = RaftCellsOperator::new(&cluster.hosts[3])
+            .observe_node(TIMEOUT)
+            .await?;
         let cut = catalog.read(TIMEOUT).await?;
         let movement = FleetMovementRequest {
             resources: FleetResourceRequest {
@@ -233,7 +248,7 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         for turn in 0..8 {
             discover_survivors(&cluster, Some(obsolete)).await?;
             let cut = catalog.read(TIMEOUT).await?;
-            let membership = observer
+            let membership = RaftCellsOperator::new(observer)
                 .group(cluster.history)?
                 .quorum_membership(TIMEOUT)
                 .await?;
@@ -359,7 +374,12 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             .context("replacement physical floor")?;
         let floor: serde_json::Value = serde_json::from_slice(&floor[13..floor.len() - 32])?;
         ensure!(floor["physical"]["engine_slots"] == 1);
-        ensure!(cluster.hosts[3].resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(&cluster.hosts[3])
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         ensure!(
             cluster.fixtures[3]
                 .store
@@ -389,7 +409,8 @@ async fn isolated(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             );
             ensure!(
                 restored.served_by == MemberId::new(4)?
-                    && restored.served_by_node == cluster.hosts[3].identity()
+                    && restored.served_by_node
+                        == RaftCellsOperator::new(&cluster.hosts[3]).identity()
             );
         }
         verify_cells(observer, &seed, 2).await?;
