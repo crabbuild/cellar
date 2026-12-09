@@ -33,6 +33,8 @@ mod evidence;
 mod primitive_binding_capacity;
 #[path = "support/cell_group_primitive_case12.rs"]
 mod primitive_case12;
+#[path = "support/cell_group_primitive_catalog.rs"]
+mod primitive_catalog;
 #[path = "support/cell_group_primitive_docker_lab.rs"]
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
@@ -502,7 +504,8 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
 }
 
 /// CG-17 case 5's outbox, inbox and EventStream retry through all three
-/// public paths. Without a plan it checks both drivers' inventory coverage.
+/// public paths, and the EventStream catalog through the operator path.
+/// Without a plan it checks every driver's inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
     primitive_driver::run_case(
@@ -510,6 +513,7 @@ async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
         vec![
             Box::new(primitive_outbox::Outbox::default()),
             Box::new(primitive_stream::Stream::default()),
+            Box::new(primitive_catalog::Catalog::default()),
         ],
     )
     .await

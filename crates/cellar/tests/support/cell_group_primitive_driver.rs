@@ -795,8 +795,11 @@ pub(super) async fn run_execution(
         check_coverage(driver.as_ref())?;
     }
     let leader = scenario == "leader";
-    // The Queue drivers read leases and dead letters through the signed operator.
-    let use_operator = entries.contains("kv-operator-revisions") || entries.contains("queue");
+    // The Queue drivers read leases and dead letters, and the catalog driver
+    // reads EventStream catalogs, through the signed operator.
+    let use_operator = entries.contains("kv-operator-revisions")
+        || entries.contains("queue")
+        || entries.contains("event-catalog");
     let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
@@ -805,7 +808,10 @@ pub(super) async fn run_execution(
     // Occupancy is verified by observation before any scenario step.
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
-    } else if entries.contains("outbox-inbox") || entries.contains("event-stream") {
+    } else if entries.contains("outbox-inbox")
+        || entries.contains("event-stream")
+        || entries.contains("event-catalog")
+    {
         &["probe", "events", "catalog"]
     } else if entries.contains("sql-binding") {
         &["probe", "sql"]

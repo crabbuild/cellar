@@ -535,7 +535,7 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual((len(executions), cells), (3200, 6560))
+        self.assertEqual((len(executions), cells), (3276, 6636))
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_guest_storage_probes_select_one_diagnostic_configuration(self):
@@ -909,7 +909,8 @@ class PlanningTests(unittest.TestCase):
             self.assertNotIn("clock_control", deployment)
 
     def test_case5_retry_deploys_the_events_target(self):
-        for entry, redeploys in (("outbox-inbox", False), ("event-stream", True)):
+        for entry, redeploys, operator in (("outbox-inbox", False, False), ("event-stream", True, False),
+                                           ("event-catalog", False, True)):
             executions = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(executions), 16)
             for execution in executions:
@@ -917,6 +918,7 @@ class PlanningTests(unittest.TestCase):
                 with self.subTest(entry):
                     self.assertEqual(deployment["target"], "events")
                     self.assertEqual(deployment.get("physical_controls", False), redeploys)
+                    self.assertEqual(deployment.get("operator_credentials", False), operator)
 
     def test_identified_kv_retry_has_two_stateless_paths(self):
         executions = runner.plan(self.inventory, ["kv-stateless-identity"], ["retry"])
