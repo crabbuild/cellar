@@ -11,7 +11,7 @@ use cellar::raft_hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
     InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
-    RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
+    RaftCellsOperator, RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
     RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
     RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
@@ -113,7 +113,7 @@ impl Group {
     }
 
     async fn ready(&self, service: &RaftCells) -> Result<RaftCellHandle> {
-        let group = service.group(self.birth.history)?;
+        let group = RaftCellsOperator::new(service).group(self.birth.history)?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 if group
@@ -381,10 +381,14 @@ async fn write(
 }
 
 async fn close(node: Node, service: RaftCells) -> Result<()> {
-    let closed = service.close().await;
+    let closed = RaftCellsOperator::new(&service).close().await;
     let shutdown = node.shutdown(ShutdownMode::Preserve).await;
     ensure!(
-        service.resource_usage().serving_images.extents.is_none(),
+        RaftCellsOperator::new(&service)
+            .resource_usage()
+            .serving_images
+            .extents
+            .is_none(),
         "retained SDK handle owns extent storage after close"
     );
     ensure!(closed?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
@@ -493,13 +497,15 @@ async fn exercise(max_roots: usize) -> Result<()> {
             ensure!(right.result == (3 * i64::try_from(sequence)?).to_be_bytes());
             retained = Some(right);
         }
-        let usage = service
+        let usage = RaftCellsOperator::new(&service)
             .resource_usage()
             .serving_images
             .extents
             .context("missing shared node inventory")?;
         ensure!(!usage.quarantined && usage.roots <= max_roots && usage.workspaces <= 2);
-        let text = service.resource_usage().prometheus();
+        let text = RaftCellsOperator::new(&service)
+            .resource_usage()
+            .prometheus();
         for inventory in ["serving", "archive_verifier"] {
             for metric in [
                 "bytes",
@@ -521,7 +527,10 @@ async fn exercise(max_roots: usize) -> Result<()> {
             )));
         }
         for group in &groups {
-            let observed = service.group(group.birth.history)?.observe(TIMEOUT).await?;
+            let observed = RaftCellsOperator::new(&service)
+                .group(group.birth.history)?
+                .observe(TIMEOUT)
+                .await?;
             ensure!(observed.archive_required && observed.checkpoint.index.get() > 0);
         }
         retained.context("missing retained receipt")
@@ -546,19 +555,24 @@ async fn exercise(max_roots: usize) -> Result<()> {
     .await?;
     let result = async {
         let a = groups[0].ready(&service).await?;
-        let b = service.group(groups[1].birth.history)?;
+        let b = RaftCellsOperator::new(&service).group(groups[1].birth.history)?;
         ensure!(
             b.status().await.is_err(),
             "retained group gained a runtime owner"
         );
-        ensure!(service.resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(&service)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         for sequence in 17..=32 {
             ensure!(
                 write(&a, &increment, sequence, 1, &calls).await?.result
                     == i64::try_from(sequence)?.to_be_bytes()
             );
         }
-        let collected = service
+        let collected = RaftCellsOperator::new(&service)
             .resource_usage()
             .collection
             .context("node collector")?;

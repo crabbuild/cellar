@@ -2,7 +2,7 @@
 
 //! Reconcile every acknowledged business command after both topology changes.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 #[derive(Clone)]
 struct Entry {
@@ -59,17 +59,17 @@ pub(super) async fn authorize(
         let host = &cluster.hosts[index];
         for peer in &cluster.peers[origins.clone()] {
             let node = peer.node;
-            if node == host.identity().node {
+            if node == RaftCellsOperator::new(host).identity().node {
                 continue;
             }
             crate::managed_fixture::inspect_current(host, node, revision).await?;
-            host.grant_query_origin(NamespaceQueryOrigin {
+            RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
                 peer: peer.clone(),
             })?;
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
@@ -204,7 +204,7 @@ pub(super) async fn audit(
     let origin = endpoint
         .hosts
         .iter()
-        .find(|host| !host.is_closed())
+        .find(|host| !RaftCellsOperator::new(host).is_closed())
         .context("live former-parent ingress")?;
     let handles = [origin.cell(cell(0)?)?, origin.cell(cell(1)?)?];
     values(&entries, &handles, merged).await?;

@@ -8,6 +8,7 @@ use crate::raft::{
     cell_groups::{CellGroupControllerError, TransitionPhase},
     completion::RuntimeError,
 };
+use crate::raft_hosting::RaftCellsOperator;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +160,7 @@ impl RaftFleetControl {
                         tracing::debug!(target: "cellar::raft::transition_setup", ?operation, ?history, ?error, "sealed source replay refused");
                         error
                     })?;
-                let installed = observer
+                let installed = RaftCellsOperator::new(observer)
                     .install_managed_transfer_child(
                         transition,
                         sources,
@@ -177,7 +178,7 @@ impl RaftFleetControl {
                 }
             }
             RaftFleetTransitionChildStep::Attach => {
-                self.child_setup_voter()?
+                RaftCellsOperator::new(self.child_setup_voter()?)
                     .attach_managed_transfer_child(transition, child, turn.remaining()?)
                     .await
                     .map_err(setup_failure)?;
@@ -194,7 +195,7 @@ impl RaftFleetControl {
                     )
                     .await?;
                 if let Some(observer) = &self.node_observer {
-                    if let Ok(group) = observer.group(history) {
+                    if let Ok(group) = RaftCellsOperator::new(observer).group(history) {
                         // The first S3 command must not be used as a discovery
                         // probe. Initialization is a known remote mutation;
                         // wait only for the bounded local discovery owner under
@@ -237,8 +238,7 @@ impl RaftFleetControl {
                 let (position, journal) = if let Some(selected) = selected {
                     selected
                 } else {
-                    let proof = self
-                        .child_setup_voter()?
+                    let proof = RaftCellsOperator::new(self.child_setup_voter()?)
                         .group(history)
                         .map_err(|error| setup_failure(CellGroupControllerError::Runtime(error)))?
                         .managed_pending_transfer_quorum(turn.remaining()?)

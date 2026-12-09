@@ -9,6 +9,7 @@ use crate::application::consensus::{native_rpc, CellHistory, CommandFailure, Inc
 use crate::raft::cell_groups::{
     CellGroupPayloadBytes, CellGroupPayloadReference, CellGroupPayloadStore,
 };
+use crate::raft_hosting::RaftCellsOperator;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -524,7 +525,7 @@ async fn transfer(
             futures_util::future::poll_fn(|cx| {
                 if let Err(error) = context.check_turn().and_then(|()| {
                     ensure!(
-                        !owner.is_closed(),
+                        !RaftCellsOperator::new(&owner).is_closed(),
                         crate::raft::completion::RuntimeError::Closed
                     );
                     remaining(deadline).map(|_| ())
@@ -729,7 +730,7 @@ pub(super) async fn publish_admin_bytes(
         bail!(CommandFailure::CorruptState)
     };
     ensure!(
-        !owner.is_closed(),
+        !RaftCellsOperator::new(owner).is_closed(),
         crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;
@@ -754,7 +755,7 @@ pub(super) async fn fetch_admin_value(
         bail!(CommandFailure::CorruptState)
     };
     ensure!(
-        !owner.is_closed(),
+        !RaftCellsOperator::new(owner).is_closed(),
         crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;

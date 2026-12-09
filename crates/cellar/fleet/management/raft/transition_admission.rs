@@ -8,6 +8,7 @@ use crate::raft::{
     cell_groups::{CellGroupBirthSpec, DirectoryMutation, TransitionPhase},
     fleet_catalog::TransitionOperatorStep,
 };
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::{
     cell_group::{CellId, GroupHistory, GroupRoute, RouteEpoch},
     cell_group_placement::{PartitionBasis, PartitionDecision},
@@ -689,12 +690,13 @@ impl RaftFleetControl {
                 turn.remaining()?,
             )
             .await?;
-        let node = self
-            .node_observer
-            .as_ref()
-            .ok_or_else(RaftFleetFailure::unsupported)?
-            .identity()
-            .node;
+        let node = RaftCellsOperator::new(
+            self.node_observer
+                .as_ref()
+                .ok_or_else(RaftFleetFailure::unsupported)?,
+        )
+        .identity()
+        .node;
         let payload = serde_json::to_string(&(principal, request))
             .map_err(|_| RaftFleetFailure::invalid("partition work request"))?;
         self.catalog

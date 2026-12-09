@@ -3,6 +3,7 @@
 //! Observe the unchanged drain reads without adding requests or changing proof.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use serde_json::Value;
 
 #[derive(Default, serde::Serialize)]
@@ -134,7 +135,7 @@ impl Observation {
                 eprintln!(
                     "QUEUE_DRAIN_FAILURE {}",
                     json!({"extents":rooted,"queueKind":queue_kind,"node":node,
-                        "resources":host.resource_usage(),"performance":host.performance()})
+                        "resources":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})
                 );
             }
         }

@@ -7,6 +7,7 @@ use cellar::management::{
     RaftFleetPartitionPlanner, RaftFleetPartitionPressure, RaftFleetPartitionRecommendation,
     RaftFleetPartitionService, RaftFleetPartitionServiceOptions,
 };
+use cellar::raft_hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -182,7 +183,7 @@ async fn exercise(
     let seed = seed_cells(&cluster.hosts, cluster.history).await?;
     let coordinator = Box::pin(control(cluster, rooted, roots)).await?;
     let first = leader(&cluster.hosts[..3], cluster.history).await?;
-    let pivot = cluster.hosts[first]
+    let pivot = RaftCellsOperator::new(&cluster.hosts[first])
         .group(cluster.history)?
         .observe_partition(TIMEOUT)
         .await?
@@ -322,7 +323,12 @@ async fn exercise(
     ensure!(status.phase == Some(TransitionPhase::Planned));
     ensure!(cluster.hosts[3..]
         .iter()
-        .all(|host| host.resource_usage().host.controller.groups == 0));
+        .all(|host| RaftCellsOperator::new(host)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0));
     workers[3]
         .take()
         .context("admission owner")?
@@ -453,7 +459,8 @@ async fn exercise(
         ensure!(
             read.result == original.result
                 && read.version == original.version
-                && read.served_by_node == cluster.hosts[elected].identity()
+                && read.served_by_node
+                    == RaftCellsOperator::new(&cluster.hosts[elected]).identity()
         );
         let archived = archive_increment(&handle, seed.retry).await?;
         ensure!(

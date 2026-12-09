@@ -5,6 +5,7 @@ use super::super::histories::validate_request;
 use super::super::nodes::{FleetHostAuthorization, NodeRecord, NODE_KIND};
 use super::*;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::{DiskLineage, EngineInstanceId, ProcessGeneration};
 use serde::Deserialize;
 
@@ -394,7 +395,7 @@ impl FleetEvacuationCandidate {
             Start::Ready(target) => target,
         };
         if let FinalizationSource::Process(observer) = source {
-            let observation = observer
+            let observation = RaftCellsOperator::new(observer)
                 .inspect_peer_node(target.node(), snapshot.revision(), deadline.remaining()?)
                 .await
                 .map_err(FleetCatalogError::Observation)?;

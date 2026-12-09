@@ -3,6 +3,7 @@
 //! Run the generated Counter caller and provider through shared public ingress.
 use super::shared_cluster::{self, Cluster, Deployment, Ingress, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -224,9 +225,15 @@ pub async fn run_dependent_on(
 
         let target = shared_cluster::history_at(0)?;
         let caller = shared_cluster::history_at(1)?;
-        let before = cluster.cells[leader].group(target)?.status().await?;
+        let before = RaftCellsOperator::new(&cluster.cells[leader])
+            .group(target)?
+            .status()
+            .await?;
         let successor = cluster.move_leader().await?;
-        let after = cluster.cells[successor].group(target)?.status().await?;
+        let after = RaftCellsOperator::new(&cluster.cells[successor])
+            .group(target)?
+            .status()
+            .await?;
         ensure!(
             successor != leader
                 && after.ready
@@ -278,7 +285,7 @@ pub async fn run_dependent_on(
         let observer = (successor + 1) % cluster.urls.len();
         request(&client, &cluster, observer, "read", &read, count).await?;
         for history in [caller, target] {
-            let proof = cluster.cells[observer]
+            let proof = RaftCellsOperator::new(&cluster.cells[observer])
                 .group(history)?
                 .quorum_membership(TIMEOUT)
                 .await?;

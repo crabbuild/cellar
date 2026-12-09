@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
     RaftManagedFirstGroupRequest, RaftPerformanceSnapshot, RouteEpoch,
 };
 
@@ -105,7 +105,8 @@ pub async fn activate_at(
     managed_fixture::archives::initialize(&database_fixture, &adapter, history, &intent_root)
         .await?;
     for host in &cluster.hosts {
-        host.activate_managed_initial_group(authorization.clone(), TIMEOUT)
+        RaftCellsOperator::new(host)
+            .activate_managed_initial_group(authorization.clone(), TIMEOUT)
             .await?;
     }
     grant(cluster).await?;
@@ -127,13 +128,13 @@ pub async fn grant(cluster: &ManagedCluster) -> Result<()> {
             for declaration in
                 std::iter::once(&fixture.declaration).chain(&fixture.additional_namespaces)
             {
-                host.grant_query_origin(NamespaceQueryOrigin {
+                RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
                     peer: peer.clone(),
                 })?;
-                host.grant_command_origin(NamespaceCommandOrigin {
+                RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
@@ -211,7 +212,10 @@ async fn restart_closing(
     )
     .await
     .context("close retained service voters before restart")?;
-    let closed = old_hosts.iter().map(RaftCells::performance).collect();
+    let closed = old_hosts
+        .iter()
+        .map(|cells| RaftCellsOperator::new(cells).performance())
+        .collect();
     probe(cluster, generation).await?;
     cluster.peers.clear();
     for (index, fixture) in cluster.fixtures.iter().enumerate() {

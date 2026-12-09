@@ -3,7 +3,7 @@
 //! The committed compensation prefix survives restart and leader transfer.
 use super::*;
 use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
-use cellar::raft_hosting::{LogOpenMode, NodeRaft};
+use cellar::raft_hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";
@@ -288,8 +288,8 @@ async fn transfer_owner(
 ) -> Result<()> {
     let successor = (previous + 1) % cluster.hosts.len();
     let member = MemberId::new(u64::try_from(successor)? + 1)?;
-    let sender = cluster.hosts[previous].group(history)?;
-    let target = cluster.hosts[successor].group(history)?;
+    let sender = RaftCellsOperator::new(&cluster.hosts[previous]).group(history)?;
+    let target = RaftCellsOperator::new(&cluster.hosts[successor]).group(history)?;
     let before = sender.replication_status(TIMEOUT).await?;
     sender
         .transfer_leadership(
@@ -423,7 +423,7 @@ pub(super) async fn exercise(
     }
 
     let old_leader = managed_fixture::leader(&cluster.hosts, group).await?;
-    let old_term = cluster.hosts[old_leader]
+    let old_term = RaftCellsOperator::new(&cluster.hosts[old_leader])
         .group(group)?
         .replication_status(TIMEOUT)
         .await?
@@ -431,7 +431,7 @@ pub(super) async fn exercise(
     let boots: Vec<_> = cluster
         .hosts
         .iter()
-        .map(|host| host.identity().process)
+        .map(|host| RaftCellsOperator::new(host).identity().process)
         .collect();
     match cut {
         Cut::RetainedRestart => {
@@ -476,7 +476,7 @@ pub(super) async fn exercise(
     let observed_boots: Vec<_> = cluster
         .hosts
         .iter()
-        .map(|host| host.identity().process)
+        .map(|host| RaftCellsOperator::new(host).identity().process)
         .collect();
     match cut {
         Cut::RetainedRestart => ensure!(boots
@@ -490,7 +490,7 @@ pub(super) async fn exercise(
     }
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
     ensure!(
-        cluster.hosts[leader]
+        RaftCellsOperator::new(&cluster.hosts[leader])
             .group(group)?
             .replication_status(TIMEOUT)
             .await?

@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
     FleetMovementService, FleetMovementServiceOptions, FleetMovementServiceStatus, FleetNodeHealth,
     FleetNodeState, FleetResourceBounds, FleetTopologyPolicy, NativeRaftNode, NodeRaft,
-    RaftCellsServices, RaftManagedHostOptions,
+    RaftCellsOperator, RaftCellsServices, RaftManagedHostOptions,
 };
 
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_REPAIR_GATE";
@@ -291,7 +291,9 @@ async fn repair(
     spare: &mut Process,
     ledger: &mut recovery::Ledger,
 ) -> Result<ManagedIngress> {
-    let view = observer.observe_node(TIMEOUT).await?;
+    let view = RaftCellsOperator::new(observer)
+        .observe_node(TIMEOUT)
+        .await?;
     ensure!(view.node.groups == 0, "inspection observer owns a voter");
     let selected = operator
         .domain
@@ -407,7 +409,7 @@ async fn repair(
         "failed voter engine was reclaimed"
     );
     inspect_current(observer, standby, cut.revision()).await?;
-    let replacement = observer
+    let replacement = RaftCellsOperator::new(observer)
         .observe_peer_fleet_membership(
             standby,
             operator

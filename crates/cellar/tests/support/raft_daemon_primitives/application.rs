@@ -2,7 +2,7 @@
 
 //! Ordinary SDK bindings and Axum application handlers; no consensus dispatch here.
 use super::*;
-use cellar::raft_hosting::RaftReplicaRole;
+use cellar::raft_hosting::{RaftCellsOperator, RaftReplicaRole};
 use cellar::sdk::{Cell, CellIdentity, Context, HandlerFuture, Invocation, Output, Registry};
 use futures_util::TryStreamExt;
 use serde_json::json;
@@ -25,7 +25,10 @@ impl Api {
         let mut groups = Vec::new();
         for index in 0..2 {
             let history = group(index)?;
-            let observed = cells.group(history)?.observe(TIMEOUT).await?;
+            let observed = RaftCellsOperator::new(&cells)
+                .group(history)?
+                .observe(TIMEOUT)
+                .await?;
             groups.push(json!({
                 "namespace":hex::encode(history.namespace.bytes()),
                 "group":hex::encode(history.group.bytes()),
@@ -35,7 +38,9 @@ impl Api {
                 "is_leader":observed.role==RaftReplicaRole::Leader,"cells":observed.cells,
             }));
         }
-        Ok(json!({"groups":groups,"hosted_groups":cells.resource_usage().host.controller.groups}))
+        Ok(
+            json!({"groups":groups,"hosted_groups":RaftCellsOperator::new(&cells).resource_usage().host.controller.groups}),
+        )
     }
 }
 

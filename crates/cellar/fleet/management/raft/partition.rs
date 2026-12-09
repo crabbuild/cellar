@@ -3,7 +3,9 @@
 //! Bounded adaptive sizing over live group observations and existing admission.
 use super::*;
 use crate::raft::cell_groups::TransitionPhase;
-use crate::raft_hosting::{CellGroupPartitionContext, CellGroupPartitionObservation};
+use crate::raft_hosting::{
+    CellGroupPartitionContext, CellGroupPartitionObservation, RaftCellsOperator,
+};
 use cellar_logic::{
     cell_group::{CellKey, GroupHistory},
     cell_group_placement::{
@@ -401,13 +403,13 @@ impl RaftFleetPartitionScheduler {
             .domain
             .mono_ms()
             .map_err(|_| FleetCatalogError::Closed)?;
-        let (mut current, mut origin) = match observer.group(history) {
+        let (mut current, mut origin) = match RaftCellsOperator::new(observer).group(history) {
             Ok(group) => (
                 group
                     .observe_partition(turn.remaining()?)
                     .await
                     .map_err(observation_failure)?,
-                observer.identity().node,
+                RaftCellsOperator::new(observer).identity().node,
             ),
             Err(crate::raft::completion::RuntimeError::NotFound) => {
                 let remote = Box::pin(super::partition_observation::remote(
@@ -441,9 +443,9 @@ impl RaftFleetPartitionScheduler {
             let node = if let Some(node) = cached {
                 node
             } else {
-                let known = observer
+                let known = RaftCellsOperator::new(observer)
                     .observe_peer_fleet_membership(
-                        observer.identity().node,
+                        RaftCellsOperator::new(observer).identity().node,
                         authorization.clone(),
                         snapshot.revision(),
                         turn.remaining()?,
@@ -463,7 +465,7 @@ impl RaftFleetPartitionScheduler {
                     .ok_or(FleetCatalogError::Unconfirmed)?
                     .node
             };
-            let remote = match observer
+            let remote = match RaftCellsOperator::new(observer)
                 .observe_peer_fleet_partition(
                     node,
                     authorization,

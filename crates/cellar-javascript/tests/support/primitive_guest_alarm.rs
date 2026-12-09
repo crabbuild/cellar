@@ -5,6 +5,7 @@
 use super::{shared_cluster, storage_fixture};
 use anyhow::{ensure, Context as _, Result};
 use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -88,7 +89,10 @@ async fn exercise(
         .build()?;
     let group = shared_cluster::history_at(0)?;
     let leader = cluster.leader().await?;
-    let original = cluster.cells[leader].group(group)?.status().await?;
+    let original = RaftCellsOperator::new(&cluster.cells[leader])
+        .group(group)?
+        .status()
+        .await?;
     let member = cluster.members[leader];
     let url = cluster.urls[(leader + 1) % cluster.urls.len()].clone();
     let path = |name, action| format!("{url}/alarm-probe/{name}/{action}");
@@ -147,7 +151,10 @@ async fn exercise(
             "unexpected deleted alarm state: {cancelled}"
         );
 
-        let current = cluster.cells[leader].group(group)?.status().await?;
+        let current = RaftCellsOperator::new(&cluster.cells[leader])
+            .group(group)?
+            .status()
+            .await?;
         ensure!(
             current.ready
                 && current.leader == Some(member)
@@ -157,7 +164,10 @@ async fn exercise(
         );
         cluster.stop(leader).await?;
         let successor = cluster.leader().await?;
-        let ready = cluster.cells[successor].group(group)?.status().await?;
+        let ready = RaftCellsOperator::new(&cluster.cells[successor])
+            .group(group)?
+            .status()
+            .await?;
         ensure!(
             ready.term > original.term && ready.leader != Some(member) && now()? < due,
             "the alarm became due before a higher-term owner was ready"

@@ -4,6 +4,7 @@
 //! increment 3. The cell's activation owns the loader, and every load, fetch
 //! and RPC is owned I/O after the invocation's source proof.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::clone::{decode, encode, StructuredValue};
 use cellar::sdk::events::{AbortReason, AbortSignal, DomException};
 use cellar::sdk::http::{Headers, Response};
@@ -467,7 +468,7 @@ async fn leader(cluster: &ManagedCluster, members: &[u64]) -> Result<usize> {
 }
 
 async fn transfer(cluster: &ManagedCluster, members: &[u64], from: usize, to: usize) -> Result<()> {
-    let group = cluster.hosts[from].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[from]).group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;
     group
         .transfer_leadership(

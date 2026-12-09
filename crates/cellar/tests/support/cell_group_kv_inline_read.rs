@@ -2,11 +2,12 @@
 
 //! Public SDK observations retain fresh quorum without publishing a receipt.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 pub(super) async fn qualify(cluster: &mut ManagedCluster, group: GroupHistory) -> Result<()> {
     public_ok(cluster, 2, "SeedListPages").await?;
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
-    let handle = cluster.hosts[leader].group(group)?;
+    let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
     let before = handle.replication_status(TIMEOUT).await?;
     let committed = handle.status().await?.committed;
     for node in 0..3 {
@@ -111,7 +112,7 @@ pub(super) async fn qualify_boundaries(
 ) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
     let owner = cluster.hosts[leader].clone();
-    let handle = owner.group(group)?;
+    let handle = RaftCellsOperator::new(&owner).group(group)?;
     let history = owner
         .resolve_cell_history(
             group.cluster,

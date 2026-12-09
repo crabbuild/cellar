@@ -5,6 +5,7 @@
 use super::shared_cluster::{self, Cluster, Deployment, Ingress, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -57,7 +58,10 @@ async fn history(
 async fn exercise(cluster: &mut Cluster, retired_code: &str) -> Result<()> {
     let group = shared_cluster::history_at(0)?;
     let leader = cluster.leader().await?;
-    let original = cluster.cells[leader].group(group)?.status().await?;
+    let original = RaftCellsOperator::new(&cluster.cells[leader])
+        .group(group)?
+        .status()
+        .await?;
     let member = cluster.members[leader];
     ensure!(original.ready && original.leader == Some(member));
     let client = reqwest::Client::builder()
@@ -91,7 +95,10 @@ async fn exercise(cluster: &mut Cluster, retired_code: &str) -> Result<()> {
     ensure!(before["directory"]["inode"] != file["inode"]);
     let cell = CellId::new(before["scope"].as_str().context("published cell scope")?)?;
     let committed = history(cluster, leader, group, &cell).await?;
-    let stopped = cluster.cells[leader].group(group)?.status().await?;
+    let stopped = RaftCellsOperator::new(&cluster.cells[leader])
+        .group(group)?
+        .status()
+        .await?;
     ensure!(
         stopped.ready && stopped.term == original.term && stopped.leader == Some(member),
         "filesystem owner changed before the fault"
@@ -99,7 +106,10 @@ async fn exercise(cluster: &mut Cluster, retired_code: &str) -> Result<()> {
 
     cluster.stop(leader).await?;
     let successor = cluster.leader().await?;
-    let active = cluster.cells[successor].group(group)?.status().await?;
+    let active = RaftCellsOperator::new(&cluster.cells[successor])
+        .group(group)?
+        .status()
+        .await?;
     ensure!(
         active.ready
             && active.leader == Some(cluster.members[successor])

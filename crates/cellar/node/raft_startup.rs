@@ -4,7 +4,7 @@
 use crate::application::consensus::RaftCells;
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
-use crate::raft_hosting::{RaftCellsConfig, RaftCellsServices};
+use crate::raft_hosting::{RaftCellsConfig, RaftCellsOperator, RaftCellsServices};
 use anyhow::Context as _;
 use std::{path::Path, sync::Arc};
 
@@ -31,7 +31,7 @@ impl Startup<'_> {
             Ok((service, stop)) => match starting.install(service.clone(), stop) {
                 Ok(()) => Ok(service),
                 Err(error) => {
-                    let _ = service.close().await;
+                    let _ = RaftCellsOperator::new(&service).close().await;
                     Err(error.into())
                 }
             },
@@ -117,7 +117,7 @@ impl Startup<'_> {
                 match service.fleet_stop_services() {
                     Ok(stop) => Ok((service, stop)),
                     Err(error) => {
-                        let _ = service.close().await;
+                        let _ = RaftCellsOperator::new(&service).close().await;
                         Err(anyhow::Error::new(error))
                     }
                 }

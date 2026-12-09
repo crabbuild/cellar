@@ -3,7 +3,7 @@
 //! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
-use cellar::raft_hosting::MAX_ISSUER_CLOCK_LEAD_MS;
+use cellar::raft_hosting::{RaftCellsOperator, MAX_ISSUER_CLOCK_LEAD_MS};
 use cellar::raft_verification::TransportError;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
@@ -112,7 +112,7 @@ pub(super) async fn event_workflow(
 }
 
 fn query_bytes_written(host: &RaftCells) -> Result<u64> {
-    let snapshot = host.performance();
+    let snapshot = RaftCellsOperator::new(host).performance();
     ensure!(snapshot.available && !snapshot.saturated);
     snapshot
         .counters
@@ -240,8 +240,8 @@ pub(super) async fn exercise(
     );
     ensure!(initial_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == original as i64);
     let successor = (original + 1) % cluster.hosts.len();
-    let sender = cluster.hosts[original].group(group)?;
-    let receiver = cluster.hosts[successor].group(group)?;
+    let sender = RaftCellsOperator::new(&cluster.hosts[original]).group(group)?;
+    let receiver = RaftCellsOperator::new(&cluster.hosts[successor]).group(group)?;
     let target = MemberId::new(successor as u64 + 1)?;
     let before_transfer = sender.replication_status(TIMEOUT).await?;
     sender

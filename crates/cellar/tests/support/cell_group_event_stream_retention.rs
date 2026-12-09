@@ -3,6 +3,7 @@
 //! Required consumers bound the committed broker's retention frontier.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -345,8 +346,8 @@ async fn transfer_service(
 ) -> Result<()> {
     let old = managed_fixture::leader(&cluster.hosts, group).await?;
     let member = MemberId::new(u64::try_from(successor)? + 1)?;
-    let source = cluster.hosts[old].group(group)?;
-    let target = cluster.hosts[successor].group(group)?;
+    let source = RaftCellsOperator::new(&cluster.hosts[old]).group(group)?;
+    let target = RaftCellsOperator::new(&cluster.hosts[successor]).group(group)?;
     let previous = source.replication_status(TIMEOUT).await?;
     let transfer = LeadershipTransfer {
         target: member,
@@ -418,7 +419,7 @@ async fn restart_after_committed_ack(
     let initial = cluster
         .hosts
         .iter()
-        .map(RaftCells::performance)
+        .map(|cells| RaftCellsOperator::new(cells).performance())
         .collect::<Vec<_>>();
     let parent = cut
         .hold(

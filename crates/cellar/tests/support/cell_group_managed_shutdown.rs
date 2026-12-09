@@ -2,7 +2,7 @@
 
 //! Public shutdown while a shared group owns unarchived data or entered SQL.
 use super::*;
-use cellar::raft_hosting::NodeRaft;
+use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
 use managed_fixture::{
     archives, counter_class, leader, movement, seed_cells, ArchiveSetup, FirstGroupSetup,
     ManagedCluster,
@@ -31,8 +31,8 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
     let seed = seed_cells(&cluster.hosts, cluster.history).await?;
     let primary = leader(&cluster.hosts, cluster.history).await?;
     let service = cluster.hosts[primary].clone();
-    let identity = service.identity();
-    let group = service.group(cluster.history)?;
+    let identity = RaftCellsOperator::new(&service).identity();
+    let group = RaftCellsOperator::new(&service).group(cluster.history)?;
     let cell = service.cell(seed.cells[0].clone())?;
     let previous = seed.receipts[1].witness.position.index;
     let archived = tokio::time::timeout(TIMEOUT, async {
@@ -96,7 +96,10 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
                     && !group.failed
             );
             ensure!(closed.node == identity);
-            ensure!(service.is_closed() && service.close().await? == closed);
+            ensure!(
+                RaftCellsOperator::new(&service).is_closed()
+                    && RaftCellsOperator::new(&service).close().await? == closed
+            );
             let refused = cell
                 .query(
                     ProposalId::new([93; 16])?,
@@ -131,16 +134,16 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
     let resumed = Box::pin(NodeRaft::new(&node).start_raft_cells(config, services)).await?;
     cluster.nodes.insert(primary, node);
     cluster.hosts.insert(primary, resumed.clone());
-    let returned = resumed
+    let returned = RaftCellsOperator::new(&resumed)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
         .context("resumed boot")?;
     ensure!(
         returned.engine == closed.storage_instance.bytes()
-            && resumed.identity().disk == closed.node.disk
+            && RaftCellsOperator::new(&resumed).identity().disk == closed.node.disk
     );
-    ensure!(resumed.identity().process != closed.node.process);
+    ensure!(RaftCellsOperator::new(&resumed).identity().process != closed.node.process);
     let read = resumed.cell(seed.cells[0].clone())?;
     let value = read
         .query(
@@ -189,8 +192,8 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
         .result?;
     ensure!(
         returned.storage_instance == closed.storage_instance
-            && returned.node == resumed.identity()
-            && resumed.close().await? == returned
+            && returned.node == RaftCellsOperator::new(&resumed).identity()
+            && RaftCellsOperator::new(&resumed).close().await? == returned
     );
     Ok(())
 }
@@ -325,6 +328,6 @@ async fn pending_sql(
             && !group.failed
             && group.applied.index >= receipt.witness.position.index
     );
-    ensure!(service.close().await? == closed);
+    ensure!(RaftCellsOperator::new(&service).close().await? == closed);
     Ok(())
 }

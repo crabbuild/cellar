@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
-use cellar::raft_hosting::CellGroupPayloadLimits;
+use cellar::raft_hosting::{CellGroupPayloadLimits, RaftCellsOperator};
 use futures_util::TryStreamExt as _;
 use std::{future::Future, time::Instant};
 
@@ -291,7 +291,7 @@ pub async fn bindings(kind: &str) -> Result<()> {
                     ensure!(result.errors == 0,"workload recorded request errors");
                     Ok(())
                 }.await;
-                let resources = json!(cluster.hosts.iter().map(|host|json!({"usage":host.resource_usage(),"performance":host.performance()})).collect::<Vec<_>>());
+                let resources = json!(cluster.hosts.iter().map(|host|json!({"usage":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})).collect::<Vec<_>>());
                 emit(kind,&settings,repeat,phase,&result,&verification,resources);
                 if verification.is_err() { failed = true; break; }
             }

@@ -2,6 +2,7 @@
 
 //! Real destination admission refusal retries inside the existing invocation.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 struct ArchivePause(Arc<fault::Store>);
 
@@ -19,7 +20,7 @@ impl Drop for ArchivePause {
 }
 
 fn refusals(ingress: &RaftCells) -> Result<u64> {
-    ingress
+    RaftCellsOperator::new(ingress)
         .performance()
         .counters
         .iter()
@@ -92,7 +93,11 @@ pub(super) async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize) 
         )
         .await?;
     ensure!(replayed_warm.result == warm.result && callbacks.load(Ordering::Acquire) == 2);
-    let ordinary = destination.resource_usage().host.controller.ordinary;
+    let ordinary = RaftCellsOperator::new(destination)
+        .resource_usage()
+        .host
+        .controller
+        .ordinary;
     ensure!(ordinary.max_items == 2 && ordinary.items == 0);
     let pause = ArchivePause(cluster.managed.fixtures[0].store.clone());
     pause.0.archive_hang.store(true, Ordering::Release);
@@ -108,7 +113,14 @@ pub(super) async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize) 
     }
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            if destination.resource_usage().host.controller.ordinary.items == 2 {
+            if RaftCellsOperator::new(destination)
+                .resource_usage()
+                .host
+                .controller
+                .ordinary
+                .items
+                == 2
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -170,7 +182,7 @@ pub(super) async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize) 
         "overload refreshed placement: {delta:?}"
     );
     ensure!(
-        destination
+        RaftCellsOperator::new(destination)
             .resource_usage()
             .host
             .controller

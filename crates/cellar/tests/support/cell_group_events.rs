@@ -3,6 +3,7 @@
 //! Ordinary named EventStream activation, outbox, public reads and inbox/ack.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::event_stream::{self as events, Event};
 use serde::{Deserialize, Serialize};
 
@@ -553,7 +554,10 @@ async fn qualify_host(
         let mut cleanup = Vec::new();
         if work.is_err() {
             for (index, host) in cluster.hosts.iter().enumerate() {
-                eprintln!("EventStream failure node={index}: {:?}", host.performance());
+                eprintln!(
+                    "EventStream failure node={index}: {:?}",
+                    RaftCellsOperator::new(host).performance()
+                );
             }
         }
         for node in std::mem::take(&mut cluster.nodes) {
@@ -562,7 +566,7 @@ async fn qualify_host(
             }
         }
         for host in &cluster.hosts {
-            if let Err(error) = host.close().await {
+            if let Err(error) = RaftCellsOperator::new(host).close().await {
                 cleanup.push(error.to_string());
             }
         }

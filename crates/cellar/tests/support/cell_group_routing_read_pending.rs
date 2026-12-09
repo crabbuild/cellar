@@ -2,6 +2,7 @@
 
 //! A later public read arrives while the first follower barrier is still pending.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 impl Drill<'_> {
     pub(super) async fn pending_late(
@@ -27,7 +28,11 @@ impl Drill<'_> {
             .await?;
         let before = follower.sample()?;
         let callbacks = self.callbacks.queries.load(Ordering::Acquire);
-        let ordinary = follower.host().resource_usage().host.controller.ordinary;
+        let ordinary = RaftCellsOperator::new(follower.host())
+            .resource_usage()
+            .host
+            .controller
+            .ordinary;
         ensure!(ordinary.items == 0 && ordinary.max_items == 2);
         // This mutation changes the other cell. Both query images therefore
         // have one exact expected version regardless of their order with it.
@@ -51,7 +56,8 @@ impl Drill<'_> {
         let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
         let mut writing = tokio::task::JoinSet::new();
         writing.spawn(command);
-        let leader = self.cluster.managed.hosts[0].group(self.cluster.managed.history)?;
+        let leader = RaftCellsOperator::new(&self.cluster.managed.hosts[0])
+            .group(self.cluster.managed.history)?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 cellar::asyncrt::select! {
@@ -78,7 +84,7 @@ impl Drill<'_> {
             .wait(
                 "first follower barrier initiated behind leader persistence",
                 || {
-                    let usage = follower.host().resource_usage();
+                    let usage = RaftCellsOperator::new(follower.host()).resource_usage();
                     ensure!(
                         reads.0.iter().flatten().all(|(_, task)| !task.is_finished()),
                         "first read completed during leader sync hold, counters={:?}, pins={}, ordinary={}, write_completed={}",
@@ -104,7 +110,7 @@ impl Drill<'_> {
             .wait(
                 "later arrival has a second pending follower barrier",
                 || {
-                    let usage = follower.host().resource_usage();
+                    let usage = RaftCellsOperator::new(follower.host()).resource_usage();
                     ensure!(
                         reads.0.iter().flatten().all(|(_, task)| !task.is_finished()),
                         "read completed during leader sync hold, counters={:?}, pins={}, ordinary={}",
@@ -150,7 +156,11 @@ impl Drill<'_> {
         follower.verify(reads.finish(0).await?, expected)?;
         follower.verify(reads.finish(1).await?, expected)?;
         follower.drained().await?;
-        let current = follower.host().resource_usage().host.controller.ordinary;
+        let current = RaftCellsOperator::new(follower.host())
+            .resource_usage()
+            .host
+            .controller
+            .ordinary;
         ensure!(current.max_items == ordinary.max_items && current.max_bytes == ordinary.max_bytes);
         ensure!(self.callbacks.queries.load(Ordering::Acquire) == callbacks + 2);
         follower.evidence("pending_late_drained").await?;

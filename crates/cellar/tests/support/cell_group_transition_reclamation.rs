@@ -2,7 +2,7 @@
 
 //! Real source collection preserves colocated child serving and retained restart.
 use super::*;
-use cellar::raft_hosting::NodeRaft;
+use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
 
 pub(super) async fn expect_refusal(
     endpoint: &RaftFleetControl,
@@ -92,8 +92,8 @@ pub(super) async fn collect(
 }
 
 async fn assert_collected(host: &RaftCells, history: GroupHistory, colocated: bool) -> Result<()> {
-    let sample = host
-        .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+    let sample = RaftCellsOperator::new(host)
+        .inspect_peer_physical_inventory(RaftCellsOperator::new(host).identity().node, 1, TIMEOUT)
         .await?;
     ensure!(
         sample.view.registered_histories == u32::from(colocated)
@@ -108,10 +108,10 @@ async fn assert_collected(host: &RaftCells, history: GroupHistory, colocated: bo
         .group_history(&history)
         .is_none());
     ensure!(matches!(
-        host.group(history),
+        RaftCellsOperator::new(host).group(history),
         Err(cellar::application::consensus::RuntimeError::NotFound)
     ));
-    ensure!(!host.is_closed());
+    ensure!(!RaftCellsOperator::new(host).is_closed());
     Ok(())
 }
 
@@ -129,7 +129,13 @@ pub(super) async fn retained_restart(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    ensure!(old.close().await?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
+    ensure!(
+        RaftCellsOperator::new(&old)
+            .close()
+            .await?
+            .mutation_outcomes
+            == MutationOutcomes::NoUnresolvedLocalProducers
+    );
     drop(old);
     let fixture = &cluster.fixtures[0];
     let node = managed_fixture::start_node(

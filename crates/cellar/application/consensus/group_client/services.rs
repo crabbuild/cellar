@@ -192,82 +192,6 @@ impl Services {
 }
 
 impl RaftCells {
-    /// Diagnostic status of the configured whole-group movement owner.
-    pub fn automatic_topology_status(
-        &self,
-    ) -> Option<crate::raft::fleet_catalog::FleetMovementServiceStatus> {
-        self.handle
-            .core
-            .services
-            .state
-            .lock()
-            .ok()?
-            .topology
-            .as_ref()
-            .map(|s| s.status())
-    }
-
-    /// Join the configured balancing/repair worker. Durable intents, exact
-    /// movement IDs, entered effects and physical debt remain for resume.
-    pub async fn suspend_automatic_topology(&self) {
-        let service = self
-            .handle
-            .core
-            .services
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .topology
-            .take();
-        if let Some(service) = service {
-            service.shutdown().await;
-        }
-    }
-
-    /// Rebuild the configured owner from stored configuration. Existing admitted
-    /// moves and fenced repair take priority over automatic placement selection.
-    pub async fn resume_automatic_topology(&self) -> Result<(), FleetCatalogError> {
-        let config = {
-            let state = self
-                .handle
-                .core
-                .services
-                .state
-                .lock()
-                .map_err(|_| FleetCatalogError::Closed)?;
-            if state.closing {
-                return Err(FleetCatalogError::Closed);
-            }
-            if state.topology.is_some() {
-                return Err(FleetCatalogError::Overloaded);
-            }
-            state
-                .topology_config
-                .clone()
-                .ok_or(FleetCatalogError::Invalid(
-                    "no automatic topology configuration",
-                ))?
-        };
-        let service = Box::pin(config.catalog.start_automatic_topology_service(
-            self.clone(),
-            config.namespaces,
-            config.options,
-        ))
-        .await?;
-        let mut state = self
-            .handle
-            .core
-            .services
-            .state
-            .lock()
-            .map_err(|_| FleetCatalogError::Closed)?;
-        if state.closing || state.topology.is_some() {
-            return Err(FleetCatalogError::Conflict);
-        }
-        state.topology = Some(service);
-        Ok(())
-    }
-
     pub(crate) fn configure_automatic_topology(
         &self,
         config: crate::raft::fleet_catalog::ConfiguredAutomaticTopology,
@@ -283,77 +207,6 @@ impl RaftCells {
             return Err(FleetCatalogError::Conflict);
         }
         state.topology_config = Some(config);
-        Ok(())
-    }
-
-    /// Advisory status for partition management started by host configuration.
-    pub fn partition_service_status(
-        &self,
-    ) -> Option<crate::management::RaftFleetPartitionServiceStatus> {
-        self.handle
-            .core
-            .services
-            .state
-            .lock()
-            .ok()?
-            .partition
-            .as_ref()
-            .map(|service| service.status())
-    }
-
-    /// Join the configured controller. Persisted operations and physical debt
-    /// remain owned by their original journals for a subsequent resume.
-    pub async fn suspend_automatic_partitions(&self) {
-        let service = self
-            .handle
-            .core
-            .services
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .partition
-            .take();
-        if let Some(service) = service {
-            service.shutdown().await;
-        }
-    }
-
-    /// Resume the configured owner without supplying placement callbacks,
-    /// operation IDs or private replay stores. Restored work takes priority.
-    pub async fn resume_automatic_partitions(
-        &self,
-        timeout: Duration,
-    ) -> Result<(), crate::management::RaftFleetFailure> {
-        let config = {
-            let state = self
-                .handle
-                .core
-                .services
-                .state
-                .lock()
-                .map_err(|_| FleetCatalogError::Closed)?;
-            if state.closing {
-                return Err(FleetCatalogError::Closed.into());
-            }
-            if state.partition.is_some() {
-                return Err(FleetCatalogError::Overloaded.into());
-            }
-            state
-                .partition_config
-                .clone()
-                .ok_or(FleetCatalogError::Invalid(
-                    "no automatic partition configuration",
-                ))?
-        };
-        let service = Box::pin(config.control.start_automatic_partition_service(
-            self,
-            config.options.sizing,
-            config.options.placement,
-            config.options.service,
-            timeout,
-        ))
-        .await?;
-        self.retain_partition_service(service)?;
         Ok(())
     }
 
@@ -445,7 +298,7 @@ impl RaftCells {
         kind: ControlServiceKind,
         bytes: usize,
     ) -> Result<ControlServiceLease, FleetCatalogError> {
-        if self.is_closed() || self.handle.admission.is_draining() {
+        if RaftCellsOperator::new(self).is_closed() || self.handle.admission.is_draining() {
             return Err(FleetCatalogError::Closed);
         }
         self.handle.core.services.register(kind, bytes)
@@ -455,7 +308,7 @@ impl RaftCells {
         &self,
         timeout: Duration,
     ) -> Result<crate::raft::fleet_catalog::FleetHostAuthorization, FleetCatalogError> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(FleetCatalogError::Closed);
         }
         let core = &self.handle.core;
@@ -508,6 +361,162 @@ impl RaftCells {
             .spawn_cleanup(async move { work.run().await })
             .map_err(|_| FleetCatalogError::Closed)?
             .detach();
+        Ok(())
+    }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Diagnostic status of the configured whole-group movement owner.
+    pub fn automatic_topology_status(
+        &self,
+    ) -> Option<crate::raft::fleet_catalog::FleetMovementServiceStatus> {
+        self.cells
+            .handle
+            .core
+            .services
+            .state
+            .lock()
+            .ok()?
+            .topology
+            .as_ref()
+            .map(|s| s.status())
+    }
+
+    /// Join the configured balancing/repair worker. Durable intents, exact
+    /// movement IDs, entered effects and physical debt remain for resume.
+    pub async fn suspend_automatic_topology(&self) {
+        let service = self
+            .cells
+            .handle
+            .core
+            .services
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .topology
+            .take();
+        if let Some(service) = service {
+            service.shutdown().await;
+        }
+    }
+
+    /// Rebuild the configured owner from stored configuration. Existing admitted
+    /// moves and fenced repair take priority over automatic placement selection.
+    pub async fn resume_automatic_topology(&self) -> Result<(), FleetCatalogError> {
+        let config = {
+            let state = self
+                .cells
+                .handle
+                .core
+                .services
+                .state
+                .lock()
+                .map_err(|_| FleetCatalogError::Closed)?;
+            if state.closing {
+                return Err(FleetCatalogError::Closed);
+            }
+            if state.topology.is_some() {
+                return Err(FleetCatalogError::Overloaded);
+            }
+            state
+                .topology_config
+                .clone()
+                .ok_or(FleetCatalogError::Invalid(
+                    "no automatic topology configuration",
+                ))?
+        };
+        let service = Box::pin(config.catalog.start_automatic_topology_service(
+            self.cells.clone(),
+            config.namespaces,
+            config.options,
+        ))
+        .await?;
+        let mut state = self
+            .cells
+            .handle
+            .core
+            .services
+            .state
+            .lock()
+            .map_err(|_| FleetCatalogError::Closed)?;
+        if state.closing || state.topology.is_some() {
+            return Err(FleetCatalogError::Conflict);
+        }
+        state.topology = Some(service);
+        Ok(())
+    }
+
+    /// Advisory status for partition management started by host configuration.
+    pub fn partition_service_status(
+        &self,
+    ) -> Option<crate::management::RaftFleetPartitionServiceStatus> {
+        self.cells
+            .handle
+            .core
+            .services
+            .state
+            .lock()
+            .ok()?
+            .partition
+            .as_ref()
+            .map(|service| service.status())
+    }
+
+    /// Join the configured controller. Persisted operations and physical debt
+    /// remain owned by their original journals for a subsequent resume.
+    pub async fn suspend_automatic_partitions(&self) {
+        let service = self
+            .cells
+            .handle
+            .core
+            .services
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .partition
+            .take();
+        if let Some(service) = service {
+            service.shutdown().await;
+        }
+    }
+
+    /// Resume the configured owner without supplying placement callbacks,
+    /// operation IDs or private replay stores. Restored work takes priority.
+    pub async fn resume_automatic_partitions(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), crate::management::RaftFleetFailure> {
+        let config = {
+            let state = self
+                .cells
+                .handle
+                .core
+                .services
+                .state
+                .lock()
+                .map_err(|_| FleetCatalogError::Closed)?;
+            if state.closing {
+                return Err(FleetCatalogError::Closed.into());
+            }
+            if state.partition.is_some() {
+                return Err(FleetCatalogError::Overloaded.into());
+            }
+            state
+                .partition_config
+                .clone()
+                .ok_or(FleetCatalogError::Invalid(
+                    "no automatic partition configuration",
+                ))?
+        };
+        let service = Box::pin(config.control.start_automatic_partition_service(
+            self.cells,
+            config.options.sizing,
+            config.options.placement,
+            config.options.service,
+            timeout,
+        ))
+        .await?;
+        self.cells.retain_partition_service(service)?;
         Ok(())
     }
 }

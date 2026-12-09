@@ -9,7 +9,8 @@ use cellar::management::{
     RaftFleetTransitionPublishRequest,
 };
 use cellar::raft_hosting::{
-    FleetCatalog, FleetRequestIdentity, LogOpenMode, NodeRaft, ReopenedManagedCellGroupTransition,
+    FleetCatalog, FleetRequestIdentity, LogOpenMode, NodeRaft, RaftCellsOperator,
+    ReopenedManagedCellGroupTransition,
 };
 use cellar::raft_verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
@@ -413,7 +414,7 @@ pub(super) async fn verify_sealed_cut(
     tokio::time::timeout(TIMEOUT, async {
         loop {
             for host in &cluster.hosts[..3] {
-                let group = host.group(parent.route().history)?;
+                let group = RaftCellsOperator::new(host).group(parent.route().history)?;
                 if group
                     .archive_status()?
                     .and_then(|status| status.published)
@@ -517,7 +518,7 @@ pub(super) async fn verify_sealed_cut(
     );
     let recovery = recovery_pool()?;
     ensure!(matches!(
-        cluster.hosts[0]
+        RaftCellsOperator::new(&cluster.hosts[0])
             .install_managed_transfer_child(
                 transition.clone(),
                 replay.clone(),
@@ -529,7 +530,7 @@ pub(super) async fn verify_sealed_cut(
         Err(CellGroupControllerError::Catalog(_))
     ));
     ensure!(matches!(
-        cluster.hosts[0].group(first),
+        RaftCellsOperator::new(&cluster.hosts[0]).group(first),
         Err(RuntimeError::NotFound)
     ));
     let mut retained = None;
@@ -553,7 +554,7 @@ pub(super) async fn verify_sealed_cut(
             .is_none());
         let mut installed = Vec::new();
         for (index, host) in cluster.hosts[3..].iter().enumerate() {
-            let receipt = host
+            let receipt = RaftCellsOperator::new(host)
                 .install_managed_transfer_child(
                     transition.clone(),
                     replay.clone(),
@@ -564,7 +565,10 @@ pub(super) async fn verify_sealed_cut(
                 .await
                 .with_context(|| format!("install pending voter {}", index + 1))?;
             ensure!(receipt.member.get() == index as u64 + 1);
-            ensure!(receipt.node == host.identity().node && receipt.disk == host.identity().disk);
+            ensure!(
+                receipt.node == RaftCellsOperator::new(host).identity().node
+                    && receipt.disk == RaftCellsOperator::new(host).identity().disk
+            );
             ensure!(
                 recovery.usage().operations == 0,
                 "a completed install retained the recovery slot"
@@ -576,7 +580,8 @@ pub(super) async fn verify_sealed_cut(
             if index == 0 {
                 ensure!(observed.is_none());
                 ensure!(matches!(
-                    host.attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
+                    RaftCellsOperator::new(host)
+                        .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
                         .await,
                     Err(CellGroupControllerError::Catalog(_))
                 ));
@@ -584,7 +589,7 @@ pub(super) async fn verify_sealed_cut(
                 let observed = observed.context("managed install majority")?;
                 ensure!(observed.genesis.route() == route && observed.voters == installed);
             }
-            let repeated = host
+            let repeated = RaftCellsOperator::new(host)
                 .install_managed_transfer_child(
                     transition.clone(),
                     replay.clone(),
@@ -598,7 +603,10 @@ pub(super) async fn verify_sealed_cut(
                 retained = Some(receipt);
             }
             ensure!(matches!(
-                host.group(route.history)?.status().await,
+                RaftCellsOperator::new(host)
+                    .group(route.history)?
+                    .status()
+                    .await,
                 Err(RuntimeError::NotFound)
             ));
         }
@@ -618,14 +626,14 @@ pub(super) async fn verify_sealed_cut(
     for route in replay.children() {
         if route.history != first {
             for voter in voters {
-                voter
+                RaftCellsOperator::new(voter)
                     .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
                     .await
                     .with_context(|| {
                         format!(
                             "attach second pending child {:?} on {:?}",
                             route.history,
-                            voter.identity()
+                            RaftCellsOperator::new(voter).identity()
                         )
                     })?;
             }
@@ -772,7 +780,7 @@ async fn verify_managed_publication(
     let voters = &cluster.hosts[DESTINATION..];
     let before = domain.run(directory.observe()).await??;
     ensure!(matches!(
-        voters[0]
+        RaftCellsOperator::new(&voters[0])
             .group(children[0].history)?
             .activate_managed_transfer_child(transition, TIMEOUT)
             .await,
@@ -865,7 +873,7 @@ async fn verify_managed_publication(
         return Ok(());
     }
     ensure!(matches!(
-        cluster.hosts[0]
+        RaftCellsOperator::new(&cluster.hosts[0])
             .group(cluster.history)?
             .retire_managed_source(&reopened, TIMEOUT)
             .await,
@@ -885,7 +893,13 @@ async fn verify_managed_publication(
     ));
     for route in children {
         for voter in voters {
-            ensure!(!voter.group(route.history)?.status().await?.ready);
+            ensure!(
+                !RaftCellsOperator::new(voter)
+                    .group(route.history)?
+                    .status()
+                    .await?
+                    .ready
+            );
         }
     }
 
@@ -902,7 +916,11 @@ async fn verify_managed_publication(
     let leader = tokio::time::timeout(TIMEOUT, async {
         loop {
             for (index, voter) in voters.iter().enumerate() {
-                if voter.group(children[0].history)?.status().await?.leader
+                if RaftCellsOperator::new(voter)
+                    .group(children[0].history)?
+                    .status()
+                    .await?
+                    .leader
                     == Some(index as u64 + 1)
                 {
                     return Ok::<_, anyhow::Error>(voter);
@@ -925,10 +943,16 @@ async fn verify_managed_publication(
             == applied
     );
     for voter in voters {
-        ensure!(!voter.group(children[1].history)?.status().await?.ready);
+        ensure!(
+            !RaftCellsOperator::new(voter)
+                .group(children[1].history)?
+                .status()
+                .await?
+                .ready
+        );
     }
     ensure!(matches!(
-        cluster.hosts[0]
+        RaftCellsOperator::new(&cluster.hosts[0])
             .group(cluster.history)?
             .retire_managed_source(&reopened, TIMEOUT)
             .await,
@@ -1018,7 +1042,13 @@ pub(super) async fn wait_transfer_applied(
             let mut applied = true;
             for (history, index) in positions {
                 for voter in voters {
-                    applied &= voter.group(*history)?.status().await?.applied.index >= *index;
+                    applied &= RaftCellsOperator::new(voter)
+                        .group(*history)?
+                        .status()
+                        .await?
+                        .applied
+                        .index
+                        >= *index;
                 }
             }
             if applied {
@@ -1045,7 +1075,7 @@ pub(super) async fn wait_managed_activation(
                 !remaining.is_zero(),
                 "managed transfer child did not activate"
             );
-            match voter
+            match RaftCellsOperator::new(voter)
                 .group(history)?
                 .activate_managed_transfer_child(transition, remaining)
                 .await
@@ -1118,7 +1148,8 @@ pub(super) async fn verify_transferred_sql(
             retained_floor.result == expected.to_be_bytes()
                 && retained_floor.version.history == original.version.history
                 && retained_floor.version.sequence >= original.version.sequence
-                && retained_floor.served_by_node == hosts[leader].identity()
+                && retained_floor.served_by_node
+                    == RaftCellsOperator::new(&hosts[leader]).identity()
         );
         let add = handle.contract("Add")?;
         let replay = handle
@@ -1189,7 +1220,7 @@ pub(super) async fn verify_transferred_sql(
     for (index, (cell, original_floor)) in seeded.cells.into_iter().zip(original_floors).enumerate()
     {
         let route = domain.run(directory.lookup(&view, &cell.cell)).await??;
-        let group = restarted.group(route.history)?;
+        let group = RaftCellsOperator::new(restarted).group(route.history)?;
         ensure!(group.archive_status()?.is_none());
         let handle = restarted.cell(cell)?;
         let query = handle
@@ -1204,7 +1235,7 @@ pub(super) async fn verify_transferred_sql(
             )
             .await?;
         ensure!(query.result == [11i64, 12][index].to_be_bytes());
-        ensure!(query.served_by_node == restarted.identity());
+        ensure!(query.served_by_node == RaftCellsOperator::new(restarted).identity());
         let carried = handle
             .query(
                 ProposalId::new([196 + index as u8; 16])?,
@@ -1218,7 +1249,10 @@ pub(super) async fn verify_transferred_sql(
             )
             .await
             .context("retained child must still accept the original source token")?;
-        ensure!(carried.result == query.result && carried.served_by_node == restarted.identity());
+        ensure!(
+            carried.result == query.result
+                && carried.served_by_node == RaftCellsOperator::new(restarted).identity()
+        );
     }
     Ok(())
 }
@@ -1263,7 +1297,7 @@ pub(super) async fn wait_active_archive(
     host: &RaftCells,
     history: GroupHistory,
 ) -> Result<LogIndex> {
-    let group = host.group(history)?;
+    let group = RaftCellsOperator::new(host).group(history)?;
     let applied = group.status().await?.applied.index;
     tokio::time::timeout(TIMEOUT, async {
         loop {
@@ -1434,7 +1468,7 @@ pub(super) async fn verify_child_archive_coverage(
             == retired
     );
     ensure!(matches!(
-        cluster.hosts[DESTINATION]
+        RaftCellsOperator::new(&cluster.hosts[DESTINATION])
             .group(holds[0].marker().route().history)?
             .activate_managed_transfer_child(&reopened, TIMEOUT)
             .await,
@@ -1520,7 +1554,10 @@ async fn verify_live_transfer_children(
     for (index, cell) in cells.into_iter().enumerate() {
         let route = domain.run(directory.lookup(&view, &cell.cell)).await??;
         let reopened = &voters[0];
-        ensure!(reopened.group(route.history)?.archive_status()?.is_some());
+        ensure!(RaftCellsOperator::new(reopened)
+            .group(route.history)?
+            .archive_status()?
+            .is_some());
         let handle = reopened.cell(cell.clone())?;
         let query = handle
             .query(
@@ -1534,7 +1571,7 @@ async fn verify_live_transfer_children(
             )
             .await?;
         ensure!(query.result == [11i64, 12][index].to_be_bytes());
-        ensure!(query.served_by_node == reopened.identity());
+        ensure!(query.served_by_node == RaftCellsOperator::new(reopened).identity());
         let leader = &voters[leader(voters, route.history).await?];
         let handle = leader.cell(cell)?;
         let receipt = effects::command_with_pending_effects(
@@ -1752,19 +1789,23 @@ async fn restart_destination(
     let host = &cluster.hosts[DESTINATION];
     for route in sources.children() {
         ensure!(matches!(
-            host.group(route.history)?.status().await,
+            RaftCellsOperator::new(host)
+                .group(route.history)?
+                .status()
+                .await,
             Err(RuntimeError::NotFound)
         ));
     }
     ensure!(matches!(
-        host.install_managed_transfer_child(
-            transition.clone(),
-            sources.clone(),
-            child,
-            recovery.clone(),
-            TIMEOUT,
-        )
-        .await,
+        RaftCellsOperator::new(host)
+            .install_managed_transfer_child(
+                transition.clone(),
+                sources.clone(),
+                child,
+                recovery.clone(),
+                TIMEOUT,
+            )
+            .await,
         Err(CellGroupControllerError::Catalog(_))
     ));
     let route = sources
@@ -1780,12 +1821,13 @@ async fn restart_destination(
         .context("durable receipts survive an ordinary boot")?;
     ensure!(historical.voters.len() == 3 && historical.voters.contains(&expected));
     ensure!(matches!(
-        host.attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
+        RaftCellsOperator::new(host)
+            .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
             .await,
         Err(CellGroupControllerError::Catalog(_))
     ));
     admit_capacity(fixture, host, directory, 225).await?;
-    let reopened = host
+    let reopened = RaftCellsOperator::new(host)
         .install_managed_transfer_child(
             transition.clone(),
             sources.clone(),
@@ -1796,7 +1838,7 @@ async fn restart_destination(
         .await?;
     ensure!(reopened == expected);
     ensure!(matches!(
-        host.group(child)?.status().await,
+        RaftCellsOperator::new(host).group(child)?.status().await,
         Err(RuntimeError::NotFound)
     ));
     let voters = &cluster.hosts[DESTINATION..];
@@ -1804,16 +1846,20 @@ async fn restart_destination(
     // endpoint. The transport fences the old process during that interval.
     let revision = fixture.catalog.read(TIMEOUT).await?.revision();
     for voter in &voters[1..] {
-        inspect_current(voter, host.identity().node, revision)
-            .await
-            .context("discover restarted pending voter before peer attachment")?;
+        inspect_current(
+            voter,
+            RaftCellsOperator::new(host).identity().node,
+            revision,
+        )
+        .await
+        .context("discover restarted pending voter before peer attachment")?;
     }
-    voters[0]
+    RaftCellsOperator::new(&voters[0])
         .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
         .await
         .context("attach restarted pending voter before its peers")?;
     ensure!(matches!(
-        voters[0]
+        RaftCellsOperator::new(&voters[0])
             .group(child)?
             .managed_pending_transfer_quorum(TIMEOUT)
             .await,
@@ -1822,14 +1868,14 @@ async fn restart_destination(
         ))
     ));
     for voter in &voters[1..] {
-        voter
+        RaftCellsOperator::new(voter)
             .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
             .await
             .context("attach peer of restarted pending voter")?;
     }
     wait_pending_child(voters, child).await?;
     for voter in voters {
-        voter
+        RaftCellsOperator::new(voter)
             .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
             .await
             .context("reconcile an attached pending voter")?;
@@ -1838,17 +1884,19 @@ async fn restart_destination(
     let fixture = &cluster.fixtures[DESTINATION];
     let host = &cluster.hosts[DESTINATION];
     ensure!(matches!(
-        host.group(child)?.status().await,
+        RaftCellsOperator::new(host).group(child)?.status().await,
         Err(RuntimeError::NotFound)
     ));
     ensure!(matches!(
-        host.attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
+        RaftCellsOperator::new(host)
+            .attach_managed_transfer_child(transition.clone(), route.clone(), TIMEOUT)
             .await,
         Err(CellGroupControllerError::Catalog(_))
     ));
     admit_capacity(fixture, host, directory, 227).await?;
     ensure!(
-        host.install_managed_transfer_child(transition.clone(), sources, child, recovery, TIMEOUT)
+        RaftCellsOperator::new(host)
+            .install_managed_transfer_child(transition.clone(), sources, child, recovery, TIMEOUT)
             .await?
             == expected
     );
@@ -1856,11 +1904,16 @@ async fn restart_destination(
     // cached process view is ready for attaching the other retained child.
     let revision = fixture.catalog.read(TIMEOUT).await?.revision();
     for voter in &cluster.hosts[DESTINATION + 1..] {
-        inspect_current(voter, host.identity().node, revision)
-            .await
-            .context("discover the second retained boot before attaching its children")?;
+        inspect_current(
+            voter,
+            RaftCellsOperator::new(host).identity().node,
+            revision,
+        )
+        .await
+        .context("discover the second retained boot before attaching its children")?;
     }
-    host.attach_managed_transfer_child(transition, route, TIMEOUT)
+    RaftCellsOperator::new(host)
+        .attach_managed_transfer_child(transition, route, TIMEOUT)
         .await
         .context("reattach retained pending voter after the fresh term")?;
     wait_pending_child(&cluster.hosts[DESTINATION..], child).await?;
@@ -1877,7 +1930,7 @@ async fn reopen_transfer_destination(
 ) -> Result<()> {
     let old = cluster.nodes.remove(DESTINATION);
     let old_host = cluster.hosts.remove(DESTINATION);
-    let previous = old_host.identity();
+    let previous = RaftCellsOperator::new(&old_host).identity();
     stop_transfer_destination(old, &old_host, 2, pending_quorums, activated).await?;
     let fixture = &cluster.fixtures[DESTINATION];
     let node = start_node(
@@ -1909,8 +1962,15 @@ async fn reopen_transfer_destination(
     cluster.nodes.insert(DESTINATION, node);
     cluster.hosts.insert(DESTINATION, host);
     let host = &cluster.hosts[DESTINATION];
-    ensure!(host.identity().process != previous.process);
-    ensure!(host.observe_node(TIMEOUT).await?.node.groups == 2);
+    ensure!(RaftCellsOperator::new(host).identity().process != previous.process);
+    ensure!(
+        RaftCellsOperator::new(host)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 2
+    );
     Ok(())
 }
 
@@ -1933,7 +1993,7 @@ pub(super) async fn wait_pending_child_witness(
             let mut applied = true;
             let mut witness = None;
             for (index, voter) in voters.iter().enumerate() {
-                let group = voter.group(child)?;
+                let group = RaftCellsOperator::new(voter).group(child)?;
                 let status = group.status().await?;
                 ensure!(!status.ready, "a pending child served before publication");
                 applied &= status.applied.index.get() > 1;
@@ -1962,7 +2022,7 @@ pub(super) async fn wait_pending_child_witness(
         Ok(witness) => witness,
         Err(elapsed) => {
             let owners = futures_util::future::join_all(voters.iter().map(|voter| async {
-                let physical = match voter.group(child) {
+                let physical = match RaftCellsOperator::new(voter).group(child) {
                     Ok(group) => group.observe(Duration::from_secs(1)).await.map(|sample| {
                         (
                             sample.role,
@@ -1973,7 +2033,7 @@ pub(super) async fn wait_pending_child_witness(
                     }),
                     Err(error) => Err(error),
                 };
-                let usage = voter.resource_usage();
+                let usage = RaftCellsOperator::new(voter).resource_usage();
                 let transport = usage.transport.map(|usage| {
                     (
                         usage.peers,

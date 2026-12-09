@@ -3,6 +3,7 @@
 //! A lost S3 birth response retains the original, independently recoverable ID.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 struct ReleaseArchive(Arc<catalog_fault::Store>);
 
@@ -128,11 +129,14 @@ pub(super) async fn work(
     // Wait for original admitted creation calls to retire without more app
     // traffic. Snapshots supply no serving or archive proof to recovery.
     cellar::asyncrt::timeout(Duration::from_secs(60), async {
-        while cluster
-            .hosts
-            .iter()
-            .any(|host| host.resource_usage().host.controller.retained_commands != 0)
-        {
+        while cluster.hosts.iter().any(|host| {
+            RaftCellsOperator::new(host)
+                .resource_usage()
+                .host
+                .controller
+                .retained_commands
+                != 0
+        }) {
             cellar::asyncrt::sleep(Duration::from_millis(10)).await;
         }
     })

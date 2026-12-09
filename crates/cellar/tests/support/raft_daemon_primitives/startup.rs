@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft_hosting::{
     CellGroupPayloadLimits, FleetReplicaSeparation, FleetRequestIdentity, HostRaft,
-    RaftManagedHostOptions,
+    RaftCellsOperator, RaftManagedHostOptions,
 };
 
 fn operators(domain: Arc<ExecutionDomain>, root: &Path) -> Result<Vec<Arc<Operator>>> {
@@ -206,7 +206,7 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
                 }
                 for namespace in 0..2 {
                     let expected = group(namespace)?;
-                    let selected = service
+                    let selected = RaftCellsOperator::new(&service)
                         .start_managed_namespace_first_group(
                             expected.cluster,
                             expected.namespace,
@@ -215,7 +215,7 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
                         .await?;
                     ensure!(selected == expected, "primitive managed history differs");
                 }
-                let usage = service.resource_usage();
+                let usage = RaftCellsOperator::new(&service).resource_usage();
                 ensure!(
                     usage.host.controller.groups == 2,
                     "primitive daemon did not install both shared groups"
@@ -226,13 +226,13 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
                     if peer != index {
                         for namespace in 0..2 {
                             let history = group(namespace)?;
-                            service.grant_managed_query_origin(
+                            RaftCellsOperator::new(&service).grant_managed_query_origin(
                                 history.cluster,
                                 history.namespace,
                                 node(peer)?,
                                 1,
                             )?;
-                            service.grant_managed_command_origin(
+                            RaftCellsOperator::new(&service).grant_managed_command_origin(
                                 history.cluster,
                                 history.namespace,
                                 node(peer)?,
@@ -249,7 +249,9 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
-                service.observe_node(TIMEOUT).await?;
+                RaftCellsOperator::new(&service)
+                    .observe_node(TIMEOUT)
+                    .await?;
                 persist(
                     &prepared_root,
                     &format!("primitives-ready-{boot_mode}"),

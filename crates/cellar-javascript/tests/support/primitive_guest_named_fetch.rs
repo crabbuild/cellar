@@ -4,6 +4,7 @@
 
 use super::{relay, shared_cluster, storage_fixture};
 use anyhow::{bail, ensure, Context as _, Result};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::{
     consensus::{GroupHistory, MemberId, Term},
     Application,
@@ -16,7 +17,10 @@ async fn leader(cluster: &shared_cluster::Cluster, history: GroupHistory) -> Res
     tokio::time::timeout(shared_cluster::TIMEOUT, async {
         loop {
             for (slot, cells) in cluster.cells.iter().enumerate() {
-                let status = cells.group(history)?.status().await?;
+                let status = RaftCellsOperator::new(cells)
+                    .group(history)?
+                    .status()
+                    .await?;
                 if status.ready && status.leader == Some(cluster.members[slot]) {
                     return Ok((slot, status.term));
                 }
@@ -43,7 +47,7 @@ async fn transfer(
                 return Ok(());
             }
             // A successful admission does not prove the target has won election.
-            let _ = cluster.cells[slot]
+            let _ = RaftCellsOperator::new(&cluster.cells[slot])
                 .group(history)?
                 .transfer_leader(member)
                 .await;
@@ -155,7 +159,7 @@ async fn exercise(cluster: &shared_cluster::Cluster) -> Result<()> {
     expect(read(target, "cells/one"), StatusCode::OK, empty).await?;
     expect(read(target, "peer-cells/one"), StatusCode::OK, final_state).await?;
     for history in [source_history, target_history] {
-        let proof = cluster.cells[target]
+        let proof = RaftCellsOperator::new(&cluster.cells[target])
             .group(history)?
             .quorum_membership(shared_cluster::TIMEOUT)
             .await?;

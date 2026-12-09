@@ -4,6 +4,7 @@
 use super::completion::Settlement;
 use super::*;
 use crate::raft::member_state::FleetMembershipPermit;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::MemberId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +94,7 @@ impl FleetCatalog {
         let expected: BTreeSet<_> = voters.values().copied().collect();
         let mut last = FleetCatalogError::Unconfirmed;
         for (node, member) in voters {
-            let sample = match observer
+            let sample = match RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     node,
                     authorization.clone(),

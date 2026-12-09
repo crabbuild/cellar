@@ -37,7 +37,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad, PartitionPolicy,
-    SplitReason, WaitReason,
+    RaftCellsOperator, SplitReason, WaitReason,
 };
 use cellar::raft_verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::consensus::*;
@@ -74,12 +74,22 @@ async fn raft_segment_settlement_replays_after_root_cas_uncertainty() -> Result<
             let catalog = &cluster.fixtures[0].catalog;
             let host = &cluster.hosts[0];
             let initial = catalog.read(TIMEOUT).await?;
-            ensure!(host.reclaim_raft_segments(2, TIMEOUT).await.is_err());
-            let first = host.reclaim_raft_segments(1, TIMEOUT).await?;
+            ensure!(RaftCellsOperator::new(host)
+                .reclaim_raft_segments(2, TIMEOUT)
+                .await
+                .is_err());
+            let first = RaftCellsOperator::new(host)
+                .reclaim_raft_segments(1, TIMEOUT)
+                .await?;
             ensure!(first > 0);
             let baseline = catalog.read(TIMEOUT).await?;
             ensure!(baseline.revision() == initial.revision() + 2);
-            ensure!(host.reclaim_raft_segments(1, TIMEOUT).await? == first);
+            ensure!(
+                RaftCellsOperator::new(host)
+                    .reclaim_raft_segments(1, TIMEOUT)
+                    .await?
+                    == first
+            );
 
             let forgery = FleetMutation {
                 id: [173; 16],
@@ -90,7 +100,7 @@ async fn raft_segment_settlement_replays_after_root_cas_uncertainty() -> Result<
                     table: FleetTable::Operations,
                     key: format!(
                         "segment-floor/{}",
-                        hex::encode(host.identity().node.bytes())
+                        hex::encode(RaftCellsOperator::new(host).identity().node.bytes())
                     ),
                     value: None,
                 }],
@@ -101,22 +111,43 @@ async fn raft_segment_settlement_replays_after_root_cas_uncertainty() -> Result<
             ));
 
             store.fail_fleet_before.store(true, Ordering::Release);
-            ensure!(host.reclaim_raft_segments(2, TIMEOUT).await.is_err());
+            ensure!(RaftCellsOperator::new(host)
+                .reclaim_raft_segments(2, TIMEOUT)
+                .await
+                .is_err());
             ensure!(!store.fail_fleet_before.load(Ordering::Acquire));
             ensure!(catalog.read(TIMEOUT).await?.revision() == baseline.revision());
-            ensure!(host.reclaim_raft_segments(3, TIMEOUT).await.is_err());
-            host.reclaim_raft_segments(2, TIMEOUT).await?;
+            ensure!(RaftCellsOperator::new(host)
+                .reclaim_raft_segments(3, TIMEOUT)
+                .await
+                .is_err());
+            RaftCellsOperator::new(host)
+                .reclaim_raft_segments(2, TIMEOUT)
+                .await?;
             let second = catalog.read(TIMEOUT).await?;
             ensure!(second.revision() == baseline.revision() + 1);
 
             store.fail_fleet_confirmation.store(true, Ordering::Release);
-            ensure!(host.reclaim_raft_segments(3, TIMEOUT).await.is_err());
+            ensure!(RaftCellsOperator::new(host)
+                .reclaim_raft_segments(3, TIMEOUT)
+                .await
+                .is_err());
             ensure!(!store.fail_fleet_confirmation.load(Ordering::Acquire));
             let third = catalog.read(TIMEOUT).await?;
             ensure!(third.revision() == second.revision() + 1);
-            let bytes = host.reclaim_raft_segments(3, TIMEOUT).await?;
-            ensure!(host.reclaim_raft_segments(3, TIMEOUT).await? == bytes);
-            ensure!(host.reclaim_raft_segments(2, TIMEOUT).await.is_err());
+            let bytes = RaftCellsOperator::new(host)
+                .reclaim_raft_segments(3, TIMEOUT)
+                .await?;
+            ensure!(
+                RaftCellsOperator::new(host)
+                    .reclaim_raft_segments(3, TIMEOUT)
+                    .await?
+                    == bytes
+            );
+            ensure!(RaftCellsOperator::new(host)
+                .reclaim_raft_segments(2, TIMEOUT)
+                .await
+                .is_err());
             ensure!(catalog.read(TIMEOUT).await?.revision() == third.revision());
             Ok::<(), anyhow::Error>(())
         })
@@ -491,7 +522,7 @@ async fn ready(
 )> {
     let seed = seed_cells(&cluster.hosts, cluster.history).await?;
     let index = leader(&cluster.hosts[..3], cluster.history).await?;
-    let local = cluster.hosts[index]
+    let local = RaftCellsOperator::new(&cluster.hosts[index])
         .group(cluster.history)?
         .observe_partition(TIMEOUT)
         .await?;
@@ -702,7 +733,7 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
             node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?,
             cellar::sdk::NodeOutcome::Stopped(_)
         ));
-        let report = host.close().await?;
+        let report = RaftCellsOperator::new(&host).close().await?;
         ensure!(
             report.groups_total == 1
                 && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -762,7 +793,7 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
     let handle = cluster.hosts[current].cell(seed.cells[0].clone())?;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let recovered = tokio::time::timeout_at(deadline, async {
-        cluster.hosts[current]
+        RaftCellsOperator::new(&cluster.hosts[current])
             .group(cluster.history)?
             .quorum_membership(TIMEOUT)
             .await?;

@@ -2,6 +2,7 @@
 
 //! Rooted refunds follow actual source destruction and fund a second transition.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::raft_verification::{cell_groups::GroupRoute, FleetTable};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -55,8 +56,12 @@ pub(super) async fn assert_refunded(
     let nodes = cleanup["nodes"].as_array().context("cleanup node owners")?;
     ensure!(nodes.len() == 3);
     for host in &cluster.hosts[..3] {
-        let sample = host
-            .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+        let sample = RaftCellsOperator::new(host)
+            .inspect_peer_physical_inventory(
+                RaftCellsOperator::new(host).identity().node,
+                1,
+                TIMEOUT,
+            )
             .await?;
         ensure!(
             sample.view.node.groups == 1
@@ -68,7 +73,7 @@ pub(super) async fn assert_refunded(
             .context("post-settlement inventory")?
             .group_history(&cluster.history)
             .is_none());
-        let node = serde_json::to_value(host.identity().node.bytes())?;
+        let node = serde_json::to_value(RaftCellsOperator::new(host).identity().node.bytes())?;
         let row = nodes
             .iter()
             .find(|n| n["node"] == node)
@@ -83,7 +88,7 @@ pub(super) async fn assert_refunded(
             values
                 .get(&format!(
                     "resource-floor/{}",
-                    hex::encode(host.identity().node.bytes())
+                    hex::encode(RaftCellsOperator::new(host).identity().node.bytes())
                 ))
                 .context("refunded floor")?,
             64,
@@ -223,7 +228,8 @@ pub(super) async fn repeat_merge(
             read.result == latest[i].result
                 && read.version == latest[i].version
                 && read.witness == latest[i].witness
-                && read.served_by_node == cluster.hosts[elected].identity()
+                && read.served_by_node
+                    == RaftCellsOperator::new(&cluster.hosts[elected]).identity()
         );
         // This is a new mutation after both moves, with its own original
         // 60-second retry window. The duplicate above keeps the seed deadline.
@@ -252,15 +258,19 @@ pub(super) async fn repeat_merge(
     }
     let values = operations(cluster).await?;
     for (i, host) in cluster.hosts.iter().enumerate() {
-        let sample = host
-            .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+        let sample = RaftCellsOperator::new(host)
+            .inspect_peer_physical_inventory(
+                RaftCellsOperator::new(host).identity().node,
+                1,
+                TIMEOUT,
+            )
             .await?;
         ensure!(sample.view.node.groups == u32::from(i < 3));
         let floor = record(
             values
                 .get(&format!(
                     "resource-floor/{}",
-                    hex::encode(host.identity().node.bytes())
+                    hex::encode(RaftCellsOperator::new(host).identity().node.bytes())
                 ))
                 .context("second-cycle floor")?,
             64,

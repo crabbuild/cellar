@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogOptions, CellGroupBirthSpec,
     CellGroupCheckpointLimits, CellGroupStartupError, CellRange, DirectoryLimits,
     FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest, FleetCatalog,
-    FleetNodeState, FleetRequestIdentity, InitialMember, LogOpenMode, NodeRaft,
+    FleetNodeState, FleetRequestIdentity, InitialMember, LogOpenMode, NodeRaft, RaftCellsOperator,
     RaftManagedFirstGroup, RaftManagedFirstGroupRequest, RaftPeerNode, RouteEpoch,
 };
 
@@ -104,7 +104,10 @@ pub async fn inspect_current(host: &RaftCells, node: NodeId, revision: u64) -> R
     let mut last = None;
     let observed = tokio::time::timeout(TIMEOUT, async {
         loop {
-            match host.inspect_peer_node(node, revision, TIMEOUT).await {
+            match RaftCellsOperator::new(host)
+                .inspect_peer_node(node, revision, TIMEOUT)
+                .await
+            {
                 Ok(view) => {
                     ensure!(view
                         .view
@@ -123,8 +126,8 @@ pub async fn inspect_current(host: &RaftCells, node: NodeId, revision: u64) -> R
     observed.with_context(|| {
         format!(
         "trust refresh origin={:?}, target={node:?}, floor={revision}, closed={}, last={last:?}",
-        host.identity().node,
-        host.is_closed(),
+        RaftCellsOperator::new(host).identity().node,
+        RaftCellsOperator::new(host).is_closed(),
     )
     })??;
     Ok(())
@@ -136,7 +139,7 @@ pub async fn admit_capacity(
     directory: &RangeDirectory,
     id: u8,
 ) -> Result<()> {
-    let local = host.observe_node(TIMEOUT).await?;
+    let local = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
     let evidence = FleetCapacityAttestation {
         boot: local.fleet_boot.context("capacity boot")?,
         profile_revision: 1,
@@ -207,7 +210,7 @@ pub async fn leader(hosts: &[RaftCells], history: GroupHistory) -> Result<usize>
     let observed = tokio::time::timeout(TIMEOUT, async {
         loop {
             for (i, host) in hosts.iter().enumerate() {
-                let group = match host.group(history) {
+                let group = match RaftCellsOperator::new(host).group(history) {
                     Ok(group) => group,
                     Err(RuntimeError::NotFound) => continue, // Unassigned standby or retired voter.
                     Err(error) => return Err(error.into()),
@@ -247,7 +250,7 @@ pub async fn close_group_nodes_with_groups(
         // running while the next fault configuration starts. Attempt both
         // owners even after a stop failure, then report every failed check.
         let outcome = node.shutdown(ShutdownMode::Preserve).await;
-        let report = host.close().await;
+        let report = RaftCellsOperator::new(host).close().await;
         let joined: Result<()> = (|| {
             let outcome = outcome?;
             ensure!(
@@ -655,14 +658,16 @@ impl ManagedCluster {
                         .with_context(|| format!("start Raft cells on node {i}"))?,
                 );
                 ensure!(
-                    hosts
-                        .last()
-                        .expect("started host retained before inspection")
-                        .observe_node(TIMEOUT)
-                        .await
-                        .with_context(|| format!("observe empty node {i}"))?
-                        .node
-                        .groups
+                    RaftCellsOperator::new(
+                        hosts
+                            .last()
+                            .expect("started host retained before inspection")
+                    )
+                    .observe_node(TIMEOUT)
+                    .await
+                    .with_context(|| format!("observe empty node {i}"))?
+                    .node
+                    .groups
                         == 0
                 );
             }
@@ -757,7 +762,7 @@ impl ManagedCluster {
                 if public_operator {
                     continue;
                 }
-                let result = host
+                let result = RaftCellsOperator::new(host)
                     .activate_managed_initial_group(authorization.clone(), TIMEOUT)
                     .await;
                 if archives == ArchiveSetup::Missing {
@@ -770,7 +775,14 @@ impl ManagedCluster {
                         ),
                         "missing archive must refuse before bootstrap: {result:?}"
                     );
-                    ensure!(host.observe_node(TIMEOUT).await?.node.groups == 0);
+                    ensure!(
+                        RaftCellsOperator::new(host)
+                            .observe_node(TIMEOUT)
+                            .await?
+                            .node
+                            .groups
+                            == 0
+                    );
                     ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
                 } else {
                     result.with_context(|| format!("activate the first group on node {index}"))?;
@@ -779,7 +791,7 @@ impl ManagedCluster {
             if public_operator {
                 let selected =
                     futures_util::future::try_join_all(hosts.iter().take(3).map(|voter| {
-                        voter.start_managed_namespace_first_group(
+                        RaftCellsOperator::new(voter).start_managed_namespace_first_group(
                             history.cluster,
                             history.namespace,
                             TIMEOUT,
@@ -805,7 +817,7 @@ impl ManagedCluster {
                 }
             }
             for host in &hosts {
-                if let Err(error) = host.close().await {
+                if let Err(error) = RaftCellsOperator::new(host).close().await {
                     cleanup.push(format!("Raft close: {error:#}"));
                 }
             }
@@ -998,8 +1010,16 @@ pub async fn seed_cells(hosts: &[RaftCells], history: GroupHistory) -> Result<Se
     tokio::time::timeout(TIMEOUT, async {
         loop {
             if hosts.iter().take(3).all(|host| {
-                host.resource_usage().host.controller.groups == 1
-                    && host.resource_usage().retained_manifest_cells == Some(2)
+                RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .host
+                    .controller
+                    .groups
+                    == 1
+                    && RaftCellsOperator::new(host)
+                        .resource_usage()
+                        .retained_manifest_cells
+                        == Some(2)
             }) {
                 break;
             }

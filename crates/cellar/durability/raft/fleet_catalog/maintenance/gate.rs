@@ -7,6 +7,7 @@ use super::super::{
 };
 use super::*;
 use crate::raft::fleet_stop::{FleetStopAction, FleetStopRequest, LifecyclePurpose, StopSelector};
+use crate::raft_hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 const KIND: u8 = 78;
@@ -272,7 +273,7 @@ impl FleetCatalog {
         let admitted = self
             .admit_restart_gate(snapshot, request, deadline.remaining()?)
             .await?;
-        let accepted = observer
+        let accepted = RaftCellsOperator::new(observer)
             .request_peer_fleet_stop(
                 admitted.quiesce_request()?,
                 admitted.observed_revision(),

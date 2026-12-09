@@ -2,7 +2,7 @@
 
 //! An actual issuer restart fences its held, authenticated old-boot reply.
 use super::*;
-use cellar::raft_hosting::{FleetBootBinding, NamespaceCommandOrigin};
+use cellar::raft_hosting::{FleetBootBinding, NamespaceCommandOrigin, RaftCellsOperator};
 
 fn boot_record(boot: &FleetBootBinding) -> serde_json::Value {
     json!({"catalog": hex::encode(boot.catalog), "fleet": hex::encode(boot.fleet),
@@ -20,7 +20,7 @@ fn stages(cluster: &nodes::Cluster, replaced: usize) -> Result<u64> {
         if index == replaced {
             continue;
         }
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         stages += sample
             .operations
@@ -41,7 +41,12 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
     seed_at(drill.cell, drill.server, 0, Some(drill.old_term.get())).await?;
     for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {
         if index != drill.issuer {
-            host.revoke_command_origin(group.cluster, group.namespace, origin.node, 2)?;
+            RaftCellsOperator::new(host).revoke_command_origin(
+                group.cluster,
+                group.namespace,
+                origin.node,
+                2,
+            )?;
         }
     }
     let held = Arc::new(HeldReply::default());
@@ -91,7 +96,7 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
                 cut.revision(),
             )
             .await?;
-            let inspected = cluster.managed.hosts[INGRESS]
+            let inspected = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                 .inspect_peer_node(current.node, cut.revision(), TIMEOUT)
                 .await?;
             ensure!(inspected
@@ -183,7 +188,7 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
     let after = ingress_counters(&ingress)?;
     ensure!(after[0] > before[0] && after[4] > before[4]);
     for host in &cluster.managed.hosts[..INGRESS] {
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: group.cluster,
             namespace: group.namespace,
             revision: 3,
@@ -231,7 +236,7 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
             && counter(&ingress, "cell_leader_advice_hits")? == hits + 1,
         "the old reply changed the warm current route"
     );
-    let observation = cluster.managed.hosts[drill.leader]
+    let observation = RaftCellsOperator::new(&cluster.managed.hosts[drill.leader])
         .group(group)?
         .observe(TIMEOUT)
         .await?;

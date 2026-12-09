@@ -3,10 +3,11 @@
 //! Retained event metadata selects history without a redundant name barrier.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 fn count(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     cluster.hosts.iter().try_fold(0, |total, host| {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         let value = sample
             .counters
@@ -86,7 +87,8 @@ pub async fn qualify(real: bool) -> Result<()> {
                 // This warms no namespace range cache or logical-name selection.
                 for host in &cluster.hosts {
                     for history in [cluster.history, stream, catalog] {
-                        host.group(history)?
+                        RaftCellsOperator::new(host)
+                            .group(history)?
                             .quorum_membership(TIMEOUT)
                             .await
                             .context("post-restart metadata group quorum")?;
@@ -139,7 +141,7 @@ pub async fn qualify(real: bool) -> Result<()> {
             }
         }
         for host in &cluster.hosts {
-            if let Err(error) = host.close().await {
+            if let Err(error) = RaftCellsOperator::new(host).close().await {
                 cleanup.push(error.to_string());
             }
         }

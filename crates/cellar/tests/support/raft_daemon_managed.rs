@@ -10,7 +10,7 @@ use cellar::management::{
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, Catalog, FleetCapacityAttestation, FleetCatalog,
     FleetGroupArchiveVerifier, FleetNodeSpec, FleetNodeState, FleetReplicaSeparation,
-    FleetRequestIdentity, HostRaft, NativeRaftNode, RaftHostObservation,
+    FleetRequestIdentity, HostRaft, NativeRaftNode, RaftCellsOperator, RaftHostObservation,
     RaftManagedFirstGroupRequest, RaftManagedHostOptions, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions, RaftNodeProfile,
 };
@@ -506,7 +506,7 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
             }
         }
         ready_counter(&service, history, MemberId::new(u64::from(index) + 1)?).await?;
-        let group = service.group(history)?;
+        let group = RaftCellsOperator::new(&service).group(history)?;
         let declaration = operator.declaration()?;
         let selected = operator
             .domain
@@ -584,7 +584,9 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
             prepare,
             move |service| async move {
                 maintenance::wait_for_resume(&service, &return_root, index).await?;
-                service.start_managed_first_group(history, TIMEOUT).await?;
+                RaftCellsOperator::new(&service)
+                    .start_managed_first_group(history, TIMEOUT)
+                    .await?;
                 bind(service, history).await
             },
         )?
@@ -594,9 +596,16 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
             "raft-cli",
             prepare,
             move |service| async move {
-                ensure!(service.observe_node(TIMEOUT).await?.node.groups == 0);
+                ensure!(
+                    RaftCellsOperator::new(&service)
+                        .observe_node(TIMEOUT)
+                        .await?
+                        .node
+                        .groups
+                        == 0
+                );
                 provision_first_group(&fixture_operator, &service, &root, history).await?;
-                let discovered = service
+                let discovered = RaftCellsOperator::new(&service)
                     .start_managed_namespace_first_group(
                         history.cluster,
                         history.namespace,
@@ -1109,7 +1118,10 @@ async fn inspect_current(
             !remaining.is_zero(),
             "daemon could not inspect {node:?} at fleet revision {revision}: {last_error:?}"
         );
-        match service.inspect_peer_node(node, revision, remaining).await {
+        match RaftCellsOperator::new(service)
+            .inspect_peer_node(node, revision, remaining)
+            .await
+        {
             Ok(observed) => return Ok(observed.view),
             Err(error) => last_error = Some(error),
         }

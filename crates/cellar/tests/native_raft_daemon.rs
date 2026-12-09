@@ -28,10 +28,10 @@ mod retained_disk;
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
     CatalogOptions, CellGroupBirthSpec, CellRange, HostRaft, InitialMember, LogOpenMode,
-    NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
-    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
-    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, TransportOptions,
-    VersionKeys, VersionSigningKey,
+    NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, *};
 use public_node::graph;
@@ -310,10 +310,10 @@ fn fixture_versions() -> Result<VersionKeys> {
 }
 
 async fn ready_counter(service: &RaftCells, history: GroupHistory, local: MemberId) -> Result<()> {
-    let group = service.group(history)?;
+    let group = RaftCellsOperator::new(service).group(history)?;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let usage = service.resource_usage();
+        let usage = RaftCellsOperator::new(service).resource_usage();
         ensure!(
             usage.host.controller.groups == 1,
             "daemon must host one shared group"

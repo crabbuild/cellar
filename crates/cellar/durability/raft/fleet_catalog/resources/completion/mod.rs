@@ -8,6 +8,7 @@ use super::records::{Book, Record, Reference};
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProposalId;
 use records::Completion;
 pub(super) use records::Floor;
@@ -286,7 +287,7 @@ impl FleetCatalog {
                 .ok_or_else(invalid)?
                 .source()?,
         };
-        let quorum = observer
+        let quorum = RaftCellsOperator::new(observer)
             .observe_peer_fleet_membership(
                 quorum_node,
                 authorization.clone(),
@@ -305,7 +306,7 @@ impl FleetCatalog {
                 let sample = if node == quorum_node {
                     quorum.clone()
                 } else {
-                    observer
+                    RaftCellsOperator::new(observer)
                         .observe_peer_fleet_membership(
                             node,
                             authorization.clone(),
@@ -323,7 +324,7 @@ impl FleetCatalog {
                 cancelled_owners.push(sample);
             }
         }
-        let target = observer
+        let target = RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(row.node, snapshot.revision(), deadline.remaining()?)
             .await
             .map_err(FleetCatalogError::Observation)?;
@@ -358,7 +359,7 @@ impl FleetCatalog {
                 sources.push(OwnerClosure::Isolated(proof));
             } else {
                 sources.push(OwnerClosure::Observed(Box::new(
-                    observer
+                    RaftCellsOperator::new(observer)
                         .inspect_peer_physical_inventory(
                             node,
                             snapshot.revision(),

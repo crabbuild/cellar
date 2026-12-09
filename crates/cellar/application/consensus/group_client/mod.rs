@@ -212,6 +212,19 @@ pub struct RaftCells {
     lifetime: Option<Arc<ExternalLifetime>>,
 }
 
+/// Host and operator controls of a running Raft cell host: managed group
+/// startup and recovery, origin grants, inspection, automatic services,
+/// reclamation and closure. Applications take cell handles from [`RaftCells`].
+pub struct RaftCellsOperator<'a> {
+    cells: &'a RaftCells,
+}
+
+impl<'a> RaftCellsOperator<'a> {
+    pub fn new(cells: &'a RaftCells) -> Self {
+        Self { cells }
+    }
+}
+
 impl Clone for RaftCells {
     fn clone(&self) -> Self {
         Self {
@@ -374,54 +387,13 @@ impl RaftCells {
         })
     }
 
-    /// Administrative identity is an entire physical group, never a cell alias.
-    pub fn group(
-        &self,
-        history: GroupHistory,
-    ) -> Result<RaftGroupHandle, crate::raft::completion::RuntimeError> {
-        self.handle
-            .core
-            .log
-            .cell_group(&history)
-            .map_err(|_| crate::raft::completion::RuntimeError::NotFound)?;
-        Ok(RaftGroupHandle {
-            owner: self.clone(),
-            history,
-        })
-    }
-
     fn check_open(&self) -> Result<(), CellDispatchError> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(CellDispatchError::Runtime(
                 crate::raft::completion::RuntimeError::Closed,
             ));
         }
         Ok(())
-    }
-
-    /// Immutable identity of this node's log owner. This is metadata, not a live
-    /// membership, serving, fencing or restart authorization.
-    pub fn identity(&self) -> NodeIdentity {
-        self.handle.core.node
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.handle.close.closing.load(Ordering::Acquire) || self.handle.core.host.is_closed()
-    }
-
-    pub fn resource_usage(&self) -> CellGroupResourceUsage {
-        self.handle.core.resources.capture(&self.handle.core)
-    }
-
-    /// Verification only: hold control metadata credit until the returned
-    /// value drops, so a full bank's admission paths run deterministically.
-    #[doc(hidden)]
-    pub fn hold_control_metadata(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
-        self.control_budget().acquire(bytes)
-    }
-
-    pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {
-        self.handle.core.log.performance_snapshot()
     }
 
     pub(crate) fn begin_node_drain(&self) {
@@ -431,14 +403,63 @@ impl RaftCells {
     pub(crate) fn retire_parked_for_handoff(&self) {
         self.handle.core.resources.sql.retire_parked_for_handoff();
     }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Administrative identity is an entire physical group, never a cell alias.
+    pub fn group(
+        &self,
+        history: GroupHistory,
+    ) -> Result<RaftGroupHandle, crate::raft::completion::RuntimeError> {
+        self.cells
+            .handle
+            .core
+            .log
+            .cell_group(&history)
+            .map_err(|_| crate::raft::completion::RuntimeError::NotFound)?;
+        Ok(RaftGroupHandle {
+            owner: self.cells.clone(),
+            history,
+        })
+    }
+
+    /// Immutable identity of this node's log owner. This is metadata, not a live
+    /// membership, serving, fencing or restart authorization.
+    pub fn identity(&self) -> NodeIdentity {
+        self.cells.handle.core.node
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.cells.handle.close.closing.load(Ordering::Acquire)
+            || self.cells.handle.core.host.is_closed()
+    }
+
+    pub fn resource_usage(&self) -> CellGroupResourceUsage {
+        self.cells
+            .handle
+            .core
+            .resources
+            .capture(&self.cells.handle.core)
+    }
+
+    /// Verification only: hold control metadata credit until the returned
+    /// value drops, so a full bank's admission paths run deterministically.
+    #[doc(hidden)]
+    pub fn hold_control_metadata(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
+        self.cells.control_budget().acquire(bytes)
+    }
+
+    pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {
+        self.cells.handle.core.log.performance_snapshot()
+    }
 
     /// Request joined closure before returning the waiter. Cancellation cannot
     /// abandon the physical close or turn unknown mutations into failed writes.
     pub fn close(
         &self,
     ) -> impl Future<Output = Result<RaftCloseReport, Arc<RaftCloseError>>> + Send + 'static {
-        self.handle.close.request();
-        let close = self.handle.close.clone();
+        self.cells.handle.close.request();
+        let close = self.cells.handle.close.clone();
         async move { close.wait().await }
     }
 }
@@ -707,7 +728,7 @@ impl RaftGroupHandle {
            + 'static {
         use crate::raft::completion::RuntimeError;
         let deadline = (|| {
-            if self.owner.is_closed() {
+            if RaftCellsOperator::new(&self.owner).is_closed() {
                 return Err(RuntimeError::Closed);
             }
             if timeout.is_zero() || timeout > Duration::from_secs(60) {

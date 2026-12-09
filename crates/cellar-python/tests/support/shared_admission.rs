@@ -8,6 +8,7 @@ use super::{
     shared_lifecycle::{check_retired, response},
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar_python::PythonApplication;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
@@ -23,7 +24,7 @@ pub(super) async fn exercise(application: &PythonApplication, cluster: Cluster) 
         let leader = cluster.leader().await?;
         let owner = &cluster.urls[leader];
         let peer = &cluster.urls[(leader + 1) % cluster.urls.len()];
-        let group = cluster.cells[leader].group(shared_cluster::history_at(0)?)?;
+        let group = RaftCellsOperator::new(&cluster.cells[leader]).group(shared_cluster::history_at(0)?)?;
         let before = group.status().await?;
         ensure!(before.ready && before.leader == Some(cluster.members[leader]));
         for (url, path) in [(owner, "/"), (peer, "/admission-target")] {

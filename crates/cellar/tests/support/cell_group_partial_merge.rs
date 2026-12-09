@@ -3,7 +3,7 @@
 //! A partial source set must never create child engines or serving authority.
 use super::*;
 use cellar::raft_hosting::{
-    FleetCatalog, FleetGroupArchiveVerifier, ReopenedManagedCellGroupTransition,
+    FleetCatalog, FleetGroupArchiveVerifier, RaftCellsOperator, ReopenedManagedCellGroupTransition,
 };
 
 pub(super) async fn verify_operator_fence(
@@ -90,12 +90,15 @@ pub(super) async fn verify_operator_fence(
                 matches!(&result, Err(failure) if failure.code == code
                 && failure.outcome == RaftFleetOutcome::Unknown),
                 "partial merge admitted {step:?} on {:?}: {result:?}",
-                voter.identity()
+                RaftCellsOperator::new(voter).identity()
             );
             ensure!(
-                matches!(voter.group(child.history), Err(RuntimeError::NotFound)),
+                matches!(
+                    RaftCellsOperator::new(voter).group(child.history),
+                    Err(RuntimeError::NotFound)
+                ),
                 "partial merge created a child engine on {:?}",
-                voter.identity()
+                RaftCellsOperator::new(voter).identity()
             );
             let usage = recovery.usage();
             ensure!(

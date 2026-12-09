@@ -22,7 +22,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft_hosting::{FleetCatalog, LeadershipTransfer};
+use cellar::raft_hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator};
 use cellar::raft_verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
@@ -127,7 +127,7 @@ impl Ingress {
     fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
         self.authorized(headers)?;
         match self.cells.lock().ok().and_then(|cells| cells.clone()) {
-            Some(service) if !service.is_closed() => Ok(service),
+            Some(service) if !RaftCellsOperator::new(&service).is_closed() => Ok(service),
             Some(_) => Err(failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Raft service is closed",
@@ -172,7 +172,10 @@ async fn membership(
     };
     let observed = async {
         let history = namespace.group()?;
-        let proof = service.group(history)?.quorum_membership(TIMEOUT).await?;
+        let proof = RaftCellsOperator::new(&service)
+            .group(history)?
+            .quorum_membership(TIMEOUT)
+            .await?;
         let configuration = proof.configuration();
         Ok::<_, anyhow::Error>(json!({
             "namespace": namespace.name(),
@@ -488,8 +491,8 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
             "slot": ingress.slot,
             "standby": ingress.standby,
             "deployment": ingress.deployment,
-            "node": hex::encode(service.identity().node.bytes()),
-            "process": hex::encode(service.identity().process.bytes()),
+            "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+            "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             "groups": groups,
         })),
     )
@@ -497,7 +500,10 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
 
 async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Result<Value> {
     let history = namespace.group()?;
-    let observed = service.group(history)?.observe(TIMEOUT).await?;
+    let observed = RaftCellsOperator::new(service)
+        .group(history)?
+        .observe(TIMEOUT)
+        .await?;
     Ok(json!({
         "namespace": namespace.name(),
         "class": namespace.class(),
@@ -572,7 +578,7 @@ async fn transfer(
             .ok_or_else(|| anyhow::anyhow!("unknown deployment namespace"))?;
         anyhow::ensure!(request.term != 0, "term must be nonzero");
         Ok((
-            service.group(selected.group()?)?,
+            RaftCellsOperator::new(&service).group(selected.group()?)?,
             MemberId::new(request.member)?,
         ))
     })();
@@ -775,11 +781,11 @@ async fn capacity_observation(
         if matches!(operation.as_str(), "cut" | "source-cut") {
             let mut sample = json!({
                 "checkpoint": cut.observation()?,
-                "node": hex::encode(service.identity().node.bytes()),
-                "process": hex::encode(service.identity().process.bytes()),
+                "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+                "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             });
             if operation == "source-cut" {
-                let performance = service.performance();
+                let performance = RaftCellsOperator::new(&service).performance();
                 anyhow::ensure!(
                     performance.available && !performance.saturated,
                     "capacity fixture performance sample unavailable"

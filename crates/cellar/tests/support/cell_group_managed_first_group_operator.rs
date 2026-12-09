@@ -3,7 +3,7 @@
 //! Managed operator startup refuses readiness after losing quorum.
 
 use super::*;
-use cellar::raft_hosting::CellGroupStartupError;
+use cellar::raft_hosting::{CellGroupStartupError, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
@@ -19,7 +19,7 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
     .await?;
     let work = async {
         for (index, host) in cluster.hosts.iter().enumerate() {
-            let sample = host.performance();
+            let sample = RaftCellsOperator::new(host).performance();
             ensure!(sample.available && !sample.saturated);
             for name in [
                 "first_group_archive",
@@ -48,7 +48,7 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
         close_group_nodes(peers, &cluster.hosts[1..]).await?;
         let survivor = &cluster.hosts[0];
         tokio::time::timeout(TIMEOUT, async {
-            let group = survivor.group(cluster.history)?;
+            let group = RaftCellsOperator::new(survivor).group(cluster.history)?;
             loop {
                 let status = group.status().await?;
                 if !status.ready && status.leader.is_none() {
@@ -59,9 +59,9 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
         })
         .await
         .context("observe first group quorum loss")??;
-        let before = survivor.performance();
+        let before = RaftCellsOperator::new(survivor).performance();
         ensure!(before.available && !before.saturated);
-        let readiness = survivor
+        let readiness = RaftCellsOperator::new(survivor)
             .start_managed_namespace_first_group(
                 cluster.history.cluster,
                 cluster.history.namespace,
@@ -77,8 +77,15 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
             ),
             "retained attachment must refuse readiness without quorum: {readiness:?}"
         );
-        ensure!(survivor.resource_usage().host.controller.groups == 1);
-        let sample = survivor.performance();
+        ensure!(
+            RaftCellsOperator::new(survivor)
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 1
+        );
+        let sample = RaftCellsOperator::new(survivor).performance();
         ensure!(sample.available && !sample.saturated);
         for name in [
             "first_group_archive",

@@ -9,8 +9,8 @@ use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::raft_hosting::{
     CatalogOptions, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
-    RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftPeerNode,
-    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
 use cellar::raft_verification::ExecutionError;
@@ -127,7 +127,7 @@ async fn leader(services: &[Option<RaftCells>], receiver: bool) -> Result<usize>
         loop {
             for (index, service) in services.iter().enumerate() {
                 let Some(service) = service else { continue };
-                if service
+                if RaftCellsOperator::new(service)
                     .group(effects::group(receiver)?)?
                     .status()
                     .await
@@ -201,7 +201,7 @@ async fn drain(services: &mut [Option<RaftCells>], nodes: &mut [Option<Node>]) -
         failed |= node.shutdown(ShutdownMode::Preserve).await.is_err();
     }
     for service in services.iter_mut().filter_map(Option::take) {
-        failed |= !matches!(service.close().await,Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
+        failed |= !matches!(RaftCellsOperator::new(&service).close().await,Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
     }
     ensure!(
         !failed,
@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
         write(&cell(&services,primary,false)?,contracts.0.clone(),vec![],1).await?;
         let input=7i64.to_be_bytes().to_vec();
         let first=write(&cell(&services,primary,false)?,contracts.1.clone(),input.clone(),2).await?;
-        let report=services[primary].take().context("primary service")?.close().await?;
+        let report=RaftCellsOperator::new(&services[primary].take().context("primary service")?).close().await?;
         nodes[primary].take().context("primary node")?.shutdown(ShutdownMode::Preserve).await?;
         let replacement=leader(&services,false).await?;ensure!(replacement!=primary);
         let retried=write(&cell(&services,replacement,false)?,contracts.1.clone(),input,2).await?;

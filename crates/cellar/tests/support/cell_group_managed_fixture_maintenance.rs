@@ -5,7 +5,8 @@
 use super::{movement::*, *};
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, FleetRequestIdentity,
-    LeadershipTransfer, LogOpenMode, NodeRaft, RaftGroupAssignment, RaftGroupPlacement,
+    LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
+    RaftGroupPlacement,
 };
 use cellar::raft_verification::{
     FleetRestartGateRequest, FleetRestartHistoryProgress, FleetRestartOfflineRequest,
@@ -71,12 +72,12 @@ async fn exercise(mut cluster: ManagedCluster, joined: bool, lose_observation: b
         // Preserve actual local status before cleanup joins the hosts. These
         // bounded read-only samples never replace or clear the original error.
         for (index, host) in cluster.hosts.iter().enumerate() {
-            let usage = host.resource_usage();
+            let usage = RaftCellsOperator::new(host).resource_usage();
             eprintln!(
                 "maintenance failure: host {index} control={:?} runtime={:?} host={:?}",
                 usage.control, usage.runtime, usage.host
             );
-            if let Ok(group) = host.group(cluster.history) {
+            if let Ok(group) = RaftCellsOperator::new(host).group(cluster.history) {
                 let sample = tokio::time::timeout(TIMEOUT, group.status()).await;
                 eprintln!("maintenance failure: host {index} status={sample:?}");
                 match group.archive_status() {
@@ -127,7 +128,7 @@ async fn current_survivor(
 async fn target_leader(cluster: &ManagedCluster, target: usize) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = cluster.hosts[target]
+            let status = RaftCellsOperator::new(&cluster.hosts[target])
                 .group(cluster.history)?
                 .status()
                 .await?;
@@ -147,7 +148,7 @@ pub async fn handoff_to(cluster: &ManagedCluster, obsolete: usize, target: usize
     let end = tokio::time::Instant::now() + TIMEOUT;
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let target_status = cluster.hosts[target]
+            let target_status = RaftCellsOperator::new(&cluster.hosts[target])
                 .group(cluster.history)?
                 .status()
                 .await?;
@@ -163,7 +164,7 @@ pub async fn handoff_to(cluster: &ManagedCluster, obsolete: usize, target: usize
                 let remaining = end
                     .checked_duration_since(tokio::time::Instant::now())
                     .context("maintenance handoff deadline")?;
-                let group = host.group(cluster.history)?;
+                let group = RaftCellsOperator::new(host).group(cluster.history)?;
                 let progress = match group.replication_status(remaining).await {
                     Ok(progress) => progress,
                     Err(
@@ -238,7 +239,9 @@ async fn cycle(
         "maintenance: target member {} leader established",
         member.get()
     );
-    let target = cluster.hosts[target_index].observe_node(TIMEOUT).await?;
+    let target = RaftCellsOperator::new(&cluster.hosts[target_index])
+        .observe_node(TIMEOUT)
+        .await?;
     let boot = target.fleet_boot.context("maintenance target boot")?;
     let node = NodeId::new(boot.node)?;
     let process = ProcessGeneration::new(boot.process)?;
@@ -302,7 +305,7 @@ async fn cycle(
         .enumerate()
         .filter(|(i, _)| *i != obsolete)
     {
-        let sample = observer
+        let sample = RaftCellsOperator::new(&observer)
             .observe_peer_fleet_membership(
                 fixture.spec.node,
                 authority.clone(),
@@ -501,7 +504,13 @@ async fn cycle(
         !closed.startup_incomplete
             && closed.result?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
     );
-    ensure!(old_host.close().await?.groups_total == 1);
+    ensure!(
+        RaftCellsOperator::new(&old_host)
+            .close()
+            .await?
+            .groups_total
+            == 1
+    );
     let closure = catalog.restart_stop_closure(&stop, TIMEOUT).await?;
     ensure!(
         closure.node() == boot.node
@@ -570,12 +579,14 @@ async fn cycle(
         .await
         .context("discover returned paused node and current peers")?;
     eprintln!("maintenance: returned paused node discovered");
-    let view = cluster.hosts[target_index].observe_node(TIMEOUT).await?;
+    let view = RaftCellsOperator::new(&cluster.hosts[target_index])
+        .observe_node(TIMEOUT)
+        .await?;
     ensure!(
         view.node.profile.draining
             && view.node.storage_instance.bytes() == boot.engine
             && view.node.groups == 1
-            && cluster.hosts[target_index]
+            && RaftCellsOperator::new(&cluster.hosts[target_index])
                 .resource_usage()
                 .retained_manifest_cells
                 == Some(2)
@@ -609,7 +620,7 @@ async fn cycle(
         .await
         .context("returned paused business admission")?;
     ensure!(matches!(
-        observer
+        RaftCellsOperator::new(&observer)
             .request_peer_fleet_stop(stop_admission.stop_request()?, cut.revision(), TIMEOUT)
             .await,
         Err(FleetCatalogError::Conflict)
@@ -677,7 +688,7 @@ async fn cycle(
     let mut wrong_child = serde_json::to_value(consent.resume_request()?)?;
     wrong_child["selector"]["request"] = serde_json::json!(vec![235; 16]);
     ensure!(matches!(
-        observer
+        RaftCellsOperator::new(&observer)
             .request_peer_fleet_stop(
                 serde_json::from_value(wrong_child)?,
                 before_resume.revision(),
@@ -688,7 +699,7 @@ async fn cycle(
     ));
     ensure!(catalog.read(TIMEOUT).await?.revision() == before_resume.revision());
     ensure!(
-        cluster.hosts[target_index]
+        RaftCellsOperator::new(&cluster.hosts[target_index])
             .observe_node(TIMEOUT)
             .await?
             .node
@@ -720,7 +731,7 @@ async fn cycle(
     // required before capacity or successful return is claimed.
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            if !cluster.hosts[target_index]
+            if !RaftCellsOperator::new(&cluster.hosts[target_index])
                 .observe_node(TIMEOUT)
                 .await?
                 .node
@@ -744,7 +755,7 @@ async fn cycle(
                 .is_err()
     );
     ensure!(
-        !cluster.hosts[target_index]
+        !RaftCellsOperator::new(&cluster.hosts[target_index])
             .observe_node(TIMEOUT)
             .await?
             .node

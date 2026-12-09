@@ -2,7 +2,7 @@
 
 //! Enrolled callers and targets need process-view discovery at current trust.
 use super::*;
-use cellar::raft_hosting::NodeRaft;
+use cellar::raft_hosting::{NodeRaft, RaftCellsOperator};
 
 async fn start(
     fixture: &Fixture,
@@ -33,7 +33,7 @@ async fn start(
 }
 
 fn endpoint_owners(host: &RaftCells) -> Result<u64> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     Ok(sample
         .counters
@@ -82,7 +82,7 @@ async fn inspection_discovers_current_peer_view_with_one_original_request() -> R
 
         // Catch up Fleet trust independently. An unchanged revision floor is
         // insufficient to repair the receiver's missing caller process view.
-        let local = hosts[1]
+        let local = RaftCellsOperator::new(&hosts[1])
             .inspect_peer_node(receiver.spec.node, cut.revision(), TIMEOUT)
             .await?;
         ensure!(local
@@ -92,7 +92,7 @@ async fn inspection_discovers_current_peer_view_with_one_original_request() -> R
         ensure!(receiver.store.active_view_reads.load(Ordering::Acquire) > 0);
         let before = endpoint_owners(&hosts[1])?;
         let request =
-            hosts[2].inspect_peer_physical_inventory(receiver.spec.node, cut.revision(), TIMEOUT);
+            RaftCellsOperator::new(&hosts[2]).inspect_peer_physical_inventory(receiver.spec.node, cut.revision(), TIMEOUT);
         tokio::pin!(request);
         let discovery = async {
             while endpoint_owners(&hosts[1])? == before {
@@ -126,7 +126,7 @@ async fn inspection_discovers_current_peer_view_with_one_original_request() -> R
             .histories()
             .is_empty());
         ensure!(endpoint_owners(&hosts[1])? == before + 1);
-        let cached = hosts[2]
+        let cached = RaftCellsOperator::new(&hosts[2])
             .inspect_peer_physical_inventory(receiver.spec.node, cut.revision(), TIMEOUT)
             .await?;
         ensure!(cached.view.node.identity.node == receiver.spec.node && cached.inventory.is_some());
@@ -206,7 +206,7 @@ async fn outbound_inspection_discovers_current_target_with_one_original_request(
 
         // Catch up Fleet trust independently. An unchanged revision floor is
         // insufficient to repair the sender's missing target process view.
-        let local = hosts[1]
+        let local = RaftCellsOperator::new(&hosts[1])
             .inspect_peer_node(sender.spec.node, cut.revision(), TIMEOUT)
             .await?;
         ensure!(local
@@ -216,7 +216,7 @@ async fn outbound_inspection_discovers_current_target_with_one_original_request(
         ensure!(sender.store.active_view_reads.load(Ordering::Acquire) > 0);
         let before = endpoint_owners(&hosts[1])?;
         let request =
-            hosts[1].inspect_peer_physical_inventory(target.spec.node, cut.revision(), TIMEOUT);
+            RaftCellsOperator::new(&hosts[1]).inspect_peer_physical_inventory(target.spec.node, cut.revision(), TIMEOUT);
         tokio::pin!(request);
         let discovery = async {
             while endpoint_owners(&hosts[1])? == before {
@@ -250,7 +250,7 @@ async fn outbound_inspection_discovers_current_target_with_one_original_request(
             .histories()
             .is_empty());
         ensure!(endpoint_owners(&hosts[1])? == before + 1);
-        let cached = hosts[1]
+        let cached = RaftCellsOperator::new(&hosts[1])
             .inspect_peer_physical_inventory(target.spec.node, cut.revision(), TIMEOUT)
             .await?;
         ensure!(cached.view.node.identity.node == target.spec.node && cached.inventory.is_some());

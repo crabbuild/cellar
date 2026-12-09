@@ -3,7 +3,7 @@
 //! Ordinary same-cell RPCs share an activation between proven transaction roots.
 
 use super::*;
-use cellar::raft_hosting::{LogOpenMode, NodeRaft};
+use cellar::raft_hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use cellar::sdk::ShutdownMode;
 
 struct Interleaved {
@@ -227,7 +227,7 @@ pub async fn run(
                         calls.load(Ordering::Acquire) == 2
                             && constructors.load(Ordering::Acquire) == 1
                     );
-                    let usage = cluster.hosts[leader]
+                    let usage = RaftCellsOperator::new(&cluster.hosts[leader])
                         .resource_usage()
                         .sql
                         .context("shared activation")?;
@@ -309,7 +309,7 @@ pub async fn run(
                     cellar::asyncrt::timeout(TIMEOUT, gates[2].entered.notified()).await?;
                     ensure!(value(&cell, 197).await? == baseline + 1);
                     let target = (leader + 1) % 3;
-                    let handle = cluster.hosts[leader].group(group)?;
+                    let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     handle
                         .transfer_leadership(
@@ -324,7 +324,10 @@ pub async fn run(
                         .context("interleaving transfer leadership")?;
                     cellar::asyncrt::timeout(TIMEOUT, async {
                         loop {
-                            let status = cluster.hosts[target].group(group)?.status().await?;
+                            let status = RaftCellsOperator::new(&cluster.hosts[target])
+                                .group(group)?
+                                .status()
+                                .await?;
                             if status.ready && status.leader == Some(target as u64 + 1) {
                                 break Ok::<_, anyhow::Error>(());
                             }
@@ -363,7 +366,7 @@ pub async fn run(
                 async {
                     cellar::asyncrt::timeout(TIMEOUT, gates[3].entered.notified()).await?;
                     ensure!(value(&recovered, 206).await? == baseline + 4);
-                    let usage = cluster.hosts[target]
+                    let usage = RaftCellsOperator::new(&cluster.hosts[target])
                         .resource_usage()
                         .sql
                         .context("parked writer")?;
@@ -371,7 +374,7 @@ pub async fn run(
                     let old_hosts = std::mem::take(&mut cluster.hosts);
                     let identities = old_hosts
                         .iter()
-                        .map(RaftCells::identity)
+                        .map(|cells| RaftCellsOperator::new(cells).identity())
                         .collect::<Vec<_>>();
                     managed_fixture::close_group_nodes(
                         std::mem::take(&mut cluster.nodes),
@@ -402,8 +405,9 @@ pub async fn run(
                             }
                         };
                         ensure!(
-                            host.identity().node == identities[index].node
-                                && host.identity().process != identities[index].process
+                            RaftCellsOperator::new(&host).identity().node == identities[index].node
+                                && RaftCellsOperator::new(&host).identity().process
+                                    != identities[index].process
                         );
                         cluster.nodes.push(node);
                         cluster.hosts.push(host);

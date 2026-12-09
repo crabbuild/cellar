@@ -2,7 +2,7 @@
 
 //! A selected read repairs a new boot before entering the query producer.
 use super::*;
-use cellar::raft_hosting::{Catalog, CatalogOptions};
+use cellar::raft_hosting::{Catalog, CatalogOptions, RaftCellsOperator};
 
 struct HeldView {
     store: Arc<fault::Store>,
@@ -22,7 +22,7 @@ fn barriers(cluster: &nodes::Cluster) -> Result<u64> {
     cluster.managed.hosts[..INGRESS]
         .iter()
         .map(|host| {
-            let sample = host.performance();
+            let sample = RaftCellsOperator::new(host).performance();
             ensure!(sample.available && !sample.saturated);
             sample
                 .counters
@@ -147,7 +147,7 @@ async fn exercise(
                         .lookup(&before_view, &logical.cell),
                 )
                 .await??;
-            let configuration = cluster.managed.hosts[0]
+            let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
                 .group(history)?
                 .quorum_membership(TIMEOUT)
                 .await?;
@@ -185,7 +185,9 @@ async fn exercise(
             let cut = cluster.managed.fixtures[0].catalog.read(TIMEOUT).await?;
             tokio::time::timeout(TIMEOUT, async {
                 loop {
-                    let observed = cluster.managed.hosts[INGRESS].observe_node(TIMEOUT).await?;
+                    let observed = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
+                        .observe_node(TIMEOUT)
+                        .await?;
                     if observed
                         .fleet_trust_revision
                         .is_some_and(|r| r >= cut.revision())
@@ -197,7 +199,7 @@ async fn exercise(
             })
             .await
             .context("read ingress installs current boot trust")??;
-            let old_inspection = cluster.managed.hosts[INGRESS]
+            let old_inspection = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                 .inspect_peer_node(old.node, cut.revision(), TIMEOUT)
                 .await;
             ensure!(
@@ -338,7 +340,7 @@ async fn exercise(
             tokio::time::timeout(TIMEOUT, async {
                 loop {
                     if cluster.managed.hosts.iter().all(|host| {
-                        let usage = host.resource_usage();
+                        let usage = RaftCellsOperator::new(host).resource_usage();
                         usage.host.controller.ordinary.items == 0
                             && usage.runtime.read_pins.items == 0
                     }) {
@@ -358,7 +360,7 @@ async fn exercise(
                 .run(cluster.managed.directory.lookup(&after_view, &logical.cell))
                 .await??;
             ensure!(after_view.digest() == before_view.digest() && before_route == after_route);
-            let configuration = cluster.managed.hosts[0]
+            let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
                 .group(history)?
                 .quorum_membership(TIMEOUT)
                 .await?;
@@ -368,7 +370,7 @@ async fn exercise(
             );
             drop(configuration);
             ensure!(
-                cluster.managed.hosts[INGRESS]
+                RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                     .observe_node(TIMEOUT)
                     .await?
                     .node

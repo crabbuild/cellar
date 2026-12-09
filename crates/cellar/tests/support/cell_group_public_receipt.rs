@@ -4,6 +4,7 @@
 
 use super::rpc_progress::physical;
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
@@ -124,7 +125,7 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
             let group = cluster.history;
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
             if leader != 0 {
-                cluster.hosts[leader]
+                RaftCellsOperator::new(&cluster.hosts[leader])
                     .group(group)?
                     .transfer_leader(MemberId::new(1)?)
                     .await?;

@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
-    CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftGroupAssignment,
-    RaftGroupPlacement, RepairStep,
+    CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftCellsOperator,
+    RaftGroupAssignment, RaftGroupPlacement, RepairStep,
 };
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{
@@ -438,7 +438,7 @@ async fn fleet_permit_no_manual_bypass() -> Result<()> {
         )?;
         let mut wrong = f.activation(f.primary, false)?;
         wrong.member = MemberId::new(5)?;
-        ensure!(f.cluster.hosts[SPARE]
+        ensure!(RaftCellsOperator::new(&f.cluster.hosts[SPARE])
             .activate_managed_learner_group(reserved.group.clone(), reserved.permit.clone(), wrong)
             .await
             .is_err());

@@ -2,7 +2,7 @@
 
 //! A real voter replacement repairs membership without discarding cell placement.
 use super::*;
-use cellar::raft_hosting::{FleetMovementPhase, LeadershipTransfer};
+use cellar::raft_hosting::{FleetMovementPhase, LeadershipTransfer, RaftCellsOperator};
 use cellar::raft_verification::TransportError;
 
 fn evidence(rooted: bool, caller: Caller, event: &str, mut value: serde_json::Value) {
@@ -28,7 +28,7 @@ impl Drop for Metadata<'_> {
 }
 
 fn observations(host: &RaftCells) -> Result<[u64; 4]> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     let mut values = [0; 4];
     for (index, name) in [
@@ -128,7 +128,7 @@ pub(super) async fn replace(
     let node = cluster.fixtures[obsolete].spec.node;
     let removed = tokio::time::timeout_at(deadline, async {
         inspect_current(observer, node, cut.revision()).await?;
-        observer
+        RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(
                 node,
                 cut.revision(),
@@ -159,11 +159,14 @@ pub(super) async fn handoff(
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     tokio::time::timeout_at(deadline, async {
         loop {
-            let old = cluster.hosts[source]
+            let old = RaftCellsOperator::new(&cluster.hosts[source])
                 .group(cluster.history)?
                 .status()
                 .await?;
-            let new = cluster.hosts[4].group(cluster.history)?.status().await?;
+            let new = RaftCellsOperator::new(&cluster.hosts[4])
+                .group(cluster.history)?
+                .status()
+                .await?;
             if new.ready
                 && new.leader == Some(5)
                 && old.leader == new.leader
@@ -180,7 +183,7 @@ pub(super) async fn handoff(
                         .checked_duration_since(tokio::time::Instant::now())
                         .context("original replacement handoff window")
                 };
-                let group = cluster.hosts[index].group(cluster.history)?;
+                let group = RaftCellsOperator::new(&cluster.hosts[index]).group(cluster.history)?;
                 let progress = match group.replication_status(remaining()?).await {
                     Ok(progress) => progress,
                     Err(
@@ -259,7 +262,7 @@ pub(super) async fn exercise(
     ensure!(original.result == 1_i64.to_be_bytes() && original.durability == Durability::S3);
     ensure!(callbacks.load(Ordering::Acquire) == 1);
     ensure!(
-        cluster.hosts[INGRESS]
+        RaftCellsOperator::new(&cluster.hosts[INGRESS])
             .resource_usage()
             .host
             .controller
@@ -282,7 +285,7 @@ pub(super) async fn exercise(
         .run(directory.lookup(&before_view, &logical.cell))
         .await??;
     ensure!(before_route.history == cluster.history);
-    let before_membership = cluster.hosts[source]
+    let before_membership = RaftCellsOperator::new(&cluster.hosts[source])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -295,9 +298,9 @@ pub(super) async fn exercise(
         serde_json::json!({
             "required": "S3", "receipt": receipt(&state.original), "callbacks": 1,
             "range": format!("{before_route:?}"), "membership": format!("{revision:?}"),
-            "ingress": format!("{:?}", cluster.hosts[INGRESS].identity()),
-            "obsolete": format!("{:?}", cluster.hosts[obsolete].identity()),
-            "replacement": format!("{:?}", cluster.hosts[4].identity()),
+            "ingress": format!("{:?}", RaftCellsOperator::new(&cluster.hosts[INGRESS]).identity()),
+            "obsolete": format!("{:?}", RaftCellsOperator::new(&cluster.hosts[obsolete]).identity()),
+            "replacement": format!("{:?}", RaftCellsOperator::new(&cluster.hosts[4]).identity()),
             "routing": observations(&cluster.hosts[INGRESS])?,
         }),
     );
@@ -326,7 +329,7 @@ pub(super) async fn exercise(
     .await
     .context("background membership observation drained before replacement")?;
     Box::pin(replace(cluster, source, obsolete)).await?;
-    let membership = cluster.hosts[source]
+    let membership = RaftCellsOperator::new(&cluster.hosts[source])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -541,7 +544,7 @@ pub(super) async fn exercise(
         .await?
         .refused(503, "Unavailable")?;
     }
-    let old_proof = match cluster.hosts[obsolete].group(cluster.history) {
+    let old_proof = match RaftCellsOperator::new(&cluster.hosts[obsolete]).group(cluster.history) {
         Ok(group) => group.quorum_membership(TIMEOUT).await,
         Err(error) => Err(error),
     };
@@ -613,7 +616,7 @@ pub(super) async fn exercise(
             read.result == state.value.to_be_bytes()
                 && read.witness == state.latest.witness
                 && read.served_by == MemberId::new(voter as u64 + 1)?
-                && read.served_by_node == host.identity()
+                && read.served_by_node == RaftCellsOperator::new(host).identity()
         );
     }
     for axum in [false, true] {
@@ -632,7 +635,7 @@ pub(super) async fn exercise(
     }
     ensure!(callbacks.load(Ordering::Acquire) == usize::try_from(state.value)?);
     ensure!(
-        cluster.hosts[INGRESS]
+        RaftCellsOperator::new(&cluster.hosts[INGRESS])
             .resource_usage()
             .host
             .controller
@@ -640,7 +643,11 @@ pub(super) async fn exercise(
             == 0
     );
     for host in &cluster.hosts {
-        let profile = host.observe_node(TIMEOUT).await?.node.profile;
+        let profile = RaftCellsOperator::new(host)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .profile;
         ensure!(
             profile.group_capacity == 2
                 && profile.byte_capacity == 512 * 1024 * 1024
@@ -659,8 +666,8 @@ pub(super) async fn exercise(
             "original_replay": receipt(&replay), "replay_covers_original": true,
             "authorized_old_ingress": receipt(&state.latest),
             "callbacks": callbacks.load(Ordering::Acquire), "value": state.value,
-            "ingress_control": cluster.hosts[INGRESS].resource_usage().control,
-            "ingress_ordinary": cluster.hosts[INGRESS].resource_usage().host.controller.ordinary,
+            "ingress_control": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().control,
+            "ingress_ordinary": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().host.controller.ordinary,
         }),
     );
     eprintln!("public membership routing caller={caller:?}, extents={rooted}: RF3 replaced member={old_member:?} with member=5; unchanged directory/range/epoch; demand membership repair without command range lookup; SDK/native/Axum exact S3 replay and current voter SQL; removed replica callbacks refused while independent ingress grant retained");

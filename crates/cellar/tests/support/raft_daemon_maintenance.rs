@@ -7,7 +7,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, LeadershipTransfer,
-    RaftGroupHandle,
+    RaftCellsOperator, RaftGroupHandle,
 };
 
 pub(super) const OPERATION: [u8; 16] = [130; 16];
@@ -110,14 +110,19 @@ pub(super) async fn handoff_to(
 }
 
 pub(super) async fn wait_for_resume(service: &RaftCells, root: &Path, index: u8) -> Result<()> {
-    let observed = service.observe_node(TIMEOUT).await?;
+    let observed = RaftCellsOperator::new(service)
+        .observe_node(TIMEOUT)
+        .await?;
     let boot = observed.fleet_boot.context("returned maintenance boot")?;
     ensure!(
         boot.node == node(index)?.bytes()
             && boot.process == NEXT_PROCESS
             && observed.node.groups == 1
             && observed.node.profile.draining
-            && service.resource_usage().retained_manifest_cells == Some(2),
+            && RaftCellsOperator::new(service)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2),
         "retained startup did not keep the exact voting history paused"
     );
     let mut profile = observed.node.profile;
@@ -133,7 +138,13 @@ pub(super) async fn wait_for_resume(service: &RaftCells, root: &Path, index: u8)
 
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if !service.observe_node(TIMEOUT).await?.node.profile.draining {
+            if !RaftCellsOperator::new(service)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .profile
+                .draining
+            {
                 return Ok::<_, anyhow::Error>(());
             }
             cellar::asyncrt::sleep(Duration::from_millis(50)).await;

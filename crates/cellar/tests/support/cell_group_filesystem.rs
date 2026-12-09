@@ -6,6 +6,7 @@ use super::*;
 use cellar::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
 
 struct Files {
@@ -247,7 +248,7 @@ fn application(writes: Arc<AtomicUsize>) -> Result<Arc<Registry>> {
 
 async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u64) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
-    let membership = cluster.hosts[leader]
+    let membership = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -286,7 +287,11 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
         let index = usize::try_from(member.checked_sub(1).context("zero voter")?)?;
         let host = cluster.hosts.get(index).context("unknown park voter")?;
         ensure!(
-            !host.group(cluster.history)?.status().await?.ready,
+            !RaftCellsOperator::new(host)
+                .group(cluster.history)?
+                .status()
+                .await?
+                .ready,
             "filesystem group did not park"
         );
     }
@@ -363,7 +368,7 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
         }
     }
     ensure!(completed, "filesystem S3 voter movement did not settle");
-    let membership = cluster.hosts[source]
+    let membership = RaftCellsOperator::new(&cluster.hosts[source])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -506,7 +511,7 @@ async fn cold_gc(
         .run(async {
             let group = cluster.history;
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
-            let group = cluster.hosts[leader].group(group)?;
+            let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
             let before = group.observe_partition(TIMEOUT).await?;
             ensure!(before.cells == 0);
             let history = CellHistory {
@@ -916,7 +921,7 @@ async fn qualify_mode(real_rustfs: bool, lifecycle: bool) -> Result<()> {
             }
         }
         for host in &cluster.hosts {
-            if let Err(error) = host.close().await {
+            if let Err(error) = RaftCellsOperator::new(host).close().await {
                 cleanup.push(error.to_string());
             }
         }

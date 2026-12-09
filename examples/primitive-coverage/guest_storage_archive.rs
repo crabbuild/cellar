@@ -3,7 +3,7 @@
 //! Private, fresh recovery of the guest retry fixture's archived SQLite state.
 use crate::configuration::{limits, Config, Mode, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft_hosting::Catalog;
+use cellar::raft_hosting::{Catalog, RaftCellsOperator};
 use cellar::raft_verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
     CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchivePool, CellGroupArchiveRegistry,
@@ -179,9 +179,12 @@ async fn restore_cell<T: Send + 'static>(
         + 'static,
 ) -> Result<T> {
     let history = target.namespace.group()?;
-    let selected = service.group(history)?.quorum_membership(TIMEOUT).await?;
+    let selected = RaftCellsOperator::new(service)
+        .group(history)?
+        .quorum_membership(TIMEOUT)
+        .await?;
     let configured = config.peer(config.slot)?;
-    let local = service.identity();
+    let local = RaftCellsOperator::new(service).identity();
     let replica = selected.replica();
     let managed = config.mode == Mode::Managed;
     ensure!(

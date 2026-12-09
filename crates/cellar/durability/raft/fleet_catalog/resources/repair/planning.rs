@@ -6,6 +6,7 @@ use crate::application::consensus::RaftCells;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::host::RaftPeerFleetMembershipObservation;
 use crate::raft::member_state::{JoiningMember, RepairPlan};
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProposalId;
 use cellar_logic::raft_fleet::{
     select_isolated_repair, IsolatedRepairView, LedgerPolicy, LedgerSnapshot, PhysicalSample,
@@ -146,7 +147,7 @@ impl Planning<'_, '_> {
                     Ok((host, capacity))
                 })
                 .await?;
-            let physical = match observer
+            let physical = match RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(
                     node,
                     cut.revision(),

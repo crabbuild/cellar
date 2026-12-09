@@ -4,6 +4,7 @@
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft_hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 /// Explicit conservative bounds for a homogeneous deployment. No disk/RSS
@@ -119,8 +120,7 @@ impl FleetDockerResources {
             .authorize_capacity(cut, node, deadline.remaining()?)
             .await?;
         let capacity = capacity.attestation();
-        let observed = self
-            .observer
+        let observed = RaftCellsOperator::new(&self.observer)
             .inspect_peer_node(node, cut.revision(), deadline.remaining()?)
             .await
             .map_err(FleetCatalogError::Observation)?;

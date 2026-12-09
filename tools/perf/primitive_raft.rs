@@ -6,7 +6,7 @@ use super::*;
 use cellar::embedding::SignedPeerTransport;
 use cellar::raft_hosting::{
     CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
-    NodeRaft, RaftExtentOptions, RaftNamespaceConfig,
+    NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,
 };
 use cellar::raft_verification::RootPrivateOptions;
 
@@ -359,7 +359,7 @@ async fn convergence(
     let position = |position: LogPosition| serde_json::json!({"index": position.index.get(), "term": position.term.get()});
     let mut groups = Vec::with_capacity(layout.groups.len());
     for group in &layout.groups {
-        let observed = service
+        let observed = RaftCellsOperator::new(service)
             .group(group.history)?
             .observe(Duration::from_secs(5))
             .await?;
@@ -518,7 +518,7 @@ async fn serve(
                 }
                 let result:Result<()> = async {
                     let selected=layout.groups.get(ordinal).context("group outside population")?;
-                    let group=service.group(selected.history)?;
+                    let group=RaftCellsOperator::new(&service).group(selected.history)?;
                     let observed=group.observe(Duration::from_secs(5)).await?;
                     let target=MemberId::new((ordinal % 3 + 1) as u64)?;
                     ensure!(observed.status.ready && observed.status.leader==Some(u64::from(i)),"only ready local leader can balance");
@@ -538,10 +538,10 @@ async fn serve(
                 let result:Result<_> = async {
                     let mut groups=Vec::new();
                     for group in &layout.groups {
-                        let status=service.group(group.history)?.observe(Duration::from_secs(5)).await?;
+                        let status=RaftCellsOperator::new(&service).group(group.history)?.observe(Duration::from_secs(5)).await?;
                         groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,"term":status.status.term.get()}));
                     }
-                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":service.performance()}))
+                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":RaftCellsOperator::new(&service).performance()}))
                 }.await;
                 match result {Ok(value)=>(axum::http::StatusCode::OK,axum::Json(value)),Err(error)=>(axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:#}")})))}
             }
@@ -574,7 +574,7 @@ async fn serve(
         .await;
     admin.abort();
     let _ = admin.await;
-    let report = service
+    let report = RaftCellsOperator::new(&service)
         .close()
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;

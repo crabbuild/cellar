@@ -3,7 +3,7 @@
 //! Targeted partition telemetry for an adjacent range with no local replica.
 use super::*;
 use crate::raft::inspection::InspectionError;
-use crate::raft_hosting::CellGroupPartitionObservation;
+use crate::raft_hosting::{CellGroupPartitionObservation, RaftCellsOperator};
 use cellar_logic::cell_group::GroupHistory;
 
 pub(super) async fn remote(
@@ -32,7 +32,7 @@ pub(super) async fn remote(
     // A cache only selects the first target. The current root and receiving
     // leader independently revalidate the history and actual membership.
     if let Some(node) = cached.filter(|node| voters.contains_key(node)) {
-        match observer
+        match RaftCellsOperator::new(observer)
             .observe_peer_fleet_partition(
                 node,
                 authorization.clone(),
@@ -53,7 +53,7 @@ pub(super) async fn remote(
     // At most three settled voters are queried. The follower's authenticated
     // ReadIndex result locates the actual leader, including joined members.
     for &node in voters.keys() {
-        let sample = match observer
+        let sample = match RaftCellsOperator::new(observer)
             .observe_peer_fleet_membership(
                 node,
                 authorization.clone(),
@@ -75,7 +75,7 @@ pub(super) async fn remote(
             .find(|voter| voter.member == leader)
             .ok_or(FleetCatalogError::Unconfirmed)?
             .node;
-        let sample = observer
+        let sample = RaftCellsOperator::new(observer)
             .observe_peer_fleet_partition(
                 node,
                 authorization,

@@ -3,6 +3,7 @@
 //! Receiving authority is the current gate plus the immutable admitted birth.
 use super::*;
 use crate::raft::fleet_stop::BootBinding;
+use crate::raft_hosting::RaftCellsOperator;
 
 impl FleetCatalog {
     pub(super) async fn restart_genesis_history(
@@ -81,7 +82,7 @@ impl FleetHostAuthorization {
                 .await?;
             // The controller owns complete-group recovery and attachment after
             // admission. A receipt is descriptive; fresh quorum is checked later.
-            let receipt = gateway
+            let receipt = RaftCellsOperator::new(gateway)
                 .activate_managed_initial_group(authorization, deadline.remaining()?)
                 .await
                 .map_err(startup_failure)?;

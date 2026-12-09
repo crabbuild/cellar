@@ -3,6 +3,7 @@
 //! Checkpoint proof observation progresses while unrelated SQL holds its owner.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use std::{future::Future, sync::Condvar};
 
 #[derive(Default)]
@@ -196,7 +197,7 @@ async fn run_with_store(
         let group = cluster.history;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         if leader != 0 {
-            let handle = cluster.hosts[leader].group(group)?;
+            let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
             let status = handle.replication_status(TIMEOUT).await?;
             handle.transfer_leadership(LeadershipTransfer { target: MemberId::new(1)?, expected_term: status.term, expected_revision: status.membership_revision }, TIMEOUT).await?;
         }
@@ -234,9 +235,9 @@ async fn run_with_store(
             async {
                 cellar::asyncrt::timeout(TIMEOUT, holder_ready.notified()).await.context("unrelated invocation admitted before checkpoint")?;
                 stage(rooted, durability, "holder-admitted");
-                let before = cluster.hosts[0].group(group)?.status().await?.applied;
+                let before = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?.applied;
                 stage(rooted, durability, "initial-drain");
-                let initial = cluster.hosts[0].performance();
+                let initial = RaftCellsOperator::new(&cluster.hosts[0]).performance();
                 ensure!(initial.available && !initial.saturated, "proof observations unavailable");
                 let preparation = initial.operations.iter().find(|op| op.name == "sql_prepare")
                     .context("apply preparation observation")?;
@@ -262,7 +263,7 @@ async fn run_with_store(
                         *log_gate.log_sync_prefix.lock().unwrap() = Some(cluster.nodes[0].info().data_dir.clone());
                         let source_host = cluster.hosts[0].clone();
                         *log_gate.sync_when.lock().unwrap() = Some(Arc::new(move || {
-                            let observation = source_host.performance();
+                            let observation = RaftCellsOperator::new(&source_host).performance();
                             observation.available && !observation.saturated && observation.operations.iter()
                                 .any(|op| op.name == "sql_prepare" && op.succeeded > prepared_before)
                         }));
@@ -275,7 +276,7 @@ async fn run_with_store(
                         stage(rooted, durability, "sql-owner-held");
                         // An ordinary mutation may serve before its root write;
                         // only that write waits behind the held engine fence.
-                        let durable = cluster.hosts[0].group(group)?.status().await?.durable
+                        let durable = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?.durable
                             .context("local durable root")?;
                         ensure!(durable.index <= before.index,
                             "checkpoint root persisted before its selected engine fence was released");
@@ -288,8 +289,8 @@ async fn run_with_store(
                         stage(rooted, durability, "source-engine-released");
                         let progress = cellar::asyncrt::timeout(Duration::from_secs(1), async {
                             loop {
-                                let applied = cluster.hosts[0].group(group)?.status().await?.applied;
-                                let observation = cluster.hosts[0].performance();
+                                let applied = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?.applied;
+                                let observation = RaftCellsOperator::new(&cluster.hosts[0]).performance();
                                 ensure!(observation.available && !observation.saturated, "proof observations unavailable");
                                 let proof = observation.operations.iter().find(|op| op.name == "cell_checkpoint_proof")
                                     .context("checkpoint proof observation")?;

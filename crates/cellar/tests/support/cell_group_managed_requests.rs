@@ -2,7 +2,7 @@
 
 //! Public HTTP requests over cold managed birth, failover and retained restart.
 use super::*;
-use cellar::raft_hosting::{CellGroupPartitionContext, NamespaceCommandOrigin};
+use cellar::raft_hosting::{CellGroupPartitionContext, NamespaceCommandOrigin, RaftCellsOperator};
 use nodes::INGRESS;
 
 #[path = "../../../../examples/raft-counter/counter.rs"]
@@ -276,12 +276,12 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
         revision: 1,
         peer: cluster.managed.peers[origin].clone(),
     };
-    ensure!(cluster.managed.hosts[first]
+    ensure!(RaftCellsOperator::new(&cluster.managed.hosts[first])
         .grant_command_origin(foreign.clone())
         .is_err());
     foreign.namespace = cluster.managed.history.namespace;
     foreign.peer.process = ProcessGeneration::new([250; 16])?;
-    ensure!(cluster.managed.hosts[first]
+    ensure!(RaftCellsOperator::new(&cluster.managed.hosts[first])
         .grant_command_origin(foreign)
         .is_err());
     let history = cluster.managed.history;
@@ -291,10 +291,10 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
         } else {
             cluster.managed.peers[origin].node
         };
-        ensure!(cluster.managed.hosts[first]
+        ensure!(RaftCellsOperator::new(&cluster.managed.hosts[first])
             .grant_managed_query_origin(history.cluster, namespace, node, 1)
             .is_err());
-        ensure!(cluster.managed.hosts[first]
+        ensure!(RaftCellsOperator::new(&cluster.managed.hosts[first])
             .grant_managed_command_origin(history.cluster, namespace, node, 1)
             .is_err());
     }
@@ -344,7 +344,8 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
         retry,
     ))
     .await?;
-    let group = cluster.managed.hosts[first].group(cluster.managed.history)?;
+    let group =
+        RaftCellsOperator::new(&cluster.managed.hosts[first]).group(cluster.managed.history)?;
     let before_writes = group.observe_partition(TIMEOUT).await?;
     let one = cluster
         .web()?
@@ -453,14 +454,14 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
         );
     }
 
-    cluster.managed.hosts[first].revoke_command_origin(
+    RaftCellsOperator::new(&cluster.managed.hosts[first]).revoke_command_origin(
         cluster.managed.history.cluster,
         cluster.managed.history.namespace,
         cluster.managed.peers[origin].node,
         2,
     )?;
     ensure!(
-        cluster.managed.hosts[first]
+        RaftCellsOperator::new(&cluster.managed.hosts[first])
             .grant_managed_command_origin(
                 history.cluster,
                 history.namespace,
@@ -491,11 +492,11 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
         revision: 1,
         peer: cluster.managed.peers[origin].clone(),
     };
-    ensure!(cluster.managed.hosts[first]
+    ensure!(RaftCellsOperator::new(&cluster.managed.hosts[first])
         .grant_command_origin(restored.clone())
         .is_err());
     restored.revision = 3;
-    cluster.managed.hosts[first].grant_command_origin(restored)?;
+    RaftCellsOperator::new(&cluster.managed.hosts[first]).grant_command_origin(restored)?;
     let updated = cluster
         .web()?
         .command(&client, (origin, true), "one", 3, 2, retry)
@@ -595,7 +596,7 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
     Box::pin(cluster.restart()).await?;
     let resumed = cluster.leader().await?;
     cluster.inventory().await?;
-    let restarted = cluster.managed.hosts[resumed]
+    let restarted = RaftCellsOperator::new(&cluster.managed.hosts[resumed])
         .group(cluster.managed.history)?
         .observe_partition(TIMEOUT)
         .await?;
@@ -637,7 +638,7 @@ async fn exercise(cluster: &mut nodes::Cluster) -> Result<()> {
     }
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = cluster.managed.hosts[0]
+            let status = RaftCellsOperator::new(&cluster.managed.hosts[0])
                 .group(cluster.managed.history)?
                 .status()
                 .await?;

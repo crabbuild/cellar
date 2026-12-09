@@ -4,7 +4,7 @@
 //! Voter process-kill and independent-host schedules belong to CG-15.
 use super::*;
 use cellar::raft_hosting::{
-    Catalog, CatalogOptions, FleetCatalog, ReopenedManagedCellGroupTransition,
+    Catalog, CatalogOptions, FleetCatalog, RaftCellsOperator, ReopenedManagedCellGroupTransition,
 };
 use std::{cell::RefCell, collections::BTreeSet};
 
@@ -213,7 +213,7 @@ async fn check_cell_writer(
     let mut writer = None;
     for (index, host) in cluster.hosts.iter().enumerate() {
         for history in [cluster.history, child] {
-            let group = match host.group(history) {
+            let group = match RaftCellsOperator::new(host).group(history) {
                 Ok(group) => group,
                 Err(RuntimeError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
@@ -249,7 +249,10 @@ async fn check_cell_writer(
                 },
             )
             .await?;
-        ensure!(query.served_by_node == writer.identity() && query.version.history == cell);
+        ensure!(
+            query.served_by_node == RaftCellsOperator::new(writer).identity()
+                && query.version.history == cell
+        );
         // A zero delta is a real replicated mutation with a new receipt, while
         // retaining the original fixture's independently checked business values.
         let sequence = match phase {

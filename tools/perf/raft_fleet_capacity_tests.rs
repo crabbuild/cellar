@@ -6,7 +6,7 @@ use crate::public_node;
 use cellar::raft_hosting::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState, NodeRaft,
-    RaftPeerNodeObservation,
+    RaftCellsOperator, RaftPeerNodeObservation,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -238,7 +238,10 @@ async fn wait_trust(
         .domain
         .run(cellar::asyncrt::timeout(TIMEOUT, async {
             loop {
-                match cells.inspect_peer_node(node, revision, TIMEOUT).await {
+                match RaftCellsOperator::new(cells)
+                    .inspect_peer_node(node, revision, TIMEOUT)
+                    .await
+                {
                     Ok(view) => return Ok(view),
                     Err(InspectionError::StalePeer | InspectionError::Refused) => {
                         cellar::asyncrt::sleep(Duration::from_millis(10)).await;

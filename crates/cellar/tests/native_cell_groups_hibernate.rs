@@ -20,7 +20,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     FleetBootBinding, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
-    RaftNodeDirectoryOptions,
+    RaftCellsOperator, RaftNodeDirectoryOptions,
 };
 use cellar::raft_verification::{
     cell_groups::{CellRoutingError, CellRoutingFailure},
@@ -222,7 +222,7 @@ async fn park_request(cluster: &ManagedCluster, id: u8) -> Result<RaftFleetParkR
 
 async fn park(cluster: &ManagedCluster, id: u8) -> Result<(usize, Term, RaftFleetParkStatus)> {
     let replica = leader(&cluster.hosts[..3], cluster.history).await?;
-    let before = cluster.hosts[replica]
+    let before = RaftCellsOperator::new(&cluster.hosts[replica])
         .group(cluster.history)?
         .status()
         .await?;
@@ -242,7 +242,10 @@ async fn park(cluster: &ManagedCluster, id: u8) -> Result<(usize, Term, RaftFlee
 
 async fn require_parked(cluster: &ManagedCluster, term: Term, generation: u64) -> Result<()> {
     for host in cluster.hosts.iter().take(3) {
-        let sample = host.group(cluster.history)?.status().await?;
+        let sample = RaftCellsOperator::new(host)
+            .group(cluster.history)?
+            .status()
+            .await?;
         ensure!(
             !sample.ready
                 && sample.term == term
@@ -259,7 +262,12 @@ async fn observe_wake(cluster: &ManagedCluster, term: Term, generation: u64) -> 
         loop {
             let mut observations = Vec::with_capacity(cluster.hosts.len());
             for host in cluster.hosts.iter().take(3) {
-                observations.push(host.group(cluster.history)?.status().await?);
+                observations.push(
+                    RaftCellsOperator::new(host)
+                        .group(cluster.history)?
+                        .status()
+                        .await?,
+                );
             }
             if let Some(index) = observations.iter().enumerate().find_map(|(index, sample)| {
                 (sample.ready && sample.leader == Some(index as u64 + 1)).then_some(index)
@@ -286,7 +294,7 @@ async fn observe_wake(cluster: &ManagedCluster, term: Term, generation: u64) -> 
 async fn stop_parked_voter(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBootBinding> {
     let node = cluster.nodes.remove(index);
     let old = cluster.hosts.remove(index);
-    let boot = old
+    let boot = RaftCellsOperator::new(&old)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -295,7 +303,7 @@ async fn stop_parked_voter(cluster: &mut ManagedCluster, index: usize) -> Result
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = old.close().await?;
+    let report = RaftCellsOperator::new(&old).close().await?;
     ensure!(
         report.groups_total == 1
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -334,7 +342,7 @@ async fn resume_parked_voter(
     };
     cluster.nodes.insert(index, node);
     cluster.hosts.insert(index, host);
-    let returned = cluster.hosts[index]
+    let returned = RaftCellsOperator::new(&cluster.hosts[index])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -417,7 +425,10 @@ async fn exercise_minority_wake(cluster: &mut ManagedCluster) -> Result<()> {
         write.command == id && quorum_unavailable(&write.cause),
         "unexpected minority write error: {write:?}"
     );
-    let minority = host.group(cluster.history)?.status().await?;
+    let minority = RaftCellsOperator::new(host)
+        .group(cluster.history)?
+        .status()
+        .await?;
     ensure!(!minority.ready && minority.committed.get() == parked.generation);
 
     for (index, boot) in stopped.into_iter().rev() {
@@ -502,7 +513,14 @@ async fn partial_park_and_stale_certificate() -> Result<()> {
 async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
     let seed = seed_cells(&cluster.hosts[..3], cluster.history).await?;
     let replica = leader(&cluster.hosts[..3], cluster.history).await?;
-    ensure!(cluster.hosts[3].resource_usage().host.controller.groups == 0);
+    ensure!(
+        RaftCellsOperator::new(&cluster.hosts[3])
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
+    );
     let router = cluster.hosts[3].cell(seed.cells[0].clone())?;
     // Discovery and an active node do not grant namespace data access.
     // Fleet-authorized quorum discovery may independently wake a group;
@@ -526,13 +544,13 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
     let cut = cluster.fixtures[0].catalog.read(TIMEOUT).await?;
     for voter in cluster.hosts.iter().take(3) {
         inspect_current(voter, cluster.peers[3].node, cut.revision()).await?;
-        voter.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(voter).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,
             peer: cluster.peers[3].clone(),
         })?;
-        voter.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(voter).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,
@@ -543,7 +561,7 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
     let selection = park_request(cluster, 225).await?;
     let principal = request(225, selection.expected_revision).principal;
     let control = park_control(cluster, replica)?;
-    let before = cluster.hosts[replica]
+    let before = RaftCellsOperator::new(&cluster.hosts[replica])
         .group(cluster.history)?
         .status()
         .await?;
@@ -566,7 +584,7 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
         .await?
         .context("the unknown park admission was lost")?;
     ensure!(pending.phase == RaftFleetParkPhase::Negotiating);
-    let untouched = cluster.hosts[replica]
+    let untouched = RaftCellsOperator::new(&cluster.hosts[replica])
         .group(cluster.history)?
         .status()
         .await?;
@@ -724,7 +742,10 @@ async fn exercise_parked_restart(cluster: &mut ManagedCluster) -> Result<()> {
             && committed.witness.position.term > term
     );
     for host in &cluster.hosts {
-        let status = host.group(cluster.history)?.status().await?;
+        let status = RaftCellsOperator::new(host)
+            .group(cluster.history)?
+            .status()
+            .await?;
         ensure!(status.term > term && status.leader != Some(lost_member));
     }
     Ok(())
@@ -923,10 +944,13 @@ async fn exercise_park_admission(
     // Vector indices change on removal; retain the exact physical leader.
     let mut leader_index = None;
     for (index, host) in cluster.hosts.iter().enumerate() {
-        let status = host.group(cluster.history)?.status().await?;
+        let status = RaftCellsOperator::new(host)
+            .group(cluster.history)?
+            .status()
+            .await?;
         if status.ready
             && status.leader == Some(active as u64 + 1)
-            && host.identity().node == cluster.fixtures[active].spec.node
+            && RaftCellsOperator::new(host).identity().node == cluster.fixtures[active].spec.node
         {
             leader_index = Some(index);
         }

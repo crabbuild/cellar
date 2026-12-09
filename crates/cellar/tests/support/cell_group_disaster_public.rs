@@ -5,8 +5,8 @@
 use super::*;
 use cellar::raft_hosting::{
     CellGroupNodeArchiveOptions, DisasterFenceAuthority, NodeRaft, NodeRaftConfig,
-    NodeRaftListeners, RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
-    RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
+    NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
 };
 use cellar::sdk::{
     consensus::{CommandOptions, QueryConsistency, QueryOptions, RaftCells},
@@ -175,7 +175,7 @@ async fn stopped(nodes: Vec<Node>, hosts: Vec<RaftCells>) -> Result<()> {
         node.shutdown(ShutdownMode::Preserve).await?;
     }
     for host in hosts {
-        let report = host.close().await?;
+        let report = RaftCellsOperator::new(&host).close().await?;
         assert_eq!(
             report.mutation_outcomes,
             cellar::sdk::consensus::MutationOutcomes::NoUnresolvedLocalProducers
@@ -188,7 +188,7 @@ async fn leader(s: &Scenario, hosts: &[RaftCells]) -> Result<usize> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             for (ordinal, host) in hosts.iter().enumerate() {
-                let observed = host
+                let observed = RaftCellsOperator::new(host)
                     .group(s.request.replacement().route().history)?
                     .observe(Duration::from_secs(5))
                     .await?;
@@ -238,7 +238,10 @@ async fn pending_shutdown(
     gate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), closing).await??;
     assert_eq!(
-        host.close().await?.mutation_outcomes,
+        RaftCellsOperator::new(&host)
+            .close()
+            .await?
+            .mutation_outcomes,
         cellar::sdk::consensus::MutationOutcomes::NoUnresolvedLocalProducers
     );
     assert!(
@@ -697,7 +700,7 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
         })
         .await??;
         for host in &hosts {
-            let group = host
+            let group = RaftCellsOperator::new(host)
                 .group(s.request.replacement().route().history)?
                 .observe(Duration::from_secs(5))
                 .await?;
@@ -705,7 +708,11 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
             assert_eq!(group.cells, 3);
             assert!(group.archive_required);
             assert_eq!(
-                host.observe_node(Duration::from_secs(5)).await?.node.groups,
+                RaftCellsOperator::new(host)
+                    .observe_node(Duration::from_secs(5))
+                    .await?
+                    .node
+                    .groups,
                 1
             );
         }

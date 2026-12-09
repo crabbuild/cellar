@@ -3,7 +3,7 @@
 //! The receiving process independently resolves its current canonical permit.
 use super::*;
 use crate::raft::member_state::RepairStep;
-use crate::raft_hosting::LearnerActivation;
+use crate::raft_hosting::{LearnerActivation, RaftCellsOperator};
 use cellar_logic::consensus::{LogIndex, MemberId};
 
 impl FleetHostAuthorization {
@@ -165,7 +165,7 @@ impl FleetHostAuthorization {
             .authorize_membership(&snapshot, &scope, deadline.remaining()?)
             .await?;
         if !matches!(command.action, MovementAction::Activate { .. }) {
-            let group = gateway
+            let group = RaftCellsOperator::new(gateway)
                 .group(scope)
                 .map_err(|_| FleetCatalogError::Conflict)?;
             let history = catalog
@@ -211,7 +211,7 @@ impl FleetHostAuthorization {
                 source,
                 source_node,
                 from_s3,
-            } => gateway
+            } => RaftCellsOperator::new(gateway)
                 .activate_managed_learner_group(
                     history,
                     authorization,

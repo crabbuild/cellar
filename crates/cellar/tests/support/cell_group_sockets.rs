@@ -5,6 +5,7 @@
 //! proof of its preceding writes, and the transport closes when the invocation
 //! ends or its fence changes.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::sockets::{Socket, SocketOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -252,7 +253,7 @@ async fn leader(cluster: &ManagedCluster, members: &[u64]) -> Result<usize> {
 }
 
 async fn transfer(cluster: &ManagedCluster, members: &[u64], from: usize, to: usize) -> Result<()> {
-    let group = cluster.hosts[from].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[from]).group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;
     group
         .transfer_leadership(

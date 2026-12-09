@@ -8,7 +8,7 @@ use crate::managed_fixture::{
 };
 use cellar::raft_hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
-    NodeRaft, RouteEpoch,
+    NodeRaft, RaftCellsOperator, RouteEpoch,
 };
 use cellar::raft_verification::cell_groups::{CellGroupArchivePool, RangeDirectory};
 
@@ -419,8 +419,16 @@ async fn cold_group(rooted: bool) -> Result<()> {
     }
     for host in &hosts {
         ensure!(
-            host.observe_node(TIMEOUT).await?.node.groups == 1
-                && host.resource_usage().retained_manifest_cells == Some(2)
+            RaftCellsOperator::new(host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 1
+                && RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .retained_manifest_cells
+                    == Some(2)
         );
     }
     let next_birth = || -> Result<CellGroupBirthSpec> {

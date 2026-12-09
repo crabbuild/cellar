@@ -9,6 +9,8 @@
 //! [`NodeRaft`] starts the Raft cell host of an embedded [`Node`](crate::sdk::Node)
 //! and submits its fleet stop requests. [`HostRaft`] installs the Raft cell host
 //! in a compiled application's [`Host`](crate::sdk::Host).
+//! [`RaftCellsOperator`] operates a running cell host; applications take cell
+//! handles from [`RaftCells`](crate::sdk::consensus::RaftCells).
 
 pub use crate::application::consensus::archive_status::{
     ArchiveFailure, ArchiveReadiness, ArchiveStatus,
@@ -16,7 +18,8 @@ pub use crate::application::consensus::archive_status::{
 pub use crate::application::consensus::group_client::{
     CellGroupCollectionFailure, CellGroupCollectionUsage, CellGroupControlError,
     CellGroupControlServiceUsage, CellGroupImageUsage, CellGroupResourceUsage,
-    CellGroupStartupError, LearnerActivation, RaftGroupHandle, UnmanagedReplacementPreflight,
+    CellGroupStartupError, LearnerActivation, RaftCellsOperator, RaftGroupHandle,
+    UnmanagedReplacementPreflight,
 };
 pub use crate::application::consensus::group_protocol::GroupEntryLimits;
 pub use crate::application::consensus::performance::{

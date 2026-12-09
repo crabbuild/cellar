@@ -3,6 +3,7 @@
 //! Checkpoint replication starts before unrelated queued SQL occupies its worker.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use std::{future::Future, sync::Condvar};
 
 #[derive(Default)]
@@ -164,7 +165,7 @@ async fn run_with_store(
         let group = cluster.history;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         if leader != 0 {
-            let handle = cluster.hosts[leader].group(group)?;
+            let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
             let status = handle.replication_status(TIMEOUT).await?;
             handle.transfer_leadership(LeadershipTransfer { target: MemberId::new(1)?, expected_term: status.term, expected_revision: status.membership_revision }, TIMEOUT).await?;
         }
@@ -185,7 +186,7 @@ async fn run_with_store(
                 cellar::asyncrt::sleep(Duration::from_millis(10)).await;
             }
         }).await??;
-        let before = cluster.hosts[0].group(group)?.status().await?.applied;
+        let before = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?.applied;
         let run = source.contract("Run")?;
         let hold = other.contract("Hold")?;
         let options = interleaving::command(220, 1, durability)?;
@@ -208,7 +209,7 @@ async fn run_with_store(
                         let _release_query = Release(query_gate.clone());
                         // Real queued query admission, before releasing source poll.
                         cellar::asyncrt::timeout(TIMEOUT, async {
-                            while cluster.hosts[0].resource_usage().sql.context("SQL queue accounting")?.queued_or_running == 0 { cellar::asyncrt::sleep(Duration::from_millis(1)).await; }
+                            while RaftCellsOperator::new(&cluster.hosts[0]).resource_usage().sql.context("SQL queue accounting")?.queued_or_running == 0 { cellar::asyncrt::sleep(Duration::from_millis(1)).await; }
                             Ok::<_, anyhow::Error>(())
                         }).await??;
                         // Prevent a fast checkpoint apply from overtaking the queued query.
@@ -225,7 +226,7 @@ async fn run_with_store(
                                 }
                             }).await;
                             let replicated = matches!(progress, Ok(Ok(())));
-                            let status = cluster.hosts[0].group(group)?.status().await?;
+                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                             ensure!(status.applied == before, "leader applied while SQL owner was held");
                             ensure!(!completed.load(Ordering::Acquire), "caller acknowledged without leader apply");
                             Ok::<_, anyhow::Error>(replicated)

@@ -3,6 +3,7 @@
 //! A live S3 invocation coalesces intermediate same-group background cuts.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 #[derive(Default)]
 struct Control {
@@ -117,7 +118,7 @@ async fn qualify_minimum(
     let work = cluster.fixtures[0].domain.run(async {
         let node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
         let host = &cluster.hosts[node];
-        let group = host.group(cluster.history)?;
+        let group = RaftCellsOperator::new(host).group(cluster.history)?;
         let source = host.cell(CellHistory {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,

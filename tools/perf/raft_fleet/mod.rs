@@ -7,7 +7,7 @@ use cellar::raft_hosting::{
     fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetCapacityAction,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetMovementService,
     FleetNodeSpec, FleetNodeState, FleetReplicaSeparation, FleetRequestIdentity, InitialMember,
-    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
+    RaftCellsOperator, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions,
 };
 use cellar::raft_verification::{
@@ -425,8 +425,7 @@ impl Api {
             Command::ActivateInitial { history } => {
                 let scope = history.scope(m)?;
                 let auth = m.catalog.authorize_group(&cut, &scope, TIMEOUT).await?;
-                let guard = self
-                    .cells
+                let guard = RaftCellsOperator::new(&self.cells)
                     .activate_managed_initial_group(auth, TIMEOUT)
                     .await?;
                 Ok(
@@ -443,8 +442,7 @@ impl Api {
             .catalog
             .authorize_host(&cut, self.node, TIMEOUT)
             .await?;
-        let view = self
-            .cells
+        let view = RaftCellsOperator::new(&self.cells)
             .inspect_peer_node(self.node, cut.revision(), TIMEOUT)
             .await?
             .view;

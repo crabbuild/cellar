@@ -3,8 +3,8 @@
 //! Managed node owners and physical inventory for the public request drill.
 use super::*;
 use cellar::raft_hosting::{
-    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftGroupAssignment,
-    RaftGroupPlacement,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
+    RaftGroupAssignment, RaftGroupPlacement,
 };
 use cellar::raft_verification::cell_groups::cell_routing_key;
 
@@ -303,7 +303,7 @@ impl Cluster {
                 if peer.node == self.managed.fixtures[index].spec.node {
                     continue;
                 }
-                host.grant_managed_command_origin(
+                RaftCellsOperator::new(host).grant_managed_command_origin(
                     self.managed.history.cluster,
                     self.managed.history.namespace,
                     peer.node,
@@ -316,7 +316,7 @@ impl Cluster {
 
     pub fn authorize_ingress_reads(&self) -> Result<()> {
         for host in &self.managed.hosts[..INGRESS] {
-            host.grant_managed_query_origin(
+            RaftCellsOperator::new(host).grant_managed_query_origin(
                 self.managed.history.cluster,
                 self.managed.history.namespace,
                 self.managed.peers[INGRESS].node,
@@ -337,7 +337,10 @@ impl Cluster {
                     if self.nodes[i].is_none() {
                         continue;
                     }
-                    let status = host.group(self.managed.history)?.status().await?;
+                    let status = RaftCellsOperator::new(host)
+                        .group(self.managed.history)?
+                        .status()
+                        .await?;
                     if status.ready && status.leader == Some(i as u64 + 1) {
                         return Ok::<_, anyhow::Error>(i);
                     }
@@ -351,23 +354,43 @@ impl Cluster {
 
     pub async fn inventory(&self) -> Result<()> {
         let ingress = &self.managed.hosts[INGRESS];
-        ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
-        ensure!(ingress.resource_usage().host.controller.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(ingress)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0
+        );
+        ensure!(
+            RaftCellsOperator::new(ingress)
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0
+        );
         ensure!(matches!(
-            ingress.group(self.managed.history),
+            RaftCellsOperator::new(ingress).group(self.managed.history),
             Err(RuntimeError::NotFound)
         ));
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 let mut complete = true;
                 for host in &self.managed.hosts[..INGRESS] {
-                    let local = host.observe_node(TIMEOUT).await?;
+                    let local = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
                     ensure!(local.fleet_boot.is_some());
-                    let observed = host.group(self.managed.history)?.observe(TIMEOUT).await?;
+                    let observed = RaftCellsOperator::new(host)
+                        .group(self.managed.history)?
+                        .observe(TIMEOUT)
+                        .await?;
                     ensure!(observed.replica.scope == self.managed.history);
                     complete &= local.node.groups == 1
                         && observed.cells == 2
-                        && host.resource_usage().retained_manifest_cells == Some(2);
+                        && RaftCellsOperator::new(host)
+                            .resource_usage()
+                            .retained_manifest_cells
+                            == Some(2);
                 }
                 if complete {
                     return Ok::<_, anyhow::Error>(());
@@ -380,7 +403,10 @@ impl Cluster {
 
         let history = self.managed.history;
         let voter = &self.managed.hosts[self.leader().await?];
-        let sample = voter.group(history)?.observe_partition(TIMEOUT).await?;
+        let sample = RaftCellsOperator::new(voter)
+            .group(history)?
+            .observe_partition(TIMEOUT)
+            .await?;
         let one = counter::history(history.cluster, history.namespace, "one")?;
         let two = counter::history(history.cluster, history.namespace, "two")?;
         let mut keys = [
@@ -422,7 +448,7 @@ impl Cluster {
             } else {
                 None
             };
-            let report = host.close().await?;
+            let report = RaftCellsOperator::new(&host).close().await?;
             if let Some(stopped) = stopped {
                 ensure!(stopped == report);
             }
@@ -497,11 +523,9 @@ impl Cluster {
             self.managed.hosts.push(host);
             self.nodes.push(Some(node));
         }
-        futures_util::future::try_join_all(
-            self.managed.hosts[..INGRESS]
-                .iter()
-                .map(|voter| voter.start_managed_first_group(self.managed.history, TIMEOUT)),
-        )
+        futures_util::future::try_join_all(self.managed.hosts[..INGRESS].iter().map(|voter| {
+            RaftCellsOperator::new(voter).start_managed_first_group(self.managed.history, TIMEOUT)
+        }))
         .await?;
         self.bind()?;
         self.start_web().await?;
@@ -565,11 +589,12 @@ impl Cluster {
             .cells
             .lock()
             .map_err(|_| anyhow::anyhow!("counter binding poisoned"))? = Some(host.clone());
-        host.start_managed_first_group(self.managed.history, TIMEOUT)
+        RaftCellsOperator::new(&host)
+            .start_managed_first_group(self.managed.history, TIMEOUT)
             .await?;
         for peer in &self.managed.peers {
-            if command_grants && peer.node != host.identity().node {
-                host.grant_command_origin(NamespaceCommandOrigin {
+            if command_grants && peer.node != RaftCellsOperator::new(&host).identity().node {
+                RaftCellsOperator::new(&host).grant_command_origin(NamespaceCommandOrigin {
                     cluster: self.managed.history.cluster,
                     namespace: self.managed.history.namespace,
                     revision: 1,
@@ -577,7 +602,7 @@ impl Cluster {
                 })?;
             }
         }
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(&host).grant_query_origin(NamespaceQueryOrigin {
             cluster: self.managed.history.cluster,
             namespace: self.managed.history.namespace,
             revision: 1,

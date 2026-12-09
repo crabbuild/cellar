@@ -12,7 +12,7 @@ use cellar::management::{
     RaftFleetControl, RaftFleetPreparedRecoveryRange, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };
-use cellar::raft_hosting::{CellGroupRecoveryPool, FleetCatalog};
+use cellar::raft_hosting::{CellGroupRecoveryPool, FleetCatalog, RaftCellsOperator};
 use cellar::raft_hosting::{
     FleetFencedTransitionRecovery, FleetRecoveryRangeReservation,
     FleetTransitionRecoveryReplacement,
@@ -189,7 +189,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         service.shutdown().await;
     }
     let outcome = node.shutdown(ShutdownMode::Preserve).await;
-    let closed = state.cells.close().await;
+    let closed = RaftCellsOperator::new(&state.cells).close().await;
     serving?;
     let outcome = outcome?;
     let closed = closed?;

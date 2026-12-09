@@ -4,6 +4,7 @@
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::inspection::InspectionError;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::MemberId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,7 +189,7 @@ impl FleetCatalog {
                     Err(FleetCatalogError::Conflict) => continue,
                     Err(error) => return Err(error),
                 };
-                let sample = match observer
+                let sample = match RaftCellsOperator::new(observer)
                     .observe_peer_fleet_membership(
                         node,
                         authorization.clone(),

@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::raft_verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
@@ -422,7 +423,7 @@ async fn qualify_failure_observations(extra_nodes: &[u8]) -> Result<()> {
                     node.shutdown(ShutdownMode::Preserve).await?,
                     NodeOutcome::Stopped(_)
                 ));
-                Ok::<_, anyhow::Error>(host.close().await?)
+                Ok::<_, anyhow::Error>(RaftCellsOperator::new(host).close().await?)
             }),
     )
     .await;

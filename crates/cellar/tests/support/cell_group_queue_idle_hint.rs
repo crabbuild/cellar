@@ -3,6 +3,7 @@
 //! Separate public requests may reuse only an exact positive receipt hint.
 
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 pub async fn qualify(rooted: bool) -> Result<()> {
     let s = Scenario::start(
@@ -20,11 +21,11 @@ pub async fn qualify(rooted: bool) -> Result<()> {
         .run(async {
             ready(&s.cluster, &[s.dead]).await?;
             let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
-            let group = s.cluster.hosts[leader].group(s.dead)?;
+            let group = RaftCellsOperator::new(&s.cluster.hosts[leader]).group(s.dead)?;
             let before = group.status().await?;
             let hints = || -> Result<u64> {
                 s.cluster.hosts.iter().try_fold(0_u64, |sum, host| {
-                    let snapshot = host.performance();
+                    let snapshot = RaftCellsOperator::new(host).performance();
                     ensure!(snapshot.available && !snapshot.saturated);
                     let count = snapshot
                         .counters

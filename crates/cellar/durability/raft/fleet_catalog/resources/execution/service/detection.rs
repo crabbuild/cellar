@@ -6,6 +6,7 @@ use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::fleet_stop::BootBinding;
 use crate::raft::inspection::InspectionError;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 pub use cellar_logic::raft_fleet::NodeHealth as FleetNodeHealth;
 use cellar_logic::raft_fleet::{HealthObservation, HealthPolicy, HealthTracker};
@@ -238,7 +239,7 @@ impl Detection {
         let domain = &catalog.inner.domain;
         let mut probes = stream::iter(batch.iter().copied().map(|id| async move {
             let started = domain.mono_ms().map_err(|_| FleetCatalogError::Closed)?;
-            let result = observer
+            let result = RaftCellsOperator::new(observer)
                 .inspect_peer_node(id, cut.revision(), timeout)
                 .await;
             let finished = domain.mono_ms().map_err(|_| FleetCatalogError::Closed)?;

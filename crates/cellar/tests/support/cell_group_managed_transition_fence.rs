@@ -2,7 +2,7 @@
 
 //! Fence and erase only the disks owned by the managed host test.
 use super::*;
-use cellar::raft_hosting::{LogOpenMode, NodeRaft};
+use cellar::raft_hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::future::BoxFuture;
 use sha2::{Digest as _, Sha256};
@@ -131,7 +131,9 @@ impl Sources {
         } = self;
         // Stop and join every process before removing any source disk.
         Box::pin(super::close(nodes, &hosts, None)).await?;
-        ensure!(hosts.iter().all(RaftCells::is_closed));
+        ensure!(hosts
+            .iter()
+            .all(|cells| RaftCellsOperator::new(cells).is_closed()));
         drop(hosts);
         domain
             .blocking(move || {
@@ -240,7 +242,7 @@ impl TransitionFence {
             fixtures.iter().zip(&*roots).zip(&*nodes).zip(&*hosts)
         {
             let spec = &fixture.spec;
-            let identity = host.identity();
+            let identity = RaftCellsOperator::new(host).identity();
             ensure!(
                 identity.node == spec.node && identity.disk == spec.disk,
                 "foreign test voter for {}",
@@ -316,7 +318,7 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
                 Ok(())
             }
             Ok(host) => {
-                host.close().await?;
+                RaftCellsOperator::new(&host).close().await?;
                 anyhow::bail!("a new engine booted with an erased voter's identity");
             }
         }

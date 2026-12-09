@@ -3,7 +3,7 @@
 //! Public name discovery selects an exact history through the shared runtime.
 
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 #[derive(Clone)]
 struct Target {
@@ -261,8 +261,8 @@ pub async fn run(
             ensure!(calls.load(Ordering::Acquire) == 0);
             for host in &cluster.hosts {
                 for peer in &cluster.peers {
-                    if peer.node != host.identity().node {
-                        host.grant_query_origin(NamespaceQueryOrigin {
+                    if peer.node != RaftCellsOperator::new(host).identity().node {
+                        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                             cluster: group.cluster,
                             namespace: group.namespace,
                             revision: 1,
@@ -318,13 +318,15 @@ pub async fn run(
             );
             for host in &cluster.hosts {
                 for peer in &cluster.peers {
-                    if peer.node != host.identity().node {
-                        host.grant_command_origin(NamespaceCommandOrigin {
-                            cluster: group.cluster,
-                            namespace: group.namespace,
-                            revision: 1,
-                            peer: peer.clone(),
-                        })?;
+                    if peer.node != RaftCellsOperator::new(host).identity().node {
+                        RaftCellsOperator::new(host).grant_command_origin(
+                            NamespaceCommandOrigin {
+                                cluster: group.cluster,
+                                namespace: group.namespace,
+                                revision: 1,
+                                peer: peer.clone(),
+                            },
+                        )?;
                     }
                 }
             }
@@ -403,7 +405,7 @@ pub async fn run(
                 value.result == b"1",
                 "refused lookup published private changes"
             );
-            let old = cluster.hosts[leader].group(group)?;
+            let old = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
             let status = old.replication_status(TIMEOUT).await?;
             old.transfer_leadership(
                 LeadershipTransfer {
@@ -416,7 +418,10 @@ pub async fn run(
             .await?;
             cellar::asyncrt::timeout(TIMEOUT, async {
                 loop {
-                    let status = cluster.hosts[origin].group(group)?.status().await?;
+                    let status = RaftCellsOperator::new(&cluster.hosts[origin])
+                        .group(group)?
+                        .status()
+                        .await?;
                     if status.ready && status.leader == Some(origin as u64 + 1) {
                         break Ok::<_, anyhow::Error>(());
                     }

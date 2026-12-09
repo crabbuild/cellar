@@ -3,6 +3,7 @@
 //! Immutable large values cross the SDK boundary once. Quorum RPCs retain
 //! compact row metadata and verify publication before installing a reference.
 use super::*;
+use crate::raft_hosting::RaftCellsOperator;
 
 pub(super) async fn put(
     context: &Context,
@@ -133,7 +134,7 @@ pub(super) async fn expand_operator(
         value["valueEncoding"] = json!("base64");
     }
     ensure!(
-        !owner.is_closed(),
+        !RaftCellsOperator::new(owner).is_closed(),
         crate::raft::completion::RuntimeError::Closed
     );
     raft_wire::remaining(deadline)?;

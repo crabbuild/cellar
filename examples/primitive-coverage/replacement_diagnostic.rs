@@ -12,7 +12,7 @@ use axum::{
 use cellar::raft_hosting::{
     Catalog, DirectoryLimits, FleetCatalog, FleetMovementExecutionRequest, FleetMovementRequest,
     FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest,
-    JoiningMember, RaftNamespaceRegistration, RaftPeerNode, RepairPlan,
+    JoiningMember, RaftCellsOperator, RaftNamespaceRegistration, RaftPeerNode, RepairPlan,
 };
 use cellar::raft_verification::cell_groups::RangeDirectory;
 use cellar::sdk::{consensus::*, ExecutionDomain};
@@ -181,8 +181,7 @@ async fn membership(
     };
     let observed = async {
         Ok::<_, anyhow::Error>(
-            operator
-                .observer
+            RaftCellsOperator::new(&operator.observer)
                 .group(namespace.group()?)?
                 .quorum_membership(TIMEOUT)
                 .await?,

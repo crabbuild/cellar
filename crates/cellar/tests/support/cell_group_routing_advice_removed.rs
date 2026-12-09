@@ -2,12 +2,12 @@
 
 //! Current authenticated advice cannot reinstall an actually removed voter.
 use super::*;
-use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin};
+use cellar::raft_hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 fn stages(cluster: &ManagedCluster) -> Result<u64> {
     let mut started = 0;
     for host in &cluster.hosts {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         started += sample
             .operations
@@ -64,7 +64,7 @@ pub(super) async fn exercise(
     let before_range = domain
         .run(directory.lookup(&before_view, &logical.cell))
         .await??;
-    let previous = cluster.hosts[source]
+    let previous = RaftCellsOperator::new(&cluster.hosts[source])
         .group(group)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -78,7 +78,7 @@ pub(super) async fn exercise(
     ranges::replace_member_for_advice(cluster, source, obsolete)
         .await
         .context("removed-member replacement and handoff")?;
-    let membership = cluster.hosts[4]
+    let membership = RaftCellsOperator::new(&cluster.hosts[4])
         .group(group)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -119,7 +119,7 @@ pub(super) async fn exercise(
         .catalog
         .authorize_group(&cut, &group, TIMEOUT)
         .await?;
-    let observed = ingress
+    let observed = RaftCellsOperator::new(ingress)
         .observe_peer_fleet_membership(
             cluster.peers[leader_index].node,
             authorization,
@@ -137,7 +137,7 @@ pub(super) async fn exercise(
         cut.revision(),
     )
     .await?;
-    let physical = cluster.hosts[leader_index]
+    let physical = RaftCellsOperator::new(&cluster.hosts[leader_index])
         .inspect_peer_physical_inventory(cluster.peers[obsolete].node, cut.revision(), TIMEOUT)
         .await
         .context("retired replica physical inventory")?;
@@ -168,7 +168,7 @@ pub(super) async fn exercise(
     ensure!(callbacks.load(Ordering::Acquire) == before_lookup);
     for member in &voters {
         let index = usize::try_from(*member - 1)?;
-        cluster.hosts[index].grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(&cluster.hosts[index]).grant_query_origin(NamespaceQueryOrigin {
             cluster: group.cluster,
             namespace: group.namespace,
             revision: 1,
@@ -248,7 +248,7 @@ pub(super) async fn exercise(
         for member in &voters {
             let index = usize::try_from(*member - 1)?;
             if index != issuer {
-                cluster.hosts[index].revoke_command_origin(group.cluster, group.namespace, origin.node, 2)?;
+                RaftCellsOperator::new(&cluster.hosts[index]).revoke_command_origin(group.cluster, group.namespace, origin.node, 2)?;
             }
         }
         let command = options(2)?;
@@ -272,7 +272,7 @@ pub(super) async fn exercise(
         for member in &voters {
             let index = usize::try_from(*member - 1)?;
             if index != issuer {
-                cluster.hosts[index].grant_command_origin(NamespaceCommandOrigin {
+                RaftCellsOperator::new(&cluster.hosts[index]).grant_command_origin(NamespaceCommandOrigin {
                     cluster: group.cluster, namespace: group.namespace, revision: 3, peer: origin.clone(),
                 })?;
             }
@@ -291,7 +291,7 @@ pub(super) async fn exercise(
             && replay_authenticated.version == receipt.version && replay_authenticated.witness == receipt.witness
             && matches!(receipt.version.covers(&original.version), Ok(true))
             && callbacks.load(Ordering::Acquire) == 2);
-        let current = cluster.hosts[leader_index].group(group)?.quorum_membership(TIMEOUT).await?;
+        let current = RaftCellsOperator::new(&cluster.hosts[leader_index]).group(group)?.quorum_membership(TIMEOUT).await?;
         ensure!(current.status().term == term && current.status().leader == Some(current_leader)
             && current.membership().revision() == revision && current.configuration() == &configuration_state);
         let after_view = domain.run(directory.observe()).await??;

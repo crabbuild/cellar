@@ -20,6 +20,7 @@ use crate::raft::{
     group_host::RaftGroupArchiveInitialization,
     member_state::FleetGroupBinding,
 };
+use crate::raft_hosting::RaftCellsOperator;
 
 use cellar_logic::{
     cell_group::{GroupHistory, GroupRoute},
@@ -1278,7 +1279,7 @@ impl FleetCatalog {
                 .run(deadline.remaining()?, self.host_from(&current, node))
                 .await?
                 .boot_binding()?;
-            let sample = observer
+            let sample = RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(node, current.revision(), deadline.remaining()?)
                 .await
                 .map_err(FleetCatalogError::Observation)?;

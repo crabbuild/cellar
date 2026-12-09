@@ -3,7 +3,7 @@
 //! The fleet slot owns the exact pre-seal directory operation.
 use super::*;
 use cellar::raft_hosting::{
-    Catalog, CatalogOptions, FleetRequestIdentity, InitialMember,
+    Catalog, CatalogOptions, FleetRequestIdentity, InitialMember, RaftCellsOperator,
     ReopenedManagedCellGroupTransition,
 };
 use cellar::raft_verification::{
@@ -266,7 +266,7 @@ async fn stop_transfer_destination(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = host.close().await?;
+    let report = RaftCellsOperator::new(host).close().await?;
     ensure!(
         report.groups_total == expected
             && report.groups.len() == expected
@@ -706,7 +706,7 @@ async fn exercise_inner(
             &source_request,
         ))
         .await?;
-        let source = voter.group(scope)?;
+        let source = RaftCellsOperator::new(voter).group(scope)?;
         let CellGroupSealOutcome::Applied(seal) =
             source.seal_managed_source(&recovered, TIMEOUT).await?
         else {
@@ -878,12 +878,12 @@ async fn commit_source_seal(
     history: GroupHistory,
 ) -> Result<GroupSourceSeal> {
     let voter = leader(voters, history).await?;
-    let follower = voters[(voter + 1) % voters.len()].group(history)?;
+    let follower = RaftCellsOperator::new(&voters[(voter + 1) % voters.len()]).group(history)?;
     ensure!(matches!(
         follower.seal_managed_source(transition, TIMEOUT).await,
         Err(CellGroupControllerError::Runtime(RuntimeError::NotLeader))
     ));
-    let source = voters[voter].group(history)?;
+    let source = RaftCellsOperator::new(&voters[voter]).group(history)?;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let applied = tokio::time::timeout_at(deadline, async {
         loop {

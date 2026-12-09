@@ -5,6 +5,7 @@ use super::super::histories::validate_request;
 use super::super::nodes::{NodeRecord, NODE_KIND};
 use super::*;
 use crate::raft::fleet_stop::FleetStopAction;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProcessGeneration;
 use serde::Deserialize;
 
@@ -319,12 +320,11 @@ impl FleetCatalog {
         };
         if let Some(dispatch) = dispatch {
             let expected = dispatch.selector.clone();
-            let accepted = observer
-                .ok_or(FleetCatalogError::Invalid(
-                    "cancellation requires a running observer",
-                ))?
-                .request_peer_fleet_stop(dispatch, snapshot.revision(), deadline.remaining()?)
-                .await?;
+            let accepted = RaftCellsOperator::new(observer.ok_or(FleetCatalogError::Invalid(
+                "cancellation requires a running observer",
+            ))?)
+            .request_peer_fleet_stop(dispatch, snapshot.revision(), deadline.remaining()?)
+            .await?;
             if accepted.action() != FleetStopAction::Fence
                 || accepted.request() != expected.request
                 || accepted.operation() != expected.operation

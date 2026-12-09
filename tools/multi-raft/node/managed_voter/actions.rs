@@ -14,7 +14,7 @@ use cellar::management::{
     RaftFleetTransitionSourceSealRequest,
 };
 use cellar::raft_hosting::{
-    fleet_capacity_profile_digest, FleetRecoveryAttachRequest, RaftPeerNode,
+    fleet_capacity_profile_digest, FleetRecoveryAttachRequest, RaftCellsOperator, RaftPeerNode,
 };
 use subtle::ConstantTimeEq;
 
@@ -220,9 +220,11 @@ impl State {
         let turn = Budget::new(timeout);
         match action {
             Action::Observe => {
-                let view = self.cells.observe_node(turn.remaining()?).await?;
+                let view = RaftCellsOperator::new(&self.cells)
+                    .observe_node(turn.remaining()?)
+                    .await?;
                 let revision = self.catalog.read(turn.remaining()?).await?.revision();
-                let performance = self.cells.performance();
+                let performance = RaftCellsOperator::new(&self.cells).performance();
                 let metric = |name: &str| {
                     performance
                         .counters
@@ -351,11 +353,10 @@ impl State {
                     read || write,
                     "explicit namespace operation permission required"
                 );
-                self.cells
+                RaftCellsOperator::new(&self.cells)
                     .inspect_peer_node(NodeId::new(self.config.node)?, revision, turn.remaining()?)
                     .await?;
-                let observed = self
-                    .cells
+                let observed = RaftCellsOperator::new(&self.cells)
                     .inspect_peer_node(NodeId::new(node)?, revision, turn.remaining()?)
                     .await?;
                 let boot = observed
@@ -379,26 +380,30 @@ impl State {
                 let cluster = ClusterId::new(id(&self.config.connection.cluster_id)?)?;
                 let namespace = NamespaceId::new(id(&self.config.namespace().namespace_id)?)?;
                 if read {
-                    self.cells.grant_query_origin(NamespaceQueryOrigin {
-                        cluster,
-                        namespace,
-                        revision,
-                        peer: peer.clone(),
-                    })?;
+                    RaftCellsOperator::new(&self.cells).grant_query_origin(
+                        NamespaceQueryOrigin {
+                            cluster,
+                            namespace,
+                            revision,
+                            peer: peer.clone(),
+                        },
+                    )?;
                 }
                 if write {
-                    self.cells.grant_command_origin(NamespaceCommandOrigin {
-                        cluster,
-                        namespace,
-                        revision,
-                        peer,
-                    })?;
+                    RaftCellsOperator::new(&self.cells).grant_command_origin(
+                        NamespaceCommandOrigin {
+                            cluster,
+                            namespace,
+                            revision,
+                            peer,
+                        },
+                    )?;
                 }
                 Ok(json!({"read":read,"write":write}))
             }
             Action::Start { group, incarnation } => {
                 let history = self.history(group, incarnation)?;
-                self.cells
+                RaftCellsOperator::new(&self.cells)
                     .start_managed_first_group(history, turn.remaining()?)
                     .await?;
                 Ok(json!({"attached":true}))
@@ -477,8 +482,7 @@ impl State {
                         .await?
                         .context("controller must reserve this range first")?,
                 );
-                let prepared = self
-                    .cells
+                let prepared = RaftCellsOperator::new(&self.cells)
                     .prepare_managed_recovery_seed(
                         &selected.fenced,
                         &selected.plan,
@@ -512,8 +516,7 @@ impl State {
                     );
                     (seed.reservation.clone(), seed.prepared.clone())
                 };
-                let seeded = self
-                    .cells
+                let seeded = RaftCellsOperator::new(&self.cells)
                     .seed_managed_recovery_range(
                         selected.fenced,
                         selected.plan,
@@ -587,7 +590,7 @@ impl State {
                 seed_digest,
             } => {
                 let history = self.history(group, incarnation)?;
-                self.cells
+                RaftCellsOperator::new(&self.cells)
                     .attach_managed_recovery_voter(
                         self.attach_request(operation, plan_digest, seed_digest)?,
                         history,
@@ -603,7 +606,8 @@ impl State {
                 plan_digest,
                 seed_digest,
             } => {
-                let group = self.cells.group(self.history(group, incarnation)?)?;
+                let group =
+                    RaftCellsOperator::new(&self.cells).group(self.history(group, incarnation)?)?;
                 let position = group
                     .activate_managed_recovery(
                         self.attach_request(operation, plan_digest, seed_digest)?,
@@ -639,7 +643,8 @@ impl State {
         let turn = Budget::new(timeout);
         match action {
             Action::Status { group, incarnation } => {
-                let group = self.cells.group(self.history(group, incarnation)?)?;
+                let group =
+                    RaftCellsOperator::new(&self.cells).group(self.history(group, incarnation)?)?;
                 let status = group.status().await?;
                 // Local observations only: the archive owner's last published
                 // cut and the locally compacted log bound grant no authority.

@@ -7,6 +7,7 @@ use crate::raft::{
     storage::ReplicaLog,
     transport::{GroupRoute, RaftPeer, RaftTransport},
 };
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::ReplicaIdentity;
 use std::{collections::VecDeque, time::Duration};
 
@@ -165,7 +166,7 @@ impl RouterDirectory {
             crate::raft::performance::Counter::CellMembershipBackgroundObservations,
             1,
         );
-        let proof = observer
+        let proof = RaftCellsOperator::new(observer)
             .observe_peer_fleet_membership(
                 source,
                 authority.clone(),
@@ -263,7 +264,7 @@ impl RouterDirectory {
                     transport.accept_node_view(view, &peer)?;
                 }
             }
-            let proof = observer
+            let proof = RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     node,
                     authority.clone(),

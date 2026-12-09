@@ -2,6 +2,7 @@
 
 //! Public request identities and owner observations for the RO-11 history.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 
 pub(super) fn emit(mut event: serde_json::Value) {
     event["case"] = "read_cohort_has_fresh_barrier".into();
@@ -37,8 +38,8 @@ impl Drill<'_> {
     pub(super) async fn evidence(&self, phase: &str) -> Result<()> {
         let mut nodes = Vec::new();
         for (index, host) in self.cluster.managed.hosts.iter().enumerate() {
-            let identity = host.identity();
-            let performance = host.performance();
+            let identity = RaftCellsOperator::new(host).identity();
+            let performance = RaftCellsOperator::new(host).performance();
             ensure!(performance.available && !performance.saturated);
             let counters: std::collections::BTreeMap<_, _> = performance
                 .counters
@@ -50,11 +51,11 @@ impl Drill<'_> {
                 "node": hex::encode(identity.node.bytes()),
                 "disk": hex::encode(identity.disk.bytes()),
                 "process": hex::encode(identity.process.bytes()),
-                "fleet_boot": format!("{:?}", host.observe_node(TIMEOUT).await?.fleet_boot),
-                "owners": host.resource_usage(), "counters": counters,
+                "fleet_boot": format!("{:?}", RaftCellsOperator::new(host).observe_node(TIMEOUT).await?.fleet_boot),
+                "owners": RaftCellsOperator::new(host).resource_usage(), "counters": counters,
             });
             if index < 3 {
-                let observed = host
+                let observed = RaftCellsOperator::new(host)
                     .group(self.cluster.managed.history)?
                     .observe(TIMEOUT)
                     .await?;

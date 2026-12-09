@@ -7,7 +7,9 @@ use cellar::management::{
     RaftFleetPartitionPlacementPolicy, RaftFleetPartitionServiceOptions,
     RaftFleetTransitionServiceOptions,
 };
-use cellar::raft_hosting::{CellGroupRecoveryLimits, NamespaceCommandOrigin, NamespaceQueryOrigin};
+use cellar::raft_hosting::{
+    CellGroupRecoveryLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator,
+};
 use cellar::raft_verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::{CellId, GroupHistory, GroupRoute};
 use std::sync::Arc;
@@ -94,7 +96,8 @@ pub(super) async fn qualify(rooted: bool, store: Arc<catalog_fault::Store>) -> R
 
 async fn diagnose(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
     let operation = cluster.hosts.iter().find_map(|host| {
-        host.partition_service_status()
+        RaftCellsOperator::new(host)
+            .partition_service_status()
             .and_then(|status| status.operation_id)
     });
     let current = match routes(cluster).await {
@@ -105,21 +108,21 @@ async fn diagnose(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
         }
     };
     for (index, host) in cluster.hosts.iter().enumerate() {
-        let usage = host.resource_usage();
+        let usage = RaftCellsOperator::new(host).resource_usage();
         eprintln!(
             "fanout failure node={index} closed={} control={:?} services={:?} \
              runtime={:?} controller={:?} transport={:?} replay_images={:?} partition={:?}",
-            host.is_closed(),
+            RaftCellsOperator::new(host).is_closed(),
             usage.control,
             usage.control_services,
             usage.runtime,
             usage.host.controller,
             usage.transport,
             usage.archive_verifier_images,
-            host.partition_service_status(),
+            RaftCellsOperator::new(host).partition_service_status(),
         );
         for route in &current {
-            if let Ok(group) = host.group(route.history) {
+            if let Ok(group) = RaftCellsOperator::new(host).group(route.history) {
                 eprintln!(
                     "fanout failure node={index} group={:?} status={:?}",
                     route.history,
@@ -133,7 +136,9 @@ async fn diagnose(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
         // inventory distinguishes invalid sealed data from a retained receiver
         // or node-local replay admission. This never turns the failed gate green.
         for host in &cluster.hosts {
-            host.suspend_automatic_partitions().await;
+            RaftCellsOperator::new(host)
+                .suspend_automatic_partitions()
+                .await;
         }
         let id = hex::decode(operation)?;
         let operation = ProposalId::new(id.as_slice().try_into()?)?;
@@ -205,9 +210,12 @@ async fn current_leader(
                 let node = cluster
                     .hosts
                     .iter()
-                    .position(|h| h.identity().node == voter.node)
+                    .position(|h| RaftCellsOperator::new(h).identity().node == voter.node)
                     .context("voter endpoint")?;
-                let status = cluster.hosts[node].group(route.history)?.status().await?;
+                let status = RaftCellsOperator::new(&cluster.hosts[node])
+                    .group(route.history)?
+                    .status()
+                    .await?;
                 if status.ready && status.leader == Some(voter.member.get()) {
                     return Ok::<_, anyhow::Error>(node);
                 }
@@ -227,7 +235,7 @@ async fn settled(cluster: &ManagedCluster, catalog: &FleetCatalog) -> Result<Vec
             let states: Vec<_> = cluster
                 .hosts
                 .iter()
-                .filter_map(RaftCells::partition_service_status)
+                .filter_map(|cells| RaftCellsOperator::new(cells).partition_service_status())
                 .collect();
             ensure!(
                 states.len() == cluster.hosts.len() && states.iter().all(|s| !s.needs_operator),
@@ -253,7 +261,7 @@ async fn settled(cluster: &ManagedCluster, catalog: &FleetCatalog) -> Result<Vec
                 let mut ready = true;
                 for route in &current {
                     let node = current_leader(cluster, route, catalog).await?;
-                    let sample = cluster.hosts[node]
+                    let sample = RaftCellsOperator::new(&cluster.hosts[node])
                         .group(route.history)?
                         .observe_partition(TIMEOUT)
                         .await?;
@@ -273,7 +281,7 @@ async fn settled(cluster: &ManagedCluster, catalog: &FleetCatalog) -> Result<Vec
             cluster
                 .hosts
                 .iter()
-                .map(RaftCells::partition_service_status)
+                .map(|cells| RaftCellsOperator::new(cells).partition_service_status())
                 .collect::<Vec<_>>()
         )
     })?
@@ -330,13 +338,13 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
     let cut = catalog.read(TIMEOUT).await?;
     for host in cluster.hosts.iter().skip(1) {
         managed_fixture::inspect_current(host, cluster.peers[0].node, cut.revision()).await?;
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
             peer: cluster.peers[0].clone(),
         })?;
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
@@ -348,7 +356,10 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
     let elected = leader(&cluster.hosts[..3], cluster.history).await?;
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = cluster.hosts[0].group(cluster.history)?.status().await?;
+            let status = RaftCellsOperator::new(&cluster.hosts[0])
+                .group(cluster.history)?
+                .status()
+                .await?;
             if status.leader == Some(elected as u64 + 1) {
                 return Ok::<_, anyhow::Error>(());
             }
@@ -360,7 +371,7 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
     // These spares have never owned a group or served application traffic.
     // Later source quiescence legitimately requests successor ingress routes.
     for (index, host) in cluster.hosts.iter().enumerate().skip(3) {
-        let transport = host
+        let transport = RaftCellsOperator::new(host)
             .resource_usage()
             .transport
             .context("fanout idle transport observation")?;
@@ -423,15 +434,22 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
         "64 cells did not form multiple shared groups"
     );
     for host in &cluster.hosts {
-        host.suspend_automatic_partitions().await;
+        RaftCellsOperator::new(host)
+            .suspend_automatic_partitions()
+            .await;
     }
     let stable = catalog.read(TIMEOUT).await?;
     for host in &cluster.hosts {
-        managed_fixture::inspect_current(host, host.identity().node, stable.revision()).await?;
+        managed_fixture::inspect_current(
+            host,
+            RaftCellsOperator::new(host).identity().node,
+            stable.revision(),
+        )
+        .await?;
     }
     let mut physical = 0u32;
     for host in &cluster.hosts {
-        let node = host.observe_node(TIMEOUT).await?;
+        let node = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
         ensure!(
             node.node.groups <= 2,
             "node exceeded its original engine slots"
@@ -454,7 +472,7 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
     for host in &cluster.hosts {
         let local = expected
             .iter()
-            .filter(|history| host.group(**history).is_ok())
+            .filter(|history| RaftCellsOperator::new(host).group(**history).is_ok())
             .copied()
             .collect::<Vec<_>>();
         let mut scheduler = RaftFleetPartitionScheduler::new(
@@ -465,13 +483,16 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
         .with_context(|| {
             format!(
                 "fanout inventory tracker admission: {:?}",
-                host.identity().node
+                RaftCellsOperator::new(host).identity().node
             )
         })?;
         for _ in 0..local.len().max(1) {
-            let sampled_history = sample(&mut scheduler)
-                .await
-                .with_context(|| format!("fanout inventory sample: {:?}", host.identity().node))?;
+            let sampled_history = sample(&mut scheduler).await.with_context(|| {
+                format!(
+                    "fanout inventory sample: {:?}",
+                    RaftCellsOperator::new(host).identity().node
+                )
+            })?;
             if let Some(group) = sampled_history {
                 ensure!(local.contains(&group));
                 sampled.insert(group);
@@ -481,7 +502,10 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
         let pages = scheduler.inventory_pages();
         for _ in 0..4 {
             sample(&mut scheduler).await.with_context(|| {
-                format!("fanout stable inventory reuse: {:?}", host.identity().node)
+                format!(
+                    "fanout stable inventory reuse: {:?}",
+                    RaftCellsOperator::new(host).identity().node
+                )
             })?;
         }
         ensure!(

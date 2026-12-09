@@ -10,6 +10,7 @@ use crate::raft::catalog::RangeDirectory;
 use crate::raft::fleet_stop::BootBinding;
 use crate::raft::host::RaftPeerNodeObservation;
 use crate::raft::inspection::RaftNodeProfile;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 use serde::Deserialize;
 
@@ -316,7 +317,7 @@ impl FleetCatalog {
                 return Ok(admission);
             }
         };
-        let observation = observer
+        let observation = RaftCellsOperator::new(observer)
             .inspect_peer_node(target.node(), snapshot.revision(), deadline.remaining()?)
             .await
             .map_err(FleetCatalogError::Observation)?;

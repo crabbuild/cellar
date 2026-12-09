@@ -18,7 +18,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     CellGroupRecoveryPool, CellGroupStartupError, FleetGroupArchiveVerifier,
-    FleetGroupAuthorization, RaftManagedFirstGroupRequest,
+    FleetGroupAuthorization, RaftCellsOperator, RaftManagedFirstGroupRequest,
 };
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
@@ -813,11 +813,18 @@ async fn exercise(
         f.store.head(key).await,
         Err(object_store::Error::NotFound { .. })
     ));
-    let readiness = voter
+    let readiness = RaftCellsOperator::new(voter)
         .start_managed_first_group(history, Duration::from_millis(250))
         .await;
     ensure!(matches!(readiness, Err(CellGroupStartupError::Refused(_))));
-    ensure!(voter.observe_node(TIMEOUT).await?.node.groups == 0);
+    ensure!(
+        RaftCellsOperator::new(voter)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+    );
     ensure!(matches!(
         f.store.head(key).await,
         Err(object_store::Error::NotFound { .. })

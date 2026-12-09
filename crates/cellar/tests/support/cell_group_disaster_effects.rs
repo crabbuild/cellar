@@ -6,6 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
+use cellar::raft_hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
@@ -46,10 +47,13 @@ impl Endpoint {
                     let member = self
                         .members
                         .iter()
-                        .find(|(node, _)| *node == host.identity().node)
+                        .find(|(node, _)| *node == RaftCellsOperator::new(host).identity().node)
                         .context("recovery host is absent from the selected birth")?
                         .1;
-                    let status = host.group(self.group)?.status().await?;
+                    let status = RaftCellsOperator::new(host)
+                        .group(self.group)?
+                        .status()
+                        .await?;
                     if status.ready
                         && status.leader == Some(member)
                         && status.applied.term == status.term

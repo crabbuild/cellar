@@ -7,6 +7,7 @@
 
 use super::*;
 use cellar::engine_api::RequestBody;
+use cellar::raft_hosting::RaftCellsOperator;
 use cellar::sdk::websocket::Message;
 use cellar::sdk::{NodeOutcome, Request, ShutdownMode};
 use cellar_native::clone::StructuredValue;
@@ -483,11 +484,11 @@ async fn transfer(
     target: usize,
 ) -> Result<()> {
     let group = cluster.history;
-    let status = cluster.hosts[leader]
+    let status = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(group)?
         .replication_status(TIMEOUT)
         .await?;
-    cluster.hosts[leader]
+    RaftCellsOperator::new(&cluster.hosts[leader])
         .group(group)?
         .transfer_leadership(
             LeadershipTransfer {
@@ -511,7 +512,7 @@ async fn stop(cluster: &mut ManagedCluster, members: &mut Vec<u64>, index: usize
         matches!(outcome, NodeOutcome::Stopped(_)),
         "owner shutdown: {outcome:?}"
     );
-    host.close().await?;
+    RaftCellsOperator::new(&host).close().await?;
     Ok(())
 }
 

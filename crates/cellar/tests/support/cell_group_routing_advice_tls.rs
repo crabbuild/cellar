@@ -2,7 +2,7 @@
 
 //! A certificate outside enrolled trust cannot become routing advice.
 use super::*;
-use cellar::raft_hosting::NamespaceCommandOrigin;
+use cellar::raft_hosting::{NamespaceCommandOrigin, RaftCellsOperator};
 
 fn observation(server: &Server) -> Result<(u64, Vec<String>, usize)> {
     let state = server
@@ -29,7 +29,12 @@ pub(super) async fn exercise(drill: &TlsDrill<'_>) -> Result<()> {
         let revision = 2 + u64::try_from(ordinal)? * 2;
         for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {
             if index != drill.issuer {
-                host.revoke_command_origin(group.cluster, group.namespace, origin.node, revision)?;
+                RaftCellsOperator::new(host).revoke_command_origin(
+                    group.cluster,
+                    group.namespace,
+                    origin.node,
+                    revision,
+                )?;
             }
         }
         let command = options(u64::try_from(ordinal)? + 2)?;
@@ -81,7 +86,7 @@ pub(super) async fn exercise(drill: &TlsDrill<'_>) -> Result<()> {
         drill.server.trust(true).await?;
         for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {
             if index != drill.issuer {
-                host.grant_command_origin(NamespaceCommandOrigin {
+                RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                     cluster: group.cluster,
                     namespace: group.namespace,
                     revision: revision + 1,
@@ -105,7 +110,7 @@ pub(super) async fn exercise(drill: &TlsDrill<'_>) -> Result<()> {
                 && receipt.result == expected.to_be_bytes()
         );
         ensure!(drill.callbacks.load(Ordering::Acquire) == callbacks + 1);
-        let current = cluster.managed.hosts[drill.leader]
+        let current = RaftCellsOperator::new(&cluster.managed.hosts[drill.leader])
             .group(group)?
             .observe(TIMEOUT)
             .await?;

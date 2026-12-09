@@ -2,6 +2,7 @@
 
 //! Authenticated inventory and actual synced admission mode, including empty nodes.
 use super::*;
+use crate::raft_hosting::RaftCellsOperator;
 
 pub(super) struct Context<'a> {
     pub catalog: &'a FleetCatalog,
@@ -30,8 +31,7 @@ impl Context<'_> {
         let target = NodeId::new(self.cut.node.node)
             .map_err(|_| FleetCatalogError::Corrupt("resume physical node"))?;
         let started = proof::now(self.catalog)?;
-        let observed = self
-            .observer
+        let observed = RaftCellsOperator::new(self.observer)
             .inspect_peer_physical_inventory(target, self.basis.revision, deadline.remaining()?)
             .await
             .map_err(FleetCatalogError::Observation)?;
@@ -77,8 +77,7 @@ impl Context<'_> {
                 action,
             )
             .map_err(|_| FleetCatalogError::Corrupt("resume mode request"))?;
-            let ack = self
-                .observer
+            let ack = RaftCellsOperator::new(self.observer)
                 .request_peer_fleet_stop(
                     request.clone(),
                     self.basis.revision,

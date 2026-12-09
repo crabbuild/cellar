@@ -11,6 +11,7 @@ use crate::raft::{
     completion::RuntimeError,
     fleet_catalog::ReopenedManagedCellGroupTransition,
 };
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupHistory;
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +118,7 @@ impl RaftFleetControl {
                 outcome: RaftFleetOutcome::NotSubmitted,
                 message: "Use a managed endpoint with a voter for the selected parent.".into(),
             })?;
-        let voter = observer
+        let voter = RaftCellsOperator::new(observer)
             .group(history)
             .map_err(|error| source_failure(CellGroupControllerError::Runtime(error)))?;
         let applied = match voter
@@ -238,7 +239,7 @@ impl RaftFleetControl {
                 outcome: RaftFleetOutcome::NotSubmitted,
                 message: "Use a managed endpoint with a voter for the selected parent.".into(),
             })?;
-        let voter = observer
+        let voter = RaftCellsOperator::new(observer)
             .group(history)
             .map_err(|error| source_failure(CellGroupControllerError::Runtime(error)))?;
         match voter

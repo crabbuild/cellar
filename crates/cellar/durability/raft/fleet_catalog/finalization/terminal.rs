@@ -5,6 +5,7 @@ use super::super::histories::validate_request;
 use super::super::nodes::{NodeRecord, NODE_KIND};
 use super::*;
 use crate::raft::inspection::InspectionError;
+use crate::raft_hosting::RaftCellsOperator;
 use serde::Deserialize;
 
 const KIND: u8 = 63;
@@ -545,7 +546,7 @@ impl FleetCatalog {
         // process immediately before the terminal turn, including a controller
         // that also owns one of the surviving replicas.
         if let Some(observer) = &verification.observer {
-            let local = observer
+            let local = RaftCellsOperator::new(observer)
                 .observe_node(deadline.remaining()?)
                 .await
                 .map_err(|_| FleetCatalogError::Unconfirmed)?;
@@ -556,7 +557,7 @@ impl FleetCatalog {
                 let view = if *node == local.node.identity.node {
                     local.clone()
                 } else {
-                    match observer
+                    match RaftCellsOperator::new(observer)
                         .inspect_peer_node(*node, snapshot.revision(), deadline.remaining()?)
                         .await
                     {

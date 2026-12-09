@@ -5,10 +5,10 @@ use super::{public_node, Definition};
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft_hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupNodeLimits, CellRange, InitialMember, LogOpenMode,
-    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsServices,
-    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
-    RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
-    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
+    RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
+    ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
 use cellar::sdk::{consensus::*, Node, ShutdownMode};
 use std::{
@@ -253,7 +253,7 @@ impl Cluster {
             loop {
                 for (index, service) in self.services.iter().enumerate() {
                     if excluded != Some(index)
-                        && service
+                        && RaftCellsOperator::new(service)
                             .group(self.history)?
                             .status()
                             .await
@@ -339,7 +339,7 @@ impl Cluster {
 
     pub(super) async fn close(mut self) -> Result<()> {
         for service in &self.services {
-            let report = service.close().await?;
+            let report = RaftCellsOperator::new(service).close().await?;
             ensure!(
                 report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
                     && report.retained_calls_at_shutdown == 0,

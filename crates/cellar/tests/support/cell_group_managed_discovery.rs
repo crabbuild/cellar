@@ -2,7 +2,7 @@
 
 //! One lost metadata reply must not consume a whole movement turn.
 use super::*;
-use cellar::raft_hosting::{FleetMovementPhase, FleetPermitPhase};
+use cellar::raft_hosting::{FleetMovementPhase, FleetPermitPhase, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_movement_retries_one_lost_leader_observation() -> Result<()> {
@@ -69,7 +69,7 @@ async fn lost_observation(rooted: bool, store: Arc<fault::Store>) -> Result<()> 
         // Unknown action delivery is not rollback proof. A fresh quorum must
         // show that this single reconciliation actually reached durable Begin;
         // another mutation request is never issued to rescue the attempt.
-        let observed = cluster.hosts[source]
+        let observed = RaftCellsOperator::new(&cluster.hosts[source])
             .group(cluster.history)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -89,7 +89,12 @@ async fn lost_observation(rooted: bool, store: Arc<fault::Store>) -> Result<()> 
             "beginning a movement released its physical debit"
         );
         ensure!(
-            cluster.hosts[3].resource_usage().host.controller.groups == 0,
+            RaftCellsOperator::new(&cluster.hosts[3])
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0,
             "discovery initialized a learner without activation"
         );
         Ok::<_, anyhow::Error>(())

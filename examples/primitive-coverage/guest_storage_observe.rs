@@ -22,7 +22,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft_hosting::{FleetCapacityAttestation, RaftNamespaceRegistration};
+use cellar::raft_hosting::{
+    FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration,
+};
 use cellar::sdk::{
     consensus::{CellId, NodeIdentity, RaftCells, RuntimeError},
     ExecutionDomain,
@@ -104,14 +106,14 @@ impl Observer {
     }
 
     fn local_identity(&self) -> Result<NodeIdentity, StatusCode> {
-        if self.service.is_closed() {
+        if RaftCellsOperator::new(&self.service).is_closed() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let configured = self
             .config
             .peer(self.config.slot)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let local = self.service.identity();
+        let local = RaftCellsOperator::new(&self.service).identity();
         if (local.node, local.disk) != (configured.node, configured.disk)
             || (self.config.mode == Mode::Unmanaged && local.process != configured.process)
         {
@@ -205,7 +207,7 @@ async fn observe(
     let mut groups = Vec::new();
     for &namespace in observer.config.target.namespaces() {
         let history = namespace.group().map_err(unavailable)?;
-        let handle = match observer.service.group(history) {
+        let handle = match RaftCellsOperator::new(&observer.service).group(history) {
             Ok(handle) => handle,
             Err(RuntimeError::NotFound) if standby => continue,
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
@@ -264,8 +266,7 @@ async fn observe_lifecycle_owner(
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
     let history = Namespace::Probe.group().map_err(unavailable)?;
     let local = observer.local_identity()?;
-    let observation = observer
-        .service
+    let observation = RaftCellsOperator::new(&observer.service)
         .group(history)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .observe(TIMEOUT)

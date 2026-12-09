@@ -4,6 +4,7 @@
 use super::*;
 use crate::raft::completion::RestartLeadershipCheck;
 use crate::raft::fleet_catalog::maintenance::runtime::action::ActionHistory;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::{LogIndex, Term};
 
 impl FleetCatalog {
@@ -103,7 +104,9 @@ impl FleetHostAuthorization {
                 .binding()
                 .scope()
                 .map_err(|_| FleetCatalogError::Corrupt("restart scope"))?;
-            let group = gateway.group(scope).map_err(failure)?;
+            let group = RaftCellsOperator::new(gateway)
+                .group(scope)
+                .map_err(failure)?;
             let progress = group
                 .replication_status_for(deadline.remaining()?)
                 .await
@@ -164,7 +167,7 @@ impl FleetHostAuthorization {
                     let auth = catalog
                         .authorize_group(&snapshot, &scope, deadline.remaining()?)
                         .await?;
-                    let observed = gateway
+                    let observed = RaftCellsOperator::new(gateway)
                         .observe_peer_fleet_membership(
                             NodeId::new(destination.node)
                                 .map_err(|_| FleetCatalogError::Invalid("restart destination"))?,

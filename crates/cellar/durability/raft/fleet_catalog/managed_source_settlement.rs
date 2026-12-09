@@ -4,6 +4,7 @@
 use super::{histories::catalog_error, *};
 use crate::application::consensus::RaftCells;
 use crate::raft::cell_groups::{RangeDirectory, TransitionPhase};
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::NodeId;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -323,7 +324,7 @@ impl FleetCatalog {
                 )
                 .await?;
             let boot = host.boot_binding()?;
-            let sample = observer
+            let sample = RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(node, snapshot.revision(), deadline.remaining()?)
                 .await
                 .map_err(FleetCatalogError::Observation)?;
@@ -452,7 +453,7 @@ impl FleetCatalog {
                         .source_cleanup(&snapshot, transition, directory)
                         .await?
                         .ok_or(FleetCatalogError::Conflict)?;
-                    let node = observer.identity().node;
+                    let node = RaftCellsOperator::new(observer).identity().node;
                     if cleanup
                         .nodes
                         .iter()
@@ -500,7 +501,7 @@ impl FleetCatalog {
         let local = cleanup
             .nodes
             .iter_mut()
-            .find(|n| n.node == observer.identity().node.bytes())
+            .find(|n| n.node == RaftCellsOperator::new(observer).identity().node.bytes())
             .ok_or(FleetCatalogError::Conflict)?;
         let boot = &capacity.attestation().boot;
         if local.disk != boot.disk || local.engine != boot.engine {
@@ -546,9 +547,9 @@ impl FleetCatalog {
         if count != local.removed {
             return Err(FleetCatalogError::Conflict);
         }
-        let sample = observer
+        let sample = RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(
-                observer.identity().node,
+                RaftCellsOperator::new(observer).identity().node,
                 snapshot.revision(),
                 deadline.remaining()?,
             )
@@ -557,7 +558,7 @@ impl FleetCatalog {
         let host = self
             .run(
                 deadline.remaining()?,
-                self.host_from(&snapshot, observer.identity().node),
+                self.host_from(&snapshot, RaftCellsOperator::new(observer).identity().node),
             )
             .await?;
         capacity::check_observation(&host, capacity.attestation(), &sample)?;

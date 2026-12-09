@@ -3,7 +3,7 @@
 //! Independently replay an older public KV value after the live key changes.
 
 use super::*;
-use cellar::raft_hosting::{Catalog, CatalogOptions, DirectoryLimits};
+use cellar::raft_hosting::{Catalog, CatalogOptions, DirectoryLimits, RaftCellsOperator};
 use cellar::raft_verification::cell_groups::{
     CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
     CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress, CellGroupPayloadError,
@@ -24,7 +24,7 @@ async fn wait_for_archive(
     stage: &str,
 ) -> Result<LogIndex> {
     let voter = managed_fixture::leader(&cluster.hosts, group).await?;
-    let observed = cluster.hosts[voter]
+    let observed = RaftCellsOperator::new(&cluster.hosts[voter])
         .group(group)?
         .status()
         .await?
@@ -33,7 +33,7 @@ async fn wait_for_archive(
     let result = cellar::asyncrt::timeout(Duration::from_secs(30), async {
         loop {
             for host in &cluster.hosts {
-                let published = host
+                let published = RaftCellsOperator::new(host)
                     .group(group)?
                     .archive_status()?
                     .and_then(|status| status.published);
@@ -49,7 +49,7 @@ async fn wait_for_archive(
     .await;
     if result.is_err() {
         for (voter, host) in cluster.hosts.iter().enumerate() {
-            match host.group(group).and_then(|handle| handle.archive_status()) {
+            match RaftCellsOperator::new(host).group(group).and_then(|handle| handle.archive_status()) {
                 Ok(Some(status)) => eprintln!(
                     "KV archive stage={stage} voter={voter} published={:?} attempts={} stopped={} error={:?}",
                     status.published.map(|marker| marker.position()),

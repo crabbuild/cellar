@@ -5,7 +5,8 @@
 use super::*;
 use cellar::raft_hosting::{
     FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
-    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember, RepairPlan,
+    FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember,
+    RaftCellsOperator, RepairPlan,
 };
 
 pub async fn discover(cluster: &ManagedCluster) -> Result<()> {
@@ -16,7 +17,7 @@ pub async fn discover_survivors(cluster: &ManagedCluster, stopped: Option<usize>
     let cut = cluster.fixtures[0].catalog.read(TIMEOUT).await?;
     for (i, host) in cluster.hosts.iter().enumerate() {
         if stopped == Some(i) {
-            ensure!(host.is_closed());
+            ensure!(RaftCellsOperator::new(host).is_closed());
             continue;
         }
         for (j, fixture) in cluster.fixtures.iter().enumerate() {
@@ -36,7 +37,7 @@ pub async fn close(nodes: Vec<Node>, hosts: &[RaftCells]) -> Result<()> {
             Ok(NodeOutcome::Stopped(_)) => (),
             result => failures.push(format!("node shutdown: {result:?}")),
         }
-        match host.close().await {
+        match RaftCellsOperator::new(host).close().await {
             Ok(report)
                 if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers => {}
             result => failures.push(format!("group host close: {result:?}")),
@@ -98,11 +99,13 @@ pub async fn admit_replacement(
 ) -> Result<(MemberId, FleetMovementExecutionRequest)> {
     let f = &cluster.fixtures[0];
     let observer = &cluster.hosts[target.source];
-    let membership = observer
+    let membership = RaftCellsOperator::new(observer)
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
-    let local = cluster.hosts[target.spare].observe_node(TIMEOUT).await?;
+    let local = RaftCellsOperator::new(&cluster.hosts[target.spare])
+        .observe_node(TIMEOUT)
+        .await?;
     let cut = f.catalog.read(TIMEOUT).await?;
     let movement = FleetMovementRequest {
         resources: FleetResourceRequest {
@@ -289,7 +292,7 @@ pub async fn replace_with_retry(
         .reconcile_movement(&cut, &execution, observer, TIMEOUT)
         .await?;
     ensure!(replay.settled && replay.phase == FleetMovementPhase::Complete);
-    let membership = observer
+    let membership = RaftCellsOperator::new(observer)
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -306,7 +309,7 @@ pub async fn replace_with_retry(
     drop(membership);
     discover_survivors(cluster, stopped_source).await?;
     // Settlement retires the move, not the old disk's physical debt.
-    let removed = observer
+    let removed = RaftCellsOperator::new(observer)
         .inspect_peer_physical_inventory(
             cluster.fixtures[obsolete].spec.node,
             cut.revision(),
@@ -326,12 +329,17 @@ pub async fn replace_with_retry(
             && retained.member() == obsolete_member
     );
     ensure!(
-        cluster.hosts[obsolete]
+        RaftCellsOperator::new(&cluster.hosts[obsolete])
             .resource_usage()
             .retained_manifest_cells
             == Some(2)
     );
-    ensure!(cluster.hosts[3].resource_usage().retained_manifest_cells == Some(2));
+    ensure!(
+        RaftCellsOperator::new(&cluster.hosts[3])
+            .resource_usage()
+            .retained_manifest_cells
+            == Some(2)
+    );
     let archive_reads = cluster.fixtures[3]
         .store
         .group_payload_reads
@@ -378,7 +386,7 @@ pub async fn drain_leader(
     let node = cluster.nodes.remove(index);
     let host = cluster.hosts.remove(index);
     let outcome = node.shutdown(ShutdownMode::Handoff).await?;
-    let closure = host.close().await?;
+    let closure = RaftCellsOperator::new(&host).close().await?;
     ensure!(
         closure.groups_total == 1
             && closure.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -429,7 +437,7 @@ pub async fn current_leader(
     tokio::time::timeout(TIMEOUT, async {
         loop {
             for (i, (host, member)) in hosts.iter().zip(members).enumerate() {
-                let status = host
+                let status = RaftCellsOperator::new(host)
                     .group(history)
                     .with_context(|| {
                         format!("current leader handle candidate={i}, member={member}")

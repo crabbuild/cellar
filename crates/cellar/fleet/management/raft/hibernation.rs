@@ -9,7 +9,7 @@ use crate::raft::{
     fleet_catalog::{ManagedParkOperation, ManagedParkPhase, ManagedParkSettlement},
     transport::TransportError,
 };
-use crate::raft_hosting::RaftGroupHandle;
+use crate::raft_hosting::{RaftCellsOperator, RaftGroupHandle};
 use cellar_logic::cell_group::GroupHistory;
 use serde::{Deserialize, Serialize};
 
@@ -257,11 +257,13 @@ impl RaftFleetControl {
     }
 
     fn park_voter(&self, history: GroupHistory) -> Result<RaftGroupHandle> {
-        self.node_observer
-            .as_ref()
-            .ok_or_else(RaftFleetFailure::unsupported)?
-            .group(history)
-            .map_err(|error| park_failure(error.into()))
+        RaftCellsOperator::new(
+            self.node_observer
+                .as_ref()
+                .ok_or_else(RaftFleetFailure::unsupported)?,
+        )
+        .group(history)
+        .map_err(|error| park_failure(error.into()))
     }
 }
 

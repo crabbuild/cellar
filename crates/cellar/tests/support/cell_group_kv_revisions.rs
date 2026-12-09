@@ -3,6 +3,7 @@
 //! Conditional edits cannot borrow another logical cell's revision, including
 //! when both valid histories deliberately share an incarnation and counter.
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicI64;
 
 const OTHER: &str = "shared/other-cache";
@@ -161,7 +162,7 @@ async fn transfer(
     from: usize,
     to: usize,
 ) -> Result<()> {
-    let old = cluster.hosts[from].group(group)?;
+    let old = RaftCellsOperator::new(&cluster.hosts[from]).group(group)?;
     let status = old.replication_status(TIMEOUT).await?;
     old.transfer_leadership(
         LeadershipTransfer {
@@ -260,7 +261,7 @@ async fn exercise_clock(
     .await?;
     let info = || request(cluster, NAMESPACE, json!({"op":"info"}));
     ensure!(info().await?["stored"] == 1);
-    let successor = cluster.hosts[caller].group(group)?;
+    let successor = RaftCellsOperator::new(&cluster.hosts[caller]).group(group)?;
     let before = successor.observe(TIMEOUT).await?.status.applied.index.get();
     // Keep the jump inside the node's lease window. The system wall clock
     // is still before expiry when the successor's clock crosses it.
@@ -323,7 +324,7 @@ async fn exercise_clock(
     transfer(cluster, group, caller, lagging).await?;
     let stateless = public_clock_read(cluster, caller).await?;
     // The stateless read proved the new term; the source read must add nothing.
-    let successor = cluster.hosts[lagging].group(group)?;
+    let successor = RaftCellsOperator::new(&cluster.hosts[lagging]).group(group)?;
     let committed = successor.status().await?.committed;
     let stateful = stateful_clock_read(cluster, source).await?;
     let journaled = successor.status().await?.committed != committed;
@@ -526,12 +527,12 @@ async fn run(
                 .context("public KV after valid and stale conditions")?;
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
-            let current = cluster.hosts[leader]
+            let current = RaftCellsOperator::new(&cluster.hosts[leader])
                 .group(group)?
                 .replication_status(TIMEOUT)
                 .await?;
             let next = (leader + 1) % 3;
-            cluster.hosts[leader]
+            RaftCellsOperator::new(&cluster.hosts[leader])
                 .group(group)?
                 .transfer_leadership(
                     LeadershipTransfer {

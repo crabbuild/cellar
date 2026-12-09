@@ -7,6 +7,7 @@ use crate::application::{
 };
 use crate::fleet::LoadedDeployment;
 use crate::generation::GenerationId;
+use crate::raft_hosting::RaftCellsOperator;
 use std::collections::{BTreeSet, HashMap};
 
 type ApplicationFactory = dyn Fn() -> anyhow::Result<Arc<dyn Application>> + Send + Sync;
@@ -261,7 +262,7 @@ impl HostRaft {
     {
         self.raft_cells_with_startup(script, prepare, move |cells| async move {
             let (cluster, namespace) = namespace;
-            let history = cells
+            let history = RaftCellsOperator::new(&cells)
                 .start_managed_namespace_first_group(cluster, namespace, timeout)
                 .await?;
             bind(cells, history).await
@@ -270,7 +271,7 @@ impl HostRaft {
 
     /// Run asynchronous application readiness after starting the node-owned
     /// Raft transport and before opening public ingress. For the first managed
-    /// group, call [`RaftCells::start_managed_first_group`](crate::application::consensus::RaftCells::start_managed_first_group)
+    /// group, call [`RaftCellsOperator::start_managed_first_group`](crate::raft_hosting::RaftCellsOperator::start_managed_first_group)
     /// with the planned history. It can wait while the operator provisions the
     /// group. Failure or cancellation closes the installed Raft owner and joins
     /// its work. Node-lease renewal and log maintenance continue while readiness

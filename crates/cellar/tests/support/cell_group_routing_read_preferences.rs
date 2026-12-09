@@ -2,7 +2,7 @@
 
 //! Automatic preferences retain the destination's actual cell-version proof.
 use super::*;
-use cellar::raft_hosting::LeadershipTransfer;
+use cellar::raft_hosting::{LeadershipTransfer, RaftCellsOperator};
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 
@@ -55,7 +55,7 @@ impl Drill<'_> {
                 self.callbacks.clean()?;
                 let mut drained = true;
                 for host in &self.cluster.managed.hosts {
-                    let usage = host.resource_usage();
+                    let usage = RaftCellsOperator::new(host).resource_usage();
                     let ordinary = usage.host.controller.ordinary;
                     ensure!(ordinary.max_items == 2 && ordinary.max_bytes == 65536);
                     drained &= ordinary.items == 0 && usage.runtime.read_pins.items == 0;
@@ -76,7 +76,7 @@ impl Drill<'_> {
             .hosts
             .iter()
             .map(|host| {
-                let sample = host.performance();
+                let sample = RaftCellsOperator::new(host).performance();
                 ensure!(sample.available && !sample.saturated);
                 sample
                     .counters
@@ -262,7 +262,8 @@ pub(super) async fn run() -> Result<()> {
             let current = cluster.leader().await?;
             let group = cluster.managed.history;
             if current != 1 {
-                let source = cluster.managed.hosts[current].group(group)?;
+                let source =
+                    RaftCellsOperator::new(&cluster.managed.hosts[current]).group(group)?;
                 let status = source.replication_status(TIMEOUT).await?;
                 source
                     .transfer_leadership(
@@ -279,7 +280,7 @@ pub(super) async fn run() -> Result<()> {
                 loop {
                     let mut ready = true;
                     for (index, host) in cluster.managed.hosts[..3].iter().enumerate() {
-                        let status = host.group(group)?.status().await?;
+                        let status = RaftCellsOperator::new(host).group(group)?.status().await?;
                         ready &= status.leader == Some(2);
                         if index == 1 {
                             ready &= status.ready && status.applied.term == status.term;
@@ -325,7 +326,12 @@ pub(super) async fn run() -> Result<()> {
                 loop {
                     let mut ready = true;
                     for host in &cluster.managed.hosts[..3] {
-                        ready &= host.group(group)?.status().await?.applied.index
+                        ready &= RaftCellsOperator::new(host)
+                            .group(group)?
+                            .status()
+                            .await?
+                            .applied
+                            .index
                             >= expected.witness.position.index;
                     }
                     if ready {

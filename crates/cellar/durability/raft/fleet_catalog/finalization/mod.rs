@@ -26,6 +26,7 @@ use crate::raft::cell_groups::{
     CellGroupArchiveTailPool,
 };
 use crate::raft::host::FleetPublishedCut;
+use crate::raft_hosting::RaftCellsOperator;
 use cellar_logic::consensus::{NodeId, ProposalId};
 use receipts::{Basis, Book, Candidate, Entry, Evidence, LiveEvidence};
 
@@ -331,7 +332,7 @@ impl FleetEvacuationVerification {
         let mut observations = Vec::with_capacity(3);
         for node in nodes {
             observations.push(
-                observer
+                RaftCellsOperator::new(observer)
                     .observe_peer_fleet_membership(
                         node,
                         authorization.clone(),

@@ -2,7 +2,7 @@
 
 //! A cron-only application through compiled provisioning and three daemon voters.
 use super::*;
-use cellar::raft_hosting::{HostRaft, RaftManagedHostOptions};
+use cellar::raft_hosting::{HostRaft, RaftCellsOperator, RaftManagedHostOptions};
 use std::sync::{atomic::AtomicU64, Mutex};
 
 const SCRIPT: &str = "raft-cli";
@@ -248,7 +248,7 @@ pub(crate) fn child(root: PathBuf, mode: &str) -> Result<()> {
             if index == 0 && !retained {
                 provision_first_group(&fixture, &service, &preparing_root, group).await?;
             }
-            let selected = service
+            let selected = RaftCellsOperator::new(&service)
                 .start_managed_namespace_first_group(
                     group.cluster,
                     group.namespace,

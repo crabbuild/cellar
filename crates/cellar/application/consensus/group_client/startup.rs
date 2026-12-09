@@ -62,34 +62,6 @@ fn startup_directory_error(error: CellDispatchError) -> CellGroupControllerError
 }
 
 impl RaftCells {
-    /// Start the exact operator-provisioned first group on this initial voter.
-    /// Wait for the exact rooted archive and registry, attach or validate the
-    /// local replica, and establish fresh quorum behind one startup deadline.
-    /// Call this from daemon readiness before opening application ingress.
-    /// The result is a point-in-time barrier and supplies no serving lease.
-    pub fn start_managed_first_group(
-        &self,
-        history: GroupHistory,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<(), CellGroupStartupError>> + Send + 'static {
-        let startup =
-            self.start_first_group(history.cluster, history.namespace, Some(history), timeout);
-        async move { startup.await.map(|_| ()) }
-    }
-
-    /// Wait for the managed namespace's first full-range group and establish
-    /// fresh quorum on this initial voter. The catalog selects the history,
-    /// and the rooted archive intent must match its live birth. Call this
-    /// before binding ingress for a newly provisioned namespace.
-    pub fn start_managed_namespace_first_group(
-        &self,
-        cluster: ClusterId,
-        namespace: NamespaceId,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<GroupHistory, CellGroupStartupError>> + Send + 'static {
-        self.start_first_group(cluster, namespace, None, timeout)
-    }
-
     fn start_first_group(
         &self,
         cluster: ClusterId,
@@ -169,7 +141,8 @@ impl RaftCells {
             let attachment = performance
                 .measure(
                     Operation::FirstGroupAttach,
-                    owner.activate_managed_initial_group(authorization, remaining),
+                    RaftCellsOperator::new(&owner)
+                        .activate_managed_initial_group(authorization, remaining),
                 )
                 .await?;
             let core = &owner.handle.core;
@@ -219,6 +192,85 @@ impl RaftCells {
         }
     }
 
+    pub(super) fn startup_remaining(
+        &self,
+        deadline: u64,
+    ) -> Result<Duration, CellGroupControllerError> {
+        let now = self
+            .handle
+            .domain
+            .mono_ms()
+            .map_err(|_| CellGroupControllerError::Closed)?;
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|ms| *ms > 0 && *ms <= 60_000)
+            .ok_or(CellGroupControllerError::Runtime(
+                RuntimeError::DeadlineExceeded,
+            ))?;
+        Ok(Duration::from_millis(remaining))
+    }
+
+    pub(super) fn startup_live(
+        &self,
+        host: &FleetHostAuthorization,
+        deadline: u64,
+    ) -> Result<(), CellGroupControllerError> {
+        self.metadata_live(deadline).map_err(admission_error)?;
+        let boot = host
+            .boot_binding()
+            .map_err(CatalogError::from)
+            .map_err(catalog_error)?;
+        let core = &self.handle.core;
+        if boot.node != core.node.node.bytes()
+            || boot.disk != core.node.disk.bytes()
+            || boot.process != core.node.process.bytes()
+            || boot.engine != core.engine.bytes()
+            || core
+                .log
+                .lifecycle_guard()
+                .map_err(RuntimeError::from)?
+                .is_none_or(|guard| !guard.admits_group_start(&boot))
+        {
+            return Err(catalog_error(CatalogError::Fenced));
+        }
+        Ok(())
+    }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Start the exact operator-provisioned first group on this initial voter.
+    /// Wait for the exact rooted archive and registry, attach or validate the
+    /// local replica, and establish fresh quorum behind one startup deadline.
+    /// Call this from daemon readiness before opening application ingress.
+    /// The result is a point-in-time barrier and supplies no serving lease.
+    pub fn start_managed_first_group(
+        &self,
+        history: GroupHistory,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), CellGroupStartupError>> + Send + 'static {
+        let startup = self.cells.start_first_group(
+            history.cluster,
+            history.namespace,
+            Some(history),
+            timeout,
+        );
+        async move { startup.await.map(|_| ()) }
+    }
+
+    /// Wait for the managed namespace's first full-range group and establish
+    /// fresh quorum on this initial voter. The catalog selects the history,
+    /// and the rooted archive intent must match its live birth. Call this
+    /// before binding ingress for a newly provisioned namespace.
+    pub fn start_managed_namespace_first_group(
+        &self,
+        cluster: ClusterId,
+        namespace: NamespaceId,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<GroupHistory, CellGroupStartupError>> + Send + 'static {
+        self.cells
+            .start_first_group(cluster, namespace, None, timeout)
+    }
+
     /// Recover or initialize this exact admitted initial voter. Namespace lookup
     /// allocates no cell/group identity; the rooted directory selects its birth.
     /// Success describes a durable local attachment, never quorum readiness.
@@ -228,38 +280,36 @@ impl RaftCells {
         timeout: Duration,
     ) -> impl Future<Output = Result<FleetMembershipStatus, CellGroupStartupError>> + Send + 'static
     {
-        let admitted = (|| {
-            let (deadline, memory) = self
-                .metadata_admission(timeout, STARTUP_BYTES)
-                .map_err(admission_error)?;
-            let host =
-                self.handle
+        let admitted =
+            (|| {
+                let (deadline, memory) = self
+                    .cells
+                    .metadata_admission(timeout, STARTUP_BYTES)
+                    .map_err(admission_error)?;
+                let host = self.cells.handle.core.managed.clone().ok_or(
+                    CellGroupControllerError::Invalid("managed group startup owner"),
+                )?;
+                let history = authorization
+                    .binding()
+                    .scope()
+                    .map_err(|e| catalog_error(CatalogError::Log(e)))?;
+                if !authorization.allows_managed_genesis()
+                    || authorization.binding().fleet() != host.fleet()
+                {
+                    return Err(CellGroupControllerError::Invalid(
+                        "managed genesis authority",
+                    ));
+                }
+                let directory = self
+                    .cells
+                    .handle
                     .core
-                    .managed
-                    .clone()
-                    .ok_or(CellGroupControllerError::Invalid(
-                        "managed group startup owner",
-                    ))?;
-            let history = authorization
-                .binding()
-                .scope()
-                .map_err(|e| catalog_error(CatalogError::Log(e)))?;
-            if !authorization.allows_managed_genesis()
-                || authorization.binding().fleet() != host.fleet()
-            {
-                return Err(CellGroupControllerError::Invalid(
-                    "managed genesis authority",
-                ));
-            }
-            let directory = self
-                .handle
-                .core
-                .host
-                .directory(history)
-                .map_err(startup_directory_error)?;
-            Ok((deadline, memory, host, history, directory))
-        })();
-        let owner = self.internal_observer();
+                    .host
+                    .directory(history)
+                    .map_err(startup_directory_error)?;
+                Ok((deadline, memory, host, history, directory))
+            })();
+        let owner = self.cells.internal_observer();
         async move {
             use CellGroupStartupError::{Refused, Unconfirmed};
             let (deadline, _memory, host, history, directory) = admitted.map_err(Refused)?;
@@ -428,49 +478,5 @@ impl RaftCells {
                 }
             }
         }
-    }
-
-    pub(super) fn startup_remaining(
-        &self,
-        deadline: u64,
-    ) -> Result<Duration, CellGroupControllerError> {
-        let now = self
-            .handle
-            .domain
-            .mono_ms()
-            .map_err(|_| CellGroupControllerError::Closed)?;
-        let remaining = deadline
-            .checked_sub(now)
-            .filter(|ms| *ms > 0 && *ms <= 60_000)
-            .ok_or(CellGroupControllerError::Runtime(
-                RuntimeError::DeadlineExceeded,
-            ))?;
-        Ok(Duration::from_millis(remaining))
-    }
-
-    pub(super) fn startup_live(
-        &self,
-        host: &FleetHostAuthorization,
-        deadline: u64,
-    ) -> Result<(), CellGroupControllerError> {
-        self.metadata_live(deadline).map_err(admission_error)?;
-        let boot = host
-            .boot_binding()
-            .map_err(CatalogError::from)
-            .map_err(catalog_error)?;
-        let core = &self.handle.core;
-        if boot.node != core.node.node.bytes()
-            || boot.disk != core.node.disk.bytes()
-            || boot.process != core.node.process.bytes()
-            || boot.engine != core.engine.bytes()
-            || core
-                .log
-                .lifecycle_guard()
-                .map_err(RuntimeError::from)?
-                .is_none_or(|guard| !guard.admits_group_start(&boot))
-        {
-            return Err(catalog_error(CatalogError::Fenced));
-        }
-        Ok(())
     }
 }

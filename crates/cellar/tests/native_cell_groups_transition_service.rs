@@ -39,7 +39,7 @@ use cellar::management::{
 };
 use cellar::raft_hosting::{
     CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
-    NodeRaft,
+    NodeRaft, RaftCellsOperator,
 };
 use cellar::raft_verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, *};
@@ -360,7 +360,7 @@ async fn admit_split(
     RaftFleetTransitionAdmission,
 )> {
     let first = leader(&cluster.hosts[..3], cluster.history).await?;
-    let observed = cluster.hosts[first]
+    let observed = RaftCellsOperator::new(&cluster.hosts[first])
         .group(cluster.history)?
         .observe_partition(TIMEOUT)
         .await?;
@@ -447,7 +447,11 @@ async fn exercise(
     // Retained source storage stays charged. Place only one child beside its
     // parent so each node stays within the unchanged two-history bound.
     let destinations = if colocated { [0, 3] } else { [3, 3] };
-    let original_nodes: Vec<_> = cluster.hosts.iter().map(|host| host.identity()).collect();
+    let original_nodes: Vec<_> = cluster
+        .hosts
+        .iter()
+        .map(|host| RaftCellsOperator::new(host).identity())
+        .collect();
     let seed = seed_cells(&cluster.hosts, cluster.history).await?;
     let coordinator = Box::pin(control(cluster, rooted, roots)).await?;
     let namespace = hex::encode(cluster.history.namespace.bytes());
@@ -504,7 +508,12 @@ async fn exercise(
     );
     ensure!(cluster.hosts[3..]
         .iter()
-        .all(|host| host.resource_usage().host.controller.groups == 0));
+        .all(|host| RaftCellsOperator::new(host)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0));
     let early = RaftFleetTransitionSourceSealRequest {
         catalog_id: coordinator.catalog_id().into(),
         namespace_id: namespace.clone(),
@@ -556,8 +565,14 @@ async fn exercise(
         matches!(&refused, Err(error) if error.code == RaftFleetFailureCode::Conflict),
         "premature source quiescence: {refused:?}"
     );
-    let sample = cluster.hosts[first]
-        .inspect_peer_physical_inventory(cluster.hosts[first].identity().node, 1, TIMEOUT)
+    let sample = RaftCellsOperator::new(&cluster.hosts[first])
+        .inspect_peer_physical_inventory(
+            RaftCellsOperator::new(&cluster.hosts[first])
+                .identity()
+                .node,
+            1,
+            TIMEOUT,
+        )
         .await?;
     let inventory = sample
         .inventory
@@ -690,14 +705,25 @@ async fn exercise(
     if !live_retirement {
         let mut retired_through = LogIndex::new(0);
         for host in &cluster.hosts[..3] {
-            retired_through =
-                retired_through.max(host.group(cluster.history)?.status().await?.applied.index);
+            retired_through = retired_through.max(
+                RaftCellsOperator::new(host)
+                    .group(cluster.history)?
+                    .status()
+                    .await?
+                    .applied
+                    .index,
+            );
         }
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 let mut caught_up = true;
                 for host in &cluster.hosts[..3] {
-                    caught_up &= host.group(cluster.history)?.status().await?.applied.index
+                    caught_up &= RaftCellsOperator::new(host)
+                        .group(cluster.history)?
+                        .status()
+                        .await?
+                        .applied
+                        .index
                         >= retired_through;
                 }
                 if caught_up {
@@ -761,7 +787,7 @@ async fn exercise(
                 && read.version == original.version
                 && read.witness == original.witness
         );
-        ensure!(read.served_by_node == cluster.hosts[elected].identity());
+        ensure!(read.served_by_node == RaftCellsOperator::new(&cluster.hosts[elected]).identity());
         let updated = handle
             .command(
                 &handle.contract("Add")?,
@@ -788,7 +814,10 @@ async fn exercise(
                 NodeOutcome::Stopped(_)
             ));
             ensure!(
-                old.close().await?.mutation_outcomes
+                RaftCellsOperator::new(&old)
+                    .close()
+                    .await?
+                    .mutation_outcomes
                     == MutationOutcomes::NoUnresolvedLocalProducers
             );
             let fixture = &cluster.fixtures[i];
@@ -855,13 +884,17 @@ async fn exercise(
             cluster
                 .hosts
                 .iter()
-                .map(|host| host.identity())
+                .map(|host| RaftCellsOperator::new(host).identity())
                 .collect::<Vec<_>>()
                 == original_nodes
         );
         for host in &cluster.hosts[..3] {
-            let sample = host
-                .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+            let sample = RaftCellsOperator::new(host)
+                .inspect_peer_physical_inventory(
+                    RaftCellsOperator::new(host).identity().node,
+                    1,
+                    TIMEOUT,
+                )
                 .await?;
             ensure!(
                 sample.view.registered_histories == if colocated { 1 } else { 0 }
@@ -876,10 +909,13 @@ async fn exercise(
                 .context("retained source slot")?;
             ensure!(row.source_retirement_applied() && row.parked_retired_source());
             ensure!(matches!(
-                host.group(cluster.history)?.status().await,
+                RaftCellsOperator::new(host)
+                    .group(cluster.history)?
+                    .status()
+                    .await,
                 Err(cellar::application::consensus::RuntimeError::NotFound)
             ));
-            ensure!(!host.is_closed());
+            ensure!(!RaftCellsOperator::new(host).is_closed());
         }
     }
     if automatic {
@@ -906,16 +942,16 @@ async fn exercise(
     // ingress grants for its new boot before forwarding application requests.
     for destination in destinations.into_iter().collect::<BTreeSet<_>>() {
         for host in &cluster.hosts[destination..destination + 3] {
-            if host.identity().node == cluster.peers[0].node {
+            if RaftCellsOperator::new(host).identity().node == cluster.peers[0].node {
                 continue;
             }
-            host.grant_query_origin(NamespaceQueryOrigin {
+            RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
                 peer: cluster.peers[0].clone(),
             })?;
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
@@ -961,7 +997,7 @@ async fn exercise(
         ensure!(read.result == expected.result && read.version == expected.version);
         ensure!(cluster.hosts[*destination..*destination + 3]
             .iter()
-            .any(|host| host.identity() == read.served_by_node));
+            .any(|host| RaftCellsOperator::new(host).identity() == read.served_by_node));
         let archived = match first_write {
             Some(result) => result,
             None => archive_increment(&ingress, seed.retry)

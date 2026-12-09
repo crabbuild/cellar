@@ -2,7 +2,7 @@
 
 //! Cached advice cannot replace a current namespace command-origin grant.
 use super::*;
-use cellar::raft_hosting::NamespaceCommandOrigin;
+use cellar::raft_hosting::{NamespaceCommandOrigin, RaftCellsOperator};
 use cellar::raft_verification::TransportError;
 
 #[derive(Clone, Copy, Debug)]
@@ -15,7 +15,7 @@ enum Caller {
 pub(super) fn sql_stages(cluster: &nodes::Cluster) -> Result<u64> {
     let mut started = 0;
     for host in &cluster.managed.hosts[..INGRESS] {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         started += sample
             .operations
@@ -28,7 +28,7 @@ pub(super) fn sql_stages(cluster: &nodes::Cluster) -> Result<u64> {
 }
 
 fn outcomes(host: &RaftCells) -> Result<[u64; 2]> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     let mut values = [0; 2];
     for (index, name) in [
@@ -185,7 +185,12 @@ pub(super) async fn exercise(
         ensure!(callbacks.load(Ordering::Acquire) == expected_before);
         let revision = 2 + ordinal as u64 * 2;
         for host in &cluster.managed.hosts[..INGRESS] {
-            host.revoke_command_origin(group.cluster, group.namespace, origin.node, revision)?;
+            RaftCellsOperator::new(host).revoke_command_origin(
+                group.cluster,
+                group.namespace,
+                origin.node,
+                revision,
+            )?;
         }
         let pending = options(client_id, 2 + ordinal as u64, retry, Durability::Quorum)?;
         let before = sample(cluster)?;
@@ -261,7 +266,7 @@ pub(super) async fn exercise(
             };
             ensure!(
                 matches!(
-                    host.grant_command_origin(grant.clone()),
+                    RaftCellsOperator::new(host).grant_command_origin(grant.clone()),
                     Err(CellDispatchError::Transport(TransportError::StalePeer))
                 ),
                 "stale grant crossed revocation tombstone"
@@ -271,14 +276,14 @@ pub(super) async fn exercise(
             // Either installed trust boundary can reject this unverified boot.
             ensure!(
                 matches!(
-                    host.grant_command_origin(grant),
+                    RaftCellsOperator::new(host).grant_command_origin(grant),
                     Err(CellDispatchError::Transport(
                         TransportError::Refused | TransportError::StalePeer
                     ))
                 ),
                 "unverified process obtained an origin grant"
             );
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: group.cluster,
                 namespace: group.namespace,
                 revision: revision + 1,
@@ -360,7 +365,7 @@ pub(super) async fn exercise(
             "AUTHORITY_ROUTING_EVIDENCE {}",
             serde_json::json!({
                 "schema": 1, "case": "cached_advice_respects_origin_revocation", "caller": format!("{caller:?}"), "extents": rooted, "event": "verified",
-                "group": format!("{group:?}"), "origin": format!("{:?}", ingress.identity()), "revocation_revision": revision,
+                "group": format!("{group:?}"), "origin": format!("{:?}", RaftCellsOperator::new(ingress).identity()), "revocation_revision": revision,
                 "command": format!("{:?}", pending.id), "sdk_ambiguous": ambiguous, "ambiguous": true,
                 "routing_before": before, "routing_after_refusal": routing_after,
                 "proven_rejections": outcomes_after[0] - outcomes_before[0],
@@ -371,13 +376,18 @@ pub(super) async fn exercise(
                 "required": "S3", "achieved": format!("{:?}", restored.durability), "result_be": hex::encode(&restored.result),
                 "version": format!("{:?}", restored.version), "witness": format!("{:?}", restored.witness),
                 "http_replay": http_replay,
-                "ingress_ordinary": ingress.resource_usage().host.controller.ordinary,
-                "ingress_control": ingress.resource_usage().control,
+                "ingress_ordinary": RaftCellsOperator::new(ingress).resource_usage().host.controller.ordinary,
+                "ingress_control": RaftCellsOperator::new(ingress).resource_usage().control,
             })
         );
     }
     ensure!(
-        ingress.resource_usage().host.controller.groups == 0
+        RaftCellsOperator::new(ingress)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
             && callbacks.load(Ordering::Acquire) == 4
     );
     for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {

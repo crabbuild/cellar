@@ -4,6 +4,7 @@
 
 use super::rpc_progress::physical;
 use super::*;
+use cellar::raft_hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicBool;
 
 const SCRIPT: &str = "binding-writer-service";
@@ -170,7 +171,7 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
             let target_node = (source_node + 1) % cluster.hosts.len();
             let leader = managed_fixture::leader(&cluster.hosts, child_group).await?;
             if leader != target_node {
-                cluster.hosts[leader]
+                RaftCellsOperator::new(&cluster.hosts[leader])
                     .group(child_group)?
                     .transfer_leader(MemberId::new(target_node as u64 + 1)?)
                     .await?;
