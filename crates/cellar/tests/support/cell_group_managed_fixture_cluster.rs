@@ -74,6 +74,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         filesystem: Arc::new(cellar_ltx::DirectFileSystem),
         wall_clocks: f.wall_clocks.clone(),
         wall_clock: f.wall_clock.clone(),
+        node_lease_ttl_ms: f.node_lease_ttl_ms,
         effects: f.effects,
         cell_limits: f.cell_limits,
         sql_workers: f.sql_workers,
