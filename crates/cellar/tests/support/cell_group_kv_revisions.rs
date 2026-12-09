@@ -17,14 +17,18 @@ type Clocks = [Arc<AtomicI64>; 3];
 const CLOCK_PERIOD_MS: i64 = 10;
 
 // Case 30's backward step after a committed expiry: a read window of 2.5 s
-// within the measured 5.5 s lease budget.
+// within the measured 5.5 s lease budget, which assumes case 30's production
+// 10 s node lease. A voter stepped back by its lease TTL or more cannot renew,
+// so under the fixture's 1 s lease every voter fences within 1 s of the step.
 const REWIND_WINDOW_MS: i64 = 2_500;
 const MAX_REWIND_MS: i64 = 5_500;
+const NODE_LEASE_TTL_MS: u64 = 10_000;
 
 // The lagging voter trails the others within the 500 ms issuer-lead allowance.
 const LAG_MS: i64 = 300;
 
 fn controlled_clocks(fixture: &mut Fixture) -> Result<Clocks> {
+    fixture.node_lease_ttl_ms = Some(NODE_LEASE_TTL_MS);
     let overrides: Clocks = std::array::from_fn(|_| Arc::new(AtomicI64::new(0)));
     let wall = cellar::asyncrt::wall_ms();
     // This is the test observer's monotonic clock. Calling wall_ms in the
