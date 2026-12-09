@@ -5,6 +5,8 @@
 
 mod collection;
 mod pack;
+#[cfg(test)]
+mod tests;
 
 use super::{
     manifest::ManifestError,
@@ -42,6 +44,9 @@ pub struct ManifestPageStore {
     filesystem: Arc<dyn FileSystem>,
     inventory: BTreeMap<[u8; 32], PageEntry>,
     packs: BTreeMap<[u8; 32], Arc<Pack>>,
+    // Containers that failed validation. They are never indexed; a root that
+    // needs one of their pages refuses during its own verification.
+    discarded: BTreeMap<[u8; 32], Discarded>,
     usage: ManifestStoreUsage,
     max_pages: usize,
     max_bytes: u64,
@@ -88,6 +93,13 @@ impl Drop for DirectoryBatch<'_> {
             self.store.quarantined = true;
         }
     }
+}
+
+/// A discarded container keeps its physical charge until its unlink barrier.
+struct Discarded {
+    path: PathBuf,
+    pages: usize,
+    bytes: u64,
 }
 
 struct PageEntry {
@@ -179,6 +191,7 @@ impl ManifestPageStore {
             filesystem,
             inventory: BTreeMap::new(),
             packs: BTreeMap::new(),
+            discarded: BTreeMap::new(),
             usage: ManifestStoreUsage::default(),
             max_pages,
             max_bytes,
@@ -214,12 +227,30 @@ impl ManifestPageStore {
                 store.filesystem.remove_file(&path)?;
                 continue;
             }
-            let opened = Arc::new(pack::open(
+            let opened = match pack::open(
                 key,
                 path.clone(),
                 metadata.len,
                 &mut store.filesystem.open(&path)?,
-            )?);
+            ) {
+                Ok(opened) => Arc::new(opened),
+                Err(ManifestError::Invalid(_)) => {
+                    if store.discarded.len() >= max_pages {
+                        return Err(ManifestError::Limit);
+                    }
+                    store.charge(0, metadata.len, 1)?;
+                    store.discarded.insert(
+                        key,
+                        Discarded {
+                            path,
+                            pages: 0,
+                            bytes: metadata.len,
+                        },
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             store.charge(opened.records.len(), opened.length, 1)?;
             for record in opened.records.iter() {
                 // Crash between copy publication and old unlink can retain both
@@ -355,14 +386,22 @@ impl ManifestPageStore {
     }
 
     // The caller has already charged the complete file and quarantined the owner.
-    // Publication does not overwrite even an unindexed unexpected destination.
-    fn finish_pack(&self, pending: Pending) -> Result<Arc<Pack>, ManifestError> {
+    // Publication overwrites no destination except a discarded container.
+    fn finish_pack(&mut self, pending: Pending) -> Result<Arc<Pack>, ManifestError> {
         let id = pack::identity(&pending.records, pending.data_end);
         let path = self.directory.join(format!("{}.pack", hex::encode(id)));
         match self.filesystem.symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
-            Ok(_) => return Err(ManifestError::Invalid("page pack destination exists")),
+            Ok(_) => {
+                let Some(discarded) = self.discarded.remove(&id) else {
+                    return Err(ManifestError::Invalid("page pack destination exists"));
+                };
+                self.filesystem.remove_file(&discarded.path)?;
+                self.usage.pages -= discarded.pages;
+                self.usage.files -= 1;
+                self.usage.bytes -= discarded.bytes;
+            }
         }
         let mut file = pending
             .file
@@ -440,6 +479,57 @@ impl ManifestPageStore {
             .get(&key)
             .ok_or(ManifestError::Invalid("missing page"))?;
         self.read_pack(&expected.pack, expected.record)
+    }
+
+    /// Discard the container holding `key` when its record fails verification,
+    /// no barrier from this owner covers it and none of its pages is leased.
+    /// Recovery synchronizes every container a recovered root reaches, so such
+    /// a container holds only pages that no recovered root needs.
+    fn discard_torn(&mut self, key: [u8; 32]) -> Result<bool, ManifestError> {
+        let Some(entry) = self.inventory.get(&key) else {
+            return Ok(false);
+        };
+        let pack = entry.pack.clone();
+        if pack.persisted.load(Ordering::Acquire)
+            || pack.records.iter().any(|record| {
+                self.inventory.get(&record.key).is_some_and(|entry| {
+                    Arc::ptr_eq(&entry.pack, &pack) && Arc::strong_count(&entry.lease) > 1
+                })
+            })
+        {
+            return Ok(false);
+        }
+        match pack::read(
+            &mut self.filesystem.open(&pack.path)?,
+            pack.length,
+            entry.record,
+        ) {
+            Err(ManifestError::Invalid(_)) => (),
+            _ => return Ok(false),
+        }
+        if self.discarded.len() >= self.max_pages {
+            return Err(ManifestError::Limit);
+        }
+        for record in pack.records.iter() {
+            if self
+                .inventory
+                .get(&record.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.pack, &pack))
+            {
+                self.inventory.remove(&record.key);
+            }
+        }
+        self.packs.remove(&pack.id);
+        self.collection_scan = None;
+        self.discarded.insert(
+            pack.id,
+            Discarded {
+                path: pack.path.clone(),
+                pages: pack.records.len(),
+                bytes: pack.length,
+            },
+        );
+        Ok(true)
     }
 
     fn read_pack(&self, pack: &Pack, record: Record) -> Result<Vec<u8>, ManifestError> {
@@ -524,7 +614,7 @@ impl ManifestPageStore {
                 }
                 continue;
             }
-            if self.inventory.contains_key(key) {
+            if self.inventory.contains_key(key) && !self.discard_torn(*key)? {
                 if self.read(*key)? != *page {
                     return Err(ManifestError::Invalid("page collision"));
                 }
@@ -559,6 +649,9 @@ impl ManifestPageStore {
             .as_ref()
             .and_then(|b| b.pending.as_ref())
             .is_some_and(|p| p.records.iter().any(|r| r.key == key));
+        if !staged && self.inventory.contains_key(&key) {
+            self.discard_torn(key)?;
+        }
         if staged || self.inventory.contains_key(&key) {
             if self.read(key)? != bytes {
                 return Err(ManifestError::Invalid("page collision"));

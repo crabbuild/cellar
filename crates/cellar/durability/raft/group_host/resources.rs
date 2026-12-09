@@ -17,6 +17,10 @@ use cellar_ltx::{
 use rand::RngCore;
 use std::path::Path;
 
+// The materialized store's largest single reclamation; each extent batch also
+// rescans live roots, so fewer, larger batches bound startup work.
+const RECLAIM_BATCH: usize = 4096;
+
 #[derive(Clone)]
 pub(super) struct Images {
     directory: PathBuf,
@@ -184,11 +188,15 @@ impl Images {
         let images = self.clone();
         log.domain()
             .blocking(move || -> anyhow::Result<_> {
+                // Replay recreates files under deterministic names, so every
+                // name no recovered root pins is removed before replay starts.
                 if let Some(store) = &images.materialized {
                     store.retain_only(&[])?;
+                    while store.reclaim(RECLAIM_BATCH)?.files != 0 {}
                 }
                 if let Some(store) = &images.extents {
                     store.retain_only(&[])?;
+                    while store.reclaim(RECLAIM_BATCH)? != 0 {}
                 }
                 let inventory = images.extents.map(CollectibleExtents::serving);
                 drop(owners);

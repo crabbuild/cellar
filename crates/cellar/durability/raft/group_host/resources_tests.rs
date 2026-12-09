@@ -82,12 +82,22 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
         cache: None,
         accounting: None,
     };
-    // The engine has no groups: its complete recovered reference set is empty.
+    // The engine has no groups: its complete recovered reference set is empty,
+    // so adoption removes the orphan before any replay could recreate it.
     let inventories = images
         .adopt_recovered(&node.log, &[], &[])
         .await?
         .into_iter()
         .collect();
+    assert_eq!(store.usage()?.objects, 0);
+    let orphan = store.clone();
+    node.domain
+        .blocking(move || -> anyhow::Result<_> {
+            let bytes = vec![8; 4096];
+            orphan.put_extent_bytes(ExtentId::of(&bytes)?, &bytes)?;
+            Ok(())
+        })?
+        .await??;
     let collection = Collection::new(inventories)?.ok_or_else(|| anyhow::anyhow!("collection"))?;
     let observer = collection.observer();
     *gate.sync_path.lock().unwrap() = Some(directory);

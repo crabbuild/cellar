@@ -176,19 +176,26 @@ serialized behind outstanding persistence.
 
 ### Recovery and replay
 
-On open, the durable root is selected and verified as today. Then:
+On open, the durable root is selected and verified as today. Every file a
+torn write can leave was written after the last flush, so no recovered root
+references it. Recovery already re-synchronizes every pack, image and extent
+that a recovered root reaches, which is what distinguishes the two kinds of
+file:
 
-- `page_store::open` deletes packs that fail validation and are not
-  referenced by the durable root, instead of refusing; a referenced pack that
-  fails still refuses. Validation covers page payloads, not only the pack's
-  framing.
-- Image and extent stores delete and rebuild a non-retained entry whose
-  verification fails when replay recreates it under the same deterministic
-  name.
-- Unreferenced files are reclaimed before the owner attaches, so replay never
-  meets a stale file. Reclaim retains every root that recovery keeps, not only
-  the durable root: retained checkpoints, archive and snapshot sources, and
-  topology-transition roots.
+- `ManifestPageStore::open` sets aside a pack whose framing fails validation
+  instead of refusing. The pack stays charged but is never indexed, so a root
+  that needs one of its pages still refuses during its own verification.
+  Replay may publish a pack with the same identity over a discarded one, and
+  collection unlinks the rest.
+- A page write that finds its key already indexed, in a pack that no barrier
+  from the current owner covers and none of whose pages is leased, discards
+  that pack when the existing record fails its digest, and writes the page
+  afresh. A failing record in a pack a recovered root reached still refuses.
+- Materialized images and extents are reclaimed before replay. Startup adoption
+  already replaces filename-derived references with the recovered roots' pins;
+  it now drains both reclaimers to completion before the controller starts, so
+  replay never meets a stale image, extent or extent root at a deterministic
+  name. This removes only what the background collector would remove.
 
 RawNode starts with `applied` at the durable root and re-delivers the
 committed entries above it through ordinary apply.
