@@ -27893,3 +27893,152 @@ Both passed on #345's head `a61fc260e`. Since then the source gained #341 to
 On that volume, `F_FULLFSYNC` of a 4 KiB write took a median 12.9 ms, against
 2.9 ms on the internal disk; Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
 The RustFS variants did not run.
+
+## CG-17 source-proven KV reads — 2026-12-08
+
+This is development evidence, not acceptance. Source: `claude/cg17-kv-source-read`
+on main `3be19da6e`.
+
+The managed extent-S3 KV clock case missed its rewind window twice under host
+builds: `mes1-10` at `9a9ecb2fa` spent 21,637 ms in one SDK readback with
+1,344 ms left, and the `7804b1553` rerun's readback batch took 1,943 ms with
+1,600 ms left ([record](#cg-17-p0-kv-clock-rerun--2026-12-08)). In both, the
+stateful get waited for four serial durable steps: the source's prepared intent,
+the target reservation, the source arm and the child's command receipt. A KV
+get or list on an initialized namespace writes nothing durable, so the
+journaled child protected no effect.
+
+### Delivered
+
+- A stateful source's inline-sized `__kvGet` or `__kvList` reads the target on
+  the source-proven query route, chosen in `call_at` before any publication
+  ([design](named-bindings.md#source-proven-kv-reads)).
+- Only the callback's fallback marker re-enters the journaled command: an
+  uninitialized namespace, an external value or a reply over the result budget.
+  The command keeps the ordinal reserved when the call started and charges no
+  second subrequest. Every other error keeps its cause.
+- The design note states the TTL guarantee with member clock skew: after a
+  sweep commits a cutoff covering a key's expiry, no linearizable read returns
+  the key. Before that commit, absence rests on the observing member's clock,
+  as it does for stateless inline reads and the journaled command. It traces
+  the leader read and a follower-fallback read to the same cutoff check.
+- The clock drill reads get and list on both source paths. It checks absence on
+  the old leader after the rewind, then moves leadership to a member trailing
+  the others by 300 ms and checks absence again. The stateful read there must
+  append nothing to the target group.
+- The inline-read qualification adds stateful reads that append nothing, the
+  fallbacks that keep their command, and stateful refusals during an archive
+  outage. A unit test drives the read callback with rows a bounded sweep leaves
+  on disk and a member clock behind the committed cutoff.
+- The [main-173 note](three-node-primitive-main-173-2026-11-15.md) no longer
+  says KV reads mutate TTL or metrics state.
+
+### Lab evidence at `7804b1553`
+
+A traced rerun of the clock case passed in 189.8 s on a loaded host
+(overlapped: load up to 12.41, other checkouts building). Its SDK readback
+after the rewind used 1,052 ms of the 1,874 ms window, in four steps of 268,
+324, 244 and 215 ms. The two source checkpoints waited 174 and 184 ms for S3
+archive coverage. The [latency section](named-bindings.md#latency) has the
+run-wide distribution.
+
+### Lab evidence at `582e0fe8c`
+
+The runner used the same Docker lab, Colima profile and RustFS voters as the
+`7804b1553` rerun, with an image built from `git archive` of the revision.
+Deadlines, the rewind window and the 5,500 ms rewind budget are unchanged.
+Voters also logged checkpoint and group-archive phases.
+
+| Attempt | Host | Result |
+| --- | --- | --- |
+| `kv-binding-clock-mes1-1` on `582e0fe8c` | Load 9.0 at the start, 19.2 at 21:11:25Z and 34.8 by 21:12:56Z. The USB build disk averaged 1,074 tps (max 3,857) under Spotlight indexing. Another checkout's `cellar-xtask` started at 21:11:45Z; no Cargo build was sampled. Overlapped and disturbed. | **Failed** in 181.2 s with `KV expiry witness ran out of the 5500 ms rewind budget`, before the rewind. The last committed cutoff covered one of three keys. |
+
+A second attempt was deferred until the host is fixed. Spotlight indexing
+still saturated the USB disk, and another agent's image builds were running in
+the shared lab VM.
+
+The failure is in the idle-expiry witness, which sends no KV request. It waits
+for alarm-driven sweeps to commit a cutoff that covers every key. The cutoff
+at index 52 covered the first key; the other two expired 176 and 619 ms after
+it. At minimum S3 each sweep waits for its group's archive publication, and a
+group publishes one index at a time. Index 52's publication took 4,029 ms,
+2,880 ms of it in S3 verification. The next sweep's publication started after
+the budget had run out and took 3,636 ms, 2,637 ms verifying. Earlier in the
+same run, publications across all groups had 30-second medians of 81 and
+113 ms, with a maximum of 394 ms. The read route is not on this path, so the
+attempt gives no product verdict.
+
+Before the idle wait, the drill's original readbacks took the read route.
+Their dispatch times include the probe invocation's own completion: its result
+commit and one archive publication of the source group, as the journaled get
+also paid. All were measured on the disturbed host.
+
+| Call | Dispatch | Source proof | Query | After the callback |
+| --- | ---: | ---: | ---: | ---: |
+| `get` | 304 ms | 138 ms | 25 ms | 139 ms |
+| `get` | 299 ms | 127 ms | 16 ms | 151 ms |
+| `getWithMetadata` | 410 ms | 114 ms | 17 ms | 278 ms |
+| `getMany` | 310 ms | 159 ms | 19 ms | 130 ms |
+| `getManyWithMetadata` | 300 ms | 151 ms | 18 ms | 130 ms |
+| `list` | 283 ms | 128 ms | 16 ms | 137 ms |
+| `list` through a follower | 756 ms | 177 ms | 21 ms | 556 ms |
+
+On the journaled route at `7804b1553`, the drill's SDK reads took
+751–1,312 ms: gets had a 1,156 ms median (n=5) and lists took 891 and 915 ms. Both hosts
+were loaded, so the comparison is not controlled. The follower list's extra time came after its callback returned: its
+completion publication launched 361 ms later, a gap the trace does not cover,
+then took 191 ms. The first get read a streamed value. It took the read route
+(132 ms of proof, 20 ms of query), then the designed fallback into the
+journaled command, for 1,839 ms in all. The run prepared one journaled
+`__kvGet` and no journaled `__kvList`.
+
+### Verified
+
+At `2ec7d2976`; `582e0fe8c` only drops an always-true check from `call_at`.
+
+- 11 KV and binding unit tests pass, including
+  `inline_reads_hide_unswept_rows_behind_a_cutoff_ahead_of_the_member_clock`.
+- `cargo clippy -p cellar-main --all-targets --all-features --locked -- -D warnings`
+  passes.
+- `cargo check-layout`, `python3 tools/docs/check.py` and
+  `python3 tools/check_native_dependencies.py` pass.
+
+### CI at `582e0fe8c`
+
+#342 merged while its CI was still queued, so the KV tests it changed had not
+run. On the 3.14 shards of
+[run 48132236106](https://github.com/crabbuild/cellar/actions/runs/48132236106),
+12 of the 13 KV tests passed. `kv_inline_reads_require_current_archive_and_quorum`
+failed in both image modes: the first stateful read after the archive outage
+was refused with `SequenceGap { next: 4 }`.
+
+The test fixture caused the failure. `StatefulSource` advanced its sequence
+before every command. The outage `Read` at sequence 4 was refused definitely
+and committed nothing, so the cell refused the next `List` and the
+post-recovery `Read` for the gap. The outage loop accepted any reply except
+`true`, so the `List` refusal never tested archive coverage. #352 makes the
+fixture follow the receipt contract; its local runs are listed there.
+
+The run's other failures do not trace to #342:
+
+- `old_lookup_cannot_resurrect_parent`,
+  `outbox_claim_and_intent_share_the_first_source_proof`,
+  `retained_event_activation_uses_locators_but_requires_current_quorum`,
+  `owned_queue_callbacks_do_not_repeat_discovery_sql` and the
+  `native_raft_daemon` startup also failed on main at `3be19da6e`
+  (run 48104758784).
+- `sdk_many_cells_share_group` failed in run 48011440937, before #342.
+- #346 and #347 fixed shard 6's two failures.
+- `fenced_provider_maintenance_recovers_without_application_requests`,
+  `repair_preserves_failure_domains_and_reserve` and
+  `admitted_balance_yields_to_repair_across_controller_restart` reach no KV
+  binding.
+
+### Not run or not closed
+
+- A clean extent-S3 clock run on the read route. The witness phase that
+  failed in attempt 1 needs a host where archive verification is not
+  saturated.
+- The fixture fix in #352 is a draft. Two other tests that use the fixture
+  still fail on the USB-disk host, and their classification is open.
+- The run's 3.14t shards were still running when this record was written.
