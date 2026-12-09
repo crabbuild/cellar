@@ -604,8 +604,13 @@ impl StatefulSource {
         })
     }
 
+    /// Sends the next command under the cell's sequence contract. A reply, or a
+    /// definite `Interrupted` of this command, uses up its number. Any other
+    /// definite refusal did not commit, so the next command reuses the number.
+    /// An ambiguous outcome may have committed, and only the identical command
+    /// may resend its number, so the fixture stops there.
     async fn call(&mut self, cluster: &ManagedCluster, method: &str) -> Result<Vec<u8>> {
-        self.sequence += 1;
+        let sequence = self.sequence + 1;
         let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
         let source = cluster.hosts[leader].cell(self.history.clone())?;
         let start = cellar::asyncrt::mono_ms();
@@ -613,7 +618,7 @@ impl StatefulSource {
             .command(
                 &source.contract(method)?,
                 b"null".to_vec(),
-                bindings::options(self.sequence, Durability::Quorum)?,
+                bindings::options(sequence, Durability::Quorum)?,
             )
             .await;
         eprintln!(
@@ -621,9 +626,26 @@ impl StatefulSource {
             cellar::asyncrt::mono_ms() - start,
             reply.is_ok()
         );
-        Ok(reply
-            .with_context(|| format!("stateful KV {method}"))?
-            .result)
+        let error = match reply {
+            Ok(reply) => {
+                self.sequence = sequence;
+                return Ok(reply.result);
+            }
+            Err(error) => error,
+        };
+        ensure!(
+            !error.ambiguous,
+            "stateful KV {method}: ambiguous outcome at sequence {sequence}: {error}"
+        );
+        // Only an interruption of this command commits its number, as in
+        // `CellCommandError::proves_interruption`.
+        if matches!(
+            error.cause.refusal(),
+            Some(CommandFailure::Interrupted { command, .. }) if *command == error.command
+        ) {
+            self.sequence = sequence;
+        }
+        Err(error).with_context(|| format!("stateful KV {method}"))
     }
 
     async fn ok(&mut self, cluster: &ManagedCluster, method: &str) -> Result<()> {
