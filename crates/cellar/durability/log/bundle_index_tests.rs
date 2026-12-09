@@ -125,9 +125,8 @@ impl LogTransport for NoPeers {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evicted_row_metadata_reloads_persisted_rows_and_rejects_corruption() -> anyhow::Result<()>
 {
-    use crate::sdk::{
-        ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, Replication, ReplicationOptions,
-    };
+    use crate::ltx_replication::Replication;
+    use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
     use cellar_ltx::{bundle, ltx, TXID};
 
     let directory = tempfile::tempdir()?;
@@ -251,9 +250,8 @@ fn idle_sweep_widens_only_after_cycles_without_work() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bundle_gc_skips_its_listing_only_while_an_empty_prefix_is_provably_unchanged(
 ) -> anyhow::Result<()> {
-    use crate::sdk::{
-        ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, Replication, ReplicationOptions,
-    };
+    use crate::ltx_replication::Replication;
+    use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
 
     let directory = tempfile::tempdir()?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());

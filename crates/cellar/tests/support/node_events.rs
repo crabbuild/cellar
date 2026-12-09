@@ -3879,7 +3879,7 @@ async fn named_bindings_resolve_grants_and_pin_uuid_across_recreation() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn console_event_adapters_use_signed_owner_routes_and_guarded_receipts() -> Result<()> {
-    use cellar::management::{EventStreamAction, FleetClient, OutboxAction};
+    use cellar::fleet::management::{EventStreamAction, FleetClient, OutboxAction};
     use serde_json::json;
 
     let directory = tempfile::tempdir()?;
@@ -4192,7 +4192,7 @@ async fn console_event_adapters_use_signed_owner_routes_and_guarded_receipts() -
             }
             // Restore the declaration before exercising new lifecycle adapters.
             bucket.put("deploy/embedded-node/current.json",serde_json::to_vec(&json!({"version":"v1","prefix":"deploy/embedded-node/v1","rollout":{"percent":100}}))?).await?;
-            let inventory=console.event_inventory_page("console-test",cellar::management::PageRequest {prefix:Some("Account:".into()),limit:Some(1),cursor:None}).await?;
+            let inventory=console.event_inventory_page("console-test",cellar::fleet::management::PageRequest {prefix:Some("Account:".into()),limit:Some(1),cursor:None}).await?;
             ensure!(inventory["scanned_prefixes"] == 1 && inventory["complete_probes"] == true);
             ensure!(inventory["records"][0]["inventory"]["data"]["incarnation"] == page["incarnation"]);
             ensure!(inventory["totals"]["observed_gauges"]["sources"] == "1");

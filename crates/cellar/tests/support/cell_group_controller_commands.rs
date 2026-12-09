@@ -3,6 +3,7 @@
 //! Response lifetimes through real TLS, Raft Engine, SQLite and physical apply.
 use super::apply_faults::physical;
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,

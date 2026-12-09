@@ -227,7 +227,7 @@ responsibilities at that boundary. See the
 [implementation status](../../../../docs/design/multi-raft/cell-groups/progress.md)
 for the exact qualification boundary.
 
-Managed empty hosts expose `RaftCells::inspect_peer_node` under rooted fleet
+Managed empty hosts expose `RaftCellsOperator::inspect_peer_node` under rooted fleet
 trust. It authenticates both physical processes and a requested minimum installed
 trust revision without constructing a cell. Current enrollment state/epoch is
 separate from startup enrollment, and metadata grants no membership, capacity
@@ -341,7 +341,7 @@ Already sealed capabilities update checkpoint retention through metadata only,
 so the async Raft driver does not wait for inventory I/O. Physical mutations
 serialize on blocking owners. Each cell's disposable cache is outside the
 inventory, and the node's shared cache scratch pool bounds those files.
-`RaftCells::resource_usage().extents` reports actual inventory counters through
+`RaftCellsOperator::resource_usage().extents` reports actual inventory counters through
 a weak observer that releases the directory lock after joined shutdown.
 
 Both representations use the existing physical image owner for committed
@@ -612,7 +612,7 @@ This is an internal marker-1 hard cutover. The namespace protocol identity is
 is refused before attachment. Use a fresh experimental namespace/storage prefix
 and local Raft state. There is no old-format reader or migration path.
 
-`Node::start_raft_service` starts its runtime parked, including recovered groups.
+`NodeRaft::start_raft_service` starts its runtime parked, including recovered groups.
 No RawNode exists or votes until verified attachment. `RaftRuntime::start` retains
 its direct trusted-embedding/verification behavior; normal node integration uses
 `start_parked` and catalog permits. This adapter currently rereads claims on
@@ -777,7 +777,7 @@ strengthen. Cancellation retains a submitted producer; unsubmitted work stays
 pinned until the callback joins and its private mutations are discarded. A new
 term and applied startup barrier are required to reconcile an unresolved
 submission. Closing records unfinished identity and refuses further output.
-`Node::start_raft_cells` installs registered groups in the node's execution
+`NodeRaft::start_raft_cells` installs registered groups in the node's execution
 domain. `group_host/mod.rs` owns canonical namespace/group startup; the shared controller
 owns serial group apply and bounded cell command producers. `host.rs` retains
 physical configuration and observation values;
@@ -1173,7 +1173,7 @@ Transport close stops admission and joins its counted resource owners. Execution
 domain shutdown also joins their task registry. A retained closed transport
 handle does not retain its exclusive runtime claim. Registry poison closes
 admission while cleanup still waits for the actual resource owners.
-`Node::start_raft_service`
+`NodeRaft::start_raft_service`
 uses the embedded node's existing execution domain, filesystem and peer secret,
 and the node's `raft` storage directory. It supplies infrastructure handles;
 namespace/SDK command and query registration remain separate work. An embedded
@@ -1571,7 +1571,7 @@ it cannot recover through native snapshots.
 The default logical image limit is 64 MiB. For a larger fully materialized
 image, configure every replica with
 `config.with_materialized_image_limit(256 * 1024 * 1024)?` before
-`Node::start_raft_cells`. The opt-in maximum is decimal 10 GB
+`NodeRaft::start_raft_cells`. The opt-in maximum is decimal 10 GB
 (10,000,000,000 bytes). This method coordinates
 execution, apply/decoder geometry, snapshot and archive sizes, generation disk
 admission, archive scratch space and transport working-memory reservations.

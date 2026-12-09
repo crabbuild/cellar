@@ -12,7 +12,7 @@ impl RaftCells {
             cellar_logic::consensus::NamespaceId,
         )],
     ) -> Result<[u8; 32], RuntimeError> {
-        if self.is_closed() || self.handle.admission.is_draining() {
+        if RaftCellsOperator::new(self).is_closed() || self.handle.admission.is_draining() {
             return Err(RuntimeError::Closed);
         }
         self.handle.core.controller.partition_revision(scopes)
@@ -29,7 +29,7 @@ impl RaftCells {
         capacity: usize,
         limit: usize,
     ) -> Result<crate::raft::cell_groups::PartitionGroupPage, RuntimeError> {
-        if self.is_closed() || self.handle.admission.is_draining() {
+        if RaftCellsOperator::new(self).is_closed() || self.handle.admission.is_draining() {
             return Err(RuntimeError::Closed);
         }
         self.handle
@@ -126,7 +126,7 @@ impl RaftGroupHandle {
     /// owner. None means no installed archive owner. Even a published cut grants
     /// no retained physical coverage or authority to compact the local log.
     pub fn archive_status(&self) -> Result<Option<CellGroupArchiveStatus>, RuntimeError> {
-        if self.owner.is_closed() {
+        if RaftCellsOperator::new(&self.owner).is_closed() {
             return Err(RuntimeError::Closed);
         }
         self.owner

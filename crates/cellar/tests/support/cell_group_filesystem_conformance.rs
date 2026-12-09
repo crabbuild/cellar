@@ -3,6 +3,7 @@
 //! Run the public native filesystem assertions on real shared RF3 storage.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{
     filesystem::{Directory, Errno, Filesystem, Policy},
     Storage,
@@ -222,7 +223,7 @@ async fn check_state(
         "business": {"saved":true},
     });
     ensure!(
-        result.served_by_node.node == follower.identity().node
+        result.served_by_node.node == RaftCellsOperator::new(follower).identity().node
             && serde_json::from_slice::<serde_json::Value>(&result.result)? == expected,
         "independent filesystem bytes or atomic business state changed"
     );

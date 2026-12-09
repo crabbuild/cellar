@@ -9,6 +9,7 @@
 use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -793,7 +794,7 @@ impl Calls {
 impl Calls {
     async fn transfer_leadership(&self, cluster: &ManagedCluster) -> Result<()> {
         let leader = self.leader(cluster).await?;
-        let group = cluster.hosts[leader].group(cluster.history)?;
+        let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
         let status = group.replication_status(TIMEOUT).await?;
         let next = (leader + 1) % cluster.hosts.len();
         group
@@ -826,7 +827,7 @@ impl Calls {
             matches!(outcome, NodeOutcome::Stopped(_)),
             "leader shutdown: {outcome:?}"
         );
-        host.close().await?;
+        RaftCellsOperator::new(&host).close().await?;
         Ok(())
     }
 }

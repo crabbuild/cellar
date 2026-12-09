@@ -2,9 +2,10 @@
 
 //! A real learner configuration overtakes reads queued behind follower apply.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn admitted_data(host: &RaftCells) -> Result<u64> {
-    let observation = host.performance();
+    let observation = RaftCellsOperator::new(host).performance();
     ensure!(observation.available && !observation.saturated);
     observation
         .operations
@@ -62,8 +63,11 @@ impl Drill<'_> {
         let permit = catalog
             .authorize_membership(&cut, &cluster.history, TIMEOUT)
             .await?;
-        let group = cluster.hosts[1].group(cluster.history)?;
-        let before_configuration = self.host().group(cluster.history)?.observe(TIMEOUT).await?;
+        let group = RaftCellsOperator::new(&cluster.hosts[1]).group(cluster.history)?;
+        let before_configuration = RaftCellsOperator::new(self.host())
+            .group(cluster.history)?
+            .observe(TIMEOUT)
+            .await?;
         ensure!(before_configuration.status.leader == Some(2));
         // A real S3 mutation holds this follower's persistence/apply turn while
         // the other two original voters continue. Reads precede the actual
@@ -78,7 +82,11 @@ impl Drill<'_> {
         ensure!(first_receipt.version.sequence > expected[0].version.sequence);
         let before_reads = self.sample()?;
         let before_callbacks = self.callbacks.queries.load(Ordering::Acquire);
-        let ordinary = self.host().resource_usage().host.controller.ordinary;
+        let ordinary = RaftCellsOperator::new(self.host())
+            .resource_usage()
+            .host
+            .controller
+            .ordinary;
         ensure!(ordinary.items == 0 && ordinary.max_items == 2);
         let mut reads = Waiters::default();
         reads.start(0, self.read(ingress[0], "one"));
@@ -86,12 +94,15 @@ impl Drill<'_> {
         self.wait(
             "two bounded public reads precede the real configuration cut",
             || {
-                let usage = self.host().resource_usage();
+                let usage = RaftCellsOperator::new(self.host()).resource_usage();
                 Ok(usage.runtime.read_pins.items == 2 && usage.host.controller.ordinary.items == 2)
             },
         )
         .await?;
-        self.host().group(cluster.history)?.status().await?;
+        RaftCellsOperator::new(self.host())
+            .group(cluster.history)?
+            .status()
+            .await?;
         ensure!(self.sample()? == before_reads);
         ensure!(self.callbacks.queries.load(Ordering::Acquire) == before_callbacks);
         self.evidence("configuration_reads_admitted_behind_apply")
@@ -116,7 +127,7 @@ impl Drill<'_> {
         )
         .await?;
         ensure!(
-            self.host()
+            RaftCellsOperator::new(self.host())
                 .group(cluster.history)?
                 .observe(TIMEOUT)
                 .await?
@@ -138,14 +149,21 @@ impl Drill<'_> {
         );
         ensure!(self.sample()? == [before_reads[0] + 1, before_reads[1] + 1]);
         ensure!(self.callbacks.queries.load(Ordering::Acquire) == before_callbacks);
-        let after = self.host().group(cluster.history)?.observe(TIMEOUT).await?;
+        let after = RaftCellsOperator::new(self.host())
+            .group(cluster.history)?
+            .observe(TIMEOUT)
+            .await?;
         ensure!(
             after.membership_revision == revision
                 && after.status.term == before_configuration.status.term
         );
         self.drained().await?;
         self.evidence("configuration_refused_and_drained").await?;
-        let current = self.host().resource_usage().host.controller.ordinary;
+        let current = RaftCellsOperator::new(self.host())
+            .resource_usage()
+            .host
+            .controller
+            .ordinary;
         ensure!(current.max_items == ordinary.max_items && current.max_bytes == ordinary.max_bytes);
         // These reads were refused under their original generation. A fresh
         // invocation can obtain a fresh proof under the applied configuration.

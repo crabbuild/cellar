@@ -20,7 +20,7 @@ flowchart LR
 
 - This is the SDK contract delivered across MR-06 through MR-12.
 - Restricted `RaftClass`, `CommandContext`, `QueryContext` and operation registration are now exported through `cellar::sdk`.
-- `Node::start_raft_cells`, public command/query handles and receipts connect Quorum/S3 commands and committed-image reads to node-owned producers.
+- `NodeRaft::start_raft_cells`, public command/query handles and receipts connect Quorum/S3 commands and committed-image reads to node-owned producers.
 - The counter example in `examples/raft-counter/README.md` uses both native HTTP and Axum.
 - Local Stale, AtLeast and safe ReadIndex paths are implemented and qualified in MR-08, including bounded replica routing and explicit same-consistency leader fallback.
 - MR-09 connects S3 output gates, stronger receipt retries and archive image restoration, qualified in the [archive audit](archive-audit.md).
@@ -113,7 +113,7 @@ counters. Missing binding, identity or counters refuse; startup never replaces
 them. Neither a prepared intent nor an opened archive supplies a learner seed,
 fresh quorum, local reclamation proof or disaster fencing authority.
 
-`RaftCells::identity` exposes the immutable node/disk/process tuple as metadata.
+`RaftCellsOperator::identity` exposes the immutable node/disk/process tuple as metadata.
 For example, an ingress can combine its complete process generation with a
 checked sequence to allocate query invocation IDs shared by native and Axum
 handlers. Identity metadata does not authorize a stale process to serve or restart.

@@ -3,6 +3,7 @@
 //! Real node workers share the existing SQLite/image fixture and engine owners.
 
 use super::*;
+use cellar::raft::hosting::RaftPerformanceSnapshot;
 use std::collections::BTreeMap;
 
 #[path = "cell_group_archive_intents.rs"]

@@ -7,6 +7,7 @@ use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::catalog::RangeDirectory;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::{
     ClusterId, DiskLineage, EngineInstanceId, IncarnationId, NodeIdentity, ProcessGeneration,
     ProposalId,
@@ -123,7 +124,7 @@ impl FleetCatalog {
                 return Ok(admission);
             }
         };
-        let observation = observer
+        let observation = RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(
                 target.node(),
                 snapshot.revision(),

@@ -3,6 +3,7 @@
 //! Recover expired binding obligations while all original hosts keep running.
 
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 
 const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
 
@@ -72,7 +73,7 @@ async fn run_case(
                 .await.context("live recovery source enrollment")?;
             let original = bindings::options(1, minimum)?;
             ensure!(original.timeout == TIMEOUT);
-            let initial: Vec<_> = cluster.hosts.iter().map(RaftCells::performance).collect();
+            let initial: Vec<_> = cluster.hosts.iter().map(|cells| RaftCellsOperator::new(cells).performance()).collect();
             let (method, target_name, next_method, before, after) = match cut {
                 Cut::Checkpoint => ("Abandon", "held-target", "Again", b"1".as_slice(), 3),
                 Cut::Unused => (
@@ -87,7 +88,7 @@ async fn run_case(
             #[cfg(feature = "qualification-sql-reply-loss")]
             let settlement = lose_settlement.then(|| {
                 let store = observed_store.clone();
-                cellar::binding_settlement_probe::Arm::new(
+                cellar::raft::verification::binding_settlement_probe::Arm::new(
                     source.history().clone(),
                     original.id,
                     Box::new(move || store.deny_group_archive_writes.store(true, Ordering::Release)),
@@ -161,7 +162,7 @@ async fn run_case(
             loop {
                 let mut observed = false;
                 for (host, initial) in cluster.hosts.iter().zip(&initial) {
-                    let current = host.performance();
+                    let current = RaftCellsOperator::new(host).performance();
                     ensure!(current.available && !current.saturated && initial.available && !initial.saturated,
                         "recovery observations must be available and unsaturated");
                     ensure!(current.source == initial.source, "a voter owner restarted during live recovery");
@@ -248,7 +249,7 @@ async fn run_case(
                 observer.rejected.load(Ordering::Acquire) == rejected_before_recovery,
                 "recovery or parent replay redispatched the refusing target callback"
             );
-            let before_next: Vec<_> = cluster.hosts.iter().map(RaftCells::performance).collect();
+            let before_next: Vec<_> = cluster.hosts.iter().map(|cells| RaftCellsOperator::new(cells).performance()).collect();
             let before_reads = store_reads(&observed_store);
             let result = source
                 .command(
@@ -359,7 +360,7 @@ fn progress(hosts: &[RaftCells], before: &[RaftPerformanceSnapshot]) -> serde_js
         .iter()
         .zip(before)
         .map(|(host, before)| {
-            let after = host.performance();
+            let after = RaftCellsOperator::new(host).performance();
             let counters: Vec<_> = after
                 .counters
                 .iter()

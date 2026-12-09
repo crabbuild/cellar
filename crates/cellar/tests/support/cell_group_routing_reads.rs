@@ -4,6 +4,7 @@
 use super::read_gate as gate;
 use super::*;
 use crate::storage_fault;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 
@@ -106,7 +107,7 @@ impl Drill<'_> {
     }
 
     fn sample(&self) -> Result<[u64; 2]> {
-        let snapshot = self.host().performance();
+        let snapshot = RaftCellsOperator::new(self.host()).performance();
         ensure!(snapshot.available && !snapshot.saturated);
         let mut values = [0; 2];
         for (n, name) in [
@@ -128,7 +129,7 @@ impl Drill<'_> {
 
     async fn drained(&self) -> Result<()> {
         self.wait("join physical query owners", || {
-            let usage = self.host().resource_usage();
+            let usage = RaftCellsOperator::new(self.host()).resource_usage();
             Ok(usage.runtime.read_pins.items == 0 && usage.host.controller.ordinary.items == 0)
         })
         .await
@@ -307,7 +308,7 @@ impl Drill<'_> {
             .await
             .context("public cohort find current leader")?;
         if old != target {
-            self.cluster.managed.hosts[old]
+            RaftCellsOperator::new(&self.cluster.managed.hosts[old])
                 .group(self.cluster.managed.history)
                 .with_context(|| format!("public cohort source group {old}"))?
                 .transfer_leader(MemberId::new(target as u64 + 1)?)
@@ -316,7 +317,7 @@ impl Drill<'_> {
         }
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let status = self.cluster.managed.hosts[target]
+                let status = RaftCellsOperator::new(&self.cluster.managed.hosts[target])
                     .group(self.cluster.managed.history)?
                     .status()
                     .await?;
@@ -331,14 +332,13 @@ impl Drill<'_> {
     }
 
     async fn caught_up(&self, leader: usize) -> Result<()> {
-        let floor = self.cluster.managed.hosts[leader]
+        let floor = RaftCellsOperator::new(&self.cluster.managed.hosts[leader])
             .group(self.cluster.managed.history)?
             .status()
             .await?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let local = self
-                    .host()
+                let local = RaftCellsOperator::new(self.host())
                     .group(self.cluster.managed.history)?
                     .status()
                     .await?;
@@ -365,23 +365,25 @@ impl Drill<'_> {
         self.caught_up(1).await?;
         self.evidence(&format!("prequeued_start_{ingress:?}_cancel={cancel}"))
             .await?;
-        let old_term = self
-            .host()
+        let old_term = RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()
             .await?
             .term;
         let before = self.sample()?;
-        let ordinary = self.host().resource_usage().host.controller.ordinary;
+        let ordinary = RaftCellsOperator::new(self.host())
+            .resource_usage()
+            .host
+            .controller
+            .ordinary;
         ensure!(ordinary.items == 0 && ordinary.max_items == 2);
         let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
-        self.cluster.managed.hosts[1]
+        RaftCellsOperator::new(&self.cluster.managed.hosts[1])
             .group(self.cluster.managed.history)?
             .transfer_leader(MemberId::new(1)?)
             .await?;
         tokio::time::timeout(TIMEOUT, self.filesystem.entered.notified()).await?;
-        let held_status = self
-            .host()
+        let held_status = RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()
             .await?;
@@ -393,10 +395,10 @@ impl Drill<'_> {
         let mut reads = Waiters::default();
         reads.start(0, self.read(ingress, "one"));
         reads.start(1, self.read(ingress, "two"));
-        let group = self.host().group(self.cluster.managed.history)?;
+        let group = RaftCellsOperator::new(self.host()).group(self.cluster.managed.history)?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let usage = self.host().resource_usage();
+                let usage = RaftCellsOperator::new(self.host()).resource_usage();
                 if usage.runtime.read_pins.items == 2
                     && usage.host.controller.ordinary.items == 2
                     && group.observe(TIMEOUT).await?.queued_linearizable_reads == 2
@@ -414,7 +416,12 @@ impl Drill<'_> {
         drop(sync);
         self.wait("cohort selected separate image pins", || {
             Ok(self.callbacks.entered().is_some()
-                && self.host().resource_usage().runtime.read_pins.items == 2)
+                && RaftCellsOperator::new(self.host())
+                    .resource_usage()
+                    .runtime
+                    .read_pins
+                    .items
+                    == 2)
         })
         .await?;
         let after = self.sample()?;
@@ -436,7 +443,7 @@ impl Drill<'_> {
         } else {
             None
         };
-        let retained = self.host().resource_usage();
+        let retained = RaftCellsOperator::new(self.host()).resource_usage();
         ensure!(
             retained.runtime.read_pins.items == 2 && retained.host.controller.ordinary.items == 2
         );
@@ -477,7 +484,12 @@ impl Drill<'_> {
             "later arrival initiates a fresh barrier and its own pin",
             || {
                 Ok(self.sample()?[0] == before[0] + 2
-                    && self.host().resource_usage().runtime.read_pins.items == 2)
+                    && RaftCellsOperator::new(self.host())
+                        .resource_usage()
+                        .runtime
+                        .read_pins
+                        .items
+                        == 2)
             },
         )
         .await?;
@@ -497,8 +509,7 @@ impl Drill<'_> {
         self.leader(1).await?;
         self.caught_up(1).await?;
         self.evidence(&format!("term_start_{ingress:?}")).await?;
-        let old = self
-            .host()
+        let old = RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()
             .await?
@@ -515,18 +526,18 @@ impl Drill<'_> {
         reads.start(0, self.read(ingress, "one"));
         reads.start(1, self.read(ingress, "two"));
         self.wait("public reads queued before term cut", || {
-            let usage = self.host().resource_usage();
+            let usage = RaftCellsOperator::new(self.host()).resource_usage();
             Ok(usage.runtime.read_pins.items == 2 && usage.host.controller.ordinary.items == 2)
         })
         .await?;
         self.evidence("term_reads_admitted_behind_sync").await?;
-        self.host()
+        RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()
             .await?;
         self.leader(2).await?;
         ensure!(
-            self.host()
+            RaftCellsOperator::new(self.host())
                 .group(self.cluster.managed.history)?
                 .status()
                 .await?
@@ -540,7 +551,7 @@ impl Drill<'_> {
         );
         ensure!(self.callbacks.queries.load(Ordering::Acquire) == callbacks);
         ensure!(
-            self.host()
+            RaftCellsOperator::new(self.host())
                 .group(self.cluster.managed.history)?
                 .status()
                 .await?
@@ -556,8 +567,14 @@ impl Drill<'_> {
         self.drained().await?;
         self.evidence("term_refused_and_drained").await?;
         for (index, host) in self.cluster.managed.hosts[..3].iter().enumerate() {
-            ensure!(!host.is_closed(), "handoff closed voter {index}");
-            host.group(self.cluster.managed.history)?.status().await?;
+            ensure!(
+                !RaftCellsOperator::new(host).is_closed(),
+                "handoff closed voter {index}"
+            );
+            RaftCellsOperator::new(host)
+                .group(self.cluster.managed.history)?
+                .status()
+                .await?;
         }
         eprintln!("public cohort {ingress:?}: actual higher term refused queued reads without callback; S3 command replay unchanged");
         Ok(receipt)

@@ -2,7 +2,11 @@
 
 //! Targeted durable cleanup after two moves, including an interrupted root CAS.
 use super::*;
-use cellar::application::consensus::verification::{FleetChange, FleetMutation, FleetTable};
+use cellar::raft::hosting::{
+    FleetCatalog, FleetMovementEvidence, FleetMovementService, FleetMovementServiceOptions,
+    NodeRaft, RaftCellsOperator,
+};
+use cellar::raft::verification::{FleetChange, FleetMutation, FleetTable};
 
 fn options() -> FleetMovementServiceOptions {
     FleetMovementServiceOptions {
@@ -26,10 +30,17 @@ pub(super) async fn exercise(
     )?;
     for source in [0, 1] {
         let mut host = cluster.hosts[source].clone();
-        let node = host.identity().node;
+        let node = RaftCellsOperator::new(&host).identity().node;
         let key = format!("member-cleanup/work/{}", hex::encode(node.bytes()));
         let before = catalog.read(TIMEOUT).await?;
-        ensure!(host.observe_node(TIMEOUT).await?.node.groups == 1);
+        ensure!(
+            RaftCellsOperator::new(&host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 1
+        );
         ensure!(
             catalog
                 .get(&before, FleetTable::Operations, &key, TIMEOUT)
@@ -81,7 +92,12 @@ pub(super) async fn exercise(
                 .await
                 .context("cleanup did not reach actual root CAS")?;
                 ensure!(
-                    host.observe_node(TIMEOUT).await?.node.groups == 0,
+                    RaftCellsOperator::new(&host)
+                        .observe_node(TIMEOUT)
+                        .await?
+                        .node
+                        .groups
+                        == 0,
                     "root CAS preceded physical GC"
                 );
                 ensure!(catalog.read(TIMEOUT).await?.revision() == before.revision());
@@ -175,14 +191,21 @@ pub(super) async fn exercise(
             settled.revision() == expected_revision,
             "cleanup refunded more than once"
         );
-        ensure!(host.observe_node(TIMEOUT).await?.node.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0
+        );
         if retained && source == 0 {
             // A second retained boot must resolve an already committed receipt
             // without changing its floor or resurrecting the old member.
             let (new_host, settled_revision) =
                 restart_and_qualify(cluster, source, 190, 184, false, reservation).await?;
             ensure!(
-                new_host
+                RaftCellsOperator::new(&new_host)
                     .reclaim_removed_member(reservation, TIMEOUT)
                     .await?
             );
@@ -256,7 +279,7 @@ async fn restart_and_qualify(
 ) -> Result<(RaftCells, u64)> {
     use cellar::sdk::{NodeOutcome, ShutdownMode};
     let previous = cluster.hosts[index].clone();
-    let original = previous
+    let original = RaftCellsOperator::new(&previous)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -267,7 +290,11 @@ async fn restart_and_qualify(
         NodeOutcome::Stopped(_)
     ));
     ensure!(
-        previous.close().await?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
+        RaftCellsOperator::new(&previous)
+            .close()
+            .await?
+            .mutation_outcomes
+            == MutationOutcomes::NoUnresolvedLocalProducers
     );
     let fixture = &cluster.fixtures[index];
     let node = managed_fixture::start_node(
@@ -282,7 +309,9 @@ async fn restart_and_qualify(
     managed_fixture::archives::configure(&mut config);
     config.host.member_cleanup = automatic.then(options);
     let peer = config.peers[0].clone();
-    let started = node.start_raft_cells(config, services).await;
+    let started = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await;
     let host = match started {
         Ok(host) => host,
         Err(error) => {
@@ -293,7 +322,7 @@ async fn restart_and_qualify(
     cluster.nodes.insert(index, node);
     cluster.peers[index] = peer;
     cluster.hosts[index] = host.clone();
-    let observed = host.observe_node(TIMEOUT).await?;
+    let observed = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
     ensure!(
         observed.registered_histories == 0
             && observed.unattached_engine_histories == observed.node.groups,
@@ -315,19 +344,28 @@ async fn restart_and_qualify(
     )?;
     let before = catalog.read(TIMEOUT).await?;
     ensure!(
-        previous
+        RaftCellsOperator::new(&previous)
             .reclaim_removed_member(reservation, TIMEOUT)
             .await
             .is_err(),
         "old process retained cleanup authority"
     );
-    let (unqualified, reads) =
-        catalog_fault::count_reads(host.reclaim_removed_member(reservation, TIMEOUT)).await;
+    let (unqualified, reads) = catalog_fault::count_reads(
+        RaftCellsOperator::new(&host).reclaim_removed_member(reservation, TIMEOUT),
+    )
+    .await;
     ensure!(
         unqualified.is_err(),
         "stale capacity authorized retained cleanup"
     );
-    ensure!(host.observe_node(TIMEOUT).await?.node.groups == observed.node.groups);
+    ensure!(
+        RaftCellsOperator::new(&host)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == observed.node.groups
+    );
     ensure!(catalog.read(TIMEOUT).await?.revision() == before.revision());
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, capacity_id).await?;
     if !automatic && observed.node.groups != 0 {
@@ -336,14 +374,23 @@ async fn restart_and_qualify(
             .find(|key| key.contains("/movement-source-boots/"))
             .context("original source boot witness read")?
             .clone();
-        let refused =
-            catalog_fault::missing_read(witness, host.reclaim_removed_member(reservation, TIMEOUT))
-                .await;
+        let refused = catalog_fault::missing_read(
+            witness,
+            RaftCellsOperator::new(&host).reclaim_removed_member(reservation, TIMEOUT),
+        )
+        .await;
         ensure!(
             refused.is_err(),
             "missing original witness authorized cleanup"
         );
-        ensure!(host.observe_node(TIMEOUT).await?.node.groups == observed.node.groups);
+        ensure!(
+            RaftCellsOperator::new(&host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == observed.node.groups
+        );
     }
     let settled_revision = if automatic {
         before.revision() + 2

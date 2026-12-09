@@ -2,6 +2,7 @@
 
 //! Ordinary KV APIs, large immutable values and operator edits on managed RF3.
 use super::*;
+use cellar::raft::hosting::{CellGroupPayloadLimits, RaftCellsOperator};
 use cellar::sdk::kv::{ListOptions, PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]
@@ -98,7 +99,7 @@ impl Coverage {
 
 fn preparations(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     cluster.hosts.iter().try_fold(0_u64, |sum, host| {
-        let snapshot = host.performance();
+        let snapshot = RaftCellsOperator::new(host).performance();
         ensure!(snapshot.available && !snapshot.saturated);
         let value = snapshot
             .counters
@@ -791,7 +792,7 @@ pub async fn qualify_ingress_deadline(real_rustfs: bool) -> Result<()> {
 
 fn payload_recovery_usage(cluster: &ManagedCluster, stage: &str) -> Result<()> {
     for (node, host) in cluster.hosts.iter().enumerate() {
-        let usage = host
+        let usage = RaftCellsOperator::new(host)
             .resource_usage()
             .host
             .payloads
@@ -968,7 +969,7 @@ async fn run(
             let kv_leader = managed_fixture::leader(&cluster.hosts, kv_group).await?;
             let target = (leader + 1) % 3;
             if kv_leader != target {
-                let handle = cluster.hosts[kv_leader].group(kv_group)?;
+                let handle = RaftCellsOperator::new(&cluster.hosts[kv_leader]).group(kv_group)?;
                 let status = handle.replication_status(TIMEOUT).await?;
                 handle
                     .transfer_leadership(
@@ -1304,7 +1305,7 @@ async fn run(
     // joined host/domain shutdown establishes quiescence, including reader cleanup.
     let payloads_joined = (|| -> Result<()> {
         for host in &cluster.hosts {
-            let usage = host
+            let usage = RaftCellsOperator::new(host)
                 .resource_usage()
                 .host
                 .payloads

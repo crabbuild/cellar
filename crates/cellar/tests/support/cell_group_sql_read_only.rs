@@ -3,6 +3,7 @@
 //! Ordinary read-only SQL preserves target history and source proof admission.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn verify(
     cluster: &ManagedCluster,
@@ -10,7 +11,7 @@ pub(super) async fn verify(
     source_history: &CellHistory,
 ) -> Result<()> {
     let target = managed_fixture::leader(&cluster.hosts, sql_group).await?;
-    let group = cluster.hosts[target].group(sql_group)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[target]).group(sql_group)?;
     let before = group.observe(TIMEOUT).await?;
     ensure!(before.status.ready);
     let expected = json!([["id", "v"], [1, "one"], [2, "two"], [3, "three"]]);

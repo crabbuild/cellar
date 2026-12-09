@@ -2,6 +2,13 @@
 
 //! One fixed shared range; durable archive setup never runs as retained boot.
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
+    CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControllerLimits, CellGroupHostLimits,
+    CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellGroupProvisionLimits, CellRange,
+    CellSqlLimits, DirectoryLimits, InitialMember, ManifestLimits, RaftCellsOperator,
+    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning, RouteEpoch,
+};
 use std::{io::Write as _, path::Path};
 
 pub fn group(cluster: ClusterId, namespace: NamespaceId) -> Result<GroupHistory> {
@@ -114,7 +121,10 @@ pub async fn enroll(
             loop {
                 let mut leader = None;
                 for (index, service) in services.iter().enumerate() {
-                    let status = service.group(group(cluster, namespace)?)?.status().await?;
+                    let status = RaftCellsOperator::new(service)
+                        .group(group(cluster, namespace)?)?
+                        .status()
+                        .await?;
                     if status.ready && status.leader == Some(index as u64 + 1) {
                         leader = Some(index);
                         break;
@@ -152,7 +162,7 @@ pub async fn enroll(
         loop {
             let mut ready = true;
             for service in services {
-                let usage = service.resource_usage();
+                let usage = RaftCellsOperator::new(service).resource_usage();
                 ensure!(
                     usage.host.controller.groups == 1,
                     "counter must own exactly one physical group"

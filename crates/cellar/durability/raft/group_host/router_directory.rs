@@ -2,6 +2,7 @@
 
 //! Managed router membership discovery uses the existing joined directory owner.
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     fleet_catalog::{FleetGroupAuthorization, FleetTrustReader, FleetTrustSnapshot},
     storage::ReplicaLog,
@@ -165,7 +166,7 @@ impl RouterDirectory {
             crate::raft::performance::Counter::CellMembershipBackgroundObservations,
             1,
         );
-        let proof = observer
+        let proof = RaftCellsOperator::new(observer)
             .observe_peer_fleet_membership(
                 source,
                 authority.clone(),
@@ -263,7 +264,7 @@ impl RouterDirectory {
                     transport.accept_node_view(view, &peer)?;
                 }
             }
-            let proof = observer
+            let proof = RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     node,
                     authority.clone(),

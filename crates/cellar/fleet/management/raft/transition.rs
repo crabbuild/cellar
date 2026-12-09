@@ -3,6 +3,7 @@
 //! Operator status and exact continuation of managed range transitions.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     cell_groups::{CellGroupControllerError, CellGroupTransferActivation, TransitionPhase},
     completion::RuntimeError,
@@ -762,7 +763,7 @@ impl RaftFleetControl {
                 outcome: RaftFleetOutcome::NotSubmitted,
                 message: "Use a managed endpoint with a voter for the selected child.".into(),
             })?;
-        let voter = observer
+        let voter = RaftCellsOperator::new(observer)
             .group(history)
             .map_err(|error| activation_failure(CellGroupControllerError::Runtime(error)))?;
         match voter

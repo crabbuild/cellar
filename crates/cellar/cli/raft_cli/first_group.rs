@@ -2,6 +2,10 @@
 
 //! Operator receipts must match the exact first-group request.
 use super::*;
+use crate::fleet::management::{
+    RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
+    RaftFleetFirstGroupStandby,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]

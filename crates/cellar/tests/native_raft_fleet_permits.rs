@@ -3,6 +3,10 @@
 //! Exact shared-group membership permits through rooted managed movement APIs.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{
+    CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftCellsOperator,
+    RaftGroupAssignment, RaftGroupPlacement, RepairStep,
+};
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{
     archives, inspect_current, movement, request, start_node, ArchiveSetup, FirstGroupSetup,
@@ -434,7 +438,7 @@ async fn fleet_permit_no_manual_bypass() -> Result<()> {
         )?;
         let mut wrong = f.activation(f.primary, false)?;
         wrong.member = MemberId::new(5)?;
-        ensure!(f.cluster.hosts[SPARE]
+        ensure!(RaftCellsOperator::new(&f.cluster.hosts[SPARE])
             .activate_managed_learner_group(reserved.group.clone(), reserved.permit.clone(), wrong)
             .await
             .is_err());
@@ -479,7 +483,9 @@ async fn fleet_permit_legacy_startup_cannot_seed_managed_history() -> Result<()>
             });
             archives::configure(&mut options);
             let before = f.catalog().read(TIMEOUT).await?.revision();
-            let refused = node.start_raft_cells(options, services).await;
+            let refused = NodeRaft::new(&node)
+                .start_raft_cells(options, services)
+                .await;
             node.shutdown(ShutdownMode::Preserve).await?;
             ensure!(
                 refused.is_err(),

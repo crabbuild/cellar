@@ -67,11 +67,7 @@ async fn fixture_with_outbound(
     };
     let mut hash = Sha256::new();
     hash.update(b"cellar-provider-execution-resource-1");
-    hash.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    hash.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     hash.update((identity.binding.len() as u16).to_be_bytes());
     hash.update(identity.binding.as_bytes());
     let key: [u8; 32] = hash.finalize().into();
@@ -338,11 +334,7 @@ async fn other_binding(f: &Fixture) -> Result<ExecutionClaim> {
     let identity = f.backend.identity();
     let mut hash = Sha256::new();
     hash.update(b"cellar-provider-execution-resource-1");
-    hash.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    hash.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     hash.update((identity.binding.len() as u16).to_be_bytes());
     hash.update(identity.binding.as_bytes());
     let key: [u8; 32] = hash.finalize().into();

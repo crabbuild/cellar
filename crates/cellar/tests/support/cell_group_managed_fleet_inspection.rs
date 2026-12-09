@@ -2,6 +2,7 @@
 
 //! One original group-inspection request owns trust discovery and cancellation.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use managed_fixture::{ArchiveSetup, FirstGroupSetup, ManagedCluster};
 use std::sync::atomic::AtomicUsize;
 
@@ -72,15 +73,15 @@ async fn qualify(rooted: bool) -> Result<()> {
             let authorization = catalog
                 .authorize_group(&cut, &cluster.history, TIMEOUT)
                 .await?;
-            ensure!(source
+            ensure!(RaftCellsOperator::new(source)
                 .observe_node(TIMEOUT)
                 .await?
                 .fleet_trust_revision
                 .is_some_and(|r| r < revision));
             if step == 0 {
-                let observed = source
+                let observed = RaftCellsOperator::new(source)
                     .observe_peer_fleet_membership(
-                        source.identity().node,
+                        RaftCellsOperator::new(source).identity().node,
                         authorization,
                         revision,
                         TIMEOUT,
@@ -95,7 +96,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                             .is_some_and(|r| r >= revision)
                 );
             } else if step == 1 {
-                let pending = source.observe_peer_fleet_membership(
+                let pending = RaftCellsOperator::new(source).observe_peer_fleet_membership(
                     cluster.fixtures[1].spec.node,
                     authorization,
                     revision,
@@ -106,7 +107,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                 // advance installed trust by itself.
                 tokio::time::timeout(TIMEOUT, async {
                     loop {
-                        if source
+                        if RaftCellsOperator::new(source)
                             .observe_node(TIMEOUT)
                             .await?
                             .fleet_trust_revision
@@ -130,9 +131,9 @@ async fn qualify(rooted: bool) -> Result<()> {
                             .is_some_and(|r| r >= revision)
                 );
             } else {
-                let before = source.resource_usage().control;
+                let before = RaftCellsOperator::new(source).resource_usage().control;
                 store.hold_next_fleet_read.store(true, Ordering::Release);
-                let cancelled = source.observe_peer_fleet_membership(
+                let cancelled = RaftCellsOperator::new(source).observe_peer_fleet_membership(
                     cluster.fixtures[1].spec.node,
                     authorization,
                     revision,
@@ -145,14 +146,14 @@ async fn qualify(rooted: bool) -> Result<()> {
                 })
                 .await
                 .context("hold owned group-inspection discovery")?;
-                let charged = source.resource_usage().control;
+                let charged = RaftCellsOperator::new(source).resource_usage().control;
                 ensure!(charged.items > before.items && charged.bytes > before.bytes);
                 drop(cancelled);
                 // The 30-second request cannot expire inside this five-second
                 // oracle. Only cancellation can release this owned discovery.
                 tokio::time::timeout(TIMEOUT, async {
                     loop {
-                        let usage = source.resource_usage().control;
+                        let usage = RaftCellsOperator::new(source).resource_usage().control;
                         if store.active_fleet_reads.load(Ordering::Acquire) == 1
                             && usage.items == before.items
                             && usage.bytes == before.bytes
@@ -164,7 +165,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                 })
                 .await
                 .context("cancelled group inspection retained discovery or quota")?;
-                ensure!(source
+                ensure!(RaftCellsOperator::new(source)
                     .observe_node(TIMEOUT)
                     .await?
                     .fleet_trust_revision
@@ -188,7 +189,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                 node.shutdown(ShutdownMode::Preserve).await?,
                 NodeOutcome::Stopped(_)
             ));
-            let report = host.close().await?;
+            let report = RaftCellsOperator::new(host).close().await?;
             ensure!(
                 report.groups_total == 1
                     && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers

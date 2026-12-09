@@ -5,6 +5,7 @@ use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::host::RaftPeerFleetMembershipObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{JoiningMember, RepairPlan};
 use cellar_logic::consensus::ProposalId;
 use cellar_logic::raft_fleet::{
@@ -146,7 +147,7 @@ impl Planning<'_, '_> {
                     Ok((host, capacity))
                 })
                 .await?;
-            let physical = match observer
+            let physical = match RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(
                     node,
                     cut.revision(),

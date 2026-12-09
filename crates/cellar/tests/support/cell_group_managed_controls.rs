@@ -2,6 +2,10 @@
 
 //! Public SDK observation and guarded control of a shared physical group.
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupArchiveStatus, CellGroupObservation, LeadershipTransfer, RaftCellsOperator,
+    RaftReplicaRole,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_group_observation_and_guarded_handoff() -> Result<()> {
@@ -19,7 +23,7 @@ async fn guarded_handoff(rooted: bool) -> Result<()> {
         let initial = leader(&cluster.hosts, cluster.history).await?;
         let target = (initial + 1) % 3;
         for (i, host) in cluster.hosts.iter().enumerate() {
-            let group = host.group(cluster.history)?;
+            let group = RaftCellsOperator::new(host).group(cluster.history)?;
             let observed: CellGroupObservation = group.observe(TIMEOUT).await?;
             ensure!(observed.replica.scope == cluster.history);
             ensure!(observed.replica.node == cluster.fixtures[i].spec.node);
@@ -44,7 +48,7 @@ async fn guarded_handoff(rooted: bool) -> Result<()> {
             // Merely reading a publication must not turn it into coverage.
             let _: Option<CellGroupArchiveStatus> = group.archive_status()?;
         }
-        let group = cluster.hosts[initial].group(cluster.history)?;
+        let group = RaftCellsOperator::new(&cluster.hosts[initial]).group(cluster.history)?;
         let progress = group.replication_status(TIMEOUT).await?;
         let transfer = LeadershipTransfer {
             target: MemberId::new(target as u64 + 1)?,
@@ -109,7 +113,7 @@ async fn guarded_handoff(rooted: bool) -> Result<()> {
         .await??;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let observed = cluster.hosts[target]
+                let observed = RaftCellsOperator::new(&cluster.hosts[target])
                     .group(cluster.history)?
                     .observe(TIMEOUT)
                     .await?;

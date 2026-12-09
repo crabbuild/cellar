@@ -3,7 +3,7 @@
 //! SDK first-group provisioning over the existing fleet and directory journals.
 use super::super::deadline::Deadline;
 use super::*;
-use crate::application::consensus::RaftNamespaceRegistration;
+use crate::raft::hosting::RaftNamespaceRegistration;
 use crate::raft::{
     catalog::Catalog,
     cell_groups::{CellGroupBirthSpec, DirectoryLimits, DirectoryMutation, RangeDirectory},

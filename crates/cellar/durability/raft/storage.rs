@@ -491,7 +491,7 @@ impl ReplicaLog {
     }
 
     /// Cumulative observations for this engine and its owning host, if present.
-    pub fn performance_snapshot(&self) -> crate::application::consensus::RaftPerformanceSnapshot {
+    pub fn performance_snapshot(&self) -> crate::raft::hosting::RaftPerformanceSnapshot {
         self.inner.performance.snapshot()
     }
 

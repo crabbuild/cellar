@@ -2,7 +2,10 @@
 
 //! Lose every local inventory immediately after publication, before activation.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, FleetCatalog, RaftCellsOperator, ReopenedManagedCellGroupTransition,
+};
+use cellar::raft::verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchivePool, CellGroupArchiveTailLimits,
 };
 use std::{
@@ -164,7 +167,11 @@ pub(super) async fn published(
     for host in &cluster.hosts[3..] {
         for route in &routes.routes {
             ensure!(
-                !host.group(route.history)?.status().await?.ready,
+                !RaftCellsOperator::new(host)
+                    .group(route.history)?
+                    .status()
+                    .await?
+                    .ready,
                 "a child activated before erasure"
             );
         }

@@ -7,14 +7,14 @@ mod fixture;
 #[path = "support/actor_lease_trace.rs"]
 mod lease_trace;
 use anyhow::{Context as _, Result};
-use cellar::actor::{AppHandle, DrainPinRegistry, Message};
+use cellar::actor::{Actor, ActorServices, AppHandle, DrainPinRegistry, Message};
 use cellar::engine_api::{HttpResponse, RuntimeFetch};
 use cellar::generation::Generation;
 use cellar::peer_auth::PeerAuth;
 use cellar::runtime::{Replication, RuntimeManager};
 use cellar::sdk::{
-    Actor, ActorIdentity, ActorOptions, ActorPolicy, ActorServices, ExecutionDomain,
-    OwnershipOnEvict, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions, RuntimePolicy,
+    ActorIdentity, ActorOptions, ActorPolicy, ExecutionDomain, OwnershipOnEvict, ReplicaStorage,
+    ReplicaStorageOptions, ReplicationOptions, RuntimePolicy,
 };
 use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
 use cellar_logic::Route;

@@ -2,6 +2,7 @@
 
 //! Observe the sealed source checkpoint, then cut its real archive publication.
 use super::*;
+use cellar::raft::verification;
 use cellar_ltx::{
     DirectFileSystem, FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo,
     HostFileLock, HostMetadata,

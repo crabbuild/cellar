@@ -21,8 +21,8 @@ enum Owner {
 
 #[cfg(feature = "qualification-sql-reply-loss")]
 enum Qualification {
-    Drop(crate::sql_reply_loss_probe::Candidate),
-    Receipt(crate::sql_reply_loss_probe::ReceiptWrite),
+    Drop(crate::raft::verification::sql_reply_loss_probe::Candidate),
+    Receipt(crate::raft::verification::sql_reply_loss_probe::ReceiptWrite),
 }
 
 pub(super) struct Reply {
@@ -65,7 +65,7 @@ impl Reply {
     #[cfg(feature = "qualification-sql-reply-loss")]
     pub(super) fn with_reply_loss(
         mut self,
-        candidate: Option<crate::sql_reply_loss_probe::Candidate>,
+        candidate: Option<crate::raft::verification::sql_reply_loss_probe::Candidate>,
     ) -> Self {
         self.qualification = candidate.map(Qualification::Drop);
         self
@@ -74,7 +74,7 @@ impl Reply {
     #[cfg(feature = "qualification-sql-reply-loss")]
     pub(super) fn with_qualification_receipt(
         mut self,
-        witness: Option<crate::sql_reply_loss_probe::ReceiptWrite>,
+        witness: Option<crate::raft::verification::sql_reply_loss_probe::ReceiptWrite>,
     ) -> Self {
         self.qualification = witness.map(Qualification::Receipt);
         self
@@ -83,13 +83,13 @@ impl Reply {
     #[cfg(feature = "qualification-sql-reply-loss")]
     pub(super) fn should_drop_qualification_reply(&self) -> bool {
         matches!(self.qualification, Some(Qualification::Drop(candidate))
-            if crate::sql_reply_loss_probe::claim_drop(candidate))
+            if crate::raft::verification::sql_reply_loss_probe::claim_drop(candidate))
     }
 
     #[cfg(feature = "qualification-sql-reply-loss")]
     pub(super) fn observe_qualification_reply_written(&mut self) {
         if let Some(Qualification::Receipt(witness)) = self.qualification.take() {
-            crate::sql_reply_loss_probe::observe_receipt_write(witness);
+            crate::raft::verification::sql_reply_loss_probe::observe_receipt_write(witness);
         }
     }
 

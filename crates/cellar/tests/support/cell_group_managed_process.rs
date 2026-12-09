@@ -2,7 +2,7 @@
 
 //! Real independent Node/RaftCells ownership against the captured RustFS roots.
 use super::*;
-use cellar::sdk::fleet_operations::{
+use cellar::fleet::management::{
     RaftFleetCapacityAttestation, RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
     RaftFleetNodeAction, RaftFleetNodeAdmission, RaftFleetNodeCapacity,
 };

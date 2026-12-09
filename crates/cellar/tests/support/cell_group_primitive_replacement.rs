@@ -9,9 +9,9 @@ use super::{
     primitive_driver::{Deployment, ObservedGroup, Slot},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
-    consensus::{FleetCapacityAttestation, FleetResourceAttestation, FleetResourceBounds},
-    fleet_operations::{RaftFleetNodeCapacity, RaftFleetStatus},
+use cellar::fleet::management::{RaftFleetNodeCapacity, RaftFleetStatus};
+use cellar::raft::hosting::{
+    FleetCapacityAttestation, FleetResourceAttestation, FleetResourceBounds,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -4,6 +4,9 @@
 //! Deployment bounds use fixture attestations; the full lifecycle gate is separate.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{
+    FleetBootBinding, FleetStopRequest, LogOpenMode, NodeRaft, NodeRaftListeners, RaftCellsOperator,
+};
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{
@@ -48,7 +51,7 @@ async fn stopped(node: Node, service: &RaftCells) -> Result<()> {
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = service.close().await?;
+    let report = RaftCellsOperator::new(service).close().await?;
     ensure!(
         report.groups_total == 0
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -83,8 +86,10 @@ async fn managed_boot_retained_restart_and_exact_stop_owner() -> Result<()> {
                     generation,
                 )
                 .await?;
-            let host = node.start_raft_cells(config, services).await?;
-            let view = host.observe_node(TIMEOUT).await?;
+            let host = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
+            let view = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
             let boot = view.fleet_boot.context("synced boot")?;
             ensure!(view.node.groups == 0 && view.declared_namespaces == 1);
             ensure!(boot.process == [generation; 16] && boot.node == f.spec.node.bytes());
@@ -103,7 +108,9 @@ async fn managed_boot_retained_restart_and_exact_stop_owner() -> Result<()> {
             )?;
             ensure!(
                 matches!(
-                    node.request_fleet_stop(request, TIMEOUT).await,
+                    NodeRaft::new(&node)
+                        .request_fleet_stop(request, TIMEOUT)
+                        .await,
                     Err(FleetCatalogError::Conflict)
                 ),
                 "Node must install the exact managed stop reporter"
@@ -116,7 +123,10 @@ async fn managed_boot_retained_restart_and_exact_stop_owner() -> Result<()> {
                 let (config, services) = f.config(&candidate, LogOpenMode::Create, 26).await?;
                 let before = f.catalog.read(TIMEOUT).await?.revision();
                 ensure!(
-                    candidate.start_raft_cells(config, services).await.is_err(),
+                    NodeRaft::new(&candidate)
+                        .start_raft_cells(config, services)
+                        .await
+                        .is_err(),
                     "recreated managed engine accepted the pinned disk identity"
                 );
                 ensure!(
@@ -140,7 +150,10 @@ async fn managed_declaration_mismatch_refuses_before_boot_claim() -> Result<()> 
     let (mut config, services) = f.config(&node, LogOpenMode::Create, 24).await?;
     config.namespaces[0].namespace.schema_digest = [82; 32];
     let before = f.catalog.read(TIMEOUT).await?.revision();
-    ensure!(node.start_raft_cells(config, services).await.is_err());
+    ensure!(NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await
+        .is_err());
     ensure!(f.catalog.read(TIMEOUT).await?.revision() == before);
     node.shutdown(ShutdownMode::Preserve).await?;
     f.domain.shutdown().await;
@@ -153,7 +166,9 @@ async fn managed_directory_shutdown_joins_entered_root_refresh() -> Result<()> {
     let root = tempfile::tempdir()?;
     let node = start_node(root.path(), f.application.clone(), &f.spec.label).await?;
     let (config, services) = f.config(&node, LogOpenMode::Create, 24).await?;
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     // No application traffic drives discovery. A rooted node-table change must
     // be installed by the independently timed directory reader.
     let mut peer = f.spec.clone();
@@ -168,7 +183,7 @@ async fn managed_directory_shutdown_joins_entered_root_refresh() -> Result<()> {
         .await?
         .snapshot;
     tokio::time::timeout(TIMEOUT, async {
-        while host
+        while RaftCellsOperator::new(&host)
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
@@ -200,7 +215,7 @@ async fn managed_directory_shutdown_joins_entered_root_refresh() -> Result<()> {
     f.store.fleet_read_resume.notify_waiters();
     tokio::time::timeout(TIMEOUT, closing).await??;
     ensure!(f.store.active_fleet_reads.load(Ordering::Acquire) == 0);
-    ensure!(host.close().await?.groups_total == 0);
+    ensure!(RaftCellsOperator::new(&host).close().await?.groups_total == 0);
     f.domain.shutdown().await;
     Ok(())
 }
@@ -225,8 +240,14 @@ async fn managed_directory_preserves_explicit_advertised_endpoints() -> Result<(
     peer.query_address = advertised(listeners.query.local_addr()?);
     ensure!(peer.control_address != listeners.control.local_addr()?);
     services.listeners = listeners;
-    let host = node.start_raft_cells(config, services).await?;
-    ensure!(host.observe_node(TIMEOUT).await?.fleet_boot.is_some());
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
+    ensure!(RaftCellsOperator::new(&host)
+        .observe_node(TIMEOUT)
+        .await?
+        .fleet_boot
+        .is_some());
     stopped(node, &host).await?;
     f.domain.shutdown().await;
     Ok(())
@@ -250,7 +271,10 @@ async fn managed_owner_mismatch_refuses_before_boot_claim() -> Result<()> {
             config.peers[0].server_name = "other.example".into();
         }
         let before = f.catalog.read(TIMEOUT).await?.revision();
-        ensure!(node.start_raft_cells(config, services).await.is_err());
+        ensure!(NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
+            .is_err());
         ensure!(
             f.catalog.read(TIMEOUT).await?.revision() == before,
             "invalid managed owner consumed a rooted boot (wrong_node={wrong_node})"

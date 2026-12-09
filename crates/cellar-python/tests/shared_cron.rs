@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::consensus::*;
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 use serde_json::{json, Value};
@@ -51,7 +52,7 @@ async fn owner(cluster: &Cluster, group: GroupHistory) -> Result<(usize, Term)> 
     tokio::time::timeout(TIMEOUT, async {
         loop {
             for (index, cells) in cluster.cells.iter().enumerate() {
-                let status = cells.group(group)?.status().await?;
+                let status = RaftCellsOperator::new(cells).group(group)?.status().await?;
                 if status.ready && status.leader == Some(cluster.members[index]) {
                     return Ok((index, status.term));
                 }

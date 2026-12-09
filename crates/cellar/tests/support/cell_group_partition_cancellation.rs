@@ -2,13 +2,15 @@
 
 //! Root cancellation competes with actual delayed child reservation CAS writes.
 use super::*;
-use cellar::application::consensus::verification::{
+use cellar::fleet::management::{
+    RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
+};
+use cellar::raft::hosting::FleetRequestIdentity;
+use cellar::raft::verification::{
     cell_groups::{CellGroupBirthDisposition, CellGroupBirthSpec},
     InitialMember,
 };
-use cellar::application::consensus::verification::{
-    FleetChange, FleetHistoryState, FleetMutation, FleetTable,
-};
+use cellar::raft::verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use cellar_logic::{
     cell_group::{CellRange, RouteEpoch},
     consensus::{GroupId, IncarnationId, MemberId},
@@ -385,10 +387,8 @@ async fn exercise(
                 .directory
                 .materialize_fleet_group_birth(authorization.as_ref().context("reserved child")?)
                 .await,
-            Err(
-                cellar::application::consensus::verification::CatalogError::Fenced
-                    | cellar::application::consensus::verification::CatalogError::BirthCancelled
-            )
+            Err(cellar::raft::verification::CatalogError::Fenced
+                | cellar::raft::verification::CatalogError::BirthCancelled)
         ));
     }
     let cold = Box::pin(control(cluster, rooted, roots)).await?;
@@ -446,10 +446,8 @@ async fn exercise(
                 .directory
                 .materialize_fleet_group_birth(authorization.as_ref().context("reserved child")?)
                 .await,
-            Err(
-                cellar::application::consensus::verification::CatalogError::Fenced
-                    | cellar::application::consensus::verification::CatalogError::BirthCancelled
-            )
+            Err(cellar::raft::verification::CatalogError::Fenced
+                | cellar::raft::verification::CatalogError::BirthCancelled)
         ));
         let proposal = f
             .catalog
@@ -501,10 +499,8 @@ async fn exercise(
                 .directory
                 .materialize_fleet_group_birth(&authorization)
                 .await,
-            Err(
-                cellar::application::consensus::verification::CatalogError::Fenced
-                    | cellar::application::consensus::verification::CatalogError::BirthCancelled
-            )
+            Err(cellar::raft::verification::CatalogError::Fenced
+                | cellar::raft::verification::CatalogError::BirthCancelled)
         ));
     }
     let current = leader(&cluster.hosts[..3], cluster.history).await?;
@@ -637,7 +633,7 @@ async fn exercise(
             .directory
             .materialize_fleet_group_birth(&unrelated.authorization)
             .await,
-        Err(cellar::application::consensus::verification::CatalogError::Fenced)
+        Err(cellar::raft::verification::CatalogError::Fenced)
     ));
     let original = f
         .catalog

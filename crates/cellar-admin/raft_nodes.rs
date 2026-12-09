@@ -7,7 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use cellar::sdk::fleet_operations::*;
+use cellar::fleet::management::{
+    RaftFleetFailure, RaftFleetNodeAcceptance, RaftFleetNodeCapacity, RaftFleetRegisterNode,
+};
 use std::sync::Arc;
 
 pub(crate) async fn status(

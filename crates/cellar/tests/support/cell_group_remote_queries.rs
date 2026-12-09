@@ -2,6 +2,7 @@
 
 //! Shared catalog dispatch over the production query TLS lane and SQL owners.
 use super::*;
+use cellar::raft::hosting::{RaftPeerNode, VersionKeys, VersionSigningKey};
 use futures_util::FutureExt;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -73,7 +74,7 @@ pub(super) async fn gateways(
         gateways.push(fixture.transports[n].install_cell_query_gateway(
             dispatcher(fixture, class.clone(), keys(190)?)?,
             controller.clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&cell, n).await?,
             )?,
         )?);
@@ -123,11 +124,12 @@ pub(crate) async fn remote_execution_deadlines() -> Result<()> {
         let dispatch = dispatcher(&fixture, class.clone(), keys(190)?)?;
         let options = fixture.cell_options(&cell).await?;
         let command_owner = fixture.transports[0].install_cell_command_gateway(
-            dispatch.clone(), controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            dispatch.clone(),
+            controllers[0].clone(),
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         fixture.transports[0].grant_command_origin(
-            cellar::application::consensus::NamespaceCommandOrigin {
+            cellar::raft::hosting::NamespaceCommandOrigin {
                 cluster: cell.cluster,
                 namespace: cell.namespace,
                 revision: 1,
@@ -263,7 +265,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
             fixture.transports[0].install_cell_query_gateway(
                 dispatch.clone(),
                 controllers[0].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -273,7 +275,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
             fixture.transports[0].install_cell_query_gateway(
                 dispatch.clone(),
                 controllers[1].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -479,7 +481,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
         let replacement = fixture.transports[0].install_cell_query_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         absent
             .retry()

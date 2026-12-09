@@ -3,6 +3,7 @@
 //! Signed read admission, archive coverage and fresh quorum refusal.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn request(
     cluster: &ManagedCluster,
@@ -57,7 +58,7 @@ pub async fn qualify() -> Result<()> {
         let checked = domain.run(async {
             ready(&s.cluster, &[s.dead]).await?;
             let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
-            let handle = s.cluster.hosts[leader].group(s.dead)?;
+            let handle = RaftCellsOperator::new(&s.cluster.hosts[leader]).group(s.dead)?;
             let before = handle.status().await?.committed;
             ensure!(admin(&s.cluster, DEAD, json!({"op":"info"})).await?["stored"] == 0.0);
             let peek = admin(&s.cluster, DEAD, json!({"op":"peek","console":true})).await?;
@@ -126,9 +127,9 @@ pub async fn qualify() -> Result<()> {
             ensure!(handle.status().await?.committed == committed,
                 "recovered S3 Queue reads appended mutations");
 
-            let survivor = s.cluster.hosts[1].group(s.dead)?;
+            let survivor = RaftCellsOperator::new(&s.cluster.hosts[1]).group(s.dead)?;
             for index in [0, 2] {
-                s.cluster.hosts[index].close().await?;
+                RaftCellsOperator::new(&s.cluster.hosts[index]).close().await?;
             }
             let before_loss = survivor.status().await?.committed;
             let status = request(&s.cluster, DEAD, json!({"op":"info"}), true, false).await?;

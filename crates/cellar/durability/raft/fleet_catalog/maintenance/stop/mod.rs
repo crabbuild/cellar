@@ -11,6 +11,7 @@ use super::*;
 use crate::raft::fleet_stop::{
     FleetStopAction, FleetStopRequest, StopSelector, VerifiedFleetClosure,
 };
+use crate::raft::hosting::RaftCellsOperator;
 pub use offline::{FleetRestartOfflineAdmission, FleetRestartOfflineRequest};
 pub(in crate::raft::fleet_catalog::maintenance) use records::Consent;
 pub use refresh::FleetRestartStopRefreshRequest;
@@ -158,7 +159,7 @@ impl FleetCatalog {
         let admission = self
             .admit_restart_stop(snapshot, request, deadline.remaining()?)
             .await?;
-        let accepted = observer
+        let accepted = RaftCellsOperator::new(observer)
             .request_peer_fleet_stop(
                 admission.stop_request()?,
                 admission.observed_revision(),

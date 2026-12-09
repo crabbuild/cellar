@@ -2,7 +2,7 @@
 
 //! A passive observer cannot retain a transport owner or its engine.
 use super::*;
-use crate::application::consensus::{
+use crate::raft::hosting::{
     RaftBudgetUsage, RaftConnectionReservations, RaftTransportBanks, RaftTransportResources,
 };
 use std::sync::atomic::AtomicUsize;

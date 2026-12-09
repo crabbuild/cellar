@@ -8,6 +8,7 @@ use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use futures_util::FutureExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -4,7 +4,7 @@
 //! Frozen synthetic catalog bytes are fixture input, not an S3 recovery protocol.
 use super::crash_fixture::{save, stop_at};
 use super::*;
-use cellar::application::consensus::verification::JoiningMember;
+use cellar::raft::verification::JoiningMember;
 use raft::prelude::{ConfChangeTransition, ConfChangeType};
 use raft::Storage;
 use serde::{Deserialize, Serialize};

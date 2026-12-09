@@ -2,7 +2,8 @@
 
 //! Private replay inventory for the embedded managed fixture.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellGroupArchiveTailLimits;
+use cellar::raft::hosting::FleetGroupArchiveVerifier;
+use cellar::raft::verification::cell_groups::CellGroupArchiveTailLimits;
 
 pub async fn open(
     fixture: &Fixture,

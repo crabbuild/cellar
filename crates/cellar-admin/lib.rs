@@ -26,7 +26,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use cellar::management::FleetClient;
+use cellar::fleet::management::FleetClient;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 

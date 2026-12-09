@@ -8,6 +8,7 @@ use crate::application::consensus::{CommandFailure, RaftCells};
 use crate::raft::completion::RuntimeError;
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey, RouterRefreshOutcome};
 use crate::raft::host::RaftHostObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
 use crate::raft::inspection_identity::PhysicalNode;
 use crate::raft::node_inspection_wire::{self as body, NodeRoute};
@@ -79,7 +80,7 @@ impl RaftTransport {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .is_some()
-            || cells.is_closed()
+            || RaftCellsOperator::new(cells).is_closed()
             || !cells.handle.domain.same_owner(&state.domain)
             || !cells.uses_transport(self)
         {
@@ -870,7 +871,7 @@ impl State {
                     Err(error) => Err(error),
                 }
             } else {
-                match RaftCells::from_internal_handle(handle)
+                match RaftCellsOperator::new(&RaftCells::from_internal_handle(handle))
                     .observe_node(std::time::Duration::from_millis(remaining))
                     .await
                 {

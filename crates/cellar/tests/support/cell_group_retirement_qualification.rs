@@ -2,7 +2,8 @@
 
 //! Parent cleanup must leave independently recoverable child baselines.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft::hosting::{Catalog, CatalogOptions, ReopenedManagedCellGroupTransition};
+use cellar::raft::verification::cell_groups::{
     CellGroupArchiveCollectionLimits, CellGroupArchiveTailPool, CellGroupArchiveUploadPool,
     CellImagePin,
 };

@@ -1,11 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{HostRaft, RaftNamespaceRegistration};
 use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
     sdk::{
-        consensus::{Durability, RaftImageStorage, RaftNamespaceRegistration},
+        consensus::{Durability, RaftImageStorage},
         Application, DeploymentGraph, Host,
     },
 };
@@ -293,7 +294,7 @@ impl Voter {
                     Ok(Arc::new(queue::broker(Arc::default())?))
                 })?;
             }
-            let host = host.raft_cells_with_startup(
+            let host = HostRaft::new(host).raft_cells_with_startup(
                 SCRIPT,
                 {
                     let (config, domain, prepared) =

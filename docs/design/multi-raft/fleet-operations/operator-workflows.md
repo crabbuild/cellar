@@ -34,7 +34,7 @@ For the fresh native Colima/RustFS lab, use the [managed deployment harness](../
 
 ## Delivered keep-set workflow
 
-The dedicated `cellar` binary implements the commands in this section. They use the authenticated admin API; bucket credentials are not supplied to the CLI. Configure the server's existing-root adapter as described in the [admin guide](../../../../crates/cellar-admin/README.md#managed-raft-placement-operations). The SDK equivalent is `cellar::sdk::fleet_operations::RaftFleetControl`.
+The dedicated `cellar` binary implements the commands in this section. They use the authenticated admin API; bucket credentials are not supplied to the CLI. Configure the server's existing-root adapter as described in the [admin guide](../../../../crates/cellar-admin/README.md#managed-raft-placement-operations). The library equivalent is `cellar::fleet::management::RaftFleetControl`.
 
 - The fleet and all namespaces must already be enrolled, target nodes must already have eligible capacity, and an explicitly started node-owned topology service must have trusted deployment resource inputs.
 - The API can accept durable intent while that service is unavailable; admission does not promise immediate progress.
@@ -196,7 +196,7 @@ the exact initializer intent before creating registry state. Reconcile an unknow
 reply with the same request. An incomplete archive refuses verification and
 requires authority recovery. An archive receipt supplies no coverage or voter
 authority. For a compiled SQL application on its initial voters, use
-`NativeDaemon::managed_sql_namespace` with the cluster and namespace IDs, the
+`HostRaft::managed_sql_namespace` with the cluster and namespace IDs, the
 startup timeout, resource preparation and the application binding. The daemon
 discovers the first full-range group, waits for the rooted archive and complete
 registry, validates or attaches the local voter and establishes fresh quorum

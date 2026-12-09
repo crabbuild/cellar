@@ -275,7 +275,7 @@ async fn exercise(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
     ensure!(
         matches!(
             settled.version.image.commitment,
-            cellar::application::consensus::verification::cell_groups::CellImageCommitment::Extents { .. }
+            cellar::raft::verification::cell_groups::CellImageCommitment::Extents { .. }
         ) == rooted
     );
     Ok(())

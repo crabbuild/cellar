@@ -331,7 +331,7 @@ Explicit `RaftCells.close()` retains its immediate close semantics. A prior expl
 - Malformed engine identities, inconsistent aggregate counts and missing Raft evidence are refused by the receipt reader.
 - The internal receipt marker stays 1 with a hard cutover; no old receipt reader or migration is provided.
 
-The Node outcome formatter includes Raft results. Production daemon startup now uses the same catalog, registration, transport, storage and host validation as `Node.start_raft_cells`. See [production CLI startup](#production-cli-startup). Remaining management surfaces and complete operating qualification remain MR-13 work.
+The Node outcome formatter includes Raft results. Production daemon startup now uses the same catalog, registration, transport, storage and host validation as `NodeRaft::start_raft_cells`. See [production CLI startup](#production-cli-startup). Remaining management surfaces and complete operating qualification remain MR-13 work.
 
 After a stop:
 
@@ -348,7 +348,7 @@ After a stop:
 
 ## Production CLI startup
 
-- A compiled application opts in through `Host::raft_cells(script, prepare, bind)` before `run` or `run_until`.
+- A compiled application opts in through `HostRaft::new(host).raft_cells(script, prepare, bind)` before `run` or `run_until`.
 - One node owns one registered cell host.
 - The named script must exist in the active deployment; Raft uses that exact application instance and its compiled class definitions.
 - It does not invoke the application factory a second time.

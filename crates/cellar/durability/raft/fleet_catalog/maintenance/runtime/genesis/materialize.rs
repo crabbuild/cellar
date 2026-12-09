@@ -4,6 +4,7 @@
 use super::*;
 use crate::raft::fleet_catalog::FleetExecutionCommand;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use std::collections::BTreeMap;
 
 pub(in crate::raft::fleet_catalog::maintenance::runtime) async fn next(
@@ -215,8 +216,7 @@ async fn probe(
 ) -> Result<RaftPeerNodeObservation> {
     let catalog = &verification.catalog;
     let started = proof::now(catalog)?;
-    let observed = verification
-        .observer
+    let observed = RaftCellsOperator::new(&verification.observer)
         .inspect_peer_physical_inventory(
             node,
             verification.book.basis.revision,

@@ -10,7 +10,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::consensus::{CellId, LeadershipTransfer, MemberId};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::sdk::consensus::{CellId, MemberId};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -183,8 +184,7 @@ async fn transfer(
     let history = Namespace::Probe
         .group()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let group = observer
-        .service
+    let group = RaftCellsOperator::new(&observer.service)
         .group(history)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let observed = group

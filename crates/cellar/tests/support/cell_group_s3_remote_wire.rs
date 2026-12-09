@@ -362,7 +362,7 @@ pub(crate) async fn s3_remote_slow_delivery(
                         .is_err());
                     drop(connection);
                     h.fixture.transports[0].grant_command_origin(
-                        cellar::application::consensus::NamespaceCommandOrigin {
+                        cellar::raft::hosting::NamespaceCommandOrigin {
                             cluster: h.route.history.cluster,
                             namespace: h.route.history.namespace,
                             revision: 3,

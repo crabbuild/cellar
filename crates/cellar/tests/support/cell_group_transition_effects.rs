@@ -6,6 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectSigningKey, RaftEffectSink, RaftEffectSourceGrant,
     RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
+use cellar::raft::hosting::{LeadershipTransfer, NamespaceCommandOrigin, RaftCellsOperator};
 use futures_util::future::BoxFuture;
 use std::{
     cell::RefCell,
@@ -123,7 +124,7 @@ async fn send(
     let host = endpoint
         .hosts
         .iter()
-        .find(|host| !host.is_closed())
+        .find(|host| !RaftCellsOperator::new(host).is_closed())
         .ok_or(CommandFailure::Unavailable)?;
     let handle = host
         .cell(request.target().scope().clone())
@@ -356,7 +357,7 @@ async fn query(
     let host = endpoint
         .hosts
         .iter()
-        .find(|host| !host.is_closed())
+        .find(|host| !RaftCellsOperator::new(host).is_closed())
         .context("live endpoint")?;
     let handle = host.cell(cell(index)?)?;
     Ok(handle
@@ -379,11 +380,11 @@ async fn authorize(cluster: &ManagedCluster, members: std::ops::Range<usize>) ->
     for index in members.clone() {
         let host = &cluster.hosts[index];
         for peer in &cluster.peers[members.clone()] {
-            if peer.node == host.identity().node {
+            if peer.node == RaftCellsOperator::new(host).identity().node {
                 continue;
             }
             crate::managed_fixture::inspect_current(host, peer.node, cut.revision()).await?;
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
@@ -427,11 +428,10 @@ pub(super) async fn command_with_pending_effects(
 fn retryable_probe(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Execution(
-            cellar::application::consensus::verification::ExecutionError::Busy
-        ) | CellDispatchError::Runtime(
-            RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded
-        )
+        CellDispatchError::Execution(cellar::raft::verification::ExecutionError::Busy)
+            | CellDispatchError::Runtime(
+                RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded
+            )
     ) || matches!(
         error.refusal(),
         Some(
@@ -447,13 +447,16 @@ async fn lead_on_unrestarted_voter(cluster: &ManagedCluster, history: GroupHisto
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     tokio::time::timeout_at(deadline, async {
         loop {
-            let status = voters[1].group(history)?.status().await?;
+            let status = RaftCellsOperator::new(&voters[1])
+                .group(history)?
+                .status()
+                .await?;
             if status.ready && status.leader == Some(2) {
                 return Ok::<_, anyhow::Error>(());
             }
             let current = crate::managed_fixture::leader(voters, history).await?;
             if current != 1 {
-                let group = voters[current].group(history)?;
+                let group = RaftCellsOperator::new(&voters[current]).group(history)?;
                 let progress = group
                     .replication_status(
                         deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -478,7 +481,7 @@ async fn lead_on_unrestarted_voter(cluster: &ManagedCluster, history: GroupHisto
         }
     })
     .await??;
-    ensure!(voters[1].identity().process == cluster.peers[4].process);
+    ensure!(RaftCellsOperator::new(&voters[1]).identity().process == cluster.peers[4].process);
     Ok(())
 }
 
@@ -591,14 +594,17 @@ pub(super) async fn resume_children(
     if waited.is_err() {
         let mut observed = Vec::new();
         for host in &cluster.hosts[3..] {
-            let group = host.group(a.history)?;
+            let group = RaftCellsOperator::new(host).group(a.history)?;
             observed.push((
-                host.identity().node,
+                RaftCellsOperator::new(host).identity().node,
                 group.status().await,
                 group.archive_status().map(|status| {
                     status.and_then(|status| status.published.map(|marker| marker.position()))
                 }),
-                host.resource_usage().host.controller,
+                RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .host
+                    .controller,
             ));
         }
         anyhow::bail!("child did not settle the original delivery: progress={last_progress:?}, arrivals={}, delivered={}, changed={}, failure={:?}, observed={observed:?}",
@@ -742,7 +748,7 @@ pub(super) async fn after_merge_activation(
     SCENE.with(|scene| scene.borrow_mut().cached = cached);
     checked
         .context("cached native handles must follow the merged route before their host stops")?;
-    ensure!(!cluster.hosts[0].is_closed());
+    ensure!(!RaftCellsOperator::new(&cluster.hosts[0]).is_closed());
     SCENE.with(|scene| scene.borrow_mut().cached_finished = true);
     Ok(())
 }

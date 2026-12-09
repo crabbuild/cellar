@@ -174,7 +174,7 @@ pub(super) async fn run(
         Default::default(),
     )
     .await?;
-    transport.install_physical_group(cellar::application::consensus::verification::GroupRoute {
+    transport.install_physical_group(cellar::raft::verification::GroupRoute {
         scope: config::history(options.generation)?,
         schema_digest: app.class.schema_digest(),
         revision: 1,

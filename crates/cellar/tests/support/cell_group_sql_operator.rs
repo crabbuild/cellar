@@ -4,6 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use cellar::raft::hosting::{NamespaceCommandOrigin, RaftCellsOperator};
 
 pub(super) async fn send(
     cluster: &ManagedCluster,
@@ -152,10 +153,17 @@ pub(super) async fn before(
     );
     let leader = managed_fixture::leader(&cluster.hosts, sql_group).await?;
     let origin = (leader + 1) % 3;
-    let source = cluster.hosts[origin].identity().node;
+    let source = RaftCellsOperator::new(&cluster.hosts[origin])
+        .identity()
+        .node;
     for (index, host) in cluster.hosts.iter().enumerate() {
         if index != origin {
-            host.revoke_command_origin(sql_group.cluster, sql_group.namespace, source, 2)?;
+            RaftCellsOperator::new(host).revoke_command_origin(
+                sql_group.cluster,
+                sql_group.namespace,
+                source,
+                2,
+            )?;
         }
     }
     let denied = send(
@@ -166,7 +174,7 @@ pub(super) async fn before(
     .await;
     for (index, host) in cluster.hosts.iter().enumerate() {
         if index != origin {
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: sql_group.cluster,
                 namespace: sql_group.namespace,
                 revision: 3,

@@ -2,6 +2,7 @@
 
 //! Explicit resource inputs stay separate from authenticated runtime evidence.
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::raft_fleet::{LedgerPolicy, LedgerSnapshot, PhysicalSample, TopologyNode};
 
 type Validated = (
@@ -134,8 +135,7 @@ impl FleetTopologyVerification {
             if !known(original) {
                 return Err(FleetCatalogError::InventoryIncomplete);
             }
-            let observed = self
-                .observer
+            let observed = RaftCellsOperator::new(&self.observer)
                 .inspect_peer_physical_inventory(
                     node.host.node(),
                     self.snapshot.revision(),

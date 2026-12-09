@@ -2,6 +2,10 @@
 
 //! A managed ingress learns replacement membership through the directory.
 use super::*;
+use cellar::raft::hosting::{
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
+    RaftGroupPlacement,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_router_learns_replacement_voter() -> Result<()> {
@@ -58,7 +62,9 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 placement: RaftGroupPlacement::QueryRouter,
             });
             let peer = config.peers[0].clone();
-            let ingress = node.start_raft_cells(config, services).await?;
+            let ingress = NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?;
             Ok::<_, anyhow::Error>((peer, ingress))
         }
         .await;
@@ -87,7 +93,14 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
         }
     };
     let work = async {
-        ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0
+        );
         let (seed, obsolete) = Box::pin(replace_with_retry(&cluster, false, false)).await?;
         maintenance::handoff_to(&cluster, obsolete, 3).await?;
         let cut = fixture.catalog.read(TIMEOUT).await?;
@@ -96,13 +109,13 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 continue;
             }
             inspect_current(host, fixture.spec.node, cut.revision()).await?;
-            host.grant_query_origin(NamespaceQueryOrigin {
+            RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
                 peer: peer.clone(),
             })?;
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
@@ -150,7 +163,7 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 if matches!(
                     old.as_ref().err().map(Arc::as_ref),
                     Some(CellDispatchError::Transport(
-                        cellar::application::consensus::verification::TransportError::Identity
+                        cellar::raft::verification::TransportError::Identity
                     ))
                 ) {
                     let result = query(
@@ -206,7 +219,14 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
         )
         .await?;
         ensure!(observed.served_by == member && observed.result == written.result);
-        ensure!(ingress.resource_usage().host.controller.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -215,7 +235,7 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
             node.shutdown(ShutdownMode::Preserve).await?,
             NodeOutcome::Stopped(_)
         ));
-        let report = ingress.close().await?;
+        let report = RaftCellsOperator::new(&ingress).close().await?;
         ensure!(report.groups_total == 0);
         ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
         Ok::<_, anyhow::Error>(())

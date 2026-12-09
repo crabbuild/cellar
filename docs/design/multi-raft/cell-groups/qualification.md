@@ -884,11 +884,12 @@ protocol, add old format readers or waive pending obligations after undeploy.
 ### Machine-readable inventory and acceptance evidence
 
 CG17-01 owns the following outputs. The starter catalog, report schema,
-independent gate and compiled export audit are present. The catalog's `partial`
-status and its `unclassified` export list block acceptance until every compiled
-export is classified and real evidence producers are delivered.
+independent gate and compiled export audit are present, and every compiled
+export is classified. The catalog's `partial` status blocks acceptance until
+every CG-17 case has required cells and real evidence producers are delivered.
 [SDK export classification](sdk-export-classification.md) records how exports
-were assigned to entries, and the options for those still unclassified:
+were assigned to entries, and the owner decisions that moved the others out of
+`cellar::sdk`:
 
 - `primitive-inventory.json`: fully qualified public operations, built-in resource
   classes, symbols/examples, feature conditions, owners and schemas, persistent

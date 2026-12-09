@@ -11,7 +11,7 @@ impl Api {
         history: GroupHistory,
         ordinal: u32,
     ) -> Result<()> {
-        use cellar::sdk::consensus::verification::cell_groups::CellGroupArchivePool;
+        use cellar::raft::verification::cell_groups::CellGroupArchivePool;
         let m = &self.managed;
         let path = PathBuf::from(format!("/data/initialization/archive-{ordinal}.json"));
         let check = path.clone();

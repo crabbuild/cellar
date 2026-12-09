@@ -9,7 +9,7 @@ use crate::raft::{
     transport::fleet_stops::STOP_REQUEST_BYTES,
 };
 
-impl RaftCells {
+impl RaftCellsOperator<'_> {
     /// Submit the exact persisted stop/quiesce/fence request. No business cell
     /// or local group is required. Acceptance proves historical guard admission,
     /// independently of physical closure and terminal removal certificates.
@@ -22,12 +22,12 @@ impl RaftCells {
     ) -> impl Future<Output = Result<FleetStopAcceptance, FleetCatalogError>> + Send + 'static {
         // Capture deadline and admission before returning the waiter. The
         // transport starts owned bounded work at invocation, not at first poll.
-        let domain = self.handle.domain.clone();
+        let domain = self.cells.handle.domain.clone();
         let admitted = (|| {
             if self.is_closed() {
                 return Err(FleetCatalogError::Closed);
             }
-            if self.handle.core.managed.is_none() {
+            if self.cells.handle.core.managed.is_none() {
                 return Err(FleetCatalogError::Invalid("no managed fleet origin"));
             }
             if request.selector.validate().is_err()
@@ -44,10 +44,11 @@ impl RaftCells {
                 .checked_add(timeout.as_millis() as u64)
                 .ok_or(FleetCatalogError::Limit)?;
             let memory = self
+                .cells
                 .control_budget()
                 .acquire(STOP_REQUEST_BYTES)
                 .ok_or(FleetCatalogError::Overloaded)?;
-            let delivery = self.handle.core.transport.request_fleet_stop(
+            let delivery = self.cells.handle.core.transport.request_fleet_stop(
                 request,
                 minimum_revision,
                 deadline,
