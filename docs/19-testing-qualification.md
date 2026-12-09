@@ -95,80 +95,76 @@ sources or claim those tests ran in an ordinary build.
 
 ### Shared local builds
 
-Concurrent agents build separate checkouts on one development machine. They
-share dependency builds through one compiler cache and keep all other build
-state per checkout. The repository keeps those builds identical:
+Concurrent agents build separate checkouts and worktrees on one development
+machine with [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo fork
+tuned for fast local builds and a bounded disk footprint; CI uses stock Cargo.
+All worktrees of this repository share one build directory,
+`~/.cargo/targets/cellar-<hash>/`. The fork keys workspace crates by the content
+of their files, so a worktree reuses what another built from the same sources;
+crates with a build script, or that read `env!("CARGO_MANIFEST_DIR")`, still
+build per worktree. Registry and Git dependencies build once in
+`~/.cargo/targets/shared-deps/` for every project, and `cargo check`, Clippy and
+`cargo doc` reuse those builds. The repository keeps builds identical:
 [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler, and the dev
 profile keeps line tables for workspace code and no debuginfo for dependencies.
 
-Configure each development machine once, outside the repository. In
-`~/.cargo/config.toml`:
+Build output stays on the workspace volume, never on the Mac's internal disk.
+Configure each development machine once, with no build running:
 
-```toml
-[build]
-rustc-wrapper = "/opt/homebrew/bin/sccache"
-# One build directory per checkout, on the workspace volume.
-build-dir = "/Volumes/Workspace/crabbuild-target/build/{workspace-path-hash}"
-# sccache cannot cache incremental crates, and incremental state dominates disk.
-incremental = false
-# Per Cargo process: about cores divided by concurrent agents.
-jobs = 4
-```
+1. Install the fork with its [installer](https://huacnlee.github.io/cargo/). It
+   replaces `~/.cargo/bin/cargo` and keeps itself current.
+2. Move the build directory to the volume:
 
-The sccache configuration file sets the cache location and size. It is
-`~/Library/Application Support/Mozilla.sccache/config` on macOS and
-`~/.config/sccache/config` on Linux:
+   ```sh
+   mkdir -p /Volumes/Workspace/CrabBuild/cargo-targets
+   rm -rf ~/.cargo/targets
+   ln -s /Volumes/Workspace/CrabBuild/cargo-targets ~/.cargo/targets
+   ```
 
-```toml
-[cache.disk]
-dir = "/Volumes/Workspace/sccache"
-size = 32212254720 # 30 GiB
-```
+3. Merge these settings into `~/.cargo/config.toml`:
 
-sccache keys each crate by compiler, arguments, source and dependency files,
-working directory and `CARGO_*` environment variables, apart from a few such as
-`CARGO_BUILD_JOBS`. Registry crates can therefore compile once for all
-checkouts, while workspace and vendored crates compile in each checkout because
-their paths differ. sccache never caches build scripts or procedural macros. On
-macOS a procedural macro's dylib records its build directory, and some crates
-compile files from their build script's `OUT_DIR`; crates built on either one
-then miss in every checkout.
+   ```toml
+   [build]
+   jobs = 4 # per Cargo process: about cores divided by concurrent agents
 
-The shared development machine sets `rustc-wrapper` to `~/.cargo/sccache-rustc`,
-a filter in front of sccache. It rewrites those build-directory paths and drops
-Cargo variables that steer only directories, profiles and terminal output, so
-nearly all registry crates are shared. Plain sccache keeps separate entries for a
-checkout-specific `CARGO_TARGET_DIR` or a `CARGO_PROFILE_*` override, and
-sccache 0.16 rejects `CARGO_INCREMENTAL`. In either setup, other `RUSTFLAGS`,
-another toolchain or another feature selection creates separate entries. Make
-one-off changes with command-line options:
+   [build.gc]
+   shared-max-size = "500 GiB" # shared dependencies; the default is 50 GiB
+   ```
+
+When migrating from sccache or Kache, delete `rustc-wrapper`, `rustdoc`,
+`build-dir`, `incremental` and the Kache `[env]` entries from
+`~/.cargo/config.toml`, and the Kache `PATH` block from `~/.zshrc`. Afterwards
+`which cargo` names `~/.cargo/bin/cargo` and `df -h ~/.cargo/targets/` shows
+`/Volumes/Workspace`.
+
+The fork ignores `CARGO_TARGET_DIR`, `--target-dir`, `build.target-dir` and
+`build.build-dir` with a warning. It still copies final libraries, binaries and
+examples into the checkout's `./target`, which
+`cargo metadata --format-version 1 --no-deps` reports as `target_directory`.
+Test executables and intermediate files stay in the build directory, reported
+as `build_directory`, with one directory per build unit. Integration tests find
+binaries through `CARGO_BIN_EXE_<name>`; scripts must not expect them under
+`$CARGO_TARGET_DIR` or beside a test executable.
+
+Workspace crates build incrementally, and worktrees share rustc's incremental
+caches. rustc records `.` as the compile directory, so start a debugger from the
+workspace root. Make one-off changes with command-line options; a profile change
+builds separately from ordinary builds:
 
 | Need | Option |
 | --- | --- |
-| Another target directory | `--target-dir DIR` |
-| Faster edit loops in a large workspace crate such as `crates/cellar` | `--config build.incremental=true` |
 | Full debuginfo for a debugger session | `--config profile.dev.debug=true` |
 | Fewer parallel jobs | `-j N` or `CARGO_BUILD_JOBS=N` |
 
-`sccache --show-stats` reports hit rates. With a separate build directory, a
-checkout's `target/` receives only final libraries, binaries and examples. Test
-executables and intermediate files stay in the build directory that
-`cargo metadata --format-version 1 --no-deps` reports as `build_directory`.
-Runners that look for binaries beside a test executable, such as the
-[multi-raft runner](../tools/multi-raft/cell_groups.py), need Cargo's default
-layout; export `CARGO_BUILD_BUILD_DIR` with the same path as their target
-directory.
-
-`cargo clean` removes both directories. The hashed build-directory names do not
-identify their checkout, so run `cargo clean` before removing one. Build
-directories are caches. This lists those without a fingerprint written in the
-last week; they can be deleted and rebuilt from the shared cache:
+After a build, at most once an hour, Cargo removes this project's units unused
+for a day and shared dependencies unused for 7 days; the fork's
+[documentation](https://huacnlee.github.io/cargo/) lists every limit. Never run
+a bare `cargo clean`: it deletes the build directory that every worktree shares,
+without waiting for builds that use it. Check usage with:
 
 ```sh
-for dir in /Volumes/Workspace/crabbuild-target/build/*/*/; do
-  find "$dir" -path '*/.fingerprint/*' -mtime -7 -print -quit | grep -q . ||
-    echo "$dir"
-done
+du -sh ~/.cargo/targets/*/
+df -h "$HOME/Workspace"
 ```
 
 Run rust-analyzer only in the checkout you edit; each instance indexes the
