@@ -204,6 +204,7 @@ pub async fn prepare_namespaces(
             authorization,
             namespaces: declarations.clone(),
         }),
+        effects: crate::configuration::effects(config.target),
         ..Default::default()
     };
     if config.binding_capacity {

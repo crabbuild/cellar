@@ -7,6 +7,7 @@ use crate::configuration::{
 };
 use crate::kv;
 use crate::queue;
+use crate::events;
 use crate::sql::{self, Request};
 use crate::{binding_capacity, case12, container_outbound, container_port};
 use anyhow::{Context as _, Result};
@@ -77,7 +78,7 @@ pub fn deployment(
                 ("KV1".into(), "primitive/k1".into()),
             ],
         ),
-        Target::Sql | Target::Queue => (vec![], vec![]),
+        Target::Sql | Target::Queue | Target::Events => (vec![], vec![]),
     };
     let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
@@ -118,6 +119,15 @@ pub fn deployment(
             .bindings
             .push((binding_capacity::BINDING.into(), capacity_class.into()));
     }
+    if let Some(occupancy) = config.occupancy.filter(|_| target == Target::Events) {
+        let primary = &mut graph.primary;
+        primary.event_streams = events::definitions(occupancy);
+        primary.options.stream_bindings = events::stream_bindings(occupancy);
+        primary
+            .options
+            .bindings
+            .push((events::BINDING.into(), PROBE.into()));
+    }
     if target == Target::Queue {
         graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
             .into_iter()
@@ -140,7 +150,7 @@ pub fn deployment(
     graph
 }
 
-fn digest(label: &str) -> [u8; 32] {
+pub(crate) fn digest(label: &str) -> [u8; 32] {
     Sha256::digest(format!("cellar-primitive-coverage/{label}").as_bytes()).into()
 }
 
@@ -162,6 +172,7 @@ fn probe(
     adapter: Option<Arc<NativeContainerAdapter>>,
     binding_capacity: Option<&binding_capacity::Cut>,
     case12: bool,
+    effects: Option<&Arc<events::Effects>>,
 ) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
@@ -169,9 +180,13 @@ fn probe(
         Target::Sql => &sql::OPERATIONS,
         Target::Kv => &kv::OPERATIONS,
         Target::Queue => queue::OPERATIONS,
+        Target::Events => &[],
     };
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
+    }
+    if let Some(effects) = effects {
+        class = events::register(class, effects)?;
     }
     if case12 {
         class = case12::register(class)?;
@@ -273,6 +288,10 @@ impl Cell for Probe {
                 let value = queue::execute(&context, request).await?;
                 return Ok(Output::Rpc(RpcData::Json(json!({"ok":value}).to_string())));
             }
+            if self.target == Target::Events {
+                let value = events::invoke(&context, &method, &input).await?;
+                return Ok(Output::Rpc(RpcData::Json(json!({"ok":value}).to_string())));
+            }
             let request: Request = serde_json::from_str(&input)?;
             anyhow::ensure!(
                 request.operation == method && request.path == "sdk",
@@ -311,6 +330,10 @@ impl Application for App {
 
     fn validate_deployment(&self, deployment: &LoadedDeployment) -> Result<()> {
         self.native.validate_deployment(deployment)
+    }
+
+    fn raft_event_definitions(&self) -> &[cellar::sdk::event_stream::Definition] {
+        self.native.raft_event_definitions()
     }
 
     fn supports_cell(&self, class: &str) -> bool {
@@ -358,9 +381,11 @@ pub fn application(
     ports: Option<container_port::Fixture>,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
     case12_peer: Option<Ipv4Addr>,
+    effects: Option<Arc<events::Effects>>,
 ) -> Result<Arc<dyn Application>> {
     let case12 = case12_peer.is_some();
     let bearer = token.clone();
+    let handler_effects = effects.clone();
     let adapter = ports.as_ref().map(|ports| ports.adapter.clone());
     let supervision = ports.and_then(|ports| ports.supervision);
     let supervised_ports = supervision.is_some();
@@ -368,18 +393,28 @@ pub fn application(
         .as_ref()
         .filter(|cut| cut.forwarded)
         .cloned();
-    let native = Registry::new(move |context, invocation| {
+    let mut native = Registry::new(move |context, invocation| {
         Box::pin(native_request(
             context,
             invocation,
-            bearer.clone(),
-            target,
-            case12,
+            (bearer.clone(), target, case12, handler_effects.clone()),
         ))
     })
-    .raft_primitives()?
-    .raft_cell(
-        probe(target, adapter, binding_capacity.as_deref(), case12)?,
+    .raft_primitives()?;
+    for definition in effects
+        .as_ref()
+        .map_or_else(Vec::new, |effects| events::definitions(effects.occupancy()))
+    {
+        native = native.raft_event_stream(definition)?;
+    }
+    let native = native.raft_cell(
+        probe(
+            target,
+            adapter,
+            binding_capacity.as_deref(),
+            case12,
+            effects.as_ref(),
+        )?,
         move |_, _| {
             Ok(Arc::new(Probe {
                 target,
@@ -405,7 +440,7 @@ pub fn application(
     });
     let router = axum::Router::new()
         .fallback(axum_request)
-        .layer(axum::Extension((token, target, case12)));
+        .layer(axum::Extension((token, target, case12, effects)));
     let axum = Arc::new(cellar_axum::AxumApplication::with_application(
         router,
         native.clone(),
@@ -428,15 +463,18 @@ fn authorized(headers: &[(String, String)], token: &str) -> bool {
         && bool::from(value.as_bytes().ct_eq(format!("Bearer {token}").as_bytes()))
 }
 
-/// `POST /{native|axum}/{sql|kv|queue}/{operation}` exercises the selected binding.
+/// The stateless handlers' bearer token, target and target fixtures.
+type Handler = (Arc<str>, Target, bool, Option<Arc<events::Effects>>);
+
+/// `POST /{native|axum}/{sql|kv|queue|events}/{operation}` exercises the selected binding.
 async fn respond(
     context: &Context,
     adapter: &str,
-    target: Target,
+    (_, target, case12, effects): &Handler,
     url: &str,
     body: &[u8],
-    case12: bool,
 ) -> (u16, Value) {
+    let (target, case12) = (*target, *case12);
     let route = path(url);
     let operation = (|| {
         anyhow::ensure!(
@@ -461,10 +499,14 @@ async fn respond(
             Err(error) => (422, json!({"error": format!("{error:#}")})),
         };
     }
-    match target {
-        Target::Sql => respond_sql(context, adapter, operation, body).await,
-        Target::Kv => respond_kv(context, adapter, operation, body).await,
-        Target::Queue => respond_queue(context, adapter, operation, body).await,
+    match (target, effects) {
+        (Target::Sql, _) => respond_sql(context, adapter, operation, body).await,
+        (Target::Kv, _) => respond_kv(context, adapter, operation, body).await,
+        (Target::Queue, _) => respond_queue(context, adapter, operation, body).await,
+        (Target::Events, Some(effects)) => {
+            events::respond(context, effects, adapter, operation, body).await
+        }
+        (Target::Events, None) => (500, json!({"error": "events target without its fixture"})),
     }
 }
 
@@ -545,14 +587,12 @@ async fn respond_kv(
 async fn native_request(
     context: Context,
     invocation: Invocation,
-    token: Arc<str>,
-    target: Target,
-    case12: bool,
+    handler: Handler,
 ) -> Result<Output> {
     let Invocation::Fetch(request) = invocation else {
         anyhow::bail!("HTTP invocation required")
     };
-    let (status, body) = if !authorized(&request.headers, &token) {
+    let (status, body) = if !authorized(&request.headers, &handler.0) {
         (401, json!({"error": "unauthorized"}))
     } else if request.method != "POST" {
         (405, json!({"error": "use POST"}))
@@ -562,7 +602,7 @@ async fn native_request(
             .try_concat()
             .await
             .map_err(anyhow::Error::msg)?;
-        respond(&context, "native", target, &request.url, &body, case12).await
+        respond(&context, "native", &handler, &request.url, &body).await
     };
     Ok(Output::Http(HttpResponse {
         status,
@@ -577,7 +617,7 @@ async fn native_request(
 
 async fn axum_request(
     cellar_axum::CellContext(context): cellar_axum::CellContext,
-    axum::Extension((token, target, case12)): axum::Extension<(Arc<str>, Target, bool)>,
+    axum::Extension(handler): axum::Extension<Handler>,
     method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
@@ -587,12 +627,12 @@ async fn axum_request(
         .iter()
         .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
         .collect();
-    let (status, body) = if !authorized(&headers, &token) {
+    let (status, body) = if !authorized(&headers, &handler.0) {
         (401, json!({"error": "unauthorized"}))
     } else if method != axum::http::Method::POST {
         (405, json!({"error": "use POST"}))
     } else {
-        respond(&context, "axum", target, &uri.to_string(), &body, case12).await
+        respond(&context, "axum", &handler, &uri.to_string(), &body).await
     };
     (
         axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
