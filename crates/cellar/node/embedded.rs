@@ -425,7 +425,10 @@ impl Drop for CloseOnDrop {
 struct NodeDirectory(std::fs::File);
 
 impl NodeDirectory {
-    fn acquire(path: &std::path::Path) -> anyhow::Result<(Self, PathBuf)> {
+    fn acquire(
+        path: &std::path::Path,
+        filesystem: &cellar_ltx::host::RootedFileSystem,
+    ) -> anyhow::Result<(Self, PathBuf)> {
         std::fs::create_dir_all(path)?;
         let path = path.canonicalize()?;
         let file = std::fs::OpenOptions::new()
@@ -436,6 +439,11 @@ impl NodeDirectory {
             .open(path.join("__sys_node.lock"))?;
         file.try_lock()
             .with_context(|| format!("node data directory is already owned: {}", path.display()))?;
+        // Stores under the data root sync only up to it, so sync the root and
+        // every ancestor once, before any store opens.
+        filesystem
+            .acquire_root(&path)
+            .with_context(|| format!("make node data directory durable: {}", path.display()))?;
         Ok((Self(file), path))
     }
 }
@@ -567,12 +575,15 @@ impl Node {
     ) -> anyhow::Result<Self> {
         config.validate(&services)?;
         let raft_auth = services.peer_auth.clone();
-        let (directory, data_dir) = NodeDirectory::acquire(&config.data_dir)?;
+        let filesystem = Arc::new(cellar_ltx::host::RootedFileSystem::new(
+            services.filesystem.clone(),
+        ));
+        let (directory, data_dir) = NodeDirectory::acquire(&config.data_dir, &filesystem)?;
         config.data_dir = data_dir;
         let generation_max_age = config.generation_max_age;
         let domain = Arc::new(ExecutionDomain::with_filesystem(
             services.host_executor.clone(),
-            services.filesystem.clone(),
+            filesystem,
             services.wall_clock.clone(),
         ));
         let mut startup_guard = CloseOnDrop(Some(domain.clone()));

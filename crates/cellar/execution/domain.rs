@@ -28,6 +28,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static PROCESS_DOMAIN: OnceLock<Arc<ProductionDomain>> = OnceLock::new();
+
+// Typed so the daemon can acquire its data root once settings name it, long
+// after the process domain began serving.
+static PROCESS_FILESYSTEM: OnceLock<Arc<cellar_ltx::host::RootedFileSystem>> = OnceLock::new();
 static FALLBACK_SERVICES: OnceLock<Arc<HostServices>> = OnceLock::new();
 static RUNTIME_SERVICES: OnceLock<Mutex<HashMap<tokio::runtime::Id, Weak<HostServices>>>> =
     OnceLock::new();
@@ -753,12 +757,30 @@ pub fn set_host_handle(handle: tokio::runtime::Handle) {
     let services = FALLBACK_SERVICES
         .get_or_init(|| Arc::new(HostServices::production()))
         .clone();
+    let filesystem = PROCESS_FILESYSTEM
+        .get_or_init(|| {
+            Arc::new(cellar_ltx::host::RootedFileSystem::new(Arc::new(
+                cellar_ltx::DirectFileSystem,
+            )))
+        })
+        .clone();
     assert!(
         PROCESS_DOMAIN
-            .set(ProductionDomain::with_services(handle, services))
+            .set(ProductionDomain::with_filesystem(
+                handle, services, None, filesystem
+            ))
             .is_ok(),
         "asyncrt::set_host_handle must run exactly once"
     );
+}
+
+/// Sync the daemon's canonical data root and every ancestor up to `/` once,
+/// so process-domain stores spelled below it stop syncing there.
+pub(crate) fn acquire_process_root(root: &std::path::Path) -> std::io::Result<()> {
+    PROCESS_FILESYSTEM
+        .get()
+        .ok_or_else(|| std::io::Error::other("asyncrt::set_host_handle has not run"))?
+        .acquire_root(root)
 }
 
 /// Return the Tokio handle for cell execution.

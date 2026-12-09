@@ -4689,6 +4689,18 @@ async fn async_main(
                 .map(std::path::PathBuf::from)
         })
         .unwrap_or_else(|| std::env::temp_dir().join(format!("cellar-{}", std::process::id())));
+    // Stores under the data root sync only up to it, so sync the canonical root
+    // and every ancestor once, before any store opens. `data_dir` keeps its
+    // configured spelling: container resource names hash its bytes, and a
+    // spelling that is not canonical walks to `/` exactly as before.
+    #[cfg(not(cellar_internal_tests))]
+    {
+        std::fs::create_dir_all(&data_dir)
+            .with_context(|| format!("create data directory {}", data_dir.display()))?;
+        let root = data_dir.canonicalize()?;
+        crate::asyncrt::acquire_process_root(&root)
+            .with_context(|| format!("make data directory durable: {}", root.display()))?;
+    }
     let asset_cache = crate::assets::AssetCache::new(crate::assets::AssetCacheOptions::from_env(
         data_dir.join("asset-cache"),
     )?)?;
