@@ -16,6 +16,74 @@ the old raw media or privacy caches are still available. The current campaign
 starts a fresh private evidence baseline and keeps generated outputs outside
 this tree.
 
+## Lazy apply durability and deferred live-apply syncs — 2026-12-08
+
+Source: branch `perf/multi-raft-apply-throughput` on main `f73830937`, through
+`f42afcd0c`. The profile is unchanged from the entry below: three RF3 voters
+with 2 vCPU, 4 GiB and a loop-backed 20-GiB ext4 disk each, 24 cells in three
+groups, on one shared VM.
+
+The branch implements the [lazy apply durability](lazy-apply-durability.md)
+design. A replica acknowledges an ordinary mutation after quorum commit and
+leader apply. It serves the applied root before that root is durable, and it
+recovers the gap from the Raft log. Live apply and the leader's rooted preview
+write extents, image roots and manifest packs without syncing them. Each owed
+sync joins its store's owed set, and every returned root carries barriers for
+them. The runtime settles those barriers on a per-group blocking task before
+the root's engine write joins a batch, so one group's settle never delays
+another group's log sync. Enrollment, configuration and control entries keep
+synchronous roots. The prefetch reservation now covers only what a prefetch
+retains.
+
+The first fault-free A/B found a correctness defect: one of three candidate KV
+runs quarantined a group 0.8 s into the C4 warmup. A deferred publication that
+re-read an owed extent wrote back the persistence it had observed before the
+read. A runtime settle, which now runs outside the inventory's mutation lane,
+could complete during that read. The write-back then turned a just-settled
+`Durable` extent back into `Written` after it had left the owed set, and the
+seal refused the closure as `Unverified`. A successful read now only raises
+the observation. `a_settle_during_a_deferred_recheck_keeps_its_closure_sealable`
+runs the settle inside that read window; it fails without the fix. Quarantine
+now logs its cause. The page store has no equivalent race: a reader that
+misses both the owed set and the `persisted` flag only syncs the pack again.
+
+The shared VM's disk speed varied between runs (mean engine file sync 5–23
+ms), so the comparison pairs runs with similar sync times. All windows passed
+with readback verified. Throughput is in requests per second, with the median
+latency in parentheses:
+
+| Disk | Case | Base C1 | Cand C1 | Base C4 | Cand C4 | Base C16 | Cand C16 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 5–6 ms | KV | 24.5 (37 ms) | 58.2 (15 ms) | 37.8 (97 ms) | 93.9 (38 ms) | 46.0 (320 ms) | 104.4 (136 ms) |
+| 5–6 ms | SQL | 26.0 (36 ms) | 58.1 (13–16 ms) | 37.8 (97 ms) | 77.5 (38–50 ms) | 46.8 (328 ms) | 97.6 (138–145 ms) |
+| ~20 ms | KV | 5.6 (140–177 ms) | 11.0 (80 ms) | 10.0 | 22.7 | 10.2 | 19.9 |
+| ~20 ms | SQL | 6.7 (130–154 ms) | 10.7 (69–82 ms) | 8.5 | 16.0 | 10.2 | 26.1 |
+
+On the faster disk the candidate reached 2.0–2.5× the baseline's throughput
+at every concurrency, with 1.9–2.8× lower median latency. On the slower disk
+KV reached 2.0–2.3×; SQL reached 1.6× at C1, 1.9× at C4 and 2.6× at C16.
+The fast-disk candidate runs predate the fix, which changes no performance
+path; the six fixed-candidate cases all passed. An earlier no-sync prototype reached
+2.9–3.4×, so the remaining gap is mostly the log sync and the settle chain.
+
+Checks run on this source: all `cellar-ltx` targets; the `cell_groups` library
+tests (224); 306 of 310 SDK execution tests; and the effects, snapshot,
+transitions, split/merge and archive-controller targets. The four execution
+failures were timing-sensitive tests under parallel load and
+`shared_remote_queries`, which also fails 6 of 12 runs on the parent commit.
+The routing target
+`unrelated_follower_keeps_leader` fails on main. This is not release
+qualification.
+
+Remaining work, in order:
+
+1. Let a group keep appending to its log while its root-only write settles
+   and persists. The runtime holds one write slot per group, so a settle
+   currently stalls that group's next Ready.
+2. Combine the root write with the pending log append (step 5 of the design).
+3. Measure on an isolated disk; this profile's noise exceeds the effect of
+   individual steps at C16.
+
 ## Deferred extent syncs in image publication — 2026-12-05
 
 Source: branch `perf/multi-raft-apply-throughput` on main `5d96ef324`. The
