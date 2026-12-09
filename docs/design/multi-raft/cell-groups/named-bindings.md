@@ -434,7 +434,9 @@ source paths. The leader, its clock past the expiry, reads the key absent after
 the sweep commits. Every voter is then rewound behind the expiry, and the old
 leader still reads the key absent. A former follower trailing the others by
 300 ms then takes leadership and serves a stateless and a stateful read. Both
-stay absent, and the stateful read appends nothing to the target group.
+stay absent, and the stateful read appends nothing to the target group. As in
+case 30, the voters hold the production 10-second node lease that the step
+budget assumes. A voter stepped back by its lease TTL or more cannot renew.
 
 The drill moves leadership because an integration test has no public way to
 send this read to a chosen follower. `QueryRouting::Replicas` can pin a member,
