@@ -5,6 +5,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import socket
@@ -29,14 +30,18 @@ def queue_observations(per_queue_in_flight=1):
 
 
 class SqlCampaignTests(unittest.TestCase):
-    def campaign(self, fault=None, suite="ordinary-sql-bindings", keep_going=False):
+    def campaign(self, fault=None, suite="ordinary-sql-bindings", keep_going=False, stock_target=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             target, cases, _, _ = cell_groups.SUITES[suite]
-            executable = root / f"target/debug/deps/{target}-abcdef"
+            # A Cargo fork keeps test executables in its build directory, apart
+            # from the binaries that CARGO_BIN_EXE_* names in the target directory.
+            executable = root / f"build/debug/build/cellar-main/0123456789abcdef/out/{target}-abcdef"
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"test executable fixture")
-            cli = executable.parent.parent / "cellar"
+            binaries = root / ("stock-target" if stock_target else "target")
+            cli = binaries / "debug/cellar"
+            cli.parent.mkdir(parents=True)
             cli.write_bytes(b"SQL CLI fixture")
             output = root / "evidence"
             executed = []
@@ -46,6 +51,12 @@ class SqlCampaignTests(unittest.TestCase):
                 if argv[0] == "git":
                     return subprocess.CompletedProcess(argv, 0, "")
                 self.assertEqual(argv[0], "cargo")
+                if "metadata" in argv:
+                    if stock_target:
+                        # Stock Cargo reports the target directory the runner exports.
+                        self.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(binaries))
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({"target_directory": str(binaries)}))
                 self.assertEqual(argv[argv.index("--test") + 1], target)
                 package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar-main", None))
                 if suite in ("binding-settlement", "binding-settlement-output-loss"):
@@ -119,8 +130,9 @@ class SqlCampaignTests(unittest.TestCase):
             credentials = {"RUSTFS_ACCESS_KEY": "access-fixture",
                            "RUSTFS_SECRET_KEY": "secret-fixture"}
             argv = ["cell_groups.py", "--suite", suite,
-                    "--backend", str(root / "backend"), "--output", str(output),
-                    "--target-directory", str(root / "target")]
+                    "--backend", str(root / "backend"), "--output", str(output)]
+            if stock_target:
+                argv.extend(["--target-directory", str(binaries)])
             if keep_going:
                 argv.append("--keep-going")
             report = io.StringIO()
@@ -140,6 +152,9 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
+            self.assertEqual(record["target_directory"], str(binaries))
+            self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
+                             str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))
             if suite in ("native-docker", "binding-capacity", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
@@ -207,6 +222,9 @@ class SqlCampaignTests(unittest.TestCase):
 
     def test_sql_uses_the_frozen_cli_for_every_case(self):
         self.campaign()
+
+    def test_stock_cargo_target_directory_supplies_the_cli(self):
+        self.campaign(stock_target=True)
 
     def test_sql_refuses_a_changed_frozen_cli(self):
         self.campaign("tamper")

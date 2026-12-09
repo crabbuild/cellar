@@ -33,8 +33,7 @@ The installed command is `cellar`.
 ## Run an application
 
 From the repository root, use Rust and Cargo with native C/C++ build tools.
-Follow [build setup](../../AGENTS.md#build-and-validation) for a target directory
-unique to your checkout, then start the counter:
+Follow [build setup](../../AGENTS.md#build-and-validation), then start the counter:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \

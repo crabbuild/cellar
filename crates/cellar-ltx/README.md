@@ -509,8 +509,7 @@ The Python interpreter's SQLite version does not establish the Rust host's
 version. WAL capture, checkpointing, immutable readers and crash recovery must
 be qualified when this dependency changes.
 
-Use the checkout-specific target directory in
-[build guidance](../../AGENTS.md#build-and-validation). The ordinary library test
+Follow [build guidance](../../AGENTS.md#build-and-validation). The ordinary library test
 target is disabled; replication changes also need the owning host's integration
 and recovery tests. Internal tests require their external harness.
 

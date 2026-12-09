@@ -135,8 +135,8 @@ docker --context YOUR_PRIVATE_CONTEXT image inspect \
   cellar-sandbox-v1:1.0.3 --format '{{.Id}}'
 ```
 
-Set the immutable local image ID below. Select Node 24+, the locked Rust
-toolchain and this checkout's writable `CARGO_TARGET_DIR`.
+Set the immutable local image ID below. Select Node 24+ and the locked Rust
+toolchain.
 
 ```sh
 CELLAR_SANDBOX_ENGINE_SOCKET=/path/to/private/docker.sock \

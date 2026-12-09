@@ -161,8 +161,8 @@ python3 examples/platform_smoke.py --cellar "$CELLAR_EXAMPLE_BIN_DIR/cellar" \
 ```
 
 The commands use Cargo's selected target directory, falling back to `target`.
-On the development machine, [AGENTS.md](../AGENTS.md) requires a checkout-specific target directory
-on the workspace volume. CI runs the local suites automatically.
+On the development machine, follow the build rules in [AGENTS.md](../AGENTS.md).
+CI runs the local suites automatically.
 
 The focused runner boots every local HTTP project with fresh state, checks its
 documented behavior and restarts projects with durable effects. Select one with

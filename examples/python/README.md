@@ -32,7 +32,7 @@ venv with that interpreter; native wheels must match its `cp314t` ABI. The examp
 health endpoint reports both `free_threaded` and `gil_enabled`. The smoke option
 `--expect-free-threaded` requires actual GIL-disabled execution after native work.
 
-Use a target directory unique to your checkout. The example host exclusively initializes CPython before starting the Rust host.
+Follow the build rules in [AGENTS.md](../../AGENTS.md). The example host exclusively initializes CPython before starting the Rust host.
 The selected interpreter's home/stdlib roots are captured at build time; ambient
 `PYTHONHOME`, `PYTHONPATH`, user site and startup hooks are ignored. It explicitly adds
 `CELLAR_PYTHON_SITE_PACKAGES` to Python's import path, checks Pydantic's pinned

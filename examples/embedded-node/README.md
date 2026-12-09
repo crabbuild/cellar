@@ -19,8 +19,8 @@ Both caller-owned executors outlive the node's stop and join.
 ## Run end to end
 
 Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools and curl.
-Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for the
-target directory. Stop other examples using port 9876. In terminal 1:
+Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for local
+builds. Stop other examples using port 9876. In terminal 1:
 
 ```sh
 cargo run -p cellar-main --bin cellar-example-embedded --locked -- \

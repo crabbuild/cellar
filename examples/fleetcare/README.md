@@ -360,8 +360,8 @@ remain qualification extensions in the original design; standard tests cover
 process crash, store outage, local reload and bucket restore.
 
 Harness guards: `python3 -m unittest discover -s tools/perf -p 'test_*.py'`.
-Application checks: `cargo test -p fleetcare --locked` with the
-repository's required checkout-specific `CARGO_TARGET_DIR`.
+Application checks: `cargo test -p fleetcare --locked`, following the
+repository's build rules.
 
 Capacity HAProxy setup aligns its initial cursor with at most two extra manifest
 GETs, then requires the thirty critical requests to select node2/node3/node1

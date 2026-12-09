@@ -212,7 +212,7 @@ belong entirely to the separate [optional adapter design](../../../../docs/desig
 
 ## Verification
 
-Use the checkout-specific target directory from [AGENTS.md](../../../../AGENTS.md).
+Follow the build rules in [AGENTS.md](../../../../AGENTS.md).
 Run independent node fixtures serially, matching the
 [qualification guide](../../../../docs/19-testing-qualification.md) and SDK CI:
 

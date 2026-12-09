@@ -16,9 +16,8 @@ Native-only Cellar binaries remain unchanged.
 
 ## Run
 
-Use Node 24+, the repository Rust toolchain, and a target directory unique to
-this checkout, as required by the root contributor guide. From the repository
-root:
+Use Node 24+ and the repository Rust toolchain, following the
+[build rules](../../../AGENTS.md#build-and-validation). From the repository root:
 
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
@@ -29,8 +28,9 @@ node tools/perf/javascript/run.mjs
 python3 tools/perf/javascript/summarize.py .cellar/javascript-perf-<timestamp>
 ```
 
-`CARGO_TARGET_DIR` must point to the build directory, or set `CELLAR_PERF_HOST`
-to the executable's absolute path. Optional environment settings:
+The runner uses the host in the target directory that `cargo metadata` reports;
+set `CELLAR_PERF_HOST` to an executable's absolute path to use another one.
+Optional environment settings:
 
 | Setting | Default |
 | --- | --- |

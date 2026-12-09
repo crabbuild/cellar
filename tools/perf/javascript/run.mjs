@@ -13,7 +13,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
-const host = resolve(process.env.CELLAR_PERF_HOST ?? `${process.env.CARGO_TARGET_DIR}/release/cellar-javascript-perf`);
+// Cargo reports where it puts this checkout's binaries, even when it ignores CARGO_TARGET_DIR.
+const targetDirectory = () => JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps', '--locked'], {cwd:root, encoding:'utf8'})).target_directory;
+const host = resolve(process.env.CELLAR_PERF_HOST ?? `${targetDirectory()}/release/cellar-javascript-perf`);
 const application = resolve(process.env.CELLAR_PERF_APP ?? `${root}/.cellar/javascript-perf-app`);
 const output = resolve(process.env.CELLAR_PERF_OUTPUT ?? `${root}/.cellar/javascript-perf-${Date.now()}`);
 const seconds = Number(process.env.CELLAR_PERF_SECONDS ?? 5);
