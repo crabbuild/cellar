@@ -6,6 +6,7 @@ use crate::application::consensus::group_client::{
     ControlServiceCompletion, ControlServiceKind, ControlServiceLease,
 };
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft::hosting::RaftCellsOperator;
 
 pub(crate) struct MovementServiceWork {
     catalog: FleetCatalog,
@@ -133,7 +134,7 @@ impl MovementServiceWork {
         if host.catalog.birth_owner()? != self.catalog.birth_owner()? {
             return Err(FleetCatalogError::Invalid("movement service fleet"));
         }
-        if self.observer.is_closed()
+        if RaftCellsOperator::new(&self.observer).is_closed()
             || self.observer.handle.admission.is_draining()
             || *self.stop.borrow()
         {
@@ -223,7 +224,9 @@ impl MovementServiceWork {
                 Ok(now) => now,
                 Err(_) => return,
             };
-            if self.observer.is_closed() || self.observer.handle.admission.is_draining() {
+            if RaftCellsOperator::new(&self.observer).is_closed()
+                || self.observer.handle.admission.is_draining()
+            {
                 return;
             }
             self.status
@@ -302,7 +305,7 @@ impl MovementServiceWork {
                 .run(deadline.remaining()?, async {
                     let host = self
                         .catalog
-                        .host_from(&cut, self.observer.identity().node)
+                        .host_from(&cut, RaftCellsOperator::new(&self.observer).identity().node)
                         .await?;
                     if host.boot_binding()? != expected {
                         return Err(FleetCatalogError::Conflict);
@@ -549,8 +552,10 @@ impl MovementServiceWork {
             .catalog
             .run(
                 deadline.remaining()?,
-                self.catalog
-                    .pending_member_cleanup(cut, self.observer.identity().node),
+                self.catalog.pending_member_cleanup(
+                    cut,
+                    RaftCellsOperator::new(&self.observer).identity().node,
+                ),
             )
             .await?;
         self.status.send_modify(|status| {
@@ -566,7 +571,8 @@ impl MovementServiceWork {
             .catalog
             .run(
                 deadline.remaining()?,
-                self.catalog.host_from(cut, self.observer.identity().node),
+                self.catalog
+                    .host_from(cut, RaftCellsOperator::new(&self.observer).identity().node),
             )
             .await?;
         self.status.send_modify(|status| {

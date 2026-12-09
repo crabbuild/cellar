@@ -2,7 +2,7 @@
 
 //! Bounded, same-owner physical log metadata for administration and measurement.
 use super::CellGroupStatus;
-use crate::application::consensus::RaftReplicaRole;
+use crate::raft::hosting::RaftReplicaRole;
 use cellar_logic::{
     cell_group::{CellKey, GroupHistory, GroupRoute, MembershipRevision},
     cell_group_placement::{

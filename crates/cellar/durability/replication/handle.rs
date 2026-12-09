@@ -4,6 +4,32 @@
 // Modified for Cellar.
 
 //! The node's replication engine behind one engine-neutral handle.
+//!
+//! Replication uses the application's storage client and explicit policy.
+//! Start it inside the domain that will own its tasks and cell databases.
+//!
+//! ```no_run
+//! use cellar::ltx_replication::Replication;
+//! use cellar::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions,
+//!     ReplicationOptions};
+//! use object_store::ObjectStore;
+//! use std::{path::Path, sync::Arc, time::Duration};
+//!
+//! async fn replication(domain: &ExecutionDomain, watch: &Path,
+//!     client: Arc<dyn ObjectStore>) -> anyhow::Result<Replication>
+//! {
+//!     let storage = ReplicaStorage::new(client, ReplicaStorageOptions {
+//!         prefix: "fleets/accounts".into(), ..Default::default()
+//!     })?;
+//!     domain.run(async {
+//!         Replication::start(watch, storage, ReplicationOptions {
+//!             durability_timeout: Duration::from_secs(15),
+//!             sync_concurrency: 32, restore_concurrency: 16,
+//!             ..Default::default()
+//!         })
+//!     }).await?
+//! }
+//! ```
 
 use crate::ltx_repl::LtxRepl;
 use crate::replica_storage::ReplicaStorage;

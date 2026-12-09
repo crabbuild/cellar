@@ -2,6 +2,10 @@
 
 //! Restarted voters resume an exact move on their retained engines.
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupStartupError, FleetMovementExecutionRequest, FleetMovementPhase, LearnerActivation,
+    NodeRaft, RaftCellsOperator,
+};
 
 const TURNS: usize = 8;
 
@@ -81,12 +85,12 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         Err(FleetCatalogError::Unconfirmed) => (),
         Err(error) => return Err(error).context("begin restart fixture"),
     }
-    let proof = cluster.hosts[primary]
+    let proof = RaftCellsOperator::new(&cluster.hosts[primary])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
     ensure!(proof.membership().fleet_status().is_some_and(|status| {
-        status.phase == Some(cellar::application::consensus::FleetPermitPhase::Seeding)
+        status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Seeding)
             && status
                 .permit
                 .as_ref()
@@ -108,7 +112,7 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         let history = catalog
             .authorize_group(&cut, &cluster.history, TIMEOUT)
             .await?;
-        let refused = cluster.hosts[3]
+        let refused = RaftCellsOperator::new(&cluster.hosts[3])
             .activate_managed_learner_group(
                 history,
                 admission,
@@ -129,7 +133,14 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
             "unqualified retained source was admitted: {refused:?}"
         );
         ensure!(catalog.read(TIMEOUT).await?.revision() == revision);
-        ensure!(cluster.hosts[3].resource_usage().host.controller.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&cluster.hosts[3])
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0
+        );
         managed_fixture::admit_capacity(
             &cluster.fixtures[index],
             &cluster.hosts[index],
@@ -138,7 +149,7 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         )
         .await?;
         ensure!(
-            cluster.hosts[index]
+            RaftCellsOperator::new(&cluster.hosts[index])
                 .observe_node(TIMEOUT)
                 .await?
                 .fleet_boot
@@ -193,7 +204,7 @@ async fn seeding_source_restarts(cluster: &mut ManagedCluster, from_s3: bool) ->
         .reconcile_movement(&cut, &original, observer, TIMEOUT)
         .await?;
     ensure!(replay.settled && replay.phase == FleetMovementPhase::Complete);
-    let proof = cluster.hosts[3]
+    let proof = RaftCellsOperator::new(&cluster.hosts[3])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -333,14 +344,16 @@ async fn enter_joint(
 ) -> Result<LogIndex> {
     let catalog = &cluster.fixtures[0].catalog;
     let observer = &cluster.hosts[primary];
-    let group = observer.group(cluster.history)?;
+    let group = RaftCellsOperator::new(observer).group(cluster.history)?;
     let mut attempts = Vec::new();
     for _ in 0..TURNS {
         discover(cluster).await?;
         let proof = group.quorum_membership(TIMEOUT).await?;
-        if let Some(status) = proof.membership().fleet_status().filter(|status| {
-            status.phase == Some(cellar::application::consensus::FleetPermitPhase::Joint)
-        }) {
+        if let Some(status) = proof
+            .membership()
+            .fleet_status()
+            .filter(|status| status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Joint))
+        {
             ensure!(
                 status
                     .permit
@@ -373,7 +386,7 @@ async fn enter_joint(
 }
 
 async fn restart_voter(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBootBinding> {
-    let report = cluster.hosts[index]
+    let report = RaftCellsOperator::new(&cluster.hosts[index])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -391,7 +404,9 @@ async fn restart_voter(cluster: &mut ManagedCluster, index: usize) -> Result<Fle
     let opened = async {
         let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
         archives::configure(&mut config);
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match opened {
@@ -403,7 +418,7 @@ async fn restart_voter(cluster: &mut ManagedCluster, index: usize) -> Result<Fle
     };
     cluster.nodes.insert(index, node);
     cluster.hosts.insert(index, host.clone());
-    let boot = host
+    let boot = RaftCellsOperator::new(&host)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -422,7 +437,7 @@ async fn exercise(cluster: &mut ManagedCluster, restarted: RestartedVoter) -> Re
     let (seed, primary, obsolete, _, original) =
         Box::pin(reserve_replacement(cluster, false)).await?;
     let joint = enter_joint(cluster, primary, &original).await?;
-    cluster.hosts[3]
+    RaftCellsOperator::new(&cluster.hosts[3])
         .group(cluster.history)?
         .quorum_membership_after(joint, TIMEOUT)
         .await?;
@@ -456,7 +471,7 @@ async fn exercise(cluster: &mut ManagedCluster, restarted: RestartedVoter) -> Re
         .await?;
     discover(cluster).await?;
     let spare = &cluster.hosts[3];
-    let reopened = cluster.hosts[index].group(cluster.history)?;
+    let reopened = RaftCellsOperator::new(&cluster.hosts[index]).group(cluster.history)?;
     let retained = tokio::time::timeout(TIMEOUT, async {
         loop {
             match reopened
@@ -510,14 +525,14 @@ async fn exercise(cluster: &mut ManagedCluster, restarted: RestartedVoter) -> Re
         let old_grant = catalog
             .authorize_membership(&cut, &cluster.history, TIMEOUT)
             .await?;
-        let activation = spare
+        let activation = RaftCellsOperator::new(spare)
             .activate_managed_learner_group(
                 spare_boot,
                 old_grant,
                 LearnerActivation {
                     member: MemberId::new(4)?,
                     source: MemberId::new(primary as u64 + 1)?,
-                    source_node: observer.identity().node,
+                    source_node: RaftCellsOperator::new(observer).identity().node,
                     from_s3: false,
                     timeout: TIMEOUT,
                 },
@@ -575,7 +590,7 @@ async fn exercise(cluster: &mut ManagedCluster, restarted: RestartedVoter) -> Re
         .reconcile_movement(&cut, &successor, observer, TIMEOUT)
         .await?;
     ensure!(replay.settled && replay.phase == FleetMovementPhase::Complete);
-    let proof = spare
+    let proof = RaftCellsOperator::new(spare)
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -596,7 +611,7 @@ async fn report_settlement_state(cluster: &ManagedCluster, observer: &RaftCells)
     const PROBE: Duration = Duration::from_millis(250);
     let cut = cluster.fixtures[0].catalog.read(PROBE).await;
     for (fixture, host) in cluster.fixtures.iter().zip(&cluster.hosts) {
-        let status = match host.group(cluster.history) {
+        let status = match RaftCellsOperator::new(host).group(cluster.history) {
             Ok(group) => group
                 .observe(PROBE)
                 .await
@@ -604,7 +619,7 @@ async fn report_settlement_state(cluster: &ManagedCluster, observer: &RaftCells)
             Err(error) => Err(error),
         };
         let inventory = match &cut {
-            Ok(cut) => observer
+            Ok(cut) => RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(fixture.spec.node, cut.revision(), PROBE)
                 .await
                 .map(|sample| {

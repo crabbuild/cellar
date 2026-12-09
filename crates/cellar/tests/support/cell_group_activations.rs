@@ -3,6 +3,7 @@
 //! Public native activation lifetime, node capacity and fencing checks.
 
 use super::*;
+use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use cellar::sdk::ShutdownMode;
 
 #[path = "cell_group_activation_conflicts.rs"]
@@ -92,7 +93,10 @@ async fn tick(
 }
 
 fn usage(host: &RaftCells, idle: usize, retained: usize) -> Result<()> {
-    let sql = host.resource_usage().sql.context("SQL activation sample")?;
+    let sql = RaftCellsOperator::new(host)
+        .resource_usage()
+        .sql
+        .context("SQL activation sample")?;
     ensure!(
         sql.idle_activations == idle && sql.retained_activations == retained,
         "activation usage idle={} retained={}, expected {idle}/{retained}",
@@ -192,7 +196,7 @@ async fn run_mode(
         .run(async {
             let group = cluster.history;
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
-            let capacity = cluster.hosts[leader]
+            let capacity = RaftCellsOperator::new(&cluster.hosts[leader])
                 .resource_usage()
                 .sql
                 .context("cache capacity")?
@@ -276,7 +280,7 @@ async fn run_mode(
             ensure!(constructors.load(Ordering::Acquire) == capacity + 2);
             usage(&cluster.hosts[leader], capacity, capacity)?;
 
-            let handle = cluster.hosts[leader].group(group)?;
+            let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
             let status = handle.replication_status(TIMEOUT).await?;
             let target = (leader + 1) % 3;
             handle
@@ -290,7 +294,7 @@ async fn run_mode(
                 )
                 .await?;
             cellar::asyncrt::timeout(TIMEOUT, async {
-                while cluster.hosts[leader]
+                while RaftCellsOperator::new(&cluster.hosts[leader])
                     .resource_usage()
                     .sql
                     .context("retired cache")?
@@ -307,7 +311,7 @@ async fn run_mode(
             // necessarily established its fresh-term applied quorum barrier.
             cellar::asyncrt::timeout(TIMEOUT, async {
                 loop {
-                    let elected = cluster.hosts[target].group(group)?.status().await?;
+                    let elected = RaftCellsOperator::new(&cluster.hosts[target]).group(group)?.status().await?;
                     if elected.ready && elected.leader == Some(target as u64 + 1) {
                         return Ok::<_, anyhow::Error>(());
                     }
@@ -330,7 +334,7 @@ async fn run_mode(
             // request or changing any RPC/lease deadline.
             cellar::asyncrt::sleep(Duration::from_secs(60)).await;
             cellar::asyncrt::timeout(TIMEOUT, async {
-                while cluster.hosts[target]
+                while RaftCellsOperator::new(&cluster.hosts[target])
                     .resource_usage()
                     .sql
                     .context("expired cache")?
@@ -350,7 +354,7 @@ async fn run_mode(
             let old_hosts = std::mem::take(&mut cluster.hosts);
             let identities = old_hosts
                 .iter()
-                .map(RaftCells::identity)
+                .map(|cells| RaftCellsOperator::new(cells).identity())
                 .collect::<Vec<_>>();
             managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &old_hosts)
                 .await?;
@@ -363,7 +367,7 @@ async fn run_mode(
                         .await?;
                     managed_fixture::archives::configure(&mut config);
                     let peer = config.peers[0].clone();
-                    node.start_raft_cells(config, services)
+                    NodeRaft::new(&node).start_raft_cells(config, services)
                         .await
                         .map(|host| (host, peer))
                 }
@@ -376,8 +380,8 @@ async fn run_mode(
                     }
                 };
                 ensure!(
-                    host.identity().node == identities[index].node
-                        && host.identity().process != identities[index].process
+                    RaftCellsOperator::new(&host).identity().node == identities[index].node
+                        && RaftCellsOperator::new(&host).identity().process != identities[index].process
                 );
                 usage(&host, 0, 0)?;
                 cluster.nodes.push(node);

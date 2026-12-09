@@ -2,12 +2,13 @@
 
 //! Public SDK/HTTP callers share real TLS discovery in the original banks.
 use super::*;
-use cellar::sdk::fleet_operations::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, TransportOptions};
 
 fn probes(host: &RaftCells) -> Result<[u64; 4]> {
-    let performance = host.performance();
+    let performance = RaftCellsOperator::new(host).performance();
     ensure!(performance.available && !performance.saturated);
     let mut values = [0; 4];
     for (value, name) in values.iter_mut().zip([
@@ -87,8 +88,15 @@ async fn exercise(
     )?;
     prepare_park(cluster, &history).await?;
     let ingress = cluster.managed.hosts[INGRESS].clone();
-    ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
-    let usage = ingress.resource_usage();
+    ensure!(
+        RaftCellsOperator::new(&ingress)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+    );
+    let usage = RaftCellsOperator::new(&ingress).resource_usage();
     let ordinary = usage.host.controller.ordinary;
     ensure!(ordinary.max_items == 2 && ordinary.items == 0);
     let bank = usage
@@ -117,9 +125,13 @@ async fn exercise(
     let origin = ingress.clone();
     let initial_probes = before[2];
     *filesystem.sync_when.lock().unwrap() = Some(Arc::new(move || {
-        origin.performance().counters.iter().any(|counter| {
-            counter.name == "cell_command_leader_probes" && counter.value > initial_probes
-        })
+        RaftCellsOperator::new(&origin)
+            .performance()
+            .counters
+            .iter()
+            .any(|counter| {
+                counter.name == "cell_command_leader_probes" && counter.value > initial_probes
+            })
     }));
     let held = filesystem.arm(storage_fault::HOLD_SYNC);
     let sdk = tokio::spawn(cell.command(&increment, 1i64.to_be_bytes().to_vec(), options(1)));
@@ -158,7 +170,7 @@ async fn exercise(
     })
     .await
     .context("SDK and HTTP share one selected probe key")??;
-    let held_usage = ingress.resource_usage();
+    let held_usage = RaftCellsOperator::new(&ingress).resource_usage();
     let transport = held_usage.transport.context("held transport owner")?;
     ensure!(
         transport.outgoing.control.max_bytes == bank.max_bytes
@@ -190,7 +202,7 @@ async fn exercise(
     sdk.abort();
     ensure!(sdk.await.unwrap_err().is_cancelled());
     ensure!(
-        ingress
+        RaftCellsOperator::new(&ingress)
             .resource_usage()
             .transport
             .context("cancelled waiter retains transport")?
@@ -209,7 +221,7 @@ async fn exercise(
             "close abandoned the physical probe"
         );
         ensure!(
-            ingress
+            RaftCellsOperator::new(&ingress)
                 .resource_usage()
                 .transport
                 .context("closing probe owner")?
@@ -225,8 +237,8 @@ async fn exercise(
     let original = receipt["value"].as_i64().context("exact HTTP result")?;
     if let Some(close) = close {
         let report = tokio::time::timeout(TIMEOUT, close).await???;
-        ensure!(report == ingress.close().await?);
-        let transport = ingress
+        ensure!(report == RaftCellsOperator::new(&ingress).close().await?);
+        let transport = RaftCellsOperator::new(&ingress)
             .resource_usage()
             .transport
             .context("joined transport observer")?;
@@ -236,7 +248,13 @@ async fn exercise(
                 && transport.outgoing.query.bytes == 0
                 && transport.outgoing_connections.query == 0
         );
-        ensure!(ingress.resource_usage().control.bytes == 0);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .control
+                .bytes
+                == 0
+        );
     }
     // A completed HTTP waiter can leave another entered SQL owner unwinding.
     // Synchronize on physical quiescence before replaying either original ID;
@@ -245,7 +263,7 @@ async fn exercise(
         loop {
             let mut idle = true;
             for voter in &cluster.managed.hosts[..INGRESS] {
-                let usage = voter.resource_usage();
+                let usage = RaftCellsOperator::new(voter).resource_usage();
                 let ordinary = usage.host.controller.ordinary;
                 let sql = usage.sql.context("live voter SQL observations")?;
                 ensure!(ordinary.max_items == 2 && ordinary.max_bytes == 65536);
@@ -275,7 +293,7 @@ async fn exercise(
                 let owners: Vec<_> = cluster.managed.hosts[..INGRESS]
                     .iter()
                     .map(|voter| {
-                        let usage = voter.resource_usage();
+                        let usage = RaftCellsOperator::new(voter).resource_usage();
                         (
                             usage.host.controller.ordinary.items,
                             usage.host.controller.retained_commands,
@@ -333,7 +351,7 @@ async fn prepare_park(cluster: &nodes::Cluster, history: &CellHistory) -> Result
     let current = cluster.leader().await?;
     let group = cluster.managed.history;
     if current != 0 {
-        let owner = cluster.managed.hosts[current].group(group)?;
+        let owner = RaftCellsOperator::new(&cluster.managed.hosts[current]).group(group)?;
         let progress = owner.replication_status(TIMEOUT).await?;
         owner
             .transfer_leadership(
@@ -348,7 +366,11 @@ async fn prepare_park(cluster: &nodes::Cluster, history: &CellHistory) -> Result
     }
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            if cluster.managed.hosts[0].group(group)?.status().await?.ready
+            if RaftCellsOperator::new(&cluster.managed.hosts[0])
+                .group(group)?
+                .status()
+                .await?
+                .ready
                 && cluster.leader().await? == 0
             {
                 break Ok::<_, anyhow::Error>(());
@@ -401,7 +423,7 @@ async fn prepare_park(cluster: &nodes::Cluster, history: &CellHistory) -> Result
     ))
     .await;
     for host in &cluster.managed.hosts[..INGRESS] {
-        let status = host.group(group)?.status().await?;
+        let status = RaftCellsOperator::new(host).group(group)?.status().await?;
         ensure!(
             !status.ready
                 && status.applied.index.get() == parked.generation

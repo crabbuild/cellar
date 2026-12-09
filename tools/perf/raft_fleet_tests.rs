@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::raft::hosting::{
+    FleetDockerResourcePolicy, FleetNodeState, FleetResourceBounds, FleetTopologyPolicy,
+};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
 #[path = "raft_fleet_capacity_tests.rs"]
@@ -183,7 +186,7 @@ fn managed_config_refuses_unbacked_image_reservations_and_unknown_commands() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_configuration_opens_the_native_runtime_with_its_installed_bounds() -> Result<()> {
-    use cellar::sdk::consensus::verification::{RaftRuntime, ReplicaLog};
+    use cellar::raft::verification::{RaftRuntime, ReplicaLog};
     let m = Managed::open(bucket()?, config(), namespace()?, "Counter", true).await?;
     let journal = tempfile::tempdir()?;
     m.bootstrap(journal.path()).await?;

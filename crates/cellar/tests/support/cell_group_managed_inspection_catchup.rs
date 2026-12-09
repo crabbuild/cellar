@@ -2,6 +2,7 @@
 
 //! A new Fleet revision must not require waiting for a voter's background poll.
 use super::*;
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
@@ -26,7 +27,11 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
         let (config, services) = fixture
             .config(&node, LogOpenMode::Create, generation)
             .await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         nodes.push(node);
         roots.push(root);
     }
@@ -63,7 +68,9 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             .snapshot;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let view = hosts[0].observe_node(TIMEOUT).await?;
+                let view = RaftCellsOperator::new(&hosts[0])
+                    .observe_node(TIMEOUT)
+                    .await?;
                 if view
                     .fleet_trust_revision
                     .is_some_and(|r| r >= cut.revision())
@@ -74,14 +81,14 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             }
         })
         .await??;
-        ensure!(hosts[1]
+        ensure!(RaftCellsOperator::new(&hosts[1])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
             .is_some_and(|r| r < cut.revision()));
 
         // Exactly one request, with the unchanged deadline and revision floor.
-        let observed = hosts[0]
+        let observed = RaftCellsOperator::new(&hosts[0])
             .inspect_peer_node(second.spec.node, cut.revision(), TIMEOUT)
             .await
             .context("inspection must catch up without a caller retry")?;
@@ -105,12 +112,12 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             .register_node(&current, &request(10, current.revision()), &spare, TIMEOUT)
             .await?
             .snapshot;
-        ensure!(hosts[1]
+        ensure!(RaftCellsOperator::new(&hosts[1])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
             .is_some_and(|r| r < current.revision()));
-        let local = hosts[1]
+        let local = RaftCellsOperator::new(&hosts[1])
             .inspect_peer_node(second.spec.node, current.revision(), TIMEOUT)
             .await
             .context("self-inspection must catch up without a caller retry")?;
@@ -149,21 +156,24 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             .register_node(&newest, &request(11, newest.revision()), &spare, TIMEOUT)
             .await?
             .snapshot;
-        hosts[1]
+        RaftCellsOperator::new(&hosts[1])
             .inspect_peer_node(second.spec.node, newest.revision(), TIMEOUT)
             .await?;
-        ensure!(hosts[0]
+        ensure!(RaftCellsOperator::new(&hosts[0])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
             .is_some_and(|r| r < newest.revision()));
-        let pending =
-            hosts[0].inspect_peer_physical_inventory(second.spec.node, newest.revision(), TIMEOUT);
+        let pending = RaftCellsOperator::new(&hosts[0]).inspect_peer_physical_inventory(
+            second.spec.node,
+            newest.revision(),
+            TIMEOUT,
+        );
         // Discovery starts at invocation while the response remains unpolled.
         // Observing local state cannot refresh transport trust on its own.
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                if hosts[0]
+                if RaftCellsOperator::new(&hosts[0])
                     .observe_node(TIMEOUT)
                     .await?
                     .fleet_trust_revision
@@ -184,7 +194,7 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             .view
             .fleet_trust_revision
             .is_some_and(|r| r >= newest.revision()));
-        ensure!(hosts[0]
+        ensure!(RaftCellsOperator::new(&hosts[0])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
@@ -208,20 +218,20 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
             )
             .await?
             .snapshot;
-        hosts[1]
+        RaftCellsOperator::new(&hosts[1])
             .inspect_peer_node(second.spec.node, cancelled_cut.revision(), TIMEOUT)
             .await?;
-        ensure!(hosts[0]
+        ensure!(RaftCellsOperator::new(&hosts[0])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision
             .is_some_and(|r| r < cancelled_cut.revision()));
-        let before = hosts[0].resource_usage().control;
+        let before = RaftCellsOperator::new(&hosts[0]).resource_usage().control;
         first
             .store
             .hold_next_fleet_read
             .store(true, Ordering::Release);
-        let cancelled = hosts[0].inspect_peer_physical_inventory(
+        let cancelled = RaftCellsOperator::new(&hosts[0]).inspect_peer_physical_inventory(
             second.spec.node,
             cancelled_cut.revision(),
             // Expiry must not satisfy the five-second cancellation assertion.
@@ -234,12 +244,12 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
         })
         .await
         .context("hold the sender's owned inspection discovery")?;
-        let charged = hosts[0].resource_usage().control;
+        let charged = RaftCellsOperator::new(&hosts[0]).resource_usage().control;
         ensure!(charged.items > before.items && charged.bytes > before.bytes);
         drop(cancelled);
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let usage = hosts[0].resource_usage().control;
+                let usage = RaftCellsOperator::new(&hosts[0]).resource_usage().control;
                 if first.store.active_fleet_reads.load(Ordering::Acquire) == 1
                     && usage.items == before.items
                     && usage.bytes == before.bytes
@@ -251,7 +261,7 @@ async fn inspection_catches_up_trust_with_one_original_request() -> Result<()> {
         })
         .await
         .context("cancelled inspection retained discovery or admission")?;
-        ensure!(hosts[0]
+        ensure!(RaftCellsOperator::new(&hosts[0])
             .observe_node(TIMEOUT)
             .await?
             .fleet_trust_revision

@@ -2,6 +2,7 @@
 
 //! Ordinary ingress retains consensus progress beside a real blocked SQL worker.
 use super::*;
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use std::sync::{
     atomic::AtomicBool,
     mpsc::{sync_channel, Receiver, SyncSender},
@@ -94,7 +95,7 @@ async fn transfer(
                 .context("target voter")?,
         )? + 1,
     )?;
-    let selected = cluster.hosts[voters[0]]
+    let selected = RaftCellsOperator::new(&cluster.hosts[voters[0]])
         .group(route.history)?
         .status()
         .await?;
@@ -106,7 +107,7 @@ async fn transfer(
     let source = *voters
         .get(usize::try_from(selected_member)?)
         .context("RF3 leader member")?;
-    let handle = cluster.hosts[source].group(route.history)?;
+    let handle = RaftCellsOperator::new(&cluster.hosts[source]).group(route.history)?;
     let before = handle.replication_status(TIMEOUT).await?;
     if source != target {
         handle
@@ -122,7 +123,10 @@ async fn transfer(
     }
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = cluster.hosts[target].group(route.history)?.status().await?;
+            let status = RaftCellsOperator::new(&cluster.hosts[target])
+                .group(route.history)?
+                .status()
+                .await?;
             if status.ready && status.leader == Some(member.get()) {
                 if source != target {
                     ensure!(status.term > before.term, "actual leadership transfer term");
@@ -145,7 +149,7 @@ fn options(value: &CommandOptions) -> serde_json::Value {
 }
 
 fn rpc_attempts(host: &RaftCells) -> Result<u64> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     Ok(sample
         .counters
@@ -234,9 +238,15 @@ pub(super) async fn exercise(
             result = pending.as_mut() => anyhow::bail!("hot command ended before physical callback entry: {result:?}"),
         }
     }).await.context("actual owned SQL callback entry")??;
-    let before_hot = cluster.hosts[4].group(first[0].history)?.status().await?;
-    let before_cold = cluster.hosts[4].group(first[1].history)?.status().await?;
-    let sql_before = cluster.hosts[4]
+    let before_hot = RaftCellsOperator::new(&cluster.hosts[4])
+        .group(first[0].history)?
+        .status()
+        .await?;
+    let before_cold = RaftCellsOperator::new(&cluster.hosts[4])
+        .group(first[1].history)?
+        .status()
+        .await?;
+    let sql_before = RaftCellsOperator::new(&cluster.hosts[4])
         .resource_usage()
         .sql
         .context("held SQL usage")?;
@@ -257,7 +267,10 @@ pub(super) async fn exercise(
             .write_with_options(cold, &first[1], cold_options, adapter)
             .await?;
         std::fs::write(&phase_path, b"hot_group_control_observation")?;
-        let after_hot = cluster.hosts[4].group(first[0].history)?.status().await?;
+        let after_hot = RaftCellsOperator::new(&cluster.hosts[4])
+            .group(first[0].history)?
+            .status()
+            .await?;
         ensure!(after_hot.applied == before_hot.applied && after_hot.term == before_hot.term);
         ensure!(
             after_hot.ready,
@@ -286,7 +299,7 @@ pub(super) async fn exercise(
                 evidence["rpc_attempts_after_cold"] = rpc_attempts(&cluster.hosts[INGRESS])?.into();
                 evidence["callbacks_after_cold"] = callback_counts(sql).into();
                 evidence["callback_gate_timed_out"] = gate.timed_out.load(Ordering::Acquire).into();
-                evidence["resources_at_failure"] = serde_json::to_value(cluster.hosts.iter().map(|host| host.resource_usage()).collect::<Vec<_>>())?;
+                evidence["resources_at_failure"] = serde_json::to_value(cluster.hosts.iter().map(|host| RaftCellsOperator::new(host).resource_usage()).collect::<Vec<_>>())?;
                 std::fs::write(&evidence_path, serde_json::to_vec_pretty(&evidence)?)?;
                 return match result {
                     Ok(()) => Err(anyhow::anyhow!("hot command completed while callback was held")),
@@ -301,7 +314,7 @@ pub(super) async fn exercise(
                         "rpc_attempts": rpc_attempts(&cluster.hosts[INGRESS])?,
                         "callbacks": callback_counts(sql),
                         "gate_timed_out": gate.timed_out.load(Ordering::Acquire),
-                        "resources": cluster.hosts.iter().map(|host| host.resource_usage()).collect::<Vec<_>>(),
+                        "resources": cluster.hosts.iter().map(|host| RaftCellsOperator::new(host).resource_usage()).collect::<Vec<_>>(),
                     });
                     std::fs::write(&evidence_path, serde_json::to_vec_pretty(&evidence)?)?;
                 }
@@ -330,7 +343,7 @@ pub(super) async fn exercise(
         ensure!(replay.version.covers(&cell.original.version) == Ok(true));
         let voters = placements[usize::from(selected.history == first[1].history)];
         for (member, node) in voters.into_iter().enumerate() {
-            let observed = cluster.hosts[node]
+            let observed = RaftCellsOperator::new(&cluster.hosts[node])
                 .group(selected.history)?
                 .observe(TIMEOUT)
                 .await?;
@@ -357,7 +370,8 @@ pub(super) async fn exercise(
                     && read.version.history == cell.history
                     && read.witness == cell.latest.witness
                     && read.served_by == observed.replica.member
-                    && read.served_by_node == cluster.hosts[node].identity()
+                    && read.served_by_node
+                        == RaftCellsOperator::new(&cluster.hosts[node]).identity()
             );
         }
     }
@@ -374,7 +388,7 @@ pub(super) async fn exercise(
         cluster
             .hosts
             .iter()
-            .map(|host| host.resource_usage())
+            .map(|host| RaftCellsOperator::new(host).resource_usage())
             .collect::<Vec<_>>(),
     )?;
     std::fs::write(&evidence_path, serde_json::to_vec_pretty(&evidence)?)?;

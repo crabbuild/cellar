@@ -6,7 +6,8 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::sdk::consensus::verification::ExecutionError;
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::verification::ExecutionError;
 use cellar::sdk::{
     consensus::*, Application, Cell, Context, HandlerFuture, Invocation, Output, RaftClass,
     Registry, Storage,
@@ -36,6 +37,8 @@ mod primitive_case12;
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_events.rs"]
+mod primitive_events;
 #[path = "support/cell_group_primitive_guest_named.rs"]
 mod primitive_guest_named;
 #[path = "support/cell_group_primitive_guest_queue.rs"]
@@ -58,6 +61,8 @@ mod primitive_lab;
 mod primitive_leader;
 #[path = "support/cell_group_primitive_operator.rs"]
 mod primitive_operator;
+#[path = "support/cell_group_primitive_outbox.rs"]
+mod primitive_outbox;
 #[path = "support/cell_group_primitive_queue.rs"]
 mod primitive_queue;
 #[path = "support/cell_group_primitive_relay.rs"]
@@ -494,6 +499,18 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     .await
 }
 
+/// CG-17 case 5's outbox and inbox retry through all three public paths. Its
+/// EventStream cells have no driver yet, so a plan naming them is refused.
+/// Without a plan it checks the driver's inventory coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_event_stream_outbox_inbox_replay",
+        vec![Box::new(primitive_outbox::Outbox::default())],
+    )
+    .await
+}
+
 /// CG-17 case 30 exercises public KV and Queue timers in the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> {
@@ -557,8 +574,6 @@ blocked_cases! {
         "blocked: no required cells or deployment-bounds driver",
     primitives_async_callbacks_commit_and_retry =>
         "blocked: no required cells or async callback driver",
-    primitives_event_stream_outbox_inbox_replay =>
-        "blocked: no EventStream or outbox driver; cold activation misses its deadline",
     primitives_workflow_steps_waits_retries_and_cancel =>
         "blocked: no Workflow driver",
     primitives_alarms_cron_occurrence_identity =>
@@ -2996,7 +3011,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
             let replay = cell.command(&update, input, options(237)?).await?;
             ensure!(replay.result == written.result && replay.version == written.version);
             ensure!(calls.load(Ordering::Acquire) == 1);
-            let usage = cluster.hosts[leader].resource_usage().sql.context("activation usage")?;
+            let usage = RaftCellsOperator::new(&cluster.hosts[leader]).resource_usage().sql.context("activation usage")?;
             ensure!(usage.idle_activations == 1 && usage.retained_activations == 1);
             ensure!(usage.activation_capacity == usage.limits.max_pending_cells);
             ensure!(saved_context
@@ -3016,7 +3031,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                 .await
                 .is_err());
             ensure!(calls.load(Ordering::Acquire) == 1);
-            ensure!(cluster.hosts[leader].resource_usage().sql.context("retired activation usage")?.retained_activations == 0);
+            ensure!(RaftCellsOperator::new(&cluster.hosts[leader]).resource_usage().sql.context("retired activation usage")?.retained_activations == 0);
             ensure!(rejected.load(Ordering::Acquire) == 1);
             // The explicit root transaction committed before reply validation.
             // Its original pending invocation must never rerun the factory.
@@ -3074,7 +3089,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
             let retry = cell.command(&update, input, options(239)?).await?;
             ensure!(retry.result == resumed.result && retry.version == resumed.version);
             ensure!(calls.load(Ordering::Acquire) == 3);
-            let usage = cluster.hosts[leader].resource_usage().sql.context("shared activation usage")?;
+            let usage = RaftCellsOperator::new(&cluster.hosts[leader]).resource_usage().sql.context("shared activation usage")?;
             ensure!(usage.idle_activations == 2 && usage.retained_activations == 2);
 
             let short = CommandOptions {
@@ -3109,7 +3124,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                 ),
                 async {
                     cellar::asyncrt::timeout(TIMEOUT, gates[2].entered.notified()).await.context("RPC gate 2 entered")?;
-                    let group = cluster.hosts[leader].group(group)?;
+                    let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                     let status = group.replication_status(TIMEOUT).await?;
                     let target = (leader + 1) % 3;
                     group
@@ -3248,7 +3263,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                         durability: Durability::Quorum,
                     }, TIMEOUT).await;
                     ensure!(matches!(pending, Err(error) if matches!(&*error, CellDispatchError::Execution(ExecutionError::Uncertain))), "unfinished RPC must not become an absent or completed receipt");
-                    let handle = cluster.hosts[target].group(group)?;
+                    let handle = RaftCellsOperator::new(&cluster.hosts[target]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     let destination = (target + 1) % 3;
                     handle
@@ -3321,7 +3336,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                 loop {
                     let mut active = 0;
                     for host in &cluster.hosts {
-                        active += host.resource_usage().sql.context("RPC producer observations")?.active_cells;
+                        active += RaftCellsOperator::new(host).resource_usage().sql.context("RPC producer observations")?.active_cells;
                     }
                     if active == 0 { break; }
                     owner_waits += 1;
@@ -3407,7 +3422,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                         id: multiple(205)?.id, contract: sync.clone(), input: lost_input.clone(), durability: Durability::Quorum,
                     }, TIMEOUT).await;
                     ensure!(matches!(pending, Err(error) if matches!(&*error, CellDispatchError::Execution(ExecutionError::Uncertain))));
-                    let handle = cluster.hosts[destination].group(group)?;
+                    let handle = RaftCellsOperator::new(&cluster.hosts[destination]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     let successor = (destination + 1) % 3;
                     handle.transfer_leadership(LeadershipTransfer {

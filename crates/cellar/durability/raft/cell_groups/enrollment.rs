@@ -5,8 +5,9 @@
 
 use crate::application::consensus::{
     group_protocol::{CellGroupEntry, GroupCommand, GroupEntryLimits},
-    ImageCommitment, LtxImage, ProtocolError,
+    ProtocolError,
 };
+use crate::raft::hosting::{ImageCommitment, LtxImage};
 use cellar_logic::{cell_group::*, consensus::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

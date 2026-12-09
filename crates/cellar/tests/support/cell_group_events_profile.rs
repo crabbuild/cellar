@@ -3,13 +3,14 @@
 //! Opt-in, request-boundary observations; never read during the timed request.
 
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 
 pub(super) fn before(cluster: &ManagedCluster) -> Option<Vec<RaftPerformanceSnapshot>> {
     (std::env::var("CELLAR_PROFILE_EVENT_CONSUME").as_deref() == Ok("1")).then(|| {
         cluster
             .hosts
             .iter()
-            .map(|host| host.performance())
+            .map(|host| RaftCellsOperator::new(host).performance())
             .collect()
     })
 }
@@ -23,7 +24,7 @@ pub(super) fn after(
 ) {
     let Some(before) = before else { return };
     for (node, (before, host)) in before.iter().zip(&cluster.hosts).enumerate() {
-        let after = host.performance();
+        let after = RaftCellsOperator::new(host).performance();
         // Other work on this host can contribute. Cross-operation samples are
         // not transactional; sums across operations/nodes are not critical-path
         // time. Reopen, saturation or unavailable samples invalidate deltas.

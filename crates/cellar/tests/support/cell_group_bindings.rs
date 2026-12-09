@@ -3,6 +3,7 @@
 //! Ordinary declared bindings route through durable shared-group commands.
 
 use super::*;
+use cellar::raft::hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::clone::{Object, StructuredValue, Value};
 use std::sync::atomic::AtomicBool;
 
@@ -653,7 +654,8 @@ pub(super) async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
                 .await?;
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            node.start_raft_cells(config, services)
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
                 .await
                 .map(|host| (host, peer))
         }

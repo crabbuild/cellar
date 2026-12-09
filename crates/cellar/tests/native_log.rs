@@ -23,15 +23,16 @@ use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::bucket::Bucket;
 use cellar::ltx_repl::Shipper;
+use cellar::ltx_replication::Replication;
 use cellar::node_log::{
-    decode_append, encode_tail_resp, serve_log_stream, serve_tail_stream, SealReq, TailReq,
+    decode_append, encode_tail_resp, serve_log_stream, serve_tail_stream, DurabilityOwner,
+    FollowerStore, NodeLogManager, OwnLog, SealReq, TailReq,
 };
 use cellar::ownership_store::BucketOwnership;
 use cellar::replication::ActivationOptions;
 use cellar::sdk::{
-    DurabilityOwner, ExecutionDomain, FollowerStore, HedgeMode, LogOptions, LogStreamIo,
-    LogTransport, LogWindowOptions, NodeLogManager, OwnLog, ReplicaStorage, ReplicaStorageOptions,
-    Replication, ReplicationOptions,
+    ExecutionDomain, HedgeMode, LogOptions, LogStreamIo, LogTransport, LogWindowOptions,
+    ReplicaStorage, ReplicaStorageOptions, ReplicationOptions,
 };
 use cellar_logic::{CasGuard, LeaseCasOutcome, NodeLeaseRecord};
 use futures_util::TryStreamExt;

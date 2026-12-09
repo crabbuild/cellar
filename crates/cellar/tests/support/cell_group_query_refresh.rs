@@ -64,7 +64,7 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
                 max_attempts: 4,
             },
             None,
-            cellar::application::consensus::verification::cell_groups::CellQueryRouting::Automatic,
+            cellar::raft::verification::cell_groups::CellQueryRouting::Automatic,
         )?;
         let call = controllers[0].query(query, fixture.cell_options_at(&cell, 0).await?)?;
         let result: Result<()> = async {

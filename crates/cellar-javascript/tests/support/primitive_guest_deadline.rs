@@ -5,6 +5,7 @@
 use super::shared_cluster::{history_at, Cluster, TIMEOUT};
 use super::storage_fixture::{self, expect};
 use anyhow::{bail, ensure, Context as _, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar_javascript::JavaScriptApplication;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -48,7 +49,7 @@ async fn exercise(app: &JavaScriptApplication, cluster: &Cluster) -> Result<()> 
     let leader = cluster.leader().await?;
     let owner = &cluster.urls[leader];
     let peer = &cluster.urls[(leader + 1) % cluster.urls.len()];
-    let group = cluster.cells[leader].group(history_at(0)?)?;
+    let group = RaftCellsOperator::new(&cluster.cells[leader]).group(history_at(0)?)?;
     let member = Some(cluster.members[leader]);
     let original = group.status().await?;
     ensure!(original.ready && original.leader == member);

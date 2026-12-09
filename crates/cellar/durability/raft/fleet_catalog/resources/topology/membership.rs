@@ -2,6 +2,7 @@
 
 //! Rooted terminal intent locates voters; actual quorum calls prove their state.
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::FleetPermitPhase;
 
 impl FleetTopologyVerification {
@@ -82,8 +83,7 @@ impl FleetTopologyVerification {
                 .iter()
                 .find(|input| input.host.node() == *node)
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
-            let sample = self
-                .observer
+            let sample = RaftCellsOperator::new(&self.observer)
                 .observe_peer_fleet_membership(
                     *node,
                     authorization.clone(),

@@ -1,9 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Validated Raft startup shared by embedded nodes and the process runner.
-use crate::application::consensus::{RaftCells, RaftCellsConfig, RaftCellsServices};
+use crate::application::consensus::RaftCells;
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
+use crate::raft::hosting::{RaftCellsConfig, RaftCellsOperator, RaftCellsServices};
 use anyhow::Context as _;
 use std::{path::Path, sync::Arc};
 
@@ -30,7 +31,7 @@ impl Startup<'_> {
             Ok((service, stop)) => match starting.install(service.clone(), stop) {
                 Ok(()) => Ok(service),
                 Err(error) => {
-                    let _ = service.close().await;
+                    let _ = RaftCellsOperator::new(&service).close().await;
                     Err(error.into())
                 }
             },
@@ -43,8 +44,8 @@ impl Startup<'_> {
 
     async fn inner(
         &self,
-        mut config: crate::application::consensus::RaftCellsConfig,
-        services: crate::application::consensus::RaftCellsServices,
+        mut config: crate::raft::hosting::RaftCellsConfig,
+        services: crate::raft::hosting::RaftCellsServices,
     ) -> anyhow::Result<(
         crate::application::consensus::RaftCells,
         Option<crate::raft::fleet_stop::Services>,
@@ -116,7 +117,7 @@ impl Startup<'_> {
                 match service.fleet_stop_services() {
                     Ok(stop) => Ok((service, stop)),
                     Err(error) => {
-                        let _ = service.close().await;
+                        let _ = RaftCellsOperator::new(&service).close().await;
                         Err(anyhow::Error::new(error))
                     }
                 }
@@ -138,7 +139,7 @@ impl Startup<'_> {
         &self,
         config: super::NodeRaftConfig,
         listeners: super::NodeRaftListeners,
-        tls: crate::application::consensus::verification::RaftTls,
+        tls: crate::raft::verification::RaftTls,
         performance: Option<Arc<crate::raft::performance::Registry>>,
         settle_periodic_purges: bool,
     ) -> anyhow::Result<super::NodeRaftService> {

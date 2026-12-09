@@ -5,6 +5,7 @@ use super::*;
 use crate::raft::host::{
     FleetMembershipConfiguration, FleetPublishedCut, RaftPeerFleetMembershipObservation,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{FleetMembershipPermit, FleetMembershipStatus};
 use receipts::{Publication, Survivor};
 use std::collections::BTreeSet;
@@ -127,7 +128,7 @@ pub(super) async fn refresh_terminal(
                     for survivor in &live.survivors {
                         let node = NodeId::new(survivor.node)
                             .map_err(|_| FleetCatalogError::Corrupt("terminal survivor"))?;
-                        let observed = observer
+                        let observed = RaftCellsOperator::new(observer)
                             .observe_peer_fleet_membership(
                                 node,
                                 authorization.clone(),

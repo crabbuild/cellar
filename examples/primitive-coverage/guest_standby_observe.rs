@@ -13,9 +13,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::consensus::{
-    CellGroupObservation, LeadershipTransfer, MemberId, NodeIdentity, RaftGroupHandle,
+use cellar::raft::hosting::{
+    CellGroupObservation, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle,
 };
+use cellar::sdk::consensus::{MemberId, NodeIdentity};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -41,8 +42,7 @@ fn managed_group(
     let history = namespace
         .group()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let group = observer
-        .service
+    let group = RaftCellsOperator::new(&observer.service)
         .group(history)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok((namespace, group, local))

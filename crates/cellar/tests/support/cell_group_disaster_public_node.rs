@@ -2,6 +2,10 @@
 
 //! Public recovered-node fixture with the ordinary Node lifecycle and limits.
 use anyhow::Result;
+use cellar::raft::hosting::{
+    CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeLimits, CellGroupProvisionLimits,
+    CellSqlLimits, DirectoryLimits, ManifestLimits,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{path::Path, sync::Arc, time::Duration};
 #[path = "html.rs"]

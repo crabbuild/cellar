@@ -50,11 +50,7 @@ fn claim() -> Result<ExecutionClaim> {
     };
     let mut key = Sha256::new();
     key.update(b"cellar-provider-execution-resource-1");
-    key.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    key.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     key.update(6u16.to_be_bytes());
     key.update(b"DOCKER");
     let key: [u8; 32] = key.finalize().into();

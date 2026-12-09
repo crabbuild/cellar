@@ -2,7 +2,16 @@
 
 //! Real shared histories through the rooted topology owner and movement worker.
 use super::*;
-use cellar::application::consensus::verification::{
+use cellar::fleet::management::RaftFleetBegin;
+use cellar::raft::hosting::{
+    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
+    FleetMovementServiceOptions, FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation,
+    FleetResourceBounds, FleetTopologyEvidence, FleetTopologyHistoryResources,
+    FleetTopologyNodeResources, FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy,
+    FleetTopologyRequest, FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    RaftCellsOperator,
+};
+use cellar::raft::verification::{
     cell_groups::RangeDirectory, FleetChange, FleetMutation, FleetTable, RuntimeError,
 };
 use cellar::sdk::{NodeOutcome, ShutdownMode};
@@ -21,7 +30,7 @@ impl Evidence {
         &self,
         timeout: Duration,
     ) -> std::result::Result<bool, FleetCatalogError> {
-        let proof = self.hosts[2]
+        let proof = RaftCellsOperator::new(&self.hosts[2])
             .group(self.history)
             .map_err(|_| FleetCatalogError::Unconfirmed)?
             .quorum_membership(timeout)
@@ -41,9 +50,9 @@ impl Evidence {
         let host = self
             .hosts
             .iter()
-            .find(|h| h.identity().node == node)
+            .find(|h| RaftCellsOperator::new(h).identity().node == node)
             .ok_or(FleetCatalogError::InventoryIncomplete)?;
-        let view = host
+        let view = RaftCellsOperator::new(host)
             .observe_node(timeout)
             .await
             .map_err(|_| FleetCatalogError::Unconfirmed)?;
@@ -77,7 +86,9 @@ impl FleetTopologyEvidence for Evidence {
             let mut nodes = Vec::new();
             for host in &self.hosts {
                 nodes.push(FleetTopologyNodeResources {
-                    attestation: self.attestation(host.identity().node, timeout).await?,
+                    attestation: self
+                        .attestation(RaftCellsOperator::new(host).identity().node, timeout)
+                        .await?,
                     reserve: FleetResourceBounds {
                         engine_slots: 1,
                         durable_bytes: 32 * 1024 * 1024,
@@ -85,7 +96,7 @@ impl FleetTopologyEvidence for Evidence {
                     },
                 });
             }
-            let view = self.hosts[0]
+            let view = RaftCellsOperator::new(&self.hosts[0])
                 .observe_node(timeout)
                 .await
                 .map_err(|_| FleetCatalogError::Unconfirmed)?;
@@ -225,13 +236,13 @@ async fn exercise_inner(
             continue;
         }
         managed_fixture::inspect_current(host, origin.node, cut.revision()).await?;
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
             peer: origin.clone(),
         })?;
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
@@ -265,7 +276,7 @@ async fn exercise_inner(
             node.shutdown(ShutdownMode::Preserve).await?,
             NodeOutcome::Stopped(_)
         ));
-        let closure = host.close().await?;
+        let closure = RaftCellsOperator::new(&host).close().await?;
         ensure!(
             closure.groups_total == 1
                 && closure.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -353,8 +364,8 @@ async fn run(
                             let cut = cluster.fixtures[0].catalog.read(TIMEOUT).await?;
                             let pending = cluster.fixtures[0].catalog.pending_movements(&cut, TIMEOUT).await?;
                             ensure!(pending.len() == 1);
-                            ensure!(cluster.hosts[0].reclaim_removed_member(pending[0].reservation, TIMEOUT).await.is_err(), "Joint consensus cannot authorize old-member GC");
-                            ensure!(cluster.hosts[0].observe_node(TIMEOUT).await?.node.groups == 1);
+                            ensure!(RaftCellsOperator::new(&cluster.hosts[0]).reclaim_removed_member(pending[0].reservation, TIMEOUT).await.is_err(), "Joint consensus cannot authorize old-member GC");
+                            ensure!(RaftCellsOperator::new(&cluster.hosts[0]).observe_node(TIMEOUT).await?.node.groups == 1);
                         }
 
                         let refused = start(cluster, evidence.clone()).await;
@@ -426,7 +437,7 @@ async fn run(
             .await
             .with_context(|| format!("topology leg {leg} cells"))?;
         }
-        let membership = cluster.hosts[2]
+        let membership = RaftCellsOperator::new(&cluster.hosts[2])
             .group(cluster.history)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -442,13 +453,15 @@ async fn run(
                 .position(|f| hex::encode(f.spec.node.bytes()) == entry.source)
                 .context("obsolete source")?;
             ensure!(
-                cluster.hosts[2]
+                RaftCellsOperator::new(&cluster.hosts[2])
                     .reclaim_removed_member(reservation, TIMEOUT)
                     .await
                     .is_err(),
                 "surviving voter cannot collect itself from another member's completion"
             );
-            let before = cluster.hosts[source].observe_node(TIMEOUT).await?;
+            let before = RaftCellsOperator::new(&cluster.hosts[source])
+                .observe_node(TIMEOUT)
+                .await?;
             ensure!(before.node.groups == 1);
             let before_root = cluster.fixtures[0].catalog.read(TIMEOUT).await?.revision();
             if leg == 1 {
@@ -461,7 +474,7 @@ async fn run(
             let deadline = tokio::time::Instant::now() + TIMEOUT;
             tokio::time::timeout_at(deadline, async {
                 loop {
-                    match cluster.hosts[source]
+                    match RaftCellsOperator::new(&cluster.hosts[source])
                         .reclaim_removed_member(
                             reservation,
                             deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -474,9 +487,9 @@ async fn run(
                             RuntimeError::NotReady | RuntimeError::Overloaded,
                         )) => tokio::time::sleep(Duration::from_millis(10)).await,
                         Err(CellGroupControllerError::Catalog(error)) if leg == 1 && !cluster.fixtures[0].store.fail_fleet_confirmation.load(Ordering::Acquire)
-                            && matches!(error.as_ref(), cellar::application::consensus::verification::CatalogError::FleetAuthority(error) if matches!(error.as_ref(), FleetCatalogError::Unconfirmed | FleetCatalogError::Storage(_))) => {
+                            && matches!(error.as_ref(), cellar::raft::verification::CatalogError::FleetAuthority(error) if matches!(error.as_ref(), FleetCatalogError::Unconfirmed | FleetCatalogError::Storage(_))) => {
                             ensure!(!lost_settlement, "only the injected settlement confirmation may be lost");
-                            ensure!(cluster.hosts[source].observe_node(TIMEOUT).await?.node.groups == 0);
+                            ensure!(RaftCellsOperator::new(&cluster.hosts[source]).observe_node(TIMEOUT).await?.node.groups == 0);
                             ensure!(cluster.fixtures[0].catalog.read(TIMEOUT).await?.revision() == before_root + 1, "fault must follow the successful slot-settlement CAS");
                             lost_settlement = true;
                         }
@@ -533,7 +546,7 @@ async fn run(
                 );
             }
             ensure!(
-                cluster.hosts[source]
+                RaftCellsOperator::new(&cluster.hosts[source])
                     .reclaim_removed_member(reservation, TIMEOUT)
                     .await?,
                 "exact physical reclamation replay"
@@ -542,7 +555,9 @@ async fn run(
                 cluster.fixtures[0].catalog.read(TIMEOUT).await?.revision() == settled.revision(),
                 "settlement replay refunded twice"
             );
-            let after = cluster.hosts[source].observe_node(TIMEOUT).await?;
+            let after = RaftCellsOperator::new(&cluster.hosts[source])
+                .observe_node(TIMEOUT)
+                .await?;
             let floor = cluster.fixtures[0]
                 .catalog
                 .get(
@@ -583,14 +598,14 @@ async fn run(
                 "obsolete engine mapping survived GC"
             );
             ensure!(
-                cluster.hosts[source]
+                RaftCellsOperator::new(&cluster.hosts[source])
                     .start_managed_first_group(cluster.history, TIMEOUT)
                     .await
                     .is_err(),
                 "member fence allowed old genesis resurrection"
             );
             ensure!(
-                cluster.hosts[source]
+                RaftCellsOperator::new(&cluster.hosts[source])
                     .observe_node(TIMEOUT)
                     .await?
                     .node
@@ -611,7 +626,7 @@ async fn run(
                         .position(|f| hex::encode(f.spec.node.bytes()) == entry.target)
                         .context("returned joined target")?
                 };
-                let physical = cluster.hosts[2]
+                let physical = RaftCellsOperator::new(&cluster.hosts[2])
                     .inspect_peer_physical_inventory(
                         cluster.fixtures[returned_index].spec.node,
                         cut.revision(),
@@ -664,7 +679,7 @@ async fn run(
     }
     let cut = cluster.fixtures[0].catalog.read(TIMEOUT).await?;
     for index in [0, 1] {
-        let physical = cluster.hosts[2]
+        let physical = RaftCellsOperator::new(&cluster.hosts[2])
             .inspect_peer_physical_inventory(
                 cluster.fixtures[index].spec.node,
                 cut.revision(),

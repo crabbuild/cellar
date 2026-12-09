@@ -2,7 +2,8 @@
 
 //! Controller-supplied boot identities, private credentials and fixed capacities.
 use super::*;
-use cellar::sdk::fleet_operations::{RaftFleetConnection, RaftFleetNamespaceScope};
+use cellar::fleet::management::{RaftFleetConnection, RaftFleetNamespaceScope};
+use cellar::raft::hosting::{CellGroupNodeArchiveOptions, CellGroupNodeLimits, RaftPeerNode};
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Deserialize)]
@@ -94,7 +95,7 @@ impl Configuration {
         Ok(config)
     }
 
-    pub fn namespace(&self) -> &cellar::sdk::fleet_operations::RaftFleetNamespace {
+    pub fn namespace(&self) -> &cellar::fleet::management::RaftFleetNamespace {
         &self.connection.namespaces[0]
     }
 

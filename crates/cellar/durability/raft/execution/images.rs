@@ -4,7 +4,7 @@
 //! Commitment kinds stay explicit; an extent root is never a flat digest.
 
 use super::*;
-use crate::application::consensus::{CellUpdate, ImageCommitment, LtxImage};
+use crate::raft::hosting::{CellUpdate, ImageCommitment, LtxImage};
 use crate::raft::{cache::CommittedImage, rooted::RootPublishedImage};
 use cellar_ltx::{
     internal::{

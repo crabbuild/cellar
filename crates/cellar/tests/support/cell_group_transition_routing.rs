@@ -2,6 +2,7 @@
 
 //! A first mutation must repair cached source placement before submission.
 use super::*;
+use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
 
 pub(super) struct Cached {
     origin: usize,
@@ -45,13 +46,13 @@ pub(super) async fn replay(cluster: &ManagedCluster, cached: &Cached, retry: u64
     let peer = &cluster.peers[cached.origin];
     for host in &cluster.hosts[3..] {
         inspect_current(host, peer.node, revision).await?;
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,
             peer: peer.clone(),
         })?;
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,
@@ -87,7 +88,7 @@ pub(super) async fn replay(cluster: &ManagedCluster, cached: &Cached, retry: u64
                 format!(
                     "first cached-source command for {} from voter {} must refresh before submission; transport={:?}",
                     handle.history().cell.as_str(), cached.origin,
-                    cluster.hosts[cached.origin].resource_usage().transport
+                    RaftCellsOperator::new(&cluster.hosts[cached.origin]).resource_usage().transport
                 )
             })?;
         ensure!(replay.id == original.id && replay.result == original.result);

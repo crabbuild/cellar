@@ -16,6 +16,7 @@ use crate::raft::fleet_catalog::resources::Authority;
 use crate::raft::fleet_stop::{
     FleetStopAction, FleetStopRequest, LocalResume, ResumeMode, StopSelector,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::physical_inventory::RaftPhysicalInventory;
 use cellar_logic::cell_group::GroupHistory;
 use cellar_logic::consensus::MemberId;
@@ -252,7 +253,7 @@ impl FleetCatalog {
         observer: &RaftCells,
         timeout: Duration,
     ) -> Result<()> {
-        let ack = observer
+        let ack = RaftCellsOperator::new(observer)
             .request_peer_fleet_stop(
                 admission.resume_request()?,
                 admission.observed_revision(),

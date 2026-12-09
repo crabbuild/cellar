@@ -2,7 +2,8 @@
 
 //! A delayed real object-store lookup cannot refill a superseded public route.
 use super::*;
-use cellar::application::consensus::verification::{cell_groups::CellRoutingFailure, CatalogError};
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::{cell_groups::CellRoutingFailure, CatalogError};
 
 use std::sync::atomic::AtomicBool;
 
@@ -57,7 +58,7 @@ impl Drop for Release {
 }
 
 fn command_rpcs(host: &RaftCells) -> Result<u64> {
-    let snapshot = host.performance();
+    let snapshot = RaftCellsOperator::new(host).performance();
     ensure!(snapshot.available && !snapshot.saturated);
     Ok(snapshot
         .counters
@@ -90,7 +91,7 @@ pub(super) async fn exercise(
     };
     // No query-router worker can steal the first physical lookup. The other
     // range is warmed below, after this caller owns its old head response.
-    let usage = cluster.hosts[INGRESS].resource_usage();
+    let usage = RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage();
     ensure!(
         usage.host.controller.groups == 0
             && usage
@@ -184,7 +185,7 @@ pub(super) async fn exercise(
                     && read.witness == unchanged_receipt.witness
             );
             tokio::time::timeout_at(deadline, async {
-                while cluster.hosts[INGRESS]
+                while RaftCellsOperator::new(&cluster.hosts[INGRESS])
                     .resource_usage()
                     .host
                     .controller
@@ -367,10 +368,10 @@ pub(super) async fn exercise(
             "old_request": {"client": hex::encode(replay_options.id.client.bytes()), "sequence": replay_options.id.sequence(), "required": "S3", "retry_until_ms": replay_options.retry_until_ms},
             "fresh_anchor_required": "Quorum", "stale_completion_without_rpc": true,
             "routes": current.iter().map(|route| format!("{route:?}")).collect::<Vec<_>>(),
-            "nodes": cluster.hosts.iter().map(|host| format!("{:?}", host.identity())).collect::<Vec<_>>(),
+            "nodes": cluster.hosts.iter().map(|host| format!("{:?}", RaftCellsOperator::new(host).identity())).collect::<Vec<_>>(),
             "callbacks": callbacks.load(Ordering::Acquire), "directory_final": directory_lookups(cluster)?,
-            "ingress_control": cluster.hosts[INGRESS].resource_usage().control,
-            "ingress_ordinary": cluster.hosts[INGRESS].resource_usage().host.controller.ordinary,
+            "ingress_control": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().control,
+            "ingress_ordinary": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().host.controller.ordinary,
         })
     );
     eprintln!("public old lookup caller={caller:?}, extents={rooted}: physical old-head GET crossed live split publication; fresh child generation refused stale completion without an RPC; original ID replay and unrelated cache retained");

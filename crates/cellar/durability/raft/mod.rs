@@ -1,6 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Node-owned multi-group Raft effects. Business authority remains in the core.
+//! Hosting and operating Raft cell groups, outside the application SDK.
+//!
+//! Hosts and operators use [`hosting`]; applications use [`crate::sdk`].
+
+// Node-owned multi-group Raft effects. Business authority remains in the core.
 
 pub(crate) mod apply;
 pub(crate) mod archive;
@@ -22,6 +26,7 @@ pub(crate) mod group_host;
 pub(crate) mod host;
 mod host_archive;
 mod host_sql;
+pub mod hosting;
 pub(crate) mod inspection;
 mod inspection_identity;
 mod inspection_wire;
@@ -58,5 +63,7 @@ mod storage_fault;
 pub(crate) mod transport;
 mod transport_frame;
 pub(crate) mod transport_options;
+#[doc(hidden)]
+pub mod verification;
 pub(crate) mod version;
 mod working;

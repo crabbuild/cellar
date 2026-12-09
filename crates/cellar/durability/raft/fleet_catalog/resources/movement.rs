@@ -5,6 +5,7 @@ use super::records::Request;
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::host::RaftPeerFleetMembershipObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{FleetMembershipPermit, RepairPlan};
 use cellar_logic::consensus::{DiskLineage, LogIndex, MemberId, ProposalId};
 use serde::Deserialize;
@@ -344,7 +345,7 @@ impl FleetCatalog {
         let authorization = self
             .authorize_group(snapshot, &scope, deadline.remaining()?)
             .await?;
-        let observation = observer
+        let observation = RaftCellsOperator::new(observer)
             .observe_peer_fleet_membership(
                 NodeId::new(movement.source).map_err(|_| invalid())?,
                 authorization,

@@ -5,24 +5,6 @@ use super::*;
 use crate::raft::{catalog::CatalogError, completion::RuntimeError};
 
 impl RaftCells {
-    /// Drain and collect this engine's obsolete replica after a completed Fleet
-    /// membership move. Returns false when bounded page collection needs another
-    /// turn. Retry the same reservation after uncertainty. The synced fence
-    /// rejects old member IDs while allowing a later managed learner seed.
-    ///
-    /// A joined local receipt settles its engine slot and known group disk
-    /// reservation exactly once. Unknown debt and installed memory stay charged.
-    /// FleetCatalog::start_member_cleanup_service discovers queued work for this
-    /// node and resumes it after worker replacement. Retained successor boots
-    /// require the original source witness and fresh rooted capacity qualification.
-    pub fn reclaim_removed_member(
-        &self,
-        reservation: [u8; 16],
-        timeout: Duration,
-    ) -> impl Future<Output = Result<bool, CellGroupControllerError>> + Send + 'static {
-        self.reclaim_removed_member_owned(reservation, timeout, None)
-    }
-
     /// The node-owned worker supplies its installed catalog's private turn.
     /// Boot identity is still checked against this engine's lifecycle guard.
     pub(crate) fn reclaim_removed_member_owned(
@@ -95,5 +77,26 @@ impl RaftCells {
                 .map_err(|_| CellGroupControllerError::Closed)?
                 .map_err(|_| CellGroupControllerError::Runtime(RuntimeError::DeadlineExceeded))?
         }
+    }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Drain and collect this engine's obsolete replica after a completed Fleet
+    /// membership move. Returns false when bounded page collection needs another
+    /// turn. Retry the same reservation after uncertainty. The synced fence
+    /// rejects old member IDs while allowing a later managed learner seed.
+    ///
+    /// A joined local receipt settles its engine slot and known group disk
+    /// reservation exactly once. Unknown debt and installed memory stay charged.
+    /// FleetCatalog::start_member_cleanup_service discovers queued work for this
+    /// node and resumes it after worker replacement. Retained successor boots
+    /// require the original source witness and fresh rooted capacity qualification.
+    pub fn reclaim_removed_member(
+        &self,
+        reservation: [u8; 16],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<bool, CellGroupControllerError>> + Send + 'static {
+        self.cells
+            .reclaim_removed_member_owned(reservation, timeout, None)
     }
 }

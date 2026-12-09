@@ -2,6 +2,7 @@
 
 //! A stateless KV write keeps its original identity across a lost reply.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::kv::PutIdentity;
 use futures_util::TryStreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -112,12 +113,12 @@ pub(super) async fn exercise(
         "lost reply did not leave the original value, revision and expiry: {first}"
     );
 
-    let status = cluster.hosts[leader]
+    let status = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(group)?
         .replication_status(TIMEOUT)
         .await?;
     let next = (leader + 1) % 3;
-    cluster.hosts[leader]
+    RaftCellsOperator::new(&cluster.hosts[leader])
         .group(group)?
         .transfer_leadership(
             LeadershipTransfer {

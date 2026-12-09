@@ -11,7 +11,7 @@ use axum::{
     Extension, Json,
 };
 use base64::Engine;
-use cellar::management::{PageRequest, QueueAction, WorkflowAction};
+use cellar::fleet::management::{PageRequest, QueueAction, WorkflowAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -263,11 +263,11 @@ enum ResourceAction {
     },
     KvEdit {
         key: String,
-        edit: cellar::management::KvEdit,
+        edit: cellar::fleet::management::KvEdit,
     },
     KvDeleteIf {
         key: String,
-        condition: cellar::management::RevisionCondition,
+        condition: cellar::fleet::management::RevisionCondition,
     },
     Queue {
         operation: QueueAction,

@@ -21,7 +21,7 @@ impl RaftFleetNodeOperation {
         super::super::records::revision(self.expected_revision)
     }
 
-    pub(in crate::management::raft) fn identity(
+    pub(in crate::fleet::management::raft) fn identity(
         &self,
         principal: &str,
     ) -> Result<FleetRequestIdentity> {

@@ -2,6 +2,7 @@
 
 //! Authenticated physical metadata for current voters and an empty standby.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn revision(cluster: &Cluster) -> Result<u64> {
     let managed = cluster
@@ -86,24 +87,31 @@ async fn native_peer_inspection_refreshes_process_and_joins_retained_waiters() -
     // Invocation admits the network work before the first response poll. Keep
     // these waiters unpolled while a real business write completes independently.
     let source = cluster.service(0)?.clone();
-    let before = source.resource_usage().control;
+    let before = RaftCellsOperator::new(&source).resource_usage().control;
     let retained = (0..16)
         .map(|_| {
-            source.inspect_peer_physical_inventory(
+            RaftCellsOperator::new(&source).inspect_peer_physical_inventory(
                 cluster.peers[1].node,
                 revision,
                 Duration::from_secs(30),
             )
         })
         .collect::<Vec<_>>();
-    let charged = source.resource_usage().control;
+    let charged = RaftCellsOperator::new(&source).resource_usage().control;
     ensure!(charged.items > before.items && charged.bytes > before.bytes);
     assert_eq!(cluster.write(0, 1, 1).await?.result, 1_i64.to_be_bytes());
     tokio::time::timeout(TIMEOUT, cluster.close()).await??;
     for waiter in retained {
         let _ = tokio::time::timeout(TIMEOUT, waiter).await?;
     }
-    ensure!(source.is_closed() && source.resource_usage().control.items == 0);
+    ensure!(
+        RaftCellsOperator::new(&source).is_closed()
+            && RaftCellsOperator::new(&source)
+                .resource_usage()
+                .control
+                .items
+                == 0
+    );
     Ok(())
 }
 
@@ -140,7 +148,7 @@ async fn native_complete_node_load_scan_covers_every_registered_history() -> Res
                 !remaining.is_zero(),
                 "node-wide leader count did not converge for node {target}"
             );
-            let result = observer
+            let result = RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     cluster.peers[target].node,
                     authorization.clone(),

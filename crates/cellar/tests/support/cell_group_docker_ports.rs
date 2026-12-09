@@ -11,6 +11,7 @@ use cellar::application::{
     sockets::{Socket, SocketOptions},
     websocket::{SocketEvent, UpgradeResponse, WebSocket},
 };
+use cellar::raft::hosting::RaftCellsOperator;
 
 const HTTP: u16 = 8080;
 const CLOSED: u16 = 8099;
@@ -1055,7 +1056,7 @@ pub(crate) async fn qualify_remote() -> Result<()> {
 
                 calls.stop_leader(&mut cluster).await?;
                 let successor = calls.leader(&cluster).await?;
-                let final_term = cluster.hosts[successor]
+                let final_term = RaftCellsOperator::new(&cluster.hosts[successor])
                     .group(cluster.history)?
                     .replication_status(TIMEOUT)
                     .await?

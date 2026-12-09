@@ -110,7 +110,7 @@ impl RaftCells {
         minimum_revision: u64,
         timeout: Duration,
     ) -> Result<(u64, crate::raft::budget::Permit), FleetCatalogError> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(FleetCatalogError::Closed);
         }
         if self.handle.core.managed.is_none() {
@@ -222,7 +222,7 @@ impl RaftGroupHandle {
     /// not establish whether a handoff was admitted; observe the group again.
     pub fn transfer_leadership(
         &self,
-        transfer: super::super::LeadershipTransfer,
+        transfer: crate::raft::completion::LeadershipTransfer,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let deadline = self.control_deadline(timeout);
@@ -308,7 +308,7 @@ impl RaftGroupHandle {
     }
 
     pub(super) fn control_live(&self, deadline: u64) -> Result<(), RuntimeError> {
-        if self.owner.is_closed() {
+        if RaftCellsOperator::new(&self.owner).is_closed() {
             return Err(RuntimeError::Closed);
         }
         if self

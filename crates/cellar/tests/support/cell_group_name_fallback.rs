@@ -3,6 +3,7 @@
 //! Automatic discovery must use ready peers while a local replica cannot apply.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub async fn run(
     rooted: bool,
@@ -41,7 +42,7 @@ pub async fn run(
         let leader = cellar::asyncrt::timeout(TIMEOUT, async {
             let mut leader = managed_fixture::leader(&cluster.hosts, group).await?;
             if leader == follower {
-                let handle = cluster.hosts[leader].group(group)?;
+                let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                 let progress = handle.replication_status(TIMEOUT).await?;
                 handle.transfer_leadership(LeadershipTransfer {
                     target: MemberId::new(2)?,
@@ -65,10 +66,10 @@ pub async fn run(
         };
         let cell = cluster.hosts[leader].cell(history.clone())?;
         cell.enroll(CellEnrollmentRequest { creation: ProposalId::new([215; 16])?, durability }, TIMEOUT).await?;
-        let floor = cluster.hosts[leader].group(group)?.status().await?;
+        let floor = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?.status().await?;
         cellar::asyncrt::timeout(TIMEOUT, async {
             loop {
-                let status = cluster.hosts[follower].group(group)?.status().await?;
+                let status = RaftCellsOperator::new(&cluster.hosts[follower]).group(group)?.status().await?;
                 if status.term == floor.term && status.applied.index >= floor.applied.index {
                     break Ok::<_, anyhow::Error>(());
                 }
@@ -95,7 +96,7 @@ pub async fn run(
                     .context("hold the selected follower's physical log sync")?;
                 let committed = cellar::asyncrt::timeout(TIMEOUT, accepted).await
                     .context("the two unheld voters commit the control write")??;
-                let held = cluster.hosts[follower].group(group)?.status().await?;
+                let held = RaftCellsOperator::new(&cluster.hosts[follower]).group(group)?.status().await?;
                 ensure!(held.applied.index < committed, "held sync must block this follower's actual apply");
                 let before = commands.load(Ordering::Acquire);
                 let selected = cluster.hosts[follower].resolve_cell_history(

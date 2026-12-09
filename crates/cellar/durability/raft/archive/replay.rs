@@ -2,7 +2,7 @@
 
 //! Replay every entry proof while sealing bounded batches of private images.
 use super::{result_state, ArchiveError, MaterializedSet};
-use crate::application::consensus::CellUpdate;
+use crate::raft::hosting::CellUpdate;
 use cellar_ltx::apply::{ApplyLimits, ImageState, ImageUpdate, LtxSegment};
 use cellar_ltx::generation::{GenerationPin, GenerationStore, ImageId};
 use cellar_ltx::TXID;

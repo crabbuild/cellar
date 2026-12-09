@@ -2,6 +2,13 @@
 
 //! Failed voter replacement owned by a surviving Active voter in the lab.
 use super::*;
+use cellar::raft::hosting::{
+    FleetBootBinding, FleetDockerIsolation, FleetDockerResourcePolicy, FleetDockerResources,
+    FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
+    FleetMovementService, FleetMovementServiceOptions, FleetMovementServiceStatus, FleetNodeHealth,
+    FleetNodeState, FleetResourceBounds, FleetTopologyPolicy, NativeRaftNode, NodeRaft,
+    RaftCellsOperator, RaftCellsServices, RaftManagedHostOptions,
+};
 
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_REPAIR_GATE";
 pub(crate) const REPAIRED: [u64; 3] = [4, 2, 3];
@@ -119,18 +126,19 @@ pub(super) async fn start_observer(
                 operator.bucket.raft_store(),
             )
             .await?;
-        node.start_raft_cells(
-            prepared.config,
-            RaftCellsServices {
-                listeners: prepared.listeners,
-                tls: prepared.tls,
-                store: prepared.store,
-                application,
-                versions: prepared.versions,
-                recovery: None,
-            },
-        )
-        .await
+        NodeRaft::new(&node)
+            .start_raft_cells(
+                prepared.config,
+                RaftCellsServices {
+                    listeners: prepared.listeners,
+                    tls: prepared.tls,
+                    store: prepared.store,
+                    application,
+                    versions: prepared.versions,
+                    recovery: None,
+                },
+            )
+            .await
     }
     .await;
     match started {
@@ -283,7 +291,9 @@ async fn repair(
     spare: &mut Process,
     ledger: &mut recovery::Ledger,
 ) -> Result<ManagedIngress> {
-    let view = observer.observe_node(TIMEOUT).await?;
+    let view = RaftCellsOperator::new(observer)
+        .observe_node(TIMEOUT)
+        .await?;
     ensure!(view.node.groups == 0, "inspection observer owns a voter");
     let selected = operator
         .domain
@@ -399,7 +409,7 @@ async fn repair(
         "failed voter engine was reclaimed"
     );
     inspect_current(observer, standby, cut.revision()).await?;
-    let replacement = observer
+    let replacement = RaftCellsOperator::new(observer)
         .observe_peer_fleet_membership(
             standby,
             operator

@@ -5,10 +5,11 @@
 use super::resources::CollectibleExtents;
 use crate::application::consensus::{
     group_client::{resources::CollectionObserver, ControlServiceKind, ControlServiceLease},
-    CellGroupCollectionFailure, RaftCells,
+    RaftCells,
 };
 use crate::asyncrt::DomainToken;
 use crate::raft::budget::{Budget, Permit};
+use crate::raft::hosting::CellGroupCollectionFailure;
 use cellar_ltx::internal::StoreError;
 use std::{sync::Arc, time::Duration};
 

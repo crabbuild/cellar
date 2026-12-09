@@ -138,7 +138,7 @@ impl Change {
 
 impl RaftGroupHandle {
     pub(super) fn control_deadline(&self, timeout: Duration) -> Result<u64, RuntimeError> {
-        if self.owner.is_closed() {
+        if RaftCellsOperator::new(&self.owner).is_closed() {
             return Err(RuntimeError::Closed);
         }
         if timeout.is_zero() || timeout > Duration::from_secs(60) {

@@ -2,8 +2,9 @@
 
 //! Actual follower persistence, origin metadata refusal and retained SQL callbacks.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellDispatchError;
 use cellar::application::consensus::VersionError;
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::CellDispatchError;
 
 struct MetadataPause(Arc<fault::Store>);
 
@@ -98,7 +99,10 @@ impl Drill<'_> {
         self.drained().await?;
         let group = self.cluster.managed.history;
         let follower = &self.cluster.managed.hosts[0];
-        let before = follower.group(group)?.observe(TIMEOUT).await?;
+        let before = RaftCellsOperator::new(follower)
+            .group(group)?
+            .observe(TIMEOUT)
+            .await?;
         ensure!(before.status.applied.index >= previous.witness.position.index);
         let cell = self.cluster.managed.hosts[1].cell(previous.version.history.clone())?;
         let command = cell.command(
@@ -124,7 +128,10 @@ impl Drill<'_> {
             written.durability == Durability::S3
                 && written.version.sequence > previous.version.sequence
         );
-        let lagged_before = follower.group(group)?.observe(TIMEOUT).await?;
+        let lagged_before = RaftCellsOperator::new(follower)
+            .group(group)?
+            .observe(TIMEOUT)
+            .await?;
         ensure!(lagged_before.status.applied.index < written.witness.position.index);
         let origin = &self.cluster.managed.fixtures[0];
         let store = origin
@@ -155,7 +162,10 @@ impl Drill<'_> {
         ensure!(self.callbacks.queries.load(Ordering::Acquire) == before_callbacks + 1);
         // This local attempt never entered SQL. Its cancelled queued intent
         // may drain independently; the follower must still be physically lagged.
-        let lagged_at_reply = follower.group(group)?.observe(TIMEOUT).await?;
+        let lagged_at_reply = RaftCellsOperator::new(follower)
+            .group(group)?
+            .observe(TIMEOUT)
+            .await?;
         ensure!(lagged_at_reply.status.applied.index < written.witness.position.index);
         let receiver_reads_at_reply = receiver.store.range_head_reads.load(Ordering::Acquire);
         ensure!(receiver_reads_at_reply > receiver_reads);
@@ -163,7 +173,7 @@ impl Drill<'_> {
             &self.run_id(),
             serde_json::json!({"event": "lagged_minimum_selected", "ingress": format!("{ingress:?}"),
             "invocation": reply["invocation"], "minimum": format!("{:?}", written.version),
-            "receipt": format!("{:?}", written.witness), "owners": follower.resource_usage(),
+            "receipt": format!("{:?}", written.witness), "owners": RaftCellsOperator::new(follower).resource_usage(),
             "applied_before": before.status.applied.index.get(), "required_index": written.witness.position.index.get(),
             "applied_at_reply": lagged_at_reply.status.applied.index.get(), "origin_metadata_denied": true,
             "denied_before": denied,
@@ -193,8 +203,9 @@ impl Drill<'_> {
         self.wait(
             "leader SQL expiry falls back to an independently pinned follower image",
             || {
-                let first = self.cluster.managed.hosts[1].resource_usage();
-                let second = self.cluster.managed.hosts[0].resource_usage();
+                let first = RaftCellsOperator::new(&self.cluster.managed.hosts[1]).resource_usage();
+                let second =
+                    RaftCellsOperator::new(&self.cluster.managed.hosts[0]).resource_usage();
                 Ok(self.callbacks.queries.load(Ordering::Acquire) == before + 2
                     && first.runtime.read_pins.items == 1
                     && second.runtime.read_pins.items == 1)
@@ -212,8 +223,8 @@ impl Drill<'_> {
             .context("joined cancelled preference caller")?
             .unwrap_err()
             .is_cancelled());
-        let origin = self.cluster.managed.hosts[0].resource_usage();
-        let leader = self.cluster.managed.hosts[1].resource_usage();
+        let origin = RaftCellsOperator::new(&self.cluster.managed.hosts[0]).resource_usage();
+        let leader = RaftCellsOperator::new(&self.cluster.managed.hosts[1]).resource_usage();
         ensure!(origin.runtime.read_pins.items == 1 && leader.runtime.read_pins.items == 1);
         ensure!(
             origin.host.controller.ordinary.items > 0 && leader.host.controller.ordinary.items > 0

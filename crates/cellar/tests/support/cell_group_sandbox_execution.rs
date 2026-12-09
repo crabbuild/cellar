@@ -6,6 +6,8 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification;
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -881,7 +883,7 @@ async fn run(scenario: Scenario) -> Result<()> {
             // the execution namespace and its independent RF3/archive authority
             // before any public Sandbox call or archive fault is admitted.
             named_service::activate(&cluster,"sandbox-archive").await?;
-            ensure!(cluster.hosts.iter().all(|host|host.resource_usage().host.controller.groups==2),"both Sandbox namespaces must have a live managed group");
+            ensure!(cluster.hosts.iter().all(|host|RaftCellsOperator::new(host).resource_usage().host.controller.groups==2),"both Sandbox namespaces must have a live managed group");
             configure_parent_archive_cut(&cluster, &store).await?;
             let history=|name:&str|->Result<CellHistory>{Ok(CellHistory{cluster:cluster.history.cluster,namespace:cluster.history.namespace,cell:CellId::new(format!("Counter:{name}"))?,incarnation:IncarnationId::new([227;16])?})};
             let a=history(if minimum_custody || start_output {"sandbox-floor"}else{"sandbox-parent"})?;let b=history("sandbox-independent")?;

@@ -2,6 +2,7 @@
 
 //! A verified new boot repairs its endpoint without changing cell placement.
 use super::*;
+use cellar::raft::hosting::{Catalog, CatalogOptions, LeadershipTransfer, RaftCellsOperator};
 use object_store::ObjectStore as _;
 
 #[path = "cell_group_routing_endpoint_reads.rs"]
@@ -33,7 +34,7 @@ const WORK: [&str; 7] = [
 ];
 
 fn work(cluster: &nodes::Cluster) -> Result<[u64; 7]> {
-    let sample = cluster.managed.hosts[INGRESS].performance();
+    let sample = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS]).performance();
     ensure!(sample.available && !sample.saturated);
     let mut result = [0; 7];
     for (i, name) in WORK.iter().enumerate() {
@@ -50,7 +51,7 @@ fn work(cluster: &nodes::Cluster) -> Result<[u64; 7]> {
 fn sql_stages(cluster: &nodes::Cluster) -> Result<u64> {
     let mut started = 0;
     for host in &cluster.managed.hosts[..INGRESS] {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         started += sample
             .operations
@@ -88,7 +89,8 @@ impl Drop for Metadata {
 async fn lead_on_zero(cluster: &nodes::Cluster) -> Result<()> {
     let current = cluster.leader().await?;
     if current != 0 {
-        let group = cluster.managed.hosts[current].group(cluster.managed.history)?;
+        let group = RaftCellsOperator::new(&cluster.managed.hosts[current])
+            .group(cluster.managed.history)?;
         let prior = group.observe(TIMEOUT).await?;
         group
             .transfer_leadership(
@@ -103,7 +105,7 @@ async fn lead_on_zero(cluster: &nodes::Cluster) -> Result<()> {
     }
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = cluster.managed.hosts[0]
+            let status = RaftCellsOperator::new(&cluster.managed.hosts[0])
                 .group(cluster.managed.history)?
                 .status()
                 .await?;
@@ -257,7 +259,7 @@ async fn exercise_target(
                     .lookup(&before_view, &logical.cell),
             )
             .await??;
-        let configuration = cluster.managed.hosts[0]
+        let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
             .group(group)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -293,7 +295,9 @@ async fn exercise_target(
         let cut = cluster.managed.fixtures[0].catalog.read(TIMEOUT).await?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let observed = cluster.managed.hosts[INGRESS].observe_node(TIMEOUT).await?;
+                let observed = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
+                    .observe_node(TIMEOUT)
+                    .await?;
                 if observed
                     .fleet_trust_revision
                     .is_some_and(|r| r >= cut.revision())
@@ -305,7 +309,7 @@ async fn exercise_target(
         })
         .await
         .context("ingress installs new boot trust while its endpoint stays denied")??;
-        let refused = cluster.managed.hosts[INGRESS]
+        let refused = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
             .inspect_peer_node(old.node, cut.revision(), TIMEOUT)
             .await;
         ensure!(
@@ -454,7 +458,7 @@ async fn exercise_target(
             .run(cluster.managed.directory.lookup(&after_view, &logical.cell))
             .await??;
         ensure!(after_view.digest() == before_view.digest() && after_route == before_route);
-        let configuration = cluster.managed.hosts[0]
+        let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
             .group(group)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -464,7 +468,7 @@ async fn exercise_target(
         );
         drop(configuration);
         ensure!(
-            cluster.managed.hosts[INGRESS]
+            RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                 .observe_node(TIMEOUT)
                 .await?
                 .node

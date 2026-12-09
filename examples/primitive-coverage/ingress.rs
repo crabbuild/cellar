@@ -22,7 +22,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::application::consensus::verification::cell_groups::CellImageCommitment;
+use cellar::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -45,6 +46,7 @@ pub struct Ingress {
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
+    effects: Option<Arc<crate::events::Effects>>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -67,6 +69,7 @@ impl Ingress {
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
         binding_capacity: Option<Arc<binding_capacity::Cut>>,
+        effects: Option<Arc<crate::events::Effects>>,
     ) -> anyhow::Result<Arc<Self>> {
         let standby_origin = if config.mode == Mode::Managed
             && !config.is_standby()
@@ -101,12 +104,18 @@ impl Ingress {
             started_at: Instant::now(),
             queue,
             binding_capacity,
+            effects,
             standby_origin,
             deployment,
         }))
     }
 
     fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
+        // Stateless handlers reach the events probes by name, so commands
+        // and enrollment address the same named cells.
+        if self.effects.is_some() {
+            return crate::events::probe(name);
+        }
         match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
             Some(false) if name == "p1" => binding_capacity::target(false),
             Some(true) if name == "t0" => binding_capacity::target(true),
@@ -126,7 +135,7 @@ impl Ingress {
     fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
         self.authorized(headers)?;
         match self.cells.lock().ok().and_then(|cells| cells.clone()) {
-            Some(service) if !service.is_closed() => Ok(service),
+            Some(service) if !RaftCellsOperator::new(&service).is_closed() => Ok(service),
             Some(_) => Err(failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Raft service is closed",
@@ -171,7 +180,10 @@ async fn membership(
     };
     let observed = async {
         let history = namespace.group()?;
-        let proof = service.group(history)?.quorum_membership(TIMEOUT).await?;
+        let proof = RaftCellsOperator::new(&service)
+            .group(history)?
+            .quorum_membership(TIMEOUT)
+            .await?;
         let configuration = proof.configuration();
         Ok::<_, anyhow::Error>(json!({
             "namespace": namespace.name(),
@@ -364,6 +376,29 @@ async fn container_socket_state(
     probe_query(ingress, name, headers, crate::container_port::SOCKET_STATE).await
 }
 
+async fn effects_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::events::STATE).await
+}
+
+async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    match ingress
+        .effects
+        .as_ref()
+        .map(|effects| effects.observation())
+    {
+        Some(Ok(observed)) => (StatusCode::OK, Json(observed)),
+        Some(Err(error)) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+        None => failure(StatusCode::NOT_FOUND, "events target required", false),
+    }
+}
+
 async fn facet_state(
     State(ingress): State<Arc<Ingress>>,
     Path(name): Path<String>,
@@ -383,7 +418,7 @@ async fn probe_query(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(operation)?;
         let id = header(&headers, "x-query-id").context("x-query-id")?;
         let invocation = ProposalId::new(crate::configuration::id(id)?)?;
@@ -487,8 +522,8 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
             "slot": ingress.slot,
             "standby": ingress.standby,
             "deployment": ingress.deployment,
-            "node": hex::encode(service.identity().node.bytes()),
-            "process": hex::encode(service.identity().process.bytes()),
+            "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+            "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             "groups": groups,
         })),
     )
@@ -496,7 +531,10 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
 
 async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Result<Value> {
     let history = namespace.group()?;
-    let observed = service.group(history)?.observe(TIMEOUT).await?;
+    let observed = RaftCellsOperator::new(service)
+        .group(history)?
+        .observe(TIMEOUT)
+        .await?;
     Ok(json!({
         "namespace": namespace.name(),
         "class": namespace.class(),
@@ -571,7 +609,7 @@ async fn transfer(
             .ok_or_else(|| anyhow::anyhow!("unknown deployment namespace"))?;
         anyhow::ensure!(request.term != 0, "term must be nonzero");
         Ok((
-            service.group(selected.group()?)?,
+            RaftCellsOperator::new(&service).group(selected.group()?)?,
             MemberId::new(request.member)?,
         ))
     })();
@@ -674,7 +712,7 @@ async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderM
             "case30/clock/native",
             "case30/clock/axum",
         ];
-        let witness = cellar::application::consensus::verification::cell_groups::kv_expiry_witness(
+        let witness = cellar::raft::verification::cell_groups::kv_expiry_witness(
             &service,
             Namespace::Kv.group()?,
             &scope,
@@ -774,11 +812,11 @@ async fn capacity_observation(
         if matches!(operation.as_str(), "cut" | "source-cut") {
             let mut sample = json!({
                 "checkpoint": cut.observation()?,
-                "node": hex::encode(service.identity().node.bytes()),
-                "process": hex::encode(service.identity().process.bytes()),
+                "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+                "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             });
             if operation == "source-cut" {
-                let performance = service.performance();
+                let performance = RaftCellsOperator::new(&service).performance();
                 anyhow::ensure!(
                     performance.available && !performance.saturated,
                     "capacity fixture performance sample unavailable"
@@ -864,6 +902,11 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
             "/fixture/binding-capacity/{operation}",
             get(capacity_observation),
         );
+    }
+    if ingress.effects.is_some() {
+        router = router
+            .route("/sdk/{cell}/effects-state", get(effects_state))
+            .route("/observe-effects", get(observe_effects));
     }
     router
         .route("/sdk/{cell}/{operation}", post(command))

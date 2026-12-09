@@ -2,11 +2,16 @@
 
 //! Live split publications preserve unrelated cached routes and logical cells.
 use super::*;
-use cellar::application::consensus::{
-    verification::cell_groups::{cell_routing_key, GroupRoute, TransitionPhase},
-    CellGroupRecoveryPool, NamespaceQueryOrigin,
+use cellar::fleet::management::{
+    RaftFleetControl, RaftFleetFirstGroupVoter, RaftFleetTransitionAdmissionRequest,
+    RaftFleetTransitionChild, RaftFleetTransitionExecutionRequest, RaftFleetTransitionGroup,
+    RaftFleetTransitionPartition, RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };
-use cellar::sdk::fleet_operations::*;
+use cellar::raft::hosting::{
+    CellGroupRecoveryPool, CellRange, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    RaftCellsOperator,
+};
+use cellar::raft::verification::cell_groups::{cell_routing_key, GroupRoute, TransitionPhase};
 
 const NAMES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
 
@@ -205,17 +210,19 @@ async fn run(case: Case, make: Option<RoutingStoreFactory>) -> Result<()> {
             for (index, host) in cluster.hosts.iter().enumerate() {
                 *apis[index].cells.lock().unwrap() = Some(host.clone());
                 for peer in &cluster.peers {
-                    if peer.node != host.identity().node {
-                        host.grant_command_origin(NamespaceCommandOrigin {
-                            cluster: group.cluster,
-                            namespace: group.namespace,
-                            revision: 1,
-                            peer: peer.clone(),
-                        })?;
+                    if peer.node != RaftCellsOperator::new(host).identity().node {
+                        RaftCellsOperator::new(host).grant_command_origin(
+                            NamespaceCommandOrigin {
+                                cluster: group.cluster,
+                                namespace: group.namespace,
+                                revision: 1,
+                                peer: peer.clone(),
+                            },
+                        )?;
                     }
                 }
                 if index != INGRESS {
-                    host.grant_query_origin(NamespaceQueryOrigin {
+                    RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                         cluster: group.cluster,
                         namespace: group.namespace,
                         revision: 1,
@@ -512,7 +519,7 @@ fn new_options(index: usize, sequence: u64) -> Result<CommandOptions> {
 fn directory_lookups(cluster: &ManagedCluster) -> Result<u64> {
     let mut total = 0;
     for host in &cluster.hosts {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         total += sample
             .counters
@@ -830,11 +837,11 @@ async fn exercise(
             "schema": 1, "case": "split_repairs_only_overlap", "extents": rooted,
             "event": "verified", "caller": "SdkNativeAxum", "cells": records,
             "routes": current.iter().map(|route| format!("{route:?}")).collect::<Vec<_>>(),
-            "nodes": cluster.hosts.iter().map(|host| format!("{:?}", host.identity())).collect::<Vec<_>>(),
+            "nodes": cluster.hosts.iter().map(|host| format!("{:?}", RaftCellsOperator::new(host).identity())).collect::<Vec<_>>(),
             "callbacks": callbacks.load(Ordering::Acquire),
             "directory_before_overlap_repair": repair_before, "directory_final": directory_lookups(cluster)?,
-            "ingress_control": cluster.hosts[INGRESS].resource_usage().control,
-            "ingress_ordinary": cluster.hosts[INGRESS].resource_usage().host.controller.ordinary,
+            "ingress_control": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().control,
+            "ingress_ordinary": RaftCellsOperator::new(&cluster.hosts[INGRESS]).resource_usage().host.controller.ordinary,
         })
     );
     eprintln!("public split routing extents={rooted}: two live RF3 splits; unrelated range retained before and after overlap repair; exact original IDs, S3 receipts and old AtLeast tokens; unchanged two-history/512-MiB profiles");
@@ -890,7 +897,7 @@ async fn verify(
             .into_iter()
             .enumerate()
         {
-            let observed = cluster.hosts[voter]
+            let observed = RaftCellsOperator::new(&cluster.hosts[voter])
                 .group(expected.history)?
                 .observe(TIMEOUT)
                 .await?;
@@ -917,7 +924,8 @@ async fn verify(
                     && read.version.history == cell.history
                     && read.witness == cell.latest.witness
                     && read.served_by == observed.replica.member
-                    && read.served_by_node == cluster.hosts[voter].identity()
+                    && read.served_by_node
+                        == RaftCellsOperator::new(&cluster.hosts[voter]).identity()
             );
         }
         for axum in [false, true] {
@@ -947,7 +955,7 @@ async fn verify(
             == cells.iter().map(|cell| cell.value).sum::<i64>()
     );
     for (index, host) in cluster.hosts.iter().enumerate() {
-        let observed = host.observe_node(TIMEOUT).await?;
+        let observed = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
         ensure!(
             observed.node.profile.group_capacity == 2
                 && observed.node.profile.byte_capacity == 512 * 1024 * 1024

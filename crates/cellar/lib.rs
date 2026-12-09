@@ -178,19 +178,7 @@ pub(crate) mod native_worker;
 #[path = "storage/object/multipart.rs"]
 mod object_multipart;
 #[path = "durability/raft/mod.rs"]
-mod raft;
-
-#[cfg(feature = "qualification-sql-reply-loss")]
-/// Process-local fault control for the private binding settlement qualification.
-#[doc(hidden)]
-#[path = "durability/raft/binding_settlement_probe.rs"]
-pub mod binding_settlement_probe;
-
-#[cfg(feature = "qualification-sql-reply-loss")]
-/// One-shot diagnostics for packaged SQL and named Fetch reply-loss qualification.
-#[doc(hidden)]
-#[path = "durability/raft/sql_reply_loss_probe.rs"]
-pub mod sql_reply_loss_probe;
+pub mod raft;
 #[path = "cli/supervise/mod.rs"]
 #[cfg(unix)]
 mod supervise;
@@ -498,9 +486,6 @@ pub fn worker_compat(metadata: &serde_json::Value) -> engine_api::Compat {
         ),
     }
 }
-
-#[path = "fleet/management/mod.rs"]
-pub mod management;
 
 #[path = "deployment/cron.rs"]
 mod deployment_cron;
