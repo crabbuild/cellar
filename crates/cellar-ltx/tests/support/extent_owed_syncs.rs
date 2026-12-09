@@ -64,6 +64,45 @@ fn a_deferred_publication_owes_its_syncs_until_the_barrier_settles() {
 }
 
 #[test]
+fn a_settle_during_a_deferred_recheck_keeps_its_closure_sealable() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let metrics = &fixture.files.metrics;
+    metrics.writeback_mode.store(1, Ordering::Release);
+    let prepared = fixture
+        .store
+        .prepare_deferred_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    let barrier = fixture.store.barrier().unwrap();
+    assert!(!barrier.settled());
+
+    // Another group's root write settles the owed set while the recheck is
+    // reading the owed extent, outside the inventory's mutation lane.
+    let settling = barrier.clone();
+    *metrics.before_file_len.lock().unwrap() = Some(Box::new(move || settling.settle().unwrap()));
+    let rechecked = fixture
+        .store
+        .recheck_image_root(prepared.image.manifest().clone(), &mut buffer)
+        .unwrap();
+    assert!(metrics.before_file_len.lock().unwrap().is_none());
+    assert!(barrier.settled());
+    assert!(fixture.store.barrier().unwrap().settled());
+    let directories = metrics.dir_sync_calls.load(Ordering::Acquire);
+    let files = metrics.sync_log.lock().unwrap().len();
+    fixture
+        .store
+        .seal_root(manifest(&after, 4096, 2, false))
+        .unwrap();
+    assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), directories);
+    assert_eq!(metrics.sync_log.lock().unwrap().len(), files);
+    fixture.query(&rechecked, 8);
+}
+
+#[test]
 fn a_durable_seal_settles_the_deferred_closure_it_selects() {
     let (fixture, before) = Fixture::new(4096, 4096);
     let mut buffer = vec![0; EXTENT_BYTES as usize];

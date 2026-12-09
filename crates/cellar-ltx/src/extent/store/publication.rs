@@ -68,9 +68,7 @@ pub(super) fn read_object_with_sync(
             Some(proof) => proof,
             None => VerifiedBlocks::from_verified(id, blocks)?,
         };
-        let mut state = inner.state()?;
-        let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
-        entry.persistence =
+        let observed =
             if persistence == ObjectPersistence::Durable || sync == DirectorySync::Immediate {
                 ObjectPersistence::Durable
             } else if file_sync || persistence == ObjectPersistence::FileSynced {
@@ -78,6 +76,9 @@ pub(super) fn read_object_with_sync(
             } else {
                 ObjectPersistence::Written
             };
+        let mut state = inner.state()?;
+        let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
+        entry.persistence = entry.persistence.max(observed);
         entry.read_proof = Some(proof);
         Ok(())
     })();

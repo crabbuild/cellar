@@ -151,8 +151,10 @@ impl ExtentRootReference {
 // defers to its seal, or a deferred seal to the inventory's owed set. Only
 // Durable includes the completed directory barrier, and only Durable supplies
 // a local closure seal that needs no settle. Reopening or a failed read clears
-// observations.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// observations. Variants are ordered by completed barriers: a settle outside
+// the mutation lane may complete them while a verifier reads, so a successful
+// read only raises an observation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ObjectPersistence {
     Unverified,
     Written,
