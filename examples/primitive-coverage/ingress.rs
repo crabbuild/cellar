@@ -47,6 +47,8 @@ pub struct Ingress {
     queue: Option<Arc<crate::queue::Observations>>,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
     effects: Option<Arc<crate::events::Effects>>,
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    event_fault: Option<cellar_primitive_coverage::event_append_reply_loss::Fault>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -104,6 +106,10 @@ impl Ingress {
             started_at: Instant::now(),
             queue,
             binding_capacity,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            event_fault: effects
+                .is_some()
+                .then(|| cellar_primitive_coverage::event_append_reply_loss::Fault::new(config)),
             effects,
             standby_origin,
             deployment,
@@ -416,6 +422,52 @@ async fn effects_state(
     headers: HeaderMap,
 ) -> Reply {
     probe_query(ingress, name, headers, crate::events::STATE).await
+}
+
+/// `POST /event-append-fault`: arm this owner's half of one cut of the
+/// probe's append to `E0`. The driver arms the source and stream leaders.
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn arm_event_append_fault(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Json(selection): Json<cellar_primitive_coverage::event_append_reply_loss::Selection>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(fault) = &ingress.event_fault else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    let armed = async {
+        let source = crate::events::probe("p0")?;
+        let armed = fault
+            .arm(&service, &source, crate::events::stream_cell()?, selection)
+            .await?;
+        Ok::<_, anyhow::Error>(serde_json::to_value(armed)?)
+    };
+    match armed.await {
+        Ok(armed) => (StatusCode::OK, Json(armed)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
+}
+
+/// `GET /event-append-fault`: this voter's witness of the armed cut.
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn event_append_fault(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(fault) = &ingress.event_fault else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    match fault
+        .evidence()
+        .and_then(|evidence| Ok(serde_json::to_value(evidence)?))
+    {
+        Ok(evidence) => (StatusCode::OK, Json(evidence)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
 }
 
 async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
@@ -941,6 +993,13 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         router = router
             .route("/sdk/{cell}/effects-state", get(effects_state))
             .route("/observe-effects", get(observe_effects));
+    }
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    if ingress.event_fault.is_some() {
+        router = router.route(
+            "/event-append-fault",
+            get(event_append_fault).post(arm_event_append_fault),
+        );
     }
     router
         .route("/sdk/{cell}/{operation}", post(command))

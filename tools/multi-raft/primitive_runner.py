@@ -194,6 +194,14 @@ def execution_id(report, name, private=None):
     return ident
 
 
+def outbox_reply_build(executions):
+    """Outbox cells cut a stream append reply, so their voters need the
+    reply-loss build. No other cell may qualify on that build."""
+    outbox = {planned["entry"] == "outbox-inbox" for planned in executions}
+    require(len(outbox) == 1, "Outbox cells run alone on the reply-loss build")
+    return True in outbox
+
+
 def voter_deployment(planned):
     """Select the application binding without changing the evidence axes."""
     kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
@@ -932,6 +940,7 @@ def main():
             require(None not in (args.image, args.colima_profile, args.colima_home),
                     "the Docker platform needs --image, --colima-profile and --colima-home")
             require(not dirty, "The Docker platform runs only a committed, clean source")
+            event_append_reply = outbox_reply_build(executions)
             lab = Colima(args.colima_profile, args.colima_home)
             guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
@@ -939,7 +948,7 @@ def main():
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
                                 runtime=runtime, guest_storage_retry=compiled_guest,
                                 sql_child_reply=sql_child_reply or args.guest_sql_retry is not None
-                                or args.guest_named_retry is not None)
+                                or args.guest_named_retry is not None, event_append_reply=event_append_reply)
             package_files, application = None, None
             if feature != "native":
                 artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)

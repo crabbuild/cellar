@@ -1013,6 +1013,18 @@ class CoverageTests(unittest.TestCase):
                 events.append({"sequence": len(events) + 1, "kind": "successor-selected",
                                "subjects": process_ids[:3], "redeploy": successor_cut(process_ids[:3])})
                 records.append(successor_record())
+            if event_retry and entry["id"] == "outbox-inbox" and config["path"] == "sdk":
+                append = f"52434231{'d' * 24}:4"
+                ordered = observations["events"]
+                ordered.insert(0, {"kind": "stream-append-reply-lost", "subjects": [append]})
+                ordered.append({"kind": "stream-append-receipt-replayed", "subjects": [append]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                symbol = "cellar::sdk::Storage::emit"
+                recorded = {"outcome": "committed", "result_sha256": "a" * 64, "state_sha256": "a" * 64,
+                            "error_code": None}
+                records.append({"symbol": symbol, "identity": f"{append}/{symbol}", "expected": recorded,
+                                "observed": recorded, "proof": config["minimum"], "duplicate_commits": 0})
             if guest_named:
                 observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3], config)
             if guest_queue:
@@ -2066,6 +2078,34 @@ class RunCheckTests(unittest.TestCase):
             with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
                 check()
             observation, records = saved
+
+    def test_stream_append_reply_loss_replays_one_original_receipt_on_the_sdk_cell(self):
+        symbol = "cellar::sdk::Storage::emit"
+        append = f"52434231{'d' * 24}:4"
+        records = [{"symbol": symbol, "identity": f"{append}/{symbol}", "observed": {"outcome": "committed"}}]
+        observation = {"events": [{"kind": kind, "subjects": [append]}
+                                  for kind in ("stream-append-reply-lost", "stream-append-receipt-replayed")]}
+        entry, config = {"id": "outbox-inbox"}, {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check():
+            coverage.check_stream_append_reply_loss({"records": records}, observation, entry, "retry", config)
+
+        check()
+        for change, expected in (
+                (lambda: observation["events"].reverse(), "precede the replay"),
+                (lambda: observation["events"].pop(), "precede the replay"),
+                (lambda: observation["events"][1].update(subjects=[f"52434231{'e' * 24}:4"]), "precede the replay"),
+                (lambda: [event.update(subjects=["c:4"]) for event in observation["events"]], "binding command"),
+                (lambda: records[0]["observed"].update(outcome="observed"), "committed note"),
+                (lambda: config.update(path="native"), "Only the sdk outbox cell")):
+            saved = copy.deepcopy((observation, records, config))
+            change()
+            with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
+                check()
+            observation, records, config = saved
+        observation["events"].clear()
+        config["path"] = "axum"
+        check()
 
     def test_queue_owner_loss_requires_both_original_members_and_the_original_restart(self):
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (

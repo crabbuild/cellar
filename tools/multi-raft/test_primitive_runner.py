@@ -639,7 +639,8 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 1)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
-                                                  guest_storage_retry=True, sql_child_reply=False)
+                                                  guest_storage_retry=True, sql_child_reply=False,
+                                                  event_append_reply=False)
                 package.assert_called_once()
                 binaries.assert_called_once()
                 visited = plans[:1] if live else plans
@@ -733,7 +734,8 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 0)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
-                                                  guest_storage_retry=True, sql_child_reply=sql_child_reply)
+                                                  guest_storage_retry=True, sql_child_reply=sql_child_reply,
+                                                  event_append_reply=False)
                 package.assert_called_once()
                 stage.assert_called_once()
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
@@ -1578,6 +1580,44 @@ class DockerContractTests(unittest.TestCase):
     CONTAINER = "f" * 64
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
+
+    def test_outbox_cells_run_alone_on_the_reply_loss_build(self):
+        outbox, sql = {"entry": "outbox-inbox"}, {"entry": "sql-binding"}
+        self.assertTrue(runner.outbox_reply_build([outbox, outbox]))
+        self.assertFalse(runner.outbox_reply_build([sql]))
+        with self.assertRaisesRegex(lab.RunnerError, "run alone on the reply-loss build"):
+            runner.outbox_reply_build([outbox, sql])
+
+    def test_native_image_build_mode_matches_the_outbox_reply_cut(self):
+        sources = {"tools/multi-raft/primitive_runner.py": "c" * 64}
+        digests = {"voter": "a" * 64, "cli": "b" * 64, "test": "d" * 64}
+        revision, qualification = "f" * 40, "0"
+
+        def image(*args):
+            if args[0] == "info":
+                return f"linux 2 8 {16 * 1024 ** 3}"
+            if args[0] == "ps":
+                return ""
+            if args[0] == "image":
+                return qualification if docker.SQL_REPLY_LOSS_LABEL in args[-2] else revision
+            path = args[-1]
+            if path.endswith(docker.MANIFEST):
+                return "\n".join(f"{digest}  {name}" for name, digest in sources.items())
+            role = next(role for role, name in docker.BINARIES.items() if path.endswith("/" + name))
+            return f"{digests[role]}  {path}"
+
+        instance = mock.Mock()
+        instance.docker.side_effect = image
+        options = (instance, "sha256:" + "1" * 64, revision, sources)
+        self.assertEqual(docker.preflight(*options), digests)
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options, event_append_reply=True)
+        qualification = "1"
+        self.assertEqual(docker.preflight(*options, event_append_reply=True), digests)
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options)
+        with self.assertRaisesRegex(lab.RunnerError, "native voter image"):
+            docker.preflight(*options, event_append_reply=True, voter_only=True)
 
     def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
         flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",

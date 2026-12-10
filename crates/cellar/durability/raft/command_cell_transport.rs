@@ -1152,14 +1152,11 @@ impl State {
         }
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let probe = if admission == CommandAdmission::Binding {
-            crate::raft::verification::sql_reply_loss_probe::matches_command(
-                (route_identity.0, &route_identity.1, &route_identity.2),
-                &call.request,
-            )
-        } else {
-            None
-        };
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_command(
+            (route_identity.0, &route_identity.1, &route_identity.2),
+            admission,
+            &call.request,
+        );
         let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways

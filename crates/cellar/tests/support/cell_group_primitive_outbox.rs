@@ -7,10 +7,18 @@
 //! delivered record twice in one inbox transaction and prunes that receipt.
 //! It then sends one effect command: the payload marker and the lane row
 //! commit together, and the lane delivers the payload to the probe's own
-//! inbox, which commits its receipt with the business change. Once every path
-//! has emitted, each path seals the source lane with one seal operation. The
-//! retry scenario loses one committed effect reply per path and replays its
-//! original command identity through another voter.
+//! inbox, which commits its receipt with the business change. The retry
+//! scenario loses one committed effect reply per path and replays its original
+//! command identity through another voter.
+//!
+//! The sdk cell also loses the reply to one stream append. The stream leader
+//! commits a fourth note's append and drops its reply once, and the source
+//! leader, on another voter, must reconcile through the retained receipt: the
+//! stream then holds that note once, under its original identity. The append
+//! runs between the source and stream cells whichever path emitted the note,
+//! and each voter arms it once, so one cut per execution proves it; the native
+//! and Axum cells record none. Each path then seals the source lane with one
+//! seal operation.
 #![allow(clippy::disallowed_methods)] // Outer fixture deadlines run outside all voters.
 
 use super::{
@@ -18,6 +26,7 @@ use super::{
     primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record},
     primitive_events::{self as events, identity, send, Call, Records},
     primitive_relay::Relay,
+    primitive_stream_cut::Cut,
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::consensus::{ClusterId, NamespaceId, RaftEffectSigningKey};
@@ -107,8 +116,13 @@ const RECEIVER_SEED: [u8; 32] = [62; 32];
 const CLUSTER: [u8; 16] = [1; 16];
 const PROBE_NAMESPACE: [u8; 16] = [2; 16];
 const RECEIVE: &str = "effects-receive";
-/// Each path emits one note before the seal.
+/// Each path emits one note in the baseline.
 const NOTES: i64 = 3;
+/// The sdk cell's cut note. Each earlier note settled before the next was
+/// emitted, so its append is the source's next binding sequence to the stream
+/// cell on lane zero, and the seal's terminal note.
+const CUT: i64 = NOTES + 1;
+const CUT_KEY: &str = "sdk-lost-append";
 const SETTLE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -117,6 +131,7 @@ pub struct Outbox {
     pending: BTreeMap<Path, Call>,
     /// The source lane identity every path observed before the seal.
     lane: Option<Value>,
+    cut: Option<Cut>,
 }
 
 /// The source page once the stream has accepted `settled` notes and none
@@ -402,12 +417,12 @@ impl Outbox {
     async fn seal(&mut self, deployment: &Deployment) -> Result<()> {
         let operation = identity()?;
         let expected = json!({
-            "seal": {"lane": self.lane.clone().context("unobserved source lane")?, "operation": operation, "terminal": NOTES},
-            "page": lane(NOTES, "sealed", json!("accepted")),
+            "seal": {"lane": self.lane.clone().context("unobserved source lane")?, "operation": operation, "terminal": CUT},
+            "page": lane(CUT, "sealed", json!("accepted")),
         });
         for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
             let status = send(deployment, slot, path, "seal", json!({"seal": operation})).await?;
-            let page = settled_page(deployment, slot, path, NOTES, true).await?;
+            let page = settled_page(deployment, slot, path, CUT, true).await?;
             let observed = json!({"seal": status, "page": summary(&page)?});
             self.records.push(
                 path,
@@ -418,6 +433,25 @@ impl Outbox {
                 &deployment.configuration.minimum,
             )?;
         }
+        Ok(())
+    }
+
+    /// Arm the probe and stream leaders for the cut note's append, emit it
+    /// through the sdk path and wait until the stream leader committed the
+    /// append and dropped its reply.
+    async fn lose_append(&mut self, deployment: &Deployment, faults: &mut Faults) -> Result<()> {
+        let page = settled_page(deployment, 0, Path::Sdk, NOTES, false).await?;
+        ensure!(
+            page["lanes"][0]["revision"]["dispatch_generation"] == NOTES.to_string(),
+            "a baseline note was dispatched more than once, so the cut append's binding sequence is unknown: {page}"
+        );
+        let cut = Cut::arm(deployment, CUT).await?;
+        let note = json!({"key": CUT_KEY});
+        let emitted = send(deployment, 0, Path::Sdk, "emit", note.clone()).await?;
+        ensure!(emitted == note, "the cut note was not emitted: {emitted}");
+        cut.dropped(deployment).await?;
+        faults.push(Path::Sdk, "stream-append-reply-lost", &cut.subject);
+        self.cut = Some(cut);
         Ok(())
     }
 
@@ -479,6 +513,42 @@ impl Outbox {
             &deployment.configuration.minimum,
         )
     }
+
+    /// The source settles the cut note without a second append, and the
+    /// stream holds the note once under its original identity.
+    async fn reconcile_append(
+        &mut self,
+        deployment: &Deployment,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let cut = self.cut.take().context("missing lost stream append")?;
+        settled_page(deployment, 0, Path::Sdk, CUT, false).await?;
+        cut.reconciled(deployment).await?;
+        let lane = self
+            .lane
+            .as_ref()
+            .and_then(Value::as_str)
+            .context("unobserved source lane")?;
+        let accepted = send(deployment, 0, Path::Sdk, "accept", json!({"key": CUT_KEY})).await?;
+        // A stream record's identity names its source lane and sequence.
+        let expected = json!({
+            "key": CUT_KEY,
+            "id": format!("v1:{lane}:{CUT}"),
+            "copies": 1,
+            "first": true,
+            "repeat": false,
+        });
+        self.records.push(
+            Path::Sdk,
+            EMIT,
+            &cut.subject,
+            OutcomeKind::Committed,
+            (&expected, &accepted),
+            &deployment.configuration.minimum,
+        )?;
+        faults.push(Path::Sdk, "stream-append-receipt-replayed", &cut.subject);
+        Ok(())
+    }
 }
 
 impl FamilyDriver for Outbox {
@@ -513,17 +583,20 @@ impl FamilyDriver for Outbox {
                     for (slot, path) in paths {
                         self.baseline(deployment, slot, path).await?;
                     }
-                    self.seal(deployment).await?;
                 }
                 Phase::LoseReplies { leader: None } => {
+                    self.lose_append(deployment, faults).await?;
                     for (slot, path) in paths {
                         self.lose(deployment, slot, path, faults).await?;
                     }
                 }
+                // The seal closes the lane, so it follows the cut note.
                 Phase::Reconcile { joined: None } => {
                     for (slot, path) in paths {
                         self.recover(deployment, slot, path, faults).await?;
                     }
+                    self.reconcile_append(deployment, faults).await?;
+                    self.seal(deployment).await?;
                 }
                 // The runner schedules this entry's retry cells only.
                 phase => anyhow::bail!("the outbox driver has no {phase:?} step"),

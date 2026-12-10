@@ -76,6 +76,8 @@ mod primitive_replacement;
 mod primitive_sql;
 #[path = "support/cell_group_primitive_stream.rs"]
 mod primitive_stream;
+#[path = "support/cell_group_primitive_stream_cut.rs"]
+mod primitive_stream_cut;
 
 /// The validator's negative suite. Lowering it requires reviewing case 31.
 const COVERAGE_REJECTION_TESTS: usize = 15;

@@ -1636,6 +1636,30 @@ def check_stream_successor(ledger, observations, entry, scenario, config):
             "Stream recovery lacks the successor's observation")
 
 
+def check_stream_append_reply_loss(ledger, observations, entry, scenario, config):
+    """The sdk cell's stream append lost its committed reply, and the source
+    reconciled it through the original receipt instead of appending again. The
+    append is internal to the source and stream cells, so one path proves it."""
+    if (entry["id"], scenario, config["backend"]) != ("outbox-inbox", "retry", "cell-group-raft"):
+        return
+    kinds = ["stream-append-reply-lost", "stream-append-receipt-replayed"]
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    if config["path"] != "sdk":
+        require(not events, "Only the sdk outbox cell cuts a stream append reply")
+        return
+    require([event["kind"] for event in events] == kinds
+            and len(events[0]["subjects"]) == 1 and events[1]["subjects"] == events[0]["subjects"],
+            "A lost stream append reply must precede the replay of its original receipt")
+    subject = events[0]["subjects"][0]
+    # A source binding client is "RCB1" and 12 digest bytes; the sequence follows.
+    require(re.fullmatch(r"52434231[0-9a-f]{24}:[1-9][0-9]*", subject),
+            "A stream append cut must name its binding command")
+    symbol = "cellar::sdk::Storage::emit"
+    require(any(row["symbol"] == symbol and row["identity"] == f"{subject}/{symbol}"
+                and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+            "A replayed stream append lacks its committed note")
+
+
 def check_queue_clock(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
         return
@@ -1758,6 +1782,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
         check_event_retry(ledger, observations, entry, scenario, config)
+        check_stream_append_reply_loss(ledger, observations, entry, scenario, config)
         check_stream_successor(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
@@ -1980,6 +2005,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
     check_event_retry(ledger, observations, entry, scenario, config)
+    check_stream_append_reply_loss(ledger, observations, entry, scenario, config)
     check_stream_successor(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
