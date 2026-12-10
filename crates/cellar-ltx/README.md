@@ -362,7 +362,9 @@ handle, syncs the file, then syncs the directory. It does not create a staging
 file or rename over a placeholder. The in-progress entry stays busy: adoption
 cannot expose it before both barriers complete. A final filename alone grants
 no authority, including after a crash; recovery still requires an exact durable
-marker and verifies its image. Directory creation also syncs ancestor entries.
+marker and verifies its image. Directory creation also syncs ancestor entries,
+each once, up to the filesystem's durable root or `/`. A node establishes that
+root with `RootedFileSystem::acquire_root`, one full walk of its data directory.
 Unsupported operations fail. Failed creation with uncertain ownership or failed
 cleanup quarantines the store until it is closed and recovered; it does not
 refund unknown disk usage or overwrite an unexpected image.

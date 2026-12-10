@@ -320,6 +320,7 @@ class Docker:
                 clock = f"clock-{voter['slot']}"
                 voter["clock_directory"] = f"{self.root}/{clock}"
                 files[f"{clock}/offset-ms"] = (b"0\n", 0o444)
+            voter["configuration"] = config
             files[f"{prefix}/config.json"] = (json.dumps(config, indent=2).encode(), 0o600)
             files[f"{prefix}/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
             files[f"{prefix}/version-key"] = ((self.secrets["version_key"] + "\n").encode(), 0o600)
@@ -704,11 +705,14 @@ for clock do cat "$clock/offset-ms"; done
             "timeNano": confirmed,
         })
 
-    def control_voter(self, action, slot, process, offset_ms=None):
+    def control_voter(self, action, slot, process, offset_ms=None, selection=None):
         """Check container ownership before touching physical state."""
         voter = planned_voter(self.voters, slot, process)
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
                 "Invalid controlled container identity")
+        require((action == "redeploy") == (selection is not None), "Only a redeploy selects a deployment")
+        if action == "redeploy":
+            return self.redeploy(voter, selection)
         if action == "clock-offset-voters":
             return self.clock_offset_voters(process, clock_offset(offset_ms))
         container, state, raw_labels = self.lab.docker(
@@ -804,6 +808,48 @@ cat offset-ms
         code = int(self.lab.docker("wait", process, timeout=20))
         require(code == (137 if action == "kill" else 0), f"Slot {slot} exited with {code}")
         return {"process": process, "exit_code": code}
+
+    def redeploy(self, voter, selection):
+        """Stop the three original voters, select a deployment, then start them.
+
+        `docker start` keeps each container's identity, disk and limits. No
+        voter starts until all have stopped, so members never run mixed
+        deployments. An exit while the redeploy starts fails the action.
+        """
+        voters = self.voters[:INITIAL_VOTERS]
+        require(voter is voters[0] and self.deployment.get("target") == "events",
+                "A redeploy names slot 0 of an events deployment")
+        containers = [other["container"] for other in voters]
+        rows = self.lab.docker(
+            "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
+            *containers, timeout=15).splitlines()
+        require(len(rows) == len(containers), "Redeploy voter inspection is incomplete")
+        for slot, (expected, row) in enumerate(zip(containers, rows)):
+            container, state, raw_labels = row.split(" ", 2)
+            labels = json.loads(raw_labels)
+            owned = {LABEL: self.ident, ROLE: "voter", SLOT: str(slot)}
+            require(container == expected and state == "running" and isinstance(labels, dict)
+                    and all(labels.get(key) == value for key, value in owned.items()),
+                    f"Slot {slot} is not an owned running voter")
+        stopped_ns = time.time_ns()
+        for other in voters:
+            self.lab.docker("stop", "--time", "60", other["container"], timeout=75)
+            code = int(self.lab.docker("wait", other["container"], timeout=20))
+            require(code == 0, f"Slot {other['slot']} exited with {code} for a redeploy")
+        for other in voters:
+            other["configuration"] = {**other["configuration"], "selection": selection}
+        self.lab.push(self.root, {
+            f"slot-{other['slot']}/config.json": (json.dumps(other["configuration"], indent=2).encode(), 0o600)
+            for other in voters})
+        started_ns = time.time_ns()
+        for other in voters:
+            self.lab.docker("start", other["container"], timeout=60)
+        for other in voters:
+            self.wait(other, 120, ready=True, restart_exits=False)
+            record = self.identity(other, other["plan"]["voter_sha256"])
+            require(record == other["plan"], f"Slot {other['slot']} restarted with different limits or identity")
+        return {"process": voter["container"], "redeploy": {
+            "selection": selection, "stopped_ns": stopped_ns, "started_ns": started_ns, "ready_ns": time.time_ns()}}
 
     def wait_lease_expired(self, slot, process):
         started = self.lab.docker("inspect", "--format", "{{.State.StartedAt}}", process, timeout=15)

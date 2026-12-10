@@ -150,7 +150,9 @@ binding validation remain separate delivery requirements. See the
 
 `APPLICATION --data-dir /absolute/persistent/node-directory [NODE OPTIONS]`
 selects the node's working directory. Duplicate flags and relative paths are
-refused. A compiled application can register one node-owned Raft host with
+refused. Startup creates the directory and syncs its canonical path and every
+ancestor once; when the flag already names that canonical path, directories
+created below it sync only up to it. A compiled application can register one node-owned Raft host with
 `HostRaft::raft_cells`; its Rust startup adapter supplies explicit catalog,
 replication, identity, TLS, version-key and cell policies. Public ingress opens
 after the host starts and its handles bind to the active application instance.

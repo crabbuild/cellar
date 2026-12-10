@@ -95,7 +95,7 @@ PROBE_COMPLETION = {
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
 RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue",
-                 "outbox-inbox"}
+                 "outbox-inbox", "event-stream", "event-catalog"}
 MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
@@ -200,7 +200,7 @@ def voter_deployment(planned):
     deployment = {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
     if planned["entry"] == "queue":
         deployment["target"] = "queue"
-    if planned["entry"] == "outbox-inbox":
+    if planned["entry"] in {"outbox-inbox", "event-stream", "event-catalog"}:
         deployment["target"] = "events"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
@@ -220,10 +220,12 @@ def voter_deployment(planned):
         if case != BINDING_CAPACITY_PROBE:
             deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
-    if queue_retry:
+    # The EventStream driver redeploys every voter onto a declared successor.
+    if queue_retry or planned["entry"] == "event-stream":
         deployment["physical_controls"] = True
-    # The Queue drivers read leases and dead letters through the signed operator.
-    if planned["entry"] in {"kv-operator-revisions", "queue"}:
+    # The Queue drivers read leases and dead letters, and the catalog driver
+    # reads EventStream catalogs, through the signed operator.
+    if planned["entry"] in {"kv-operator-revisions", "queue", "event-catalog"}:
         deployment["operator_credentials"] = True
     return deployment
 

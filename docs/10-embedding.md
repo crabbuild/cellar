@@ -126,7 +126,9 @@ the same contract for lower-level hosts and accepts an optional wall clock.
 Providers must implement atomic exclusive creation, locking, rename and file/
 directory sync against the same host paths used by SQLite and node directory
 locks. Unsupported operations fail closed. Ordinary `Node::start` and external
-Node startup continue to use `DirectFileSystem`.
+Node startup continue to use `DirectFileSystem`. Startup syncs the canonical
+data directory and every ancestor once through the provider; directories
+created below it then sync only up to it.
 
 ## Fleet services and startup safety
 

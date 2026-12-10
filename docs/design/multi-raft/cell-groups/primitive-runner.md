@@ -24,8 +24,8 @@ cell's entry. The producer has the following components.
   and covers every cell in its plan. Those cells share the case and the
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
-  occupancy across all of that entry's public paths. The plan has 3,200
-  executions for 6,560 listed cells, including 1,184 guest executions.
+  occupancy across all of that entry's public paths. The plan has 3,276
+  executions for 6,636 listed cells, including 1,184 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -320,6 +320,14 @@ ingress. It can confirm the boot before the group has quorum. A successful
 first standby start returns the capacity attestation and operator endpoint
 for the membership step.
 
+Both platforms also handle `redeploy` on slot 0 of an `events` deployment.
+It stops the three original voters with SIGTERM and requires each to exit 0,
+selects the declared successor in each voter's deployment configuration, then
+starts all three and waits for each to serve. No voter starts until all have
+stopped, so the members never run mixed deployments. The reply carries the
+stop, start and ready times. Docker checks each container's identity and
+labels before it acts.
+
 A suspension leaves the voter container and its disk in place. Resume can
 thaw a process that then exits because its lease expired. A lost pause reply
 keeps cleanup responsible for checking the owned container and thawing it
@@ -377,6 +385,7 @@ needs to be paired with this physical run.
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
 | `voter-disk-erased` | `erase` each fenced slot's disk | Every source process ID | The runner finds each disk absent |
 | `joined-close` | `stop` with SIGTERM, then check the joined shutdown | Process IDs | `die` with exit code 0 |
+| `successor-selected` | `redeploy` the three original voters onto the declared successor. Each must bind the active successor under the class schemas it admitted before the restart. | The three process IDs | `die` with exit code 0, then `start`, of each |
 
 The remaining faults are application-level observations: movement, archive debt,
 reclamation, restoration, tokens and cancellation. Each scenario slice defines
@@ -452,7 +461,7 @@ when run; the [case driver map](#case-driver-map) lists them.
 
 This map records each formal case's entry point, planned cells, delivered
 drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver
-and case 5's outbox and inbox driver. The counts come from
+and case 5's outbox, inbox and EventStream drivers. The counts come from
 `primitive_runner.py plan` over the partial inventory. A cell is
 driver-backed when the runner can deploy a driver for its execution. It
 still needs a passing source-pinned Docker and RustFS run.
@@ -472,7 +481,7 @@ them, and refuses entries without a driver. The gaps come from the
 | 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
 | 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
 | 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry), whose 32 cells passed on Docker at `28875f213` ([evidence](progress.md#guest-queue-retry-cells-of-case-4)). | Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
-| 5 `event_stream_outbox_inbox_replay` | 96 (32) | 48 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. | EventStream driver. The inbox receipt's lost destination reply, stale subscription generations, slow consumers, retained-reader GC, checkpoint pruning, resource deletion and recreation, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
+| 5 `event_stream_outbox_inbox_replay` | 112 (48) | 112 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. Native EventStream retry: each path pages, leases, delays and acknowledges, resets past a lease so the old generation's receipt is refused, and loses and replays one acknowledgment. Recovery holds retention behind a required reader, expires and resets the slower readers once it drains, seals and retires the resource, and redeploys every voter onto its declared successor. The admin-only `event-catalog` entry sends the signed catalog list and retirement-proof requests of `FleetClient::event_resources` and `FleetClient::event_retirement_proof` to a voter's peer listener and decodes the replies into the SDK's catalog types. It pages the first resource's catalog before and after the SDK path retires it and reads the terminal proof. A namespace the SDK refuses is refused at the node too. | The inbox receipt's lost destination reply, source settlement after restart or transfer, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
 | 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
 | 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
 | 8 `blob_filesystem_recovery_closure` | 0 | 0 | None. Ignored. | No required cells. Payload closure driver. |
@@ -481,12 +490,12 @@ them, and refuses entries without a driver. The gaps come from the
 | 11 `container_restart_and_fencing` | 48 (16) | 0 | None. Ignored. | Container provider driver. Volume recovery fencing is designed but unimplemented. |
 | 12 `stateless_bindings_and_ephemeral_resources` | 64 (32) | 0 | None. Ignored. | Acceptance driver for auxiliary APIs and codecs. `primitive_case12_retry_probe` is diagnostic. |
 | 13 `public_sdk_native_axum_cli_admin` | 80 (16) | 0 | None. Ignored. | Public ingress driver across the SDK, native HTTP, Axum, CLI and admin paths. |
-| 14 `leader_loss_quorum_refusal_and_restart` | 1,184 (592) | 112 | Managed SQL, KV, KV operator, identified KV and Queue. Node, V8 and CPython managed storage. | Unmanaged replacement for every entry, and leader phases for the other 30 entries. |
-| 15 `split_merge_placement_and_wakeup` | 1,024 (432) | 0 | None. Ignored. | Movement fault driver: split, merge, placement, park, wake and controller restart. |
+| 14 `leader_loss_quorum_refusal_and_restart` | 1,200 (608) | 112 | Managed SQL, KV, KV operator, identified KV and Queue. Node, V8 and CPython managed storage. | Unmanaged replacement for every entry, and leader phases for the other 31 entries. |
+| 15 `split_merge_placement_and_wakeup` | 1,040 (448) | 0 | None. Ignored. | Movement fault driver: split, merge, placement, park, wake and controller restart. |
 | 16 `archive_outage_reclaim_and_recovery` | 768 (336) | 0 | None. Ignored. | Archive outage fault driver. |
 | 17 `zero_quorum_fresh_incarnation` | 768 (336) | 0 | None. Ignored. | Zero-quorum disaster driver. CG-13's `rustfs_disaster` profile has no run. |
-| 18 `cancellation_capacity_and_joined_shutdown` | 1,184 (592) | 0 | None. Ignored. | Shutdown fault driver. |
-| 19 `feature_modes_and_cutover` | 200 (200) | 0 | None. Ignored. | Drivers for the RF3 `native-no-default` and `mixed` cells, and slot plans for the Fleet and bucket cells, which the runner refuses today. |
+| 18 `cancellation_capacity_and_joined_shutdown` | 1,200 (608) | 0 | None. Ignored. | Shutdown fault driver. |
+| 19 `feature_modes_and_cutover` | 210 (210) | 0 | None. Ignored. | Drivers for the RF3 `native-no-default` and `mixed` cells, and slot plans for the Fleet and bucket cells, which the runner refuses today. |
 | 20 `complete_coverage_evidence` | 0 | 0 | None. Ignored. | The validator's own case. It needs every required cell to pass on one source. |
 | 21 `activation_storage_backend_bridge` | 48 (16) | 0 | None. Ignored. | `raft-sql-effects` driver. |
 | 22 `async_nested_transactions_and_output_gates` | 0 | 0 | None. Ignored. | No required cells. Nested transaction driver. |
@@ -499,10 +508,10 @@ them, and refuses entries without a driver. The gaps come from the
 | 29 `schema_definition_and_deployment_changes` | 0 | 0 | None. Ignored. | No required cells. Schema change driver. |
 | 30 `clock_discontinuities_and_timer_generations` | 192 (64) | 96 | KV and Queue clock drivers, on Docker only | Alarm, cron and Workflow clock drivers. The extent-S3 KV clock deadline stays open. |
 | 31 `coverage_manifest_and_rejection` | 0 | 0 | The catalog check, rejection suite and `plan.py` refusals | The reviewed inventory and a passing catalog and export audit. |
-| 32 `fleet_bucket_regression_and_no_fallback` | 40 (40) | 0 | None. Ignored. | Fleet and bucket slot plans. |
+| 32 `fleet_bucket_regression_and_no_fallback` | 42 (42) | 0 | None. Ignored. | Fleet and bucket slot plans. |
 
-Each case name omits its `primitives_` prefix. Of the 6,560 planned cells,
-528 are driver-backed. The next drivers reuse the delivered ones. The guest
+Each case name omits its `primitives_` prefix. Of the 6,636 planned cells,
+640 are driver-backed. The next drivers reuse the delivered ones. The guest
 KV retry driver completes case 26 once the KV receipt witness lands. The
 native storage retry driver completes case 2. Leader phases for the
 remaining stateful entries extend case 14.
