@@ -307,7 +307,7 @@ pub struct ObservedGroup {
     pub cells: u64,
     pub(super) namespace: String,
     pub(super) leader_slot: usize,
-    term: u64,
+    pub(super) term: u64,
     pub(super) membership_revision: u64,
     pub(super) members: BTreeMap<usize, u64>,
     caught_up: bool,
@@ -496,41 +496,53 @@ impl Deployment {
             let Some(group) = groups.iter().find(|group| group.leader_slot != target) else {
                 return Ok((target, groups));
             };
-            let target_member = *group
-                .members
-                .get(&target)
-                .context("target member is missing")?;
-            let base = &self.slots[group.leader_slot].command;
-            let response = self
-                .client
-                .post(format!("{base}/transfer/{}", group.namespace))
-                .bearer_auth(&self.token)
-                .timeout(remaining.min(Duration::from_secs(6)))
-                .json(&json!({
-                    "member": target_member,
-                    "term": group.term,
-                    "revision": group.membership_revision,
-                }))
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            let reply: Value = response.json().await?;
-            match status {
-                202 => ensure!(
-                    reply["member"] == target_member,
-                    "handoff accepted another voter"
-                ),
-                409 | 503 => ensure!(
-                    reply["failure"].is_string(),
-                    "unexpected handoff reply: {reply}"
-                ),
-                _ => anyhow::bail!(
-                    "leadership handoff on {} returned {status}: {reply}",
-                    group.history
-                ),
-            }
+            self.handoff(group, target, remaining).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Ask `group`'s leader to hand leadership to the voter at `target`. A
+    /// refused or accepted handoff proves no election; callers observe again.
+    pub(super) async fn handoff(
+        &self,
+        group: &ObservedGroup,
+        target: usize,
+        remaining: Duration,
+    ) -> Result<()> {
+        let target_member = *group
+            .members
+            .get(&target)
+            .context("target member is missing")?;
+        let base = &self.slots[group.leader_slot].command;
+        let response = self
+            .client
+            .post(format!("{base}/transfer/{}", group.namespace))
+            .bearer_auth(&self.token)
+            .timeout(remaining.min(Duration::from_secs(6)))
+            .json(&json!({
+                "member": target_member,
+                "term": group.term,
+                "revision": group.membership_revision,
+            }))
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await?;
+        match status {
+            202 => ensure!(
+                reply["member"] == target_member,
+                "handoff accepted another voter"
+            ),
+            409 | 503 => ensure!(
+                reply["failure"].is_string(),
+                "unexpected handoff reply: {reply}"
+            ),
+            _ => anyhow::bail!(
+                "leadership handoff on {} returned {status}: {reply}",
+                group.history
+            ),
+        }
+        Ok(())
     }
 
     /// Both survivors must agree, then catch the follower up to their leader's

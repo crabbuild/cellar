@@ -119,10 +119,10 @@ pub(super) struct Selection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SelectedOwner {
-    slot: usize,
-    member: u64,
-    term: u64,
+pub(super) struct SelectedOwner {
+    pub(super) slot: usize,
+    pub(super) member: u64,
+    pub(super) term: u64,
     process: [u8; 16],
 }
 
@@ -159,7 +159,7 @@ pub(super) fn supported(config: &Config) -> bool {
         && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0)
 }
 
-fn selected_member(mode: Mode, slot: usize, member: u64) -> Result<MemberId> {
+pub(super) fn selected_member(mode: Mode, slot: usize, member: u64) -> Result<MemberId> {
     ensure!(slot < INITIAL_VOTERS, "invalid guest probe voter slot");
     ensure!(
         mode == Mode::Managed || member == slot as u64 + 1,
@@ -230,7 +230,7 @@ async fn remote_voter(
     Ok(actual)
 }
 
-async fn selected_node(
+pub(super) async fn selected_node(
     config: &Config,
     service: &RaftCells,
     owner: &SelectedOwner,
@@ -249,7 +249,7 @@ async fn selected_node(
     Ok(node)
 }
 
-async fn observation(
+pub(super) async fn observation(
     config: &Config,
     service: &RaftCells,
     namespace: Namespace,
@@ -402,7 +402,7 @@ impl Fault {
             source: source_node,
             target: target_replica,
             history: target_history,
-            input_digest: command_request_digest(&input),
+            input_digest: Some(command_request_digest(&input)),
             durability: config.durability()?,
         };
         let armed = Armed {
