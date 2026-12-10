@@ -3398,7 +3398,10 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
             ensure!(synced.version.sequence.get() == first.sequence.get() + 1);
             let factories = calls.load(Ordering::Acquire);
             let same = recovered.command(&sync, sync_input, strong).await?;
-            ensure!(same.result == synced.result && same.version == synced.version);
+            ensure!(
+                same.result == synced.result && same.version == synced.version,
+                "same-ID S3 sync returned {same:?}; the original returned {synced:?}"
+            );
             ensure!(calls.load(Ordering::Acquire) == factories);
 
             let rejected_input = serde_json::to_vec(&json!({"delta":100,"after":1000,"reject":true}))?;

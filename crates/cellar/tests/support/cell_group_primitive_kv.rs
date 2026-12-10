@@ -36,6 +36,8 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         "put-text",
         &[
             "cellar::sdk::Context::kv",
+            // The deployment resolves the binding's Raft class by its reserved name.
+            "cellar::sdk::KV_CLASS",
             "cellar::sdk::kv",
             "cellar::sdk::kv::Namespace",
             "cellar::sdk::kv::Namespace::put_text",
@@ -45,7 +47,14 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("put-bytes", &["cellar::sdk::kv::Namespace::put_bytes"]),
-    ("put-stream", &["cellar::sdk::kv::Namespace::put_stream"]),
+    (
+        "put-stream",
+        &[
+            "cellar::sdk::kv::Namespace::put_stream",
+            // `put_stream` takes the source as an `HttpChunkStream`.
+            "cellar::sdk::HttpChunkStream",
+        ],
+    ),
     (
         "get",
         &[

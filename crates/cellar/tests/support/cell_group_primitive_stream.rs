@@ -35,6 +35,8 @@ use std::{
 const DEPLOY: &[&str] = &[
     "cellar::sdk::Registry::raft_event_stream",
     "cellar::sdk::Application::raft_event_definitions",
+    // The deployment resolves the binding's Raft class by its reserved name.
+    "cellar::sdk::EVENT_STREAM_CLASS",
 ];
 const CONTRACT: &[&str] = &[
     "cellar::sdk::event_stream",
@@ -44,6 +46,8 @@ const CONTRACT: &[&str] = &[
     "cellar::sdk::EventLimits::event_bytes",
     "cellar::sdk::EventLimits::unrestricted",
     "cellar::sdk::EventLimits::validate",
+    // `EventLimits::validate` refuses an invalid limit with it.
+    "cellar::sdk::EventFailure",
     "cellar::sdk::event_stream::Event",
     "cellar::sdk::event_stream::Event::FAMILY",
     "cellar::sdk::event_stream::Event::VERSION",

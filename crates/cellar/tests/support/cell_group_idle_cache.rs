@@ -441,9 +441,11 @@ pub(crate) async fn cleanup_failure_retains_outcome() -> Result<()> {
         dispatch_fault(error.cause.as_ref()),
         Some(DispatchFault::Execution(ExecutionError::Storage(_)))
     ));
-    assert!(error
+    // A dispatch failure's text names only its condition; the injected
+    // cleanup failure is in its source chain.
+    assert!(anyhow::Chain::new(&error).any(|cause| cause
         .to_string()
-        .contains("injected private scratch cleanup failure"));
+        .contains("injected private scratch cleanup failure")));
     controller::wait_for(async || Ok(controllers[0].usage().quarantined_groups == 1)).await?;
     assert_eq!(controllers[0].usage().groups, 0);
     assert_eq!(controllers[0].usage().retained_commands, 1);

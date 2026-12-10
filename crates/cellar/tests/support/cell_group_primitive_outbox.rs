@@ -106,6 +106,8 @@ const TARGET: &[&str] = &[
     "cellar::sdk::consensus::NamespaceId",
     "cellar::sdk::consensus::NamespaceId::bytes",
     "cellar::sdk::consensus::NamespaceId::new",
+    // Both constructors refuse a malformed id with it.
+    "cellar::sdk::consensus::Refusal",
 ];
 
 /// The fixture's development keys, receiving operation, and the cluster and
@@ -442,7 +444,10 @@ impl Outbox {
     async fn lose_append(&mut self, deployment: &Deployment, faults: &mut Faults) -> Result<()> {
         let page = settled_page(deployment, 0, Path::Sdk, NOTES, false).await?;
         ensure!(
-            page["lanes"][0]["revision"]["dispatch_generation"] == NOTES.to_string(),
+            page["lanes"][0]["revision"]["dispatch_generation"]
+                .as_str()
+                .and_then(|generation| generation.parse().ok())
+                == Some(NOTES),
             "a baseline note was dispatched more than once, so the cut append's binding sequence is unknown: {page}"
         );
         let cut = Cut::arm(deployment, CUT).await?;

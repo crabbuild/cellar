@@ -338,15 +338,18 @@ async fn public_node_shutdown_drains_alarm_background_before_the_durability_cut(
         );
         // A Preserve stop bounds the stored lease's expiry, so a host can wait
         // it out without a bucket read. A Handoff stop reports no bound.
-        let stored = cellar::ownership_store::BucketOwnership::new(
+        // The stopped node's domain is closed, so the read needs its own.
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let ownership = cellar::ownership_store::BucketOwnership::new(
             bucket.clone(),
             bucket.clone(),
             "alarm".into(),
             String::new(),
-        )
-        .read_node_lease("alarm")
-        .await?
-        .map(|lease| lease.expires_ms);
+        );
+        let stored = reader
+            .run(async { ownership.read_node_lease("alarm").await })
+            .await??
+            .map(|lease| lease.expires_ms);
         let bound = report.node_lease_expires_ms;
         ensure!(
             if mode == ShutdownMode::Preserve {

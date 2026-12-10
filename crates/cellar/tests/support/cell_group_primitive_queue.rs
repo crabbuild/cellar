@@ -26,6 +26,8 @@ mod crash;
 
 const SEND: &[&str] = &[
     "cellar::sdk::Context::queue",
+    // The deployment resolves the binding's Raft class by its reserved name.
+    "cellar::sdk::QUEUE_CLASS",
     "cellar::sdk::queue",
     "cellar::sdk::queue::Producer",
     "cellar::sdk::queue::Producer::name",
@@ -44,11 +46,16 @@ const METRICS: &[&str] = &[
     "cellar::sdk::QueueLimits",
     "cellar::sdk::QueueLimits::unrestricted",
     "cellar::sdk::QueueLimits::validate",
+    // `QueueLimits::validate` refuses an invalid limit with it.
+    "cellar::sdk::QueueConfigError",
 ];
 const DELIVERY: &[&str] = &[
     "cellar::sdk::Invocation::Queue",
     "cellar::sdk::queue::Body",
     "cellar::sdk::queue::dispatch",
+    // `dispatch` takes the delivered batch and its messages.
+    "cellar::sdk::queue::QueueBatch",
+    "cellar::sdk::queue::QueueMessage",
     "cellar::sdk::queue::Event",
     "cellar::sdk::queue::Event::ack_all",
     "cellar::sdk::queue::Event::messages",
