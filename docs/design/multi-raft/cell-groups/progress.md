@@ -28229,3 +28229,86 @@ These failures are unrelated to the clock drill.
 - Workspace Clippy at `dfd5f1528`.
 - CI at `dfd5f1528`: Cellar SDK run 48234575516 has been pending since 05:15Z.
 - Case 30 at `dfd5f1528`.
+
+## CG-17 durable directory walks, counted — 2026-12-10
+
+This is development evidence, not acceptance. #365 merged as `008de768f`
+without its Level 3 count, and this record supplies that count. It traced three
+binaries:
+- main `e0bb63588`, before #365;
+- #365's head, `92e70fbcc`;
+- run 092431's own binary, built from main `dfd5f1528`.
+
+### Method
+
+`trace_cold_event_stream_quorum_activation` ran directly from its test
+binary, with an interposer loaded through `DYLD_INSERT_LIBRARIES`. The
+interposer logged:
+- every `F_FULLFSYNC`, with the synced path read back through `F_GETPATH`;
+- every `mkdir`.
+
+On macOS, Rust's `sync_all` issues `F_FULLFSYNC`.
+
+Test data used a RAM-disk TMPDIR, `/Volumes/CellarRAM-agent3/tmp/a/b/c/d`. It
+has seven components, like run 092431's TMPDIR on the volume, so a walk from
+a node root to `/` covers 9 directories. Every figure below depends on that
+depth. No synthetic load ran.
+
+HOST_PLACEHOLDER
+
+Main's and the head's test binaries were built with `--all-features
+--locked` on the same toolchain. The `dfd5f1528` binary is the one run
+092431 used.
+
+### Counts
+
+`create_dir_all_durable` calls on node 1 for its two new page stores. Both
+stores are six levels deep below `raft-cells`:
+
+| Run | Start (UTC) | Binary | Result | Group store | Verifier store | Both |
+| --- | --- | --- | --- | --- | --- | --- |
+COUNT_ROWS_PLACEHOLDER
+
+MEASURED_57_PLACEHOLDER
+
+### Checks at `92e70fbcc`
+
+CHECKS_PLACEHOLDER
+
+### Not counted
+
+- The first slot's `dfd5f1528` run started at 06:23:38Z. After 32.7 s it
+  failed node 0's first group activation with `Transport(Timeout)`.
+  - Swap was at 20.5 of 21.5 GB and load at 21.7, from processes outside the lab.
+  - Node 1 never began its activation, and the slot stopped there.
+  - The run is not counted.
+NOT_COUNTED_MORE_PLACEHOLDER
+
+Fsync logs, test logs, the slot log, the retained disks, the interposer source
+and the analyzer are under
+`/Volumes/Workspace/crabbuild-target/scratch/agent3/fsync-paths`.
+
+## CG-17 case 30 at main `e0bb63588` — 2026-12-10
+
+This is development evidence, not acceptance. Case 30 is
+`kv-binding-clock-mes1`: managed extent-S3, on the Docker platform.
+
+### Lab evidence at `e0bb63588`
+
+- **Lab:** the runner used the same Docker lab, Colima profile and RustFS
+  voters as the [`582e0fe8c` attempt](#lab-evidence-at-582e0fe8c).
+- **Image:** `cellar-primitive-coverage:p0-e0bb63588`, built from `git archive` of
+  `e0bb63588` (`sha256:c18836748c00…`, labelled with that revision). Main has
+  moved since, but the image was not rebuilt, so this result belongs to
+  `e0bb63588`.
+- **Budgets:** the deadlines, the rewind window and the 5,500 ms rewind
+  budget are unchanged.
+
+| Attempt | Host | Result |
+| --- | --- | --- |
+| `kv-binding-clock-mes1-1` on `e0bb63588` | HOST_PLACEHOLDER | RESULT_PLACEHOLDER |
+
+ANALYSIS_PLACEHOLDER
+
+The report, the run and voter logs, the host samples and the slot driver are
+under `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/case30-e0bb63588-1`.
