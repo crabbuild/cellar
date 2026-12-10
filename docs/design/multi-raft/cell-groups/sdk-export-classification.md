@@ -297,6 +297,57 @@ them: `DispatchFailure` and the methods join `raft-sql-effects`,
 3,632 fewer rows: 3,600 fewer in `raft-sql-effects` and 332 fewer in
 `public-ingress`, against 300 more in `named-cell-bindings`.
 
+### Host items that SDK signatures name
+
+The second crate-root step exports from `cellar::sdk` the host types that its
+own signatures already named, the types their public fields, variant payloads
+and inherent methods name in turn, and the configuration items embedders use.
+Methods that named internal storage left the SDK instead: `Bucket` no longer
+names a multipart store, and the range-reader hook moved to
+`cellar::replica_storage`. `ReplicaRangeReaderFactory`, its `create` and
+`ReplicaStorage::with_range_readers` leave `public-ingress`.
+
+The audit at main `7619016ba` compiles 5,018 symbols in each feature mode,
+2,822 of them required. 142 of the 154 new required exports follow the
+[staying-export rule](#exports-that-stay): each joins the first entry, in
+inventory order, whose classified symbols name it. A type that only a new
+type names joins that type's entry, and members join their type's entry. For
+example, `HttpResponse` joins `blob` because `blob::ObjectBody::into_response`
+returns it, and its WebSocket types follow it. `Refusal` joins `outbox-inbox`
+through `ClusterId::new`, ahead of the `raft-sql-effects` symbols that also
+name it.
+
+| Entry | Exports | Types and items |
+| --- | ---: | --- |
+| `auxiliary` | 62 | The `bucket` module with `Bucket` and its 13 blob, listing and credential types; `AssetManifestRef`, `FallbackSource`, `RunWorkerFirst`, `Compat`, `WorkerInvocationLimits`, `HostFileLock`, `IoActivity` and `FileSystem::durable_root` |
+| `public-ingress` | 60 | Deployment and project configuration: `LoadedDeployment`, `Manifest`, `ModuleRef`, `ModuleKind`, `ModuleSource`, `NativeArtifact`, `NativeDeployment`, `NodeEnvironmentRef`, `PythonEnvironmentRef`, `NodeProject`, `PythonProject`, `QueueConsumerConfig`, `QueueBinding`, `WorkflowBinding`, `WorkerConfigOptions`, `ContainerSpec` and `ContainerImageArchive`. Host metrics: the four RPC usage types, `LiveLoad`, `PressureLatches`, `PressureLoad`, `PressureMetric` and the `memory` module. Peer and storage configuration: `PeerVerifyError`, `PeerProbeResponse`, `PeerAuth::load_or_create`, `PEER_PROTOCOL_VERSION`, `LogStreamDuplex` and `ObjectStoreConfig`. Outputs: `WsBatch`, `queue::QueueDispatchResult`, `QueueOutcome`, `QueueRetryBatch` and `QueueRetryMessage` |
+| `blob` | 11 | `HttpResponse` and its WebSocket types `HttpResponseWebSocket`, `SharedWebSocket`, `WorkerWebSocket`, `WsPullSender` and `WsTarget` |
+| `http-rpc` | 8 | `RequestBody`, `RpcData`, `WorkerFetchEntrypoint` and `WorkerRpcOperation` |
+| `queue` | 4 | `queue::QueueBatch`, `queue::QueueMessage`, `QueueConfigError` and `QUEUE_CLASS` |
+| `kv-binding` | 2 | `HttpChunkStream` and `KV_CLASS` |
+| `event-stream` | 2 | `EventFailure` and `EVENT_STREAM_CLASS` |
+| `cell-storage`, `sql-binding`, `event-catalog`, `outbox-inbox`, `workflow` | 1 each | `storage::StoredValue`, `SQL_CLASS`, `EVENT_CATALOG_CLASS`, `consensus::Refusal` and `workflow_class` |
+
+No signature names the other 12, so they follow the [rules](#rules). The
+reserved class names are per-family configuration, so `KV_CLASS`, `SQL_CLASS`,
+`QUEUE_CLASS`, `EVENT_STREAM_CLASS`, `EVENT_CATALOG_CLASS` and `workflow_class`
+join their families' entries, as `HttpPolicy` joins `http-rpc`.
+`PEER_PROTOCOL_VERSION` joins `public-ingress` with `PeerAuth`, and the
+`memory` module, `AllocatorStats`, `allocator_stats` and `resident_bytes` join
+it as host metrics. The `bucket` module joins `auxiliary` with `Bucket`.
+`FileSystem::durable_root`, which #365 added to the trait without listing it,
+joins `auxiliary` with its trait.
+
+Each entry gained the defining files of its new symbols as owners;
+`public-ingress` now names 42. No contract text, entry, path or cell changed.
+The ledger obligations grow by 40,516 rows: 18,924 in the 332 `public-ingress`
+cells (60 symbols join it and 3 leave), 12,648 in the 204 `auxiliary` cells,
+3,300 in the 300 `blob` cells, 1,632 in the 204 `http-rpc` cells, 1,392 in the
+348 `queue` cells, 696 in the 348 `kv-binding` cells, 600 in the 300
+`event-stream` cells, 348 in the 348 `workflow` cells, 300 each in the
+`cell-storage`, `sql-binding` and `outbox-inbox` cells, and 76 in the 76
+`event-catalog` cells.
+
 ## Continuing
 
 New exports go into an entry, and the `unclassified` list stays empty. An

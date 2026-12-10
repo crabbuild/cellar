@@ -174,9 +174,13 @@ name stay and join the entries that name them, and `SignedPeerTransport` stays
 as node configuration in `public-ingress`. The dispatch, shutdown and
 enrollment errors are [opaque](sdk-export-classification.md#opaque-dispatch-and-shutdown-errors),
 so the 21 internal error types they carried stay out of `cellar::sdk`. The
-audit then compiles 4,571 symbols, 2,671 of them required, and
-the catalog lists 2,869 classified symbols and no unclassified
-exports, with 6,560 required cells unchanged.
+audit then compiled 4,571 symbols, 2,671 of them required, and the catalog
+listed 2,869 classified symbols. The SDK then exported the
+[host items its signatures name](sdk-export-classification.md#host-items-that-sdk-signatures-name).
+At main `7619016ba` the audit compiles 5,018 symbols, 2,822 of them required,
+and the catalog lists 3,020 classified symbols across 39 entries, no
+unclassified exports and 6,636 required cells. #364's `event-catalog` entry
+added the last 76 cells; neither SDK step changed any.
 
 The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
 supported. Their container cells need real provider accounts and stay open,
