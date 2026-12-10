@@ -451,6 +451,10 @@ async fn run(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<
             command(&fixture, class.clone(), cell, ordinal, sequence).await?;
         }
         if sequence == 1 {
+            // Ordinary commands leave the durable root behind the applied one,
+            // and recovery refuses a selection that a lazy root write moves
+            // under it. Settle the root before pinning the old reader.
+            fixture.persist_roots(route.history).await?;
             reader = Some(fixture.appliers[&(0, route.history)].1.recover_selected()?);
         }
     }
