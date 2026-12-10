@@ -5,8 +5,8 @@ Usage: python3 tools/perf/flush_probe.py DIRECTORY...
 
 Every 200 ms each directory gets a 4 KiB overwrite followed by fdatasync, so a
 sample measures the disk's flush and not metadata journaling. CI runs it beside
-live lease qualification to compare the runner's root disk with its local /mnt
-disk. Linux only: it reads /proc/self/mountinfo and needs os.fdatasync.
+live lease qualification to record the runner's root-disk flush latency. Linux
+only: it reads /proc/self/mountinfo and needs os.fdatasync.
 """
 
 import os
