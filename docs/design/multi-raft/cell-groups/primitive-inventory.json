@@ -2,9 +2,9 @@
   "format": 1,
   "status": "partial",
   "sdk_roots": {
-    "crates/cellar/sdk.rs": "042c1bdec1013a8ea57efd2ed90295667f37183c616fa510356f11f72eb710fc",
+    "crates/cellar/sdk.rs": "cf188afa3073af1176694bc06a6ba0ecc7829d9427aabc6816bdcadaa550acf4",
     "crates/cellar/application/mod.rs": "f15540a70dac6f074b54825d41d6e1d4db8b16ecc094f1d0a367a68bb28d0731",
-    "crates/cellar/application/consensus/mod.rs": "15fa917837ffa05e2b8afc0f955307bf67258875da2524e5572c4109f9ec9261",
+    "crates/cellar/application/consensus/mod.rs": "b5c7a00f0463d2ee0e8986c706026673ef1ce7719c983a3b1305714b625648f5",
     "packages/cellar-sdk/index.d.ts": "94bf1b3a75d7847089f21c6686f5a991ca7604c1b4ff0fa588d2ca4377227219",
     "packages/cellar-sdk/rpc/client.d.ts": "ee387d1f0d223cb3016eca8be5122a7b55086441f5d820f85398acb860bb28fe",
     "packages/cellar-sdk/rpc/index.d.ts": "b6d65c410386d6e94207b9da3b9ede7e23ad03c788a26c54e88ae276459da1bc",
@@ -62,7 +62,8 @@
         "cellar::sdk::storage::SqlCursorRefusal",
         "cellar::sdk::storage::SqlRow",
         "cellar::sdk::storage::SqlValue",
-        "cellar::sdk::storage::Storage"
+        "cellar::sdk::storage::Storage",
+        "cellar::sdk::storage::StoredValue"
       ],
       "owners": [
         "crates/cellar/application/storage/mod.rs",
@@ -142,7 +143,8 @@
         "cellar::sdk::sql::SQL_MAX_ROWS",
         "cellar::sdk::sql::Session",
         "cellar::sdk::sql::Session::batch",
-        "cellar::sdk::sql::Session::prepare"
+        "cellar::sdk::sql::Session::prepare",
+        "cellar::sdk::SQL_CLASS"
       ],
       "owners": [
         "crates/cellar/application/sql/mod.rs",
@@ -157,7 +159,8 @@
         "crates/cellar-native/sql/binding.rs",
         "crates/cellar/application/limits.rs",
         "crates/cellar/application/mod.rs",
-        "crates/cellar/application/sql/read_only.rs"
+        "crates/cellar/application/sql/read_only.rs",
+        "crates/cellar/cli/deploy/mod.rs"
       ],
       "schemas": [
         "Target SQLite and migration history",
@@ -207,7 +210,9 @@
         "cellar::sdk::kv::ReadType",
         "cellar::sdk::kv::ReadValue",
         "cellar::sdk::kv::WithMetadata",
-        "cellar::sdk::limits::KvLimits"
+        "cellar::sdk::limits::KvLimits",
+        "cellar::sdk::HttpChunkStream",
+        "cellar::sdk::KV_CLASS"
       ],
       "owners": [
         "crates/cellar/application/kv/mod.rs",
@@ -222,7 +227,9 @@
         "crates/cellar/node/kv_operator.rs",
         "crates/cellar/cli/kv_cli.rs",
         "crates/cellar/application/kv/raft_value.rs",
-        "crates/cellar/application/limits.rs"
+        "crates/cellar/application/limits.rs",
+        "crates/cellar/cli/deploy/mod.rs",
+        "crates/cellar/runtime/contracts.rs"
       ],
       "schemas": [
         "KV revisions, expiries and external value references"
@@ -331,7 +338,11 @@
         "cellar::sdk::queue::QueueContentType::as_str",
         "cellar::sdk::queue::QueueMetrics",
         "cellar::sdk::queue::SendOptions",
-        "cellar::sdk::queue::SendResult"
+        "cellar::sdk::queue::SendResult",
+        "cellar::sdk::QUEUE_CLASS",
+        "cellar::sdk::QueueConfigError",
+        "cellar::sdk::queue::QueueBatch",
+        "cellar::sdk::queue::QueueMessage"
       ],
       "owners": [
         "crates/cellar/application/queue/mod.rs",
@@ -343,7 +354,8 @@
         "crates/cellar/node/queue_operator.rs",
         "crates/cellar/cli/queue_cli.rs",
         "crates/cellar-logic/queue.rs",
-        "crates/cellar/application/queue/message.rs"
+        "crates/cellar/application/queue/message.rs",
+        "crates/cellar/cli/deploy/mod.rs"
       ],
       "schemas": [
         "Messages, due times, lease generations and dead-letter state",
@@ -470,7 +482,9 @@
         "cellar::sdk::event_stream::SubscriptionListOptions",
         "cellar::sdk::event_stream::SubscriptionObservation",
         "cellar::sdk::event_stream::SubscriptionPage",
-        "cellar::sdk::event_stream::SubscriptionStatus"
+        "cellar::sdk::event_stream::SubscriptionStatus",
+        "cellar::sdk::EVENT_STREAM_CLASS",
+        "cellar::sdk::EventFailure"
       ],
       "owners": [
         "crates/cellar/application/event_stream/mod.rs",
@@ -498,7 +512,8 @@
         "crates/cellar/application/event_stream/retirement.rs",
         "crates/cellar/application/event_stream/retirement_proof.rs",
         "crates/cellar/application/event_stream/source_inventory.rs",
-        "crates/cellar/application/event_stream/statistics.rs"
+        "crates/cellar/application/event_stream/statistics.rs",
+        "crates/cellar/cli/deploy/mod.rs"
       ],
       "schemas": [
         "Records, lanes and consumer checkpoints"
@@ -530,14 +545,16 @@
         "cellar::sdk::event_stream::CatalogNamespace::validate",
         "cellar::sdk::event_stream::CatalogPage",
         "cellar::sdk::event_stream::CatalogState",
-        "cellar::sdk::event_stream::RetirementProof"
+        "cellar::sdk::event_stream::RetirementProof",
+        "cellar::sdk::EVENT_CATALOG_CLASS"
       ],
       "owners": [
         "crates/cellar/application/event_stream/catalog_inventory.rs",
         "crates/cellar/application/event_stream/retirement_proof.rs",
         "crates/cellar/runtime/catalog_control.rs",
         "crates/cellar/node/catalog_operator.rs",
-        "crates/cellar/fleet/management/events.rs"
+        "crates/cellar/fleet/management/events.rs",
+        "crates/cellar/cli/deploy/mod.rs"
       ],
       "schemas": [
         "Catalog pages and terminal retirement proofs"
@@ -620,7 +637,8 @@
         "cellar::sdk::consensus::ClusterId::new",
         "cellar::sdk::consensus::NamespaceId",
         "cellar::sdk::consensus::NamespaceId::bytes",
-        "cellar::sdk::consensus::NamespaceId::new"
+        "cellar::sdk::consensus::NamespaceId::new",
+        "cellar::sdk::consensus::Refusal"
       ],
       "owners": [
         "crates/cellar/application/storage/outbox.rs",
@@ -631,7 +649,8 @@
         "crates/cellar/application/storage/outbox_inspection.rs",
         "crates/cellar/durability/raft/effect_delivery.rs",
         "crates/cellar/durability/raft/effect_inbox.rs",
-        "crates/cellar/durability/raft/effect_outbox.rs"
+        "crates/cellar/durability/raft/effect_outbox.rs",
+        "crates/cellar-logic/consensus.rs"
       ],
       "schemas": [
         "Outbox lanes and inbox identities",
@@ -773,7 +792,8 @@
         "cellar::sdk::workflow::Workflow::create_batch_with",
         "cellar::sdk::workflow::Workflow::delete_batch",
         "cellar::sdk::workflow::Workflow::get",
-        "cellar::sdk::workflow::Workflow::name"
+        "cellar::sdk::workflow::Workflow::name",
+        "cellar::sdk::workflow_class"
       ],
       "owners": [
         "crates/cellar/application/workflow/mod.rs",
@@ -791,7 +811,8 @@
         "crates/cellar/application/workflow/history.rs",
         "crates/cellar/application/workflow/operator.rs",
         "crates/cellar/application/workflow/steps.rs",
-        "crates/cellar/application/workflow/types.rs"
+        "crates/cellar/application/workflow/types.rs",
+        "crates/cellar/cli/deploy/mod.rs"
       ],
       "schemas": [
         "Definitions, journals, outputs and compensation"
@@ -1078,7 +1099,18 @@
         "cellar::sdk::consensus::RaftBlobReference::digest",
         "cellar::sdk::consensus::RaftBlobReference::encode",
         "cellar::sdk::consensus::RaftBlobReference::length",
-        "cellar::sdk::limits::BlobLimits"
+        "cellar::sdk::limits::BlobLimits",
+        "cellar::sdk::HttpResponse",
+        "cellar::sdk::HttpResponseWebSocket",
+        "cellar::sdk::SharedWebSocket",
+        "cellar::sdk::WorkerWebSocket",
+        "cellar::sdk::WorkerWebSocket::id",
+        "cellar::sdk::WorkerWebSocket::inbound",
+        "cellar::sdk::WsPullSender",
+        "cellar::sdk::WsPullSender::is_closed",
+        "cellar::sdk::WsPullSender::send",
+        "cellar::sdk::WsPullSender::send_close",
+        "cellar::sdk::WsTarget"
       ],
       "owners": [
         "crates/cellar/application/blob/mod.rs",
@@ -1087,7 +1119,9 @@
         "crates/cellar/application/blob/types.rs",
         "crates/cellar/application/consensus/class.rs",
         "crates/cellar/application/limits.rs",
-        "crates/cellar/durability/raft/effect_blob.rs"
+        "crates/cellar/durability/raft/effect_blob.rs",
+        "crates/cellar/runtime/contracts.rs",
+        "crates/cellar/transport/websocket/registry.rs"
       ],
       "schemas": [
         "Provider objects, multipart state and cell reference metadata",
@@ -1492,7 +1526,15 @@
         "cellar::sdk::service::Fetcher",
         "cellar::sdk::service::Fetcher::fetch_with_signal",
         "cellar::sdk::service::Fetcher::rpc_with_signal",
-        "cellar::sdk::service::Fetcher::with_props"
+        "cellar::sdk::service::Fetcher::with_props",
+        "cellar::sdk::RequestBody",
+        "cellar::sdk::RequestBody::bytes",
+        "cellar::sdk::RequestBody::stream_id",
+        "cellar::sdk::RpcData",
+        "cellar::sdk::RpcData::payload_bytes",
+        "cellar::sdk::RpcData::with_lease",
+        "cellar::sdk::WorkerFetchEntrypoint",
+        "cellar::sdk::WorkerRpcOperation"
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
@@ -1526,7 +1568,9 @@
         "crates/cellar/application/rpc/lease.rs",
         "crates/cellar/application/rpc/native_decode.rs",
         "crates/cellar/application/streams.rs",
-        "crates/cellar/transport/http/policy.rs"
+        "crates/cellar/transport/http/policy.rs",
+        "crates/cellar/lib.rs",
+        "crates/cellar/runtime/contracts.rs"
       ],
       "schemas": [
         "Immutable service destinations, generated provider exposure, descriptor digests and effective codec policy"
@@ -2688,7 +2732,69 @@
         "cellar::sdk::HostFileIo::write_all_at",
         "cellar::sdk::HostFileIo::write_all_at_window",
         "cellar::sdk::HostFileIo::write_all_window",
-        "cellar::sdk::HostMetadata"
+        "cellar::sdk::HostMetadata",
+        "cellar::sdk::AssetManifestRef",
+        "cellar::sdk::Compat",
+        "cellar::sdk::FallbackSource",
+        "cellar::sdk::FileSystem::durable_root",
+        "cellar::sdk::HostFileLock",
+        "cellar::sdk::IoActivity",
+        "cellar::sdk::IoActivity::record",
+        "cellar::sdk::IoActivity::sequence",
+        "cellar::sdk::RunWorkerFirst",
+        "cellar::sdk::WorkerInvocationLimits",
+        "cellar::sdk::bucket",
+        "cellar::sdk::bucket::AzureEnv",
+        "cellar::sdk::bucket::AzureEnv::from_pairs",
+        "cellar::sdk::bucket::Blob",
+        "cellar::sdk::bucket::BlobAttributes",
+        "cellar::sdk::bucket::BlobAttributes::metadata_value",
+        "cellar::sdk::bucket::BlobConditions",
+        "cellar::sdk::bucket::BlobEntry",
+        "cellar::sdk::bucket::BlobMeta",
+        "cellar::sdk::bucket::BlobPage",
+        "cellar::sdk::bucket::BlobRange",
+        "cellar::sdk::bucket::BlobRead",
+        "cellar::sdk::bucket::Bucket",
+        "cellar::sdk::bucket::Bucket::abort_resumable_multipart",
+        "cellar::sdk::bucket::Bucket::backend",
+        "cellar::sdk::bucket::Bucket::begin_multipart",
+        "cellar::sdk::bucket::Bucket::common_prefixes",
+        "cellar::sdk::bucket::Bucket::common_prefixes_page",
+        "cellar::sdk::bucket::Bucket::complete_resumable_multipart",
+        "cellar::sdk::bucket::Bucket::create_resumable_multipart",
+        "cellar::sdk::bucket::Bucket::delete",
+        "cellar::sdk::bucket::Bucket::delete_blobs",
+        "cellar::sdk::bucket::Bucket::delete_many",
+        "cellar::sdk::bucket::Bucket::from_clients",
+        "cellar::sdk::bucket::Bucket::get",
+        "cellar::sdk::bucket::Bucket::get_blob",
+        "cellar::sdk::bucket::Bucket::head",
+        "cellar::sdk::bucket::Bucket::head_blob",
+        "cellar::sdk::bucket::Bucket::head_with_meta",
+        "cellar::sdk::bucket::Bucket::list",
+        "cellar::sdk::bucket::Bucket::list_any",
+        "cellar::sdk::bucket::Bucket::list_page",
+        "cellar::sdk::bucket::Bucket::open",
+        "cellar::sdk::bucket::Bucket::open_dev",
+        "cellar::sdk::bucket::Bucket::open_with_sources",
+        "cellar::sdk::bucket::Bucket::probe_cas",
+        "cellar::sdk::bucket::Bucket::put",
+        "cellar::sdk::bucket::Bucket::put_blob",
+        "cellar::sdk::bucket::Bucket::put_cas",
+        "cellar::sdk::bucket::Bucket::put_with_meta",
+        "cellar::sdk::bucket::Bucket::raft_store",
+        "cellar::sdk::bucket::Bucket::scheme",
+        "cellar::sdk::bucket::Bucket::supports_resumable_multipart",
+        "cellar::sdk::bucket::Bucket::supports_streamed_resumable_parts",
+        "cellar::sdk::bucket::Bucket::upload_resumable_part",
+        "cellar::sdk::bucket::Bucket::validate",
+        "cellar::sdk::bucket::CloudSources",
+        "cellar::sdk::bucket::CommonPrefixPage",
+        "cellar::sdk::bucket::StaticCredentials",
+        "cellar::sdk::bucket::StorageBackend",
+        "cellar::sdk::bucket::StorageBackend::token",
+        "cellar::sdk::bucket::StorageBackend::update"
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
@@ -2712,7 +2818,14 @@
         "crates/cellar/runtime/assets/cache.rs",
         "crates/cellar/runtime/assets/mod.rs",
         "crates/cellar/runtime/workers/loader_policy.rs",
-        "crates/cellar/application/consensus/class.rs"
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar-ltx/src/host.rs",
+        "crates/cellar-ltx/src/host_activity.rs",
+        "crates/cellar/deployment/protocol.rs",
+        "crates/cellar/lib.rs",
+        "crates/cellar/runtime/contracts.rs",
+        "crates/cellar/sdk.rs",
+        "crates/cellar/storage/object/bucket.rs"
       ],
       "schemas": [],
       "bindings": [
@@ -2895,14 +3008,11 @@
         "cellar::sdk::PressureConfig::release_target",
         "cellar::sdk::PressureConfig::resume_line",
         "cellar::sdk::PressureConfig::walk_metric",
-        "cellar::sdk::ReplicaRangeReaderFactory",
-        "cellar::sdk::ReplicaRangeReaderFactory::create",
         "cellar::sdk::ReplicaStorage",
         "cellar::sdk::ReplicaStorage::new",
         "cellar::sdk::ReplicaStorage::object_store",
         "cellar::sdk::ReplicaStorage::prefix",
         "cellar::sdk::ReplicaStorage::s3",
-        "cellar::sdk::ReplicaStorage::with_range_readers",
         "cellar::sdk::ReplicaStorageOptions",
         "cellar::sdk::ReplicaTimestampMetadataKey",
         "cellar::sdk::ReplicaTimestampMetadataKey::as_str",
@@ -2928,7 +3038,67 @@
         "cellar::sdk::SignedPeerTransport::from_clients",
         "cellar::sdk::consensus::RaftCells::activate_event_generation",
         "cellar::sdk::Node::activate_event_resources",
-        "cellar::sdk::consensus::RaftCloseFailure"
+        "cellar::sdk::consensus::RaftCloseFailure",
+        "cellar::sdk::ContainerImageArchive",
+        "cellar::sdk::ContainerImageArchive::key",
+        "cellar::sdk::ContainerImageArchive::validate",
+        "cellar::sdk::ContainerImageArchive::verify",
+        "cellar::sdk::ContainerSpec",
+        "cellar::sdk::InboundRpcUsage",
+        "cellar::sdk::LiveLoad",
+        "cellar::sdk::LiveLoad::store_sample",
+        "cellar::sdk::LoadedDeployment",
+        "cellar::sdk::LogStreamDuplex",
+        "cellar::sdk::Manifest",
+        "cellar::sdk::ModuleKind",
+        "cellar::sdk::ModuleRef",
+        "cellar::sdk::ModuleSource",
+        "cellar::sdk::NativeArtifact",
+        "cellar::sdk::NativeArtifact::key",
+        "cellar::sdk::NativeArtifact::verify",
+        "cellar::sdk::NativeDeployment",
+        "cellar::sdk::NativeDeployment::validate",
+        "cellar::sdk::NativeRpcDecodeUsage",
+        "cellar::sdk::NodeEnvironmentRef",
+        "cellar::sdk::NodeEnvironmentRef::key",
+        "cellar::sdk::NodeEnvironmentRef::validate",
+        "cellar::sdk::NodeEnvironmentRef::verify_archive",
+        "cellar::sdk::NodeProject",
+        "cellar::sdk::ObjectStoreConfig",
+        "cellar::sdk::OutboundRpcUsage",
+        "cellar::sdk::PEER_PROTOCOL_VERSION",
+        "cellar::sdk::PeerAuth::load_or_create",
+        "cellar::sdk::PeerProbeResponse",
+        "cellar::sdk::PeerVerifyError",
+        "cellar::sdk::PeerVerifyError::message",
+        "cellar::sdk::PeerVerifyError::status",
+        "cellar::sdk::PressureLatches",
+        "cellar::sdk::PressureLoad",
+        "cellar::sdk::PressureLoad::hard_bytes",
+        "cellar::sdk::PressureLoad::memory_bytes",
+        "cellar::sdk::PressureLoad::metric_bytes",
+        "cellar::sdk::PressureMetric",
+        "cellar::sdk::PythonEnvironmentRef",
+        "cellar::sdk::PythonEnvironmentRef::key",
+        "cellar::sdk::PythonEnvironmentRef::validate",
+        "cellar::sdk::PythonEnvironmentRef::verify_archive",
+        "cellar::sdk::PythonProject",
+        "cellar::sdk::QueueBinding",
+        "cellar::sdk::QueueConsumerConfig",
+        "cellar::sdk::RpcResponseUsage",
+        "cellar::sdk::WorkerConfigOptions",
+        "cellar::sdk::WorkflowBinding",
+        "cellar::sdk::WsBatch",
+        "cellar::sdk::WsBatch::is_empty",
+        "cellar::sdk::WsBatch::len",
+        "cellar::sdk::memory",
+        "cellar::sdk::memory::AllocatorStats",
+        "cellar::sdk::memory::allocator_stats",
+        "cellar::sdk::memory::resident_bytes",
+        "cellar::sdk::queue::QueueDispatchResult",
+        "cellar::sdk::queue::QueueOutcome",
+        "cellar::sdk::queue::QueueRetryBatch",
+        "cellar::sdk::queue::QueueRetryMessage"
       ],
       "owners": [
         "crates/cellar/sdk.rs",
@@ -2951,7 +3121,28 @@
         "crates/cellar/runtime/generation.rs",
         "crates/cellar/runtime/policy.rs",
         "crates/cellar/node/event_resources.rs",
-        "crates/cellar/application/consensus/group_client/event_activation.rs"
+        "crates/cellar/application/consensus/group_client/event_activation.rs",
+        "crates/cellar-logic/pressure.rs",
+        "crates/cellar-ltx/src/client/object_store.rs",
+        "crates/cellar/application/queue/message.rs",
+        "crates/cellar/cli/native_deploy/node_environment/mod.rs",
+        "crates/cellar/cli/native_deploy/python_environment/mod.rs",
+        "crates/cellar/containers/mod.rs",
+        "crates/cellar/deployment/fleet.rs",
+        "crates/cellar/deployment/node_environment.rs",
+        "crates/cellar/deployment/protocol.rs",
+        "crates/cellar/deployment/python_environment.rs",
+        "crates/cellar/durability/log/mod.rs",
+        "crates/cellar/execution/inbound_rpc.rs",
+        "crates/cellar/execution/native_rpc_decode.rs",
+        "crates/cellar/execution/outbound_rpc.rs",
+        "crates/cellar/execution/rpc_response.rs",
+        "crates/cellar/fleet/ownership.rs",
+        "crates/cellar/fleet/peer/auth.rs",
+        "crates/cellar/fleet/peer/probe.rs",
+        "crates/cellar/platform/memory.rs",
+        "crates/cellar/runtime/contracts.rs",
+        "crates/cellar/transport/websocket/registry.rs"
       ],
       "schemas": [],
       "bindings": [
