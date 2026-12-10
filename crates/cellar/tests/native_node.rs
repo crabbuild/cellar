@@ -336,6 +336,28 @@ async fn public_node_shutdown_drains_alarm_background_before_the_durability_cut(
                 && !report.drain_timed_out,
             "alarm background drain incomplete: {report:?}"
         );
+        // A Preserve stop bounds the stored lease's expiry, so a host can wait
+        // it out without a bucket read. A Handoff stop reports no bound.
+        let stored = cellar::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "alarm".into(),
+            String::new(),
+        )
+        .read_node_lease("alarm")
+        .await?
+        .map(|lease| lease.expires_ms);
+        let bound = report.node_lease_expires_ms;
+        ensure!(
+            if mode == ShutdownMode::Preserve {
+                stored
+                    .zip(bound)
+                    .is_some_and(|(stored, bound)| stored <= bound)
+            } else {
+                bound.is_none()
+            },
+            "{mode:?} stop reported lease bound {bound:?} for stored expiry {stored:?}"
+        );
         ensure!(
             owner.application_work().pending_events == 0,
             "alarm event outlived its node"

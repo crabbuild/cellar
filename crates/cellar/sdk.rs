@@ -126,11 +126,10 @@
 //! ```
 //!
 //! [`NodeFleet`] supplies the Fleet backend's buckets, replica storage,
-//! replication policy and authenticated log transport.
-//! [`ReplicaStorage::with_range_readers`] lets the application supply blocking
-//! page-fault readers and their transport. The generic storage path uses the
-//! supplied client on a helper executor; [`ReplicaStorage::s3`] explicitly
-//! selects the signed S3 fault reader and the supplied client's provider.
+//! replication policy and authenticated log transport. The generic storage
+//! path serves page faults with the supplied client on a helper executor;
+//! [`ReplicaStorage::s3`] explicitly selects the signed S3 fault reader and the
+//! supplied client's provider.
 //! [`crate::bucket::Bucket::from_clients`] accepts ordinary, CAS and paginated
 //! clients. Configure the CAS client without retries so ambiguous writes remain
 //! visible to the ownership protocol.
@@ -169,12 +168,14 @@ pub use crate::application::limits::{
     BlobLimits, CellLimits, KvLimits, SqlLimits, SqliteLimits, WorkflowLimits,
 };
 pub use crate::application::*;
-pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver};
+pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver, FallbackSource};
 #[cfg(not(cellar_internal_tests))]
 pub use crate::asyncrt::{DomainClosed, ExecutionDomain, WallClock};
 pub use crate::container::CapacityLimits as ContainerCapacityLimits;
+pub use crate::container::ContainerSpec;
 pub use crate::container::EngineOptions as ContainerEngineOptions;
 pub use crate::container::HttpsInterceptionOptions as ContainerHttpsInterceptionOptions;
+pub use crate::container::ImageArchive as ContainerImageArchive;
 pub use crate::container::NetworkHelperOptions as ContainerNetworkHelperOptions;
 pub use crate::daemon::CompiledApplications;
 /// The process-owning command-line runner.
@@ -184,37 +185,74 @@ pub use crate::daemon::{
     ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,
     NodeInfo, NodeMaintenancePolicy, NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
 };
+pub use crate::deploy::{
+    workflow_class, EVENT_CATALOG_CLASS, EVENT_STREAM_CLASS, KV_CLASS, QUEUE_CLASS, SQL_CLASS,
+};
+pub use crate::engine_api::{
+    Compat, HttpChunkStream, HttpResponse, HttpResponseWebSocket, ModuleSource, QueueBinding,
+    RequestBody, RpcData, SharedWebSocket, WorkerConfigOptions, WorkflowBinding, WsTarget,
+};
 pub use crate::event_metrics::{EventBucket, EventCounter, EventHistogram, EventMetricsSnapshot};
+pub use crate::fleet::LoadedDeployment;
 pub use crate::generation::DeploymentGraph;
 pub use crate::host_services::{
-    ApplicationWorkSnapshot, HostMetricsSample, HostServices, MetricsSampler,
+    ApplicationWorkSnapshot, HostMetricsSample, HostServices, InboundRpcUsage, MetricsSampler,
+    NativeRpcDecodeUsage, OutboundRpcUsage, RpcResponseUsage,
 };
 pub use crate::http_policy::{HttpClientFactory, HttpPolicy};
 pub use crate::loader_policy::LoaderPolicy;
 pub use crate::log_options::{
     EvictionPolicy as LogEvictionPolicy, HedgeMode, LogOptions, LogWindowOptions,
 };
-pub use crate::native_deploy::{ApplicationConfig, AssetProject, ContainerProject, Project};
+pub use crate::native_deploy::{
+    ApplicationConfig, AssetProject, ContainerProject, NodeProject, Project, PythonProject,
+};
 pub use crate::node_lifecycle::{
     FenceReason, FenceReport, NodeOutcome, ShutdownMode, ShutdownPolicy, ShutdownReport,
 };
-pub use crate::node_log::{LogStreamIo, LogTransport, SignedPeerTransport};
+pub use crate::node_log::{LogStreamDuplex, LogStreamIo, LogTransport, SignedPeerTransport};
+pub use crate::ownership_store::LiveLoad;
 pub use crate::peer_auth::PeerAuth;
-pub use crate::peer_probe::PeerProbeSigner;
-pub use crate::replica_storage::{
-    ReplicaRangeReaderFactory, ReplicaStorage, ReplicaStorageOptions,
+pub use crate::peer_auth::VerifyError as PeerVerifyError;
+pub use crate::peer_auth::PROTOCOL_VERSION as PEER_PROTOCOL_VERSION;
+pub use crate::peer_probe::{PeerProbeResponse, PeerProbeSigner};
+pub use crate::protocol::{
+    AssetManifestRef, Manifest, ModuleKind, ModuleRef, NativeArtifact, NativeDeployment,
+    NodeEnvironmentRef, PythonEnvironmentRef, QueueConsumerConfig, RunWorkerFirst,
 };
+pub use crate::replica_storage::{ReplicaStorage, ReplicaStorageOptions};
 pub use crate::replication_options::{CompactionConfig, ReplicationOptions};
 pub use crate::runtime_policy::RuntimePolicy;
+pub use crate::ws_registry::{WorkerWebSocket, WsBatch, WsPullSender};
+pub use crate::{WorkerFetchEntrypoint, WorkerInvocationLimits, WorkerRpcOperation};
+pub use cellar_logic::event_stream::Failure as EventFailure;
 pub use cellar_logic::event_stream::Limits as EventLimits;
+pub use cellar_logic::queue::ConfigError as QueueConfigError;
 pub use cellar_logic::queue::Limits as QueueLimits;
+pub use cellar_ltx::host::IoActivity;
 pub use cellar_ltx::TimestampMetadataKey as ReplicaTimestampMetadataKey;
 pub use cellar_ltx::{
-    FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostMetadata,
+    FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo, HostFileLock, HostMetadata,
+    ObjectStoreConfig,
 };
 pub use cellar_native as primitives;
 pub use cellar_native::{clone, compression, crypto, encoding, json, web};
 
-pub use cellar_logic::pressure::PressureConfig;
+pub use cellar_logic::pressure::{
+    Latches as PressureLatches, Load as PressureLoad, Metric as PressureMetric, PressureConfig,
+};
 /// Policy types consumed by the embedded actor.
 pub use cellar_logic::{Config as ActorPolicy, OwnershipOnEvict};
+
+/// The deployment bucket: object storage for blobs, assets and fleet state.
+pub mod bucket {
+    pub use crate::bucket::{
+        AzureEnv, Blob, BlobAttributes, BlobConditions, BlobEntry, BlobMeta, BlobPage, BlobRange,
+        BlobRead, Bucket, CloudSources, CommonPrefixPage, StaticCredentials, StorageBackend,
+    };
+}
+
+/// Process memory readings that hosts report as node load.
+pub mod memory {
+    pub use crate::memory::{allocator_stats, resident_bytes, AllocatorStats};
+}

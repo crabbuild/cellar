@@ -686,7 +686,7 @@ impl Node {
             owner.shutdown().await;
             // Shutdown joined every lease request; only now stop their thread.
             drop(lease_runtime);
-            let outcome = match boot {
+            let mut outcome = match boot {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Ok(NodeOutcome::Cancelled),
                 Err(panic) => Err(anyhow::anyhow!(
@@ -694,6 +694,7 @@ impl Node {
                     panic_message(panic)
                 )),
             };
+            owner.services().report_node_lease(&mut outcome);
             if let Some(operations) = owner.services().node_operations() {
                 operations
                     .joined(&outcome, tokio::runtime::Handle::current())

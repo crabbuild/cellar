@@ -1379,6 +1379,9 @@ where
         clean_reload_prepared,
         drain_timed_out: !admitted_work_drained || !drained,
         deadline_elapsed: process_deadline_fired || tokio::time::Instant::now() >= process_deadline,
+        // The core renews until its domain joins, so only the host can read
+        // the final bound (`HostServices::report_node_lease`).
+        node_lease_expires_ms: None,
     }))
 }
 

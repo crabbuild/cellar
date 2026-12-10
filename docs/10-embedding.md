@@ -162,7 +162,11 @@ arbitrary source code. Plan old/new state and workflow compatibility.
 `Fenced { code, reason }`, `CoreFailed` and `ReplicationFailed`. Only the CLI
 maps these to process exits. A stopped report can contain incomplete phases.
 `shutdown` requests drain; `cancel` forces closure. Dropping a node forces
-closure and claims no graceful proof.
+closure and claims no graceful proof. After a `Preserve` stop,
+`node_lease_expires_ms` is the latest expiry of every node-lease write the node
+issued, read after its domain joined. The stored lease expires no later, so a
+host that must not route to a successor before then can wait it out without
+reading the bucket.
 
 For shared-group Raft, the close report checks local producer quiescence after
 the controller, SQL and runtime owners have joined, with new admission sealed.
