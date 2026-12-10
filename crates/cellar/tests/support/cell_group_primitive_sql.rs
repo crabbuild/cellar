@@ -34,6 +34,8 @@ pub const OPERATIONS: [(&str, &[&str]); 17] = [
         "migrate",
         &[
             "cellar::sdk::Context::sql",
+            // The deployment resolves the binding's Raft class by its reserved name.
+            "cellar::sdk::SQL_CLASS",
             "cellar::sdk::sql",
             "cellar::sdk::sql::Database",
             "cellar::sdk::sql::Database::migrate",

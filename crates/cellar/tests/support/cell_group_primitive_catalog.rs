@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 const NAMESPACE: &[&str] = &[
     "cellar::sdk::event_stream::CatalogNamespace",
     "cellar::sdk::event_stream::CatalogNamespace::validate",
+    // Requests address the catalog cell by its reserved class.
+    "cellar::sdk::EVENT_CATALOG_CLASS",
 ];
 const PAGE: &[&str] = &[
     "cellar::sdk::event_stream::CatalogEntry",

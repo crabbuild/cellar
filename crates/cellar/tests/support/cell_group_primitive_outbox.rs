@@ -106,6 +106,8 @@ const TARGET: &[&str] = &[
     "cellar::sdk::consensus::NamespaceId",
     "cellar::sdk::consensus::NamespaceId::bytes",
     "cellar::sdk::consensus::NamespaceId::new",
+    // Both constructors refuse a malformed id with it.
+    "cellar::sdk::consensus::Refusal",
 ];
 
 /// The fixture's development keys, receiving operation, and the cluster and
