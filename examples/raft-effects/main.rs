@@ -13,7 +13,6 @@ use cellar::raft::hosting::{
     RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
-use cellar::raft::verification::ExecutionError;
 use cellar::sdk::{consensus::*, *};
 use std::{
     path::{Path, PathBuf},
@@ -178,14 +177,12 @@ async fn write_with_client(
         // only this same command identity, contract and input until the
         // original deadline. A definite pre-submission readiness refusal also
         // retains this identity/input; no error is interpreted as rollback.
-        if !matches!(&result, Err(error) if matches!(error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
-                | CellDispatchError::Execution(ExecutionError::Busy
-                    | ExecutionError::Refused(CommandFailure::Overloaded)))
-                || (!error.ambiguous && matches!(error.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotReady | RuntimeError::NotLeader))))
-            || tokio::time::Instant::now() >= deadline
-        {
+        let retry = result.as_ref().is_err_and(|error| {
+            error.cause.is_overloaded()
+                || error.cause.refusal() == Some(&CommandFailure::Overloaded)
+                || (!error.ambiguous && (error.cause.is_not_ready() || error.cause.is_not_leader()))
+        });
+        if !retry || tokio::time::Instant::now() >= deadline {
             return Ok(result?);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

@@ -2,7 +2,8 @@
 
 //! Cold public ingress shares actual directory work through cancellation/close.
 use super::*;
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 fn command_id(ordinal: u8) -> CommandId {
     CommandId::new(ClientId::new([166 + ordinal; 16]).unwrap(), 1).unwrap()
@@ -143,8 +144,8 @@ pub(super) async fn exercise(
         .context("original controller bank must refuse a third command")?;
     ensure!(refused.command == command_id(3) && !refused.ambiguous);
     ensure!(matches!(
-        refused.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded)
+        dispatch_fault(refused.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     // Both HTTP adapters must preserve that same typed admission refusal.
     for adapter in [false, true] {

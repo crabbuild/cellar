@@ -5,10 +5,11 @@
 use super::*;
 use cellar::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogOptions, CellGroupBirthSpec,
-    CellGroupCheckpointLimits, CellGroupStartupError, CellRange, DirectoryLimits,
-    FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest, FleetCatalog,
-    FleetNodeState, FleetRequestIdentity, InitialMember, LogOpenMode, NodeRaft, RaftCellsOperator,
-    RaftManagedFirstGroup, RaftManagedFirstGroupRequest, RaftPeerNode, RouteEpoch,
+    CellGroupCheckpointLimits, CellGroupControllerError, CellGroupStartupError, CellRange,
+    DirectoryLimits, FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest,
+    FleetCatalog, FleetCatalogError, FleetNodeState, FleetRequestIdentity, InitialMember,
+    LogOpenMode, NodeRaft, RaftCellsOperator, RaftManagedFirstGroup, RaftManagedFirstGroupRequest,
+    RaftPeerNode, RouteEpoch, RuntimeError,
 };
 
 pub fn counter_class() -> Result<RaftClass> {

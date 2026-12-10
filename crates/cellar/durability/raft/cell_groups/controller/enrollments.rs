@@ -61,7 +61,7 @@ fn error(command: ProposalId, ambiguous: bool, reason: RuntimeError) -> CellEnro
     CellEnrollmentError {
         creation: command,
         ambiguous,
-        cause: Box::new(CellDispatchError::Runtime(reason)),
+        cause: Box::new(CellDispatchError::runtime(reason)),
     }
 }
 

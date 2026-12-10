@@ -6,6 +6,7 @@ use cellar::raft::hosting::{
     NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
     RaftGroupPlacement,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_router_learns_replacement_voter() -> Result<()> {
@@ -161,8 +162,8 @@ async fn routed_replacement(rooted: bool, store: Arc<fault::Store>) -> Result<()
                 .await;
                 last = Some((old.as_ref().err().map(ToString::to_string), None));
                 if matches!(
-                    old.as_ref().err().map(Arc::as_ref),
-                    Some(CellDispatchError::Transport(
+                    old.as_ref().err().map(Arc::as_ref).and_then(dispatch_fault),
+                    Some(DispatchFault::Transport(
                         cellar::raft::verification::TransportError::Identity
                     ))
                 ) {

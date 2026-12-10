@@ -5,7 +5,10 @@ use super::*;
 use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, TransportOptions};
+use cellar::raft::hosting::{
+    LeadershipTransfer, RaftCellsOperator, RuntimeError, TransportOptions,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 fn probes(host: &RaftCells) -> Result<[u64; 4]> {
     let performance = RaftCellsOperator::new(host).performance();
@@ -195,8 +198,8 @@ async fn exercise(
         refused.command == id(3)
             && !refused.ambiguous
             && matches!(
-                refused.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                dispatch_fault(refused.cause.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
             )
     );
     sdk.abort();

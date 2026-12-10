@@ -644,10 +644,7 @@ async fn qualify_with_input_limit(real_rustfs: bool, max_input_bytes: usize) -> 
                             .err()
                             .context("partial provider RPC became complete")?;
                         ensure!(
-                            matches!(
-                                error.as_ref(),
-                                CellDispatchError::Execution(ExecutionError::Uncertain)
-                            ),
+                            error.is_uncertain(),
                             "original provider checkpoint lost its typed uncertainty: {error}"
                         );
                     }

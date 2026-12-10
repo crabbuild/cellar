@@ -3,6 +3,7 @@
 //! Learner startup belongs to the node's retained provisioning owner.
 use super::startup::{admission_error, catalog_error};
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{
     catalog::CatalogError,
     cell_groups::checkpoint::UnmanagedRepairSeed,
@@ -49,7 +50,9 @@ impl RaftCellsOperator<'_> {
                 }
                 let directory = self.cells.handle.core.host.directory(history).map_err(
                     |error| match error {
-                        CellDispatchError::Runtime(error) => error.into(),
+                        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                            error,
+                        ))) => error.into(),
                         _ => CellGroupControllerError::Invalid("learner namespace capability"),
                     },
                 )?;
@@ -239,7 +242,9 @@ impl RaftCellsOperator<'_> {
                 .host
                 .directory(route.history)
                 .map_err(|error| match error {
-                    CellDispatchError::Runtime(error) => error.into(),
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => {
+                        error.into()
+                    }
                     _ => CellGroupControllerError::Invalid("learner namespace capability"),
                 })?;
             Ok((deadline, memory, directory))

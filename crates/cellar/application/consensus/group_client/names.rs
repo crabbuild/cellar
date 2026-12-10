@@ -3,6 +3,7 @@
 //! Name discovery precedes exact-history handles and never enrolls a cell.
 
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{budget::Permit, completion::RuntimeError, transport::CellRemoteNameResponse};
 use cellar_logic::{
     cell_group::CellId,
@@ -111,7 +112,7 @@ impl RaftCells {
         };
         let prepared = (|| {
             if !matches!(options.consistency, QueryConsistency::Linearizable) {
-                return Err(CellDispatchError::Execution(
+                return Err(CellDispatchError::execution(
                     crate::raft::execution::ExecutionError::Refused(
                         cellar_logic::consensus::CommandFailure::UnsupportedConsistency,
                     ),
@@ -125,9 +126,9 @@ impl RaftCells {
                 .handle
                 .domain
                 .mono_ms()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
             if limits.deadline_at(now).is_none() {
-                return Err(CellDispatchError::Runtime(RuntimeError::Invalid(
+                return Err(CellDispatchError::runtime(RuntimeError::Invalid(
                     "cell name lookup limits".into(),
                 )));
             }
@@ -151,9 +152,9 @@ impl RaftCells {
                 .len()
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(8192))
-                .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
             let refused = |error| {
-                CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(error))
+                CellDispatchError::execution(crate::raft::execution::ExecutionError::Refused(error))
             };
             let (deadline, memory) = match credit {
                 DiscoveryCredit::Reserve => {
@@ -202,11 +203,11 @@ impl RaftCells {
                     cell,
                     // Authenticated name placeholder, never an enrollment identity.
                     incarnation: IncarnationId::new([1; 16])
-                        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+                        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
                 },
                 started: deadline
                     .checked_sub(options.timeout.as_millis() as u64)
-                    .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?,
+                    .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?,
                 deadline,
                 options,
                 _memory: memory,
@@ -217,16 +218,16 @@ impl RaftCells {
                 async move {
                     let timer = domain
                         .sleep_until(deadline)
-                        .map_err(|_| Arc::new(CellDispatchError::Runtime(RuntimeError::Closed)))?;
+                        .map_err(|_| Arc::new(CellDispatchError::runtime(RuntimeError::Closed)))?;
                     domain
                         .run(async move {
                             crate::asyncrt::select! {
                                 result = resolution.run() => result,
-                                _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                                _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
                             }
                         })
                         .await
-                        .map_err(|_| Arc::new(CellDispatchError::Runtime(RuntimeError::Closed)))?
+                        .map_err(|_| Arc::new(CellDispatchError::runtime(RuntimeError::Closed)))?
                         .map_err(Arc::new)
                 },
             );
@@ -254,7 +255,7 @@ impl Resolution {
         let mut nonce = [0; 16];
         crate::asyncrt::rng("cell-name-discovery").fill_bytes(&mut nonce);
         let invocation =
-            ProposalId::new(nonce).map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            ProposalId::new(nonce).map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         let mut hash = Sha256::new();
         hash.update(b"cellar-name-discovery-1");
         hash.update(invocation.bytes());
@@ -307,7 +308,7 @@ impl Resolution {
                                 .contains(&member.get())
                         }
                         Err(LogError::NotFound) => false,
-                        Err(error) => return Err(CellDispatchError::Runtime(error.into())),
+                        Err(error) => return Err(CellDispatchError::runtime(error.into())),
                     };
                     // A removed member can retain its log through restart, but
                     // has no local consensus dispatch. Treat it as an ingress
@@ -319,7 +320,7 @@ impl Resolution {
                                 &self.candidate.cell,
                                 self.directory.namespace_config().schema_digest,
                             )
-                            .map_err(|error| CellDispatchError::Runtime(error.into()))?
+                            .map_err(|error| CellDispatchError::runtime(error.into()))?
                         {
                             self.live()?;
                             session
@@ -331,7 +332,7 @@ impl Resolution {
                     current_member.then_some(member)
                 }
                 Ok(_) | Err(LogError::NotFound) => None,
-                Err(error) => return Err(CellDispatchError::Runtime(error.into())),
+                Err(error) => return Err(CellDispatchError::runtime(error.into())),
             };
             let mut members = self.members(&route, local, preferred).await?;
             if let QueryRouting::Replicas {
@@ -351,19 +352,19 @@ impl Resolution {
             }
             let member = *members
                 .get(next)
-                .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::NotReady))?;
             next += 1;
             let now = self
                 .owner
                 .handle
                 .domain
                 .mono_ms()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
             let remaining = self
                 .deadline
                 .checked_sub(now)
                 .filter(|n| *n != 0)
-                .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
             // A local replica that knows no leader is the retained-restart
             // case, where the routing hint may name a member that will not
             // campaign. Only a group status read decides this; it grants nothing.
@@ -395,7 +396,7 @@ impl Resolution {
                     .runtime
                     .resolve_cell_name(route.clone(), self.candidate.clone(), deadline)
                     .await
-                    .map_err(CellDispatchError::Runtime)
+                    .map_err(CellDispatchError::runtime)
             } else {
                 let response: Result<CellRemoteNameResponse, _> = self
                     .owner
@@ -406,7 +407,7 @@ impl Resolution {
                     .await;
                 response
                     .map(|response| response.record().cloned())
-                    .map_err(|error| CellDispatchError::Transport(error.for_read()))
+                    .map_err(|error| CellDispatchError::transport(error.for_read()))
             };
             tracing::debug!(
                 target: "cellar::raft::name_discovery",
@@ -466,15 +467,15 @@ impl Resolution {
                             transport
                                 .refresh_managed_router(route.history, self.deadline)
                                 .await
-                                .map_err(CellDispatchError::Runtime)?;
+                                .map_err(CellDispatchError::runtime)?;
                             transport
                                 .cell_query_candidates(route, 8, local, None, false)
-                                .map_err(CellDispatchError::Transport)
+                                .map_err(CellDispatchError::transport)
                         }
                         Err(crate::raft::transport::TransportError::UnknownGroup) => {
                             Ok(local.into_iter().collect())
                         }
-                        result => result.map_err(CellDispatchError::Transport),
+                        result => result.map_err(CellDispatchError::transport),
                     }?;
                 // The last durable vote is only a liveness hint. On retained
                 // startup its candidate can start the ordinary election before
@@ -500,10 +501,10 @@ impl Resolution {
             .handle
             .domain
             .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
             >= self.deadline
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         Ok(())
     }
@@ -548,16 +549,16 @@ fn attempt_slice(
 fn name_retryable(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Runtime(
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
             RuntimeError::NotReady | RuntimeError::NotFound | RuntimeError::DeadlineExceeded
-        ) | CellDispatchError::Transport(
+        ))) | CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
             crate::raft::transport::TransportError::Timeout
                 | crate::raft::transport::TransportError::UnknownGroup
                 | crate::raft::transport::TransportError::StalePeer
                 | crate::raft::transport::TransportError::Query(
                     cellar_logic::consensus::CommandFailure::Unavailable
                 )
-        )
+        )))
     )
 }
 
@@ -565,9 +566,9 @@ fn name_routing_failure(error: CellRoutingError) -> CellDispatchError {
     // A read's session timer and its outer timer denote the same original
     // deadline. Preserve every other failure, including any mutation ambiguity.
     if matches!(error.reason, CellRoutingFailure::Deadline) && error.ambiguous_command.is_none() {
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+        CellDispatchError::runtime(RuntimeError::DeadlineExceeded)
     } else {
-        CellDispatchError::Routing(error)
+        CellDispatchError::routing(error)
     }
 }
 
@@ -622,7 +623,9 @@ mod tests {
         });
         assert!(matches!(
             error,
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::DeadlineExceeded
+            )))
         ));
     }
 
@@ -635,7 +638,7 @@ mod tests {
             ambiguous_command: Some(command),
         });
         assert!(
-            matches!(error, CellDispatchError::Routing(error) if error.ambiguous_command == Some(command))
+            matches!(error, CellDispatchError::Failed(DispatchFailure(DispatchFault::Routing(error))) if error.ambiguous_command == Some(command))
         );
         let error = name_routing_failure(CellRoutingError {
             reason: CellRoutingFailure::InvalidHint,
@@ -643,10 +646,10 @@ mod tests {
         });
         assert!(matches!(
             error,
-            CellDispatchError::Routing(CellRoutingError {
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Routing(CellRoutingError {
                 reason: CellRoutingFailure::InvalidHint,
                 ..
-            })
+            })))
         ));
     }
 }

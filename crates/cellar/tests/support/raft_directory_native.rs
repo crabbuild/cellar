@@ -5,14 +5,14 @@ use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControlError,
-    CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember, JoiningMember,
-    LearnerActivation, LogOpenMode, NamespaceQueryOrigin, NodeRaft, NodeRaftConfig,
-    NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
-    RaftGroupPlacement, RaftHostOptions, RaftInspectionScanOptions, RaftManagedHostOptions,
-    RaftNamespaceConfig, RaftNamespaceInitialization, RaftNodeDirectoryOptions, RaftNodeProfile,
-    RaftPeerNode, RaftPeerNodeObservation, RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan,
-    ReplicaLogOptions, RouteEpoch, TransportOptions, UnmanagedReplacementPreflight, VersionKeys,
-    VersionSigningKey,
+    CellGroupControllerError, CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember,
+    InspectionError, JoiningMember, LearnerActivation, LogOpenMode, NamespaceQueryOrigin, NodeRaft,
+    NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftInspectionScanOptions,
+    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode, RaftPeerNodeObservation,
+    RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan, ReplicaLogOptions, RouteEpoch,
+    RuntimeError, TransportOptions, UnmanagedReplacementPreflight, VersionKeys, VersionSigningKey,
 };
 use cellar::raft::verification::{cell_groups::CellGroupCheckpointError, TransportError};
 use cellar::sdk::{consensus::*, *};
@@ -26,6 +26,7 @@ use std::{
 
 #[path = "raft_directory_managed.rs"]
 mod managed;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use managed::Managed;
 #[path = "raft_peer_inspection_native.rs"]
 mod inspection;
@@ -501,10 +502,10 @@ impl Cluster {
                 Err(error)
                     if !error.ambiguous
                         && matches!(
-                            *error.cause,
-                            CellDispatchError::Runtime(
+                            dispatch_fault(&error.cause),
+                            Some(DispatchFault::Runtime(
                                 RuntimeError::Overloaded | RuntimeError::NotLeader
-                            )
+                            ))
                         ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(5)).await

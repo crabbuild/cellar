@@ -31,9 +31,9 @@ pub use cell::{CellCommittedReceipt, CellPrivateExecutor, CellReconciliation, Ce
 mod rooted_working;
 use crate::application::consensus::{
     command_request_digest, CommandAdmission, CommittedVersion, OperationContract, OperationKind,
-    ProtocolError, RaftClass, RegistrationError,
+    RaftClass, RegistrationError,
 };
-use crate::raft::hosting::EnvelopeLimits;
+use crate::raft::hosting::{EnvelopeLimits, ProtocolError};
 use crate::storage::{CommandInputs, CommandTransaction};
 use cellar_logic::consensus::Durability;
 use cellar_logic::consensus::{

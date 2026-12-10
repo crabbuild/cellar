@@ -3,6 +3,7 @@
 //! Initial voters use the controller's retained whole-group preparation owner.
 //! Attachment receipts grant neither a fresh quorum nor application admission.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{
     catalog::CatalogError,
     completion::RuntimeError,
@@ -56,7 +57,7 @@ pub(super) fn catalog_error(error: CatalogError) -> CellGroupControllerError {
 
 fn startup_directory_error(error: CellDispatchError) -> CellGroupControllerError {
     match error {
-        CellDispatchError::Runtime(error) => error.into(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => error.into(),
         _ => CellGroupControllerError::Invalid("group startup namespace capability"),
     }
 }

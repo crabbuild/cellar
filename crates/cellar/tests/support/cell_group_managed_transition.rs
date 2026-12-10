@@ -3,8 +3,8 @@
 //! The fleet slot owns the exact pre-seal directory operation.
 use super::*;
 use cellar::raft::hosting::{
-    Catalog, CatalogOptions, FleetRequestIdentity, InitialMember, RaftCellsOperator,
-    ReopenedManagedCellGroupTransition,
+    Catalog, CatalogError, CatalogOptions, FleetCatalogError, FleetRequestIdentity, InitialMember,
+    RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft::verification::{
     cell_groups::{cell_routing_key, TransitionPhase},

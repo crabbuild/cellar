@@ -4,6 +4,7 @@
 //! through the ordinary SDK, auxiliary API increment 2.
 use super::*;
 use cellar::engine_api::RequestBody;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::events::{AbortReason, AbortSignal, DomException};
 use cellar::sdk::html_rewriter::{ElementHandlers, HtmlRewriter};
 use cellar::sdk::http::{Headers, OutboundRequest, Response};
@@ -525,9 +526,9 @@ async fn read(cell: &RaftCellHandle, key: &str, id: u8) -> Result<serde_json::Va
 
 /// A deadline failure, whether the dispatcher or the cell's SQL owner reports it.
 fn expired(error: &CellDispatchError) -> bool {
-    match error {
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => true,
-        CellDispatchError::Execution(ExecutionError::Storage(error)) => deadline_in(error),
+    match dispatch_fault(error) {
+        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded)) => true,
+        Some(DispatchFault::Execution(ExecutionError::Storage(error))) => deadline_in(error),
         _ => false,
     }
 }

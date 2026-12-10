@@ -107,6 +107,8 @@ pub struct HostServices {
     node_load: OnceLock<Arc<LiveLoad>>,
     node_operations: OnceLock<Arc<crate::daemon::operations::NodeOperations>>,
     raft_lifecycle: Arc<crate::raft::operations::NodeLifecycle>,
+    /// The latest expiry of any node-lease write issued here; zero before one.
+    node_lease_expiry: AtomicU64,
     peer_probe: OnceLock<Arc<crate::peer_probe::PeerProbeSigner>>,
     metrics_override: OnceLock<Option<Arc<MetricsSampler>>>,
     actor_options: OnceLock<crate::actor::ActorOptions>,
@@ -200,6 +202,7 @@ impl HostServices {
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
+            node_lease_expiry: AtomicU64::new(0),
             peer_probe: OnceLock::new(),
             metrics_override: OnceLock::new(),
             actor_options: OnceLock::new(),
@@ -240,6 +243,7 @@ impl HostServices {
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
+            node_lease_expiry: AtomicU64::new(0),
             peer_probe: OnceLock::new(),
             metrics_override: OnceLock::new(),
             actor_options: OnceLock::new(),
@@ -299,6 +303,27 @@ impl HostServices {
 
     pub(crate) fn raft_lifecycle(&self) -> Arc<crate::raft::operations::NodeLifecycle> {
         self.raft_lifecycle.clone()
+    }
+
+    /// Record a node-lease write as it is issued: one that times out or ends
+    /// ambiguously may still land, so completed writes alone give no bound.
+    pub(crate) fn record_node_lease_write(&self, expires_ms: u64) {
+        self.node_lease_expiry
+            .fetch_max(expires_ms, Ordering::SeqCst);
+    }
+
+    /// Fill a `Preserve` stop's node-lease bound. Call only after this domain
+    /// has joined: until then the core keeps renewing its lease.
+    pub(crate) fn report_node_lease(
+        &self,
+        outcome: &mut anyhow::Result<crate::node_lifecycle::NodeOutcome>,
+    ) {
+        if let Ok(crate::node_lifecycle::NodeOutcome::Stopped(report)) = outcome {
+            if report.mode == crate::actor::ShutdownMode::Preserve {
+                let expires_ms = self.node_lease_expiry.load(Ordering::SeqCst);
+                report.node_lease_expires_ms = (expires_ms != 0).then_some(expires_ms);
+            }
+        }
     }
 
     pub(crate) fn channels(&self) -> &crate::host_channels::HostChannels {

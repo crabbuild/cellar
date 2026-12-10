@@ -592,9 +592,8 @@ pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
             // The request can reach the dispatcher as fencing closes it.
             // Treat that reply as unknown until the joined host outcome and
             // surviving quorum independently establish what happened.
-            let closed = status == 504
-                && reply["ambiguous"] == true
-                && reply["failure"] == "Runtime(Closed)";
+            let closed =
+                status == 504 && reply["ambiguous"] == true && reply["failure"] == "Closed";
             ensure!(
                 refused || closed,
                 "the expired voter returned an unexpected outcome: {status} {reply}"

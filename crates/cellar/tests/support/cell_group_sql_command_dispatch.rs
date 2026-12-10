@@ -2,6 +2,7 @@
 
 use super::*;
 use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -176,10 +177,7 @@ pub(crate) async fn commands_with_transport(rooted: bool, tcp: bool) -> Result<(
     assert_eq!(first_acceptance.digest, again.digest);
     let absent = command.settle().await.err().context("not yet applied")?;
     assert!(absent.ambiguous);
-    assert!(matches!(
-        absent.cause.as_ref(),
-        CellDispatchError::Execution(ExecutionError::Uncertain)
-    ));
+    assert!(absent.cause.is_uncertain());
     assert_eq!(pool.usage()?.active_cells, 1);
     fixture.drive(Some(again.position.index)).await?;
     let receipt = committed(&mut command).await?;
@@ -327,10 +325,10 @@ pub(crate) async fn commands_with_transport(rooted: bool, tcp: bool) -> Result<(
         .context("S3 unavailable")?;
     assert!(!error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
     let catalog = Catalog::new(
         Arc::new(object_store::memory::InMemory::new()),
@@ -368,9 +366,9 @@ pub(crate) async fn commands_with_transport(rooted: bool, tcp: bool) -> Result<(
             ambiguous: false,
             cause,
             ..
-        }) if matches!(cause.as_ref(), CellDispatchError::Execution(ExecutionError::Refused(
+        }) if matches!(dispatch_fault(cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        )))
+        ))))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(dispatcher.usage(), (0, 0));

@@ -22,8 +22,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator};
-use cellar::raft::verification::cell_groups::CellImageCommitment;
+use cellar::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, CellImageCommitment, DispatchFault};
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -154,6 +154,40 @@ impl Ingress {
             )),
         }
     }
+}
+
+/// Names a dispatch failure by its public condition, or `Closed` for a runtime
+/// closed during dispatch. Replies and their checks compare these names; the
+/// error's Debug text stays diagnostic. A replica that is not ready reports the
+/// `Unavailable` refusal.
+fn dispatch_failure(error: &CellDispatchError) -> String {
+    if let Some(refusal) = error.refusal() {
+        return format!("Refused({refusal:?})");
+    }
+    let condition = if error.is_uncertain() {
+        "Uncertain"
+    } else if error.is_deadline_exceeded() {
+        "DeadlineExceeded"
+    } else if error.is_not_leader() {
+        "NotLeader"
+    } else if error.is_overloaded() {
+        "Overloaded"
+    } else if matches!(
+        dispatch_fault(error),
+        Some(DispatchFault::Runtime(RuntimeError::Closed))
+    ) {
+        // The lease-expiry probe tells fencing's closed dispatcher from internal
+        // faults. No application needs that, so only this driver names it.
+        "Closed"
+    } else {
+        match error {
+            CellDispatchError::Invalid(_) => "Invalid",
+            CellDispatchError::Registration(_) => "Registration",
+            CellDispatchError::Version(_) => "Version",
+            _ => "Failed",
+        }
+    };
+    condition.into()
 }
 
 pub(crate) fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
@@ -367,7 +401,7 @@ async fn command(
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
                 },
-                &format!("{:?}", error.cause),
+                &dispatch_failure(&error.cause),
                 error.ambiguous,
             ),
         },
@@ -538,7 +572,7 @@ async fn enroll(
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             },
-            &format!("{:?}", error.cause),
+            &dispatch_failure(&error.cause),
             error.ambiguous,
         ),
     }

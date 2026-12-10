@@ -20,8 +20,9 @@ use cellar::fleet::management::{
 };
 use cellar::raft::hosting::{
     FleetBootBinding, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
-    RaftCellsOperator, RaftNodeDirectoryOptions,
+    RaftCellsOperator, RaftNodeDirectoryOptions, RuntimeError,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::{
     cell_groups::{CellRoutingError, CellRoutingFailure},
     TransportError,
@@ -472,14 +473,16 @@ fn quorum_unavailable(error: &CellDispatchError) -> bool {
                 | CommandFailure::NotLeader { .. }
         )
     ) || matches!(
-        error,
-        CellDispatchError::Runtime(
-            RuntimeError::DeadlineExceeded | RuntimeError::NotLeader | RuntimeError::NotReady
-        ) | CellDispatchError::Transport(TransportError::Timeout)
-            | CellDispatchError::Routing(CellRoutingError {
-                reason: CellRoutingFailure::Deadline | CellRoutingFailure::AttemptsExhausted,
-                ..
-            })
+        dispatch_fault(error),
+        Some(
+            DispatchFault::Runtime(
+                RuntimeError::DeadlineExceeded | RuntimeError::NotLeader | RuntimeError::NotReady
+            ) | DispatchFault::Transport(TransportError::Timeout)
+                | DispatchFault::Routing(CellRoutingError {
+                    reason: CellRoutingFailure::Deadline | CellRoutingFailure::AttemptsExhausted,
+                    ..
+                })
+        )
     )
 }
 
@@ -536,8 +539,10 @@ async fn exercise_interrupted_park(cluster: &mut ManagedCluster) -> Result<()> {
         .expect_err("a zero-replica router needs an explicit namespace grant");
     ensure!(
         matches!(
-            unauthorized.as_ref(),
-            CellDispatchError::Transport(TransportError::Io(_) | TransportError::Refused)
+            dispatch_fault(unauthorized.as_ref()),
+            Some(DispatchFault::Transport(
+                TransportError::Io(_) | TransportError::Refused
+            ))
         ),
         "unexpected unauthorized router result: {unauthorized:?}"
     );

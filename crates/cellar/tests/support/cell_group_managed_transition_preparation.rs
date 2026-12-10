@@ -9,8 +9,8 @@ use cellar::fleet::management::{
     RaftFleetTransitionPublishRequest,
 };
 use cellar::raft::hosting::{
-    FleetCatalog, FleetRequestIdentity, LogOpenMode, NodeRaft, RaftCellsOperator,
-    ReopenedManagedCellGroupTransition,
+    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft,
+    RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft::verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,

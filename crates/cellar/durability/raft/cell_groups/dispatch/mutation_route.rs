@@ -33,12 +33,12 @@ pub(in crate::raft::cell_groups) async fn backoff(
 ) -> Result<(), CellDispatchError> {
     let now = domain.mono_ms().map_err(|_| closed())?;
     if now >= deadline {
-        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
     }
     let wake = retry_at(now, deadline, retry_interval_ms, remaining_attempts);
     domain.sleep_until(wake).map_err(|_| closed())?.await;
     if domain.mono_ms().map_err(|_| closed())? >= deadline {
-        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
     }
     Ok(())
 }
@@ -64,7 +64,7 @@ impl MutationSelectionError {
     pub(in crate::raft::cell_groups) fn into_dispatch(self) -> CellDispatchError {
         match self {
             Self::Retry(error) | Self::Terminal(error) => error,
-            Self::StalePlacement => CellDispatchError::Runtime(RuntimeError::NotFound),
+            Self::StalePlacement => CellDispatchError::runtime(RuntimeError::NotFound),
         }
     }
 }
@@ -76,7 +76,7 @@ impl From<CellDispatchError> for MutationSelectionError {
 }
 
 fn retry(reason: CommandFailure) -> MutationSelectionError {
-    MutationSelectionError::Retry(CellDispatchError::Execution(ExecutionError::Refused(
+    MutationSelectionError::Retry(CellDispatchError::execution(ExecutionError::Refused(
         reason,
     )))
 }
@@ -96,7 +96,7 @@ async fn refresh_membership(
             Err(retry(CommandFailure::Unavailable))
         }
         Err(RuntimeError::Overloaded) => Err(retry(CommandFailure::Overloaded)),
-        Err(error) => Err(CellDispatchError::Runtime(error).into()),
+        Err(error) => Err(CellDispatchError::runtime(error).into()),
     }
 }
 
@@ -112,7 +112,7 @@ async fn refresh_endpoint(
         .map_err(|error| match error {
             RuntimeError::NotReady | RuntimeError::NotFound => retry(CommandFailure::Unavailable),
             RuntimeError::Overloaded => retry(CommandFailure::Overloaded),
-            error => CellDispatchError::Runtime(error).into(),
+            error => CellDispatchError::runtime(error).into(),
         })
 }
 
@@ -129,7 +129,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
         Ok(group) => {
             let marker = group
                 .group_manifest()
-                .map_err(|error| CellDispatchError::Runtime(RuntimeError::Storage(error)))?;
+                .map_err(|error| CellDispatchError::runtime(RuntimeError::Storage(error)))?;
             if marker
                 .as_ref()
                 .is_some_and(|marker| marker.source_seal().is_some() || marker.route() != route)
@@ -141,7 +141,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
                 .await
         }
         Err(crate::raft::storage::LogError::NotFound) => Err(RuntimeError::NotFound),
-        Err(error) => return Err(CellDispatchError::Runtime(RuntimeError::Storage(error)).into()),
+        Err(error) => return Err(CellDispatchError::runtime(RuntimeError::Storage(error)).into()),
     };
     match status {
         Ok(status) => {
@@ -149,7 +149,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
                 let group = runtime
                     .log()
                     .cell_group(&route.history)
-                    .map_err(|error| CellDispatchError::Runtime(error.into()))?;
+                    .map_err(|error| CellDispatchError::runtime(error.into()))?;
                 // A former follower can reach the retained candidate without
                 // waiting for idle election ticks. This is not leader advice:
                 // the receiver still needs ordinary election/admission, and
@@ -161,25 +161,25 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
                     // a candidate, without claiming that candidate is leader.
                     Ok(LeaderLookup::Unknown | LeaderLookup::Unverified) => group
                         .startup_destination_hint(route)
-                        .map_err(|error| CellDispatchError::Runtime(error.into()))?,
+                        .map_err(|error| CellDispatchError::runtime(error.into()))?,
                     Ok(LeaderLookup::Endpoint(node)) => {
                         refresh_endpoint(transport, route, node, session.deadline_ms()).await?;
                         match transport.cell_leader(route) {
                             Ok(LeaderLookup::Known(member)) => Some(member),
                             Ok(_)
                             | Err(TransportError::StalePeer | TransportError::UnknownGroup) => None,
-                            Err(error) => return Err(CellDispatchError::Transport(error).into()),
+                            Err(error) => return Err(CellDispatchError::transport(error).into()),
                         }
                     }
                     Ok(LeaderLookup::Membership) | Err(TransportError::UnknownGroup) => None,
-                    Err(error) => return Err(CellDispatchError::Transport(error).into()),
+                    Err(error) => return Err(CellDispatchError::transport(error).into()),
                 };
                 return Ok(member.filter(|member| *member != group.identity().member));
             };
             let local = runtime
                 .log()
                 .cell_group(&route.history)
-                .map_err(|e| CellDispatchError::Runtime(RuntimeError::Storage(e)))?
+                .map_err(|e| CellDispatchError::runtime(RuntimeError::Storage(e)))?
                 .identity()
                 .member;
             if leader == local.get() {
@@ -195,7 +195,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
             return Err(retry(CommandFailure::Unavailable));
         }
         Err(RuntimeError::Overloaded) => return Err(retry(CommandFailure::Overloaded)),
-        Err(error) => return Err(CellDispatchError::Runtime(error).into()),
+        Err(error) => return Err(CellDispatchError::runtime(error).into()),
     }
 
     let mut refreshed = match transport.cell_leader(route) {
@@ -209,7 +209,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
             Some(refresh_membership(transport, route.history, session.deadline_ms()).await?)
         }
         Ok(LeaderLookup::Unknown) => None,
-        Err(error) => return Err(CellDispatchError::Transport(error).into()),
+        Err(error) => return Err(CellDispatchError::transport(error).into()),
     };
     transport.note_managed_router(route.history);
     let candidates = match transport.cell_query_router_members(route, session.maximum_attempts()) {
@@ -228,14 +228,14 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
                 Err(TransportError::UnknownGroup) => {
                     return Err(retry(CommandFailure::Unavailable))
                 }
-                Err(error) => return Err(CellDispatchError::Transport(error).into()),
+                Err(error) => return Err(CellDispatchError::transport(error).into()),
             }
         }
-        Err(error) => return Err(CellDispatchError::Transport(error).into()),
+        Err(error) => return Err(CellDispatchError::transport(error).into()),
     };
     session
         .validate_attempt(attempt)
-        .map_err(CellDispatchError::Routing)?;
+        .map_err(CellDispatchError::routing)?;
     let discovered = transport
         .discover_cell_command_leader(
             route,
@@ -247,7 +247,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
         .await;
     session
         .validate_attempt(attempt)
-        .map_err(CellDispatchError::Routing)?;
+        .map_err(CellDispatchError::routing)?;
     let outcome = match discovered {
         Ok(outcome) => outcome,
         Err(error @ (TransportError::StalePeer | TransportError::Refused)) => {
@@ -266,11 +266,11 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
                     return Err(retry(CommandFailure::Unavailable));
                 }
                 Ok(_) => (),
-                Err(error) => return Err(CellDispatchError::Transport(error).into()),
+                Err(error) => return Err(CellDispatchError::transport(error).into()),
             }
             match error {
                 TransportError::StalePeer => LeaderProbeOutcome::Membership,
-                error => return Err(CellDispatchError::Transport(error).into()),
+                error => return Err(CellDispatchError::transport(error).into()),
             }
         }
         Err(TransportError::UnknownGroup) => LeaderProbeOutcome::Membership,
@@ -278,7 +278,7 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
             return Err(retry(CommandFailure::Unavailable));
         }
         Err(TransportError::Overloaded) => return Err(retry(CommandFailure::Overloaded)),
-        Err(error) => return Err(CellDispatchError::Transport(error).into()),
+        Err(error) => return Err(CellDispatchError::transport(error).into()),
     };
     tracing::debug!(history = ?route.history, ordinal = attempt.ordinal(), ?outcome, refreshed, "mutation probe plan completed");
     match outcome {

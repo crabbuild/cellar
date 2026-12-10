@@ -85,13 +85,13 @@ impl Receipt {
                 return Ok(());
             }
             ensure!(
-                matches!(
-                    error.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Uncertain)
-                ) || matches!(
-                    error.refusal(),
-                    Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
-                ),
+                error.is_uncertain()
+                    || matches!(
+                        error.refusal(),
+                        Some(
+                            CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. }
+                        )
+                    ),
                 "unexpected filesystem receipt failure: {error}"
             );
             ensure!(

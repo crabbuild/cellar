@@ -220,11 +220,17 @@ unpolled responses keep their charge until dropped.
 `RaftCellHandle::command`, `query` and `receipt` admit synchronously before returning a future. Dropping the future cancels its waiter. An unpolled waiter does not suspend its deadline: the node checks expiry before starting queued private work and before submission. A readiness observation is a hint; every command still checks live authority and can be refused if it changed.
 
 `CellCommandError` preserves the original command ID, a conservative ambiguity
-flag and its typed cause. `CellDispatchError::refusal()` exposes a local or
-authenticated remote application refusal without importing verification interfaces.
-A refusal does not clear the enclosing command's ambiguity. HTTP projection must
-retain both the command identity/ambiguity and the cause; it cannot infer rollback
-from an availability or archive error.
+flag and its cause. Applications decide on a `CellDispatchError` with
+`refusal()`, a local or authenticated remote application refusal;
+`ambiguous_command()`, the command a failed routing attempt may have submitted;
+and the `is_uncertain`, `is_deadline_exceeded`, `is_not_ready`, `is_not_leader`
+and `is_overloaded` predicates. Routing, runtime, execution, transport and
+archive failures share the opaque `Failed` variant: its `Display` names the
+condition, while its `source()` chain and `Debug` output carry the internal
+cause for logs, not for decisions. A refusal does not clear the enclosing
+command's ambiguity. HTTP projection must retain both the command
+identity/ambiguity and the cause; it cannot infer rollback from an availability
+or archive error.
 
 Only an exact seal clears the ambiguity that SQL entry sets. A seal retires an
 unsubmitted preparation before append, for example when the leader's settle

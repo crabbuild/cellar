@@ -66,12 +66,13 @@ pub(crate) use apply::images::image_id as materialized_image_id;
 pub(crate) use apply::{ApplyPreparation, PrefetchedApply};
 pub use apply::{CellGroupApplier, CellGroupApplyImages};
 pub use dispatch::{
-    CellCommandError, CellCommandInvocation, CellCommandPreparation, CellCommandRequest,
-    CellCommandResponse, CellCommandSettlement, CellCommandSubmission, CellDispatchError,
-    CellDispatchLimits, CellEnrollmentError, CellEnrollmentInvocation, CellEnrollmentRequest,
-    CellEnrollmentResponse, CellGroupDispatcher, CellQueryConsistency, CellQueryInvocation,
-    CellQueryRequest, CellQueryResponse, CellQueryRouting, CellReceiptInvocation,
-    CellReceiptRequest, CellReceiptResponse, CellReceiptSelection,
+    dispatch_error, dispatch_fault, CellCommandError, CellCommandInvocation,
+    CellCommandPreparation, CellCommandRequest, CellCommandResponse, CellCommandSettlement,
+    CellCommandSubmission, CellDispatchError, CellDispatchLimits, CellEnrollmentError,
+    CellEnrollmentInvocation, CellEnrollmentRequest, CellEnrollmentResponse, CellGroupDispatcher,
+    CellQueryConsistency, CellQueryInvocation, CellQueryRequest, CellQueryResponse,
+    CellQueryRouting, CellReceiptInvocation, CellReceiptRequest, CellReceiptResponse,
+    CellReceiptSelection, DispatchFailure, DispatchFault,
 };
 pub(crate) use dispatch::{MutationRouting, PendingCellCommand};
 pub use host::{
@@ -177,6 +178,7 @@ pub use crate::raft::catalog::{
 };
 pub use enrollment::{
     decide_enrollment, EnrollmentDecision, EnrollmentError, EnrollmentPhase, EnrollmentRecord,
+    ProtocolFailure,
 };
 pub use enrollment_apply::{EnrollmentApply, EnrollmentApplyError, EnrollmentImage};
 pub use image_pin::{cell_image_history_digest, CellImagePin};

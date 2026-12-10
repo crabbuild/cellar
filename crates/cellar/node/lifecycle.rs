@@ -90,6 +90,11 @@ pub struct ShutdownReport {
     pub drain_timed_out: bool,
     /// The complete budget elapsed, independently of a shorter stall timeout.
     pub deadline_elapsed: bool,
+    /// After a `Preserve` stop, the latest expiry (UTC milliseconds) of any
+    /// node-lease write this node issued, read once its domain joined. The
+    /// stored lease expires no later, so a host can wait it out without
+    /// reading the bucket. `None` after a `Handoff` stop or without a lease.
+    pub node_lease_expires_ms: Option<u64>,
 }
 
 /// The node's own result, to be supervised by its host application.
@@ -190,6 +195,7 @@ mod tests {
             clean_reload_prepared: false,
             drain_timed_out: true,
             deadline_elapsed: true,
+            node_lease_expires_ms: None,
         })
         .cli_report();
         assert_eq!(report["mode"], "preserve");
@@ -198,6 +204,40 @@ mod tests {
         assert_eq!(report["application_work_drained"], false);
         assert_eq!(report["deadline_elapsed"], true);
         assert!(report.get("raft").is_none());
+    }
+
+    #[test]
+    fn only_a_preserve_stop_reports_the_latest_issued_node_lease_expiry() {
+        fn bound(services: &crate::host_services::HostServices, mode: ShutdownMode) -> Option<u64> {
+            let mut outcome = Ok(NodeOutcome::Stopped(ShutdownReport {
+                raft: None,
+                mode,
+                ingress_drained: true,
+                application_work_drained: true,
+                pending_application_events: 0,
+                cells_drained: true,
+                pending_dispatches: 0,
+                log_quiesced: true,
+                local_durability_closed: true,
+                clean_reload_prepared: false,
+                drain_timed_out: false,
+                deadline_elapsed: false,
+                node_lease_expires_ms: None,
+            }));
+            services.report_node_lease(&mut outcome);
+            match outcome {
+                Ok(NodeOutcome::Stopped(report)) => report.node_lease_expires_ms,
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+        let services = crate::host_services::HostServices::production();
+        assert_eq!(bound(&services, ShutdownMode::Preserve), None);
+        services.record_node_lease_write(5_000);
+        services.record_node_lease_write(3_000);
+        assert_eq!(
+            [ShutdownMode::Preserve, ShutdownMode::Handoff].map(|mode| bound(&services, mode)),
+            [Some(5_000), None]
+        );
     }
 
     #[test]
@@ -221,6 +261,7 @@ mod tests {
             clean_reload_prepared: false,
             drain_timed_out: false,
             deadline_elapsed: false,
+            node_lease_expires_ms: None,
         });
         assert_eq!(outcome.cli_exit_code(), 3);
         let value = outcome.cli_report();

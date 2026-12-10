@@ -10,7 +10,7 @@ use cellar::application::consensus::*;
 use cellar::raft::hosting::{
     Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, GroupEntryLimits,
     ImageCommitment, InitialMember, LogOpenMode, LtxImage, ManifestLimits, RaftRuntimeOptions,
-    ReplicaLogOptions, RouteEpoch,
+    ReplicaLogOptions, RouteEpoch, RuntimeError,
 };
 use cellar::raft::verification::cell_groups::GroupRoute;
 use cellar::raft::verification::{cell_groups::*, *};

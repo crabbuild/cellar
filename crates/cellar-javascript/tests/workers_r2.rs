@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Result};
 use cellar::{
-    bucket::{Bucket, MultipartMaintenancePolicy},
+    bucket::{open_dev_with_multipart_policy, MultipartMaintenancePolicy},
     sdk::*,
 };
 use cellar_javascript::{EventKind, NodeOptions, Options, Source};
@@ -71,7 +71,7 @@ async fn start_with_policy(
     policy: MultipartMaintenancePolicy,
     clock: Option<Arc<cellar::asyncrt::WallClock>>,
 ) -> Result<(Node, String)> {
-    let bucket = Bucket::open_dev_with_multipart_policy(database, policy)?;
+    let bucket = open_dev_with_multipart_policy(database, policy)?;
     let storage = ReplicaStorage::new(
         bucket.store.clone(),
         ReplicaStorageOptions {

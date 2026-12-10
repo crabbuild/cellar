@@ -13,6 +13,7 @@ mod outbox;
 pub(crate) use outbox::EventSourceConfiguration;
 mod outbox_inspection;
 pub(crate) mod transaction;
+pub use crate::storage::StoredValue;
 pub use cellar_native::sql::Value as SqlValue;
 pub use cursor::{KvCursor, SqlCursor, SqlCursorRefusal, SqlRow};
 pub use inbox::Inbox;

@@ -74,7 +74,13 @@ impl fmt::Display for CellEnrollmentError {
     }
 }
 
-impl std::error::Error for CellEnrollmentError {}
+// The message already names the dispatch condition, so the chain continues
+// at its internal cause instead of repeating that condition.
+impl std::error::Error for CellEnrollmentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.cause.as_ref())
+    }
+}
 
 struct Origin {
     runtime: CellGroupRuntime,
@@ -211,7 +217,7 @@ impl CellGroupDispatcher {
         let admission = self
             .budget
             .acquire(8192)
-            .ok_or_else(|| failure(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
+            .ok_or_else(|| failure(CellDispatchError::runtime(RuntimeError::Overloaded)))?;
         let dispatcher = self.clone();
         let capture = EnrollmentCapture {
             input,
@@ -249,7 +255,7 @@ impl CellGroupDispatcher {
             .max(self.directory.namespace_config().minimum_durability);
         let route_remote = matches!(input, EnrollmentInput::Originating);
         if request.durability == Durability::S3 && self.s3.is_none() && !route_remote {
-            return Err(error(CellDispatchError::Execution(
+            return Err(error(CellDispatchError::execution(
                 ExecutionError::Refused(CommandFailure::UnsupportedCapability),
             )));
         }
@@ -310,7 +316,7 @@ impl CellGroupDispatcher {
                 cached,
                 started,
             )
-            .map_err(|e| error(CellDispatchError::Routing(e)))?
+            .map_err(|e| error(CellDispatchError::routing(e)))?
             .using_cache(self.routes.clone());
         Ok(CellEnrollmentInvocation {
             dispatcher: self.clone(),
@@ -352,7 +358,7 @@ impl CellEnrollmentInvocation {
         }
         let deadline = self.session.deadline_ms();
         if domain.mono_ms().map_err(|_| self.error(closed()))? >= deadline {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         Ok((self.creation, deadline))
     }
@@ -416,7 +422,7 @@ impl CellEnrollmentInvocation {
                             .session
                             .retry(&attempt)
                             .await
-                            .map_err(|error| self.error(CellDispatchError::Routing(error)))?;
+                            .map_err(|error| self.error(CellDispatchError::routing(error)))?;
                     }
                     Err(MutationSelectionError::StalePlacement)
                         if usize::from(attempt.ordinal()) < self.session.maximum_attempts() =>
@@ -428,7 +434,7 @@ impl CellEnrollmentInvocation {
                             .session
                             .refresh(&attempt)
                             .await
-                            .map_err(|error| self.error(CellDispatchError::Routing(error)))?;
+                            .map_err(|error| self.error(CellDispatchError::routing(error)))?;
                     }
                     Err(error) => return Err(self.error(error.into_dispatch())),
                 }
@@ -455,7 +461,7 @@ impl CellEnrollmentInvocation {
         } else {
             self.session.begin().await
         }
-        .map_err(CellDispatchError::Routing)?;
+        .map_err(CellDispatchError::routing)?;
         if self
             .remote_route
             .as_ref()
@@ -467,7 +473,7 @@ impl CellEnrollmentInvocation {
         }
         self.session
             .validate_attempt(&attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         Ok(attempt)
     }
 
@@ -482,9 +488,9 @@ impl CellEnrollmentInvocation {
     ) -> Result<CellSqlEnrollment, CellDispatchError> {
         if !roster
             .contains(&attempt.route().history)
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotFound));
+            return Err(CellDispatchError::runtime(RuntimeError::NotFound));
         }
         match self
             .initialize_when_ready(runtime, sql, options, progress, &attempt)
@@ -506,17 +512,17 @@ impl CellEnrollmentInvocation {
                 let prepared = self.prepared()?;
                 if let Some(proof) = prepared
                     .cancel_before_submission()
-                    .map_err(CellDispatchError::Runtime)?
+                    .map_err(CellDispatchError::runtime)?
                 {
                     self.reject(proof, progress).await?;
-                    return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                    return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
                 }
                 break None;
             }
             let prepared = self.prepared()?;
-            if let Some(proof) = prepared.rejection().map_err(CellDispatchError::Runtime)? {
+            if let Some(proof) = prepared.rejection().map_err(CellDispatchError::runtime)? {
                 self.reject(proof, progress).await?;
-                return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                return Err(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::Overloaded,
                 )));
             }
@@ -526,31 +532,31 @@ impl CellEnrollmentInvocation {
                     .sql
                     .mark_submitted(self.cell.clone(), self.creation)
                     .await
-                    .map_err(CellDispatchError::Execution)?;
+                    .map_err(CellDispatchError::execution)?;
                 prepared
                     .submit(&origin.runtime)
                     .await
-                    .map_err(CellDispatchError::Runtime)
+                    .map_err(CellDispatchError::runtime)
             }
             .await;
             match submitted {
                 Ok(CellSqlSubmission::Accepted(proposal)) => break Some(proposal),
                 Ok(CellSqlSubmission::Rejected(proof)) => {
                     self.reject(proof, progress).await?;
-                    return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    return Err(CellDispatchError::execution(ExecutionError::Refused(
                         CommandFailure::Overloaded,
                     )));
                 }
-                Err(CellDispatchError::Runtime(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                     RuntimeError::NotLeader | RuntimeError::StaleCompletion,
-                )) => break None,
+                )))) => break None,
                 Err(error) if transient(&error) => {
                     progress.changed().await.map_err(|_| closed())?
                 }
                 Err(error) => {
                     if let Some(proof) = prepared
                         .cancel_before_submission()
-                        .map_err(CellDispatchError::Runtime)?
+                        .map_err(CellDispatchError::runtime)?
                     {
                         self.reject(proof, progress).await?;
                     }
@@ -567,7 +573,7 @@ impl CellEnrollmentInvocation {
                     .runtime
                     .enrollment_state(origin.route.history, self.cell.clone())
                     .await
-                    .map_err(CellDispatchError::Runtime)?;
+                    .map_err(CellDispatchError::runtime)?;
                 if state.route() != &origin.route {
                     return Err(CellDispatchError::Invalid("enrollment resolution route"));
                 }
@@ -576,13 +582,13 @@ impl CellEnrollmentInvocation {
                 // A record or newer term still needs exact SQL resolution and
                 // physical producer retirement before any result can escape.
                 if state.record().is_none() && state.term() <= prepared_term {
-                    return Err(CellDispatchError::Execution(ExecutionError::Uncertain));
+                    return Err(CellDispatchError::execution(ExecutionError::Uncertain));
                 }
                 origin
                     .sql
                     .resolve_enrollment(self.creation, state)
                     .await
-                    .map_err(CellDispatchError::Execution)
+                    .map_err(CellDispatchError::execution)
             }
             .await;
             match resolved {
@@ -591,7 +597,7 @@ impl CellEnrollmentInvocation {
                 }
                 Ok(result) => {
                     self.origin = None;
-                    return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    return Err(CellDispatchError::execution(ExecutionError::Refused(
                         match result {
                             CellSqlEnrollmentResolution::Conflict => {
                                 CommandFailure::CommandConflict
@@ -604,7 +610,9 @@ impl CellEnrollmentInvocation {
                     if transient(&error)
                         || matches!(
                             error,
-                            CellDispatchError::Execution(ExecutionError::Uncertain)
+                            CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+                                ExecutionError::Uncertain
+                            )))
                         ) => {}
                 Err(error) => return Err(error),
             }
@@ -629,7 +637,7 @@ impl CellEnrollmentInvocation {
         loop {
             self.session
                 .validate_attempt(attempt)
-                .map_err(CellDispatchError::Routing)?;
+                .map_err(CellDispatchError::routing)?;
             progress.borrow_and_update();
             writers.borrow_and_update();
             let mut before_enqueue = false;
@@ -639,12 +647,14 @@ impl CellEnrollmentInvocation {
             let wait_for_writer = before_enqueue
                 && matches!(
                     &staged,
-                    Err(CellDispatchError::Execution(ExecutionError::Busy))
+                    Err(CellDispatchError::Failed(DispatchFailure(
+                        DispatchFault::Execution(ExecutionError::Busy)
+                    )))
                 );
             match staged {
-                Err(CellDispatchError::Execution(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                     ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded),
-                )) if before_enqueue && self.origin.is_none() => {
+                )))) if before_enqueue && self.origin.is_none() => {
                     if !noted {
                         tracing::debug!(target: "cellar::raft::enrollment", phase = "writer-wait", creation = ?self.creation);
                         noted = true;
@@ -654,19 +664,23 @@ impl CellEnrollmentInvocation {
                     if self.origin.is_none()
                         && (matches!(
                             error,
-                            CellDispatchError::Runtime(RuntimeError::NotReady)
+                            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                                RuntimeError::NotReady
+                            )))
                         ) || (before_enqueue
                             && matches!(
                                 error,
-                                CellDispatchError::Execution(ExecutionError::Refused(
-                                    CommandFailure::Unavailable
+                                CellDispatchError::Failed(DispatchFailure(
+                                    DispatchFault::Execution(ExecutionError::Refused(
+                                        CommandFailure::Unavailable
+                                    ))
                                 ))
                             ))) =>
                 {
                     let status = runtime
                         .status(attempt.route().history)
                         .await
-                        .map_err(CellDispatchError::Runtime)?;
+                        .map_err(CellDispatchError::runtime)?;
                     let cut = (
                         status.term.get(),
                         status.applied.index.get(),
@@ -693,7 +707,7 @@ impl CellEnrollmentInvocation {
             crate::asyncrt::select! {
                 result = progress.changed() => result.map_err(|_| closed())?,
                 result = writers.changed(), if wait_for_writer => result.map_err(|_| closed())?,
-                _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
             }
         }
     }
@@ -709,7 +723,7 @@ impl CellEnrollmentInvocation {
         let authority = runtime
             .enrollment_authority(attempt.route().history, self.cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.state().route() != attempt.route() {
             return Err(CellDispatchError::Invalid("enrollment destination route"));
         }
@@ -718,7 +732,7 @@ impl CellEnrollmentInvocation {
                 .dispatcher
                 .s3
                 .as_ref()
-                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::UnsupportedCapability,
                 )))?;
             owner.require_runtime(runtime)?;
@@ -726,7 +740,7 @@ impl CellEnrollmentInvocation {
         }
         self.session
             .mark_submitted(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         self.ambiguous = true;
         self.origin = Some(Origin {
             runtime: runtime.clone(),
@@ -752,7 +766,7 @@ impl CellEnrollmentInvocation {
             if !failure.unresolved {
                 self.origin = None;
             }
-            CellDispatchError::Execution(failure.error)
+            CellDispatchError::execution(failure.error)
         })
     }
 
@@ -819,7 +833,7 @@ impl CellEnrollmentInvocation {
                     .runtime
                     .enrollment_authority(origin.route.history, self.cell.clone())
                     .await
-                    .map_err(CellDispatchError::Runtime)?;
+                    .map_err(CellDispatchError::runtime)?;
                 if authority.state().route() != &origin.route
                     || authority.state().record() != Some(settled.enrollment.record())
                 {
@@ -828,24 +842,24 @@ impl CellEnrollmentInvocation {
                     ));
                 }
                 settled.proof.require_current(&domain, deadline).await?;
-                authority.check().map_err(CellDispatchError::Runtime)?;
+                authority.check().map_err(CellDispatchError::runtime)?;
                 if domain.mono_ms().map_err(|_| closed())? >= deadline {
-                    return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                    return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
                 }
                 Ok::<_, CellDispatchError>(())
             };
             let timer = domain.sleep_until(deadline).map_err(|_| closed())?;
             let checked = crate::asyncrt::select_biased! { "original S3 enrollment fence deadline";
-                _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
                 result = fence => result,
             };
             match checked {
                 Ok(()) => break,
-                Err(CellDispatchError::Runtime(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                     RuntimeError::NotReady
                     | RuntimeError::Overloaded
                     | RuntimeError::StaleCompletion,
-                )) => (),
+                )))) => (),
                 Err(error) => return Err(error),
             }
             // The initializer has retired. Keep its exact committed record and
@@ -853,7 +867,7 @@ impl CellEnrollmentInvocation {
             // Progress retries only this fence, never SQL or creation submission.
             let timer = domain.sleep_until(deadline).map_err(|_| closed())?;
             crate::asyncrt::select_biased! { "original S3 enrollment progress deadline";
-                _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
                 result = progress.changed() => result.map_err(|_| closed())?,
             }
         }
@@ -879,7 +893,7 @@ impl CellEnrollmentInvocation {
                 Err(ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded)) => {
                     progress.changed().await.map_err(|_| closed())?;
                 }
-                Err(error) => return Err(CellDispatchError::Execution(error)),
+                Err(error) => return Err(CellDispatchError::execution(error)),
             }
         }
     }
@@ -888,13 +902,13 @@ impl CellEnrollmentInvocation {
 fn transient(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Runtime(
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
             RuntimeError::NotReady
                 | RuntimeError::Overloaded
                 | RuntimeError::NotLeader
                 | RuntimeError::StaleCompletion
-        ) | CellDispatchError::Execution(
+        ))) | CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
             ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded)
-        )
+        )))
     )
 }

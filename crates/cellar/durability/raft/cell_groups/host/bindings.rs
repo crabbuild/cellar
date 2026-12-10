@@ -28,7 +28,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&key)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration)
             || !owner.class.has_sandbox_catalog()
             || !owner.class.allows_cell_binding(scope)
@@ -61,7 +61,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(history.cluster, history.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         binding
             .class
             .enrolled_event_configuration(history, request, enrollment, input)
@@ -97,7 +97,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(source.cluster, source.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration) {
             return Err(CellDispatchError::Registration(
                 RegistrationError::ContractMismatch,
@@ -315,7 +315,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(target.cluster, target.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if binding.class.name() != crate::deploy::KV_CLASS {
             return Err(CellDispatchError::Invalid("KV payload class"));
         }
@@ -344,7 +344,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(source.cluster, source.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if binding.class.name() != crate::deploy::KV_CLASS
             || binding.class.cell_configuration_digest() != Some(configuration)
         {
@@ -377,7 +377,7 @@ impl CellGroupHost {
                 .dispatcher
                 .bindings
                 .set(host.clone())
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::AlreadyAttached))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::AlreadyAttached))?;
         }
         Ok(())
     }
@@ -396,7 +396,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&key)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration) {
             return Err(CellDispatchError::Registration(
                 RegistrationError::ContractMismatch,
@@ -406,7 +406,7 @@ impl CellGroupHost {
             .split_once(':')
             .ok_or(CellDispatchError::Invalid("cell binding scope"))?;
         if !owner.class.allows_cell_binding(scope) {
-            return Err(CellDispatchError::Execution(
+            return Err(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                 ),
@@ -450,7 +450,7 @@ impl CellGroupHost {
                 .class
                 .queue_redrives_from(scope, source.cell.as_str())
         {
-            return Err(CellDispatchError::Execution(
+            return Err(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                 ),
@@ -532,7 +532,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if target.class.name() != class
             || !(class == crate::deploy::SQL_CLASS || crate::deploy::is_workflow_class(class))
         {
@@ -573,7 +573,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         selected.contract = target
             .class
             .queue_metrics_query_contract()
@@ -637,7 +637,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         let Some(contract) = target.class.kv_inline_read_contract(method) else {
             return Ok(None);
         };
@@ -793,9 +793,9 @@ fn route(
     let limits = target
         .storage
         .lock()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
         .as_ref()
-        .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?
+        .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?
         .options_limits();
     let contract = match access {
         Access::Binding => target.class.binding_contract(method),
@@ -957,7 +957,7 @@ fn select<'a>(
 ) -> Result<((ClusterId, NamespaceId), &'a Binding), CellDispatchError> {
     let current = namespaces
         .get(&source)
-        .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+        .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
     if current.class.name() == class {
         return Ok((source, current));
     }

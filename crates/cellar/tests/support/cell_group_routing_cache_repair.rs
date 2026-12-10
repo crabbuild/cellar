@@ -2,6 +2,7 @@
 
 //! Actual catalog publications, bounded proof reads and delayed cache repair.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 async fn warm(
     dispatcher: &CellGroupDispatcher,
@@ -86,13 +87,13 @@ pub(crate) async fn repair_deadline_keeps_the_observed_publication() -> Result<(
         .err()
         .context("old lookup must not refill after cancelled repair")?;
     assert!(matches!(
-        error,
-        CellDispatchError::Routing(CellRoutingError {
+        dispatch_fault(&error),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::Catalog(CatalogError::Conflict(
                 "superseded routing observation"
             )),
             ..
-        })
+        }))
     ));
     assert_eq!(dispatcher.usage(), (0, 0));
     assert_eq!(dispatcher.route_cache_usage()?.entries, 0);
@@ -285,13 +286,13 @@ pub(crate) async fn old_proof_cannot_cross_a_fence() -> Result<()> {
         .err()
         .context("superseded proof must refuse")?;
     assert!(matches!(
-        error,
-        CellDispatchError::Routing(CellRoutingError {
+        dispatch_fault(&error),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::Catalog(CatalogError::Conflict(
                 "superseded routing observation"
             )),
             ..
-        })
+        }))
     ));
     assert_eq!(dispatcher.route_cache_usage()?.revision, Some(3));
     assert_eq!(dispatcher.route_cache_usage()?.entries, 0);

@@ -4,7 +4,8 @@
 use super::*;
 use crate::managed_fixture::seed_failures::{restart_seed_cleanup, retained_seed_debt};
 use cellar::raft::hosting::{
-    CellGroupStartupError, FleetMovementPhase, LearnerActivation, RaftCellsOperator,
+    CellGroupControllerError, CellGroupStartupError, FleetMovementPhase, LearnerActivation,
+    RaftCellsOperator, RuntimeError,
 };
 use cellar::raft::verification::TransportError;
 use std::sync::atomic::AtomicUsize;

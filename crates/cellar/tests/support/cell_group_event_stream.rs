@@ -16,6 +16,7 @@ pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()>
     Box::pin(ack_recovery::qualify(real, minimum)).await
 }
 pub use activation::qualify as qualify_retained_metadata;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::event_stream::{self as events, BatchOptions, Event, Stream};
 use cellar::sdk::OutboxOptions;
 pub use retention::qualify as qualify_retention;
@@ -669,8 +670,8 @@ async fn call_options(
             let refused = response.as_ref().err().is_some_and(|error| {
                 !error.ambiguous
                     && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                     )
             });
             if !refused {
@@ -730,8 +731,8 @@ async fn call_options(
                 }
                 if (readonly || consumer)
                     && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                     )
                     && cellar::asyncrt::mono_ms() < recovery_deadline
                 {

@@ -3417,6 +3417,8 @@ impl Actor {
                 record,
                 authority_expires_ms,
             } => {
+                self.host_services
+                    .record_node_lease_write(record.expires_ms);
                 out.lease(
                     LeaseRequest::Cas {
                         op,

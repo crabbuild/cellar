@@ -95,7 +95,7 @@ mod tests {
             let cause = anyhow::Error::from(Arc::new(CellCommandError {
                 command,
                 ambiguous: true,
-                cause: Box::new(CellDispatchError::Execution(ExecutionError::Refused(
+                cause: Box::new(CellDispatchError::execution(ExecutionError::Refused(
                     refusal,
                 ))),
             }))

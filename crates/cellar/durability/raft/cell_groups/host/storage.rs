@@ -22,7 +22,7 @@ impl CellGroupNamespaceStorage {
         options
             .limits()
             .validate()
-            .map_err(CellDispatchError::Execution)?;
+            .map_err(CellDispatchError::execution)?;
         let (path, vfs) = match &mut options {
             CellSqlOptions::Materialized(o) => (&mut o.directory, &mut o.sqlite_vfs),
             CellSqlOptions::Extents(o) => (&mut o.cache_directory, &mut o.sqlite_vfs),

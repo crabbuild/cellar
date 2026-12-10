@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[derive(Default)]
 struct Control {
@@ -56,9 +57,9 @@ fn options(sequence: u64, durability: Durability) -> Result<CommandOptions> {
 }
 
 fn expired(error: &CellDispatchError) -> bool {
-    match error {
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => true,
-        CellDispatchError::Execution(ExecutionError::Storage(error)) => error
+    match dispatch_fault(error) {
+        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded)) => true,
+        Some(DispatchFault::Execution(ExecutionError::Storage(error))) => error
             .downcast_ref::<CellDispatchError>()
             .is_some_and(expired),
         _ => false,

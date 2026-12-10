@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::event_stream::{self as events, Event};
 use serde::{Deserialize, Serialize};
 
@@ -274,8 +275,8 @@ async fn emit(cell: &RaftCellHandle, options: &CommandOptions) -> Result<Command
             Err(error)
                 if !error.ambiguous
                     && matches!(
-                        *error.cause,
-                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                        dispatch_fault(&error.cause),
+                        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                     )
                     && cellar::asyncrt::mono_ms() < resend_until =>
             {

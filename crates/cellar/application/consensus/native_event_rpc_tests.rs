@@ -603,7 +603,7 @@ fn configuration_missing_target_excludes_proof_and_authorization_failures() {
     use crate::raft::{cell_groups::CellDispatchError, completion::RuntimeError};
     assert!(configuration_target_missing(&RuntimeError::NotFound.into()));
     assert!(configuration_target_missing(
-        &CellDispatchError::Runtime(RuntimeError::NotFound).into()
+        &CellDispatchError::runtime(RuntimeError::NotFound).into()
     ));
     for error in [
         RuntimeError::NotReady,
@@ -612,7 +612,7 @@ fn configuration_missing_target_excludes_proof_and_authorization_failures() {
         RuntimeError::Closed,
     ] {
         assert!(!configuration_target_missing(
-            &CellDispatchError::Runtime(error).into()
+            &CellDispatchError::runtime(error).into()
         ));
     }
     assert!(!configuration_target_missing(&anyhow::anyhow!(

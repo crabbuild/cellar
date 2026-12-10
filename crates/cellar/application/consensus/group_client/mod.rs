@@ -371,7 +371,7 @@ impl RaftCells {
         let cell = if crate::application::consensus::class::callback_active() {
             let scope = crate::storage::capture_raft_dispatch()
                 .map_err(scoped_dispatch::failure)?
-                .ok_or(CellDispatchError::Execution(
+                .ok_or(CellDispatchError::execution(
                     crate::raft::execution::ExecutionError::Refused(
                         cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                     ),
@@ -389,7 +389,7 @@ impl RaftCells {
 
     fn check_open(&self) -> Result<(), CellDispatchError> {
         if RaftCellsOperator::new(self).is_closed() {
-            return Err(CellDispatchError::Runtime(
+            return Err(CellDispatchError::runtime(
                 crate::raft::completion::RuntimeError::Closed,
             ));
         }

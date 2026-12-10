@@ -3,7 +3,8 @@
 //! Lose every local inventory immediately after publication, before activation.
 use super::*;
 use cellar::raft::hosting::{
-    Catalog, CatalogOptions, FleetCatalog, RaftCellsOperator, ReopenedManagedCellGroupTransition,
+    Catalog, CatalogOptions, FleetCatalog, FleetCatalogError, RaftCellsOperator,
+    ReopenedManagedCellGroupTransition,
 };
 use cellar::raft::verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchivePool, CellGroupArchiveTailLimits,

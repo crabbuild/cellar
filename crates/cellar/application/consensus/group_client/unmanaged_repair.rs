@@ -3,6 +3,7 @@
 //! Whole-group static replacement backed by durable apply and a quorum read.
 use super::membership::{CellGroupControlError, Change as MembershipChange};
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{
     catalog::CatalogError,
     completion::RuntimeError,
@@ -373,7 +374,7 @@ impl RaftGroupHandle {
             .host
             .directory(self.history)
             .map_err(|error| match error {
-                CellDispatchError::Runtime(error) => error,
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => error,
                 _ => RuntimeError::Invalid("unmanaged replacement namespace".into()),
             })?;
         let domain = &self.owner.handle.domain;

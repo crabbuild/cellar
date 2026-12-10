@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft::hosting::{
     CellGroupArchiveStatus, CellGroupObservation, LeadershipTransfer, RaftCellsOperator,
-    RaftReplicaRole,
+    RaftReplicaRole, RuntimeError,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

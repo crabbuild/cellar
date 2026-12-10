@@ -11,7 +11,7 @@ use cellar::application::{
 use cellar::engine_api::RpcData;
 use cellar::raft::hosting::NamespaceCommandOrigin;
 use cellar::raft::verification::cell_groups::{
-    CellGroupNamespaceStorage, CellRemoteCommandResponse,
+    dispatch_fault, CellGroupNamespaceStorage, CellRemoteCommandResponse, DispatchFault,
 };
 use std::collections::BTreeMap;
 
@@ -194,8 +194,10 @@ fn sealed_refusal(refused: &CellCommandError, id: CommandId) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded
+            )))
         ),
         "{refused:?}"
     );
@@ -419,8 +421,10 @@ async fn run_mode(rooted: bool) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded
+            )))
         ),
         "{refused:?}"
     );
@@ -585,8 +589,8 @@ async fn run_mode(rooted: bool) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            unknown.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(unknown.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ),
         "{unknown:?}"
     );

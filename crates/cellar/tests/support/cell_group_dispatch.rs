@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 type ChildCall = futures_util::future::BoxFuture<
     'static,
@@ -93,8 +94,8 @@ impl Cell for Dependent {
                     ensure!(
                         !error.ambiguous
                             && matches!(
-                                error.cause.as_ref(),
-                                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                                dispatch_fault(error.cause.as_ref()),
+                                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                             )
                     );
                     anyhow::bail!("roll back oversized child admission")
@@ -170,8 +171,8 @@ impl Cell for Dependent {
                         ensure!(
                             !error.ambiguous
                                 && matches!(
-                                    error.cause.as_ref(),
-                                    CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                                    dispatch_fault(error.cause.as_ref()),
+                                    Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                                 )
                         );
                         json!({"expired":true})
@@ -786,10 +787,7 @@ async fn run_with_store(
                 .await
                 .expect_err("admitted callback Busy");
             retain_failure("admitted-busy", &error);
-            ensure!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Busy)
-            ));
+            ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Busy))));
             ensure!(calls.load(Ordering::Acquire) == 6);
             ensure!(value(&source, 233).await? == 14);
             if rooted {

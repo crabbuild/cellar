@@ -4,8 +4,8 @@
 use super::*;
 use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use cellar::raft::verification::cell_groups::{
-    CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
-    CellRemoteReceiptResponse,
+    dispatch_fault, CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
+    CellRemoteReceiptResponse, DispatchFault,
 };
 #[path = "cell_group_s3_remote_wire.rs"]
 mod wire;
@@ -301,10 +301,10 @@ pub(crate) async fn s3_remote_outputs(rooted: bool, store: Arc<dyn ObjectStore>)
     assert!(!error.ambiguous, "unbound remote S3 command: {error}");
     let id = error.command;
     assert!(matches!(
-        *error.cause,
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(&error.cause),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
     assert!(receipt(&h, &remote, false, Durability::S3).await.is_err());
     assert!(enrollment(&h, &remote, Durability::S3).await.is_err());
@@ -343,10 +343,10 @@ pub(crate) async fn s3_remote_outputs(rooted: bool, store: Arc<dyn ObjectStore>)
     assert!(error.ambiguous);
     assert_eq!(error.command, id);
     assert!(matches!(
-        *error.cause,
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(&error.cause),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
     assert_eq!(h.calls.load(Ordering::SeqCst), 1);
     assert_eq!(h.initializations.load(Ordering::SeqCst), 0);

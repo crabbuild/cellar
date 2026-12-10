@@ -18,22 +18,22 @@ pub(super) fn failure(error: anyhow::Error) -> CellDispatchError {
         Err(error) => error,
     };
     let error = match error.downcast::<RuntimeError>() {
-        Ok(error) => return CellDispatchError::Runtime(error),
+        Ok(error) => return CellDispatchError::runtime(error),
         Err(error) => error,
     };
     let error = match error.downcast::<crate::raft::execution::ExecutionError>() {
-        Ok(error) => return CellDispatchError::Execution(error),
+        Ok(error) => return CellDispatchError::execution(error),
         Err(error) => error,
     };
     let error = match error.downcast::<cellar_logic::consensus::CommandFailure>() {
         Ok(error) => {
-            return CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(
+            return CellDispatchError::execution(crate::raft::execution::ExecutionError::Refused(
                 error,
             ))
         }
         Err(error) => error,
     };
-    CellDispatchError::Execution(crate::raft::execution::ExecutionError::Storage(error))
+    CellDispatchError::execution(crate::raft::execution::ExecutionError::Storage(error))
 }
 
 impl RaftCellHandle {

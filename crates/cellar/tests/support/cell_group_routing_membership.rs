@@ -2,7 +2,10 @@
 
 //! A real voter replacement repairs membership without discarding cell placement.
 use super::*;
-use cellar::raft::hosting::{FleetMovementPhase, LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{
+    FleetCatalogError, FleetMovementPhase, LeadershipTransfer, RaftCellsOperator, RuntimeError,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::TransportError;
 
 fn evidence(rooted: bool, caller: Caller, event: &str, mut value: serde_json::Value) {
@@ -498,8 +501,10 @@ pub(super) async fn exercise(
         .context("removed local replica served SQL")?;
     ensure!(
         matches!(
-            refused.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::NotFound | RuntimeError::NotReady)
+            dispatch_fault(refused.as_ref()),
+            Some(DispatchFault::Runtime(
+                RuntimeError::NotFound | RuntimeError::NotReady
+            ))
         ),
         "removed local query: {refused:?}"
     );
@@ -526,8 +531,8 @@ pub(super) async fn exercise(
         .context("removed member selector served SQL")?;
     ensure!(
         matches!(
-            refused.as_ref(),
-            CellDispatchError::Transport(TransportError::Identity)
+            dispatch_fault(refused.as_ref()),
+            Some(DispatchFault::Transport(TransportError::Identity))
         ),
         "removed selector: {refused:?}"
     );

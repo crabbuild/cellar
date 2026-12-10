@@ -56,13 +56,11 @@ pub(super) async fn interrupted_receipt(
             return Ok(failure.clone());
         }
         ensure!(
-            matches!(
-                error.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Uncertain)
-            ) || matches!(
-                error.refusal(),
-                Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
-            ),
+            error.is_uncertain()
+                || matches!(
+                    error.refusal(),
+                    Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
+                ),
             "unexpected error observing original receipt: {error}"
         );
         ensure!(

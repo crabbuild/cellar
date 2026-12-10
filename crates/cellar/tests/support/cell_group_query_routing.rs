@@ -4,7 +4,7 @@
 use super::remote_queries::{dispatcher, gateways, keys, wait_for};
 use super::*;
 use cellar::application::consensus::VersionError;
-use cellar::raft::verification::cell_groups::CellQueryRouting;
+use cellar::raft::verification::cell_groups::{dispatch_fault, CellQueryRouting, DispatchFault};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
@@ -361,23 +361,25 @@ async fn routed_queries(rooted: bool, modes: std::ops::Range<usize>) -> Result<(
             if mode == 2 {
                 assert!(
                     matches!(
-                        error.as_ref(),
-                        CellDispatchError::Routing(CellRoutingError {
+                        dispatch_fault(error.as_ref()),
+                        Some(DispatchFault::Routing(CellRoutingError {
                             reason: CellRoutingFailure::AttemptsExhausted,
                             ..
-                        })
+                        }))
                     ),
                     "mode={mode} error={error:?}"
                 );
             } else {
                 assert!(
                     matches!(
-                        error.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
-                            | CellDispatchError::Transport(
-                                TransportError::Timeout
-                                    | TransportError::Query(CommandFailure::VersionUnavailable)
-                            )
+                        dispatch_fault(error.as_ref()),
+                        Some(
+                            DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+                                | DispatchFault::Transport(
+                                    TransportError::Timeout
+                                        | TransportError::Query(CommandFailure::VersionUnavailable)
+                                )
+                        )
                     ),
                     "mode={mode} error={error:?}"
                 );

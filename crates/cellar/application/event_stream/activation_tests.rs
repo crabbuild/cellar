@@ -8,8 +8,8 @@ use crate::raft::completion::RuntimeError;
 fn configuration_probe_does_not_hide_authority_availability_or_unknown_outcomes() {
     for error in [
         anyhow::Error::from(RuntimeError::NotFound),
-        anyhow::Error::from(CellDispatchError::Runtime(RuntimeError::NotFound)),
-        anyhow::Error::from(std::sync::Arc::new(CellDispatchError::Runtime(
+        anyhow::Error::from(CellDispatchError::runtime(RuntimeError::NotFound)),
+        anyhow::Error::from(std::sync::Arc::new(CellDispatchError::runtime(
             RuntimeError::NotFound,
         ))),
         super::super::error::error(super::super::ErrorCode::NotInitialized, "absent"),

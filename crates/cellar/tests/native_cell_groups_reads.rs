@@ -12,8 +12,11 @@ mod read_gate;
 use anyhow::{Context as _, Result};
 use cellar::raft::hosting::{
     CellGroupNodeLimits, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle, RaftHostOptions,
+    RuntimeError,
 };
-use cellar::raft::verification::cell_groups::{CellRoutingError, CellRoutingFailure};
+use cellar::raft::verification::cell_groups::{
+    dispatch_fault, CellRoutingError, CellRoutingFailure, DispatchFault,
+};
 use cellar::raft::verification::TransportError;
 use cellar::sdk::{consensus::*, Application, Output, Registry};
 use std::{
@@ -93,13 +96,15 @@ fn query_id() -> ProposalId {
 fn read_deadline(error: &CellDispatchError) -> bool {
     error.refusal() == Some(&CommandFailure::VersionUnavailable)
         || matches!(
-            error,
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
-                | CellDispatchError::Transport(TransportError::Timeout)
-                | CellDispatchError::Routing(CellRoutingError {
-                    reason: CellRoutingFailure::Deadline,
-                    ..
-                })
+            dispatch_fault(error),
+            Some(
+                DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+                    | DispatchFault::Transport(TransportError::Timeout)
+                    | DispatchFault::Routing(CellRoutingError {
+                        reason: CellRoutingFailure::Deadline,
+                        ..
+                    })
+            )
         )
 }
 
@@ -115,8 +120,10 @@ fn assert_strong_refused(result: Result<QueryResult, Arc<CellDispatchError>>) {
     assert!(
         read_deadline(&error)
             || matches!(
-                error.as_ref(),
-                CellDispatchError::Transport(TransportError::Query(CommandFailure::Unavailable))
+                dispatch_fault(error.as_ref()),
+                Some(DispatchFault::Transport(TransportError::Query(
+                    CommandFailure::Unavailable
+                )))
             ),
         "unexpected read failure: {error:?}"
     );
@@ -644,8 +651,8 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
                 .expect_err("the empty group must refuse a cell read");
             assert!(
                 matches!(
-                    error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotFound)
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Runtime(RuntimeError::NotFound))
                 ),
                 "empty replica {index} returned {error:?}"
             );
@@ -1571,8 +1578,8 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
         match response {
             Err(error)
                 if matches!(
-                    error.as_ref(),
-                    CellDispatchError::Transport(TransportError::Overloaded)
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Overloaded))
                 ) =>
             {
                 overloaded += 1
@@ -1582,8 +1589,10 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
             // queue get its signed refusal before any callback runs.
             Err(error)
                 if matches!(
-                    error.as_ref(),
-                    CellDispatchError::Transport(TransportError::Query(CommandFailure::Overloaded))
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Query(
+                        CommandFailure::Overloaded
+                    )))
                 ) => {}
             result => anyhow::bail!("unexpected queued response: {result:?}"),
         }

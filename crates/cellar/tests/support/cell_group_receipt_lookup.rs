@@ -5,6 +5,7 @@ use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
 use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -173,8 +174,10 @@ pub(crate) async fn receipt_lookup_ingress() -> Result<()> {
             conflict
                 .execute_remote(&router.transport, MemberId::new(1)?)
                 .await
-                .err(),
-            Some(CellDispatchError::Execution(ExecutionError::Refused(
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
                 CommandFailure::CommandConflict
             )))
         ));
@@ -186,8 +189,10 @@ pub(crate) async fn receipt_lookup_ingress() -> Result<()> {
         assert!(matches!(
             gap.execute_remote(&router.transport, MemberId::new(1)?)
                 .await
-                .err(),
-            Some(CellDispatchError::Execution(ExecutionError::Refused(
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
                 CommandFailure::SequenceGap { next: 2 }
             )))
         ));
@@ -279,8 +284,11 @@ pub(crate) async fn receipt_lookup_pending() -> Result<()> {
         assert!(matches!(
             saturated
                 .execute(&fixture.runtimes[0], &pool, fixture.cell_options(&a).await?)
-                .await,
-            Err(CellDispatchError::Execution(ExecutionError::Refused(
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
                 CommandFailure::Overloaded
             )))
         ));

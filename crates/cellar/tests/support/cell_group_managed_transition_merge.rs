@@ -3,11 +3,11 @@
 //! Merge the live children of a closed split and retire both sources.
 use super::*;
 use cellar::raft::hosting::{
-    Catalog, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetFencedTransitionRecovery,
-    FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
+    Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetCatalogError,
+    FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
     FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, NodeRaft, PartitionBasis,
     PartitionDecision, RaftCellsOperator, RaftPeerNode, ReopenedManagedCellGroupTransition,
-    SplitReason,
+    RuntimeError, SplitReason,
 };
 use cellar::raft::verification::{
     cell_groups::{
@@ -422,6 +422,7 @@ async fn rustfs_managed_recovery_barrier_fences_transfer_and_reopens() -> Result
 
 #[path = "cell_group_managed_transition_fence.rs"]
 mod fence;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use fence::TransitionFence;
 
 struct ArchiveInputs {
@@ -1806,7 +1807,7 @@ pub(crate) async fn recover_selected(
         domain
             .run(directory.require_current_group_birth(&birth))
             .await?,
-        Err(cellar::application::consensus::CatalogError::Fenced)
+        Err(cellar::raft::hosting::CatalogError::Fenced)
     ));
     match &operation_id {
         Some(operation_id) => {
@@ -2256,7 +2257,7 @@ async fn check_recovery_voter_reservations(
         ensure!(page.next.is_none() && page.routes.iter().eq(plan.births().iter().map(|birth| birth.route())));
         for birth in plan.births() {
             let denied = fixture.domain.run(directory.materialize_selected_history(birth.route().history)).await?;
-            ensure!(matches!(denied, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(denied, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         let revision = fixture.catalog.read(TIMEOUT).await?.revision();
         let hosts: Vec<_> = standbys.iter().map(|(_, _, host, _)| host).collect();
@@ -2361,7 +2362,7 @@ async fn check_recovery_voter_reservations(
             let live = fixture.catalog.history(&cut, &history, TIMEOUT).await?;
             ensure!(live.state() == &FleetHistoryState::Live);
             let fenced = fixture.domain.run(directory.materialize_selected_history(history)).await?;
-            ensure!(matches!(fenced, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(fenced, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         let work = fresh.record_transition_recovery_directory_completion(namespace, &request, TIMEOUT);
         let (lost, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
@@ -2387,7 +2388,7 @@ async fn check_recovery_voter_reservations(
             && after_completion.digest() != before_directory.digest());
         for birth in plan.births() {
             let fenced = fixture.domain.run(directory.materialize_selected_history(birth.route().history)).await?;
-            ensure!(matches!(fenced, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(fenced, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         Box::pin(restart_recovery_voter(&mut standbys, 2, 199, reserved.len(), (true, false)))
             .await.context("restart an activated recovery voter after directory completion")?;
@@ -2441,7 +2442,7 @@ async fn check_recovery_voter_reservations(
         for archive in fenced.archives() {
             let history = archive.marker().route().history;
             let old = fixture.domain.run(directory.materialize_selected_history(history)).await?;
-            ensure!(matches!(old, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(old, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         for &(history, position) in &activations {
             let selected = fixture.domain.run(directory.materialize_selected_history(history)).await??;
@@ -2880,13 +2881,11 @@ async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
 
 fn pending_recovery_route_fenced(error: &CellDispatchError) -> bool {
     matches!(
-        error,
-        CellDispatchError::Routing(CellRoutingError {
-            reason: CellRoutingFailure::Catalog(
-                cellar::application::consensus::CatalogError::Fenced
-            ),
+        dispatch_fault(error),
+        Some(DispatchFault::Routing(CellRoutingError {
+            reason: CellRoutingFailure::Catalog(cellar::raft::hosting::CatalogError::Fenced),
             ambiguous_command: None,
-        })
+        }))
     )
 }
 
@@ -2999,7 +2998,7 @@ async fn check_managed_recovery_activation(
                     Err(CellGroupControllerError::Catalog(error))
                         if matches!(
                             error.as_ref(),
-                            cellar::application::consensus::CatalogError::Storage(_)
+                            cellar::raft::hosting::CatalogError::Storage(_)
                         ) && !store
                             .fail_recovery_record_confirmation
                             .load(Ordering::Acquire) =>
@@ -3248,8 +3247,12 @@ async fn verify_minority(
         .await;
     ensure!(
         matches!(
-            fresh.as_ref().err().map(Arc::as_ref),
-            Some(CellDispatchError::Runtime(
+            fresh
+                .as_ref()
+                .err()
+                .map(Arc::as_ref)
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Runtime(
                 RuntimeError::NotLeader | RuntimeError::NotReady | RuntimeError::DeadlineExceeded
             ))
         ),

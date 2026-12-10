@@ -5,6 +5,7 @@ use super::apply_faults::physical;
 use super::*;
 use anyhow::ensure;
 use cellar::raft::hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -236,16 +237,16 @@ pub(crate) async fn owned_enrollment(phase: u8, mode: u8) -> Result<()> {
             .err()
             .context("shared admission")?;
         assert!(matches!(
-            refused.error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
+            dispatch_fault(refused.error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::Overloaded))
         ));
         drop(refused);
         if mode == 1 {
             let error = call.response().await.err().context("response deadline")?;
             assert!(error.ambiguous);
             assert!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
             ));
         } else {
             drop(call);
@@ -382,10 +383,10 @@ pub(crate) async fn owned_enrollment(phase: u8, mode: u8) -> Result<()> {
                     .err()
                     .context("creation conflict")?;
                 assert!(matches!(
-                    rejected.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(rejected.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         CommandFailure::CommandConflict
-                    ))
+                    )))
                 ));
                 wait_for(async || Ok(controllers[0].usage().retained_commands == 0)).await?;
             }
@@ -461,8 +462,10 @@ pub(crate) async fn owned_enrollment_failure(lost_reply: bool) -> Result<()> {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         if lost_reply {
             assert!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Unavailable))
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Execution(ExecutionError::Refused(
+                    CommandFailure::Unavailable
+                )))
             ));
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(5), controllers[0].wait()).await?,
@@ -475,8 +478,8 @@ pub(crate) async fn owned_enrollment_failure(lost_reply: bool) -> Result<()> {
             fixture.appliers.remove(&(0, route.history));
         } else {
             assert!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Storage(_))
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Execution(ExecutionError::Storage(_)))
             ));
             wait_for(async || {
                 Ok(controllers[0].usage().retained_commands == 0 && dispatcher.usage().1 == 0)

@@ -3,6 +3,7 @@
 //! Observe the sealed source checkpoint, then cut its real archive publication.
 use super::*;
 use cellar::raft::verification;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar_ltx::{
     DirectFileSystem, FileSystem, HostDirEntry, HostDirIterator, HostFile, HostFileIo,
     HostFileLock, HostMetadata,
@@ -352,10 +353,7 @@ async fn admitted(
         let refused = matches!(
             &result,
             Err(error) if !error.ambiguous
-                && matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
-                )
+                && matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Refused(CommandFailure::Overloaded))))
         );
         if !refused || cellar::asyncrt::instant() + backoff >= until {
             return result;
@@ -499,10 +497,7 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 if let Err(error) = emitted {
                     ensure!(
                         minimum == Durability::S3
-                            && matches!(
-                                error.cause.as_ref(),
-                                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
-                            ),
+                            && matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))),
                         "unexpected Emit failure: {error:?}"
                     );
                 }

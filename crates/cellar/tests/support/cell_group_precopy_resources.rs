@@ -2,7 +2,7 @@
 
 //! Paused real pre-copy I/O must retain debt without blocking live Raft work.
 use super::*;
-use cellar::raft::hosting::{FleetCatalog, ReopenedManagedCellGroupTransition};
+use cellar::raft::hosting::{FleetCatalog, FleetCatalogError, ReopenedManagedCellGroupTransition};
 use cellar_ltx::DirectFileSystem;
 use std::sync::mpsc::{sync_channel, SyncSender};
 

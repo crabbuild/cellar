@@ -3,6 +3,7 @@
 //! Cached advice cannot replace a current namespace command-origin grant.
 use super::*;
 use cellar::raft::hosting::{NamespaceCommandOrigin, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::TransportError;
 
 #[derive(Clone, Copy, Debug)]
@@ -266,8 +267,12 @@ pub(super) async fn exercise(
             };
             ensure!(
                 matches!(
-                    RaftCellsOperator::new(host).grant_command_origin(grant.clone()),
-                    Err(CellDispatchError::Transport(TransportError::StalePeer))
+                    RaftCellsOperator::new(host)
+                        .grant_command_origin(grant.clone())
+                        .as_ref()
+                        .err()
+                        .and_then(dispatch_fault),
+                    Some(DispatchFault::Transport(TransportError::StalePeer))
                 ),
                 "stale grant crossed revocation tombstone"
             );
@@ -276,8 +281,12 @@ pub(super) async fn exercise(
             // Either installed trust boundary can reject this unverified boot.
             ensure!(
                 matches!(
-                    RaftCellsOperator::new(host).grant_command_origin(grant),
-                    Err(CellDispatchError::Transport(
+                    RaftCellsOperator::new(host)
+                        .grant_command_origin(grant)
+                        .as_ref()
+                        .err()
+                        .and_then(dispatch_fault),
+                    Some(DispatchFault::Transport(
                         TransportError::Refused | TransportError::StalePeer
                     ))
                 ),

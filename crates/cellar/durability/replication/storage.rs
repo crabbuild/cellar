@@ -34,8 +34,8 @@ pub trait ReplicaRangeReaderFactory: Send + Sync {
 /// One shared storage client used by the production replication loops.
 /// Ordinary operations use that client's connection pool, retries, credentials
 /// and provider refresh. Per-cell clients only change the object key prefix.
-/// Signed blocking S3 reads are an explicit opt-in; a supplied page-reader
-/// factory can own their transport and executor.
+/// Signed blocking S3 reads are an explicit opt-in; [`with_range_readers`]
+/// can supply a page-reader factory that owns their transport and executor.
 /// The default generic-store page bridge polls each range under the activation's
 /// captured execution domain. Closing that domain refuses later faults, even
 /// when the caller has entered another domain.
@@ -45,6 +45,17 @@ pub struct ReplicaStorage {
     s3: Option<Arc<AmazonS3>>,
     config: ObjectStoreConfig,
     range_readers: Option<Arc<dyn ReplicaRangeReaderFactory>>,
+}
+
+/// `storage` with its blocking page reads served by `factory`. A free
+/// function, so `ReplicaStorage`'s SDK surface names no `cellar-ltx` page
+/// reader type.
+pub fn with_range_readers(
+    mut storage: ReplicaStorage,
+    factory: Arc<dyn ReplicaRangeReaderFactory>,
+) -> ReplicaStorage {
+    storage.range_readers = Some(factory);
+    storage
 }
 
 pub(crate) fn normalize_prefix(prefix: &str) -> anyhow::Result<String> {
@@ -102,11 +113,6 @@ impl ReplicaStorage {
             config,
             range_readers: None,
         })
-    }
-
-    pub fn with_range_readers(mut self, factory: Arc<dyn ReplicaRangeReaderFactory>) -> Self {
-        self.range_readers = Some(factory);
-        self
     }
 
     pub fn object_store(&self) -> Arc<dyn ObjectStore> {

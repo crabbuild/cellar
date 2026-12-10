@@ -147,12 +147,7 @@ pub async fn enroll(
                         Ok(_) => break,
                         Err(error)
                             if !error.ambiguous
-                                && matches!(
-                                    error.cause.as_ref(),
-                                    CellDispatchError::Runtime(
-                                        RuntimeError::NotLeader | RuntimeError::NotReady
-                                    )
-                                ) => {}
+                                && (error.cause.is_not_leader() || error.cause.is_not_ready()) => {}
                         Err(error) => return Err(error.into()),
                     }
                 }

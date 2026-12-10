@@ -56,6 +56,7 @@ pub(crate) use capacity::{
 
 #[path = "cell_group_s3_payload_capacity.rs"]
 mod payload_capacity;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 pub(crate) use payload_capacity::s3_payload_capacity_release;
 
 struct Harness {
@@ -792,8 +793,8 @@ pub(crate) async fn s3_commands(
         .context("foreign S3 runtime refused")?;
     assert!(!error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::Invalid(_))
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::Invalid(_)))
     ));
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     h.remote.outage.store(true, Ordering::Release);
@@ -948,8 +949,8 @@ pub(crate) async fn s3_deadline(
         let error = call.response().await.err().context("S3 deadline")?;
         assert!(error.ambiguous);
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
     }
     controller::wait_for(async || {
@@ -1070,8 +1071,8 @@ pub(crate) async fn s3_missing_sibling(rooted: bool, store: Arc<dyn ObjectStore>
         .context("incomplete group must refuse S3")?;
     assert!(error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Archive(_)
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Archive(_))
     ));
     assert!(h.controllers[0].group_failure(h.route.history)?.is_none());
     let result = h

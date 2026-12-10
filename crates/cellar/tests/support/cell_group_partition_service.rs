@@ -7,7 +7,7 @@ use cellar::fleet::management::{
     RaftFleetPartitionPlanner, RaftFleetPartitionPressure, RaftFleetPartitionRecommendation,
     RaftFleetPartitionService, RaftFleetPartitionServiceOptions,
 };
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{FleetCatalogError, RaftCellsOperator};
 use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 

@@ -2,6 +2,7 @@
 
 //! Background apply and an application command share one physical SQL worker.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 pub(crate) async fn run(expire: bool) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -148,8 +149,8 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         .context("second pending command exceeded admission")?;
     assert!(!refused.ambiguous);
     assert!(matches!(
-        refused.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded)
+        dispatch_fault(refused.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     let pending = if expire {
         let error = call
@@ -158,8 +159,8 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             .err()
             .context("queued command deadline")?;
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
         assert_eq!(pool.usage()?.queued_or_running, 2);
         None

@@ -3,7 +3,8 @@
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
-use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
@@ -692,17 +693,23 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         CellDispatchError::Invalid("lost reply")
     )));
     for cause in [
-        CellDispatchError::Runtime(RuntimeError::Overloaded),
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded)),
+        dispatch_error(DispatchFault::Runtime(RuntimeError::Overloaded)),
+        dispatch_error(DispatchFault::Runtime(RuntimeError::DeadlineExceeded)),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::Overloaded,
+        ))),
     ] {
         assert!(retry_creation(&error(false, cause)));
     }
     // Definite conflicts or invalid requests still stop setup.
     for cause in [
         CellDispatchError::Invalid("destination route binding"),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::CommandConflict)),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::WrongIncarnation)),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::CommandConflict,
+        ))),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::WrongIncarnation,
+        ))),
     ] {
         assert!(!retry_creation(&error(false, cause)));
     }
