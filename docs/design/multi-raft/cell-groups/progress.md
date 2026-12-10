@@ -28454,12 +28454,19 @@ interposer logged:
 
 On macOS, Rust's `sync_all` issues `F_FULLFSYNC`.
 
-Test data used a RAM-disk TMPDIR, `/Volumes/CellarRAM-agent3/tmp/a/b/c/d`. It
-has seven components, like run 092431's TMPDIR on the volume, so a walk from
-a node root to `/` covers 9 directories. Every figure below depends on that
-depth. No synthetic load ran.
+Test data used a RAM-disk TMPDIR, `/Volumes/CellarRAM-coordinator/tmp/a/b/c/d`.
+It has seven components, like run 092431's TMPDIR on the volume, so a walk
+from a node root to `/` covers 9 directories. Every figure below depends on
+that depth. No synthetic load ran.
 
-HOST_PLACEHOLDER
+The counted slot ran on 2026-12-10 from 16:43:43 to 16:45:01Z under the lab
+lock, on a quiet host:
+- no builds ran, the lab VM was stopped and only the default Colima VM was up;
+- load stayed between 1.8 and 2.6, and swap held at 10.7 of 12 GB;
+- on the RAM disk, a flush probe measured `F_FULLFSYNC` at a median of
+  0.41 ms and a p90 of 0.49 ms over 100 calls.
+
+Each binary listed its tests once, untimed, before its first counted run.
 
 Main's and the head's test binaries were built with `--all-features
 --locked` on the same toolchain. The `dfd5f1528` binary is the one run
@@ -28472,13 +28479,55 @@ stores are six levels deep below `raft-cells`:
 
 | Run | Start (UTC) | Binary | Result | Group store | Verifier store | Both |
 | --- | --- | --- | --- | --- | --- | --- |
-COUNT_ROWS_PLACEHOLDER
+| `old-dfd5f1528` | 16:43:47 | `dfd5f1528` | Passed in 10.66 s | 28 | 29 | 57 |
+| `main-e0bb63588-1` | 16:43:59 | `e0bb63588` | Passed in 9.30 s | 28 | 29 | 57 |
+| `head-1` | 16:44:23 | `92e70fbcc` | Passed in 8.56 s | 8 | 9 | 17 |
+| `main-e0bb63588-2` | 16:44:32 | `e0bb63588` | Passed in 9.37 s | 28 | 29 | 57 |
+| `head-2` | 16:44:41 | `92e70fbcc` | Passed in 8.28 s | 8 | 9 | 17 |
 
-MEASURED_57_PLACEHOLDER
+All five runs passed and are counted. Each measured the derived figure: 57
+at `dfd5f1528` and at main, and 17 at the head.
+
+Across a whole run:
+- 38 walks reached `/` at `dfd5f1528` and at main, against 5 at the head: one
+  acquisition walk per node, plus the two fixture walks described under
+  check 3 below. Each of these walks syncs `/` and the seven directories
+  between a node root and `/`.
+- Each node issued 193 to 210 directory `F_FULLFSYNC` calls per run at
+  `dfd5f1528` and at main, against 121 to 133 at the head.
+- No sync failed.
 
 ### Checks at `92e70fbcc`
 
-CHECKS_PLACEHOLDER
+Both head runs gave the same result for each of the four checks. Checks 1, 2
+and 4 held. Check 3 failed only for two walks that a test fixture makes.
+
+1. **New stores:** every directory from each new store up to and including
+   its node root was synced after its creation. This held.
+2. **Acquisition:** each node made one acquisition walk, from its root up to
+   `/`. This held.
+3. **Above a root:** after acquisition, nothing above a node root is synced.
+   This failed for two walks per run, both from the test fixture.
+   - The fixture's `named_service::activate_at` creates node 0's
+     `stream-archive` and `catalog-archive` directories with
+     `create_dir_all_durable`. It goes through the fixture's
+     `DirectFileSystem`, which has no durable root.
+   - As the helper specifies, each walk therefore continues past node 0's root
+     to `/`. The interposer shows, on one thread, the `mkdir` of
+     `stream-archive`, then syncs of that directory, node 0's root, the seven
+     directories above it and `/`.
+   - No sync of a node's own path went above its root after acquisition.
+4. **Coverage against main:** every directory that main syncs after creating
+   it, together with its parent, gets the same at the head. This held.
+   - All five runs leave the same 14 created directories unsynced, once node
+     numbers and the per-run 64-hex workspace names are normalized. Neither
+     the directory nor its parent is synced after the creation.
+   - The 14 are SQL workspace directories under `raft-cells/sql`, seven on
+     each of two nodes. No durable helper creates those directories, at main
+     or at the head.
+   - The analyzer's raw comparison reports 16 to 22 differences per pair of
+     runs. They come from those per-run names and from which node hosted each
+     workspace.
 
 ### Not counted
 
@@ -28487,33 +28536,30 @@ CHECKS_PLACEHOLDER
   - Swap was at 20.5 of 21.5 GB and load at 21.7, from processes outside the lab.
   - Node 1 never began its activation, and the slot stopped there.
   - The run is not counted.
-NOT_COUNTED_MORE_PLACEHOLDER
 
-Fsync logs, test logs, the slot log, the retained disks, the interposer source
-and the analyzer are under
+The counted slot's fsync logs, test logs, slot log, slot script, retained
+disks and analysis are under
+`/Volumes/Workspace/crabbuild-target/scratch/coordinator/fsync-count`. The
+interposer source, the analyzer and the first slot's logs are under
 `/Volumes/Workspace/crabbuild-target/scratch/agent3/fsync-paths`.
 
-## CG-17 case 30 at main `e0bb63588` — 2026-12-10
+## CG-17 case 30 at main `e0bb63588`, not run — 2026-12-10
 
-This is development evidence, not acceptance. Case 30 is
-`kv-binding-clock-mes1`: managed extent-S3, on the Docker platform.
+Case 30 is `kv-binding-clock-mes1`: managed extent-S3, on the Docker platform.
+This record holds no result, because the timed run never took place.
 
-### Lab evidence at `e0bb63588`
+- On 2026-12-09, from 14:34 to 14:51Z, a build-only slot built
+  `cellar-primitive-coverage:p0-e0bb63588` from `git archive` of `e0bb63588`
+  (`sha256:c18836748c00…`, labelled with that revision). It used the same
+  Docker lab and Colima profile as the
+  [`582e0fe8c` attempt](#lab-evidence-at-582e0fe8c).
+- The timed run was to follow in its own quiet slot. That slot never ran, so
+  there is no attempt, report or host sample.
+- Main has moved past `e0bb63588`, including #365's durable directory walks
+  and #369's opaque dispatch errors. A run of this image would no longer
+  describe main, so it will not be run.
+- The `582e0fe8c` attempt remains case 30's latest. The next attempt needs an
+  image built from current main.
 
-- **Lab:** the runner used the same Docker lab, Colima profile and RustFS
-  voters as the [`582e0fe8c` attempt](#lab-evidence-at-582e0fe8c).
-- **Image:** `cellar-primitive-coverage:p0-e0bb63588`, built from `git archive` of
-  `e0bb63588` (`sha256:c18836748c00…`, labelled with that revision). Main has
-  moved since, but the image was not rebuilt, so this result belongs to
-  `e0bb63588`.
-- **Budgets:** the deadlines, the rewind window and the 5,500 ms rewind
-  budget are unchanged.
-
-| Attempt | Host | Result |
-| --- | --- | --- |
-| `kv-binding-clock-mes1-1` on `e0bb63588` | HOST_PLACEHOLDER | RESULT_PLACEHOLDER |
-
-ANALYSIS_PLACEHOLDER
-
-The report, the run and voter logs, the host samples and the slot driver are
-under `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/case30-e0bb63588-1`.
+The build slot's driver log, image build log, host samples and VM logs are
+under `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/case30-e0bb63588-build`.
