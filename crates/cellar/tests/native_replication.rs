@@ -4,10 +4,11 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::ltx_replication::Replication;
+use cellar::replica_storage::{with_range_readers, ReplicaRangeReaderFactory};
 use cellar::replication::{ActivationOptions, SyncWait};
 use cellar::sdk::{
-    CompactionConfig, ExecutionDomain, ReplicaRangeReaderFactory, ReplicaStorage,
-    ReplicaStorageOptions, ReplicaTimestampMetadataKey, ReplicationOptions,
+    CompactionConfig, ExecutionDomain, ReplicaStorage, ReplicaStorageOptions,
+    ReplicaTimestampMetadataKey, ReplicationOptions,
 };
 use cellar_ltx::client::object_store::StoreRangeReader;
 use cellar_ltx::paged::RangeReader;
@@ -281,7 +282,7 @@ async fn shared_store_namespaces_retain_real_durability_and_caller_page_readers(
     let replica_c = start(
         &takeover,
         &directory.path().join("c"),
-        alpha.with_range_readers(readers.clone()),
+        with_range_readers(alpha, readers.clone()),
     )
     .await?;
     assert_eq!(replica_c.options(), &options());

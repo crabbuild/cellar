@@ -620,17 +620,6 @@ impl Bucket {
         })
     }
 
-    /// Supply resumable upload support over the same root as `store` and
-    /// `cas_store`. Mutating transport retries must be disabled: a lost create
-    /// or completion response cannot establish whether it committed.
-    pub fn with_resumable_multipart_client(
-        mut self,
-        client: Arc<dyn ResumableMultipartStore>,
-    ) -> Self {
-        self.multipart = Some(client);
-        self
-    }
-
     /// Metadata support is an independent backend capability.
     pub fn supports_resumable_multipart(&self, metadata: bool) -> bool {
         self.multipart
@@ -652,7 +641,7 @@ impl Bucket {
 
     /// Stage one exact-length part. An incomplete/failed stage never replaces
     /// the previous receipt; a lost completion response remains uncertain.
-    pub async fn begin_resumable_part(
+    pub(crate) async fn begin_resumable_part(
         &self,
         key: &str,
         id: &str,
@@ -751,7 +740,7 @@ impl Bucket {
 
     /// Host-only, convergent maintenance. This never deletes public objects.
     /// Remote backends without this capability return an explicit refusal.
-    pub async fn reap_expired_multipart(&self) -> anyhow::Result<MultipartGcProgress> {
+    pub(crate) async fn reap_expired_multipart(&self) -> anyhow::Result<MultipartGcProgress> {
         Ok(self
             .multipart_client()?
             .reap_expired(&self.multipart_scope())
@@ -881,27 +870,7 @@ impl Bucket {
     /// For an offline backup, stop every client and preserve the database with
     /// its sidecars. Use SQLite's backup API for online copies.
     pub fn open_dev(database: &std::path::Path) -> anyhow::Result<Bucket> {
-        Self::open_dev_with_multipart_policy(database, Default::default())
-    }
-
-    /// Set host-owned expiry and collection cadence for local uploads. Stored
-    /// deadlines remain authoritative when another client reopens the store.
-    pub fn open_dev_with_multipart_policy(
-        database: &std::path::Path,
-        policy: MultipartMaintenancePolicy,
-    ) -> anyhow::Result<Bucket> {
-        let store = Arc::new(crate::local_store::LocalStore::open_with_multipart_policy(
-            database, policy,
-        )?);
-        Ok(Bucket {
-            store: store.clone(),
-            paginated: store.clone(),
-            multipart: Some(store.clone()),
-            cas_store: store,
-            backend: StorageBackend::Local,
-            name: database.display().to_string(),
-            prefix: String::new(),
-        })
+        open_dev_with_multipart_policy(database, Default::default())
     }
 
     /// The body of [`Self::open`], taking the cloud configuration instead
@@ -2114,6 +2083,28 @@ impl Bucket {
         }
         Ok(StorageProbeVerdict::Conformant)
     }
+}
+
+/// [`Bucket::open_dev`] with host-owned expiry and collection cadence for local
+/// uploads. Stored deadlines remain authoritative when another client reopens
+/// the store. A free function, so `Bucket`'s SDK surface names no multipart
+/// maintenance type.
+pub fn open_dev_with_multipart_policy(
+    database: &std::path::Path,
+    policy: MultipartMaintenancePolicy,
+) -> anyhow::Result<Bucket> {
+    let store = Arc::new(crate::local_store::LocalStore::open_with_multipart_policy(
+        database, policy,
+    )?);
+    Ok(Bucket {
+        store: store.clone(),
+        paginated: store.clone(),
+        multipart: Some(store.clone()),
+        cas_store: store,
+        backend: StorageBackend::Local,
+        name: database.display().to_string(),
+        prefix: String::new(),
+    })
 }
 
 /// What one storage-contract check found.

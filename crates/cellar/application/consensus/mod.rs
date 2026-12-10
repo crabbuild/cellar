@@ -90,6 +90,6 @@ pub use cellar_logic::cell_group::{CellHistory, CellId, CellVersion};
 pub use cellar_logic::consensus::{
     ClientId, ClusterId, CommandFailure, CommandId, CommittedVersion, DiskLineage, Durability,
     EngineInstanceId, GroupId, GroupScope, IncarnationId, LogIndex, LogPosition, MemberId,
-    NamespaceId, NodeId, NodeIdentity, ProcessGeneration, ProposalId, Term,
+    NamespaceId, NodeId, NodeIdentity, ProcessGeneration, ProposalId, Refusal, Term,
 };
 pub use cellar_logic::NamespaceMode;

@@ -4733,7 +4733,7 @@ async fn async_main(
                 // exists. Managed mode already waited above.
                 fleet::wait_for_deployment_pointer(&client).await?;
             }
-            let peer_key = peer_auth::load_or_create(&client).await?;
+            let peer_key = PeerAuth::load_or_create(&client).await?;
             let watches_pointer = local_graph.is_none()
                 && !(backend.is_native() && crate::env_vars::flag("CELLAR_NATIVE_DEV", false)?);
             let graph = match local_graph.take() {
@@ -4961,7 +4961,7 @@ async fn async_main(
                 let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
                 crate::wake_format::ensure_ready(&client).await?;
                 let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
-                let peer_key = peer_auth::load_or_create(&client).await?;
+                let peer_key = PeerAuth::load_or_create(&client).await?;
                 let wake = Arc::new(crate::wake::WakeFlusher::new());
                 crate::wake_entry::set_arm_gate(ArmGate {
                     bucket: client.clone(),
@@ -5051,7 +5051,7 @@ async fn async_main(
                 let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
                 crate::wake_format::ensure_ready(&client).await?;
                 let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
-                let peer_key = peer_auth::load_or_create(&client).await?;
+                let peer_key = PeerAuth::load_or_create(&client).await?;
                 (
                     Some(Ownership::Bucket(Arc::new(
                         BucketOwnership::new(
@@ -5721,7 +5721,7 @@ async fn async_main(
         })
         .transpose()?;
     #[cfg(not(cellar_internal_tests))]
-    let fleet_lifecycle = crate::asyncrt::services().raft_lifecycle();
+    let host_services = crate::asyncrt::services();
     let outcome = driver::run(
         driver::PreparedDriver {
             app,
@@ -5768,16 +5768,17 @@ async fn async_main(
         // Joining a host thread belongs to the CLI boundary, after its domain
         // has dropped the tracked core root. Keep the directory lock until then.
         let core_join = tokio::task::spawn_blocking(move || core_thread.join()).await;
-        let outcome = match core_join {
+        let mut outcome = match core_join {
             Ok(Ok(())) => outcome,
             _ => Err(anyhow::anyhow!("core host thread failed while joining")),
         };
+        host_services.report_node_lease(&mut outcome);
         if let Some(operations) = stop_operations {
             operations
                 .joined(&outcome, tokio::runtime::Handle::current())
                 .await;
         }
-        match fleet_lifecycle.take_stop_reporter() {
+        match host_services.raft_lifecycle().take_stop_reporter() {
             Ok(Some(reporter)) => {
                 reporter
                     .joined(&outcome, tokio::runtime::Handle::current())

@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
-    bucket::{Bucket, MultipartMaintenancePolicy},
+    bucket::{open_dev_with_multipart_policy, MultipartMaintenancePolicy},
     sdk::*,
 };
 use cellar_javascript::{EventKind, NodeOptions, Options, Source};
@@ -130,7 +130,7 @@ async fn exercise(
         directory.file_name().unwrap().to_string_lossy()
     );
     let host = backup_campaign::owner(&directory);
-    let bucket = Bucket::open_dev_with_multipart_policy(
+    let bucket = open_dev_with_multipart_policy(
         &directory.join("objects.db"),
         MultipartMaintenancePolicy {
             upload_ttl: if phase == "recover" {

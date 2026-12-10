@@ -51,7 +51,9 @@ pub struct Limits {
     pub max_concurrency: u16,
     pub max_delay_seconds: u32,
     /// `None` disables age-based deletion of messages and transfer receipts.
-    pub retention_ms: Option<Ms>,
+    // `i64`, not this crate's `Ms` alias: the SDK re-exports these limits but
+    // not the alias.
+    pub retention_ms: Option<i64>,
     pub max_admin_batch_size: usize,
 }
 

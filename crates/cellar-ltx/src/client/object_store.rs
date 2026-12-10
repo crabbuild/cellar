@@ -161,233 +161,6 @@ pub struct ObjectStoreConfig {
 }
 
 impl ObjectStoreConfig {
-    /// Construct from a parsed `s3://` URL, mirroring `NewReplicaClientFromURL`
-    /// (s3/replica_client.go:133-314): host → bucket/region/endpoint/path-style
-    /// (or ARN), query-param overrides (camelCase ↔ hyphenated aliases), the
-    /// `AWS_*`/`LITESTREAM_*` env credentials, the `LITESTREAM_S3_ENDPOINT` env
-    /// fallback, and the provider-specific path-style defaults for
-    /// MinIO/Backblaze/Filebase/Supabase.
-    pub fn from_url(parsed: &ParsedReplicaUrl) -> Result<Self> {
-        let host = &parsed.host;
-        let query = &parsed.query;
-
-        // Host → bucket/region/endpoint/forcePathStyle (or ARN access point).
-        let (bucket, mut region, mut endpoint, mut force_path_style) = if host.starts_with("arn:") {
-            (host.clone(), region_from_s3_arn(host), String::new(), false)
-        } else {
-            parse_host(host)
-        };
-
-        let q = Some(query);
-
-        // endpoint query param: ensure scheme, default to path-style for custom
-        // endpoints unless force-path-style is explicitly set to false.
-        let q_endpoint = query.get("endpoint");
-        if !q_endpoint.is_empty() {
-            let (ep, _) = ensure_endpoint_scheme(q_endpoint);
-            endpoint = ep;
-            match bool_query_value(q, &["forcePathStyle", "force-path-style"]) {
-                Some(false) => {}
-                _ => force_path_style = true,
-            }
-        }
-        let q_region = query.get("region");
-        if !q_region.is_empty() {
-            region = q_region.to_string();
-        }
-        if let Some(v) = bool_query_value(q, &["forcePathStyle", "force-path-style"]) {
-            force_path_style = v;
-        }
-        let mut skip_verify = false;
-        if let Some(v) = bool_query_value(q, &["skipVerify", "skip-verify"]) {
-            skip_verify = v;
-        }
-
-        let mut part_size: u64 = 0;
-        let v = query.get("partSize");
-        let v2 = query.get("part-size");
-        if !v.is_empty() {
-            if let Ok(n) = v.parse::<u64>() {
-                if n > 0 {
-                    part_size = n;
-                }
-            }
-        } else if !v2.is_empty() {
-            if let Ok(n) = v2.parse::<u64>() {
-                if n > 0 {
-                    part_size = n;
-                }
-            }
-        }
-
-        if bucket.is_empty() {
-            return Err(Error::Other("bucket required for s3 replica URL".into()));
-        }
-
-        // Track whether forcePathStyle was explicitly set via query param
-        // (s3/replica_client.go:208) — this gates the env-var/provider defaults.
-        let force_path_style_set =
-            !query.get("forcePathStyle").is_empty() || !query.get("force-path-style").is_empty();
-
-        // Static credentials from env (AWS_* preferred, then LITESTREAM_*).
-        let mut access_key_id = String::new();
-        let mut secret_access_key = String::new();
-        if let Some(v) = nonempty_env("AWS_ACCESS_KEY_ID") {
-            access_key_id = v;
-        } else if let Some(v) = nonempty_env("LITESTREAM_ACCESS_KEY_ID") {
-            access_key_id = v;
-        }
-        if let Some(v) = nonempty_env("AWS_SECRET_ACCESS_KEY") {
-            secret_access_key = v;
-        } else if let Some(v) = nonempty_env("LITESTREAM_SECRET_ACCESS_KEY") {
-            secret_access_key = v;
-        }
-        let session_token = nonempty_env("AWS_SESSION_TOKEN")
-            .or_else(|| nonempty_env("LITESTREAM_SESSION_TOKEN"))
-            .unwrap_or_default();
-
-        // LITESTREAM_S3_ENDPOINT env fallback (only when no endpoint yet).
-        if endpoint.is_empty() {
-            if let Some(v) = nonempty_env("LITESTREAM_S3_ENDPOINT") {
-                let (ep, _) = ensure_endpoint_scheme(&v);
-                endpoint = ep;
-                if !force_path_style_set {
-                    force_path_style = true;
-                }
-            }
-        }
-
-        // Provider detection for applying defaults.
-        let is_filebase = replica_url::is_filebase_endpoint(&endpoint);
-        let is_backblaze = replica_url::is_backblaze_endpoint(&endpoint);
-        let is_minio = replica_url::is_minio_endpoint(&endpoint);
-        let is_supabase = replica_url::is_supabase_endpoint(&endpoint);
-        if !force_path_style_set && (is_filebase || is_backblaze || is_minio || is_supabase) {
-            force_path_style = true;
-        }
-
-        Ok(ObjectStoreConfig {
-            bucket,
-            path: parsed.path.clone(),
-            region,
-            endpoint,
-            access_key_id,
-            secret_access_key,
-            session_token,
-            force_path_style,
-            skip_verify,
-            part_size,
-            timestamp_metadata_key: TimestampMetadataKey::default(),
-        })
-    }
-
-    /// Build the backing `Arc<dyn ObjectStore>` for this config. Public so a host
-    /// can build one store for a bucket and share it across many
-    /// [`ObjectStoreClient::with_store`] clients that differ only by key prefix
-    /// — one connection pool for every cell on a node.
-    ///
-    /// An empty `access_key_id` and `secret_access_key` select the ambient AWS
-    /// credential chain, which reads web identity, ECS task credentials, EKS
-    /// Pod Identity, and instance metadata from the process environment. Set
-    /// both fields to keep a caller's own credentials authoritative.
-    pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>> {
-        Ok(self.build_s3()?)
-    }
-
-    /// The concrete S3 store, kept beside the erased one so the paged fault
-    /// path can borrow its credential.
-    pub fn build_s3(&self) -> Result<Arc<AmazonS3>> {
-        if self.bucket.is_empty() {
-            return Err(Error::Other("s3: bucket name is required".into()));
-        }
-
-        let region = if self.region.is_empty() {
-            DEFAULT_REGION.to_string()
-        } else {
-            self.region.clone()
-        };
-
-        // Forward the credential inputs that object_store reads. A bare
-        // `new()` reads no environment, so it falls through to IMDS on EKS,
-        // and `from_env()` would also import endpoint and request settings
-        // that belong to this explicit ObjectStoreConfig. So the allowlist
-        // stops at the credential boundary, and the config below stays
-        // authoritative.
-        //
-        // object_store 0.12.5 takes AWS_WEB_IDENTITY_TOKEN_FILE and
-        // AWS_ROLE_ARN from the process environment rather than from these
-        // builder fields, so that pair changes nothing today. It stays because
-        // the session name and the STS endpoint beside it *are* read from the
-        // builder, and a release that moves the pair to the builder must not
-        // drop this client back to IMDS.
-        let mut builder = AmazonS3Builder::new();
-        for (name, key) in [
-            (
-                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-                AmazonS3ConfigKey::ContainerCredentialsRelativeUri,
-            ),
-            (
-                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-                AmazonS3ConfigKey::ContainerCredentialsFullUri,
-            ),
-            (
-                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-                AmazonS3ConfigKey::ContainerAuthorizationTokenFile,
-            ),
-            (
-                "AWS_WEB_IDENTITY_TOKEN_FILE",
-                AmazonS3ConfigKey::WebIdentityTokenFile,
-            ),
-            ("AWS_ROLE_ARN", AmazonS3ConfigKey::RoleArn),
-            ("AWS_ROLE_SESSION_NAME", AmazonS3ConfigKey::RoleSessionName),
-            ("AWS_ENDPOINT_URL_STS", AmazonS3ConfigKey::StsEndpoint),
-            ("AWS_METADATA_ENDPOINT", AmazonS3ConfigKey::MetadataEndpoint),
-        ] {
-            if let Some(value) = nonempty_env(name) {
-                builder = builder.with_config(key, value);
-            }
-        }
-        let mut builder = builder
-            .with_bucket_name(&self.bucket)
-            .with_region(region)
-            .with_retry(replica_retry_config())
-            // Path-style ⇔ NOT virtual-hosted-style (s3/replica_client.go:258-263).
-            .with_virtual_hosted_style_request(!self.force_path_style)
-            // object_store disables S3 conditional puts by default. Keep the
-            // established ETagMatch behavior, so a user of the returned store
-            // can send PutMode::Create or PutMode::Update. Ordinary replica
-            // PUTs remain unconditional.
-            .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
-
-        if !self.endpoint.is_empty() {
-            // A plaintext or local endpoint must allow HTTP. skip_verify applies
-            // only to TLS certificate validation.
-            let allow_http = self.endpoint.starts_with("http://")
-                || replica_url::is_local_endpoint(&self.endpoint);
-            let client_options = ClientOptions::new()
-                .with_allow_http(allow_http)
-                .with_allow_invalid_certificates(self.skip_verify);
-            builder = builder
-                .with_endpoint(&self.endpoint)
-                .with_client_options(client_options);
-        }
-
-        if !self.access_key_id.is_empty() {
-            builder = builder.with_access_key_id(&self.access_key_id);
-        }
-        if !self.secret_access_key.is_empty() {
-            builder = builder.with_secret_access_key(&self.secret_access_key);
-        }
-        if !self.session_token.is_empty() {
-            builder = builder.with_token(&self.session_token);
-        }
-
-        let store = builder
-            .build()
-            .map_err(|e| Error::Other(format!("s3: build store: {e}").into()))?;
-        Ok(Arc::new(store))
-    }
-
     /// Effective multipart part size (`part_size`, or the 5 MiB default).
     fn effective_part_size(&self) -> usize {
         if self.part_size > 0 {
@@ -396,6 +169,237 @@ impl ObjectStoreConfig {
             MULTIPART_THRESHOLD
         }
     }
+}
+
+// The next three are free functions, not methods: `cellar::sdk` exports
+// `ObjectStoreConfig`, and these name this crate's errors and URL types, which
+// are not SDK types.
+
+/// Construct an [`ObjectStoreConfig`] from a parsed `s3://` URL, mirroring
+/// `NewReplicaClientFromURL` (s3/replica_client.go:133-314): host →
+/// bucket/region/endpoint/path-style (or ARN), query-param overrides
+/// (camelCase ↔ hyphenated aliases), the `AWS_*`/`LITESTREAM_*` env
+/// credentials, the `LITESTREAM_S3_ENDPOINT` env fallback, and the
+/// provider-specific path-style defaults for MinIO/Backblaze/Filebase/Supabase.
+pub fn config_from_url(parsed: &ParsedReplicaUrl) -> Result<ObjectStoreConfig> {
+    let host = &parsed.host;
+    let query = &parsed.query;
+
+    // Host → bucket/region/endpoint/forcePathStyle (or ARN access point).
+    let (bucket, mut region, mut endpoint, mut force_path_style) = if host.starts_with("arn:") {
+        (host.clone(), region_from_s3_arn(host), String::new(), false)
+    } else {
+        parse_host(host)
+    };
+
+    let q = Some(query);
+
+    // endpoint query param: ensure scheme, default to path-style for custom
+    // endpoints unless force-path-style is explicitly set to false.
+    let q_endpoint = query.get("endpoint");
+    if !q_endpoint.is_empty() {
+        let (ep, _) = ensure_endpoint_scheme(q_endpoint);
+        endpoint = ep;
+        match bool_query_value(q, &["forcePathStyle", "force-path-style"]) {
+            Some(false) => {}
+            _ => force_path_style = true,
+        }
+    }
+    let q_region = query.get("region");
+    if !q_region.is_empty() {
+        region = q_region.to_string();
+    }
+    if let Some(v) = bool_query_value(q, &["forcePathStyle", "force-path-style"]) {
+        force_path_style = v;
+    }
+    let mut skip_verify = false;
+    if let Some(v) = bool_query_value(q, &["skipVerify", "skip-verify"]) {
+        skip_verify = v;
+    }
+
+    let mut part_size: u64 = 0;
+    let v = query.get("partSize");
+    let v2 = query.get("part-size");
+    if !v.is_empty() {
+        if let Ok(n) = v.parse::<u64>() {
+            if n > 0 {
+                part_size = n;
+            }
+        }
+    } else if !v2.is_empty() {
+        if let Ok(n) = v2.parse::<u64>() {
+            if n > 0 {
+                part_size = n;
+            }
+        }
+    }
+
+    if bucket.is_empty() {
+        return Err(Error::Other("bucket required for s3 replica URL".into()));
+    }
+
+    // Track whether forcePathStyle was explicitly set via query param
+    // (s3/replica_client.go:208) — this gates the env-var/provider defaults.
+    let force_path_style_set =
+        !query.get("forcePathStyle").is_empty() || !query.get("force-path-style").is_empty();
+
+    // Static credentials from env (AWS_* preferred, then LITESTREAM_*).
+    let mut access_key_id = String::new();
+    let mut secret_access_key = String::new();
+    if let Some(v) = nonempty_env("AWS_ACCESS_KEY_ID") {
+        access_key_id = v;
+    } else if let Some(v) = nonempty_env("LITESTREAM_ACCESS_KEY_ID") {
+        access_key_id = v;
+    }
+    if let Some(v) = nonempty_env("AWS_SECRET_ACCESS_KEY") {
+        secret_access_key = v;
+    } else if let Some(v) = nonempty_env("LITESTREAM_SECRET_ACCESS_KEY") {
+        secret_access_key = v;
+    }
+    let session_token = nonempty_env("AWS_SESSION_TOKEN")
+        .or_else(|| nonempty_env("LITESTREAM_SESSION_TOKEN"))
+        .unwrap_or_default();
+
+    // LITESTREAM_S3_ENDPOINT env fallback (only when no endpoint yet).
+    if endpoint.is_empty() {
+        if let Some(v) = nonempty_env("LITESTREAM_S3_ENDPOINT") {
+            let (ep, _) = ensure_endpoint_scheme(&v);
+            endpoint = ep;
+            if !force_path_style_set {
+                force_path_style = true;
+            }
+        }
+    }
+
+    // Provider detection for applying defaults.
+    let is_filebase = replica_url::is_filebase_endpoint(&endpoint);
+    let is_backblaze = replica_url::is_backblaze_endpoint(&endpoint);
+    let is_minio = replica_url::is_minio_endpoint(&endpoint);
+    let is_supabase = replica_url::is_supabase_endpoint(&endpoint);
+    if !force_path_style_set && (is_filebase || is_backblaze || is_minio || is_supabase) {
+        force_path_style = true;
+    }
+
+    Ok(ObjectStoreConfig {
+        bucket,
+        path: parsed.path.clone(),
+        region,
+        endpoint,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        force_path_style,
+        skip_verify,
+        part_size,
+        timestamp_metadata_key: TimestampMetadataKey::default(),
+    })
+}
+
+/// Build the backing `Arc<dyn ObjectStore>` for `config`. Public so a host
+/// can build one store for a bucket and share it across many
+/// [`ObjectStoreClient::with_store`] clients that differ only by key prefix
+/// — one connection pool for every cell on a node.
+///
+/// An empty `access_key_id` and `secret_access_key` select the ambient AWS
+/// credential chain, which reads web identity, ECS task credentials, EKS
+/// Pod Identity, and instance metadata from the process environment. Set
+/// both fields to keep a caller's own credentials authoritative.
+pub fn build_store(config: &ObjectStoreConfig) -> Result<Arc<dyn ObjectStore>> {
+    Ok(build_s3(config)?)
+}
+
+/// The concrete S3 store, kept beside the erased one so the paged fault
+/// path can borrow its credential.
+pub fn build_s3(config: &ObjectStoreConfig) -> Result<Arc<AmazonS3>> {
+    if config.bucket.is_empty() {
+        return Err(Error::Other("s3: bucket name is required".into()));
+    }
+
+    let region = if config.region.is_empty() {
+        DEFAULT_REGION.to_string()
+    } else {
+        config.region.clone()
+    };
+
+    // Forward the credential inputs that object_store reads. A bare
+    // `new()` reads no environment, so it falls through to IMDS on EKS,
+    // and `from_env()` would also import endpoint and request settings
+    // that belong to this explicit ObjectStoreConfig. So the allowlist
+    // stops at the credential boundary, and the config below stays
+    // authoritative.
+    //
+    // object_store 0.12.5 takes AWS_WEB_IDENTITY_TOKEN_FILE and
+    // AWS_ROLE_ARN from the process environment rather than from these
+    // builder fields, so that pair changes nothing today. It stays because
+    // the session name and the STS endpoint beside it *are* read from the
+    // builder, and a release that moves the pair to the builder must not
+    // drop this client back to IMDS.
+    let mut builder = AmazonS3Builder::new();
+    for (name, key) in [
+        (
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            AmazonS3ConfigKey::ContainerCredentialsRelativeUri,
+        ),
+        (
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            AmazonS3ConfigKey::ContainerCredentialsFullUri,
+        ),
+        (
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            AmazonS3ConfigKey::ContainerAuthorizationTokenFile,
+        ),
+        (
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            AmazonS3ConfigKey::WebIdentityTokenFile,
+        ),
+        ("AWS_ROLE_ARN", AmazonS3ConfigKey::RoleArn),
+        ("AWS_ROLE_SESSION_NAME", AmazonS3ConfigKey::RoleSessionName),
+        ("AWS_ENDPOINT_URL_STS", AmazonS3ConfigKey::StsEndpoint),
+        ("AWS_METADATA_ENDPOINT", AmazonS3ConfigKey::MetadataEndpoint),
+    ] {
+        if let Some(value) = nonempty_env(name) {
+            builder = builder.with_config(key, value);
+        }
+    }
+    let mut builder = builder
+        .with_bucket_name(&config.bucket)
+        .with_region(region)
+        .with_retry(replica_retry_config())
+        // Path-style ⇔ NOT virtual-hosted-style (s3/replica_client.go:258-263).
+        .with_virtual_hosted_style_request(!config.force_path_style)
+        // object_store disables S3 conditional puts by default. Keep the
+        // established ETagMatch behavior, so a user of the returned store
+        // can send PutMode::Create or PutMode::Update. Ordinary replica
+        // PUTs remain unconditional.
+        .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
+
+    if !config.endpoint.is_empty() {
+        // A plaintext or local endpoint must allow HTTP. skip_verify applies
+        // only to TLS certificate validation.
+        let allow_http = config.endpoint.starts_with("http://")
+            || replica_url::is_local_endpoint(&config.endpoint);
+        let client_options = ClientOptions::new()
+            .with_allow_http(allow_http)
+            .with_allow_invalid_certificates(config.skip_verify);
+        builder = builder
+            .with_endpoint(&config.endpoint)
+            .with_client_options(client_options);
+    }
+
+    if !config.access_key_id.is_empty() {
+        builder = builder.with_access_key_id(&config.access_key_id);
+    }
+    if !config.secret_access_key.is_empty() {
+        builder = builder.with_secret_access_key(&config.secret_access_key);
+    }
+    if !config.session_token.is_empty() {
+        builder = builder.with_token(&config.session_token);
+    }
+
+    let store = builder
+        .build()
+        .map_err(|e| Error::Other(format!("s3: build store: {e}").into()))?;
+    Ok(Arc::new(store))
 }
 
 /// Returns `Some(value)` for a non-empty env var, else `None`. Mirrors Go's
@@ -637,7 +641,7 @@ impl ObjectStoreClient {
 
     async fn s3(&self) -> Result<&Arc<AmazonS3>> {
         self.s3
-            .get_or_try_init(|| async { self.config.build_s3() })
+            .get_or_try_init(|| async { build_s3(&self.config) })
             .await
     }
 
