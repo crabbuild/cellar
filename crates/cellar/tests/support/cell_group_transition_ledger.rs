@@ -2,7 +2,10 @@
 
 //! Reconcile every acknowledged business command after both topology changes.
 use super::*;
-use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::hosting::{
+    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator, RuntimeError,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[derive(Clone)]
 struct Entry {
@@ -104,8 +107,10 @@ async fn read(
             match result {
                 Err(error)
                     if matches!(
-                        error.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::NotFound | RuntimeError::NotReady)
+                        dispatch_fault(error.as_ref()),
+                        Some(DispatchFault::Runtime(
+                            RuntimeError::NotFound | RuntimeError::NotReady
+                        ))
                     ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -177,7 +182,7 @@ pub(super) async fn closed(cached: &[Cached]) -> Result<()> {
             )
             .await;
         ensure!(
-            matches!(response, Err(error) if matches!(error.as_ref(), CellDispatchError::Runtime(RuntimeError::Closed))),
+            matches!(response, Err(error) if matches!(dispatch_fault(error.as_ref()), Some(DispatchFault::Runtime(RuntimeError::Closed)))),
             "a stopped native handle reopened application admission"
         );
     }

@@ -5,7 +5,7 @@
 use super::*;
 use crate::raft::cell_groups::{
     CellCommandRequest, CellCommandResponse, CellEffectAuthority, CellReadConsistency,
-    CellRoutingLimits, EffectSummary,
+    CellRoutingLimits, DispatchFailure, DispatchFault, EffectSummary,
 };
 use crate::raft::effects::{outbox, scan::DueEffect, RaftDeliveryRequest, RaftEffectSink};
 use cellar_logic::consensus::{CommandFailure, CommandId, Durability};
@@ -291,8 +291,12 @@ pub(super) async fn run(
             )
             .await
             .map_err(|error| match error {
-                CellDispatchError::Runtime(error) => Error::Runtime(error),
-                CellDispatchError::Execution(error) => Error::Execution(error),
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => {
+                    Error::Runtime(error)
+                }
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(error))) => {
+                    Error::Execution(error)
+                }
                 other => Error::InvocationSettlement(Box::new(other)),
             })?;
             return Ok(true);

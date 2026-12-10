@@ -31,8 +31,9 @@ use cellar::raft::hosting::{
     NativeRaftCells, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
     RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
     RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
-    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{consensus::*, *};
 use public_node::graph;
 use serde_json::Value;
@@ -343,10 +344,10 @@ async fn ready_counter(service: &RaftCells, history: GroupHistory, local: Member
                     Err(error)
                         if !error.ambiguous
                             && matches!(
-                                error.cause.as_ref(),
-                                CellDispatchError::Runtime(
+                                dispatch_fault(error.cause.as_ref()),
+                                Some(DispatchFault::Runtime(
                                     RuntimeError::NotLeader | RuntimeError::NotReady
-                                )
+                                ))
                             ) =>
                     {
                         break

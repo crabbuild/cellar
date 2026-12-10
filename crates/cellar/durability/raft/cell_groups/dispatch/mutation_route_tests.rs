@@ -20,19 +20,23 @@ async fn backoff_retains_original_deadline_and_owner() -> anyhow::Result<()> {
     .await?;
     assert!(matches!(
         result,
-        Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+        Err(CellDispatchError::Failed(DispatchFailure(
+            DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+        )))
     ));
     assert!(token.mono_ms()? >= deadline);
     assert!(matches!(
         backoff(&token, deadline, 1, 3).now_or_never(),
-        Some(Err(CellDispatchError::Runtime(
-            RuntimeError::DeadlineExceeded
-        )))
+        Some(Err(CellDispatchError::Failed(DispatchFailure(
+            DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+        ))))
     ));
     domain.shutdown().await;
     assert!(matches!(
         backoff(&token, u64::MAX, 1, 3).now_or_never(),
-        Some(Err(CellDispatchError::Runtime(RuntimeError::Closed)))
+        Some(Err(CellDispatchError::Failed(DispatchFailure(
+            DispatchFault::Runtime(RuntimeError::Closed)
+        ))))
     ));
     Ok(())
 }

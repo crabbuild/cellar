@@ -4,8 +4,10 @@
 use super::*;
 use crate::managed_fixture::movement::*;
 use cellar::raft::hosting::{
-    CellGroupStartupError, LearnerActivation, NodeRaft, RaftCellsOperator,
+    CellGroupControllerError, CellGroupStartupError, LearnerActivation, NodeRaft,
+    RaftCellsOperator, RuntimeError,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "cell_group_managed_discovery.rs"]
@@ -375,12 +377,12 @@ async fn verify_cold_joined_voter(
         ensure!(
             refusal.refusal() == Some(&CommandFailure::VersionUnavailable)
                 || matches!(
-                    refusal.as_ref(),
-                    CellDispatchError::Runtime(
+                    dispatch_fault(refusal.as_ref()),
+                    Some(DispatchFault::Runtime(
                         RuntimeError::NotReady
                             | RuntimeError::NotLeader
                             | RuntimeError::DeadlineExceeded
-                    )
+                    ))
                 ),
             "unexpected cold-start read failure: {refusal:?}"
         );

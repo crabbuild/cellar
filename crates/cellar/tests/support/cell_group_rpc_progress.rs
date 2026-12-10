@@ -3,7 +3,8 @@
 //! A proven callback is independent of later apply work for another cell.
 
 use super::*;
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{CellGroupControllerError, RaftCellsOperator, RaftCloseError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use sha2::{Digest, Sha256};
 use std::sync::Condvar;
 
@@ -459,7 +460,7 @@ async fn run_mode_with_workers(
                 }));
                 let error = other.command(&add, b"{}".to_vec(), interleaving::command(189, 1, Durability::Quorum)?).await.err().context("capture task failure acknowledged")?;
                 ensure!(error.ambiguous && error.command == interleaving::command(189, 1, Durability::Quorum)?.id, "lost original capture identity: {error:?}");
-                ensure!(matches!(error.cause.as_ref(), CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Unavailable))), "capture failure remained serving: {error:?}");
+                ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Refused(CommandFailure::Unavailable)))), "capture failure remained serving: {error:?}");
                 ensure!(captures.load(Ordering::Acquire) == 1, "capture task failure replayed callback");
                 let closed = cellar::asyncrt::timeout(TIMEOUT, RaftCellsOperator::new(&cluster.hosts[0]).close()).await?.err().context("fatal capture failure lost close error")?;
                 ensure!(matches!(closed.controller.as_deref(), Some(CellGroupControllerError::Command(_))), "capture failure lost controller custody: {closed:?}");

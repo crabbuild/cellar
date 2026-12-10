@@ -4,7 +4,8 @@
 use super::*;
 use cellar::fleet::management::RaftFleetTransitionSealRequest;
 use cellar::raft::hosting::{
-    CellGroupBirthSpec, FleetRequestIdentity, InitialMember, RaftCellsOperator, RouteEpoch,
+    CellGroupBirthSpec, FleetCatalogError, FleetRequestIdentity, InitialMember, RaftCellsOperator,
+    RouteEpoch,
 };
 use cellar::raft::verification::FleetHistoryState;
 use cellar_logic::raft_fleet::{LedgerError, ResourceKind};

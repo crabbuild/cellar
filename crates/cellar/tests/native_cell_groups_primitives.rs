@@ -6,7 +6,8 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::RpcData;
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::ExecutionError;
 use cellar::sdk::{
     consensus::*, Application, Cell, Context, HandlerFuture, Invocation, Output, RaftClass,
@@ -2443,7 +2444,10 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
                 .await
                 .err()
                 .context("unfinished write must refuse publication")?;
-            ensure!(error.to_string().contains("unfinished SQL write cursor"));
+            // A dispatch failure's text names only its condition; the refusal
+            // reason is in its source chain.
+            ensure!(anyhow::Chain::new(&error)
+                .any(|cause| cause.to_string().contains("unfinished SQL write cursor")));
             // Teardown already owns/finalized the raw VM. This drop is outside
             // any installed SQL turn and cannot touch SQLite or another cell.
             drop(held_sql_write.lock().unwrap().take());
@@ -3270,7 +3274,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                         id: options(223)?.id, contract: sequence.clone(), input: interrupted_input.clone(),
                         durability: Durability::Quorum,
                     }, TIMEOUT).await;
-                    ensure!(matches!(pending, Err(error) if matches!(&*error, CellDispatchError::Execution(ExecutionError::Uncertain))), "unfinished RPC must not become an absent or completed receipt");
+                    ensure!(matches!(pending, Err(error) if error.is_uncertain()), "unfinished RPC must not become an absent or completed receipt");
                     let handle = RaftCellsOperator::new(&cluster.hosts[target]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     let destination = (target + 1) % 3;
@@ -3323,8 +3327,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                     match recovered.receipt(request.clone(), TIMEOUT).await {
                         Ok(proof) if proof.receipt().is_some() => break Ok::<_, anyhow::Error>(proof),
                         Ok(_) => (),
-                        Err(error) if matches!(&*error, CellDispatchError::Execution(ExecutionError::Uncertain)
-                            | CellDispatchError::Runtime(RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded)) => (),
+                        Err(error) if matches!(dispatch_fault(&error), Some(DispatchFault::Execution(ExecutionError::Uncertain) | DispatchFault::Runtime(RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::Overloaded))) => (),
                         Err(error) => return Err(error.into()),
                     }
                     cellar::asyncrt::sleep(Duration::from_millis(20)).await;
@@ -3429,7 +3432,7 @@ async fn run_native_cell_rpc(rooted: bool, store: Arc<catalog_fault::Store>) -> 
                     let pending = recovered.receipt(CellReceiptRequest {
                         id: multiple(205)?.id, contract: sync.clone(), input: lost_input.clone(), durability: Durability::Quorum,
                     }, TIMEOUT).await;
-                    ensure!(matches!(pending, Err(error) if matches!(&*error, CellDispatchError::Execution(ExecutionError::Uncertain))));
+                    ensure!(matches!(pending, Err(error) if error.is_uncertain()));
                     let handle = RaftCellsOperator::new(&cluster.hosts[destination]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     let successor = (destination + 1) % 3;

@@ -5,7 +5,7 @@ use super::remote_queries::{dispatcher, gateways, invocation, keys, wait_for};
 use super::*;
 use cellar::peer_auth::PeerAuth;
 use cellar::raft::hosting::RaftPeerNode;
-use cellar::raft::verification::cell_groups::CellQueryRouting;
+use cellar::raft::verification::cell_groups::{dispatch_fault, CellQueryRouting, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -181,21 +181,23 @@ pub(crate) async fn nonmember_controller_queries(rooted: bool) -> Result<()> {
         CellDispatchError::Version(cellar::application::consensus::VersionError::WrongHistory)
     ));
     assert!(matches!(
-        controller
-            .query(
-                query(
-                    &a,
-                    CellQueryConsistency::Linearizable,
-                    CellQueryRouting::Local
-                )?,
-                fixture.cell_options(&a).await?,
-            )?
-            .response()
-            .await
-            .err()
-            .context("explicit local route has no replica")?
-            .as_ref(),
-        CellDispatchError::Runtime(RuntimeError::NotFound)
+        dispatch_fault(
+            controller
+                .query(
+                    query(
+                        &a,
+                        CellQueryConsistency::Linearizable,
+                        CellQueryRouting::Local
+                    )?,
+                    fixture.cell_options(&a).await?,
+                )?
+                .response()
+                .await
+                .err()
+                .context("explicit local route has no replica")?
+                .as_ref()
+        ),
+        Some(DispatchFault::Runtime(RuntimeError::NotFound))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     wait_for(async || Ok(transport.usage().query_items == 0 && dispatch.usage().0 == 0)).await?;
@@ -549,8 +551,11 @@ pub(crate) async fn nonmember_queries() -> Result<()> {
         assert!(matches!(
             removed
                 .execute_remote(&router.transport, MemberId::new(1)?)
-                .await,
-            Err(CellDispatchError::Transport(TransportError::UnknownGroup))
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::UnknownGroup))
         ));
         drop(removed);
         assert_eq!(dispatch.usage(), (0, 0));
@@ -625,8 +630,8 @@ pub(crate) async fn nonmember_query_revocation(replace_route: bool) -> Result<()
             // discovery view superseded while the remote SQL callback ran.
             release.send(())?;
             assert!(matches!(
-                waiter.await?,
-                Err(CellDispatchError::Transport(TransportError::StalePeer))
+                waiter.await?.as_ref().err().and_then(dispatch_fault),
+                Some(DispatchFault::Transport(TransportError::StalePeer))
             ));
         } else {
             fixture.transports[0].revoke_query_origin(

@@ -913,7 +913,7 @@ async fn exercise(
                     .group(cluster.history)?
                     .status()
                     .await,
-                Err(cellar::application::consensus::RuntimeError::NotFound)
+                Err(cellar::raft::hosting::RuntimeError::NotFound)
             ));
             ensure!(!RaftCellsOperator::new(host).is_closed());
         }

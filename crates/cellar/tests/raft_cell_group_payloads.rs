@@ -8,7 +8,7 @@ use cell_groups::{
     CellGroupPayloadCollectionLimits, CellGroupPayloadError as Error, CellGroupPayloadLimits,
     CellGroupPayloadPool, CellGroupPayloadStore,
 };
-use cellar::raft::hosting::{Catalog, CatalogOptions};
+use cellar::raft::hosting::{Catalog, CatalogError, CatalogOptions};
 use cellar::raft::verification::*;
 use cellar::sdk::consensus::*;
 use futures_util::{stream::BoxStream, TryStreamExt};

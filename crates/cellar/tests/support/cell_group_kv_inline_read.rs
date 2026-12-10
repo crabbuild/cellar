@@ -237,8 +237,8 @@ pub(super) async fn qualify_boundaries(
             error
                 .downcast_ref::<Arc<CellCommandError>>()
                 .is_some_and(|error| matches!(
-                    &*error.cause,
-                    CellDispatchError::Execution(ExecutionError::Storage(cause))
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Storage(cause)))
                         if cause.chain().any(|cause| {
                             cause.downcast_ref::<RuntimeError>() == Some(&RuntimeError::DeadlineExceeded)
                         })

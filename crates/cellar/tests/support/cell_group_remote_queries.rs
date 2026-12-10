@@ -3,6 +3,7 @@
 //! Shared catalog dispatch over the production query TLS lane and SQL owners.
 use super::*;
 use cellar::raft::hosting::{RaftPeerNode, VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use futures_util::FutureExt;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -330,8 +331,8 @@ pub(crate) async fn remote_queries() -> Result<()> {
             expected
         );
         assert!(matches!(
-            first.retry().await,
-            Err(CellDispatchError::Routing(CellRoutingError {
+            first.retry().await.as_ref().err().and_then(dispatch_fault),
+            Some(DispatchFault::Routing(CellRoutingError {
                 reason: CellRoutingFailure::AttemptsExhausted,
                 ..
             }))
@@ -423,8 +424,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
             )
             .await?;
             assert!(matches!(
-                wrong.execute_remote(source, leader).await,
-                Err(CellDispatchError::Transport(TransportError::Query(
+                wrong
+                    .execute_remote(source, leader)
+                    .await
+                    .as_ref()
+                    .err()
+                    .and_then(dispatch_fault),
+                Some(DispatchFault::Transport(TransportError::Query(
                     CommandFailure::WrongIncarnation
                 )))
             ));
@@ -458,8 +464,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
         .await
         .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         assert!(matches!(
-            wrong.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::Authentication))
+            wrong
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::Authentication))
         ));
         drop(wrong);
         // Dropping the host registration refuses new reads; transport does not
@@ -551,8 +562,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         let before = calls.load(Ordering::SeqCst);
         assert!(matches!(
-            stale.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::Query(
+            stale
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::Query(
                 CommandFailure::Unavailable
             )))
         ));
@@ -567,8 +583,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
         );
         assert_eq!(stale.attempt().context("redirect")?.ordinal(), 2);
         assert!(matches!(
-            stale.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::UnknownGroup))
+            stale
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::UnknownGroup))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), before);
         drop(stale);

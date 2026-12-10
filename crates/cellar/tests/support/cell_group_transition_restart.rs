@@ -5,6 +5,7 @@
 use super::*;
 use cellar::raft::hosting::{
     Catalog, CatalogOptions, FleetCatalog, RaftCellsOperator, ReopenedManagedCellGroupTransition,
+    RuntimeError,
 };
 use std::{cell::RefCell, collections::BTreeSet};
 

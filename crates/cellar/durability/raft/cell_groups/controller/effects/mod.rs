@@ -85,13 +85,13 @@ impl CellGroupController {
             .0
             .effects
             .lock()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         if effects
             .as_ref()
             .and_then(|config| config.namespaces.get(&dispatcher.namespace()))
             .is_none_or(|entry| entry.schema != class.schema_digest())
         {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 cellar_logic::consensus::CommandFailure::UnsupportedCapability,
             )));
         }

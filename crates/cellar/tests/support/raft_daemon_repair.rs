@@ -3,11 +3,12 @@
 //! Failed voter replacement owned by a surviving Active voter in the lab.
 use super::*;
 use cellar::raft::hosting::{
-    FleetBootBinding, FleetDockerIsolation, FleetDockerResourcePolicy, FleetDockerResources,
-    FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
-    FleetMovementService, FleetMovementServiceOptions, FleetMovementServiceStatus, FleetNodeHealth,
-    FleetNodeState, FleetResourceBounds, FleetTopologyPolicy, NativeRaftNode, NodeRaft,
-    RaftCellsOperator, RaftCellsServices, RaftManagedHostOptions,
+    FleetBootBinding, FleetCatalogError, FleetDockerIsolation, FleetDockerResourcePolicy,
+    FleetDockerResources, FleetFailureDetectionOptions, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetMovementService, FleetMovementServiceOptions,
+    FleetMovementServiceStatus, FleetNodeHealth, FleetNodeState, FleetResourceBounds,
+    FleetTopologyPolicy, NativeRaftNode, NodeRaft, RaftCellsOperator, RaftCellsServices,
+    RaftManagedHostOptions,
 };
 
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_REPAIR_GATE";

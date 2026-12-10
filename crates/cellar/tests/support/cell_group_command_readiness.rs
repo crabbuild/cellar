@@ -2,6 +2,7 @@
 
 //! A committed shared-group entry can temporarily precede physical apply.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 struct Release(Option<std::sync::mpsc::SyncSender<()>>);
 
@@ -117,8 +118,8 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
                         .context("original readiness deadline")?;
                     anyhow::ensure!(
                         matches!(
-                            failure.cause.as_ref(),
-                            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                            dispatch_fault(failure.cause.as_ref()),
+                            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                         ),
                         "{failure:?}"
                     );

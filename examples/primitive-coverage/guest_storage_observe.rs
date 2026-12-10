@@ -23,10 +23,10 @@ use axum::{
     Json, Router,
 };
 use cellar::raft::hosting::{
-    FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration,
+    FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration, RuntimeError,
 };
 use cellar::sdk::{
-    consensus::{CellId, NodeIdentity, RaftCells, RuntimeError},
+    consensus::{CellId, NodeIdentity, RaftCells},
     ExecutionDomain,
 };
 use futures_util::future::{select, Either};

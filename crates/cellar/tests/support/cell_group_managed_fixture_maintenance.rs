@@ -4,9 +4,9 @@
 
 use super::{movement::*, *};
 use cellar::raft::hosting::{
-    fleet_capacity_profile_digest, FleetCapacityAttestation, FleetNodeState, FleetRequestIdentity,
-    LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
-    RaftGroupPlacement,
+    fleet_capacity_profile_digest, FleetCapacityAttestation, FleetCatalogError, FleetNodeState,
+    FleetRequestIdentity, InspectionError, LeadershipTransfer, LogOpenMode, NodeRaft,
+    RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RuntimeError,
 };
 use cellar::raft::verification::{
     FleetRestartGateRequest, FleetRestartHistoryProgress, FleetRestartOfflineRequest,

@@ -2,7 +2,9 @@
 
 //! Removing a voter must not confuse joined shutdown with completed reclamation.
 use super::*;
-use cellar::raft::hosting::{FleetMovementPhase, LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{
+    FleetMovementPhase, LeadershipTransfer, RaftCellsOperator, RuntimeError,
+};
 use managed_fixture::{leader, movement, seed_cells, ManagedCluster};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);

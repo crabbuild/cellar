@@ -5,7 +5,7 @@ use super::*;
 use crate::application::consensus::RegistrationError;
 use crate::raft::cell_groups::{
     CellDispatchError as Error, CellQueryInvocation, CellQueryResponse, CellQueryRouting,
-    CellSqlOptions,
+    CellSqlOptions, DispatchFailure, DispatchFault,
 };
 use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::raft::storage::LogError;
@@ -40,7 +40,7 @@ impl QueryHandoff {
         let mut slot = self
             .response
             .lock()
-            .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| Error::runtime(RuntimeError::Closed))?;
         if slot.is_some() {
             return Err(Error::Invalid("duplicate primary query handoff"));
         }
@@ -58,7 +58,7 @@ impl QueryHandoff {
         let response = self
             .response
             .lock()
-            .map_err(|_| Error::Runtime(RuntimeError::Closed))?
+            .map_err(|_| Error::runtime(RuntimeError::Closed))?
             .take();
         if response.is_some() {
             invocation.validate_query_result(&self.attempt)?;
@@ -73,11 +73,13 @@ fn wait_for_primary(error: &Error) -> bool {
     retryable(error)
         || matches!(
             error,
-            Error::Routing(crate::raft::cell_groups::CellRoutingError {
-                reason: crate::raft::cell_groups::CellRoutingFailure::AttemptsExhausted
-                    | crate::raft::cell_groups::CellRoutingFailure::Deadline,
-                ..
-            })
+            Error::Failed(DispatchFailure(DispatchFault::Routing(
+                crate::raft::cell_groups::CellRoutingError {
+                    reason: crate::raft::cell_groups::CellRoutingFailure::AttemptsExhausted
+                        | crate::raft::cell_groups::CellRoutingFailure::Deadline,
+                    ..
+                }
+            )))
         )
 }
 
@@ -127,7 +129,7 @@ pub(super) async fn execute(
                 let now = shared
                     .domain
                     .mono_ms()
-                    .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+                    .map_err(|_| Error::runtime(RuntimeError::Closed))?;
                 let remaining = invocation.deadline_ms().saturating_sub(now);
                 // Leave time for other trusted replicas after a blackholed peer.
                 Duration::from_millis((remaining / (members.len() - n) as u64).max(1))
@@ -154,10 +156,10 @@ pub(super) async fn execute(
         let timer = shared
             .domain
             .sleep_until(invocation.deadline_ms())
-            .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| Error::runtime(RuntimeError::Closed))?;
         let status = crate::asyncrt::select! {
             status = runtime.status(history) => status,
-            _ = timer => return Err(Error::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => return Err(Error::runtime(RuntimeError::DeadlineExceeded)),
         };
         let hint = match status {
             Ok(status) => status
@@ -165,7 +167,7 @@ pub(super) async fn execute(
                 .and_then(|member| MemberId::new(member).ok())
                 .or(invocation.leader_hint()),
             Err(RuntimeError::NotFound) => invocation.leader_hint(),
-            Err(error) => return Err(Error::Runtime(error)),
+            Err(error) => return Err(Error::runtime(error)),
         };
         if let Some(leader) = hint.filter(|leader| !members.contains(leader)) {
             invocation.retry().await?;
@@ -215,16 +217,16 @@ impl Destination<'_> {
                 if !self
                     .refresh_router(route.history, deadline)
                     .await
-                    .map_err(Error::Runtime)?
+                    .map_err(Error::runtime)?
                 {
                     return Ok(None);
                 }
                 self.transport
                     .cell_query_candidates(route, maximum, None, None, prefer_leader)
                     .map(Some)
-                    .map_err(Error::Transport)
+                    .map_err(Error::transport)
             }
-            result => result.map(Some).map_err(Error::Transport),
+            result => result.map(Some).map_err(Error::transport),
         }
     }
 
@@ -257,14 +259,14 @@ impl Destination<'_> {
             .shared
             .domain
             .mono_ms()
-            .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| Error::runtime(RuntimeError::Closed))?;
         let tickets = (invocation.maximum_attempts() - ordinal + 1).min(members.len());
         let delay = (invocation.deadline_ms().saturating_sub(now) / tickets as u64).max(1);
         let timer = self
             .shared
             .domain
             .sleep_until(now.saturating_add(delay))
-            .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| Error::runtime(RuntimeError::Closed))?;
         // Consume one original ticket. Its immutable request/admission are shared,
         // never a copied retry bank. The first reader keeps the original deadline
         // while a bounded serial fallback lane can rescue a stalled replica.
@@ -362,12 +364,12 @@ impl Destination<'_> {
                     .shared
                     .groups
                     .contains(&route.history)
-                    .map_err(Error::Runtime)? =>
+                    .map_err(Error::runtime)? =>
             {
                 Some(group.identity().member)
             }
             Ok(_) | Err(LogError::NotFound) => None,
-            Err(error) => return Err(Error::Runtime(RuntimeError::Storage(error))),
+            Err(error) => return Err(Error::runtime(RuntimeError::Storage(error))),
         };
         if let Some(local) = local {
             self.local_members(invocation, route, local, false)
@@ -393,15 +395,15 @@ impl Destination<'_> {
                 .shared
                 .domain
                 .sleep_until(invocation.deadline_ms())
-                .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+                .map_err(|_| Error::runtime(RuntimeError::Closed))?;
             let status = crate::asyncrt::select! {
                 status = self.runtime.status(route.history) => status,
-                _ = timer => return Err(Error::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => return Err(Error::runtime(RuntimeError::DeadlineExceeded)),
             };
             match status {
                 Ok(status) => status.leader.and_then(|member| MemberId::new(member).ok()),
                 Err(RuntimeError::NotFound | RuntimeError::NotReady) => None,
-                Err(error) => return Err(Error::Runtime(error)),
+                Err(error) => return Err(Error::runtime(error)),
             }
         } else {
             None
@@ -417,7 +419,7 @@ impl Destination<'_> {
             // installed. Missing routing metadata never grants remote access.
             Err(TransportError::UnknownGroup) => Ok(vec![local]),
             result => {
-                let mut members = result.map_err(Error::Transport)?;
+                let mut members = result.map_err(Error::transport)?;
                 // A linearizable read prefers the current leader (RO-10): the
                 // candidate plan leads with it, and trusted followers remain
                 // fallbacks within the same deadline and attempt bank. Other
@@ -448,9 +450,9 @@ impl Destination<'_> {
                 .shared
                 .groups
                 .contains(&execution.attempt().route().history)
-                .map_err(Error::Runtime)?
+                .map_err(Error::runtime)?
             {
-                return Err(Error::Runtime(RuntimeError::NotFound));
+                return Err(Error::runtime(RuntimeError::NotFound));
             }
             execution
                 .execute_retained(
@@ -519,7 +521,7 @@ impl Destination<'_> {
                         .shared
                         .domain
                         .mono_ms()
-                        .map_err(|_| Error::Runtime(RuntimeError::Closed))?;
+                        .map_err(|_| Error::runtime(RuntimeError::Closed))?;
                     let remaining = invocation.deadline_ms().saturating_sub(now);
                     let tickets = (invocation.maximum_attempts().saturating_sub(ordinal) + 1)
                         .min(members.len() - index)
@@ -537,7 +539,7 @@ impl Destination<'_> {
                     superseded_route = response.is_none();
                     response.ok_or_else(superseded)
                 } else {
-                    Err(Error::Runtime(RuntimeError::NotFound))
+                    Err(Error::runtime(RuntimeError::NotFound))
                 }
             }
             .await;
@@ -559,7 +561,7 @@ impl Destination<'_> {
                         match self.refresh_router(history, invocation.deadline_ms()).await {
                             Ok(current) => !current,
                             Err(RuntimeError::NotFound) => false,
-                            Err(error) => return Err(Error::Runtime(error)),
+                            Err(error) => return Err(Error::runtime(error)),
                         }
                     } else {
                         // A slow replica supplies no relocation evidence. Try
@@ -628,12 +630,12 @@ impl Destination<'_> {
                     .shared
                     .groups
                     .contains(&history)
-                    .map_err(Error::Runtime)? =>
+                    .map_err(Error::runtime)? =>
             {
                 (group.identity().member == member, false)
             }
             Ok(_) | Err(LogError::NotFound) => (false, true),
-            Err(error) => return Err(Error::Runtime(RuntimeError::Storage(error))),
+            Err(error) => return Err(Error::runtime(RuntimeError::Storage(error))),
         };
         if router {
             self.transport.note_managed_router(history);
@@ -645,10 +647,10 @@ impl Destination<'_> {
                     match self.refresh_router(history, attempt.deadline_ms()).await {
                         Ok(true) | Err(RuntimeError::NotFound) => (),
                         Ok(false) => return Ok(None),
-                        Err(error) => return Err(Error::Runtime(error)),
+                        Err(error) => return Err(Error::runtime(error)),
                     }
                 }
-                Err(error) => return Err(Error::Transport(error)),
+                Err(error) => return Err(Error::transport(error)),
             }
         }
         if !is_local {
@@ -656,8 +658,8 @@ impl Destination<'_> {
                 .refresh_cell_query_endpoint(route, member, router, attempt.deadline_ms())
                 .await
                 .map_err(|error| match error {
-                    TransportError::Runtime(error) => Error::Runtime(error),
-                    error => Error::Transport(error),
+                    TransportError::Runtime(error) => Error::runtime(error),
+                    error => Error::transport(error),
                 })?;
         }
         Ok(Some(is_local))
@@ -678,9 +680,9 @@ impl Destination<'_> {
             .shared
             .groups
             .contains(&history)
-            .map_err(Error::Runtime)?
+            .map_err(Error::runtime)?
         {
-            return Err(Error::Runtime(RuntimeError::NotFound));
+            return Err(Error::runtime(RuntimeError::NotFound));
         }
         invocation
             .execute_retained(
@@ -714,7 +716,7 @@ fn trace_failed_attempt(
 /// A stale placement without a selected successor remains the transient
 /// `NotReady` it was before: a recovery or transition has not yet published.
 fn superseded() -> Error {
-    Error::Runtime(RuntimeError::NotReady)
+    Error::runtime(RuntimeError::NotReady)
 }
 
 fn unavailable(failure: &CommandFailure) -> bool {
@@ -729,25 +731,27 @@ fn unavailable(failure: &CommandFailure) -> bool {
 
 pub(super) fn retryable(error: &Error) -> bool {
     match error {
-        Error::Runtime(
+        Error::Failed(DispatchFailure(DispatchFault::Runtime(
             RuntimeError::NotLeader
             | RuntimeError::NotReady
             | RuntimeError::NotFound
             | RuntimeError::DeadlineExceeded
             | RuntimeError::Overloaded,
-        )
+        )))
         | Error::Registration(RegistrationError::UnknownOperation(_)) => true,
-        Error::Execution(crate::raft::execution::ExecutionError::Refused(failure)) => {
-            unavailable(failure)
-        }
-        Error::Transport(TransportError::Query(failure)) => unavailable(failure),
-        Error::Transport(
+        Error::Failed(DispatchFailure(DispatchFault::Execution(
+            crate::raft::execution::ExecutionError::Refused(failure),
+        ))) => unavailable(failure),
+        Error::Failed(DispatchFailure(DispatchFault::Transport(TransportError::Query(
+            failure,
+        )))) => unavailable(failure),
+        Error::Failed(DispatchFailure(DispatchFault::Transport(
             TransportError::Io(_)
             | TransportError::Timeout
             | TransportError::UnknownGroup
             | TransportError::StalePeer
             | TransportError::Overloaded,
-        ) => true,
+        ))) => true,
         _ => false,
     }
 }

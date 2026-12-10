@@ -7,8 +7,9 @@
 //! Results keep only values the caller can predict: row contents, change
 //! counts, bookmarks and typed error families. Timing and placement metadata
 //! never appear in a result.
+use cellar::raft::hosting::RuntimeError;
 use cellar::sdk::{
-    consensus::{CellCommandError, CellDispatchError, CommandFailure, RuntimeError},
+    consensus::{CellCommandError, CellDispatchError, CommandFailure},
     sql::{self, BindValue, Database, ExecResult, ReadMeta, ReadResultSet, ResultSet},
     CellBindingCallError, CellBindingEnrollmentError, Context, SqlResult,
 };
@@ -554,6 +555,7 @@ fn unresolved(error: &sql::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
     use cellar::sdk::consensus::{ClientId, CommandId};
 
     /// A binding call that lost its leader after submitting the command, so
@@ -563,7 +565,9 @@ mod tests {
         let committed = CellCommandError {
             command,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Runtime(RuntimeError::NotLeader)),
+            cause: Box::new(dispatch_error(DispatchFault::Runtime(
+                RuntimeError::NotLeader,
+            ))),
         };
         let call = CellBindingCallError {
             command,
@@ -588,7 +592,7 @@ mod tests {
 
     #[test]
     fn pinned_read_deadline_is_not_a_sql_refusal() {
-        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        let deadline = dispatch_error(DispatchFault::Runtime(RuntimeError::DeadlineExceeded));
         let failure = sql::Error::from_error(anyhow::Error::new(Arc::new(deadline)));
         assert!(matches!(classify(failure), Failure::Unresolved(_)));
     }

@@ -7,7 +7,7 @@ use super::storage::{RaftDispatch, RaftDispatchIo};
 use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
-use crate::raft::cell_groups::CellRoutingLimits;
+use crate::raft::cell_groups::{CellRoutingLimits, DispatchFailure, DispatchFault};
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, TargetOperation};
 use anyhow::Result;
@@ -1204,7 +1204,9 @@ fn retry_submission(error: &CellCommandError, refuse_unadmitted: bool) -> bool {
         || (!refuse_unadmitted
             && matches!(
                 error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                    RuntimeError::Overloaded
+                )))
             )))
 }
 
@@ -1255,11 +1257,11 @@ async fn run(
                     !error.ambiguous
                         && matches!(
                             error.cause.as_ref(),
-                            CellDispatchError::Runtime(
+                            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                                 RuntimeError::Overloaded
                                     | RuntimeError::NotLeader
                                     | RuntimeError::NotReady
-                            )
+                            )))
                         )
                 });
             if !not_admitted {
@@ -1481,25 +1483,25 @@ mod tests {
 
     #[test]
     fn only_the_source_node_lane_refusal_follows_the_admission_policy() {
-        let local = error(false, CellDispatchError::Runtime(RuntimeError::Overloaded));
+        let local = error(false, CellDispatchError::runtime(RuntimeError::Overloaded));
         assert!(retry_submission(&local, false));
         assert!(!retry_submission(&local, true));
         // A receiver's lane refusal is already definite under either policy.
         let remote = error(
             false,
-            CellDispatchError::Transport(TransportError::CommandNotSent(
+            CellDispatchError::transport(TransportError::CommandNotSent(
                 CommandFailure::Overloaded,
             )),
         );
         // Leadership changes and lost replies keep the same identity.
-        let not_leader = error(false, CellDispatchError::Runtime(RuntimeError::NotLeader));
+        let not_leader = error(false, CellDispatchError::runtime(RuntimeError::NotLeader));
         let unknown = error(
             true,
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+            CellDispatchError::runtime(RuntimeError::DeadlineExceeded),
         );
         let refused = error(
             true,
-            CellDispatchError::Execution(ExecutionError::Refused(
+            CellDispatchError::execution(ExecutionError::Refused(
                 CommandFailure::UnsupportedCapability,
             )),
         );

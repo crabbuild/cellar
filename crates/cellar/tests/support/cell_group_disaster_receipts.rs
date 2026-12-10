@@ -6,6 +6,7 @@ use anyhow::ensure;
 use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 #[path = "cell_group_disaster_public.rs"]
 mod public;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::storage::CommandInputs;
 pub(crate) use public::{
     all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
@@ -863,8 +864,9 @@ fn serving_phase<'a>(
         assert!(matches!(
             floor
                 .downcast_ref::<Arc<CellCommandError>>()
-                .map(|e| e.cause.as_ref()),
-            Some(CellDispatchError::Execution(ExecutionError::Refused(
+                .map(|e| e.cause.as_ref())
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
                 CommandFailure::CommandExpired
             )))
         ));
@@ -876,8 +878,9 @@ fn serving_phase<'a>(
         assert!(matches!(
             conflict
                 .downcast_ref::<Arc<CellCommandError>>()
-                .map(|e| e.cause.as_ref()),
-            Some(CellDispatchError::Execution(ExecutionError::Refused(
+                .map(|e| e.cause.as_ref())
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
                 CommandFailure::CommandConflict
             )))
         ));

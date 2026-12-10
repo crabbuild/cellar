@@ -10,9 +10,10 @@ use axum::{
     Json, Router,
 };
 use cellar::raft::hosting::{
-    Catalog, DirectoryLimits, FleetCatalog, FleetMovementExecutionRequest, FleetMovementRequest,
-    FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest,
-    JoiningMember, RaftCellsOperator, RaftNamespaceRegistration, RaftPeerNode, RepairPlan,
+    Catalog, DirectoryLimits, FleetCatalog, FleetCatalogError, FleetMovementExecutionRequest,
+    FleetMovementRequest, FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds,
+    FleetResourceRequest, JoiningMember, RaftCellsOperator, RaftNamespaceRegistration,
+    RaftPeerNode, RepairPlan,
 };
 use cellar::raft::verification::cell_groups::RangeDirectory;
 use cellar::sdk::{consensus::*, ExecutionDomain};

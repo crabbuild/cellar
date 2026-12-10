@@ -2,6 +2,7 @@
 
 //! Execute at most one local step and one coordination step per rooted round.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::fleet_catalog::{ReopenedManagedCellGroupTransition, TransitionOperatorStep};
 use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupRoute;
@@ -308,9 +309,11 @@ pub(super) async fn local(
                     .ensure_existing_archive(turn.remaining()?)
                     .await
                     .map_err(|error| match error {
-                        crate::raft::cell_groups::CellDispatchError::Runtime(
-                            crate::raft::completion::RuntimeError::Overloaded,
-                        ) => FleetCatalogError::Overloaded.into(),
+                        crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(
+                            DispatchFault::Runtime(
+                                crate::raft::completion::RuntimeError::Overloaded,
+                            ),
+                        )) => FleetCatalogError::Overloaded.into(),
                         _ => RaftFleetFailure::from(FleetCatalogError::Unconfirmed),
                     })?;
             }

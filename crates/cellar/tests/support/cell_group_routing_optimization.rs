@@ -3,7 +3,7 @@
 //! One actual ingress RPC per warm write, with exact SDK and HTTP receipts.
 use super::*;
 use crate::storage_fault;
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, RuntimeError};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "cell_group_routing_advice.rs"]

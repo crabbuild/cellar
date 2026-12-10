@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::raft::hosting::{RaftCellsOperator, MAX_ISSUER_CLOCK_LEAD_MS};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::TransportError;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
@@ -210,8 +211,8 @@ pub(super) async fn exercise_event_wait(
         .context("the selected issuer returned a Workflow version outside the signed allowance")?;
     ensure!(
         matches!(
-            error.as_ref(),
-            CellDispatchError::Transport(TransportError::Authentication)
+            dispatch_fault(error.as_ref()),
+            Some(DispatchFault::Transport(TransportError::Authentication))
         ),
         "over-limit issuer clock lead returned another error: {error:#}"
     );

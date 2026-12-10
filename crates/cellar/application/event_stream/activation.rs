@@ -4,6 +4,7 @@
 
 use super::{authority::Authority, Binding, BindingConfig, Definition};
 use crate::application::{consensus::native_event_rpc, HandlerFuture};
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use anyhow::Result;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -104,14 +105,18 @@ fn missing_configuration(error: &anyhow::Error) -> bool {
         )
         || matches!(
             error.downcast_ref::<CellDispatchError>(),
-            Some(CellDispatchError::Runtime(RuntimeError::NotFound))
+            Some(CellDispatchError::Failed(DispatchFailure(
+                DispatchFault::Runtime(RuntimeError::NotFound)
+            )))
         )
         || error
             .downcast_ref::<std::sync::Arc<CellDispatchError>>()
             .is_some_and(|error| {
                 matches!(
                     error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotFound)
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                        RuntimeError::NotFound
+                    )))
                 )
             })
 }

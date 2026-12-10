@@ -185,14 +185,7 @@ impl Drill<'_> {
                             "served_by": reply.served_by.get(),
                         }),
                     )),
-                    Err(error)
-                        if matches!(
-                            error.as_ref(),
-                            CellDispatchError::Runtime(RuntimeError::NotLeader)
-                        ) =>
-                    {
-                        Ok(Read::GenerationRefused(invocation))
-                    }
+                    Err(error) if error.is_not_leader() => Ok(Read::GenerationRefused(invocation)),
                     Err(error) => Err(anyhow::anyhow!("SDK query refused: {error}")),
                 };
             }

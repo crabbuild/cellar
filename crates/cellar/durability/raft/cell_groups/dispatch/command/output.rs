@@ -44,7 +44,7 @@ impl CellCommandInvocation {
                 .dispatcher
                 .s3
                 .as_ref()
-                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::UnsupportedCapability,
                 )))?;
             let limits = origin.options.limits();
@@ -69,7 +69,7 @@ impl CellCommandInvocation {
         }
         let token = self.output_token(&receipt).await?;
         if let Some(failure) = receipt.receipt().receipt.interruption() {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 failure,
             )));
         }
@@ -119,7 +119,7 @@ impl CellCommandInvocation {
             .runtime
             .independent_cell_authority(output.route.history, self.cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != &output.route {
             return Err(CellDispatchError::Invalid("S3 response current route"));
         }
@@ -144,11 +144,11 @@ impl CellCommandInvocation {
                     .require_current(&self.dispatcher.domain, self.session.deadline_ms()),
             )
             .await?;
-        authority.check().map_err(CellDispatchError::Runtime)?;
+        authority.check().map_err(CellDispatchError::runtime)?;
         let token = self.output_token(&output.receipt).await?;
-        authority.check().map_err(CellDispatchError::Runtime)?;
+        authority.check().map_err(CellDispatchError::runtime)?;
         if self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= self.session.deadline_ms() {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         let output = self
             .output
@@ -158,7 +158,7 @@ impl CellCommandInvocation {
             invocation.completed(output.receipt.receipt().position.index);
         }
         if let Some(failure) = output.receipt.receipt().receipt.interruption() {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 failure,
             )));
         }

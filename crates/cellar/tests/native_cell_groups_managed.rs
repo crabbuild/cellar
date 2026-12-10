@@ -5,7 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
-    FleetBootBinding, FleetStopRequest, LogOpenMode, NodeRaft, NodeRaftListeners, RaftCellsOperator,
+    FleetBootBinding, FleetCatalogError, FleetStopRequest, LogOpenMode, NodeRaft,
+    NodeRaftListeners, RaftCellsOperator,
 };
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};

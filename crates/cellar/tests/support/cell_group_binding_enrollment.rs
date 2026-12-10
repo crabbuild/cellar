@@ -3,6 +3,7 @@
 //! Existing named targets remain discoverable while mutation admission is full.
 use super::*;
 use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 const SCRIPT: &str = "binding-admission-service";
 
@@ -237,8 +238,8 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
                     ensure!(
                         !refused.ambiguous
                             && matches!(
-                                refused.cause.as_ref(),
-                                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                                dispatch_fault(refused.cause.as_ref()),
+                                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                             )
                     );
                     let before = RaftCellsOperator::new(&cluster.hosts[source_node])

@@ -10,6 +10,7 @@ use cellar::fleet::management::{
 use cellar::raft::hosting::{
     CellGroupRecoveryLimits, LeadershipTransfer, PartitionPolicy, RaftCellsOperator,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;
 
@@ -801,7 +802,7 @@ async fn replay_acknowledged(
     history: GroupHistory,
     latest: &CommandReceipt,
 ) -> Result<()> {
-    use cellar::application::consensus::{CellDispatchError, CellReceiptRequest};
+    use cellar::application::consensus::CellReceiptRequest;
     use cellar::raft::verification::TransportError;
     let started = std::time::Instant::now();
     let remaining = || {
@@ -822,8 +823,8 @@ async fn replay_acknowledged(
         Err(error)
             if error.ambiguous
                 && matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Transport(TransportError::Io(_))
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Io(_)))
                 ) =>
         {
             // The SDK never repeats a transmitted mutation automatically. This

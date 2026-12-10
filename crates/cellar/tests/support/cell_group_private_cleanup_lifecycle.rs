@@ -3,7 +3,10 @@
 //! Original waiter expiry and real cleanup failure keep their physical owner.
 
 use super::*;
-use cellar::raft::hosting::{RaftCellsOperator, RaftExtentUsage};
+use cellar::raft::hosting::{
+    CellGroupControllerError, RaftCellsOperator, RaftCloseError, RaftExtentUsage,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io};
@@ -315,8 +318,8 @@ fn validate_close(rows: &[Closed], hosts: &[RaftCells], cut: Cut) -> Result<()> 
                         matches!(error.as_ref(), ExecutionError::Storage(_))
                     }
                     Some(CellGroupControllerError::Command(error)) => matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Execution(ExecutionError::Storage(_))
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Execution(ExecutionError::Storage(_)))
                     ),
                     _ => false,
                 };
@@ -468,9 +471,9 @@ async fn run(
         let error = result.err().context("faulted original request acknowledged success")?;
         ensure!(error.command == options.id && error.ambiguous, "lost or failed cleanup invented a definitive noncommit");
         if cut == Cut::WaiterDeadline {
-            ensure!(matches!(error.cause.as_ref(), CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)), "original timeout lost its typed deadline cause: {error:#}");
+            ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))), "original timeout lost its typed deadline cause: {error:#}");
         } else {
-            let CellDispatchError::Execution(ExecutionError::Storage(cause)) = error.cause.as_ref() else {
+            let Some(DispatchFault::Execution(ExecutionError::Storage(cause))) = dispatch_fault(error.cause.as_ref()) else {
                 anyhow::bail!("real cleanup error lost its typed storage cause: {error:#}");
             };
             if rooted {

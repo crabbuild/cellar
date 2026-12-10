@@ -3,6 +3,7 @@
 //! Catalog-selected invocations use real Raft reads and registered SQL workers.
 use super::*;
 use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -109,13 +110,18 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
         None,
     )?;
     assert!(matches!(
-        dispatcher.clone().query(
-            b.clone(),
-            request(&class, CellQueryConsistency::Stale)?,
-            limits(),
-            None
-        ),
-        Err(CellDispatchError::Runtime(RuntimeError::Overloaded))
+        dispatcher
+            .clone()
+            .query(
+                b.clone(),
+                request(&class, CellQueryConsistency::Stale)?,
+                limits(),
+                None
+            )
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     query.begin().await?;
     let first = query.attempt().context("attempt")?.clone();
@@ -150,8 +156,8 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
     assert_eq!(repeated.observation(), &expected);
     drop(repeated);
     assert!(matches!(
-        query.retry().await,
-        Err(CellDispatchError::Routing(CellRoutingError {
+        query.retry().await.as_ref().err().and_then(dispatch_fault),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::AttemptsExhausted,
             ..
         }))
@@ -204,8 +210,11 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
                 &other_pool,
                 fixture.cell_options(&a).await?
             )
-            .await,
-        Err(CellDispatchError::Execution(ExecutionError::Invalid(
+            .await
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Execution(ExecutionError::Invalid(
             "cell query engine/schema"
         )))
     ));
@@ -222,8 +231,13 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
     hint.epoch = RouteEpoch::new(2)?;
     hint.schema_digest = [86; 32];
     assert!(matches!(
-        invalid_hint.redirect(&hint).await,
-        Err(CellDispatchError::Routing(CellRoutingError {
+        invalid_hint
+            .redirect(&hint)
+            .await
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::InvalidHint,
             ..
         }))
@@ -231,8 +245,11 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
     assert!(matches!(
         invalid_hint
             .execute(&fixture.runtimes[0], &pool, fixture.cell_options(&a).await?)
-            .await,
-        Err(CellDispatchError::Routing(CellRoutingError {
+            .await
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::StaleAttempt,
             ..
         }))
@@ -291,8 +308,13 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
     let original_deadline = expired.attempt().context("deadline")?.deadline_ms();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(matches!(
-        expired.retry().await,
-        Err(CellDispatchError::Routing(CellRoutingError {
+        expired
+            .retry()
+            .await
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::Deadline,
             ..
         }))
@@ -407,8 +429,11 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
     assert!(matches!(
         relocated
             .execute(&fixture.runtimes[0], &pool, fixture.cell_options(&a).await?)
-            .await,
-        Err(CellDispatchError::Runtime(RuntimeError::NotFound))
+            .await
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Runtime(RuntimeError::NotFound))
     ));
     drop(relocated);
     let mut invalidated = dispatcher.query(

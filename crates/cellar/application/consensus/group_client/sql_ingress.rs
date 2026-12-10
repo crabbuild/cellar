@@ -10,6 +10,7 @@ use crate::application::{
     HandlerFuture,
 };
 use crate::engine_api::RpcData;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::completion::RuntimeError;
 use cellar_logic::consensus::{IncarnationId, ProposalId};
 use rand::RngCore as _;
@@ -1106,7 +1107,7 @@ impl RaftCells {
                                 return Err(Arc::new(CellCommandError {
                                     command: id,
                                     ambiguous: false,
-                                    cause: Box::new(CellDispatchError::Execution(
+                                    cause: Box::new(CellDispatchError::execution(
                                         crate::raft::execution::ExecutionError::Refused(
                                             super::super::CommandFailure::CommandConflict,
                                         ),
@@ -1347,7 +1348,9 @@ pub(super) async fn ready_name_scoped(
             Err(error)
                 if matches!(
                     error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotReady)
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                        RuntimeError::NotReady
+                    )))
                 ) =>
             {
                 if !noted {
@@ -1408,7 +1411,9 @@ pub(crate) fn retry_command(error: &CellCommandError) -> bool {
     let refusal = error.cause.refusal();
     if matches!(
         error.cause.as_ref(),
-        CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
+            crate::raft::transport::TransportError::CommandOriginRefused
+        )))
     ) || matches!(
         refusal,
         Some(
@@ -1421,7 +1426,9 @@ pub(crate) fn retry_command(error: &CellCommandError) -> bool {
     error.ambiguous
         || matches!(
             error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::NotLeader)
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::NotLeader
+            )))
         )
         || matches!(
             refusal,
@@ -1436,12 +1443,12 @@ pub(super) fn retry_unsubmitted_enrollment(error: &CellEnrollmentError) -> bool 
     !error.ambiguous
         && matches!(
             error.cause.as_ref(),
-            CellDispatchError::Runtime(
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                 RuntimeError::Overloaded
                     | RuntimeError::NotReady
                     | RuntimeError::NotFound
                     | RuntimeError::NotLeader
-            )
+            )))
         )
 }
 
@@ -1469,7 +1476,7 @@ mod tests {
             let mut error = CellEnrollmentError {
                 creation: ProposalId::new([1; 16])?,
                 ambiguous: false,
-                cause: Box::new(CellDispatchError::Runtime(reason)),
+                cause: Box::new(CellDispatchError::runtime(reason)),
             };
             assert_eq!(retry_unsubmitted_enrollment(&error), retry);
             error.ambiguous = true;
@@ -1478,7 +1485,7 @@ mod tests {
         let error = CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: false,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     super::super::super::CommandFailure::Overloaded,
                 ),
@@ -1500,25 +1507,25 @@ mod tests {
             })
         };
         let refused = |failure| {
-            CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(failure))
+            CellDispatchError::execution(crate::raft::execution::ExecutionError::Refused(failure))
         };
         for (cause, retry) in [
-            (CellDispatchError::Runtime(RuntimeError::NotLeader), true),
-            (CellDispatchError::Runtime(RuntimeError::NotReady), true),
+            (CellDispatchError::runtime(RuntimeError::NotLeader), true),
+            (CellDispatchError::runtime(RuntimeError::NotReady), true),
             (refused(CommandFailure::Unavailable), true),
             (refused(CommandFailure::NotLeader { leader: None }), true),
             (
-                CellDispatchError::Transport(
+                CellDispatchError::transport(
                     crate::raft::transport::TransportError::CommandOriginRefused,
                 ),
                 false,
             ),
-            (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
+            (CellDispatchError::runtime(RuntimeError::Overloaded), false),
             (refused(CommandFailure::Overloaded), false),
             (refused(CommandFailure::ApplicationOverloaded), false),
             (refused(CommandFailure::UnsupportedCapability), false),
             (
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+                CellDispatchError::runtime(RuntimeError::DeadlineExceeded),
                 false,
             ),
         ] {
@@ -1527,7 +1534,7 @@ mod tests {
         assert!(
             retry_command(&error(
                 true,
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                CellDispatchError::runtime(RuntimeError::DeadlineExceeded)
             )?),
             "an unknown outcome is resolved by its own identity"
         );
@@ -1548,7 +1555,7 @@ mod tests {
         let error = |command, interrupted, ambiguous| CellCommandError {
             command,
             ambiguous,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(CommandFailure::Interrupted {
                     command: interrupted,
                     checkpoints: 1,
@@ -1568,7 +1575,7 @@ mod tests {
         let original = Arc::new(CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            cause: Box::new(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         });
         let history = CellHistory {
             cluster: cellar_logic::consensus::ClusterId::new([2; 16])?,
@@ -1606,11 +1613,11 @@ mod tests {
         let original = Arc::new(CellCommandError {
             command: CommandId::new(sql_ingress_identity::client(), 2)?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            cause: Box::new(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         });
         let contextual = dispatch_failure(original.clone(), 2, 987);
         assert!(contextual.to_string().contains("987ms remaining"));
-        assert!(contextual.to_string().contains("DeadlineExceeded"));
+        assert!(contextual.to_string().contains("deadline exceeded"));
         assert!(Arc::ptr_eq(
             contextual.downcast_ref::<Arc<CellCommandError>>().unwrap(),
             &original
@@ -1625,7 +1632,7 @@ mod tests {
         let original = Arc::new(CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     super::super::super::CommandFailure::CommandConflict,
                 ),
@@ -1638,7 +1645,7 @@ mod tests {
             RuntimeError::DeadlineExceeded,
             RuntimeError::Closed,
         ] {
-            let resolution = Arc::new(CellDispatchError::Runtime(reason));
+            let resolution = Arc::new(CellDispatchError::runtime(reason));
             let error = EnrollmentReconciliationError::context(
                 original.clone().into(),
                 anyhow::Error::from(resolution.clone()).context("fresh quorum name lookup"),

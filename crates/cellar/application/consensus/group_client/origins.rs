@@ -26,8 +26,8 @@ impl RaftCells {
             .core
             .transport
             .observed_peer(node)
-            .map_err(CellDispatchError::Transport)?
-            .ok_or(CellDispatchError::Runtime(
+            .map_err(CellDispatchError::transport)?
+            .ok_or(CellDispatchError::runtime(
                 crate::raft::completion::RuntimeError::NotReady,
             ))
     }
@@ -89,7 +89,7 @@ impl RaftCellsOperator<'_> {
             .core
             .transport
             .grant_query_origin(grant)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 
     /// Permit this exact peer process to originate commands for an owned
@@ -112,7 +112,7 @@ impl RaftCellsOperator<'_> {
             .core
             .transport
             .grant_command_origin(grant)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 
     /// Revoke namespace write permission while retaining its revision tombstone.
@@ -135,6 +135,6 @@ impl RaftCellsOperator<'_> {
             .core
             .transport
             .revoke_command_origin(cluster, namespace, node, revision)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 }

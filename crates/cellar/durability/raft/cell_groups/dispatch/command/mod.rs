@@ -57,7 +57,13 @@ impl fmt::Display for CellCommandError {
     }
 }
 
-impl std::error::Error for CellCommandError {}
+// The message already names the dispatch condition, so the chain continues
+// at its internal cause instead of repeating that condition.
+impl std::error::Error for CellCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.cause.as_ref())
+    }
+}
 
 impl CellCommandError {
     pub(crate) fn proves_interruption(&self, original: CommandId) -> bool {
@@ -280,7 +286,7 @@ impl CellGroupDispatcher {
         admission_kind
             .validate_client(request.id.client)
             .map_err(|failure| {
-                error(CellDispatchError::Execution(ExecutionError::Refused(
+                error(CellDispatchError::execution(ExecutionError::Refused(
                     failure,
                 )))
             })?;
@@ -295,7 +301,7 @@ impl CellGroupDispatcher {
         let deadline = limits
             .deadline_at_bounded(started, maximum_ms)
             .ok_or_else(|| {
-                error(CellDispatchError::Routing(CellRoutingError {
+                error(CellDispatchError::routing(CellRoutingError {
                     reason: CellRoutingFailure::InvalidRequest,
                     ambiguous_command: None,
                 }))
@@ -304,14 +310,14 @@ impl CellGroupDispatcher {
             .durability
             .max(self.directory.namespace_config().minimum_durability);
         if request.durability == Durability::S3 && self.s3.is_none() {
-            return Err(error(CellDispatchError::Execution(
+            return Err(error(CellDispatchError::execution(
                 ExecutionError::Refused(CommandFailure::UnsupportedCapability),
             )));
         }
         if request.contract.operation.len() > 128
             || request.input.len() > self.limits.max_input_bytes
         {
-            return Err(error(CellDispatchError::Runtime(RuntimeError::Overloaded)));
+            return Err(error(CellDispatchError::runtime(RuntimeError::Overloaded)));
         }
         if request.contract.kind != OperationKind::Command {
             return Err(error(CellDispatchError::Registration(
@@ -328,12 +334,12 @@ impl CellGroupDispatcher {
                     &request.contract.operation,
                 )
                 .map_err(|failure| {
-                    error(CellDispatchError::Execution(ExecutionError::Refused(
+                    error(CellDispatchError::execution(ExecutionError::Refused(
                         failure,
                     )))
                 })?
         {
-            return Err(error(CellDispatchError::Execution(
+            return Err(error(CellDispatchError::execution(
                 ExecutionError::Refused(CommandFailure::UnsupportedCapability),
             )));
         }
@@ -342,7 +348,7 @@ impl CellGroupDispatcher {
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(8192))
-            .ok_or_else(|| error(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
+            .ok_or_else(|| error(CellDispatchError::runtime(RuntimeError::Overloaded)))?;
         let admission = self.budget.acquire(size).ok_or_else(|| {
             tracing::debug!(
                 target: "cellar::raft::dispatch_admission",
@@ -351,7 +357,7 @@ impl CellGroupDispatcher {
                 usage = ?self.budget.usage(),
                 "command invocation refused by the dispatcher budget"
             );
-            error(CellDispatchError::Runtime(RuntimeError::Overloaded))
+            error(CellDispatchError::runtime(RuntimeError::Overloaded))
         })?;
         request.input = request.input.into_boxed_slice().into_vec();
         request.contract.operation = request.contract.operation.into_boxed_str().into_string();
@@ -399,7 +405,7 @@ impl PendingCellCommand {
             )));
         }
         if domain.mono_ms().map_err(|_| error(closed()))? >= self.deadline {
-            return Err(error(CellDispatchError::Runtime(
+            return Err(error(CellDispatchError::runtime(
                 RuntimeError::DeadlineExceeded,
             )));
         }
@@ -409,7 +415,7 @@ impl PendingCellCommand {
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(8192))
-            .ok_or_else(|| error(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
+            .ok_or_else(|| error(CellDispatchError::runtime(RuntimeError::Overloaded)))?;
         Ok((self.request.id, self.deadline, bytes))
     }
 
@@ -434,7 +440,7 @@ impl PendingCellCommand {
             cause: Box::new(cause),
         };
         if admission_kind.is_binding() != binding_arm.is_some() {
-            return Err(error(CellDispatchError::Execution(
+            return Err(error(CellDispatchError::execution(
                 ExecutionError::Refused(CommandFailure::UnsupportedCapability),
             )));
         }
@@ -459,13 +465,13 @@ impl PendingCellCommand {
                     != Some(request.durability)
                 || target.retry_until_ms != request.retry_until_ms
             {
-                return Err(error(CellDispatchError::Execution(
+                return Err(error(CellDispatchError::execution(
                     ExecutionError::Refused(CommandFailure::CommandConflict),
                 )));
             }
             let now = dispatcher.domain.mono_ms().map_err(|_| error(closed()))?;
             let wall = u64::try_from(crate::asyncrt::wall_ms())
-                .map_err(|_| error(CellDispatchError::Runtime(RuntimeError::NotReady)))?;
+                .map_err(|_| error(CellDispatchError::runtime(RuntimeError::NotReady)))?;
             let remaining = source
                 .request
                 .deadline_unix_ms
@@ -473,7 +479,7 @@ impl PendingCellCommand {
                 .checked_sub(wall)
                 .filter(|remaining| *remaining > 0)
                 .ok_or_else(|| {
-                    error(CellDispatchError::Execution(ExecutionError::Refused(
+                    error(CellDispatchError::execution(ExecutionError::Refused(
                         CommandFailure::CommandExpired,
                     )))
                 })?;
@@ -519,12 +525,12 @@ impl PendingCellCommand {
                     CellRoutingLimits::MAX_TIMEOUT_MS
                 },
             )
-            .map_err(|e| error(CellDispatchError::Routing(e)))?
+            .map_err(|e| error(CellDispatchError::routing(e)))?
             .using_cache(dispatcher.routes.clone());
         if let Some(deadline) = binding_deadline {
             session
                 .constrain_deadline(deadline)
-                .map_err(|cause| error(CellDispatchError::Routing(cause)))?;
+                .map_err(|cause| error(CellDispatchError::routing(cause)))?;
         }
         Ok(CellCommandInvocation {
             _submission: submission,
@@ -578,7 +584,7 @@ impl CellCommandInvocation {
             .map_err(|_| self.error(closed()))?
             >= deadline
         {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         Ok(output)
     }
@@ -594,7 +600,7 @@ impl CellCommandInvocation {
         } else {
             self.session.begin().await
         }
-        .map_err(CellDispatchError::Routing);
+        .map_err(CellDispatchError::routing);
         let attempt = result.map_err(|e| self.error(e))?;
         if self
             .remote_route
@@ -617,7 +623,7 @@ impl CellCommandInvocation {
             .session
             .retry(&previous)
             .await
-            .map_err(CellDispatchError::Routing);
+            .map_err(CellDispatchError::routing);
         self.attempt = Some(result.map_err(|e| self.error(e))?);
         self.dispatched = false;
         Ok(())
@@ -630,7 +636,7 @@ impl CellCommandInvocation {
             .session
             .redirect(&previous, hint)
             .await
-            .map_err(CellDispatchError::Routing);
+            .map_err(CellDispatchError::routing);
         self.attempt = Some(result.map_err(|e| self.error(e))?);
         self.dispatched = false;
         Ok(())
@@ -669,7 +675,7 @@ impl CellCommandInvocation {
         let attempt = self.current()?.clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         if self.dispatched {
             return Err(self.error(CellDispatchError::Invalid("consumed route attempt")));
         }
@@ -686,7 +692,7 @@ impl CellCommandInvocation {
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
             result = self.prepare_at(&attempt, runtime, sql, options) => result,
-            _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, attempt.deadline_ms())
     }
@@ -708,13 +714,13 @@ impl CellCommandInvocation {
         let remaining = deadline
             .checked_sub(now)
             .filter(|remaining| *remaining != 0)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
         let timeout =
             std::time::Duration::from_millis(remaining.min(binding_seal::MAX_PREPARE_WAIT_MS));
         self.dispatcher
             .require_binding_source(source, timeout)
             .await?;
-        authority.check().map_err(CellDispatchError::Runtime)?;
+        authority.check().map_err(CellDispatchError::runtime)?;
         // The worker's activation fence carries this same target term across
         // writer acquisition. Receipt admission then checks the exact row.
         Ok(Some(ReservedBinding {
@@ -736,13 +742,13 @@ impl CellCommandInvocation {
         let authority = runtime
             .independent_cell_authority(attempt.route().history, self.cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != attempt.route() {
             return Err(CellDispatchError::Invalid("destination route binding"));
         }
         let binding_reservation = self.binding_reservation_cell().is_some();
         if binding_reservation && self.binding_reservation_term != Some(authority.term()) {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         }
         let reserved_binding = self
             .prove_source_arm(&authority, attempt.deadline_ms())
@@ -824,7 +830,7 @@ impl CellCommandInvocation {
         self.capacity_wait = None;
         self.session
             .mark_submitted(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         let prior_ambiguity = self.ambiguous;
         self.ambiguous = true;
         self.origin = Some(Origin {
@@ -915,7 +921,7 @@ impl CellCommandInvocation {
                 {
                     self.ambiguous = prior_ambiguity;
                 }
-                Err(CellDispatchError::Execution(failure.error))
+                Err(CellDispatchError::execution(failure.error))
             }
         }
     }
@@ -944,14 +950,14 @@ impl CellCommandInvocation {
         let deadline = self.current()?.deadline_ms();
         let domain = self.dispatcher.domain.clone();
         if domain.mono_ms().map_err(|_| self.error(closed()))? >= deadline {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         let timer = domain
             .sleep_until(deadline)
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
             result = self.resume_at() => result,
-            _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, deadline)
     }
@@ -970,7 +976,7 @@ impl CellCommandInvocation {
         match origin.sql.resume(self.cell.clone(), origin.proposal).await {
             Ok(prepared) => self.preparation(CellSqlOutcome::Prepared(prepared)).await,
             Err(ExecutionError::Uncertain) => self.lookup().await,
-            Err(error) => Err(CellDispatchError::Execution(error)),
+            Err(error) => Err(CellDispatchError::execution(error)),
         }
     }
 
@@ -985,7 +991,7 @@ impl CellCommandInvocation {
             .runtime
             .execution_authority(origin.route.history, self.cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != &origin.route {
             return Err(CellDispatchError::Invalid("origin route binding"));
         }
@@ -1000,7 +1006,7 @@ impl CellCommandInvocation {
                 self.admission_kind,
             )
             .await
-            .map_err(|failure| CellDispatchError::Execution(failure.error))?;
+            .map_err(|failure| CellDispatchError::execution(failure.error))?;
         self.preparation(outcome).await
     }
 
@@ -1008,14 +1014,14 @@ impl CellCommandInvocation {
         let deadline = self.current()?.deadline_ms();
         let domain = self.dispatcher.domain.clone();
         if domain.mono_ms().map_err(|_| self.error(closed()))? >= deadline {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         let timer = domain
             .sleep_until(deadline)
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
             result = self.submit_at() => result,
-            _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, deadline)
     }
@@ -1029,7 +1035,7 @@ impl CellCommandInvocation {
             .prepared
             .as_ref()
             .ok_or(CellDispatchError::Invalid("missing preparation"))?;
-        if let Some(proof) = prepared.rejection().map_err(CellDispatchError::Runtime)? {
+        if let Some(proof) = prepared.rejection().map_err(CellDispatchError::runtime)? {
             return self.reject(proof).await;
         }
         origin.submitted = true;
@@ -1037,11 +1043,11 @@ impl CellCommandInvocation {
             .sql
             .mark_submitted(self.cell.clone(), origin.proposal)
             .await
-            .map_err(CellDispatchError::Execution)?;
+            .map_err(CellDispatchError::execution)?;
         match prepared
             .submit(&origin.runtime)
             .await
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
         {
             CellSqlSubmission::Accepted(accepted) => Ok(CellCommandSubmission::Accepted(accepted)),
             CellSqlSubmission::Rejected(proof) => self.reject(proof).await,
@@ -1060,7 +1066,7 @@ impl CellCommandInvocation {
             // The retained seal proves this exact preparation can never append;
             // Uncertain here means its worker cleanup has already removed it.
             Ok(()) | Err(ExecutionError::Uncertain) => (),
-            Err(error) => return Err(CellDispatchError::Execution(error)),
+            Err(error) => return Err(CellDispatchError::execution(error)),
         }
         // That proof settles only the uncertainty this preparation's staging
         // added. Uncertainty retained from an earlier attempt stays. So does
@@ -1083,14 +1089,14 @@ impl CellCommandInvocation {
         let deadline = self.current()?.deadline_ms();
         let domain = self.dispatcher.domain.clone();
         if domain.mono_ms().map_err(|_| self.error(closed()))? >= deadline {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         let timer = domain
             .sleep_until(deadline)
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
             result = self.settle_at() => result,
-            _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, deadline)
     }
@@ -1113,7 +1119,7 @@ impl CellCommandInvocation {
             .runtime
             .reconciliation_authority(origin.route.history, self.cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != &origin.route {
             return Err(CellDispatchError::Invalid("origin route binding"));
         }
@@ -1121,8 +1127,8 @@ impl CellCommandInvocation {
         if origin.pending_view.as_ref() == Some(&view) {
             // Fetch and check current route, membership, term and selected
             // leaf even when unrelated group progress needs no SQL work.
-            authority.check().map_err(CellDispatchError::Runtime)?;
-            return Err(CellDispatchError::Execution(ExecutionError::Uncertain));
+            authority.check().map_err(CellDispatchError::runtime)?;
+            return Err(CellDispatchError::execution(ExecutionError::Uncertain));
         }
         origin.pending_view = None;
         match origin
@@ -1132,12 +1138,12 @@ impl CellCommandInvocation {
         {
             Ok(CellSqlReconciliationObservation::Pending) => {
                 origin.pending_view = Some(view);
-                Err(CellDispatchError::Execution(ExecutionError::Uncertain))
+                Err(CellDispatchError::execution(ExecutionError::Uncertain))
             }
             Ok(CellSqlReconciliationObservation::Retained) => {
                 // Ownership replaces a Resume round trip, but the next
                 // attempt still needs fresh authority and SQL reconciliation.
-                Err(CellDispatchError::Execution(ExecutionError::Uncertain))
+                Err(CellDispatchError::execution(ExecutionError::Uncertain))
             }
             Ok(CellSqlReconciliationObservation::Resolved(CellSqlReconciliation::Committed(
                 receipt,
@@ -1157,9 +1163,9 @@ impl CellCommandInvocation {
             }
             Err(ExecutionError::Uncertain) => {
                 match origin.sql.resume(self.cell.clone(), origin.proposal).await {
-                    Ok(_) => return Err(CellDispatchError::Execution(ExecutionError::Uncertain)),
+                    Ok(_) => return Err(CellDispatchError::execution(ExecutionError::Uncertain)),
                     Err(ExecutionError::Uncertain) => (),
-                    Err(error) => return Err(CellDispatchError::Execution(error)),
+                    Err(error) => return Err(CellDispatchError::execution(error)),
                 }
                 match self.lookup().await? {
                     CellCommandPreparation::Committed(receipt) => {
@@ -1170,7 +1176,7 @@ impl CellCommandInvocation {
                     }
                 }
             }
-            Err(error) => Err(CellDispatchError::Execution(error)),
+            Err(error) => Err(CellDispatchError::execution(error)),
         }
     }
 }

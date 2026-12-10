@@ -5,7 +5,9 @@ use super::*;
 use cellar::fleet::management::{
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
 };
-use cellar::raft::hosting::{PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason};
+use cellar::raft::hosting::{
+    FleetCatalogError, PartitionLimits, PartitionLoad, PartitionPolicy, SplitReason,
+};
 use cellar::raft::verification::{FleetChange, FleetHistoryState, FleetMutation, FleetTable};
 use sha2::Digest as _;
 

@@ -4,9 +4,10 @@
 
 use super::{movement::*, *};
 use cellar::raft::hosting::{
-    CellGroupStartupError, FleetMovementExecutionRequest, FleetMovementPhase, LeadershipTransfer,
-    LearnerActivation, LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment,
-    RaftGroupPlacement,
+    CellGroupControllerError, CellGroupStartupError, FleetCatalogError,
+    FleetMovementExecutionRequest, FleetMovementPhase, LeadershipTransfer, LearnerActivation,
+    LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement,
+    RuntimeError,
 };
 use cellar::raft::verification::TransportError;
 

@@ -4,6 +4,7 @@
 use super::*;
 use cellar::raft::hosting::{
     FleetCatalog, FleetGroupArchiveVerifier, RaftCellsOperator, ReopenedManagedCellGroupTransition,
+    RuntimeError,
 };
 
 pub(super) async fn verify_operator_fence(

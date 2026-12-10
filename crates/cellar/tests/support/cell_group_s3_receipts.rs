@@ -6,6 +6,7 @@ use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 
 #[path = "cell_group_s3_covered_prefix.rs"]
 mod covered_prefix;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 pub(crate) use covered_prefix::s3_evicted_receipt_ignores_unarchived_sibling;
 
 impl Harness {
@@ -685,8 +686,10 @@ pub(crate) async fn s3_receipt_observations(
         foreign
             .select(runtime, pool, h.fixture.cell_options(&h.cell).await?)
             .await
-            .err(),
-        Some(CellDispatchError::Runtime(RuntimeError::Invalid(_)))
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Runtime(RuntimeError::Invalid(_)))
     ));
     drop(foreign);
     assert_eq!(h.calls.load(Ordering::SeqCst), 2);
@@ -890,10 +893,10 @@ pub(crate) async fn s3_receipt_failures(rooted: bool, store: Arc<dyn ObjectStore
             .err()
             .context("typed archived refusal")?;
         assert!(
-            matches!(error, CellDispatchError::Execution(ExecutionError::Refused(failure)) if match profile {
-                "conflict" => failure == CommandFailure::CommandConflict,
-                "expiry" => failure == CommandFailure::CommandExpired,
-                _ => failure == CommandFailure::Overloaded,
+            matches!(dispatch_fault(&error), Some(DispatchFault::Execution(ExecutionError::Refused(failure))) if match profile {
+                "conflict" => *failure == CommandFailure::CommandConflict,
+                "expiry" => *failure == CommandFailure::CommandExpired,
+                _ => *failure == CommandFailure::Overloaded,
             })
         );
         drop(lookup);
@@ -969,8 +972,13 @@ pub(crate) async fn s3_receipt_deadline(
     assert_eq!(pool.usage()?.retained_operations, 0);
     if !cancel {
         assert!(matches!(
-            pending.as_mut().await.err(),
-            Some(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+            pending
+                .as_mut()
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
     }
     drop(pending);

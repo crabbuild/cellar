@@ -194,21 +194,23 @@ cell-group Raft cells.
 | Destination | Exports |
 | --- | ---: |
 | `cellar::raft::verification` | 1,538 |
-| `cellar::raft::hosting` | 765 |
+| `cellar::raft::hosting` | 773 |
 | `cellar::fleet::management` | 277 |
 | `cellar::actor`, `cellar::ltx_replication`, `cellar::node_log` and `cellar_ltx` | 64 |
-| Stay in `cellar::sdk` and join an entry | 168 |
+| Stay in `cellar::sdk` and join an entry | 160 |
 | Stay in `cellar::sdk` as node configuration: `SignedPeerTransport` | 2 |
 | Total | 2,814 |
 
-`cellar::raft::hosting` holds 715 exports from `consensus`, the 44 Raft catalog
+`cellar::raft::hosting` holds 723 exports from `consensus`, the 44 Raft catalog
 recovery and topology exports that `fleet_operations` re-exported, and the six
 `CellGroupPartition*` and `CellGroupWorkload` exports from the SDK root.
 `cellar::fleet::management` holds the other 271 `fleet_operations` exports and
 the six `FleetRestartService` exports that `consensus` also re-exported. Of the
-168 exports that stay, 70 come from `consensus` and 98 from the SDK root. All
-1,538 `consensus::verification` paths moved with the module; 20 of its types
-also gain `cellar::sdk::consensus` paths ([below](#exports-that-stay)).
+160 exports that stay, 62 come from `consensus` and 98 from the SDK root. All
+1,538 `consensus::verification` paths moved with the module; seven of its types
+also gain `cellar::sdk::consensus` paths ([below](#exports-that-stay)). Eight
+of the hosting exports are error types that
+[opaque errors](#opaque-dispatch-and-shutdown-errors) keep out of the SDK.
 
 Methods that applications no longer call move to three views in
 `cellar::raft::hosting`. They take 11 symbols out of `public-ingress`:
@@ -233,27 +235,22 @@ in a function or method signature, a public field, an enum variant's payload,
 or a trait's items or bounds, directly or through another type that stays. A
 `dyn` or `impl` trait type names its trait. Its inherent members stay with it.
 Each staying export joins the entry whose classified symbols name it first, so
-it shares that entry's cells and contracts. 64 types and their members, 168
+it shares that entry's cells and contracts. 56 types and their members, 160
 exports, stay at their paths:
 
 | Entry | Exports | Types |
 | --- | ---: | --- |
-| `public-ingress` | 65 | Node and Fleet configuration that `NodeConfig`, `NodeFleet`, `Node`, `HostServices` and `ExternalNodeServices` name: `ActorIdentity`, `ActorOptions`, `ActorPolicy`, `CompactionConfig`, `HedgeMode`, `LogEvictionPolicy`, `LogOptions`, `LogStreamIo`, `LogTransport`, `LogWindowOptions`, `OwnershipOnEvict`, `PeerAuth`, `PeerProbeSigner`, `PressureConfig`, `ReplicaRangeReaderFactory`, `ReplicaStorage`, `ReplicaStorageOptions`, `ReplicaTimestampMetadataKey`, `ReplicationOptions` and `ShutdownMode`. The Raft shutdown report that `ShutdownReport::raft` names: `RaftNodeShutdownReport`, `RaftNodeShutdownError`, `RaftDrainReport`, `RaftCloseReport`, `RaftCloseError`, `RaftGroupCloseReport`, `CellGroupControllerError`, `EngineInstanceId` and `MutationOutcomes`. The namespace configuration that `Application` names: `NamespaceConfig`, `ManagedBirthOwner`, `RaftImageStorage` and `VoterPolicy` |
-| `raft-sql-effects` | 48 | Identities, log positions and errors that cell histories, commands, queries, `RegistrationError` and `CellDispatchError` name: `CellId`, `GroupId`, `IncarnationId`, `MemberId`, `NodeId`, `NodeIdentity`, `DiskLineage`, `ProcessGeneration`, `ProposalId`, `Term`, `LogIndex`, `LogPosition`, `GroupHistory`, `GroupScope`, `CellVersionObservation`, `NamespaceMode`, `CatalogError`, `CellGroupArchiveControlError`, `FleetCatalogError`, `InspectionError`, `ProtocolError`, `RuntimeError` and `VersionError` |
+| `public-ingress` | 63 | Node and Fleet configuration that `NodeConfig`, `NodeFleet`, `Node`, `HostServices` and `ExternalNodeServices` name: `ActorIdentity`, `ActorOptions`, `ActorPolicy`, `CompactionConfig`, `HedgeMode`, `LogEvictionPolicy`, `LogOptions`, `LogStreamIo`, `LogTransport`, `LogWindowOptions`, `OwnershipOnEvict`, `PeerAuth`, `PeerProbeSigner`, `PressureConfig`, `ReplicaRangeReaderFactory`, `ReplicaStorage`, `ReplicaStorageOptions`, `ReplicaTimestampMetadataKey`, `ReplicationOptions` and `ShutdownMode`. The Raft shutdown report that `ShutdownReport::raft` names: `RaftNodeShutdownReport`, `RaftNodeShutdownError`, `RaftDrainReport`, `RaftCloseReport`, `RaftGroupCloseReport`, `EngineInstanceId` and `MutationOutcomes`. The namespace configuration that `Application` names: `NamespaceConfig`, `ManagedBirthOwner`, `RaftImageStorage` and `VoterPolicy` |
+| `raft-sql-effects` | 42 | Identities, log positions and the version error that cell histories, commands, queries, `RegistrationError` and `CellDispatchError` name: `CellId`, `GroupId`, `IncarnationId`, `MemberId`, `NodeId`, `NodeIdentity`, `DiskLineage`, `ProcessGeneration`, `ProposalId`, `Term`, `LogIndex`, `LogPosition`, `GroupHistory`, `GroupScope`, `CellVersionObservation`, `NamespaceMode` and `VersionError` |
 | `auxiliary` | 49 | `FileSystem`, which `AssetCache` names, and the host file types they name: `HostDirEntry`, `HostDirIterator`, `HostFile`, `HostFileIo` and `HostMetadata` |
 | `outbox-inbox` | 6 | `ClusterId` and `NamespaceId`, which `RaftEffectSourceGrant` names |
 
-Twenty more types were only in the hidden `consensus::verification`:
+Seven more types were only in the hidden `consensus::verification`:
 `StoredReceipt`, `CellImage`, `CellImageCommitment`, `CellSqlEnrollment`,
-`EnrollmentError`, `EnrollmentRecord`, `MutationSequence`, and 13 error types
-that `ShutdownReport::raft` and `CellDispatchError` reach through variant
-payloads: `ArchiveError`, `ExecutionError`, `ImageApplyError`, `LogError`,
-`SnapshotError`, `TransportError`, `CellGroupArchiveBindingError`,
-`CellGroupArchiveError`, `CellGroupCheckpointError`, `CellGroupPayloadError`,
-`CellRoutingError`, `CellRoutingFailure` and `ManifestError`. They gain visible
+`EnrollmentError`, `EnrollmentRecord` and `MutationSequence`. They gain visible
 `consensus` paths, so no application signature names a hidden module, and
 `cellar::raft::verification` still exports them for verification code. Of
-their 37 symbols, 25 join `raft-sql-effects`, and the 12 of
+their 24 symbols, 12 join `raft-sql-effects`, and the 12 of
 `CellSqlEnrollment`, `EnrollmentError` and `EnrollmentRecord` join
 `named-cell-bindings`.
 
@@ -265,11 +262,40 @@ the hosting views replaced. `check-catalog` now also pins
 `application/consensus/mod.rs`, which defines the `consensus` application
 surface, among the SDK roots.
 
-No entry, path or cell changed. The ledger obligations grow by 56,296 rows:
-21,900 in the 300 `raft-sql-effects` cells, 18,592 in the 332 `public-ingress`
-cells (67 symbols join it and 11 leave), 10,404 in the 204 `auxiliary` cells,
-3,600 in the 300 `named-cell-bindings` cells and 1,800 in the 300
+No entry, path or cell changed. The ledger obligations grow by 52,664 rows:
+18,300 in the 300 `raft-sql-effects` cells, 18,260 in the 332 `public-ingress`
+cells (66 symbols join it and 11 leave), 10,404 in the 204 `auxiliary` cells,
+3,900 in the 300 `named-cell-bindings` cells and 1,800 in the 300
 `outbox-inbox` cells.
+
+### Opaque dispatch and shutdown errors
+
+The owners chose opaque errors over exporting the internal errors that the
+dispatch, shutdown and enrollment errors carried in their variants.
+`CellDispatchError` keeps its `Invalid`, `Registration` and `Version`
+variants. Its routing, runtime, execution, transport and archive failures
+share `Failed`, which carries a `DispatchFailure`. Applications decide with
+`refusal()`, `ambiguous_command()` and the `is_uncertain`,
+`is_deadline_exceeded`, `is_not_ready`, `is_not_leader` and `is_overloaded`
+predicates. `RaftNodeShutdownError::Closure` carries a `RaftCloseFailure`, and
+`EnrollmentError::Protocol` a `ProtocolFailure`. Each wrapper's `Display`
+names the condition, and its `source()` returns the internal cause.
+
+Twenty-one error types leave `cellar::sdk`. `CatalogError`,
+`CellGroupArchiveControlError`, `CellGroupControllerError`,
+`FleetCatalogError`, `InspectionError`, `ProtocolError`, `RaftCloseError` and
+`RuntimeError` move to `cellar::raft::hosting` with the other Raft hosting and
+operator types. The other 13 keep only their paths in the hidden
+`cellar::raft::verification`, where `dispatch_fault` and `dispatch_error` read
+and build a dispatch failure's internal cause. The SDK
+loses 223 exports: the 21 types, their 197 members and five
+`CellDispatchError` variants. It gains 10: the three wrappers, the `Failed`
+variant and six methods. The nine required ones join the entries that name
+them: `DispatchFailure` and the methods join `raft-sql-effects`,
+`RaftCloseFailure` joins `public-ingress` and `ProtocolFailure` joins
+`named-cell-bindings`. Compared with exporting the 21 types, the ledger needs
+3,632 fewer rows: 3,600 fewer in `raft-sql-effects` and 332 fewer in
+`public-ingress`, against 300 more in `named-cell-bindings`.
 
 ## Continuing
 

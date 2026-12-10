@@ -5,7 +5,9 @@
 use super::*;
 use cellar::raft::hosting::{
     CatalogOptions, CellGroupNodeLimits, InitialMember, RaftCellsOperator, RaftNamespaceConfig,
+    RuntimeError,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
@@ -222,8 +224,10 @@ const ENROLLING_GROUPS: usize = 2;
 fn retry_creation(error: &CellEnrollmentError) -> bool {
     error.ambiguous
         || matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded | RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(
+                RuntimeError::Overloaded | RuntimeError::DeadlineExceeded
+            ))
         )
         || matches!(
             error.cause.refusal(),
@@ -271,12 +275,7 @@ async fn enroll_group(
                     Ok(_) => {}
                     Err(error)
                         if !error.ambiguous
-                            && matches!(
-                                error.cause.as_ref(),
-                                CellDispatchError::Runtime(
-                                    RuntimeError::NotLeader | RuntimeError::NotReady
-                                )
-                            ) =>
+                            && (error.cause.is_not_leader() || error.cause.is_not_ready()) =>
                     {
                         break
                     }

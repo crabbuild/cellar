@@ -2,6 +2,7 @@
 
 //! Advisory physical-group metadata stays separate from logical cell versions.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::completion::RuntimeError;
 
 impl RaftCells {
@@ -50,18 +51,20 @@ impl RaftGroupHandle {
         let observed = self
             .observe_partition(timeout)
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         match self
             .owner
             .handle
             .core
             .controller
             .s3_client(&self.owner.handle.domain)
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
             .require_group(&observed.route)
         {
             Ok(()) => Ok(true),
-            Err(CellDispatchError::Runtime(RuntimeError::NotReady)) => Ok(false),
+            Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::NotReady,
+            )))) => Ok(false),
             Err(error) => Err(error),
         }
     }

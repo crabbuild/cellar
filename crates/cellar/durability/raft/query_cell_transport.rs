@@ -5,7 +5,7 @@ use super::*;
 use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
-    CellRoutingLimits,
+    CellRoutingLimits, DispatchFailure, DispatchFault,
 };
 use crate::raft::query_identity::QueryRoute;
 use crate::raft::query_wire::{
@@ -652,11 +652,15 @@ impl Gateway {
 fn query_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::{execution::ExecutionError, version::VersionError};
     match error {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded | RuntimeError::NotReady) => {
-            CommandFailure::VersionUnavailable
-        }
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::DeadlineExceeded | RuntimeError::NotReady,
+        ))) => CommandFailure::VersionUnavailable,
         CellDispatchError::Version(VersionError::WrongHistory) => CommandFailure::WrongIncarnation,
         CellDispatchError::Version(_) => CommandFailure::VersionUnavailable,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,

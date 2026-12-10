@@ -9,7 +9,7 @@ use super::*;
 use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
-    CellRoutingLimits, EnrollmentRecord,
+    CellRoutingLimits, DispatchFailure, DispatchFault, EnrollmentRecord,
 };
 use crate::raft::leader_advice::MutationDisposition;
 use crate::raft::query_identity::QueryRoute;
@@ -869,13 +869,13 @@ impl State {
                                     Err(error) => {
                                         if matches!(
                                             error.cause.as_ref(),
-                                            crate::raft::cell_groups::CellDispatchError::Runtime(
+                                            crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                                                 crate::raft::completion::RuntimeError::NotLeader
-                                            ) | crate::raft::cell_groups::CellDispatchError::Execution(
+                                            ))) | crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                                                 crate::raft::execution::ExecutionError::Refused(
                                                     CommandFailure::NotLeader { .. }
                                                 )
-                                            )
+                                            )))
                                         ) {
                                             self.suspect_cell_leader(
                                                 &request.route,
@@ -1029,7 +1029,7 @@ impl State {
             Arc::new(crate::raft::cell_groups::CellEnrollmentError {
                 creation: call.request.creation,
                 ambiguous,
-                cause: Box::new(CellDispatchError::Execution(
+                cause: Box::new(CellDispatchError::execution(
                     crate::raft::execution::ExecutionError::Refused(reason),
                 )),
             })
@@ -1292,7 +1292,9 @@ fn invocation_failure(
 ) -> CommandFailure {
     if matches!(
         error,
-        CellDispatchError::Execution(crate::raft::execution::ExecutionError::Uncertain)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            crate::raft::execution::ExecutionError::Uncertain
+        )))
     ) {
         return CommandFailure::Ambiguous { command };
     }
@@ -1302,11 +1304,15 @@ fn invocation_failure(
 fn command_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::execution::ExecutionError;
     match error {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        ))) => CommandFailure::NotLeader { leader: None },
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,
         _ => CommandFailure::Unavailable,
     }

@@ -421,8 +421,8 @@ fn rehash(bytes: &mut [u8]) {
 
 #[test]
 fn envelope_rejects_wrong_cell_and_domain() {
-    use cellar::application::consensus::{GroupScope, ProtocolError};
-    use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxUpdate};
+    use cellar::application::consensus::GroupScope;
+    use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxUpdate, ProtocolError};
     let cut = ltx_cut();
     assert!(cellar_ltx::ltx::decode_file(&cut.bytes).is_ok());
     let route = group_route();
@@ -518,7 +518,7 @@ fn envelope_rejects_wrong_cell_and_domain() {
 
 #[test]
 fn codec_limits_before_allocation() {
-    use cellar::application::consensus::ProtocolError;
+    use cellar::raft::hosting::ProtocolError;
     let cut = ltx_cut();
     let route = group_route();
     let limits = GroupEntryLimits::default();
@@ -616,7 +616,8 @@ fn codec_limits_before_allocation() {
 
 #[test]
 fn group_administration_roundtrips_and_golden() {
-    use cellar::application::consensus::{DiskLineage, MemberId, NodeId, ProtocolError};
+    use cellar::application::consensus::{DiskLineage, MemberId, NodeId};
+    use cellar::raft::hosting::ProtocolError;
     let route = group_route();
     let limits = GroupEntryLimits::default();
     let transition = TransitionId::new([77; 16]).unwrap();
@@ -838,8 +839,7 @@ fn group_administration_roundtrips_and_golden() {
 
 #[test]
 fn group_enrollment_contains_replayable_initial_image() {
-    use cellar::application::consensus::ProtocolError;
-    use cellar::raft::hosting::ImageCommitment;
+    use cellar::raft::hosting::{ImageCommitment, ProtocolError};
     use sha2::{Digest, Sha256};
     let initial = image_fixture::image(
         None,

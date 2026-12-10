@@ -2,7 +2,8 @@
 
 //! Public shutdown while a shared group owns unarchived data or entered SQL.
 use super::*;
-use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use managed_fixture::{
     archives, counter_class, leader, movement, seed_cells, ArchiveSetup, FirstGroupSetup,
     ManagedCluster,
@@ -110,8 +111,8 @@ async fn archive_lag(cluster: &mut ManagedCluster) -> Result<()> {
                 .await
                 .expect_err("the old handle must refuse after shutdown");
             ensure!(matches!(
-                refused.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::Closed)
+                dispatch_fault(refused.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::Closed))
             ));
             Ok::<_, anyhow::Error>((written, closed, options, delta))
         }
@@ -275,8 +276,8 @@ async fn pending_sql(
                     .await;
                 if result.is_err_and(|error| {
                     matches!(
-                        error.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::Closed)
+                        dispatch_fault(error.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::Closed))
                     )
                 }) {
                     return Ok::<_, anyhow::Error>(());
@@ -297,8 +298,8 @@ async fn pending_sql(
         ensure!(
             !refused.ambiguous
                 && matches!(
-                    refused.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::Closed)
+                    dispatch_fault(refused.cause.as_ref()),
+                    Some(DispatchFault::Runtime(RuntimeError::Closed))
                 )
         );
         ensure!(tokio::time::timeout(Duration::from_millis(100), &mut stop)

@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[derive(Clone)]
 struct Target {
@@ -481,11 +482,13 @@ pub async fn run(
                 .expect_err("a cached vote cannot establish current quorum");
             ensure!(
                 matches!(
-                    refused.as_ref(),
-                    CellDispatchError::Runtime(
-                        RuntimeError::DeadlineExceeded | RuntimeError::NotReady
-                    ) | CellDispatchError::Transport(
-                        cellar::raft::verification::TransportError::Timeout
+                    dispatch_fault(refused.as_ref()),
+                    Some(
+                        DispatchFault::Runtime(
+                            RuntimeError::DeadlineExceeded | RuntimeError::NotReady
+                        ) | DispatchFault::Transport(
+                            cellar::raft::verification::TransportError::Timeout
+                        )
                     )
                 ),
                 "automatic minority discovery lost its availability failure: {refused:#}"

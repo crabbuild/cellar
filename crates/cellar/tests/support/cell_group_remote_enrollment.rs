@@ -6,6 +6,7 @@ use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
 use anyhow::ensure;
 use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -94,8 +95,10 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         // distinct from both read denial and an opaque disconnect.
         assert!(
             matches!(
-                denied.cause.as_ref(),
-                CellDispatchError::Transport(TransportError::CommandOriginRefused)
+                dispatch_fault(denied.cause.as_ref()),
+                Some(DispatchFault::Transport(
+                    TransportError::CommandOriginRefused
+                ))
             ),
             "{denied:?}"
         );
@@ -125,13 +128,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
             .await
             .err()
             .context("follower refuses")?;
-        assert!(
-            matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::NotLeader)
-            ),
-            "{error:?}"
-        );
+        assert!(error.cause.is_not_leader(), "{error:?}");
         assert!(
             !error.ambiguous,
             "follower never entered initialization: {error:?}"
@@ -209,10 +206,10 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
             assert!(error.ambiguous);
             assert!(
                 matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         CommandFailure::CommandConflict
-                    ))
+                    )))
                 ),
                 "{error:?}"
             );

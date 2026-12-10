@@ -169,11 +169,13 @@ durability, actor and host filesystem 164. The
 [owner decisions](sdk-export-classification.md#owner-decisions) moved them out
 of `cellar::sdk`: to `cellar::raft::verification`, `cellar::fleet::management`
 and `cellar::raft::hosting`, and the Fleet durability and actor interfaces to
-the modules that define them. The 168 exports that application contracts
+the modules that define them. The 160 exports that application contracts
 name stay and join the entries that name them, and `SignedPeerTransport` stays
-as node configuration in `public-ingress`. The
-audit then compiles 4,784 symbols, 2,683 of them required, and
-the catalog lists 2,881 classified symbols and no unclassified
+as node configuration in `public-ingress`. The dispatch, shutdown and
+enrollment errors are [opaque](sdk-export-classification.md#opaque-dispatch-and-shutdown-errors),
+so the 21 internal error types they carried stay out of `cellar::sdk`. The
+audit then compiles 4,571 symbols, 2,671 of them required, and
+the catalog lists 2,869 classified symbols and no unclassified
 exports, with 6,560 required cells unchanged.
 
 The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay

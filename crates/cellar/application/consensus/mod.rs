@@ -55,19 +55,16 @@ pub use crate::raft::effects::{
     RaftOutboxProgress,
 };
 
-pub use crate::raft::catalog::{
-    CatalogError, ManagedBirthOwner, NamespaceConfig, RaftImageStorage, VoterPolicy,
-};
+pub use crate::raft::catalog::{ManagedBirthOwner, NamespaceConfig, RaftImageStorage, VoterPolicy};
 
 pub use crate::raft::cell_groups::{
     CellCommandError, CellDispatchError, CellDispatchLimits, CellEnrollmentError,
-    CellEnrollmentRequest, CellEnrollmentResponse, CellGroupArchiveControlError,
-    CellGroupControllerError, CellReceiptRequest, CellReceiptResponse,
+    CellEnrollmentRequest, CellEnrollmentResponse, CellReceiptRequest, CellReceiptResponse,
+    DispatchFailure,
 };
-pub use crate::raft::completion::RuntimeError;
-pub use crate::raft::fleet_catalog::FleetCatalogError;
-pub use crate::raft::inspection::InspectionError;
-pub use crate::raft::operations::{RaftDrainReport, RaftNodeShutdownError, RaftNodeShutdownReport};
+pub use crate::raft::operations::{
+    RaftCloseFailure, RaftDrainReport, RaftNodeShutdownError, RaftNodeShutdownReport,
+};
 pub use crate::raft::version::VersionError;
 pub use crate::storage::{CommandInputs, CommandTransaction, FacetDatabase};
 pub use class::{
@@ -75,23 +72,16 @@ pub use class::{
     QueryVersion, RaftClass, RegistrationError,
 };
 
-pub use crate::raft::apply::ImageApplyError;
-pub use crate::raft::archive::ArchiveError;
 pub use crate::raft::cell_groups::{
-    CellGroupArchiveBindingError, CellGroupArchiveError, CellGroupCheckpointError,
-    CellGroupPayloadError, CellRoutingError, CellRoutingFailure, CellSqlEnrollment,
-    EnrollmentError, EnrollmentRecord, ManifestError,
+    CellSqlEnrollment, EnrollmentError, EnrollmentRecord, ProtocolFailure,
 };
-pub use crate::raft::execution::{ExecutionError, StoredReceipt};
-pub use crate::raft::snapshot::SnapshotError;
-pub use crate::raft::storage::LogError;
-pub use crate::raft::transport::TransportError;
+pub use crate::raft::execution::StoredReceipt;
 pub use crate::raft::version::CellVersionToken;
 pub use cellar_logic::cell_group::{CellImage, CellImageCommitment, MutationSequence};
 pub use cellar_logic::cell_group::{CommitWitness, GroupHistory};
 pub use group_client::{
     CommandOptions, CommandReceipt, MutationOutcomes, QueryConsistency, QueryOptions, QueryResult,
-    QueryRouting, RaftCellHandle, RaftCells, RaftCloseError, RaftCloseReport, RaftGroupCloseReport,
+    QueryRouting, RaftCellHandle, RaftCells, RaftCloseReport, RaftGroupCloseReport,
     StaleReadPolicy,
 };
 
@@ -103,4 +93,3 @@ pub use cellar_logic::consensus::{
     NamespaceId, NodeId, NodeIdentity, ProcessGeneration, ProposalId, Term,
 };
 pub use cellar_logic::NamespaceMode;
-pub use protocol::ProtocolError;

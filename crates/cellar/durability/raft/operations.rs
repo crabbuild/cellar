@@ -47,11 +47,18 @@ pub struct RaftNodeShutdownReport {
 /// Preserve the joined closure failure, including both controller and log
 /// failures. Cloned waiters share one failure identity; admission errors remain
 /// comparable by value. This error never resolves an individual mutation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RaftNodeShutdownError {
     Admission(CommandFailure),
-    Closure(Arc<crate::application::consensus::group_client::RaftCloseError>),
+    Closure(RaftCloseFailure),
 }
+
+/// A failed Raft cell host close. `Display` names the failure and `source()`
+/// returns the internal close error; clones compare equal by identity.
+#[derive(Clone)]
+pub struct RaftCloseFailure(
+    pub(crate) Arc<crate::application::consensus::group_client::RaftCloseError>,
+);
 
 impl From<CommandFailure> for RaftNodeShutdownError {
     fn from(error: CommandFailure) -> Self {
@@ -59,17 +66,31 @@ impl From<CommandFailure> for RaftNodeShutdownError {
     }
 }
 
-impl PartialEq for RaftNodeShutdownError {
+impl PartialEq for RaftCloseFailure {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Admission(a), Self::Admission(b)) => a == b,
-            (Self::Closure(a), Self::Closure(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for RaftNodeShutdownError {}
+impl Eq for RaftCloseFailure {}
+
+impl std::fmt::Debug for RaftCloseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Display for RaftCloseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Raft cell host close failed")
+    }
+}
+
+impl std::error::Error for RaftCloseFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 impl std::fmt::Display for RaftNodeShutdownError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,7 +105,7 @@ impl std::error::Error for RaftNodeShutdownError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
             Self::Admission(error) => error,
-            Self::Closure(error) => error.as_ref(),
+            Self::Closure(error) => error,
         })
     }
 }
@@ -111,7 +132,12 @@ impl RaftNodeShutdownReport {
                 serde_json::json!({"owners_closed":true,"startup_incomplete":self.startup_incomplete,"groups":report.groups_total,"omitted_group_details":report.omitted_groups,"groups_with_archive_lag":report.groups_with_archive_lag,"groups_with_unknown_archive":report.groups_with_unknown_archive,"mutation_outcomes":report.mutation_outcomes,"retained_calls_at_shutdown":report.retained_calls_at_shutdown,"retain_replica_disks":true,"handoff":self.drain.as_ref().map(|result|match result {Ok(drain)=>serde_json::json!({"groups_examined":drain.groups_examined,"attempts":drain.handoff_attempts,"accepted":drain.handoffs_accepted,"leadership_released":drain.leadership_released,"unavailable_groups":drain.unavailable_groups,"deadline_elapsed":drain.deadline_elapsed}),Err(error)=>serde_json::json!({"error":error.to_string()})})})
             }
             Err(error) => {
-                serde_json::json!({"owners_closed":false,"startup_incomplete":self.startup_incomplete,"error":error.to_string(),"retain_replica_disks":true})
+                // Operators keep the internal close detail that the SDK type withholds.
+                let error = match error {
+                    RaftNodeShutdownError::Closure(failure) => failure.0.to_string(),
+                    RaftNodeShutdownError::Admission(_) => error.to_string(),
+                };
+                serde_json::json!({"owners_closed":false,"startup_incomplete":self.startup_incomplete,"error":error,"retain_replica_disks":true})
             }
         }
     }
@@ -363,7 +389,7 @@ impl NodeLifecycle {
                     result: RaftCellsOperator::new(&service)
                         .close()
                         .await
-                        .map_err(RaftNodeShutdownError::Closure)
+                        .map_err(|error| RaftNodeShutdownError::Closure(RaftCloseFailure(error)))
                         .and_then(|closed| stopped.map(|()| closed)),
                     startup_incomplete: false,
                     drain,

@@ -36,9 +36,10 @@ use cellar::fleet::management::{
     RaftFleetTransitionPartition,
 };
 use cellar::raft::hosting::{
-    FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad, PartitionPolicy,
-    RaftCellsOperator, SplitReason, WaitReason,
+    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft, PartitionLimits, PartitionLoad,
+    PartitionPolicy, RaftCellsOperator, SplitReason, WaitReason,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::{cell_groups::TransitionPhase, FleetHistoryState};
 use cellar::sdk::consensus::*;
 use managed_fixture::{
@@ -811,10 +812,10 @@ async fn exercise_quorum_refusal(cluster: &mut ManagedCluster) -> Result<()> {
             {
                 Err(error)
                     if matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Execution(
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Execution(
                             cellar::raft::verification::ExecutionError::Busy
-                        )
+                        ))
                     ) =>
                 {
                     busy += 1;

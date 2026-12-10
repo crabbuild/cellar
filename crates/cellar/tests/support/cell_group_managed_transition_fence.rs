@@ -312,8 +312,8 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
             Err(error) => {
                 ensure!(
                     error.chain().any(|cause| matches!(
-                        cause.downcast_ref::<cellar::application::consensus::CatalogError>(),
-                        Some(cellar::application::consensus::CatalogError::LostStableState)
+                        cause.downcast_ref::<cellar::raft::hosting::CatalogError>(),
+                        Some(cellar::raft::hosting::CatalogError::LostStableState)
                     )),
                     "expected the permanent engine pin to refuse an old voter on empty storage: {error:#}"
                 );

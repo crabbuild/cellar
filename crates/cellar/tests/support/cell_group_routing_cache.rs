@@ -8,6 +8,7 @@ use cellar_logic::consensus::{ClientId, CommandId, Durability};
 
 #[path = "cell_group_routing_cache_repair.rs"]
 mod repair;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 pub(crate) use repair::{
     changed_interval_preserves_unaffected_routes, old_proof_cannot_cross_a_fence,
     repair_deadline_keeps_the_observed_publication, repair_failure_invalidates_all,
@@ -227,13 +228,13 @@ pub(crate) async fn stale_cache_refill() -> Result<()> {
     gate.resume.notify_one();
     let error = waiter.await?.err().context("old lookup must refuse")?;
     assert!(matches!(
-        error,
-        CellDispatchError::Routing(CellRoutingError {
+        dispatch_fault(&error),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::Catalog(CatalogError::Conflict(
                 "superseded routing observation"
             )),
             ..
-        })
+        }))
     ));
     assert_eq!(dispatcher.route_cache_usage()?.entries, 0);
     let mut fresh = query(&dispatcher, &class, selected)?;

@@ -2,6 +2,7 @@
 
 //! Namespace host over three engines/TLS peers, with production enrollment only.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -380,8 +381,8 @@ async fn held_query_shutdown(rooted: bool, expired: bool) -> Result<()> {
             .err()
             .context("original read deadline")?;
         assert!(matches!(
-            error.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
     } else {
         drop(call);
@@ -400,8 +401,8 @@ async fn held_query_shutdown(rooted: bool, expired: bool) -> Result<()> {
         .err()
         .context("query retains global request admission")?;
     assert!(matches!(
-        refused.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded)
+        dispatch_fault(refused.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), host.close())
@@ -479,8 +480,8 @@ pub(crate) async fn registration_and_deadline(rooted: bool) -> Result<()> {
         },
     );
     assert!(matches!(
-        capacity,
-        Err(CellDispatchError::Runtime(RuntimeError::Overloaded))
+        capacity.as_ref().err().and_then(dispatch_fault),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     let foreign = CellGroupHost::bind(
         &f.runtimes[0],
@@ -518,11 +519,11 @@ pub(crate) async fn registration_and_deadline(rooted: bool) -> Result<()> {
         .context("original enrollment deadline")?;
     assert!(!error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Routing(CellRoutingError {
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Routing(CellRoutingError {
             reason: CellRoutingFailure::Deadline,
             ..
-        })
+        }))
     ));
     assert_eq!(initializers.load(Ordering::SeqCst), 0);
     assert_eq!(pool.usage()?.active_cells, 0);

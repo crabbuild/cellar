@@ -5,6 +5,7 @@ use super::*;
 use cellar::raft::hosting::RaftCellsOperator;
 use cellar::raft::verification::{cell_groups::CellRoutingFailure, CatalogError};
 
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::AtomicBool;
 
 async fn delayed_request(
@@ -30,8 +31,7 @@ async fn delayed_request(
                 .context("superseded lookup must refuse before dispatch")?;
             ensure!(refused.command == id && !refused.ambiguous);
             ensure!(
-                matches!(refused.cause.as_ref(), CellDispatchError::Routing(error)
-                if matches!(&error.reason, CellRoutingFailure::Catalog(CatalogError::Conflict("superseded routing observation"))))
+                matches!(dispatch_fault(refused.cause.as_ref()), Some(DispatchFault::Routing(error)) if matches!(&error.reason, CellRoutingFailure::Catalog(CatalogError::Conflict("superseded routing observation"))))
             );
         }
         Caller::Native | Caller::Axum => {

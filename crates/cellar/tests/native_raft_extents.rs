@@ -14,8 +14,9 @@ use cellar::raft::hosting::{
     RaftCellsOperator, RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
     RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
-    RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
+    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{consensus::*, *};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
@@ -361,8 +362,8 @@ async fn write(
             Err(error)
                 if matches!(error.cause.refusal(), Some(CommandFailure::Overloaded))
                     || matches!(
-                        *error.cause,
-                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                        dispatch_fault(&error.cause),
+                        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                     ) =>
             {
                 // Capture may exhaust physical roots after the private SQL

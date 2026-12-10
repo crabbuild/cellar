@@ -4,8 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
-    CellGroupControlError, FleetPermitPhase, LogOpenMode, NodeRaft, RaftCellsOperator,
-    RaftGroupAssignment, RaftGroupPlacement, RepairStep,
+    CellGroupControlError, FleetCatalogError, FleetPermitPhase, LogOpenMode, NodeRaft,
+    RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RepairStep, RuntimeError,
 };
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{
@@ -32,6 +32,7 @@ mod managed_fixture;
 
 #[path = "support/raft_fleet_permits_shared.rs"]
 mod fixture;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use fixture::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -276,8 +277,9 @@ async fn fleet_permit_joint_cancel() -> Result<()> {
             matches!(
                 refused
                     .downcast_ref::<Arc<CellDispatchError>>()
-                    .map(Arc::as_ref),
-                Some(CellDispatchError::Runtime(
+                    .map(Arc::as_ref)
+                    .and_then(dispatch_fault),
+                Some(DispatchFault::Runtime(
                     RuntimeError::DeadlineExceeded | RuntimeError::NotReady
                 ))
             ),

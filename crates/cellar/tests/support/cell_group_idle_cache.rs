@@ -3,6 +3,7 @@
 //! Disposable SQL state is never a committed base or receipt authority.
 use super::*;
 use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn idle_cache_reopens_exact_base() -> Result<()> {
@@ -437,8 +438,8 @@ pub(crate) async fn cleanup_failure_retains_outcome() -> Result<()> {
         .context("cleanup failure cannot acknowledge success")?;
     assert!(error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Execution(ExecutionError::Storage(_))
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Execution(ExecutionError::Storage(_)))
     ));
     assert!(error
         .to_string()

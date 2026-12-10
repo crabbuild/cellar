@@ -33,6 +33,9 @@ pub use command::{
     CellCommandResponse, CellCommandSettlement, CellCommandSubmission,
 };
 
+#[cfg(test)]
+mod error_tests;
+
 use super::*;
 use crate::application::consensus::{
     OperationContract, OperationKind, QueryAdmission, RaftClass, RegistrationError,
@@ -41,9 +44,10 @@ use crate::asyncrt::{DomainToken, ExecutionDomain};
 use crate::raft::budget::{Budget, Permit};
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::ExecutionError;
+use crate::raft::transport::TransportError;
 use crate::raft::version::{CellVersionObservation, CellVersionToken, VersionError, VersionKeys};
 use cellar_logic::cell_group::{CellHistory, GroupRoute};
-use cellar_logic::consensus::ProposalId;
+use cellar_logic::consensus::{CommandFailure, CommandId, ProposalId};
 use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc};
 
@@ -97,48 +101,231 @@ enum QueryOrigin {
     },
 }
 
+/// Why a cell dispatch failed. Applications decide with
+/// [`refusal`](Self::refusal), [`ambiguous_command`](Self::ambiguous_command)
+/// and the `is_*` predicates; no error proves a command was rolled back.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CellDispatchError {
     Invalid(&'static str),
-    Routing(CellRoutingError),
     Registration(RegistrationError),
+    Version(VersionError),
+    /// A routing, runtime, execution, transport or archive failure.
+    Failed(DispatchFailure),
+}
+
+/// An internal routing, runtime, execution, transport or archive failure. Its
+/// `Display` names the condition, and `source()` returns the internal cause.
+// Unboxed so crate code can still match a cause in place by pattern.
+pub struct DispatchFailure(pub(crate) DispatchFault);
+
+/// The internal cause of a [`DispatchFailure`]. Unstable: only verification
+/// code inspects it, through [`dispatch_fault`].
+#[derive(Debug)]
+pub enum DispatchFault {
+    Routing(CellRoutingError),
     Runtime(RuntimeError),
     Execution(ExecutionError),
-    Version(VersionError),
-    Transport(crate::raft::transport::TransportError),
+    Transport(TransportError),
     Archive(Arc<CellGroupArchiveControlError>),
 }
 
+/// The internal cause of a dispatch failure, for verification code.
+pub fn dispatch_fault(error: &CellDispatchError) -> Option<&DispatchFault> {
+    error.fault()
+}
+
+/// A dispatch error with an internal cause, for verification doubles.
+pub fn dispatch_error(fault: DispatchFault) -> CellDispatchError {
+    CellDispatchError::Failed(DispatchFailure(fault))
+}
+
 impl CellDispatchError {
+    pub(crate) fn routing(error: CellRoutingError) -> Self {
+        dispatch_error(DispatchFault::Routing(error))
+    }
+
+    pub(crate) fn runtime(error: RuntimeError) -> Self {
+        dispatch_error(DispatchFault::Runtime(error))
+    }
+
+    pub(crate) fn execution(error: ExecutionError) -> Self {
+        dispatch_error(DispatchFault::Execution(error))
+    }
+
+    pub(crate) fn transport(error: TransportError) -> Self {
+        dispatch_error(DispatchFault::Transport(error))
+    }
+
+    pub(crate) fn archive(error: Arc<CellGroupArchiveControlError>) -> Self {
+        dispatch_error(DispatchFault::Archive(error))
+    }
+
+    pub(crate) fn fault(&self) -> Option<&DispatchFault> {
+        match self {
+            Self::Failed(failure) => Some(&failure.0),
+            _ => None,
+        }
+    }
+
     /// A typed application or readiness refusal from local execution or an
     /// authenticated remote reply, including local non-submission. This does
     /// not resolve a command error's ambiguity: callers
     /// must inspect `CellCommandError::ambiguous` and preserve its command ID.
-    pub fn refusal(&self) -> Option<&cellar_logic::consensus::CommandFailure> {
-        match self {
-            Self::Runtime(RuntimeError::NotReady)
-            | Self::Transport(crate::raft::transport::TransportError::CommandOriginRefused) => {
-                Some(&cellar_logic::consensus::CommandFailure::Unavailable)
+    pub fn refusal(&self) -> Option<&CommandFailure> {
+        match self.fault()? {
+            DispatchFault::Runtime(RuntimeError::NotReady)
+            | DispatchFault::Transport(TransportError::CommandOriginRefused) => {
+                Some(&CommandFailure::Unavailable)
             }
-            Self::Execution(ExecutionError::Refused(failure))
-            | Self::Transport(
-                crate::raft::transport::TransportError::Query(failure)
-                | crate::raft::transport::TransportError::Command(failure)
-                | crate::raft::transport::TransportError::CommandRejected(failure)
-                | crate::raft::transport::TransportError::CommandNotSent(failure),
+            DispatchFault::Execution(ExecutionError::Refused(failure))
+            | DispatchFault::Transport(
+                TransportError::Query(failure)
+                | TransportError::Command(failure)
+                | TransportError::CommandRejected(failure)
+                | TransportError::CommandNotSent(failure),
             ) => Some(failure),
             _ => None,
         }
+    }
+
+    /// The command a failed routing attempt may already have submitted; retry with this ID.
+    pub fn ambiguous_command(&self) -> Option<CommandId> {
+        match self.fault()? {
+            DispatchFault::Routing(error) => error.ambiguous_command,
+            _ => None,
+        }
+    }
+
+    /// True for an execution `Uncertain` fault: the command may have committed.
+    pub fn is_uncertain(&self) -> bool {
+        self.fault().is_some_and(DispatchFault::uncertain)
+    }
+
+    /// True for a runtime `DeadlineExceeded` fault or a routing `Deadline` failure.
+    pub fn is_deadline_exceeded(&self) -> bool {
+        self.fault().is_some_and(DispatchFault::deadline_exceeded)
+    }
+
+    /// True for a runtime `NotReady` fault.
+    pub fn is_not_ready(&self) -> bool {
+        self.fault().is_some_and(DispatchFault::not_ready)
+    }
+
+    /// True for a runtime `NotLeader` fault.
+    pub fn is_not_leader(&self) -> bool {
+        self.fault().is_some_and(DispatchFault::not_leader)
+    }
+
+    /// True for a runtime `Overloaded`, execution `Busy` or transport `Overloaded` fault.
+    pub fn is_overloaded(&self) -> bool {
+        self.fault().is_some_and(DispatchFault::overloaded)
+    }
+}
+
+impl DispatchFault {
+    fn uncertain(&self) -> bool {
+        matches!(self, Self::Execution(ExecutionError::Uncertain))
+    }
+
+    fn deadline_exceeded(&self) -> bool {
+        match self {
+            Self::Runtime(RuntimeError::DeadlineExceeded) => true,
+            Self::Routing(error) => matches!(error.reason, CellRoutingFailure::Deadline),
+            _ => false,
+        }
+    }
+
+    fn not_ready(&self) -> bool {
+        matches!(self, Self::Runtime(RuntimeError::NotReady))
+    }
+
+    fn not_leader(&self) -> bool {
+        matches!(self, Self::Runtime(RuntimeError::NotLeader))
+    }
+
+    fn overloaded(&self) -> bool {
+        matches!(
+            self,
+            Self::Runtime(RuntimeError::Overloaded)
+                | Self::Execution(ExecutionError::Busy)
+                | Self::Transport(TransportError::Overloaded)
+        )
+    }
+
+    fn condition(&self) -> &'static str {
+        if self.uncertain() {
+            return "outcome uncertain";
+        }
+        if self.deadline_exceeded() {
+            return "deadline exceeded";
+        }
+        if self.not_ready() {
+            return "replica not ready";
+        }
+        if self.not_leader() {
+            return "replica not leader";
+        }
+        if self.overloaded() {
+            return "overloaded";
+        }
+        match self {
+            Self::Routing(error) if error.ambiguous_command.is_some() => {
+                "routing failed after the command may have been submitted"
+            }
+            Self::Routing(_) => "routing failed",
+            Self::Runtime(_) => "Raft runtime failed",
+            Self::Execution(ExecutionError::Refused(_)) => "command refused",
+            Self::Execution(_) => "execution failed",
+            Self::Transport(_) => "peer transport failed",
+            Self::Archive(_) => "archive control failed",
+        }
+    }
+}
+
+impl fmt::Debug for DispatchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for DispatchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cell dispatch: {}", self.0.condition())
+    }
+}
+
+impl std::error::Error for DispatchFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match &self.0 {
+            DispatchFault::Routing(error) => error,
+            DispatchFault::Runtime(error) => error,
+            DispatchFault::Execution(error) => error,
+            DispatchFault::Transport(error) => error,
+            DispatchFault::Archive(error) => error.as_ref(),
+        })
     }
 }
 
 impl fmt::Display for CellDispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cell dispatch: {self:?}")
+        match self {
+            Self::Failed(failure) => fmt::Display::fmt(failure, f),
+            _ => write!(f, "cell dispatch: {self:?}"),
+        }
     }
 }
 
-impl std::error::Error for CellDispatchError {}
+// `Failed` is transparent: its own message is the condition, so the chain
+// continues at the internal cause instead of repeating that message.
+impl std::error::Error for CellDispatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed(failure) => std::error::Error::source(failure),
+            _ => None,
+        }
+    }
+}
 
 /// One authorized namespace/class registration. Clones share invocation admission;
 /// no cell owns a worker, timer loop or independent admission bank.
@@ -185,7 +372,7 @@ impl CellGroupDispatcher {
             .and_then(|n| n.checked_add(self.directory.cache_capacity_bytes()))
             .and_then(|n| n.checked_add(self.class.event_enrollment_bytes()))
             .and_then(|n| n.checked_add(8192))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         Ok((
             self.directory.namespace_config().clone(),
             self.class.clone(),
@@ -278,7 +465,7 @@ impl CellGroupDispatcher {
         self.s3 = Some(
             controller
                 .s3_client(&self.domain)
-                .map_err(CellDispatchError::Runtime)?,
+                .map_err(CellDispatchError::runtime)?,
         );
         Ok(self)
     }
@@ -347,11 +534,11 @@ impl CellGroupDispatcher {
         let group = match log.cell_group(&route.history) {
             Ok(group) => group,
             Err(crate::raft::storage::LogError::NotFound) => return Ok(None),
-            Err(error) => return Err(CellDispatchError::Runtime(error.into())),
+            Err(error) => return Err(CellDispatchError::runtime(error.into())),
         };
         group
             .applied_history_hint(&route, cell, self.class.schema_digest())
-            .map_err(|error| CellDispatchError::Runtime(error.into()))
+            .map_err(|error| CellDispatchError::runtime(error.into()))
     }
 
     /// Observe the current directory and invalidate verified changed intervals.
@@ -472,7 +659,7 @@ impl CellGroupDispatcher {
             self.limits.max_input_bytes
         };
         if request.contract.operation.len() > 128 || request.input.len() > input_limit {
-            return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
+            return Err(CellDispatchError::runtime(RuntimeError::Overloaded));
         }
         if matches!(&request.consistency, CellQueryConsistency::RecentSource { max_age_ms }
             if !(1..=3_600_000).contains(max_age_ms))
@@ -539,7 +726,7 @@ impl CellGroupDispatcher {
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(QUERY_BASE_BYTES + metadata_bytes))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         let lane = QueryLane::for_request(admission, remote.is_some(), source_proven);
         let budget = self.binding_budgets.select(lane, &self.budget);
         let permit = budget.acquire(bytes).ok_or_else(|| {
@@ -552,7 +739,7 @@ impl CellGroupDispatcher {
                 limits = ?budget.capacity(),
                 "query invocation refused by the dispatcher budget"
             );
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
+            CellDispatchError::runtime(RuntimeError::Overloaded)
         })?;
         request.input = request.input.into_boxed_slice().into_vec();
         request.contract.operation = request.contract.operation.into_boxed_str().into_string();
@@ -569,12 +756,12 @@ impl CellGroupDispatcher {
                 cached,
                 started_at,
             )
-            .map_err(CellDispatchError::Routing)?
+            .map_err(CellDispatchError::routing)?
             .using_cache(self.routes.clone());
         let remote_route = if let Some((route, deadline)) = remote {
             session
                 .constrain_deadline(deadline)
-                .map_err(CellDispatchError::Routing)?;
+                .map_err(CellDispatchError::routing)?;
             Some(route)
         } else {
             None
@@ -629,7 +816,7 @@ impl CellQueryInvocation {
         }
         let deadline = self.session.deadline_ms();
         if domain.mono_ms().map_err(|_| closed())? >= deadline {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         let bytes = self
             .request
@@ -637,7 +824,7 @@ impl CellQueryInvocation {
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(QUERY_BASE_BYTES))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         Ok((self.request.invocation, deadline, bytes))
     }
 
@@ -652,7 +839,7 @@ impl CellQueryInvocation {
         } else {
             self.session.begin().await
         }
-        .map_err(CellDispatchError::Routing)?;
+        .map_err(CellDispatchError::routing)?;
         if self
             .remote_route
             .as_ref()
@@ -675,7 +862,7 @@ impl CellQueryInvocation {
             .session
             .retry(previous)
             .await
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())
@@ -691,7 +878,7 @@ impl CellQueryInvocation {
             .session
             .refresh(previous)
             .await
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())
@@ -707,7 +894,7 @@ impl CellQueryInvocation {
             .session
             .redirect(previous, hint)
             .await
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())
@@ -738,7 +925,7 @@ impl CellQueryInvocation {
             .await?;
         self.session
             .validate_attempt(execution.attempt())
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         Ok(response)
     }
 
@@ -755,7 +942,7 @@ impl CellQueryInvocation {
         let response = result?;
         self.session
             .validate_attempt(execution.attempt())
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         Ok(response)
     }
 
@@ -816,7 +1003,7 @@ impl CellQueryResponse {
 }
 
 fn closed() -> CellDispatchError {
-    CellDispatchError::Runtime(RuntimeError::Closed)
+    CellDispatchError::runtime(RuntimeError::Closed)
 }
 
 fn fingerprint(
@@ -869,7 +1056,7 @@ fn fingerprint(
 }
 
 fn catalog_failure(error: crate::raft::catalog::CatalogError) -> CellDispatchError {
-    CellDispatchError::Routing(CellRoutingError {
+    CellDispatchError::routing(CellRoutingError {
         reason: CellRoutingFailure::Catalog(error),
         ambiguous_command: None,
     })

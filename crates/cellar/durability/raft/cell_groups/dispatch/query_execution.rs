@@ -28,7 +28,7 @@ impl CellQueryInvocation {
             .ok_or(CellDispatchError::Invalid("missing route"))?;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if self.dispatched {
             return Err(CellDispatchError::Invalid("consumed route attempt"));
         }
@@ -52,7 +52,7 @@ impl CellQueryInvocation {
     ) -> Result<(), CellDispatchError> {
         self.session
             .validate_query_result(attempt)
-            .map_err(CellDispatchError::Routing)
+            .map_err(CellDispatchError::routing)
     }
 }
 
@@ -88,11 +88,11 @@ impl CellQueryExecution {
             result = self.execute_at(attempt, runtime, sql, options, retention) => {
                 let result = result?;
                 if domain.mono_ms().map_err(|_| closed())? >= attempt.deadline_ms() {
-                    return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                    return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
                 }
                 Ok(result)
             }
-            _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         }
     }
 
@@ -111,7 +111,7 @@ impl CellQueryExecution {
             .deadline_ms()
             .checked_sub(now)
             .filter(|ms| *ms > 0)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
         let call = crate::raft::query_wire::cell::CellQueryCall {
             request: (*self.request).clone(),
             admission: self.admission,
@@ -127,15 +127,15 @@ impl CellQueryExecution {
             .map_err(|_| closed())?;
         let response = crate::asyncrt::select! {
             response = transport.query_cell(attempt.route(), &attempt.request().cell, member, call, crate::raft::transport::CellQueryContext { keys: self.dispatcher.keys.clone(), admission: self._admission.clone() }, attempt.deadline_ms()) => response,
-            _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
-        let response = response.map_err(|error| CellDispatchError::Transport(error.for_read()))?;
+        let response = response.map_err(|error| CellDispatchError::transport(error.for_read()))?;
         self.leader_hint = response.leader_hint;
         let response = response.result.map_err(|failure| {
-            CellDispatchError::Transport(crate::raft::transport::TransportError::Query(failure))
+            CellDispatchError::transport(crate::raft::transport::TransportError::Query(failure))
         })?;
         if self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= attempt.deadline_ms() {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         // The transport used this invocation's immutable key configuration,
         // history and schema. Recheck the signed time bounds at the caller and
@@ -165,7 +165,7 @@ impl CellQueryExecution {
                     CellQueryConsistency::LinearizableAfter(_)
                 ) && observed.sequence <= minimum.version.sequence
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return Err(CellDispatchError::runtime(RuntimeError::NotReady));
             }
         }
         Ok(response)
@@ -239,7 +239,7 @@ impl CellQueryExecution {
             runtime
                 .routing_status(attempt.route().history, attempt.deadline_ms())
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
         }
         // Queue metadata and KV lists use the leader's local policy, as
         // their commands do. A list also samples expiry on that leader.
@@ -253,9 +253,9 @@ impl CellQueryExecution {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if observation.role != crate::raft::hosting::RaftReplicaRole::Leader {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return Err(CellDispatchError::runtime(RuntimeError::NotReady));
             }
             Some(observation.status.term)
         } else {
@@ -290,7 +290,7 @@ impl CellQueryExecution {
                     attempt.deadline_ms(),
                 )
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if authority.route() != attempt.route() || authority.cell().version.history != *cell {
                 return Err(CellDispatchError::Invalid("destination route binding"));
             }
@@ -310,9 +310,11 @@ impl CellQueryExecution {
                     QueryError::Return(error) => {
                         if matches!(
                             error,
-                            CellDispatchError::Execution(ExecutionError::Refused(
-                                cellar_logic::consensus::CommandFailure::Overloaded
-                            ))
+                            CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+                                ExecutionError::Refused(
+                                    cellar_logic::consensus::CommandFailure::Overloaded
+                                )
+                            )))
                         ) {
                             runtime.log().performance().increment(
                                 crate::raft::performance::Counter::CellReadExecutionRefusals,
@@ -336,11 +338,11 @@ impl CellQueryExecution {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if observation.role != crate::raft::hosting::RaftReplicaRole::Leader
                 || observation.status.term != term
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return Err(CellDispatchError::runtime(RuntimeError::NotReady));
             }
         }
         let archived_observation = (self
@@ -362,7 +364,7 @@ impl CellQueryExecution {
                 .dispatcher
                 .s3
                 .as_ref()
-                .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::NotReady))?;
             trace_kv_stage("waiting-for-archive");
             let settled = client
                 .query(
@@ -386,7 +388,7 @@ impl CellQueryExecution {
                         attempt.deadline_ms(),
                     )
                     .await
-                    .map_err(CellDispatchError::Runtime)?;
+                    .map_err(CellDispatchError::runtime)?;
                 let archived = settled.selected.observation();
                 let current = current_authority.cell();
                 let covers = current
@@ -398,13 +400,13 @@ impl CellQueryExecution {
                     || (current.version.sequence == archived.version.sequence
                         && current.witness != archived.witness)
                 {
-                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                    return Err(CellDispatchError::runtime(RuntimeError::NotReady));
                 }
                 let fresh = read_selected(current_authority)
                     .await
-                    .map_err(CellDispatchError::Execution)?;
+                    .map_err(CellDispatchError::execution)?;
                 if fresh.result() != [1] {
-                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                    return Err(CellDispatchError::runtime(RuntimeError::NotReady));
                 }
             }
             selected = *settled.selected;
@@ -449,17 +451,17 @@ fn classify_query_error(error: ExecutionError, may_wait: bool) -> QueryError {
                 // Return to the existing immutable-reader retry/routing path;
                 // a new read still needs fresh quorum authority and the same
                 // original deadline. Fenced and storage failures remain fatal.
-                return QueryError::Return(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return QueryError::Return(CellDispatchError::runtime(RuntimeError::NotReady));
             }
             Some(RuntimeError::DeadlineExceeded) => {
-                return QueryError::Return(CellDispatchError::Runtime(
+                return QueryError::Return(CellDispatchError::runtime(
                     RuntimeError::DeadlineExceeded,
                 ));
             }
             _ => (),
         }
     }
-    QueryError::Return(CellDispatchError::Execution(error))
+    QueryError::Return(CellDispatchError::execution(error))
 }
 
 #[cfg(test)]

@@ -5,13 +5,13 @@
 use super::*;
 use cellar::raft::hosting::{
     FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetBootBinding, FleetCatalog,
-    FleetFailureRecoveryContext, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
-    FleetFailureRecoveryPlatform, FleetIsolationAttestation, FleetMovementServiceFailure,
-    FleetMovementServiceOptions, FleetMovementServiceStatus, FleetResourceBounds,
-    FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
+    FleetCatalogError, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
+    FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
+    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
     NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
 };
-use cellar::raft::verification::cell_groups::RangeDirectory;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault, RangeDirectory};
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -500,10 +500,10 @@ async fn exercise(
             {
                 Err(error)
                     if matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Execution(
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Execution(
                             cellar::raft::verification::ExecutionError::Busy
-                        )
+                        ))
                     ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await

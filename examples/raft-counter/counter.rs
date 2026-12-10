@@ -411,10 +411,8 @@ impl CounterApi {
 
 fn failure_reply(error: &CellDispatchError, ambiguous: Option<CommandId>) -> Reply {
     let failure = error.refusal().cloned().unwrap_or(match error {
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        _ if error.is_not_leader() => CommandFailure::NotLeader { leader: None },
+        _ if error.is_overloaded() => CommandFailure::Overloaded,
         CellDispatchError::Version(VersionError::WrongHistory) => CommandFailure::WrongIncarnation,
         CellDispatchError::Version(_) => CommandFailure::VersionUnavailable,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,

@@ -64,7 +64,7 @@ impl CellGroupDispatcher {
             }
             Ok(false) => {
                 tracing::debug!(target: "cellar::raft::binding", decision, minimum = source.minimum, "source decision absent");
-                Err(CellDispatchError::Execution(ExecutionError::Refused(
+                Err(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::Unavailable,
                 )))
             }
@@ -105,21 +105,21 @@ impl CellGroupDispatcher {
                     deadline,
                 )
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if read.route() != route
                 || read.cell().version.history != *cell
                 || !read.is_local_leader_read()
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return Err(CellDispatchError::runtime(RuntimeError::NotReady));
             }
             Ok(read)
         };
         let selected = sql
             .observe_invocation_expiry(options.clone(), authority().await?, staged.clone())
             .await
-            .map_err(CellDispatchError::Execution)?;
+            .map_err(CellDispatchError::execution)?;
         if !BindingSettlementOutcome::accepts_invocation(selected.result()) {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         }
         if minimum != Durability::S3 {
             return Ok(());
@@ -127,7 +127,7 @@ impl CellGroupDispatcher {
         let archive =
             self.s3
                 .as_ref()
-                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::UnsupportedCapability,
                 )))?;
         let covered = archive
@@ -147,14 +147,14 @@ impl CellGroupDispatcher {
             || (current.cell().version.sequence == observation.version.sequence
                 && current.cell().witness != observation.witness)
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         }
         let fresh = sql
             .observe_invocation_expiry(options, current, staged)
             .await
-            .map_err(CellDispatchError::Execution)?;
+            .map_err(CellDispatchError::execution)?;
         if fresh.result() != covered.selected.result() {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         }
         covered
             .proof
@@ -185,7 +185,7 @@ impl CellGroupDispatcher {
         }
         let original = request.original(&class, cell).map_err(|error| {
             if let Some(failure) = error.downcast_ref::<CommandFailure>() {
-                CellDispatchError::Execution(ExecutionError::Refused(failure.clone()))
+                CellDispatchError::execution(ExecutionError::Refused(failure.clone()))
             } else if let Some(error) = error.downcast_ref::<RegistrationError>() {
                 CellDispatchError::Registration(error.clone())
             } else {
@@ -202,7 +202,7 @@ impl CellGroupDispatcher {
                     deadline,
                 )
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if authority.route() != route || authority.cell().version.history != *cell {
                 return Err(CellDispatchError::Invalid(
                     "binding observation route/history",
@@ -221,7 +221,7 @@ impl CellGroupDispatcher {
         };
         let mut selected = inspect(authority().await?)
             .await
-            .map_err(CellDispatchError::Execution)?;
+            .map_err(CellDispatchError::execution)?;
         if selected.result().is_empty() {
             return Ok(None);
         }
@@ -235,7 +235,7 @@ impl CellGroupDispatcher {
             let owner =
                 self.s3
                     .as_ref()
-                    .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                    .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                         CommandFailure::UnsupportedCapability,
                     )))?;
             let settled = owner
@@ -255,16 +255,16 @@ impl CellGroupDispatcher {
                 || (current.cell().version.sequence == observed.version.sequence
                     && current.cell().witness != observed.witness)
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                return Err(CellDispatchError::runtime(RuntimeError::NotReady));
             }
             if kind != binding_seal::TargetRead::Retirement {
                 // A tentative row can be removed. Verify the exact reservation
                 // state again after the archive owner proves the selected image.
                 let fresh = inspect(current)
                     .await
-                    .map_err(CellDispatchError::Execution)?;
+                    .map_err(CellDispatchError::execution)?;
                 if !kind.accepts_observation(fresh.result()) {
-                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                    return Err(CellDispatchError::runtime(RuntimeError::NotReady));
                 }
             } else {
                 final_authority = Some(current);
@@ -283,12 +283,12 @@ impl CellGroupDispatcher {
             .map_err(CellDispatchError::Version)?;
         let finished = self.domain.mono_ms().map_err(|_| closed())?;
         if finished >= deadline {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         if let Some(authority) = final_authority {
             authority
                 .check(finished)
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
         }
         Ok(Some(BindingTargetProof::Observation {
             response: Box::new(CellQueryResponse {
@@ -314,7 +314,7 @@ impl CellGroupDispatcher {
         let request = operation.request();
         request
             .check_target(&cell)
-            .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
+            .map_err(|failure| CellDispatchError::execution(ExecutionError::Refused(failure)))?;
         let started = self.domain.mono_ms().map_err(|_| closed())?;
         let id = CommandId::new(
             ClientId::new(request.client)
@@ -352,7 +352,7 @@ impl CellGroupDispatcher {
         let admission = self
             .binding_budgets
             .acquire_target_route()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         let session = self
             .directory
             .routing_session_in(
@@ -366,7 +366,7 @@ impl CellGroupDispatcher {
                 None,
                 started,
             )
-            .map_err(CellDispatchError::Routing)?
+            .map_err(CellDispatchError::routing)?
             .using_cache(self.routes.clone());
         Ok((session, admission, self.keys.clone()))
     }
@@ -382,21 +382,27 @@ fn source_proof_error(error: anyhow::Error) -> CellDispatchError {
             .map(Arc::as_ref)
     });
     match dispatch {
-        Some(CellDispatchError::Runtime(error)) => CellDispatchError::Runtime(error.clone()),
-        Some(CellDispatchError::Transport(error)) => CellDispatchError::Transport(error.clone()),
-        Some(CellDispatchError::Archive(error)) => CellDispatchError::Archive(error.clone()),
+        Some(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error)))) => {
+            CellDispatchError::runtime(error.clone())
+        }
+        Some(CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(error)))) => {
+            CellDispatchError::transport(error.clone())
+        }
+        Some(CellDispatchError::Failed(DispatchFailure(DispatchFault::Archive(error)))) => {
+            CellDispatchError::archive(error.clone())
+        }
         Some(CellDispatchError::Invalid(reason)) => CellDispatchError::Invalid(reason),
         _ => {
             if let Some(error) = error.downcast_ref::<RuntimeError>() {
-                return CellDispatchError::Runtime(error.clone());
+                return CellDispatchError::runtime(error.clone());
             }
             dispatch
                 .and_then(CellDispatchError::refusal)
                 .or_else(|| error.downcast_ref::<CommandFailure>())
                 .cloned()
                 .map_or(
-                    CellDispatchError::Runtime(RuntimeError::NotReady),
-                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                    CellDispatchError::runtime(RuntimeError::NotReady),
+                    |failure| CellDispatchError::execution(ExecutionError::Refused(failure)),
                 )
         }
     }
@@ -409,12 +415,14 @@ mod tests {
 
     #[test]
     fn binding_source_proof_keeps_query_failures() {
-        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        let deadline = CellDispatchError::runtime(RuntimeError::DeadlineExceeded);
         assert!(matches!(
             source_proof_error(deadline.into()),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::DeadlineExceeded
+            )))
         ));
-        let refused = Arc::new(CellDispatchError::Transport(TransportError::Query(
+        let refused = Arc::new(CellDispatchError::transport(TransportError::Query(
             CommandFailure::UnsupportedCapability,
         )));
         assert_eq!(
@@ -424,7 +432,9 @@ mod tests {
         );
         assert!(matches!(
             source_proof_error(RuntimeError::Closed.into()),
-            CellDispatchError::Runtime(RuntimeError::Closed)
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::Closed
+            )))
         ));
     }
 }
