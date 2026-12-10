@@ -85,7 +85,8 @@ pub use crate::raft::transport_options::{
 pub mod binding_settlement_probe;
 
 #[cfg(feature = "qualification-sql-reply-loss")]
-/// One-shot diagnostics for packaged SQL and named Fetch reply-loss qualification.
+/// One-shot diagnostics for packaged SQL, named Fetch and event append
+/// reply-loss qualification.
 #[path = "sql_reply_loss_probe.rs"]
 pub mod sql_reply_loss_probe;
 

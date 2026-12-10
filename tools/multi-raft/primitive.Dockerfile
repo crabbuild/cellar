@@ -25,15 +25,23 @@ RUN find Cargo.toml Cargo.lock crates vendor examples tools packages/cellar-sdk 
     LC_ALL=C sort -z | xargs -0 sha256sum > /primitive-source.sha256
 
 FROM sources AS build
+ARG QUALIFICATION_SQL_REPLY_LOSS
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# A reply-loss build compiles the native voter's outbox append cut in. One
+# cargo build links both binaries, so the CLI then carries the unarmed probe.
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
       CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 \
       CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=1 && \
+    case "${QUALIFICATION_SQL_REPLY_LOSS}" in \
+      0) features=() ;; \
+      1) features=(--features cellar-primitive-coverage/qualification-sql-reply-loss) ;; \
+      *) echo 'QUALIFICATION_SQL_REPLY_LOSS must be 0 or 1' >&2; exit 1 ;; \
+    esac && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-main -p cellar-primitive-coverage \
-        --bin cellar --bin cellar-primitive-coverage && \
+        --bin cellar --bin cellar-primitive-coverage "${features[@]}" && \
     cargo test -j "${BUILD_JOBS}" --locked -p cellar-main --test native_cell_groups_primitives --no-run \
         2>&1 | tee /tmp/build.log && \
     test_executable=$(sed -n 's/^ *Executable tests\/native_cell_groups_primitives.rs (\(.*\))$/\1/p' /tmp/build.log) && \
@@ -224,7 +232,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
 
 FROM native-runtime
 ARG SOURCE_REVISION=unspecified
+ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=build /out/ /usr/local/bin/
 COPY --from=build /cellar-primitive-clock.so /usr/local/lib/
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-coverage"]

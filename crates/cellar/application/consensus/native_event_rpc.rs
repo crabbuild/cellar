@@ -205,6 +205,13 @@ fn request_parts(input: &[u8]) -> Result<(Header, &[u8])> {
     Ok((header, rpc))
 }
 
+/// The method an encoded request names, for the qualification reply-loss
+/// probe's evidence. Only the header is decoded.
+#[cfg(feature = "qualification-sql-reply-loss")]
+pub(crate) fn method(input: &[u8]) -> Option<String> {
+    request_parts(input).ok().map(|(header, _)| header.method)
+}
+
 /// Probe an exact provisioning receipt without decoding the large definition
 /// body. The original command remains owned by ingress for a known
 /// absence fallback, with its nonce and complete fingerprint unchanged.

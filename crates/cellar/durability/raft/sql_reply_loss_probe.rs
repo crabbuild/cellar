@@ -1,7 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Process-local one-shot faults for qualification voters.
-use crate::application::consensus::{command_request_digest, OperationContract, OperationKind};
+use crate::application::consensus::{
+    command_request_digest, native_event_rpc, CommandAdmission, OperationContract, OperationKind,
+};
 use crate::raft::cell_groups::{
     cell_image_history_digest, CellCommandRequest, CellCommandResponse, CellReceiptRequest,
     CellReceiptResponse, GroupManifest,
@@ -20,16 +22,24 @@ pub enum Probe {
     Sql,
     NamedBuffered,
     NamedStream,
+    /// A source cell's event command to an EventStream cell.
+    EventAppend,
 }
 
 impl Probe {
-    const ALL: [Self; 3] = [Self::Sql, Self::NamedBuffered, Self::NamedStream];
+    const ALL: [Self; 4] = [
+        Self::Sql,
+        Self::NamedBuffered,
+        Self::NamedStream,
+        Self::EventAppend,
+    ];
 
     fn slot(self) -> usize {
         match self {
             Self::Sql => 0,
             Self::NamedBuffered => 1,
             Self::NamedStream => 2,
+            Self::EventAppend => 3,
         }
     }
 
@@ -37,7 +47,23 @@ impl Probe {
         match self {
             Self::Sql => "__sqlQuery",
             Self::NamedBuffered | Self::NamedStream => "__cellar_fetch",
+            Self::EventAppend => native_event_rpc::OPERATION,
         }
+    }
+
+    /// The command admission whose requests the slot matches. Receipt
+    /// lookups carry no admission; the operation alone separates them.
+    fn admission(self) -> CommandAdmission {
+        match self {
+            Self::Sql | Self::NamedBuffered | Self::NamedStream => CommandAdmission::Binding,
+            Self::EventAppend => CommandAdmission::BindingEvent,
+        }
+    }
+
+    /// An append carries the envelopes' emit times, which the harness cannot
+    /// predict, so its slot learns the digest from the first matching request.
+    fn learns_digest(self) -> bool {
+        self == Self::EventAppend
     }
 
     fn fingerprint_domain(self) -> &'static [u8] {
@@ -45,6 +71,7 @@ impl Probe {
             Self::Sql => b"cellar-qualification-sql-reply-loss-1\0",
             Self::NamedBuffered => b"cellar-qualification-named-buffered-reply-loss-1\0",
             Self::NamedStream => b"cellar-qualification-named-stream-reply-loss-1\0",
+            Self::EventAppend => b"cellar-qualification-event-append-reply-loss-1\0",
         }
     }
 }
@@ -56,7 +83,8 @@ pub struct Arm {
     pub source: NodeIdentity,
     pub target: ReplicaIdentity<GroupHistory>,
     pub history: CellHistory,
-    pub input_digest: [u8; 32],
+    /// Required, except for an event append, whose slot learns it.
+    pub input_digest: Option<[u8; 32]>,
     pub durability: Durability,
 }
 
@@ -70,6 +98,14 @@ pub struct Snapshot {
     pub archive_at_drop: Option<ArchiveWitness>,
     pub receipt_archive_writes: [Option<ArchiveWitness>; 8],
     pub received_receipt_token_sha256: Option<[u8; 32]>,
+    /// The digest a slot armed without one learned from its first matching
+    /// request, and the digest of the event method that request named.
+    pub request_sha256: Option<[u8; 32]>,
+    pub method_sha256: Option<[u8; 32]>,
+    /// Later requests under the armed identity with another digest, and the
+    /// first such digest. They are never dropped, matched or learned.
+    pub mismatched_requests: u64,
+    pub mismatched_sha256: Option<[u8; 32]>,
 }
 
 /// A local S3 proof retained at the physical reply boundary.
@@ -93,12 +129,13 @@ pub struct ArchiveWitness {
 impl ArchiveWitness {
     fn new(
         marker: &GroupManifest,
-        plan: &Arm,
+        state: &State,
         decision: CommitWitness,
         cell_sequence: u64,
         result_sha256: [u8; 32],
         token: &str,
     ) -> Option<Self> {
+        let (plan, request_sha256) = (&state.plan, state.digest()?);
         let position = marker.position();
         let covered = decision.position;
         if covered.index.get() == 0
@@ -123,7 +160,7 @@ impl ArchiveWitness {
             manifest_sha256: Sha256::digest(serde_json::to_vec(marker).ok()?).into(),
             result_sha256,
             token_sha256: Sha256::digest(token.as_bytes()).into(),
-            request_sha256: plan.input_digest,
+            request_sha256,
             target_history_sha256: cell_image_history_digest(&plan.history),
         })
     }
@@ -134,17 +171,25 @@ struct State {
     snapshot: Snapshot,
 }
 
+impl State {
+    /// The request digest the slot matches: armed, or learned.
+    fn digest(&self) -> Option<[u8; 32]> {
+        self.plan.input_digest.or(self.snapshot.request_sha256)
+    }
+}
+
 struct Slots([Option<State>; Probe::ALL.len()]);
 
 impl Slots {
     const fn new() -> Self {
-        Self([None, None, None])
+        Self([None, None, None, None])
     }
 
     fn arm(&mut self, probe: Probe, plan: Arm) -> bool {
         if plan.source == plan.target.node_identity()
             || !plan.target.scope.same_namespace(&plan.history)
-            || plan.input_digest == [0; 32]
+            || plan.input_digest.is_none() != probe.learns_digest()
+            || plan.input_digest == Some([0; 32])
             || self.0[probe.slot()].is_some()
             || Probe::ALL.iter().copied().any(|other| {
                 other.operation() == probe.operation()
@@ -165,8 +210,11 @@ impl Slots {
         true
     }
 
+    /// Arming refuses a second slot with the same operation and identity, so
+    /// at most one slot addresses a request. Its digest then decides.
     fn matching(
-        &self,
+        &mut self,
+        admission: Option<CommandAdmission>,
         endpoints: Endpoints<'_>,
         command: CommandId,
         contract: &OperationContract,
@@ -176,13 +224,30 @@ impl Slots {
         if contract.kind != OperationKind::Command {
             return None;
         }
-        Probe::ALL.into_iter().find(|probe| {
+        let probe = Probe::ALL.into_iter().find(|probe| {
             contract.operation == probe.operation()
+                && admission.is_none_or(|admission| admission == probe.admission())
                 && self.0[probe.slot()].as_ref().is_some_and(|armed| {
-                    armed.plan.durability == durability
-                        && armed.plan.matches(endpoints, command, input)
+                    armed.plan.durability == durability && armed.plan.addresses(endpoints, command)
                 })
-        })
+        })?;
+        let state = self.0[probe.slot()].as_mut()?;
+        let digest = command_request_digest(input);
+        match state.digest() {
+            Some(matched) if matched == digest => Some(probe),
+            Some(_) => {
+                let snapshot = &mut state.snapshot;
+                snapshot.mismatched_requests = snapshot.mismatched_requests.saturating_add(1);
+                snapshot.mismatched_sha256.get_or_insert(digest);
+                None
+            }
+            None => {
+                state.snapshot.request_sha256 = Some(digest);
+                state.snapshot.method_sha256 = native_event_rpc::method(input)
+                    .map(|method| Sha256::digest(method.as_bytes()).into());
+                Some(probe)
+            }
+        }
     }
 
     fn claim_drop(&mut self, candidate: Candidate) -> bool {
@@ -234,6 +299,7 @@ impl Slots {
             return;
         }
         let Some(probe) = self.matching(
+            None,
             endpoints,
             request.id,
             &request.contract,
@@ -308,7 +374,9 @@ impl Arm {
         hash.update(group.incarnation.bytes());
         hash.update(self.target.member.get().to_be_bytes());
         hash.update(cell_image_history_digest(&self.history));
-        hash.update(self.input_digest);
+        if let Some(digest) = self.input_digest {
+            hash.update(digest);
+        }
         // The pre-existing Quorum fingerprint is also used by pinned reports.
         if self.durability == Durability::S3 {
             hash.update(b"s3");
@@ -316,25 +384,21 @@ impl Arm {
         hash.finalize().into()
     }
 
-    fn matches(
-        &self,
-        (source, target, history): Endpoints<'_>,
-        command: CommandId,
-        input: &[u8],
-    ) -> bool {
+    fn addresses(&self, (source, target, history): Endpoints<'_>, command: CommandId) -> bool {
         source == self.source
             && target == &self.target
             && history == &self.history
             && command == self.command
-            && command_request_digest(input) == self.input_digest
     }
 }
 
 pub(crate) fn matches_command(
     endpoints: Endpoints<'_>,
+    admission: CommandAdmission,
     request: &CellCommandRequest,
 ) -> Option<Probe> {
     PROBES.lock().ok()?.matching(
+        Some(admission),
         endpoints,
         request.id,
         &request.contract,
@@ -364,7 +428,7 @@ pub(crate) fn completed(
         || proof.receipt.minimum_durability() != state.plan.durability
         || proof.version.history != state.plan.history
         || proof.receipt.interruption().is_some()
-        || proof.receipt.final_request_identity() != Some((command, state.plan.input_digest))
+        || proof.receipt.final_request_identity() != Some((command, state.digest()?))
     {
         return None;
     }
@@ -373,7 +437,7 @@ pub(crate) fn completed(
         Durability::Quorum => None,
         Durability::S3 => Some(ArchiveWitness::new(
             reply.qualification_archive_marker()?,
-            &state.plan,
+            state,
             proof.witness,
             proof.version.sequence.get(),
             result_hash,
@@ -422,6 +486,7 @@ pub(crate) fn matches_receipt(
         return None;
     }
     PROBES.lock().ok()?.matching(
+        None,
         endpoints,
         request.id,
         &request.contract,
@@ -445,7 +510,7 @@ pub(crate) fn completed_receipt(probe: Probe, reply: &CellReceiptResponse) -> Op
         || receipt.minimum_durability() != Durability::S3
         || observation.version.history != state.plan.history
         || receipt.interruption().is_some()
-        || receipt.final_request_identity() != Some((state.plan.command, state.plan.input_digest))
+        || receipt.final_request_identity() != Some((state.plan.command, state.digest()?))
     {
         return None;
     }
@@ -453,7 +518,7 @@ pub(crate) fn completed_receipt(probe: Probe, reply: &CellReceiptResponse) -> Op
         probe,
         archive: ArchiveWitness::new(
             reply.qualification_archive_marker()?,
-            &state.plan,
+            state,
             observation.witness,
             observation.version.sequence.get(),
             Sha256::digest(receipt.result()).into(),
