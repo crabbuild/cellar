@@ -544,12 +544,22 @@ async fn exercise(
     verify_cells(&host, &seed).await?;
     eprintln!("automatic topology: extents={rooted}, three persisted moves, same cells/receipts, fresh quorum writes");
     // An unchanged completed topology must not append another empty operation.
-    let operations = RaftCellsOperator::new(&host)
-        .automatic_topology_status()
-        .context("configured status")?
-        .automatic_topology
-        .context("automatic status")?
-        .selected_operations;
+    // A resumed service reports no automatic status until its first policy
+    // round, which runs only after the last move settles. Wait for that round.
+    let operations = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(status) = RaftCellsOperator::new(&host)
+                .automatic_topology_status()
+                .context("configured status")?
+                .automatic_topology
+            {
+                return Ok::<_, anyhow::Error>(status.selected_operations);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("automatic status")??;
     tokio::time::sleep(Duration::from_millis(150)).await;
     ensure!(
         RaftCellsOperator::new(&host)
