@@ -255,6 +255,14 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
     let voters = membership.configuration().voters.clone();
     ensure!(voters.len() == 3, "filesystem park lost RF3 membership");
     drop(membership);
+    // The voter move can remove host 0's member. A host outside the group has
+    // no read origin grant here, so its read is refused by design. Read
+    // through the lowest current voter instead, which is host 0 when it stays.
+    let reader = voters
+        .iter()
+        .min()
+        .and_then(|member| usize::try_from(member.checked_sub(1)?).ok())
+        .context("filesystem park has no voter to read through")?;
     let catalog = &cluster.fixtures[0].catalog;
     let revision = catalog.read(TIMEOUT).await?.revision();
     let control = RaftFleetControl::new(
@@ -295,7 +303,7 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
             "filesystem group did not park"
         );
     }
-    let cell = cluster.hosts[0].cell(history.clone())?;
+    let cell = cluster.hosts[reader].cell(history.clone())?;
     let observed = cell
         .query(
             ProposalId::new([180; 16])?,
