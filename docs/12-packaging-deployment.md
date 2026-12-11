@@ -98,13 +98,26 @@ compiled executable into a compatible runtime and use it as their entrypoint.
 Dispatch [Release](../.github/workflows/release.yml) on the reviewed candidate
 ref, or push that commit to `candidate`. Store the release notes in
 `.github/releases/v<version>.md`. The workflow verifies the CLI version on each
-release target and runs the Linux AMD64 image before creating a GitHub draft.
+release target and runs the Linux AMD64 image before uploading the attested
+`release-candidate` bundle.
 The default Docker target builds the runtime image. Use `docker build --target
 test .` to run the containerized tests and Clippy explicitly.
 
 Run the [qualification campaigns](19-testing-qualification.md#repository-checks)
-against the same candidate and review the evidence before publishing the draft.
-Publishing starts the AMD64 and ARM64 GHCR builds from the release tag.
+against the same candidate and review the evidence. Use the successful Release
+run ID to download the bundle and draft the release with an authenticated
+maintainer account. A candidate that changes workflows relative to the default
+branch requires a token that can modify workflows.
+
+```sh
+gh run download RUN_ID --name release-candidate --dir release-candidate
+cd release-candidate
+tag=$(cat tag.txt)
+gh release create "$tag" --draft --target "$(cat source.txt)" --title "$tag" \
+  --notes-file release-notes.md LICENSE NOTICE cellar-*.gz
+```
+
+Publishing the draft starts the AMD64 and ARM64 GHCR builds from the release tag.
 
 Publish Rust crates in dependency order. For 0.2.0, the first group is
 `cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
