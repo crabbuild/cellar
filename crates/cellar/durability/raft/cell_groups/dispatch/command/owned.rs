@@ -527,6 +527,7 @@ impl CellCommandInvocation {
         let mut observed_cut = None;
         let mut writers = sql.writer_progress();
         let mut waited = false;
+        let mut archive_waited = false;
         loop {
             if self.expired()? {
                 return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
@@ -615,6 +616,14 @@ impl CellCommandInvocation {
                     && self.origin.is_none()
                     && self.output.is_none() =>
                 {
+                    // A leader without its S3 archive refuses and queues discovery,
+                    // which attaches an existing binding within milliseconds. Wait
+                    // for that one outcome; a failed discovery still refuses below.
+                    if !archive_waited && self.wait_for_archive(runtime, &group, progress).await? {
+                        archive_waited = true;
+                        waited = true;
+                        continue;
+                    }
                     let status = runtime
                         .status(attempt.route().history)
                         .await
@@ -689,6 +698,49 @@ impl CellCommandInvocation {
                 result = progress.changed() => result.map_err(|_| closed())?,
                 result = writers.changed() => result.map_err(|_| closed())?,
                 _ = &mut timer => return Ok(()),
+            }
+        }
+    }
+
+    /// Waits while this node discovers an S3 command's missing group archive.
+    /// False when no discovery is pending, so the caller's refusal stands.
+    async fn wait_for_archive(
+        &self,
+        runtime: &CellGroupRuntime,
+        group: &cellar_logic::cell_group::GroupHistory,
+        progress: &mut watch::Receiver<()>,
+    ) -> Result<bool, CellDispatchError> {
+        let Some(archive) = self
+            .dispatcher
+            .s3
+            .as_ref()
+            .filter(|_| self.request.durability == Durability::S3)
+        else {
+            return Ok(false);
+        };
+        if !archive.discovering(group)? {
+            return Ok(false);
+        }
+        tracing::debug!(
+            target: "cellar::raft::execution_readiness",
+            history = ?group,
+            "S3 command waits for archive discovery before SQL"
+        );
+        // The caller rechecks the deadline and the estimate at the wake time.
+        let mut timer = std::pin::pin!(self
+            .dispatcher
+            .domain
+            .sleep_until(self.estimate_wake(runtime, group))
+            .map_err(|_| closed())?);
+        // Discovery installs its outcome before leaving the pending set. The
+        // controller signals progress after completion and on each retry tick.
+        loop {
+            crate::asyncrt::select! {
+                result = progress.changed() => result.map_err(|_| closed())?,
+                _ = &mut timer => return Ok(true),
+            }
+            if !archive.discovering(group)? {
+                return Ok(true);
             }
         }
     }
