@@ -190,11 +190,13 @@ nix.workspace = true
 tikv-jemallocator = { workspace = true, features = ["background_threads"] }
 
 [dev-dependencies]
+# Path-only integration fixtures depend on the host themselves. Cargo drops
+# them from the published manifest so the host can be published first.
 # Exercise ordinary provider sessions on the public shared-group host.
-cellar-container.workspace = true
+cellar-container = { path = "../cellar-container" }
 # Exercise the authenticated operator path against the real native fleet.
 cellar-admin.workspace = true
-cellar-axum.workspace = true
+cellar-axum = { path = "../cellar-axum" }
 lz4_flex.workspace = true
 
 [build-dependencies]

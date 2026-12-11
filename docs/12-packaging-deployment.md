@@ -106,6 +106,15 @@ Run the [qualification campaigns](19-testing-qualification.md#repository-checks)
 against the same candidate and review the evidence before publishing the draft.
 Publishing starts the AMD64 and ARM64 GHCR builds from the release tag.
 
+Publish Rust crates in dependency order. For 0.2.0, the first group is
+`cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
+and `cellar-raft-engine`. Then publish `cellar-main`, followed by `cellar-axum`,
+`cellar-admin`, and `cellar-container`. Publish `cellar-guest` before
+`cellar-javascript`, and publish `cellar-python` after its host dependencies.
+Run `cargo publish --dry-run --locked` for each crate after its dependencies
+are visible in the registry. The Raft forks use their own manifests under
+`vendor/`. `cellar-raft-proto` stays at its existing `0.1.1` release.
+
 ## Compatibility and rollback
 
 Compiled versions, manifests, persisted protocol, cell identities, LTX, schema
