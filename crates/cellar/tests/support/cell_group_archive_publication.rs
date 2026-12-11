@@ -173,15 +173,17 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     let captured = source(&sources, &s.cluster)?;
     let original = captured.marker().clone();
     // The producer releases the source once it has read every chunk, even
-    // while writes are pending. Holding the first two chunk creates fills the
-    // upload's two-write window, so with two more chunks behind them the
-    // producer blocks mid-read and the source stays pinned while quorum moves.
+    // while writes are pending. This upload already wrote the same chunks for
+    // the checkpoint above, so it confirms each with a read instead of a new
+    // create. Holding the first two reads fills the upload's two-write window;
+    // with two more chunks behind them the producer blocks mid-read and the
+    // source stays pinned while quorum moves.
     let objects = chunk_objects(&path, &index, |_| true);
     anyhow::ensure!(
         objects.len() >= 4,
         "cut has too few chunks to block its producer"
     );
-    let hold = s.remote.hold_chunk_creates(objects[..2].to_vec());
+    let hold = s.remote.hold_object_reads(objects[..2].to_vec());
     let mut pending = Box::pin(s.upload.upload_cut(&s.archive_domain, &s.tails, captured));
     let entered = Box::pin(tokio::time::timeout(
         Duration::from_secs(5),
@@ -190,7 +192,7 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     match futures_util::future::select(entered, pending.as_mut()).await {
         futures_util::future::Either::Left((result, _)) => result?,
         futures_util::future::Either::Right(_) => {
-            anyhow::bail!("cut upload skipped its held chunk creates")
+            anyhow::bail!("cut upload ended before both held chunk reads")
         }
     }
     assert_eq!(sources.usage().sources, 1);

@@ -28914,19 +28914,22 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
 
 ### `archive_cut_upload_survives_quorum_progress`: real, a test race
 
-- The test holds one chunk write of a cut upload, checks that the captured
+- The test holds one chunk of a cut upload, checks that the captured
   checkpoint source is still pinned, then advances the group while the
   upload waits (`moving_upload_cut` in
-  `tests/support/cell_group_archive_publication.rs`).
+  `tests/support/cell_group_archive_publication.rs`). The upload already
+  wrote that chunk for the test's first checkpoint, so it confirms the chunk
+  with a read, and the test holds that read.
 - The upload's producer releases the source once it has read every chunk,
   even while writes are pending (`upload` in `archive/checkpoint.rs`). The
-  fixture's checkpoint is small, and one held write leaves the second slot of
+  fixture's checkpoint is small, and one held chunk leaves the second slot of
   the upload's two-write window free. So the producer can read every chunk
   and release the source before the check runs.
 - In the saved CI logs it failed once in 21 runs, with no source pinned at
   that check. On 11-30 it failed once and then in 1 of 8 isolated reruns.
 - Fixed in #379: the test uses the upload-window test's larger images and
-  holds the first two chunk creates. They fill the window, and with at least
-  two more chunks behind them the producer blocks mid-read, so the source
-  stays pinned at the check and while the group advances. No existing gate
-  can hold the producer's own reads, which come from local checkpoint files.
+  holds the confirmation reads of the first two chunks. They fill the window,
+  and with at least two more chunks behind them the producer blocks
+  mid-read, so the source stays pinned at the check and while the group
+  advances. No existing gate can hold the producer's own reads, which come
+  from local checkpoint files.
