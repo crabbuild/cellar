@@ -70,6 +70,19 @@ impl ObjectIoGate {
         self.resume.notify_waiters();
     }
 
+    /// Wait until the I/O of every held path in `mask` has started.
+    pub async fn until_started(&self, mask: u64) {
+        loop {
+            let changed = self.entered.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.started.load(Ordering::Acquire) & mask == mask {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     async fn wait(&self, path: &Path) {
         let Some(index) = self.paths.iter().position(|expected| expected == path) else {
             return;

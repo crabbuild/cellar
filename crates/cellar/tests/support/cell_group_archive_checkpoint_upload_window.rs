@@ -6,18 +6,6 @@ use super::*;
 use anyhow::ensure;
 use std::sync::atomic::Ordering;
 
-async fn entered(gate: &archive_store::ObjectIoGate) {
-    loop {
-        let changed = gate.entered.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if gate.started.load(Ordering::Acquire) & 3 == 3 {
-            return;
-        }
-        changed.await;
-    }
-}
-
 fn paths(prefix: &str, encoded: &serde_json::Value, generation: u64) -> Result<Vec<Path>> {
     encoded["chunks"]
         .as_array()
@@ -84,7 +72,7 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
             result?;
             anyhow::bail!("checkpoint upload ended before overlapping creates");
         }
-        result = tokio::time::timeout(Duration::from_secs(5), entered(&hold.0)) => {
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => {
             result.context("checkpoint uploader serialized independent chunk creates")?;
         }
     }
@@ -144,7 +132,7 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
         result = &mut pending => {
             anyhow::bail!("checkpoint upload ended before both creates entered: {}", result.is_ok());
         }
-        result = tokio::time::timeout(Duration::from_secs(5), entered(&hold.0)) => result?,
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
     }
     for n in 2..4 {
         hold.0.release(n);
@@ -199,7 +187,7 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
         result = &mut pending => {
             anyhow::bail!("checkpoint upload ended before confirmation gates: {}", result.is_ok());
         }
-        result = tokio::time::timeout(Duration::from_secs(5), entered(&hold.0)) => result?,
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
     }
     for object in &objects[..2] {
         ensure!(store.inner.head(object).await?.size > 0);

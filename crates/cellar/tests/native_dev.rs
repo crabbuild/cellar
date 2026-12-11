@@ -373,6 +373,24 @@ async fn scenario(root: &Path) -> Result<()> {
         "GREETING=dotenv\nCOUNTERS=ignored\n",
     )?;
     std::fs::write(directory.join(".env.local"), "GREETING=local\n")?;
+    // The fixture builds Cellar without default features, a set no earlier CI
+    // build compiles, so its first build starts cold and can outlast a
+    // readiness wait. Run the build `cellar dev` runs once, untimed; every
+    // timed wait then covers an incremental build and the server's start.
+    let staged = tempfile::tempdir_in(root)?;
+    let warm = Command::new(env!("CARGO_BIN_EXE_cellar"))
+        .arg("build-dev")
+        .arg(&project_path)
+        .arg("--output")
+        .arg(staged.path())
+        .env("CARGO_TARGET_DIR", &target)
+        .output()?;
+    anyhow::ensure!(
+        warm.status.success(),
+        "fixture warm-up build failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    drop(staged);
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
     let mut dev = Supervisor::start(root, &project_path, &target, "watch", &[])?;
     let mut origin = dev
