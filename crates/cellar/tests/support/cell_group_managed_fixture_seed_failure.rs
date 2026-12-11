@@ -482,7 +482,10 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             .resource_usage()
             .host
             .controller;
-        ensure!(usage.active_archive_seed_cleanup == 1 && usage.s3_bytes >= 8192);
+        ensure!(
+            usage.active_archive_seed_cleanup == 1 && usage.s3_bytes >= 8192,
+            "seed cleanup usage while its read is held: {usage:?}"
+        );
         f.store.deny_registry_writes.store(false, Ordering::Release);
         drop(release);
         wait_for_seed_debt(&host, false)
