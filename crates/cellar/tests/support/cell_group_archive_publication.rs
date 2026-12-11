@@ -215,8 +215,7 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
             .index
             > original.position().index
     );
-    s.remote.clear();
-    gate.release.notify_one();
+    drop(hold);
     let uploaded = pending.await?;
     assert_eq!(sources.usage().sources, 0);
     // The same single-source pool must admit the independent receiver. Upload
