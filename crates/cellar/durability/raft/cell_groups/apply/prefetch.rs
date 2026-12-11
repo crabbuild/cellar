@@ -110,9 +110,11 @@ impl CellGroupApplier {
         // Image I/O often outlives the next commit. Sample the live hint only
         // after this first image and its effect summary are completely ready.
         // No successor body or pin can be obtained before the reserve callback.
-        let first = self
-            .preparation_storage()?
-            .live(|owner| owner.prepare_first_cell(work, observations))?;
+        let first = self.preparation_storage()?.prepare_first_with_collection(
+            &self.group,
+            work,
+            observations,
+        )?;
         let Some(first) = first else {
             return Ok(ApplyPreparation {
                 first: self.prepare_single(work, performance)?,
@@ -217,6 +219,18 @@ impl CellGroupApplier {
 }
 
 impl Storage {
+    fn prepare_first_with_collection(
+        &mut self,
+        group: &GroupLog<GroupHistory>,
+        work: &CellGroupApply,
+        observations: ApplyObservations<'_>,
+    ) -> Result<Option<PreparedCellUpdate>, ExecutionError> {
+        if self.collect_pages {
+            self.pages.reclaim_live(group).map_err(storage)?;
+        }
+        self.live(|owner| owner.prepare_first_cell(work, observations))
+    }
+
     fn prepare_first_cell(
         &self,
         work: &CellGroupApply,

@@ -100,6 +100,9 @@ pub struct Config {
     pub store: Store,
     /// Capacity attestation and replica observation for the runner.
     pub operations: SocketAddr,
+    /// Optional smaller page budget for the RF3 reclamation lab.
+    #[serde(default)]
+    pub manifest_pages: Option<usize>,
     #[serde(default)]
     pub console: Option<Console>,
     pub voters: Vec<Voter>,
@@ -111,6 +114,12 @@ impl Config {
         ensure!(bytes.len() <= 64 * 1024, "configuration too large");
         let config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.format == 1, "unsupported configuration format");
+        ensure!(
+            config
+                .manifest_pages
+                .is_none_or(|pages| (512..=262_144).contains(&pages)),
+            "manifest_pages must be between 512 and 262144"
+        );
         ensure!(
             config.voters.len() == INITIAL_VOTERS && config.slot < INITIAL_VOTERS,
             "expected three voters"
@@ -359,10 +368,7 @@ pub fn limits() -> Result<CellGroupNodeLimits> {
             max_depth: 16,
         },
         entries: Default::default(),
-        // A live group never reclaims manifest pages, and each cell update
-        // copies its O(log cells) path, so this quota bounds a group's
-        // lifetime writes. Reaching it fails apply on every replica, which
-        // quarantines the group.
+        // Live collection uses headroom below this hard per-group charge.
         manifest_pages: 262_144,
         manifest_bytes: 512 * 1024 * 1024,
         retained_roots: 16,

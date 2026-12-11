@@ -45,6 +45,8 @@ pub(super) struct Storage {
     pub(super) images: CellGroupApplyImages,
     limits: GroupEntryLimits,
     max_effect_rows: u32,
+    // Only the host's recovered, group-exclusive page directory enables this.
+    collect_pages: bool,
     // Within `live`: image and page syncs are deferred to the stores' barriers.
     deferred: bool,
 }
@@ -70,6 +72,7 @@ impl Storage {
             images,
             limits,
             max_effect_rows,
+            collect_pages: false,
             deferred: false,
         })
     }
@@ -222,6 +225,13 @@ impl CellGroupApplier {
             .checked_add(work.entry.data.len())
             .and_then(|n| n.checked_add(owner.images.memory_bound()))
             .and_then(|n| n.checked_add(super::page_store::DIRECTORY_BATCH_BYTES))
+            .and_then(|n| {
+                n.checked_add(if owner.collect_pages {
+                    super::page_store::LIVE_COLLECTION_BYTES
+                } else {
+                    0
+                })
+            })
             .and_then(|n| n.checked_add(4096))
             .ok_or(ExecutionError::Invalid("apply reservation overflow"))
     }

@@ -32,6 +32,101 @@ fn physical(usage: ManifestStoreUsage) -> (usize, usize, u64) {
     (usage.pages, usage.files, usage.bytes)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_collection_skips_owed_packs_and_preserves_held_pages() -> anyhow::Result<()> {
+    use crate::{
+        asyncrt::ExecutionDomain,
+        raft::{
+            cell_groups::ManifestTree,
+            options::{LogOpenMode, ReplicaLogOptions},
+            storage::{CellGroupBootstrap, ReplicaLog},
+        },
+    };
+    use cellar_logic::{cell_group::*, consensus::*};
+
+    let temp = tempfile::tempdir()?;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = domain
+        .run(ReplicaLog::open(
+            ReplicaLogOptions::new(
+                temp.path().join("log"),
+                NodeId::new([21; 16])?,
+                DiskLineage::new([22; 16])?,
+                ProcessGeneration::new([23; 16])?,
+                LogOpenMode::Create,
+            ),
+            Arc::new(DirectFileSystem),
+        ))
+        .await??;
+    let route = GroupRoute {
+        history: GroupHistory {
+            cluster: ClusterId::new([1; 16])?,
+            namespace: NamespaceId::new([2; 16])?,
+            group: GroupId::new([3; 16])?,
+            incarnation: IncarnationId::new([4; 16])?,
+        },
+        range: CellRange::all(),
+        epoch: RouteEpoch::new(1)?,
+        birth_digest: [5; 32],
+        schema_digest: [6; 32],
+    };
+    let group = log
+        .create_cell_group(CellGroupBootstrap {
+            route: route.clone(),
+            member: MemberId::new(1)?,
+            voters: vec![MemberId::new(1)?],
+            learners: vec![],
+        })
+        .await?;
+    let directory = temp.path().join("pages");
+    domain
+        .blocking(move || -> anyhow::Result<()> {
+            let mut pages = open(&directory);
+            let marker = group.group_manifest()?.unwrap();
+            let tree = ManifestTree::new(route, Default::default())?;
+            let root = tree.prepare_bound_complete(&group, &mut pages, marker, &mut |_| {
+                unreachable!("genesis has no cells")
+            })?;
+
+            let held = vec![42; 32];
+            let key = digest(&held);
+            let mut batch = vec![(key, held.clone())];
+            batch.extend((0..30).map(|byte| (digest(&[byte]), vec![byte])));
+            pages.put_batch(&batch)?;
+            let pin = pages.pin(key)?;
+            assert_eq!(pages.usage().pages, 31);
+            assert_eq!(pages.reclaim_live(&group)?.files, 0);
+
+            pages.defer_barriers(true);
+            let owed_key = digest(&[90]);
+            pages.put(owed_key, &[90])?;
+            pages.defer_barriers(false);
+            let barrier = pages.barrier()?;
+            assert!(!barrier.settled());
+            let report = pages.reclaim_live(&group)?;
+            assert_eq!(report.files, 1);
+            assert_eq!(report.compactions, 1);
+            assert_eq!(report.pages, 30);
+            assert_eq!(pages.usage().pages, 2);
+            assert_eq!(pages.read(owed_key)?, [90]);
+            assert_eq!(pages.read(key)?, held);
+            assert!(!barrier.settled());
+
+            barrier.settle()?;
+            assert_eq!(pages.read(key)?, held);
+            drop(pin);
+            drop(root);
+            drop(pages);
+            let reopened = open(&directory);
+            assert_eq!(reopened.usage().pages, 2);
+            assert_eq!(reopened.read(key)?, held);
+            Ok(())
+        })?
+        .await??;
+    log.close().await?;
+    Ok(())
+}
+
 fn written(directory: &Path) -> ((usize, usize, u64), PathBuf) {
     let mut store = open(directory);
     store.put_batch(&pages()).unwrap();

@@ -216,7 +216,7 @@ pub(super) async fn recover_pages(
                 settings.max_retained_roots,
             )
             .map_err(crate::raft::execution::storage)?;
-            let (applier, current) = CellGroupApplier::recover(
+            let (applier, current) = CellGroupApplier::recover_live(
                 group,
                 pages,
                 images,
