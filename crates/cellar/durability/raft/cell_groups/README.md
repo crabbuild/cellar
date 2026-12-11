@@ -1283,6 +1283,9 @@ inside its original routing session; it retains its identity, input, attempt ban
 and deadline. Transmitted mutations are never retried by this discovery path.
 Former parent ingress can issue reads or a first S3 write after retirement without
 waiting for a background sweep. Discovery grants no application-origin permission.
+A child leader that has not attached its archive yet queues one archive discovery
+for that write and waits for its outcome before SQL, inside the write's deadline.
+A missing binding still refuses the write.
 
 Raft ticks and inbound work stop for the retired history while admitted persistence
 and apply completions keep their owners. The

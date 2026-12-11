@@ -312,8 +312,9 @@ impl Client {
         let Some(state) = state else {
             // A transfer can activate before its archive binding exists. An S3
             // request still refuses until an owned, verified local publisher is
-            // installed. Coalesce discovery before enqueueing to preserve the
-            // ordinary command queue during a missing-binding outage.
+            // installed; its preparation waits once for this discovery's outcome.
+            // Coalesce discovery before enqueueing to preserve the ordinary
+            // command queue during a missing-binding outage.
             let configured = shared
                 .provisioning
                 .lock()
@@ -359,6 +360,20 @@ impl Client {
             ));
         }
         Ok(())
+    }
+
+    /// Whether this node's discovery of `group`'s archive is queued or running.
+    /// Discovery installs its outcome before leaving this set.
+    pub(crate) fn discovering(
+        &self,
+        group: &GroupHistory,
+    ) -> std::result::Result<bool, CellDispatchError> {
+        Ok(self
+            .controller()?
+            .archive_discovery
+            .lock()
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
+            .contains(group))
     }
 
     pub(crate) async fn command(
