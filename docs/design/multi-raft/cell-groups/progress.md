@@ -28741,6 +28741,8 @@ classified in the next record:
   `Interrupted`. It never failed in about 14 saved CI runs of the code before
   #369. Since #369 it failed in c3 and in 1 of 16 slot 9 runs, and passed in
   slot 4's run.
+  #379 lets the check accept this settled answer, for the original command
+  after its one checkpoint, as well as an uncertain one.
 
 #369's 12-09 run of this binary was unfiltered, 12 tests at a time and
 without TMPDIR, and left five failures unclassified:
@@ -28905,3 +28907,26 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
 - At main `7619016ba`, alone in a slot with RAM-disk TMPDIR, it passed in
   471 s. That is not a like-for-like time, because this host's Cargo shares
   dependency builds across projects, and CI's nested build starts cold.
+- Fixed in #379: the test first runs `cellar build-dev`, the build `cellar
+  dev` runs for each candidate, outside any timed wait. That untimed build
+  takes the cold compile, so every readiness wait covers an incremental build
+  and the server's start. The deadline is unchanged.
+
+### `archive_cut_upload_survives_quorum_progress`: real, a test race
+
+- The test holds one chunk write of a cut upload, checks that the captured
+  checkpoint source is still pinned, then advances the group while the
+  upload waits (`moving_upload_cut` in
+  `tests/support/cell_group_archive_publication.rs`).
+- The upload's producer releases the source once it has read every chunk,
+  even while writes are pending (`upload` in `archive/checkpoint.rs`). The
+  fixture's checkpoint is small, and one held write leaves the second slot of
+  the upload's two-write window free. So the producer can read every chunk
+  and release the source before the check runs.
+- In the saved CI logs it failed once in 21 runs, with no source pinned at
+  that check. On 11-30 it failed once and then in 1 of 8 isolated reruns.
+- Fixed in #379: the test uses the upload-window test's larger images and
+  holds the first two chunk creates. They fill the window, and with at least
+  two more chunks behind them the producer blocks mid-read, so the source
+  stays pinned at the check and while the group advances. No existing gate
+  can hold the producer's own reads, which come from local checkpoint files.
