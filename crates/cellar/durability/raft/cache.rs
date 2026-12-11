@@ -1021,6 +1021,13 @@ impl CachedGroup {
                 }
                 SnapshotChange::CellGroupCheckpoint(prepared) => {
                     let root = prepared.root();
+                    // Checkpoint headers canonicalize Raft's unordered member
+                    // lists. Compare all configuration fields in that form.
+                    let configuration = super::manifest::encode_conf(&self.conf_state)
+                        .map_err(|e| LogError::Invalid(e.to_string()))?;
+                    let snapshot_configuration =
+                        super::manifest::encode_conf(metadata.get_conf_state())
+                            .map_err(|e| LogError::Invalid(e.to_string()))?;
                     if !Arc::ptr_eq(&root.engine_owner, &write.group.owner)
                         || !root
                             .marker()
@@ -1030,7 +1037,7 @@ impl CachedGroup {
                         || self.term(metadata.index) != Some(metadata.term)
                         || metadata.index != self.applied.position.index.get()
                         || metadata.index > self.hard_state.commit
-                        || metadata.get_conf_state() != &self.conf_state
+                        || snapshot_configuration != configuration
                         || prepared
                             .membership()
                             .map_err(|e| LogError::Invalid(e.to_string()))?
