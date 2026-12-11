@@ -28821,6 +28821,9 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   with it the status, waits at least one service interval after the last move
   settles. The test reads the status as soon as the copies balance, without
   waiting for it.
+- Fixed in #376: after the resume, the test waits up to 60 s for the
+  service's first policy round to publish the status, then keeps its 150 ms
+  idle check. With the fix, 4 of 4 local runs passed (35–47 s).
 
 ### `filesystem_archive_outage_movement_and_park_wake`: real, a read through a former member is refused during the wake
 
