@@ -3,9 +3,10 @@
 # Node Raft effects
 
 Published dependencies retain the Cellar adaptations through `cellar-raft`,
-`cellar-raft-proto` and `cellar-raft-engine`, all at version `0.1.1`. Their
-Rust library names remain `raft`, `raft_proto` and `raft_engine`. The original
-upstream versions and modifications remain recorded in `vendor/*/UPSTREAM.json`.
+`cellar-raft-engine` at version `0.2.0` and `cellar-raft-proto` at version
+`0.1.1`. Their Rust library names are `raft`, `raft_proto` and `raft_engine`.
+The original upstream versions and modifications are recorded in
+`vendor/*/UPSTREAM.json`.
 
 This component owns the log engine and the raft-rs adapter. Business activation,
 command output, query publication and archive proof belong to the actor and

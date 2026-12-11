@@ -9,14 +9,14 @@ console. The `cellar-dashboard` binary serves the console; the `Console` library
 supports application-owned hosting. Explore nodes and cells, inspect data,
 manage background work and reconcile durable operation receipts.
 
-The [dashboard plan](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/003-fleet-dashboard.md) records scope,
+The [dashboard plan](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/003-fleet-dashboard.md) records scope,
 verification and deployment limits. You supply the hosting infrastructure.
 
 [Run](#run-the-dashboard) · [Access](#configure-access) ·
 [Resources](#resource-behavior-and-limits) · [Embed](#embed-the-console) ·
 [Event delivery](#event-delivery) · [Stop receipts](#node-stop-receipts)
 
-![The browser calls an authenticated console API, which routes to the cell owner and stores management receipts in a separate audit database.](https://raw.githubusercontent.com/crabbuild/cellar/v0.1.1/docs/diagrams/management-requests.svg)
+![The browser calls an authenticated console API, which routes to the cell owner and stores management receipts in a separate audit database.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.0/docs/diagrams/management-requests.svg)
 
 The Vite/React/shadcn app and its authenticated API share an origin. Resource
 operations run through the owner; the console never opens cell SQLite files.
@@ -37,7 +37,6 @@ environment variable named by each user's `token_env`. The configuration stores
 only that variable name. The browser holds its access token in memory.
 
 ```sh
-# Follow AGENTS.md for a checkout-specific CARGO_TARGET_DIR first.
 cargo run -p cellar-admin --bin cellar-dashboard --locked -- \
   --config /path/to/console.json
 ```
@@ -75,7 +74,7 @@ waits for signed joined offline confirmation; return exposes canonical retained
 startup context; resume waits for verified M9 and terminal operator completion.
 The platform starts the retained process separately. Grace/rolling/second-failure
 policy and extent-backed fleet lifecycle proofs remain unfinished. See the
-[operator workflow](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/fleet-operations/operator-workflows.md#intact-maintenance-operator-workflow)
+[operator workflow](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/fleet-operations/operator-workflows.md#intact-maintenance-operator-workflow)
 for payload scope, grants, reconciliation and current limits.
 
 ## Managed Raft placement operations
@@ -99,7 +98,15 @@ For an existing managed fleet, add `raft` to its private dashboard configuration
       "catalog_prefix": "raft/",
       "scope": "bucket",
       "managed": true,
-      "image_storage": "Materialized"
+      "image_storage": "Materialized",
+      "minimum_durability": "Quorum",
+      "group_directory": {
+        "max_groups": 1000000,
+        "max_mutations": 1000000,
+        "max_cached_pages": 64,
+        "max_cache_bytes": 4194304,
+        "operation_timeout_ms": 5000
+      }
     }
   ]
 }
@@ -109,8 +116,9 @@ These are example identities: use the original cluster, fleet incarnation,
 namespace schema and storage prefixes. Supply the complete rooted namespace
 inventory, including previously imported namespaces with their original
 `managed` setting. Set `image_storage` to the original immutable namespace choice,
-`Materialized` (the default when omitted) or `Extents`; connecting with the wrong
-choice refuses without changing the Root. `bucket` resolves namespace metadata within the fleet's bucket
+`Materialized` (the default when omitted) or `Extents`, and `minimum_durability`
+to the namespace's minimum, `Quorum` (the default when omitted) or `S3`.
+Connecting with the wrong choice for either refuses without changing the Root. `bucket` resolves namespace metadata within the fleet's bucket
 prefix; explicit `store_root` is for deployments whose existing namespace metadata
 is outside that prefix. Connection opens existing roots and verifies inventory;
 it never initializes a missing fleet or namespace. A separately started,
@@ -125,7 +133,7 @@ before dispatch. An exact retry reconciles the real catalog even when an earlier
 audit entry exists. A confirmed historical admission cannot be downgraded by a
 later unconfirmed retry.
 
-See the [runnable operator workflow](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/fleet-operations/operator-workflows.md#delivered-keep-set-workflow)
+See the [runnable operator workflow](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/fleet-operations/operator-workflows.md#delivered-keep-set-workflow)
 for commands, catalog-generation pins, API routes and retry semantics. This
 delivery also exposes explicit node registration, qualification and activation.
 Grant `fleet_register` for descriptors and `fleet_capacity` only to a trusted
@@ -136,7 +144,7 @@ embedded server to install a running observer using
 has no observer and returns `unsupported` for these two commands. The adapter
 still owns live authenticated probes and complete inventory checks. Operator
 attestations are explicit trust, not kernel measurements or an infrastructure
-provider. See the [add-capacity workflow](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/fleet-operations/operator-workflows.md#delivered-add-capacity-workflow)
+provider. See the [add-capacity workflow](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/fleet-operations/operator-workflows.md#delivered-add-capacity-workflow)
 for request files, exact retries and the distinction between historical admission
 and current readiness.
 
@@ -145,18 +153,27 @@ Graceful node departure adds independent `fleet_evacuate`, `fleet_remove` and
 then exclude it, prepare the complete-inventory finalization fence, explicitly
 request the exact process stop, and consume its signed joined closure in terminal
 removal. The embedding server must additionally configure
-`RaftFleetControl::with_removal_verifier` with its private bounded replay store;
-extent namespaces additionally require `ArchiveVerifier::with_extent_store`
-with a separate exclusively owned, initially empty `NodeExtentStore`. Never
-supply a live node's inventory. Each proof freshly downloads and seals the exact
-remote extent closure in this scratch owner. Entered physical work retains the
-owner after cancellation; a subsequent attempt reconciles scratch only after that
-work exits. Physical inventory quarantine still refuses verification.
+`RaftFleetControl::with_removal_verifier` with a `FleetGroupArchiveVerifier`.
+Its explicit replay options supply private bounded materialized/extent inventories,
+page limits and node-shared archive, checkpoint, tail and scratch pools. Never
+supply a live node's inventory. Each proof downloads the complete group checkpoint
+and replays its contiguous committed tail. An exact acquire intent is journaled
+before S3 mutation, and restart restores its original fixed cut and allocation.
+Entered physical work retains page/image ownership and memory admission after
+cancellation; physical inventory quarantine still refuses verification. Persistent
+holds remain retained until an explicit owner can fence users and join their work;
+dropping a controller or timing out does not release remote retention.
 Standalone existing-root connections cannot perform live proof or dispatch stop.
 Status and exact committed receipt reconciliation remain metadata operations.
-See the [departure workflow](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/fleet-operations/operator-workflows.md#evacuate-and-permanently-remove-a-node)
+See the [departure workflow](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/fleet-operations/operator-workflows.md#evacuate-and-permanently-remove-a-node)
 for CLI syntax, restart behavior and retained reservation reporting. Removal
 retains volumes and archives.
+
+Operator split and merge preparation uses `RaftFleetControl::with_transition_preparer`.
+Configure a private `FleetGroupArchiveVerifier` and a shared `CellGroupRecoveryPool`
+on the embedding management server. The request identifies an admitted plan.
+The server selects its archive cuts and returns the preparation digest for the
+separate seal authorization request.
 
 The `fleet_cancel` grant also authorizes node `cancel-evacuation`. Before
 finalization this is a metadata operation. Afterwards the server owns an exact
@@ -165,7 +182,7 @@ release. Cancellation refuses after stop acceptance or permanent quarantine. Kee
 fence ID across changed-root parent requests; never treat a timeout as successful
 cancellation. Ready invalidates old capacity and retains all resource charges.
 Historical retries need no live observer and cannot rewrite later node state.
-See [cancel and restart](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/fleet-operations/operator-workflows.md#cancel-and-restart-a-departure)
+See [cancel and restart](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/fleet-operations/operator-workflows.md#cancel-and-restart-a-departure)
 for the audited recovery sequence and identity rules. In-place certificate
 refresh, maintenance/rejoin, resize and infrastructure provisioning remain
 separate delivery work.
@@ -259,7 +276,7 @@ Non-JSON structured outputs retain an encoded structured-clone representation.
 Definition graphs preview declared steps and branches before a run. The execution
 explorer separates generations and offers a recorded path, activity timeline,
 input/output inspector and the definition snapshot captured for that run. See
-[workflow definitions and inspection](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/08-asynchronous-work.md#visual-definitions-and-execution-inspection)
+[workflow definitions and inspection](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/08-asynchronous-work.md#visual-definitions-and-execution-inspection)
 for publishing diagrams and explicitly recording step inputs.
 
 The explorer adds pinned step snapshots, recorded duration overlays and side-by-side
@@ -370,8 +387,8 @@ revision; source lifecycle pins the observed producer incarnation. Native receip
 page links to receipt lookup after navigation or reload; lookup never replays a
 mutation. Cold inspection can activate a cell and progress existing work.
 
-See [console scope and verification](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/006-event-console.md) and the
-[SDK event-delivery contract](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/26-event-delivery.md).
+See [console scope and verification](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/006-event-console.md) and the
+[SDK event-delivery contract](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/26-event-delivery.md).
 
 ## Node stop receipts
 
