@@ -93,6 +93,19 @@ teams own the orchestrator, image construction, secrets, mounts and grace period
 The generic Docker image contains the CLI; application images must copy their
 compiled executable into a compatible runtime and use it as their entrypoint.
 
+## Framework release artifacts
+
+Dispatch [Release](../.github/workflows/release.yml) on the reviewed candidate
+ref, or push that commit to `candidate`. Store the release notes in
+`docs/releases/v<version>.md`. The workflow verifies the CLI version on each
+release target and runs the Linux AMD64 image before creating a GitHub draft.
+The default Docker target builds the runtime image. Use `docker build --target
+test .` to run the containerized tests and Clippy explicitly.
+
+Run the [qualification campaigns](19-testing-qualification.md#repository-checks)
+against the same candidate and review the evidence before publishing the draft.
+Publishing starts the AMD64 and ARM64 GHCR builds from the release tag.
+
 ## Compatibility and rollback
 
 Compiled versions, manifests, persisted protocol, cell identities, LTX, schema

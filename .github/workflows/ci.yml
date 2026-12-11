@@ -1,0 +1,68 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+name: Cellar CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Closing a PR takes its concurrency slot and cancels its previous run.
+# All jobs skip on close, including when GitHub closes the PR after a merge.
+concurrency:
+  group: cellar-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    if: github.event.action != 'closed'
+    name: Native checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    outputs:
+      console: ${{ steps.changes.outputs.console }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check for console changes
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          console=true
+          if [[ "$EVENT" == pull_request ]]; then
+            changes=$(git diff --name-only HEAD^1 HEAD -- packages/console .github/workflows/console.yml)
+            if [[ -z "$changes" ]]; then
+              console=false
+            fi
+          fi
+          echo "console=$console" >> "$GITHUB_OUTPUT"
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust" --profile minimal --component clippy --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting, module layout, and documentation
+        run: |
+          cargo format --check
+          cargo check-layout
+          python3 tools/docs/check.py
+      - name: Check native dependencies and test assignments
+        run: |
+          python3 tools/check_native_dependencies.py
+          python3 tools/native_test_shards.py check
+      - name: Lint the native CLI and host
+        run: cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
+      - name: Test the decision core and native values
+        run: cargo test --locked -p cellar-logic -p cellar-native --lib -- --test-threads=1
+
+  console:
+    needs: native
+    if: needs.native.outputs.console == 'true'
+    uses: ./.github/workflows/console.yml
