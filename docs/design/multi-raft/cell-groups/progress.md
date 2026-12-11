@@ -28779,7 +28779,7 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   The fix calls `persist_roots` before pinning the old reader, as the test
   already does before its other durable-state reads.
 
-### Split routing: real, S3 writes refused while a split child's new leader has no archive
+### Split routing: real, S3 writes refused while a split child's leader attaches its archive
 
 - `old_lookup_cannot_resurrect_parent`, `shared_workers_remain_fair` and
   `split_repairs_only_overlap` fail the same way: an S3-durable write to a new
@@ -28794,19 +28794,43 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   follower runs the child's earlier archive in every case.
 - An S3-durable command needs a ready archive on the leader that executes it.
   `require_group` (`controller/archive/settlement.rs`) queues late discovery
-  for a leader without one and refuses with `NotReady`. Discovery reads the
-  child's birth and manifest from storage and attaches an archive, which must
-  then publish.
-- The SDK command path gives the write 4 attempts, spread geometrically over
-  its 5 s timeout (`retry_at`, `dispatch/mutation_route.rs`), so the last
-  starts at about 2.3 s. No failing write's leader had a ready archive by then.
-- The test's `split()` returns once the transition is `Retired`; nothing in
-  the product or the test waits for the child to take S3 writes.
+  for a leader without one and refuses with `NotReady`.
+- Split children often have unattached voters at `Retired`. During `Active`
+  the coordinator initializes each child's archive binding, and each voter's
+  transition service kicks discovery once per round (`attach-child-archive`).
+  A voter whose kicks all ran before the binding existed has no archive, and
+  nothing before `Retired` waits for each voter's attach.
+- The refusal is final. The leader's preparation loop
+  (`dispatch/command/owned.rs`) retries once on a newly observed ready cut,
+  then refuses, 1 ms after the first refusal. The reply is a definite
+  `Unavailable`, and the originating invocation retries only `NotLeader`,
+  `Overloaded` and unsent commands. The 12-10 version of this record said the
+  write's 4 attempts ended about 2.3 s into its 5 s timeout. That spacing
+  (`retry_at`, `dispatch/mutation_route.rs`) applies to leader selection; the
+  leader's definite refusal ended each of these writes at once, with most of
+  its deadline left.
+- Slot 11 ran a diagnostic build of main `10f8cfbc2` (`9b19c9239`, local
+  only) and caught five failures (`old_lookup` 3, `shared_workers` 2). Each
+  shows the gate refusing twice within 1 ms, then discovery succeeding on
+  its first attempt about 3 ms later and the archive attaching 15–21 ms
+  after that.
 - CI can't date it. Before the 12-08 shard split, the native campaign stopped
   at its first failing binary: none of the 242 Python 3.14 native job logs of
-  failed runs from 11-18 to 12-07 reached these tests. In five shard-3 logs
-  from 12-08 to 12-10, `old_lookup` failed 4 times, `shared_workers` and
-  `split_repairs` 3 times each.
+  failed runs from 11-18 to 12-07 reached these tests. Since 12-08 the three
+  tests failed 31 times in 18 saved job logs, main `10f8cfbc2` included, each
+  ending in `HTTP 503` `Unavailable` (17) or a non-ambiguous
+  `Execution(Refused(Unavailable))` (14).
+- Fixed in #375. When the gate refuses an S3 command while this node's
+  discovery of the group is pending, the leader waits for that discovery
+  once, inside the command's deadline, then rechecks the gate. A failed
+  discovery still refuses.
+- With the fix (`cd994b3bc`, slot 12, CI test profile, RAM-disk `TMPDIR`,
+  another session's builds running): `old_lookup` passed 2 of 4,
+  `shared_workers` 3 of 4 and `split_repairs` 2 of 2. All three failures
+  came in managed setup, not at an S3 write: each missed the operator
+  CLI's 5 s deadline, twice on the first launches of a freshly linked
+  `cellar` binary, which macOS scans first (4.6–11.5 s measured on four
+  fresh builds, 0.06 s after that), and once under memory pressure.
 
 ### `configured_topology_balances_groups_and_resumes`: real, a test race
 
