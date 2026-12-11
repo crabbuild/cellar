@@ -9,6 +9,7 @@ import {
   Braces,
   Clock3,
   Database,
+  HardDrive,
   Layers3,
   Workflow,
   Radio,
@@ -63,6 +64,13 @@ const definitions = {
     description: "Inspect shared namespaces, values and expiration policies.",
     kind: "kv",
     icon: Braces,
+  },
+  blobs: {
+    title: "Blob buckets",
+    description:
+      "Browse, preview and remove objects through deployed bucket bindings.",
+    kind: "blob_bucket",
+    icon: HardDrive,
   },
   queues: {
     title: "Queues",

@@ -75,6 +75,10 @@ mod permits;
 mod placement;
 mod records;
 mod resources;
+mod topology_view;
+pub use topology_view::{
+    FleetHistoryView, FleetMemberView, FleetNamespaceView, FleetNodeView, MAX_TOPOLOGY_HISTORIES,
+};
 
 pub use capacity::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAdmission,

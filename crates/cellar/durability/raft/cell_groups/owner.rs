@@ -1275,6 +1275,44 @@ impl CellGroupOwner {
         })
     }
 
+    /// List up to `limit` applied cells from rank `start` of the selected
+    /// manifest. Each rank lookup walks the AVL path; no image is opened.
+    pub(super) fn list_cells(
+        &self,
+        start: u32,
+        limit: u16,
+    ) -> Result<super::CellGroupCellPage, RuntimeError> {
+        self.live()?;
+        let cache = self.group.read()?;
+        let marker = self.current.marker();
+        if cache.group_manifest.as_ref() != Some(marker) {
+            return Err(RuntimeError::NotReady);
+        }
+        let pins = &self.current.images;
+        let cells = marker.root().cells();
+        let end = cells.min(start.saturating_add(u32::from(limit)));
+        let entries = (start..end)
+            .map(|rank| {
+                let (key, leaf) = pins
+                    .cell_at_rank(rank as usize)
+                    .ok_or_else(|| RuntimeError::Protocol("manifest rank".into()))?;
+                Ok(super::CellGroupCellEntry {
+                    key: key.clone(),
+                    sequence: leaf.version.sequence.get(),
+                    logical_bytes: leaf.geometry.length,
+                    last_mutation: leaf.last_mutation,
+                })
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+        Ok(super::CellGroupCellPage {
+            route: marker.route().clone(),
+            applied: self.status_at(&cache).applied,
+            cells,
+            start,
+            entries,
+        })
+    }
+
     /// Observe the real leader's progress tracker. This is advisory; transfer
     /// admission rechecks the same owner against the caller's term and revision.
     pub fn replication_status(

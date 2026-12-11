@@ -654,6 +654,17 @@ impl RaftFleetControl {
         operation: &str,
         timeout: Duration,
     ) -> Result<RaftFleetEvacuationStatus> {
+        self.observe(timeout, |timeout| {
+            self.evacuation_status_once(operation, timeout)
+        })
+        .await
+    }
+
+    async fn evacuation_status_once(
+        &self,
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetEvacuationStatus> {
         let op = operation_id(operation)?;
         let turn = Turn::new(&self.domain, timeout)?;
         let root = self.catalog.read(turn.remaining()?).await?;

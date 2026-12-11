@@ -12,6 +12,12 @@ mod connection;
 mod failure;
 mod first_group;
 mod hibernation;
+mod inventory;
+pub use inventory::{
+    RaftFleetCellPage, RaftFleetCellRow, RaftFleetClassCells, RaftFleetGroupRow,
+    RaftFleetGroupSample, RaftFleetInventory, RaftFleetNamespaceRow, RaftFleetNodeRow,
+    RaftFleetReplicaRow,
+};
 mod lifecycle;
 mod maintenance;
 pub use maintenance::*;
@@ -209,7 +215,45 @@ impl RaftFleetControl {
         Ok(())
     }
 
+    /// Catalog turns refuse rather than queue, so concurrent observers would
+    /// see each other as overload. Observations are repeatable: a busy catalog
+    /// is retried with backoff inside the caller's deadline.
+    async fn observe<T, F>(&self, timeout: Duration, read: impl Fn(Duration) -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        const RETRY: Duration = Duration::from_millis(5);
+        const MAX_RETRY: Duration = Duration::from_millis(100);
+        let turn = Turn::new(&self.domain, timeout)?;
+        let mut backoff = poll_backoff::PollBackoff::default();
+        let mut busy = 0;
+        loop {
+            let error = match read(turn.remaining()?).await {
+                Err(error) if error.code == RaftFleetFailureCode::Busy => error,
+                result => return result,
+            };
+            busy += 1;
+            let wake = self
+                .domain
+                .mono_ms()
+                .map_err(|_| FleetCatalogError::Closed)?
+                .saturating_add(backoff.delay(false, busy, RETRY, MAX_RETRY).as_millis() as u64);
+            if wake >= turn.deadline {
+                return Err(error);
+            }
+            self.domain
+                .sleep_until(wake)
+                .map_err(|_| FleetCatalogError::Closed)?
+                .await;
+        }
+    }
+
     pub async fn status(&self, timeout: Duration) -> Result<RaftFleetStatus> {
+        self.observe(timeout, |timeout| self.status_once(timeout))
+            .await
+    }
+
+    async fn status_once(&self, timeout: Duration) -> Result<RaftFleetStatus> {
         let turn = Turn::new(&self.domain, timeout)?;
         let root = self.catalog.read(turn.remaining()?).await?;
         let active = self
@@ -231,6 +275,15 @@ impl RaftFleetControl {
     }
 
     pub async fn operation(
+        &self,
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetOperation> {
+        self.observe(timeout, |timeout| self.operation_once(operation, timeout))
+            .await
+    }
+
+    async fn operation_once(
         &self,
         operation: &str,
         timeout: Duration,

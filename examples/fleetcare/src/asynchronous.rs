@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+const MIGRATIONS: &str = "__sys_sql_migrations_fleetcare";
+const PROJECTION_MIGRATION: &str = "001-projections";
 const PROJECTION_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projections(
  source_scope TEXT PRIMARY KEY, version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, applied_ms INTEGER NOT NULL);
@@ -205,10 +207,12 @@ async fn transition(
 
 fn step_policy() -> workflow::StepConfig {
     workflow::StepConfig {
+        // Participant groups refuse writes while their settle times predict a
+        // missed deadline; retries must outlast such a burst, not just a blip.
         retries: Some(workflow::Retries {
-            limit: 2.0,
-            delay: workflow::Delay::Fixed(workflow::Duration::Milliseconds(100.0)),
-            backoff: Some(workflow::Backoff::Constant),
+            limit: 5.0,
+            delay: workflow::Delay::Fixed(workflow::Duration::Milliseconds(250.0)),
+            backoff: Some(workflow::Backoff::Exponential),
         }),
         timeout: Some(workflow::Duration::Milliseconds(5000.0)),
         ..Default::default()
@@ -291,6 +295,39 @@ async fn compensate(
     StructuredValue::from_json(json!({"status":status}))
 }
 
+/// A dispatcher serves every later assignment in its slot, so a compensation
+/// that exhausts its retries leaves this order in its current status for
+/// review. Workflow storage and control failures still end the run.
+async fn compensate_step(
+    context: &Context,
+    steps: &Steps,
+    tenant: usize,
+    job: (usize, usize, &str),
+    identity: &str,
+) -> Result<()> {
+    let (book, inventory, order) = job;
+    let ctx = context.clone();
+    let oid = order.to_string();
+    match steps
+        .do_with_config(
+            format!("v1-compensate-{identity}"),
+            step_policy(),
+            move |_| async move { compensate(&ctx, tenant, book, inventory, &oid).await },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) => match error.downcast_ref::<workflow::StepFailure>() {
+            Some(failure) => {
+                tracing::warn!(tenant, book, order, error = %failure.record.message_lossy(),
+                    "dispatch compensation exhausted its retries");
+                Ok(())
+            }
+            None => Err(error),
+        },
+    }
+}
+
 pub fn dispatch(
     context: Context,
     config: Arc<AppConfig>,
@@ -347,12 +384,9 @@ pub fn dispatch(
                     },
                 )
                 .await;
+            let job = (book, inventory, order.as_str());
             if reserved.is_err() {
-                let ctx = context.clone();
-                let oid = order.clone();
-                steps.do_with_config(format!("v1-compensate-{identity}"),step_policy(),move |_| async move {
-                    compensate(&ctx,tenant,book,inventory,&oid).await
-                }).await?;
+                compensate_step(&context, &steps, tenant, job, &identity).await?;
                 continue;
             }
             let ctx = context.clone();
@@ -386,11 +420,7 @@ pub fn dispatch(
                 )
                 .await;
             if notified.is_err() {
-                let ctx = context.clone();
-                let oid = order.clone();
-                steps.do_with_config(format!("v1-compensate-{identity}"),step_policy(),move |_| async move {
-                    compensate(&ctx,tenant,book,inventory,&oid).await
-                }).await?;
+                compensate_step(&context, &steps, tenant, job, &identity).await?;
                 continue;
             }
             // This durable wait models an automated technician's bounded delay.
@@ -429,11 +459,7 @@ pub fn dispatch(
                 )
                 .await;
             if finalized.is_err() {
-                let ctx = context.clone();
-                let oid = order.clone();
-                steps.do_with_config(format!("v1-compensate-{identity}"),step_policy(),move |_| async move {
-                    compensate(&ctx,tenant,book,inventory,&oid).await
-                }).await?;
+                compensate_step(&context, &steps, tenant, job, &identity).await?;
             }
         }
     })
@@ -488,14 +514,17 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
         "sql" => {
             ensure!(id < 3, "unknown reporting partition");
             let db = context.sql(&binding("SQL", tenant, id))?;
-            if method == "POST" {
-                db.migrate(
-                    context,
-                    "001-projections",
-                    PROJECTION_SCHEMA,
-                    "__sys_sql_migrations_fleetcare",
-                )
-                .await?;
+            // A named migration refuses a second application, so a retried
+            // seed checks the recorded history first.
+            if method == "POST"
+                && !db
+                    .migrations(context, MIGRATIONS)
+                    .await?
+                    .iter()
+                    .any(|name| name == PROJECTION_MIGRATION)
+            {
+                db.migrate(context, PROJECTION_MIGRATION, PROJECTION_SCHEMA, MIGRATIONS)
+                    .await?;
             }
             let results = if quarantine {
                 db.prepare(
@@ -569,23 +598,23 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
             ensure!(id < counts.workflows / counts.tenants, "unknown dispatcher");
             let workflow = context.workflow("DISPATCH")?;
             let wid = workflow_id(tenant, id);
-            let instance =
-                if method == "POST" && input["action"].as_str().unwrap_or("seed") == "seed" {
-                    workflow
-                        .create(
-                            context,
-                            workflow::CreateOptions {
-                                id: Some(wid),
-                                params: Some(StructuredValue::from_json(
-                                    json!({"tenant": tenant, "slot": id}),
-                                )?),
-                                ..Default::default()
-                            },
-                        )
-                        .await?
-                } else {
-                    workflow.get(context, &wid).await?
-                };
+            if method == "POST" && input["action"].as_str().unwrap_or("seed") == "seed" {
+                // A batch create skips an existing instance, so a retried
+                // seed keeps the dispatcher it already started.
+                workflow
+                    .create_batch(
+                        context,
+                        vec![workflow::CreateOptions {
+                            id: Some(wid.clone()),
+                            params: Some(StructuredValue::from_json(
+                                json!({"tenant": tenant, "slot": id}),
+                            )?),
+                            ..Default::default()
+                        }],
+                    )
+                    .await?;
+            }
+            let instance = workflow.get(context, &wid).await?;
             if method == "POST" {
                 match input["action"].as_str().unwrap_or("seed") {
                     "event" => {
@@ -617,7 +646,8 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
                 }
             }
             let status = instance.status(context).await?;
-            json!({"id": instance.id(), "state": format!("{:?}", status.state)})
+            json!({"id": instance.id(), "state": format!("{:?}", status.state),
+                "error": status.error.map(|error| error.message_lossy())})
         }
         _ => anyhow::bail!("unknown system operation"),
     };

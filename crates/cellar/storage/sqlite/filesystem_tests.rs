@@ -422,6 +422,139 @@ async fn inspection_preserves_absence_and_accounts_for_overlapping_discarded_ran
 }
 
 #[tokio::test]
+async fn operator_browsing_pages_and_reads_without_changing_the_image() -> Result<()> {
+    use crate::filesystem_state::{
+        FilesystemEntryKind, FilesystemReply, FilesystemRequest, MAX_LIST_ENTRIES,
+    };
+    in_domain(|| {
+        let (cells, directory) = setup()?;
+        let _installed = cells.install();
+        open_connection(&directory)?;
+        let limits = FilesystemLimits::default();
+        let list = |path: &str, after: Option<String>| {
+            browse_owned(
+                "Fs:test",
+                limits,
+                &FilesystemRequest::List {
+                    path: path.into(),
+                    after,
+                },
+            )
+        };
+        let read = |path: &str, offset: u64, length: u32| {
+            browse_owned(
+                "Fs:test",
+                limits,
+                &FilesystemRequest::Read {
+                    path: path.into(),
+                    offset,
+                    length,
+                },
+            )
+        };
+        let changes = || with("Fs:test", |connection| connection.total_changes()).unwrap();
+
+        let before = changes();
+        assert!(matches!(
+            list("/", None)?,
+            FilesystemReply::Refused { errno, .. } if errno == "ENOENT"
+        ));
+        assert!(matches!(
+            browse_owned("Fs:test", limits, &FilesystemRequest::Usage)?,
+            FilesystemReply::Usage { usage: None, .. }
+        ));
+        assert!(!with("Fs:test", initialized).unwrap()?);
+        assert_eq!(changes(), before);
+
+        initialize("Fs:test", limits)?;
+        mutate("Fs:test", limits, |db| {
+            db.mkdir(1, &path("/notes"), 0o755, 0o022)?;
+            let file = db.open(
+                1,
+                &path("/notes/a.txt"),
+                OpenOptions::read_write().create_new(true),
+                0o022,
+            )?;
+            db.pwrite(file, 0, b"hello", false)?;
+            db.open(
+                1,
+                &path(b"/notes/\xff".as_slice()),
+                OpenOptions::read_write().create_new(true),
+                0o022,
+            )?;
+            for index in 0..MAX_LIST_ENTRIES {
+                db.open(
+                    1,
+                    &path(format!("/notes/n{index:03}")),
+                    OpenOptions::read_write().create_new(true),
+                    0o022,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let before = changes();
+        let FilesystemReply::List {
+            entry,
+            entries,
+            next: Some(cursor),
+            ..
+        } = list("/notes", None)?
+        else {
+            panic!("a full directory page continues");
+        };
+        assert_eq!(entry.name, "notes");
+        assert_eq!(entry.kind, FilesystemEntryKind::Directory);
+        assert_eq!(entries.len(), MAX_LIST_ENTRIES);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(entries[0].size, 5);
+        assert!(entries[0].name_base64.is_none());
+        assert_eq!(entries[1].name_base64.as_deref(), Some("/w=="));
+        let FilesystemReply::List {
+            entries: rest,
+            next: None,
+            ..
+        } = list("/notes", Some(cursor))?
+        else {
+            panic!("the final directory page ends");
+        };
+        assert_eq!(rest.len(), 2);
+
+        let FilesystemReply::List { entries, .. } = list("/notes/a.txt", None)? else {
+            panic!("a file lists as its own metadata");
+        };
+        assert!(entries.is_empty());
+        let FilesystemReply::Read {
+            data_base64, eof, ..
+        } = read("/notes/a.txt", 0, 3)?
+        else {
+            panic!("a readable file returns bytes");
+        };
+        assert_eq!((data_base64.as_str(), eof), ("aGVs", false));
+        let FilesystemReply::Read {
+            data_base64, eof, ..
+        } = read("/notes/a.txt", 3, 64)?
+        else {
+            panic!("a readable file returns bytes");
+        };
+        assert_eq!((data_base64.as_str(), eof), ("bG8=", true));
+        assert!(matches!(
+            read("/notes/missing", 0, 1)?,
+            FilesystemReply::Refused { errno, .. } if errno == "ENOENT"
+        ));
+        assert!(matches!(
+            list("/notes/a.txt/child", None)?,
+            FilesystemReply::Refused { errno, .. } if errno == "ENOTDIR"
+        ));
+        assert!(list("relative", None).is_err());
+        assert_eq!(changes(), before);
+        super::super::close("Fs:test");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn inspection_interrupts_excess_metadata_work_and_restores_the_connection() -> Result<()> {
     in_domain(|| {
     let (cells, directory) = setup()?;

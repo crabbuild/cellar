@@ -46,6 +46,18 @@ python3 tools/perf/fleetcare_console.py stop
 python3 tools/perf/fleetcare_console.py up --no-build
 ```
 
+First setup also fixes the node shape and acknowledgement mode, which later
+`up` runs must repeat: `--node-cpus 2 --node-memory-gib 4 --node-disk-gib 20`
+selects larger nodes and `--durability fleet` acknowledges writes once peer
+followers hold them (or the bucket upload wins). `--backend docker-desktop`
+runs in the `desktop-linux` context instead of a Colima profile. Its loop
+disks live in the Docker Desktop VM, are remounted by `up`, and its nodes do not
+restart automatically. `--image-mirror HOST` pulls Docker Hub base images and
+RustFS through a registry mirror, and `--prebuilt-console` packages an existing
+`packages/console/dist` instead of running npm in Docker. `--cargo-vendor DIR`
+builds offline from `cargo vendor --locked DIR` output for this checkout's
+`Cargo.lock`.
+
 Stopping retains the bucket, node disks, sample data and console audit. Disk
 mounts are ordered before Docker on VM boot. Reuse the original `--profile` and
 `--port` when resuming. The lab uses Bucket durability and the normal deployed
@@ -57,6 +69,53 @@ The publisher derives its SQL, KV, queue, workflow, service and cell bindings
 from FleetCare's existing deployment graph. `fleetcare-publish` stages the real
 daemon executable and technician assets through Cellar's native package API;
 nodes follow the published deployment with `CELLAR_NATIVE_FLEET=1`.
+
+## Quorum console on Raft cell groups
+
+`fleetcare-raft` hosts FleetCare's core surface on fleet-managed Raft cell
+groups at Quorum durability. That surface covers Devices, WorkOrderBooks,
+Inventory, the Dispatch workflow, SQL/KV/queue projections, Cron and Blob.
+Diagnostics, cell-owned containers, the compiled loader, reports and assets
+remain on the bucket-durability lab. To run three voters with the console on the
+first voter:
+
+```sh
+python3 tools/perf/fleetcare_quorum.py up
+```
+
+The first `up` provisions the fleet catalog and eight namespaces and starts the
+voters one at a time. It then qualifies and activates each voter's capacity,
+creates every namespace's first group through `cellar raft fleet`, and seeds
+the smoke inventory. Each voter has **2 vCPU, 4 GiB RAM and a private 20 GiB
+ext4 disk** by default, in Docker Desktop's `desktop-linux` context
+(`--backend colima` selects a Colima profile). The console listens on
+[port 4274](http://127.0.0.1:4274); paste the token from
+`.cellar/fleetcare-quorum/dashboard-token.txt`. Voter HTTP and operations
+listeners use the next six ports and the object store uses the console port
+plus ten. `status`, `stop`, `audit` and `up --no-build` behave as in the bucket
+lab, and `--image-mirror`, `--prebuilt-console` and `--cargo-vendor` have the
+same meaning. Raft transport uses the repository's development TLS fixtures;
+the lab is not a production deployment.
+
+```sh
+python3 tools/perf/fleetcare_quorum.py populate --run r1
+```
+
+`populate` drives realistic traffic through the public API of a seeded lab. For
+each device it sends telemetry readings and some maintenance alerts, and it sets
+a KV service-level policy for each tenant. It opens work orders that follow
+three paths: some complete through the Dispatch saga, some are compensated and
+cancelled, and the rest stay open. Orders get Blob attachments, stock is
+replenished, and malformed vendor-feed messages are dead-lettered into the SQL
+quarantine. The run then waits for sagas and projections and writes a summary to
+`.cellar/fleetcare-quorum/populate.json`.
+
+A run ID makes the commands idempotent, so repeating a run resumes it. A new run
+ID adds more history. `--samples` sets the number of readings per device and
+`--orders` the number of orders per book.
+
+Manifest pages are not reclaimed while a group runs, so each group's
+`manifest_pages` quota bounds its lifetime writes.
 
 ## Performance suite
 

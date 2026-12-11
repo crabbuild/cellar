@@ -660,6 +660,12 @@ impl Storage {
         Ok(scope)
     }
 
+    /// The registry scope of framework-owned writes: a shared group's private
+    /// image rather than the logical cell it serves.
+    pub(crate) fn framework_scope(&self) -> Result<&str> {
+        self.write_scope()
+    }
+
     fn write_scope(&self) -> Result<&str> {
         let scope = self.data_scope()?;
         anyhow::ensure!(

@@ -414,6 +414,10 @@ impl QueryContext<'_> {
     ) -> anyhow::Result<T> {
         self.frame.database().query_row(sql, params, read)
     }
+
+    pub(super) fn connection(&self) -> &rusqlite::Connection {
+        self.frame.database().connection()
+    }
 }
 
 type CommandCallback =
@@ -494,6 +498,7 @@ pub(crate) enum QueryAdmission {
     QueueOperator(super::Durability),
     QueueMetrics(super::Durability),
     BindingPrepare(super::Durability),
+    Operator(super::Durability),
 }
 
 impl QueryAdmission {
@@ -503,7 +508,8 @@ impl QueryAdmission {
             Self::Event(minimum)
             | Self::QueueOperator(minimum)
             | Self::QueueMetrics(minimum)
-            | Self::BindingPrepare(minimum) => Some(minimum),
+            | Self::BindingPrepare(minimum)
+            | Self::Operator(minimum) => Some(minimum),
         }
     }
 }
@@ -1737,6 +1743,20 @@ impl RaftClass {
             }
             class.cell_factory =
                 Some(factory.configured(configuration, class.has_native_callbacks()));
+            if class.event_source_configuration().is_some()
+                && !crate::deploy::is_reserved_class(&class.name)
+            {
+                // Outbox administration enters the owning turn through the
+                // private event command; only host-minted admission selects it.
+                let contract = super::native_event_rpc::contract(&class.name);
+                class.system_commands.insert(
+                    contract.operation,
+                    Command {
+                        digest: contract.digest,
+                        handler: CommandHandler::NativeEventRpc,
+                    },
+                );
+            }
             if configuration.has_cell_bindings() && !crate::deploy::is_reserved_class(&class.name) {
                 class.queries.insert(
                     super::sql_ingress_identity::OPERATION.into(),
@@ -2290,6 +2310,14 @@ impl RaftClass {
             .map(|_| super::native_queue_query::contract())
     }
 
+    /// Present for every class that constructs cells; filesystem browsing
+    /// within it still requires a registered filesystem policy.
+    pub(crate) fn operator_query_contract(&self) -> Option<OperationContract> {
+        self.cell_factory
+            .as_ref()
+            .map(|_| super::native_operator_query::contract())
+    }
+
     pub(crate) fn queue_metrics_query_contract(&self) -> Option<OperationContract> {
         (self.name == crate::deploy::QUEUE_CLASS
             && self.binding_contract("__queueMetrics").is_some())
@@ -2319,6 +2347,12 @@ impl RaftClass {
                 Ok(())
             }
             QueryAdmission::QueueMetrics(_) => Err(RegistrationError::ContractMismatch),
+            QueryAdmission::Operator(_)
+                if self.operator_query_contract().as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            QueryAdmission::Operator(_) => Err(RegistrationError::ContractMismatch),
             QueryAdmission::BindingPrepare(_)
                 if self.has_binding_maintenance()
                     && *contract
@@ -2687,6 +2721,11 @@ impl RaftClass {
                     QueryAdmission::QueueMetrics(_) => {
                         super::native_queue_metrics::invoke(&context, input)
                     }
+                    QueryAdmission::Operator(_) => super::native_operator_query::invoke(
+                        &context,
+                        input,
+                        self.filesystem.is_some(),
+                    ),
                     QueryAdmission::BindingPrepare(_) => {
                         // This reader uses the selected SQL worker's current
                         // quorum grant rather than a registered application callback.

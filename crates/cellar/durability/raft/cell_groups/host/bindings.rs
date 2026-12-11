@@ -12,6 +12,7 @@ enum Access {
     QueueOperator,
     KvOperator,
     WorkflowOperator,
+    Operator,
     Event,
 }
 
@@ -193,6 +194,19 @@ impl CellGroupHost {
             return Err(CellDispatchError::Invalid(
                 "sandbox requires an authenticated parent binding",
             ));
+        }
+        if let crate::application::consensus::native_event_rpc::Authority::Source(caller) =
+            authority
+        {
+            if cluster.is_some() {
+                return Err(CellDispatchError::Invalid(
+                    "source administration is not a cell binding",
+                ));
+            }
+            caller
+                .validate_target(scope, method)
+                .map_err(|_| CellDispatchError::Invalid("source operator authority"))?;
+            return self.source_operator_route(scope, log);
         }
         authority
             .target_name(scope, method)
@@ -689,6 +703,49 @@ impl CellGroupHost {
         Ok(selected)
     }
 
+    /// The one loaded namespace of the scope's class. Inspection never
+    /// selects or enrolls another cell.
+    pub(crate) fn operator_route(
+        &self,
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let (key, target) = select_class_owner(&self.inner.namespaces, scope, |binding| {
+            binding.class.operator_query_contract().is_some()
+        })?;
+        let contract = crate::application::consensus::native_operator_query::contract();
+        let mut selected = route(key, target, scope, &contract.operation, Access::Operator)?;
+        selected.history_hint = target
+            .dispatcher
+            .applied_history_hint(log, &selected.cell)?;
+        Ok(selected)
+    }
+
+    /// Outbox administration of an existing source cell. It enters the
+    /// owning turn through the private event command and never enrolls one.
+    pub(crate) fn source_operator_route(
+        &self,
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let (key, target) = select_class_owner(&self.inner.namespaces, scope, |binding| {
+            binding.class.event_source_configuration().is_some()
+                && binding.class.event_contract().is_some()
+        })?;
+        let contract =
+            crate::application::consensus::native_event_rpc::contract(target.class.name());
+        let mut selected = route(key, target, scope, &contract.operation, Access::Event)?;
+        selected.history_hint = target
+            .dispatcher
+            .applied_history_hint(log, &selected.cell)?;
+        if selected.history_hint.is_none() {
+            return Err(CellDispatchError::runtime(RuntimeError::NotFound));
+        }
+        Ok(selected)
+    }
+
     pub(crate) fn kv_operator_route(
         &self,
         scope: &str,
@@ -803,6 +860,7 @@ fn route(
         Access::QueueOperator => target.class.queue_operator_contract(),
         Access::KvOperator => target.class.kv_operator_contract(),
         Access::WorkflowOperator => target.class.workflow_operator_contract(),
+        Access::Operator => target.class.operator_query_contract(),
         Access::Event => target.class.event_contract(),
     }
     .ok_or_else(|| {
@@ -825,7 +883,7 @@ fn route(
         max_input_bytes: target.dispatcher.input_limit(),
         max_result_bytes: limits.max_result_bytes,
         max_retry_window_ms: limits.max_retry_window_ms,
-        json_only: if matches!(access, Access::Event) {
+        json_only: if matches!(access, Access::Event | Access::Operator) {
             false
         } else {
             target
@@ -907,6 +965,30 @@ fn select_event_owner<'a>(
     if owners.next().is_some() {
         return Err(CellDispatchError::Invalid(
             "event service namespace is ambiguous",
+        ));
+    }
+    Ok((*key, binding.as_ref()))
+}
+
+/// The one loaded namespace of a scope's class that `admits` an operator path.
+fn select_class_owner<'a>(
+    namespaces: &'a BTreeMap<(ClusterId, NamespaceId), Arc<Binding>>,
+    scope: &str,
+    admits: impl Fn(&Binding) -> bool,
+) -> Result<((ClusterId, NamespaceId), &'a Binding), CellDispatchError> {
+    let class = scope
+        .split_once(':')
+        .ok_or(CellDispatchError::Invalid("operator cell scope"))?
+        .0;
+    let mut owners = namespaces
+        .iter()
+        .filter(|(_, binding)| binding.class.name() == class && admits(binding));
+    let (key, binding) = owners.next().ok_or(CellDispatchError::Invalid(
+        "no loaded namespace admits this operator path",
+    ))?;
+    if owners.next().is_some() {
+        return Err(CellDispatchError::Invalid(
+            "operator namespace is ambiguous",
         ));
     }
     Ok((*key, binding.as_ref()))

@@ -139,6 +139,18 @@ impl RaftFleetControl {
         operation: &str,
         timeout: Duration,
     ) -> Result<RaftFleetTransitionStatus> {
+        self.observe(timeout, |timeout| {
+            self.transition_status_once(namespace, operation, timeout)
+        })
+        .await
+    }
+
+    async fn transition_status_once(
+        &self,
+        namespace: &str,
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetTransitionStatus> {
         let directory = self.managed_namespace(namespace)?;
         let operation = ProposalId::new(records::id(operation)?)
             .map_err(|_| RaftFleetFailure::invalid("operation ID"))?;

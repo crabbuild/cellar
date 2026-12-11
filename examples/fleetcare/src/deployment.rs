@@ -3,7 +3,10 @@
 use crate::config::*;
 use cellar::engine_api::{Compat, QueueBinding, WorkerConfigOptions, WorkflowBinding};
 use cellar::fleet::LoadedDeployment;
+use cellar::native_deploy::ApplicationConfig;
+use cellar::protocol::Manifest;
 use cellar::sdk::DeploymentGraph;
+use serde_json::json;
 
 pub fn graph(config: &AppConfig) -> DeploymentGraph {
     let counts = config.profile.counts();
@@ -102,4 +105,74 @@ pub fn graph(config: &AppConfig) -> DeploymentGraph {
         fence_image: config.fence_image.as_ref().map(|image| image.to_string()),
         container_images: Vec::new(),
     })
+}
+
+/// The binding records a package publishes, or a host that compiles `graph`
+/// declares to its management console.
+pub fn application_config(graph: &DeploymentGraph) -> anyhow::Result<ApplicationConfig> {
+    let options = &graph.primary.options;
+    let mut bindings = Vec::new();
+    for (name, class) in &options.bindings {
+        bindings.push(json!({"type":"durable_object_namespace", "name":name, "class_name":class}));
+    }
+    for (name, database) in &options.sql_bindings {
+        bindings.push(json!({"type":"sql", "name":name, "database_id":database}));
+    }
+    for (name, namespace) in &options.kv_bindings {
+        bindings.push(json!({"type":"kv", "name":name, "id":namespace}));
+    }
+    for binding in &options.queue_bindings {
+        bindings.push(json!({"type":"queue", "name":binding.environment,
+                             "queue":binding.queue, "delivery_delay":binding.delivery_delay}));
+    }
+    for binding in &options.workflow_bindings {
+        bindings.push(json!({"type":"workflow", "name":binding.environment,
+                             "workflow_name":binding.workflow, "class_name":binding.class}));
+    }
+    for (name, bucket) in &options.blob_bindings {
+        bindings.push(json!({"type":"blob_bucket", "name":name, "bucket_name":bucket}));
+    }
+    for (name, service, entrypoint) in &graph.primary.services {
+        bindings.push(
+            json!({"type":"service", "name":name, "service":service, "entrypoint":entrypoint}),
+        );
+    }
+    for name in &graph.primary.loader_bindings {
+        bindings.push(json!({"type":"worker_loader", "name":name}));
+    }
+    Ok(serde_json::from_value(json!({
+        "script_name": graph.primary.script_name,
+        "application_version": graph.primary.version,
+        "cells": options.do_classes,
+        "bindings": bindings,
+        "crons": graph.primary.crons,
+        "queue_consumers": options.queue_consumers,
+        "streams": graph.primary.event_streams,
+        "stream_bindings": options.stream_bindings,
+    }))?)
+}
+
+/// The application manifest a console declares for this process, which
+/// compiles `graph` rather than adopting a published package.
+pub fn declared_manifest(graph: &DeploymentGraph) -> anyhow::Result<Manifest> {
+    let executable = cellar::native_deploy::executable_identity(
+        &std::env::current_exe()?,
+        cellar::native_deploy::current_target(),
+    )?;
+    application_config(graph)?.manifest(vec![executable])
+}
+
+/// The same bindings on shared cell groups. Cell-group admission refuses
+/// containers and fence images, and this host registers neither the Reports
+/// service nor the diagnostics loader.
+pub fn raft_graph(config: &AppConfig) -> DeploymentGraph {
+    let mut graph = graph(config);
+    let primary = &mut graph.primary;
+    primary.loader_bindings.clear();
+    primary.services.clear();
+    primary.containers.clear();
+    primary.fence_image = None;
+    primary.event_streams = vec![crate::events::definition()];
+    primary.options.stream_bindings = vec![crate::events::binding().into()];
+    graph
 }

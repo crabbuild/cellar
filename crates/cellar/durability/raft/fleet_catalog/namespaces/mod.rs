@@ -172,6 +172,25 @@ impl FleetCatalog {
         Ok(registry)
     }
 
+    pub(super) async fn namespace_views(
+        &self,
+        snapshot: &FleetSnapshot,
+    ) -> Result<Vec<super::FleetNamespaceView>> {
+        if self.registry(snapshot).await?.is_none() {
+            return Ok(vec![]);
+        }
+        Ok(self
+            .declarations(snapshot)
+            .await?
+            .into_iter()
+            .map(|d| super::FleetNamespaceView {
+                namespace: d.namespace,
+                schema_digest: d.schema,
+                class: d.class,
+            })
+            .collect())
+    }
+
     async fn declarations(&self, snapshot: &FleetSnapshot) -> Result<Vec<Declaration>> {
         let registry = self
             .registry(snapshot)

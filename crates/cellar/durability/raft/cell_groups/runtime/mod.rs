@@ -209,6 +209,10 @@ enum Command {
     PendingTransferQuorum,
     Observe,
     ObservePartition,
+    ListCells {
+        start: u32,
+        limit: u16,
+    },
     LeadershipBatch(Option<GroupHistory>),
     ReplicationStatus,
     Tick,
@@ -236,6 +240,7 @@ enum Response {
     PendingTransferQuorum(Box<TransferChildQuorum>),
     Observation(Box<CellGroupObservation>),
     PartitionObservation(Box<CellGroupPartitionObservation>),
+    CellPage(Box<super::CellGroupCellPage>),
     LeadershipBatch(LeadershipBatch),
     ReplicationStatus(crate::raft::completion::ReplicationStatus<GroupHistory>),
     Read(Box<CellReadAuthority>),
@@ -1455,6 +1460,24 @@ impl CellGroupRuntime {
         {
             Response::PartitionObservation(observation) => Ok(*observation),
             _ => Err(RuntimeError::Protocol("partition observation reply".into())),
+        }
+    }
+
+    /// The reply is charged at its largest page: `limit` maximal cell keys.
+    pub(crate) async fn list_cells(
+        &self,
+        history: GroupHistory,
+        start: u32,
+        limit: u16,
+    ) -> Result<super::CellGroupCellPage, RuntimeError> {
+        let charge =
+            4096 + usize::from(limit) * (cellar_logic::cell_group::MAX_CELL_ID_BYTES + 128);
+        match self
+            .call(Some(history), Command::ListCells { start, limit }, charge)
+            .await?
+        {
+            Response::CellPage(page) => Ok(*page),
+            _ => Err(RuntimeError::Protocol("cell page reply".into())),
         }
     }
 

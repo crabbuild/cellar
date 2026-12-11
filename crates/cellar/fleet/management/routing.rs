@@ -7,7 +7,7 @@ use super::*;
 impl FleetClient {
     pub(super) async fn routing_entrances(&self, scope: &str) -> Result<Vec<(String, String)>> {
         let mut entrances = Vec::new();
-        if let Ok(cell) = self.cell(scope).await {
+        if let Ok(cell) = self.bucket_cell(scope).await {
             if let Some(owner) = cell.owner {
                 if let Ok(node) = self.node(&owner).await {
                     self.admit_entrance(node, &mut entrances);

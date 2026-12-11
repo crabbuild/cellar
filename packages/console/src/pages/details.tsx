@@ -40,6 +40,7 @@ import { NodeCells } from "@/components/node-cells"
 import { NodeControls } from "@/components/node-controls"
 import { CellControls } from "@/components/cell-controls"
 import { CellBindings } from "@/components/cell-bindings"
+import { CellWebSockets } from "@/components/cell-websockets"
 import { useSession } from "@/lib/session"
 
 export default function Details({ kind }: { kind: "nodes" | "cells" }) {
@@ -96,6 +97,9 @@ export default function Details({ kind }: { kind: "nodes" | "cells" }) {
               <TabsTrigger value="events">
                 {kind === "cells" ? "Event state" : "Event activity"}
               </TabsTrigger>
+              {kind === "cells" && (
+                <TabsTrigger value="websockets">WebSockets</TabsTrigger>
+              )}
               <TabsTrigger value="observation">Observation data</TabsTrigger>
             </TabsList>
             <TabsContent value="overview">
@@ -159,9 +163,18 @@ export default function Details({ kind }: { kind: "nodes" | "cells" }) {
                       <dd>{record.class ?? "Unclassified"}</dd>
                       <dt>Kind</dt>
                       <dd>{record.kind}</dd>
-                      <dt>Observed owner</dt>
+                      <dt>
+                        {record.group ? "Shared Raft group" : "Observed owner"}
+                      </dt>
                       <dd>
-                        {record.owner ? (
+                        {record.group ? (
+                          <Link
+                            className="text-link"
+                            to={`/fleets/${encodeURIComponent(fleet)}/cells?group=${encodeURIComponent(record.group)}`}
+                          >
+                            {record.group}
+                          </Link>
+                        ) : record.owner ? (
                           <Link
                             className="text-link"
                             to={`/fleets/${encodeURIComponent(fleet)}/nodes/${encodeURIComponent(record.owner)}`}
@@ -248,6 +261,20 @@ export default function Details({ kind }: { kind: "nodes" | "cells" }) {
               ) : (
                 <Nothing
                   title="Event inspection requires data access"
+                  description="Ask your console administrator for data_read access to this fleet."
+                />
+              )}
+            </TabsContent>
+            <TabsContent value="websockets">
+              {canRead && "scope" in record ? (
+                <CellWebSockets
+                  key={`${fleet}:${record.scope}`}
+                  fleet={fleet}
+                  scope={record.scope}
+                />
+              ) : (
+                <Nothing
+                  title="Session inspection requires data access"
                   description="Ask your console administrator for data_read access to this fleet."
                 />
               )}

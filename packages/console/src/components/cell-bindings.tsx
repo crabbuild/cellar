@@ -67,7 +67,12 @@ const bindingTypes: Record<string, BindingType> = {
     group: "Storage",
     route: "kv",
   },
-  blob_bucket: { label: "Blob bucket", icon: HardDrive, group: "Storage" },
+  blob_bucket: {
+    label: "Blob bucket",
+    icon: HardDrive,
+    group: "Storage",
+    route: "blobs",
+  },
   queue: {
     label: "Queue",
     icon: Layers3,

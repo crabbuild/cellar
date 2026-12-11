@@ -25,13 +25,21 @@ impl FleetClient {
     /// Observe the effective deployment-scoped configuration, without activating a cell.
     pub async fn cron_configuration(&self, application: &str) -> Result<CronConfiguration> {
         ensure!(
-            !application.is_empty()
-                && application.len() <= 128
-                && application
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+            super::inventory::valid_application_name(application),
             "invalid application name"
         );
+        if let Some(declared) = self.declared_application(application) {
+            let (manifest, primary) = declared?;
+            return Ok(CronConfiguration {
+                application: application.into(),
+                deployment_revision: super::inventory::DECLARED_REVISION.into(),
+                prefix: super::inventory::DECLARED_REVISION.into(),
+                revision: None,
+                expressions: manifest.crons.clone(),
+                declared_expressions: manifest.crons.clone(),
+                primary,
+            });
+        }
         let (bytes, deployment_revision) = self
             .bucket
             .get(&format!("deploy/{application}/current.json"))
@@ -94,6 +102,10 @@ impl FleetClient {
         expressions: Vec<String>,
     ) -> Result<CronConfiguration> {
         deployment_cron::validate(&expressions)?;
+        ensure!(
+            self.declared.is_none(),
+            "declared applications compile their schedules; redeploy to change them"
+        );
         let current = self.cron_configuration(application).await?;
         ensure!(
             current.primary,

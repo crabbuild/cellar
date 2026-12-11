@@ -82,26 +82,38 @@ where
             )))
         }
     };
-    let (reply, receiver) = oneshot::channel();
-    let call = RpcCallReq {
-        reservation: None,
-        parent_cancellation: None,
-        signal: None,
-        deadline_ms: None,
-        authority: Some(crate::runtime::RpcAuthority::Event(authority)),
-        request_id: Some(crate::engine_api::next_request_id()),
-        cancel: None,
-        scope,
-        name: Some(command.name()?),
-        method: method.into(),
-        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
+    let args =
+        crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(args)?)?;
+    let result = if super::raft_route::hosted(app, &scope)? {
+        super::raft_route::event_operator(
+            app,
+            authority.into(),
+            scope,
+            Some(command.name()?),
+            method,
             args,
-        )?)?,
-        reply,
+        )
+        .await
+    } else {
+        let (reply, receiver) = oneshot::channel();
+        let call = RpcCallReq {
+            reservation: None,
+            parent_cancellation: None,
+            signal: None,
+            deadline_ms: None,
+            authority: Some(crate::runtime::RpcAuthority::Event(authority)),
+            request_id: Some(crate::engine_api::next_request_id()),
+            cancel: None,
+            scope,
+            name: Some(command.name()?),
+            method: method.into(),
+            args,
+            reply,
+        };
+        let (_, result) =
+            futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
+        result.context("stream operator response channel closed")?
     };
-    let (_, result) =
-        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
-    let result = result.context("stream operator response channel closed")?;
     match result {
         Ok(data) => {
             let value =

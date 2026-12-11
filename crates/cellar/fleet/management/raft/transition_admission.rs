@@ -310,6 +310,17 @@ impl RaftFleetControl {
         namespace: &str,
         timeout: Duration,
     ) -> Result<RaftFleetTransitionBasis> {
+        self.observe(timeout, |timeout| {
+            self.transition_basis_once(namespace, timeout)
+        })
+        .await
+    }
+
+    async fn transition_basis_once(
+        &self,
+        namespace: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetTransitionBasis> {
         let directory = self.managed_namespace(namespace)?;
         let turn = Turn::new(&self.domain, timeout)?;
         let snapshot = self.catalog.read(turn.remaining()?).await?;

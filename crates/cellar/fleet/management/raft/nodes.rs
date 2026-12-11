@@ -219,6 +219,11 @@ impl RaftFleetControl {
     }
 
     pub async fn node(&self, node: &str, timeout: Duration) -> Result<RaftFleetNodeStatus> {
+        self.observe(timeout, |timeout| self.node_once(node, timeout))
+            .await
+    }
+
+    async fn node_once(&self, node: &str, timeout: Duration) -> Result<RaftFleetNodeStatus> {
         let node =
             NodeId::new(records::id(node)?).map_err(|_| RaftFleetFailure::invalid("node ID"))?;
         let turn = Turn::new(&self.domain, timeout)?;
