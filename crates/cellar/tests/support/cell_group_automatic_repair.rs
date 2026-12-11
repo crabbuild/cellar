@@ -23,6 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize},
         Arc, Mutex,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 type CatalogResult<T> = std::result::Result<T, FleetCatalogError>;
@@ -663,11 +664,16 @@ async fn exercise(
             )
             .await?;
         ensure!(read.result == seed.receipts[i].result);
+        // A new command starts its own retry window after the repair. Receipt
+        // replays above still carry the deadline of the original submission.
+        let retry = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?
+            .checked_add(60_000)
+            .context("fresh command retry deadline")?;
         let fresh = cell
             .command(
                 &cell.contract("Add")?,
                 1i64.to_be_bytes().to_vec(),
-                CommandOptions::new(CommandId::new(ClientId::new([245; 16])?, 1)?, seed.retry),
+                CommandOptions::new(CommandId::new(ClientId::new([245; 16])?, 1)?, retry),
             )
             .await?;
         ensure!(

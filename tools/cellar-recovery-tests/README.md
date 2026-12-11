@@ -12,7 +12,9 @@ Run the ordinary cases with:
 
 ```sh
 cargo test --locked -p cellar-recovery-tests --test native_raft_rooted -- --test-threads=1
-cargo test --locked -p cellar-recovery-tests --test native_raft_daemon
+cargo build --locked -p cellar-main --bin cellar
+CELLAR_RAFT_OPERATOR_CLI="$PWD/target/debug/cellar" \
+  cargo test --locked -p cellar-recovery-tests --test native_raft_daemon
 ```
 
 The daemon target reuses the production CLI fixture as a custom process runner.
