@@ -255,16 +255,27 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
     let voters = membership.configuration().voters.clone();
     ensure!(voters.len() == 3, "filesystem park lost RF3 membership");
     drop(membership);
-    // The voter move can remove host 0's member. A host outside the group has
-    // no read origin grant here, so its read is refused by design. Read
-    // through the lowest current voter instead, which is host 0 when it stays.
-    let reader = voters
-        .iter()
-        .min()
-        .and_then(|member| usize::try_from(member.checked_sub(1)?).ok())
-        .context("filesystem park has no voter to read through")?;
+    // The voter move removed one original member. Grant that host a read
+    // origin: it has no route to the group, so its first read after the park
+    // must discover the woken group while it elects, within its deadline.
+    let reader = (0..cluster.hosts.len())
+        .find(|index| !voters.contains(&(*index as u64 + 1)))
+        .context("filesystem voter move left no former member")?;
     let catalog = &cluster.fixtures[0].catalog;
     let revision = catalog.read(TIMEOUT).await?.revision();
+    for member in &voters {
+        let index = usize::try_from(member.checked_sub(1).context("zero voter")?)?;
+        let voter = cluster.hosts.get(index).context("unknown voter")?;
+        managed_fixture::inspect_current(voter, cluster.peers[reader].node, revision).await?;
+        RaftCellsOperator::new(voter).grant_query_origin(
+            cellar::raft::hosting::NamespaceQueryOrigin {
+                cluster: cluster.history.cluster,
+                namespace: cluster.history.namespace,
+                revision,
+                peer: cluster.peers[reader].clone(),
+            },
+        )?;
+    }
     let control = RaftFleetControl::new(
         &cluster.fixtures[0].domain,
         catalog.clone(),
