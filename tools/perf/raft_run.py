@@ -167,6 +167,14 @@ def matched_comparison(left, right):
     return {'matched_contract': True, 'throughput_ratio': right['completed_per_second'] / left['completed_per_second']}
 
 
+def reference_read_headers(consistency, minimum=None):
+    headers = {'x-read-consistency': consistency}
+    if consistency == 'at-least':
+        require(isinstance(minimum, str) and bool(minimum), 'at-least read requires a minimum version')
+        headers['x-min-version'] = minimum
+    return headers
+
+
 def request(base, path, token, *, method='GET', body=None, headers=None, timeout=6, http_trace=None, http_client=None):
     wire = None if body is None else json.dumps(body, sort_keys=True, separators=(',', ':')).encode()
     req = urllib.request.Request(base + path, data=wire, method=method,
@@ -188,10 +196,17 @@ def request(base, path, token, *, method='GET', body=None, headers=None, timeout
         return error.code, raw
 
 
-def summarize_ledger(path, phase, seconds, *, cells=None):
+def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, scheduled_window=None):
+    require(seconds > 0 and (deadline_ms is None or deadline_ms > 0), 'invalid measurement window')
+    if scheduled_window is not None:
+        start, end = scheduled_window
+        require(0 <= start < end <= seconds, 'invalid scheduled arrival interval')
+        seconds = end - start
     invocations, samples, violations = {}, [], []
     seen = set()
     by_operation = {'command': [], 'query': []}
+    by_offered = {key: collections.Counter() for key in by_operation}
+    terminal = {key: [] for key in by_operation}
     counts = collections.Counter()
     last_order = 0
     with Path(path).open() as stream:
@@ -201,29 +216,44 @@ def summarize_ledger(path, phase, seconds, *, cells=None):
             last_order = event['order']
             if event.get('phase') != phase or (cells is not None and event['cell'] not in cells):
                 continue
+            if scheduled_window is not None and not start <= event['scheduled_seconds'] < end:
+                continue
             key = event['id']
             if event['event'] in ('invoke', 'reject'):
                 require(key not in seen, 'duplicate offered identity')
                 seen.add(key)
+                by_offered[event['operation']]['offered'] += 1
+            offered = by_offered[event['operation']]
             if event['event'] == 'invoke':
                 require(input_digest(event['input']) == event['input_sha256'], 'changed invocation payload')
                 invocations[key] = event
                 counts['submitted'] += 1
+                offered['submitted'] += 1
             elif event['event'] == 'reject':
                 counts['generator_rejected'] += 1
+                offered['generator_rejected'] += 1
             elif event['event'] == 'complete':
                 require(key in invocations, 'completion without invocation')
                 invocation = invocations.pop(key)
                 require(event['operation'] == invocation['operation'] and event['cell'] == invocation['cell'], 'completion identity mismatch')
                 counts[event['outcome']] += 1
+                offered[event['outcome']] += 1
                 if event.get('timed_out'):
                     counts['timed_out'] += 1
+                    offered['timed_out'] += 1
                 if event.get('violation'):
                     violations.append(event['violation'])
                 if event['outcome'] == 'completed':
                     require(event['status'] == 200, 'success without response')
                     samples.append(event['latency_ms'])
                     by_operation[event['operation']].append(event['latency_ms'])
+                if deadline_ms is not None:
+                    latency = event['latency_ms']
+                    require(type(latency) in (int, float) and math.isfinite(latency) and latency >= 0,
+                            'invalid schedule-to-completion latency')
+                    terminal[event['operation']].append(latency)
+                    if event['outcome'] == 'completed' and latency <= deadline_ms:
+                        offered['on_time'] += 1
     require(not invocations, 'unfinished invocation ledger')
     require(not violations, 'reference-model violation')
     counts['offered'] = counts['submitted'] + counts['generator_rejected']
@@ -232,9 +262,19 @@ def summarize_ledger(path, phase, seconds, *, cells=None):
         values.sort()
         return {q: values[min(len(values)-1, math.ceil(len(values)*fraction)-1)] if values else None
                 for q, fraction in [('p50', .5), ('p95', .95), ('p99', .99), ('p99_9', .999)]}
-    return {'counts': dict(counts), 'latency_ms': quantiles(samples), 'latency_by_operation_ms': {key: quantiles(values) for key, values in by_operation.items()}, 'completed_per_second': counts['completed'] / seconds,
+    summary = {'counts': dict(counts), 'latency_ms': quantiles(samples), 'latency_by_operation_ms': {key: quantiles(values) for key, values in by_operation.items()}, 'completed_per_second': counts['completed'] / seconds,
             'offered_per_second': counts['offered'] / seconds,
             'error_fraction': (counts['offered'] - counts['completed']) / counts['offered'] if counts['offered'] else 1}
+    if deadline_ms is not None:
+        summary['deadline_ms'] = deadline_ms
+        summary['by_operation'] = {
+            key: {'counts': dict(outcomes), 'successful_samples': len(by_operation[key]),
+                  'goodput_per_second': outcomes['on_time'] / seconds,
+                  'deadline_miss_fraction': 1 - outcomes['on_time'] / outcomes['offered'] if outcomes['offered'] else None,
+                  'latency_to_terminal_ms': quantiles(terminal[key])}
+            for key, outcomes in by_offered.items()
+        }
+    return summary
 
 
 def observe_failed_seed(cell, bases, token, docker, nodes, run_id, layout):
@@ -470,8 +510,12 @@ def run(args, profile, build, docker, cpus, memory):
             node = layout.members(cell, node_count)[0 if operation == 'command' else 1] - 1
             if member is not None:
                 node = member
-            extra = {'x-command-id': headers['command_id'], 'x-retry-until-ms': str(headers['retry_until_ms'])} if operation == 'command' else {
-                'x-read-consistency': body['consistency'], 'x-min-version': headers.get('min_version', '')}
+            if operation == 'command':
+                extra = {'x-command-id': headers['command_id'], 'x-retry-until-ms': str(headers['retry_until_ms'])}
+            else:
+                extra = reference_read_headers(body['consistency'], headers.get('min_version'))
+                if member is not None:
+                    extra['x-query-members'] = str(member + 1)
             began = time.monotonic_ns()
             code, reply = request(bases[node], f'/cells/{cell}', token, method='POST' if operation == 'command' else 'GET', body=body if operation == 'command' else None, headers=extra)
             observer = getattr(args, 'archive_observer', None)

@@ -19,7 +19,7 @@ const PURPOSE: &[u8] = b"cellar-docker-disaster-fence-1\0";
 
 pub fn node_id(node: u8, generation: u8) -> Result<NodeId> {
     ensure!(
-        generation <= 1 && (1..=5).contains(&node),
+        generation <= 1 && (1..=6).contains(&node),
         "invalid fixture identity"
     );
     Ok(NodeId::new([node + generation * 32; 16])?)

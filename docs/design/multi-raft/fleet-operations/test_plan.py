@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import plan
 
@@ -15,7 +16,9 @@ class PlanTests(unittest.TestCase):
         self.baseline = plan.read_json(plan.PACKAGE / "baseline.json")
 
     def test_checked_in_package_has_complete_inventory(self):
-        result = plan.validate(self.manifest, self.baseline)
+        with patch.object(plan, "validate_evidence") as evidence:
+            result = plan.validate(self.manifest, self.baseline)
+        self.assertEqual(evidence.call_count, sum(task["status"] == "DONE" for task in self.manifest["tasks"]))
         self.assertEqual(result["tasks"], 10)
         self.assertGreaterEqual(result["required_cases"], 50)
         self.assertGreater(plan.check_links(), 0)
@@ -61,6 +64,14 @@ class PlanTests(unittest.TestCase):
             source.write_text("changed")
             with self.assertRaisesRegex(plan.PlanError, "source drift"):
                 plan.preflight(baseline, root)
+            source.unlink()
+            with self.assertRaisesRegex(plan.PlanError, "source drift"):
+                plan.preflight(baseline, root)
+
+    def test_package_validation_rejects_incorrect_historical_source_hash(self):
+        self.baseline["files"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(plan.PlanError, "Invalid baseline source hash"):
+            plan.validate(self.manifest, self.baseline)
 
     def test_artifact_escape_and_hash_change_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

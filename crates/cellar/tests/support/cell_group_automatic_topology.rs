@@ -543,33 +543,34 @@ async fn exercise(
     );
     verify_cells(&host, &seed).await?;
     eprintln!("automatic topology: extents={rooted}, three persisted moves, same cells/receipts, fresh quorum writes");
-    // An unchanged completed topology must not append another empty operation.
-    // A resumed service reports no automatic status until its first policy
-    // round, which runs only after the last move settles. Wait for that round.
-    let operations = tokio::time::timeout(Duration::from_secs(60), async {
+    // Movement settlement can precede the resumed worker's first policy turn.
+    // Require the observed no-op decision and reject any new selection since
+    // the worker resumed the already admitted operation.
+    tokio::time::timeout(TIMEOUT, async {
         loop {
-            if let Some(status) = RaftCellsOperator::new(&host)
+            let status = RaftCellsOperator::new(&host)
                 .automatic_topology_status()
-                .context("configured status")?
-                .automatic_topology
-            {
-                return Ok::<_, anyhow::Error>(status.selected_operations);
+                .context("configured status")?;
+            if let Some(policy) = status.automatic_topology {
+                ensure!(
+                    policy.selected_operations == 0,
+                    "selected duplicate topology work"
+                );
+                if policy.wait == FleetAutomaticTopologyWait::Unchanged {
+                    return Ok::<_, anyhow::Error>(());
+                }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .context("automatic status")??;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    ensure!(
-        RaftCellsOperator::new(&host)
-            .automatic_topology_status()
-            .context("idle status")?
-            .automatic_topology
-            .context("automatic idle status")?
-            .selected_operations
-            == operations
-    );
+    .context("automatic policy observes unchanged completed placement")??;
+    let cut = observer.read(TIMEOUT).await?;
+    ensure!(observer
+        .active_topology_operation(&cut, TIMEOUT)
+        .await?
+        .is_none());
+    drop(cut);
     // A deliberate operator policy remains authoritative even when it uses
     // this controller's principal. Only generated immutable identities are
     // automatic work; a label alone never authorizes replacing this intent.
@@ -650,6 +651,173 @@ async fn exercise(
     })
     .await
     .context("explicit handover to automatic policy")??;
+    Box::pin(shrink_after_cleanup(
+        cluster, &observer, &topology, &histories, &seed,
+    ))
+    .await
+}
+
+async fn shrink_after_cleanup(
+    cluster: &ManagedCluster,
+    catalog: &FleetCatalog,
+    topology: &FleetAutomaticTopologyOptions,
+    histories: &BTreeSet<GroupHistory>,
+    seed: &SeededCells,
+) -> Result<()> {
+    let origin = &cluster.hosts[0];
+    let mut keep = cluster.peers[..4]
+        .iter()
+        .map(|peer| peer.node)
+        .collect::<Vec<_>>();
+    keep.sort_unstable();
+    let retry = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
+    let mut writes = Vec::new();
+    for (i, cell) in seed.cells.iter().enumerate() {
+        let handle = origin.cell(cell.clone())?;
+        let mut options = CommandOptions::new(CommandId::new(ClientId::new([225; 16])?, 1)?, retry);
+        if i == 1 {
+            options.durability = Durability::S3;
+        }
+        let reply = handle
+            .command(
+                &handle.contract("Add")?,
+                1i64.to_be_bytes().to_vec(),
+                options.clone(),
+            )
+            .await?;
+        ensure!(reply.durability == options.durability);
+        writes.push((cell.clone(), options, reply));
+    }
+
+    let cut = catalog.read(TIMEOUT).await?;
+    let operation = ProposalId::new([227; 16])?;
+    catalog
+        .begin_topology(
+            &cut,
+            &FleetTopologyIntentRequest {
+                identity: FleetRequestIdentity {
+                    id: [226; 16],
+                    operation: operation.bytes(),
+                    principal: topology.principal.clone(),
+                    expected_revision: cut.revision(),
+                },
+                keep: keep.clone(),
+                policy: topology.policy.clone(),
+            },
+            std::slice::from_ref(&cluster.directory),
+            TIMEOUT,
+        )
+        .await?;
+    let mut cleanup = Vec::new();
+    for host in &cluster.hosts[1..] {
+        cleanup.push(
+            catalog
+                .start_member_cleanup_service(host.clone(), topology.movement.clone())
+                .await?,
+        );
+    }
+    let completed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let cut = catalog.read(TIMEOUT).await?;
+            let record = catalog.topology_operation(&cut, operation, TIMEOUT).await?;
+            ensure!(matches!(
+                record.phase,
+                FleetTopologyPhase::Running | FleetTopologyPhase::Complete
+            ));
+            if record.phase == FleetTopologyPhase::Complete {
+                return Ok::<_, anyhow::Error>(record);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let reclaimed: u64 = cleanup
+        .iter()
+        .map(|worker| worker.status().reclaimed_members)
+        .sum();
+    for worker in cleanup {
+        worker.shutdown().await;
+    }
+    let completed = completed.with_context(|| {
+        format!(
+            "four-node placement did not settle after {reclaimed} remote reclaims; worker={:?}",
+            RaftCellsOperator::new(origin).automatic_topology_status()
+        )
+    })??;
+    ensure!(completed.keep == keep && completed.admitted_movements == 2 && reclaimed > 0);
+    let mut copies = [0; 4];
+    for history in histories {
+        let cut = catalog.read(TIMEOUT).await?;
+        let birth = catalog
+            .history(&cut, history, TIMEOUT)
+            .await?
+            .initial_placement()?;
+        let mut proof = None;
+        for host in &cluster.hosts[..4] {
+            if let Ok(group) = RaftCellsOperator::new(host).group(*history) {
+                if let Ok(current) = group.quorum_membership(TIMEOUT).await {
+                    proof = Some(current);
+                    break;
+                }
+            }
+        }
+        let proof = proof.context("no fresh four-node quorum proof")?;
+        let config = proof.configuration();
+        ensure!(
+            config.voters.len() == 3
+                && config.voters_outgoing.is_empty()
+                && config.learners.is_empty()
+                && config.learners_next.is_empty()
+        );
+        for id in &config.voters {
+            let member = MemberId::new(*id)?;
+            let node = match proof.membership().joined(member)? {
+                Some((joined, _)) => joined.node,
+                None => {
+                    birth
+                        .voters
+                        .iter()
+                        .find(|v| v.member == member)
+                        .context("birth voter")?
+                        .node
+                }
+            };
+            copies[keep
+                .binary_search(&node)
+                .ok()
+                .context("excluded node is a voter")?] += 1;
+        }
+    }
+    copies.sort_unstable();
+    ensure!(copies == [1, 1, 2, 2]);
+    for (cell, options, original) in writes {
+        let handle = origin.cell(cell)?;
+        let replay = handle
+            .command(
+                &handle.contract("Add")?,
+                1i64.to_be_bytes().to_vec(),
+                options,
+            )
+            .await?;
+        ensure!(
+            replay.id == original.id
+                && replay.result == original.result
+                && replay.durability == original.durability
+                && replay.version.covers(&original.version) == Ok(true)
+        );
+        let query = handle
+            .query(
+                ProposalId::new([228; 16])?,
+                &handle.contract("Get")?,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::Linearizable,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(query.result == original.result);
+    }
     Ok(())
 }
 

@@ -101,13 +101,14 @@ impl Api {
             view.groups() as usize == m.layout.groups.len(),
             "selected initial population differs"
         );
-        for group in &m.layout.groups {
-            let birth = m
+        for (ordinal, group) in m.layout.groups.iter().enumerate() {
+            let cell = m.layout.history(m.layout.cells_in_group(ordinal)?[0])?;
+            let route = m
                 .domain
-                .run(m.directory.materialize_selected_history(group.history))
+                .run(m.directory.lookup(&view, &cell.cell))
                 .await??;
             ensure!(
-                birth.route().range == group.range,
+                route.history == group.history && route.range == group.range,
                 "selected range differs from layout"
             );
         }

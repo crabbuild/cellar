@@ -47,6 +47,7 @@ class BoundedStorageTests(unittest.TestCase):
                 storage = object.__new__(Storage)
                 storage.host_backing = backing
                 storage.backing_disk = root / 'vm'
+                storage.node_backing_disk = None
                 storage.prefix = 'cellar-fleet-' + '1' * 24
                 storage.root, storage.save = root, save_new
                 storage.total = 19 * 1024 ** 3
@@ -107,6 +108,66 @@ class BoundedStorageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_policy(changed)
 
+    def test_vm_root_backing_verifies_two_guest_devices_before_creating_owner(self):
+        for distinct in (True, False):
+            with self.subTest(distinct=distinct):
+                storage = object.__new__(Storage)
+                storage.directory = '/docker/backing'
+                storage.node_backing_disk = Path('/host/root-disk')
+                storage.prefix = 'cellar-fleet-' + '1' * 24
+                storage.total = validate_storage(policy())
+                storage.store_bytes = policy()['storage']['object_store_bytes']
+
+                def guest(*args):
+                    if args[1] == 'findmnt':
+                        if args[3] == storage.directory and distinct:
+                            return '/dev/vdb1[/docker] ext4'
+                        return '/dev/vda1 ext4'
+                    if args[1] == 'df':
+                        return 'Avail\n' + str(storage.total * 2)
+                    return ''
+
+                storage.guest = Mock(side_effect=guest)
+                if distinct:
+                    audit = storage.prepare_vm_root()
+                    self.assertEqual(audit['node_backing_device'], '/dev/vda1')
+                    self.assertEqual(audit['store_backing_device'], '/dev/vdb1')
+                    storage.guest.assert_called_with('sudo', 'mkdir', '-m', '0700', storage.node_directory)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'separate from RustFS'):
+                        storage.prepare_vm_root()
+                    self.assertFalse(any(call.args[1:4] == ('mkdir', '-m', '0700')
+                                         for call in storage.guest.call_args_list))
+
+    def test_split_backing_keeps_store_on_its_original_disk(self):
+        with tempfile.TemporaryDirectory() as folder:
+            storage = object.__new__(Storage)
+            storage.root, storage.save = Path(folder), save_new
+            storage.directory, storage.node_directory = '/store', '/root-disk'
+            storage.prefix = 'cellar-fleet-' + '1' * 24
+            storage.volumes = {}
+            storage.guest = Mock(side_effect=OSError('stop before any disk allocation'))
+            for name, directory in (('node1-raft', '/root-disk'), ('store', '/store')):
+                with self.assertRaises(OSError):
+                    storage.create(name, 64 * MIB)
+                self.assertIn(f'of={directory}/{name}.img', storage.guest.call_args.args)
+
+    def test_vm_root_mode_refuses_disk_images_on_same_host_filesystem(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            lima = home / '.colima/_lima'
+            data = lima / '_disks/colima-cellar-raft-perf/datadisk'
+            root = lima / 'colima-cellar-raft-perf/disk'
+            for disk in (data, root):
+                disk.parent.mkdir(parents=True)
+                disk.touch()
+            docker = Mock()
+            with patch('raft_fleet_storage.Path.home', return_value=home):
+                with self.assertRaisesRegex(ValueError, 'different host filesystems'):
+                    Storage(docker, save_new, home, 'cellar-fleet-' + '1' * 24,
+                            'io.cellar.fleet.lab=' + '1' * 24, 'image', policy(), data, nodes_on_vm_root=True)
+            docker.assert_not_called()
+
     def test_only_exact_loop_backing_can_be_formatted(self):
         row = {'loopdevices': [{'name': '/dev/loop10', 'back-file': '/owned/node1.img'}]}
         loop_binding(row, '/dev/loop10', '/owned/node1.img')
@@ -116,36 +177,51 @@ class BoundedStorageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loop_binding(row, device, backing)
 
+    def test_sixth_node_uses_only_its_owned_fields(self):
+        storage = object.__new__(Storage)
+        storage.policy = {**policy(), 'nodes': 6}
+        storage.create = Mock(side_effect=lambda name, size: name)
+        storage.volumes = {f'node6-{role}': {'available_bytes': 1024 * MIB}
+                           for role in ('metadata', 'raft', 'images', 'replay')}
+        mounts = storage.node_mounts(6)
+        self.assertEqual([call.args[0] for call in storage.create.call_args_list],
+                         ['node6-metadata', 'node6-raft', 'node6-images', 'node6-replay'])
+        self.assertEqual(mounts[:2], ['-v', 'node6-metadata:/data'])
+        with self.assertRaisesRegex(ValueError, 'outside the storage policy'):
+            storage.node_mounts(7)
+
     def test_lost_format_reply_never_reformats_on_retry(self):
         with tempfile.TemporaryDirectory() as folder:
             storage = object.__new__(Storage)
             storage.root = Path(folder)
             storage.save = save_new
             storage.directory = '/owned'
+            storage.node_directory = None
             storage.prefix = 'cellar-fleet-' + '1' * 24
             storage.volumes = {}
             storage.check_host_space = Mock()
             calls = []
 
-            def guest(*args):
-                calls.append(args)
+            def guest(*args, timeout=300):
+                calls.append((args, timeout))
                 if 'mkfs.ext4' in args:
                     raise TimeoutError('unknown format outcome')
                 if '--find' in args:
                     return '/dev/loop10'
                 if '--json' in args:
                     return json.dumps({'loopdevices': [{'name': '/dev/loop10',
-                                                       'back-file': '/owned/store.img'}]})
+                                                       'back-file': '/owned/node6-images.img'}]})
                 return ''
 
             storage.guest = guest
             with self.assertRaises(TimeoutError):
-                storage.create('store', 64 * MIB)
+                storage.create('node6-images', 4608 * MIB)
             before = list(calls)
             with self.assertRaises(FileExistsError):
-                storage.create('store', 64 * MIB)
+                storage.create('node6-images', 4608 * MIB)
             self.assertEqual(calls, before)
-            self.assertTrue((storage.root / 'storage-store-format-intent.json').exists())
+            self.assertEqual(calls[0][1], 1212)
+            self.assertTrue((storage.root / 'storage-node6-images-format-intent.json').exists())
 
     def test_guest_preserves_argument_boundaries_without_shell(self):
         with patch('raft_fleet_storage.subprocess.run', return_value=Mock(returncode=0, stdout='ok\n')) as run:

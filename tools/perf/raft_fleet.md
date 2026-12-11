@@ -2,16 +2,111 @@
 
 # Managed multi-Raft deployment harness
 
-`raft_fleet.py` provisions three to five fresh native containers and RustFS on
+`raft_fleet.py` provisions three to six fresh native containers and RustFS on
 the dedicated `colima-cellar-raft-perf` context. Each node has 1 CPU, 3 GiB memory,
 swap disabled and automatic restart disabled. All nodes report the **same physical
 host**, and the fleet explicitly uses node separation. This is a container
 failure lab, not independent-host availability qualification.
 
-The existing static `raft.py` and `raft_run.py` modes are unchanged. Setting
-`RAFT_FLEET_CONFIG=/config/fleet.json` selects managed enrollment in the same
-binary. Managed startup refuses retained volumes; intact return must follow the
-separate maintenance protocol. Do not restart a single-use container.
+## Scale-out and scale-in
+
+With `nodes` set to `6`, provisioning stages an empty sixth node. `admit` and
+`seed` activate and distribute the initial groups over nodes 1 through 5. The
+sixth node retains its Registered boot until the scale-out command qualifies
+and activates it. The lab installs explicit read and write ingress permissions
+for its authenticated Active boots before seeding or moving replicas. The
+topology controller runs on node 1.
+
+In the six-node profile, each node runs guarded removed-member cleanup. Node 1
+collects its local replicas through the topology worker. The other nodes run
+their own cleanup workers. A completed move queues cleanup on its original
+source. The placement planner still charges the old binding until physical
+cleanup and its catalog receipt settle. This allows scale-in to use the fourth
+kept node as a recovery target again while preserving RF3.
+
+```sh
+python3 tools/perf/raft_fleet_operations.py admit --run /absolute/path/run
+python3 tools/perf/raft_fleet_operations.py seed --run /absolute/path/run
+python3 tools/perf/raft_fleet_operations.py scale-out --run /absolute/path/run \
+  --interrupt-controller
+python3 tools/perf/raft_fleet_operations.py scale-in --run /absolute/path/run \
+  --keep 1 2 3 4
+```
+
+Use `--interrupt-controller` for the restart qualification. This case requires
+an active operation with a committed movement permit at the interruption and
+resumes that same operation. The ordinary `scale-out` command leaves the worker
+running while it redistributes the groups. `scale-in` accepts four or five
+explicit keep nodes and requires node 1 to remain. Retry using the same command
+and options to reconcile the retained intent after an unknown reply.
+
+Completion requires the matching rooted placement receipt and three fresh RF3
+inventory windows. Each window checks that the live voter copies are balanced
+within the keep set and uses a foreground linearizable read to prove that each
+kept node serves a group on the observed Active boot. The runner retains the
+group memberships, boot identities and reads with the operation ID. If cleanup
+changes the catalog revision mid-observation, the runner discards that sample
+and starts a new three-window verification under the same operation. Departing
+processes and their storage remain available for the
+[guarded removal workflow](../../docs/design/multi-raft/fleet-operations/operator-workflows.md#evacuate-and-permanently-remove-a-node).
+
+### Measure the scale-out
+
+Provision a fresh six-node run with `--workload-profile /absolute/path/profile.json`
+to select the reference application and pin Quorum or S3 acknowledgements.
+Use the same population and group occupancy in the profile and fleet policy.
+Set the profile topology to six nodes, three voters and one physical failure
+domain for this lab.
+After `admit` and `seed`, invoke the measured driver in place of `scale-out`.
+
+```sh
+python3 tools/perf/raft_fleet_load.py --run /absolute/path/run \
+  --transition-seconds 600 --interrupt-controller --stage-metrics
+```
+
+The driver runs the open-loop workload before, during and after activation and
+movement. It retains each scheduled arrival and outcome, on-time reads and
+writes per second, scheduled-arrival p99 by operation, and the fraction of all
+offered requests that miss their deadline. Each steady p99 requires at least
+1,000 successful operations. The driver reconciles the reference history and
+compares each cell with all three of its current voters after the run. The
+load generator verifies the serving leader to resolve a route and reuses
+that hint for up to five seconds in the same ingress cohort. The serving node
+still authorizes each request. The generator checks successful replies against
+the frozen cell and group history. A refusal or transport failure evicts the
+hint for later requests. An ambiguous command stays quarantined with its
+original identity. Node six becomes a candidate during scale-out once it
+serves a group. Run Quorum and S3 in separate deployments.
+
+The operation ledger syncs up to 32 pending records together and starts
+immediately when idle. An invocation must be durable before dispatch, and a cell
+stays reserved until its completion is durable. The scheduled latency includes
+journal work and the route lookup. The ledger records lookup and request
+durations separately. The server caps a timed write at the supplied remaining
+budget without changing its command identity or replay deadline.
+
+`--stage-metrics` captures authenticated node snapshots immediately before and
+after each steady window, outside timed arrivals. The load report includes
+per-node histogram and counter deltas for SQL preparation, Raft persistence and
+settlement, archive coverage, and other native stages. The raw snapshots remain
+beside the report. A missing sample or changed process is recorded as a metrics
+error. These stage timings overlap and can include background work. Movement
+latency still comes from the workload ledger, including controller interruption.
+
+Add `--scale-in-keep 1 2 3 4` to keep the same history and scheduled workload
+through a subsequent six-to-four redistribution and verify all surviving copies.
+The output is one fixed-rate sample. Capacity qualification requires the
+independent-host, rate-sweep, repeat and fault gates in the
+[scale-out implementation plan](../../docs/design/multi-raft/fleet-operations/implementation-plan.md#first-deployed-milestone--automatic-five-to-six-scale-out).
+
+`raft.py` and `raft_run.py` use static placement. The reference runner verifies
+linearizable traffic against the assigned voters and addresses each voter
+explicitly in the final replica scan. At-least traffic retains its assigned
+follower check.
+
+Setting `RAFT_FLEET_CONFIG=/config/fleet.json` selects managed enrollment in the
+same binary. Managed startup refuses retained volumes; intact return must
+follow the separate maintenance protocol. Do not restart a single-use container.
 An empty filesystem mounted before startup is accepted; its existing directory
 does not select resume mode. The native log still rejects any retained contents.
 
@@ -81,6 +176,15 @@ before allocating, checks free space on that volume, and also preserves the VM
 metadata volume's 4-GiB reserve. It does not move or reformat existing VM data.
 This adds a host shared-filesystem layer to disk I/O; retain that topology with
 benchmark evidence and use the same backing mode for matched comparisons.
+
+`--nodes-on-vm-root` keeps RustFS on the data disk and places the six nodes'
+bounded ext4 volumes on the VM root disk. Use it on the dedicated lab VM when
+the two disk images reside on separate host filesystems. The runner checks
+distinct guest devices and free space on both host and guest filesystems, and
+records their identities. Provisioning still prewrites every volume, verifies
+its binding and UUID, and uses the same ext4 mount options. Size the VM root
+disk for all node volumes plus the free-space reserve. Docker build storage
+stays on the data disk.
 
 For a five-node, 15-cell counter qualification, a conservative starting policy
 uses 14 group slots, 4-MiB images, a 1-GiB node extent inventory and a 128-MiB

@@ -93,15 +93,25 @@ fn namespace() -> Result<NamespaceConfig> {
 #[tokio::test]
 async fn managed_bootstrap_reopens_exact_requests_without_activating_capacity() -> Result<()> {
     let bucket = bucket()?;
-    let first = Managed::open(bucket.clone(), config(), namespace()?, "Counter", true).await?;
+    let mut staged = config();
+    staged.nodes = 6;
+    ensure!(staged.initial_nodes() == 5);
+    let first = Managed::open(
+        bucket.clone(),
+        staged.clone(),
+        namespace()?,
+        "Counter",
+        true,
+    )
+    .await?;
     let journal = tempfile::tempdir()?;
     let before = first.bootstrap(journal.path()).await?;
-    ensure!(before["revision"] == 7);
+    ensure!(before["revision"] == 8 && before["nodes"] == 6);
     first.domain.shutdown().await;
-    let second = Managed::open(bucket, config(), namespace()?, "Counter", true).await?;
+    let second = Managed::open(bucket, staged, namespace()?, "Counter", true).await?;
     ensure!(second.bootstrap(journal.path()).await? == before);
     let cut = second.catalog.read(TIMEOUT).await?;
-    for index in 1..=5 {
+    for index in 1..=6 {
         let auth = second
             .catalog
             .authorize_host(&cut, NodeId::new([index; 16])?, TIMEOUT)

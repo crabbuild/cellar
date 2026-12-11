@@ -77,7 +77,7 @@ def loop_binding(value, device, backing):
 
 class Storage:
     def __init__(self, docker, save, root, prefix, label, image, policy, backing_disk,
-                 host_backing=None):
+                 host_backing=None, *, nodes_on_vm_root=False):
         self.docker, self.save, self.root = docker, save, root
         self.prefix, self.label, self.image, self.policy = prefix, label, image, policy
         require(re.fullmatch(r'cellar-fleet-[0-9a-f]{24}', prefix) is not None, 'invalid storage owner')
@@ -92,10 +92,25 @@ class Storage:
         self.host_backing = host_backing.resolve(strict=True) if host_backing else None
         require(self.host_backing is None or self.host_backing.is_dir(),
                 'host backing must be an existing shared directory')
-        self.check_host_space(self.total)
+        self.node_backing_disk = None
+        self.node_directory = None
+        self.store_bytes = policy['storage']['object_store_bytes']
+        if nodes_on_vm_root:
+            require(self.host_backing is None, 'VM-root node backing requires RustFS on the VM data disk')
+            root_disk = Path.home() / '.colima/_lima/colima-cellar-raft-perf/disk'
+            self.node_backing_disk = root_disk.resolve(strict=True)
+            require(self.node_backing_disk.is_file()
+                    and self.node_backing_disk.stat().st_dev != self.backing_disk.stat().st_dev,
+                    'the VM root and data disks must live on different host filesystems')
+        self.check_initial_space()
         self.volumes = {}
 
-    def check_host_space(self, remaining=0):
+    def check_initial_space(self):
+        if self.node_backing_disk is not None:
+            return self.check_host_space(self.store_bytes, self.total - self.store_bytes)
+        return self.check_host_space(self.total)
+
+    def check_host_space(self, remaining=0, node_remaining=0):
         fs = os.statvfs(self.host_backing or self.backing_disk)
         available = fs.f_bavail * fs.f_frsize
         require(available >= remaining + HOST_RESERVE, 'insufficient physical VM backing space')
@@ -103,13 +118,17 @@ class Storage:
         vm = os.statvfs(self.backing_disk)
         require(vm.f_bavail * vm.f_frsize >= HOST_RESERVE,
                 'insufficient VM metadata backing reserve')
+        if self.node_backing_disk is not None:
+            node = os.statvfs(self.node_backing_disk)
+            require(node.f_bavail * node.f_frsize >= node_remaining + HOST_RESERVE,
+                    'insufficient physical VM root backing space')
         return available
 
-    def guest(self, *args):
+    def guest(self, *args, timeout=300):
         # Colima preserves argument boundaries. Do not add another shell layer.
         result = subprocess.run(['colima', 'ssh', '--profile', 'cellar-raft-perf', '--',
                                  *[str(arg) for arg in args]],
-                                capture_output=True, text=True, timeout=300)
+                                capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0 and self is not None:
             self.save(self.root / f'storage-failure-{time.time_ns()}.json', {
                 'exit': result.returncode, 'stderr': result.stderr[:65536]})
@@ -145,27 +164,53 @@ class Storage:
                     and volume['Driver'] == 'local' and not volume.get('Options'),
                     'unexpected backing volume identity')
             self.directory = str(expected)
-        self.save(self.root / 'storage-intent.json', {
+        intent = {
             'engine': engine['ID'], 'backing_disk': str(self.backing_disk),
             'host_backing': str(self.host_backing) if self.host_backing else None,
             'backing_directory': self.directory, 'planned_bytes': self.total,
-            'host_available_before': self.check_host_space(self.total),
+            'host_available_before': self.check_initial_space(),
             'host_reserve_bytes': HOST_RESERVE,
-        })
+        }
+        if self.node_backing_disk is not None:
+            intent.update(self.prepare_vm_root())
+        self.save(self.root / 'storage-intent.json', intent)
+
+    def prepare_vm_root(self):
+        parent = '/var/lib/cellar-fleet-node-disks'
+        self.guest('sudo', 'mkdir', '-p', parent)
+
+        def device(path):
+            source, fs_type = self.guest('sudo', 'findmnt', '-T', path, '-n', '-o', 'SOURCE,FSTYPE').split()
+            name = source.partition('[')[0]
+            require(name.startswith('/dev/') and fs_type == 'ext4', 'expected a local ext4 backing disk')
+            return name
+
+        node_device, store_device = device(parent), device(self.directory)
+        require(node_device == device('/') and node_device != store_device,
+                'node backing must be on the VM root device, separate from RustFS')
+        for directory, size in ((parent, self.total - self.store_bytes), (self.directory, self.store_bytes)):
+            available = int(self.guest('sudo', 'df', '-B1', '--output=avail', directory).splitlines()[-1])
+            require(available >= size + HOST_RESERVE, 'insufficient free space on a guest backing filesystem')
+        self.node_directory = f'{parent}/{self.prefix}'
+        self.guest('sudo', 'mkdir', '-m', '0700', self.node_directory)
+        return {'node_backing_disk': str(self.node_backing_disk), 'node_backing_directory': self.node_directory,
+                'node_backing_device': node_device, 'store_backing_device': store_device}
 
     def create(self, name, size):
-        require(re.fullmatch(r'(node[1-5]-(metadata|raft|images|replay)|store)', name) is not None,
+        require(re.fullmatch(r'(node[1-6]-(metadata|raft|images|replay)|store)', name) is not None,
                 'invalid owned disk name')
         require(name not in self.volumes and 64 * MIB <= size <= 64 * GIB and size % MIB == 0,
                 'invalid or repeated disk allocation')
-        backing = f'{self.directory}/{name}.img'
+        directory = self.node_directory if self.node_directory is not None and name != 'store' else self.directory
+        backing = f'{directory}/{name}.img'
         volume = f'{self.prefix}-{name}'
         self.save(self.root / f'storage-{name}-intent.json', {
             'volume': volume, 'backing': backing, 'bytes': size})
         # Random bytes materialize thin backing; fallocate or a sparse truncate
         # would reserve guest addresses without reserving host disk blocks.
         self.guest('sudo', 'dd', 'if=/dev/urandom', 'of=' + backing, 'bs=1048576',
-                   'count=' + str(size // MIB), 'oflag=direct', 'conv=excl,fsync', 'status=none')
+                   'count=' + str(size // MIB), 'oflag=direct', 'conv=excl,fsync', 'status=none',
+                   timeout=max(300, 60 + size // (4 * MIB)))
         self.check_host_space()
         device = self.guest('sudo', 'losetup', '--find', '--show', '--nooverlap', backing)
         binding = json.loads(self.guest('sudo', 'losetup', '--list', '--json',
@@ -203,6 +248,7 @@ class Storage:
         return volume
 
     def node_mounts(self, node):
+        require(type(node) is int and 1 <= node <= self.policy['nodes'], 'node is outside the storage policy')
         args = []
         for role, destination in MOUNTS.items():
             name = f'node{node}-{role}'
