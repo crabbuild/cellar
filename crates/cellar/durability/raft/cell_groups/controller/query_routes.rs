@@ -241,15 +241,25 @@ impl Destination<'_> {
             .ok_or(Error::Invalid("missing route"))?;
         let route = attempt.route().clone();
         let ordinal = usize::from(attempt.ordinal());
-        let members = self
+        let members = match self
             .members(
                 invocation,
                 &route,
                 invocation.maximum_attempts(),
                 invocation.deadline_ms(),
             )
-            .await?
-            .unwrap_or_default();
+            .await
+        {
+            Ok(members) => members.unwrap_or_default(),
+            // A woken group can still be electing, so router discovery finds no
+            // ready target yet. The serial lane retries selection within the
+            // original deadline, as the park fence requires of a read.
+            Err(error) if retryable(&error) => {
+                trace_failed_attempt("primary", None, ordinal, &error);
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
         if members.len() < 2 || ordinal >= invocation.maximum_attempts() {
             return self
                 .automatic_from(invocation, options, permit, None, 0, None)
@@ -564,6 +574,19 @@ impl Destination<'_> {
                             Err(error) => return Err(Error::runtime(error)),
                         }
                     } else {
+                        // Selection that found no destination would fail the same
+                        // way at once, as while a woken group elects. Wait for a
+                        // share of the remaining deadline instead of spending
+                        // every ticket inside the election.
+                        if tried.is_none() {
+                            crate::raft::cell_groups::dispatch::mutation_route::backoff(
+                                &self.shared.domain,
+                                invocation.deadline_ms(),
+                                self.shared.limits.retry_interval_ms,
+                                invocation.maximum_attempts() - ordinal,
+                            )
+                            .await?;
+                        }
                         // A slow replica supplies no relocation evidence. Try
                         // the remaining trusted peers before requiring rooted
                         // discovery, including while the archive is unavailable.
