@@ -168,7 +168,7 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
           tag="v$version"
-          notes="docs/releases/$tag.md"
+          notes=".github/releases/$tag.md"
           test -s "$notes"
           existing=$(gh release view "$tag" --json isDraft \
             --jq .isDraft 2>/dev/null || echo "absent")

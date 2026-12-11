@@ -97,7 +97,7 @@ compiled executable into a compatible runtime and use it as their entrypoint.
 
 Dispatch [Release](../.github/workflows/release.yml) on the reviewed candidate
 ref, or push that commit to `candidate`. Store the release notes in
-`docs/releases/v<version>.md`. The workflow verifies the CLI version on each
+`.github/releases/v<version>.md`. The workflow verifies the CLI version on each
 release target and runs the Linux AMD64 image before creating a GitHub draft.
 The default Docker target builds the runtime image. Use `docker build --target
 test .` to run the containerized tests and Clippy explicitly.
@@ -110,7 +110,7 @@ Publish Rust crates in dependency order. For 0.2.0, the first group is
 `cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
 and `cellar-raft-engine`. Then publish `cellar-main`, followed by `cellar-axum`,
 `cellar-admin`, and `cellar-container`. Publish `cellar-guest` before
-`cellar-javascript`, and publish `cellar-python` after its host dependencies.
+`cellar-javascript` and `cellar-python`.
 Run `cargo publish --dry-run --locked` for each crate after its dependencies
 are visible in the registry. The Raft forks use their own manifests under
 `vendor/`. `cellar-raft-proto` stays at its existing `0.1.1` release.
