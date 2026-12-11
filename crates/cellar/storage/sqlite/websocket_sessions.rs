@@ -209,6 +209,65 @@ pub(super) fn load_in(db: &Connection, id: u64) -> Result<Option<SessionRow>> {
         .transpose()
 }
 
+/// Sessions one operator page may list.
+pub(crate) const MAX_OPERATOR_PAGE: usize = 100;
+
+/// One operator page of live and lost rows in stored id order, after the
+/// stored id `after`. Token digests and attachment bytes stay in the image.
+pub(crate) fn operator_page(
+    db: &Connection,
+    after: Option<i64>,
+    limit: usize,
+) -> Result<serde_json::Value> {
+    ensure!(
+        (1..=MAX_OPERATOR_PAGE).contains(&limit),
+        "WebSocket session page limit must be 1 to {MAX_OPERATOR_PAGE}"
+    );
+    as_framework_sql(|| {
+        if !SCHEMA.check(db)? {
+            return Ok(serde_json::json!({
+                "sessions": [], "live": 0, "lost": 0, "auto_response": null, "next": null,
+            }));
+        }
+        let (live, lost): (u64, u64) = db.query_row(
+            "SELECT count(*) FILTER (WHERE lost=0),count(*) FILTER (WHERE lost=1) FROM __sys_raft_ws_sessions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut statement = db.prepare(&format!("{SELECT} WHERE id>?1 ORDER BY id LIMIT ?2"))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![after.unwrap_or(i64::MIN), i64::try_from(limit + 1)?],
+                raw,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.to_string());
+        let sessions = rows
+            .into_iter()
+            .take(limit)
+            .map(|raw| {
+                let row = decode(raw)?;
+                Ok(serde_json::json!({
+                    "id": row.id.to_string(),
+                    "owner_node": hex::encode(&row.owner[..16]),
+                    "protocol": row.protocol,
+                    "tags": row.tags,
+                    "opened_ms": row.opened_ms,
+                    "attachment_bytes": row.attachment.as_ref().map_or(0, Vec::len),
+                    "lost": row.lost,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let auto_response = auto_response_in(db)?.map(
+            |(request, response)| serde_json::json!({"request": request, "response": response}),
+        );
+        Ok(serde_json::json!({
+            "sessions": sessions, "live": live, "lost": lost,
+            "auto_response": auto_response, "next": next,
+        }))
+    })
+}
+
 /// Live rows of every owner in id order, optionally with one tag.
 pub(super) fn list_in(db: &Connection, tag: Option<&str>) -> Result<Vec<SessionRow>> {
     if !SCHEMA.check(db)? {

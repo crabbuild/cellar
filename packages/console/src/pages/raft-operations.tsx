@@ -1,0 +1,508 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+import { useState } from "react"
+import { useParams } from "react-router-dom"
+import { Ban, Moon, Play, Search, Sprout, Sun, Workflow } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import {
+  Feedback,
+  JsonView,
+  Nothing,
+  PageHeading,
+  Refresh,
+  Status,
+} from "@/components/console-ui"
+import { RaftAction } from "@/components/raft-action"
+import {
+  newId,
+  short,
+  useRaft,
+  type RaftInventory,
+  type RaftOperation,
+  type RaftStatus,
+} from "@/lib/raft"
+import { range } from "@/pages/raft-topology"
+
+const lookups = {
+  operation: ["Topology operation", (id: string) => `/operations/${id}`],
+  movements: [
+    "Operation movements",
+    (id: string) => `/operations/${id}/movements`,
+  ],
+  evacuation: ["Evacuation", (id: string) => `/evacuations/${id}`],
+  maintenance: ["Maintenance", (id: string) => `/maintenance/${id}`],
+} as const
+type Lookup = keyof typeof lookups
+
+const transitionSteps = [
+  "admit",
+  "prepare",
+  "authorize-seal",
+  "seal-source",
+  "retire-source",
+  "capture-source",
+  "setup-child",
+  "verify-archive",
+  "verify-child-archives",
+  "publish",
+  "activate",
+  "resume",
+] as const
+
+export default function RaftOperations() {
+  const { fleet = "" } = useParams()
+  const status = useRaft<RaftStatus>(fleet, "/status")
+  const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
+  const data = inventory.data
+  return (
+    <div className="page-stack">
+      <PageHeading
+        title="Raft operations"
+        description="Rooted topology operations, node lifecycle progress and namespace group workflows. Every mutation is audited and names its expected catalog revision."
+      >
+        <Refresh
+          onClick={() => {
+            void status.refetch()
+            void inventory.refetch()
+          }}
+          busy={status.isFetching || inventory.isFetching}
+        />
+      </PageHeading>
+      <Feedback loading={status.isPending} error={status.error}>
+        {status.data ? (
+          <TopologyStatus fleet={fleet} status={status.data} inventory={data} />
+        ) : null}
+      </Feedback>
+      <LookupCard fleet={fleet} />
+      {data ? <NamespaceWork fleet={fleet} inventory={data} /> : null}
+    </div>
+  )
+}
+
+function OperationSummary({ value }: { value: RaftOperation }) {
+  return (
+    <dl className="detail-grid">
+      <dt>Operation</dt>
+      <dd className="font-mono text-xs">{value.operation_id}</dd>
+      <dt>Phase</dt>
+      <dd>
+        <Status
+          label={value.phase}
+          tone={
+            value.converged ? "good" : value.terminal ? "neutral" : "warning"
+          }
+        />
+      </dd>
+      <dt>Principal</dt>
+      <dd>{value.principal}</dd>
+      <dt>Keep set</dt>
+      <dd>{value.keep.map(short).join(", ")}</dd>
+      <dt>Admitted movements</dt>
+      <dd>{value.admitted_movements}</dd>
+      <dt>Applied / observed revision</dt>
+      <dd>
+        {value.applied_revision} / {value.observed_revision}
+      </dd>
+    </dl>
+  )
+}
+
+function TopologyStatus({
+  fleet,
+  status,
+  inventory,
+}: {
+  fleet: string
+  status: RaftStatus
+  inventory?: RaftInventory
+}) {
+  const active = inventory?.nodes.filter((n) => n.state === "Active") ?? []
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Fleet topology</CardTitle>
+        <CardDescription>
+          Catalog {short(status.catalog_id)} at revision{" "}
+          {status.observed_revision}. A topology operation keeps the named nodes
+          and moves replicas until placement converges.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {status.active ? (
+          <section className="space-y-2">
+            <h3 className="text-sm font-medium">Active operation</h3>
+            <OperationSummary value={status.active} />
+            <RaftAction
+              fleet={fleet}
+              label="Cancel operation"
+              icon={<Ban data-icon="inline-start" />}
+              title="Cancel topology operation"
+              description="Stop admitting new movements. Movements already admitted settle before the operation reports cancelled."
+              permission="fleet_cancel"
+              path={`/operations/${status.active.operation_id}/cancel`}
+              destructive
+              template={() => ({
+                catalog_id: status.catalog_id,
+                request_id: newId(),
+                expected_revision: status.observed_revision,
+              })}
+            />
+          </section>
+        ) : (
+          <Nothing
+            title="No active topology operation"
+            description="Placement is idle. Begin an operation to rebalance across a keep set of at least four active nodes."
+          />
+        )}
+        {status.placement && !status.active ? (
+          <section className="space-y-2">
+            <h3 className="text-sm font-medium">Retained placement policy</h3>
+            <OperationSummary value={status.placement} />
+          </section>
+        ) : null}
+        <RaftAction
+          fleet={fleet}
+          label="Begin topology operation"
+          icon={<Play data-icon="inline-start" />}
+          variant="default"
+          title="Begin topology operation"
+          description="Rebalance replicas onto the keep set. The keep set needs 4–64 distinct active nodes; policy revision must increase."
+          permission="fleet_topology"
+          path="/operations"
+          disabled={Boolean(status.active)}
+          template={() => ({
+            catalog_id: status.catalog_id,
+            operation_id: newId(),
+            expected_revision: status.observed_revision,
+            keep: active.map((n) => n.node).sort(),
+            policy: {
+              revision: (status.placement?.policy.revision ?? 0) + 1,
+              distinct_zones: false,
+              distinct_regions: false,
+              max_work: 1000,
+            },
+          })}
+        />
+      </CardContent>
+    </Card>
+  )
+}
+
+function LookupCard({ fleet }: { fleet: string }) {
+  const [kind, setKind] = useState<Lookup>("operation")
+  const [id, setId] = useState("")
+  const [path, setPath] = useState<string | null>(null)
+  const result = useRaft<unknown>(fleet, path ?? "", Boolean(path))
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Operation status</CardTitle>
+        <CardDescription>
+          Look up any topology, evacuation or maintenance operation by its ID.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            setPath(lookups[kind][1](id.trim()))
+          }}
+        >
+          <FieldGroup className="flex-row flex-wrap items-end">
+            <Field className="w-56">
+              <FieldLabel htmlFor="lookup-kind">Kind</FieldLabel>
+              <Select value={kind} onValueChange={(v) => setKind(v as Lookup)}>
+                <SelectTrigger id="lookup-kind">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {(Object.keys(lookups) as Lookup[]).map((k) => (
+                      <SelectItem key={k} value={k}>
+                        {lookups[k][0]}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field className="min-w-72 flex-1">
+              <FieldLabel htmlFor="lookup-id">Operation ID</FieldLabel>
+              <Input
+                id="lookup-id"
+                className="font-mono"
+                placeholder="32 lowercase hexadecimal digits"
+                value={id}
+                onChange={(e) => setId(e.target.value)}
+              />
+            </Field>
+            <Button type="submit" variant="outline" disabled={!id.trim()}>
+              <Search data-icon="inline-start" />
+              Look up
+            </Button>
+          </FieldGroup>
+        </form>
+        {path ? (
+          <Feedback loading={result.isPending} error={result.error}>
+            {result.data !== undefined ? (
+              <JsonView value={result.data} />
+            ) : null}
+          </Feedback>
+        ) : null}
+      </CardContent>
+    </Card>
+  )
+}
+
+function NamespaceWork({
+  fleet,
+  inventory,
+}: {
+  fleet: string
+  inventory: RaftInventory
+}) {
+  const [namespace, setNamespace] = useState(
+    inventory.namespaces[0]?.namespace_id ?? ""
+  )
+  const [group, setGroup] = useState("")
+  const [operation, setOperation] = useState("")
+  const groups = inventory.groups.filter(
+    (g) => g.namespace_id === namespace && g.state === "live"
+  )
+  const target = groups.find((g) => g.group === group)
+  const active = inventory.nodes.filter((n) => n.state === "Active")
+  const base = `/namespaces/${namespace}`
+  const identity = () => ({
+    catalog_id: inventory.catalog_id,
+    namespace_id: namespace,
+    operation_id: operation || newId(),
+    request_id: newId(),
+  })
+  if (!inventory.namespaces.length) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Namespace groups</CardTitle>
+        <CardDescription>
+          First-group placement, group hibernation and range transitions for one
+          namespace.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-6">
+        <FieldGroup className="flex-row flex-wrap items-end">
+          <Field className="w-56">
+            <FieldLabel htmlFor="ns-select">Namespace</FieldLabel>
+            <Select
+              value={namespace}
+              onValueChange={(v) => {
+                setNamespace(v)
+                setGroup("")
+              }}
+            >
+              <SelectTrigger id="ns-select">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {inventory.namespaces.map((n) => (
+                    <SelectItem key={n.namespace_id} value={n.namespace_id}>
+                      {n.class}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field className="w-72">
+            <FieldLabel htmlFor="group-select">Live group</FieldLabel>
+            <Select value={group} onValueChange={setGroup}>
+              <SelectTrigger id="group-select">
+                <SelectValue placeholder="Choose a group" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {groups.map((g) => (
+                    <SelectItem key={g.group} value={g.group}>
+                      {short(g.group)} {range(g)}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field className="min-w-72 flex-1">
+            <FieldLabel htmlFor="ns-operation">
+              Operation ID (blank for a new one)
+            </FieldLabel>
+            <Input
+              id="ns-operation"
+              className="font-mono"
+              value={operation}
+              onChange={(e) => setOperation(e.target.value.trim())}
+            />
+          </Field>
+        </FieldGroup>
+        <section className="space-y-2">
+          <h3 className="text-sm font-medium">First group</h3>
+          <div className="flex flex-wrap gap-2">
+            <RaftAction
+              fleet={fleet}
+              label="Standby"
+              icon={<Search data-icon="inline-start" />}
+              title="First-group standby"
+              description="The standby digest a first-group plan must name."
+              permission="metadata_read"
+              method="GET"
+              path={`${base}/first-group/standby`}
+            />
+            {(["reserve", "publish", "archive"] as const).map((step) => (
+              <RaftAction
+                key={step}
+                fleet={fleet}
+                label={step[0].toUpperCase() + step.slice(1)}
+                icon={<Sprout data-icon="inline-start" />}
+                title={`First group: ${step}`}
+                description={
+                  step === "reserve"
+                    ? "Reserve the namespace's first group on three active voters. Keep the complete plan: publish and archive repeat it."
+                    : "Repeat the reserved plan with a new request ID and the current revision."
+                }
+                permission="fleet_topology"
+                path={`${base}/first-group/${step}`}
+                template={() => {
+                  const plan = {
+                    catalog_id: inventory.catalog_id,
+                    namespace_id: namespace,
+                    standby: "",
+                    request_id: newId(),
+                    operation_id: operation || newId(),
+                    expected_revision: inventory.observed_revision,
+                    publication_id: newId(),
+                    group_id: newId(),
+                    incarnation_id: newId(),
+                    creation_id: newId(),
+                    voters: active.slice(0, 3).map((n, i) => ({
+                      node_id: n.node,
+                      member_id: i + 1,
+                    })),
+                  }
+                  return step === "reserve"
+                    ? plan
+                    : {
+                        plan,
+                        request_id: newId(),
+                        expected_revision: inventory.observed_revision,
+                      }
+                }}
+              />
+            ))}
+          </div>
+        </section>
+        <section className="space-y-2">
+          <h3 className="text-sm font-medium">Hibernation</h3>
+          {target ? (
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ["status", Search, "metadata_read"],
+                  ["park", Moon, "fleet_topology"],
+                  ["wake", Sun, "fleet_topology"],
+                ] as const
+              ).map(([action, Icon, permission]) => (
+                <RaftAction
+                  key={action}
+                  fleet={fleet}
+                  label={action[0].toUpperCase() + action.slice(1)}
+                  icon={<Icon data-icon="inline-start" />}
+                  title={`Group ${short(target.group)}: ${action}`}
+                  description="Parking archives an idle group and releases its replicas; waking restores it from the archive."
+                  permission={permission}
+                  path={`${base}/parks/${operation}/${action}`}
+                  disabled={!operation}
+                  template={() => ({
+                    ...identity(),
+                    group: {
+                      group_id: target.group,
+                      incarnation_id: target.incarnation,
+                    },
+                    settlement_request_id: newId(),
+                    expected_revision: inventory.observed_revision,
+                  })}
+                />
+              ))}
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              Choose a live group and enter an operation ID to park or wake it.
+            </p>
+          )}
+        </section>
+        <section className="space-y-2">
+          <h3 className="text-sm font-medium">Range transitions</h3>
+          <p className="text-sm text-muted-foreground">
+            Split or merge ranges step by step. Each step body carries
+            step-specific fields; start from the transition basis and the
+            transition status.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <RaftAction
+              fleet={fleet}
+              label="Transition basis"
+              icon={<Search data-icon="inline-start" />}
+              title="Transition basis"
+              description="The directory digest and groups a new transition must name."
+              permission="metadata_read"
+              method="GET"
+              path={`${base}/transition-basis`}
+            />
+            <RaftAction
+              fleet={fleet}
+              label="Transition status"
+              icon={<Search data-icon="inline-start" />}
+              title="Transition status"
+              description="Progress of the named transition."
+              permission="metadata_read"
+              method="GET"
+              path={`${base}/transitions/${operation}`}
+              disabled={!operation}
+            />
+            {transitionSteps.map((step) => (
+              <RaftAction
+                key={step}
+                fleet={fleet}
+                label={step}
+                icon={<Workflow data-icon="inline-start" />}
+                title={`Transition step: ${step}`}
+                description="Complete the step-specific fields before submitting."
+                permission="fleet_topology"
+                path={`${base}/transitions/${operation}/${step}`}
+                disabled={!operation}
+                template={() => ({
+                  ...identity(),
+                  expected_revision: inventory.observed_revision,
+                })}
+              />
+            ))}
+          </div>
+        </section>
+      </CardContent>
+    </Card>
+  )
+}

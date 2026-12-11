@@ -66,13 +66,17 @@ impl ManifestPins {
         self.0.as_ref().map_or(0, |page| page.largest_image)
     }
 
-    pub(super) fn key_at_rank(&self, mut rank: usize) -> Option<&CellKey> {
+    pub(super) fn key_at_rank(&self, rank: usize) -> Option<&CellKey> {
+        self.cell_at_rank(rank).map(|(key, _)| key)
+    }
+
+    pub(super) fn cell_at_rank(&self, mut rank: usize) -> Option<(&CellKey, &CellManifestLeaf)> {
         let mut tree = self;
         while let Some(page) = tree.0.as_deref() {
             let left = page.left.len();
             match rank.cmp(&left) {
                 Ordering::Less => tree = &page.left,
-                Ordering::Equal => return Some(&page.key),
+                Ordering::Equal => return Some((&page.key, &page.leaf)),
                 Ordering::Greater => {
                     rank -= left + 1;
                     tree = &page.right;

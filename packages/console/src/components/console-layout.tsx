@@ -17,8 +17,11 @@ import {
   CircleUserRound,
   Clock3,
   Database,
+  FolderTree,
+  HardDrive,
   Layers3,
   LayoutDashboard,
+  Network,
   LogOut,
   Monitor,
   Moon,
@@ -29,6 +32,7 @@ import {
   Radio,
   Send,
   Users,
+  Waypoints,
   type LucideIcon,
 } from "lucide-react"
 import {
@@ -62,11 +66,23 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useTheme } from "@/components/theme-provider"
 import { useSession } from "@/lib/session"
 import { CellarMark } from "@/components/cellar-mark"
+import { useRaftAvailable } from "@/lib/raft"
 
-const groups: {
+type NavigationGroup = {
   label: string
   links: { path: string; label: string; icon: LucideIcon }[]
-}[] = [
+}
+
+const raftGroup: NavigationGroup = {
+  label: "Cell groups",
+  links: [
+    { path: "raft/topology", label: "Groups & replicas", icon: Network },
+    { path: "raft/nodes", label: "Raft nodes", icon: Server },
+    { path: "raft/operations", label: "Raft operations", icon: Waypoints },
+  ],
+}
+
+const groups: NavigationGroup[] = [
   {
     label: "Fleet",
     links: [
@@ -81,6 +97,8 @@ const groups: {
     links: [
       { path: "sql", label: "SQL databases", icon: Database },
       { path: "kv", label: "KV", icon: Braces },
+      { path: "blobs", label: "Blob buckets", icon: HardDrive },
+      { path: "filesystem", label: "Filesystem", icon: FolderTree },
     ],
   },
   {
@@ -108,7 +126,13 @@ const groups: {
   },
 ]
 
-function FleetNavigation({ fleet }: { fleet: string }) {
+function FleetNavigation({
+  fleet,
+  groups,
+}: {
+  fleet: string
+  groups: NavigationGroup[]
+}) {
   const { pathname } = useLocation()
   const { setOpenMobile } = useSidebar()
   return (
@@ -190,9 +214,16 @@ export function ConsoleLayout() {
   const navigate = useNavigate()
   const { session, logout } = useSession()
   const { pathname } = useLocation()
-  const section = groups
+  const { available: raft } = useRaftAvailable(fleet)
+  const navigation = raft
+    ? [...groups.slice(0, 1), raftGroup, ...groups.slice(1)]
+    : groups
+  const section = navigation
     .flatMap((group) => group.links)
-    .find(({ path }) => pathname.split("/")[3] === path)
+    .find(({ path }) => {
+      const parts = pathname.split("/").slice(3)
+      return path === parts.slice(0, path.split("/").length).join("/")
+    })
   const selected = session.fleets.find((f) => f.id === fleet)
   return (
     <SidebarProvider>
@@ -226,7 +257,7 @@ export function ConsoleLayout() {
           </div>
         </SidebarHeader>
         <SidebarContent>
-          <FleetNavigation fleet={fleet} />
+          <FleetNavigation fleet={fleet} groups={navigation} />
         </SidebarContent>
         <SidebarFooter>
           <Separator />

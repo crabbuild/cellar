@@ -593,6 +593,16 @@ impl Worker {
             );
             return;
         }
+        if let Command::ListCells { start, limit } = request.command {
+            reply(
+                request,
+                group
+                    .owner
+                    .list_cells(start, limit)
+                    .map(|value| Response::CellPage(Box::new(value))),
+            );
+            return;
+        }
         if matches!(request.command, Command::ReplicationStatus) {
             reply(
                 request,

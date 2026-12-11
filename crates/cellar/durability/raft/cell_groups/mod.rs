@@ -119,8 +119,9 @@ mod owner;
 mod startup;
 pub use membership_observation::CellGroupQuorumMembership;
 pub use observation::{
-    CellGroupObservation, CellGroupPartitionCell, CellGroupPartitionContext,
-    CellGroupPartitionObservation, CellGroupPartitionWriter, CellGroupWorkload,
+    CellGroupCellEntry, CellGroupCellPage, CellGroupObservation, CellGroupPartitionCell,
+    CellGroupPartitionContext, CellGroupPartitionObservation, CellGroupPartitionWriter,
+    CellGroupWorkload,
 };
 mod park_certificate;
 pub(crate) use park_certificate::ParkCertificate;

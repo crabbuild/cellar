@@ -211,6 +211,7 @@ mod tests {
             QueryAdmission::Event(Durability::Quorum),
             QueryAdmission::QueueOperator(Durability::S3),
             QueryAdmission::QueueMetrics(Durability::Quorum),
+            QueryAdmission::Operator(Durability::Quorum),
         ] {
             for forwarded in [false, true] {
                 let caller = QueryLane::for_request(admission, forwarded, false);

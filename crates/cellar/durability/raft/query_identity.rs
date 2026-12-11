@@ -70,6 +70,7 @@ enum Purpose {
     EventQuery,
     QueueQuery,
     QueueMetricsQuery,
+    OperatorQuery,
     Enrollment,
     Receipt,
     Name,
@@ -249,6 +250,16 @@ impl QueryRoute {
         self.purpose == Purpose::QueueMetricsQuery
     }
 
+    pub fn for_operator_query(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::OperatorQuery;
+        Ok(self)
+    }
+
+    pub fn is_operator_query(&self) -> bool {
+        self.purpose == Purpose::OperatorQuery
+    }
+
     pub fn for_command_probe(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::CommandProbe;
@@ -349,6 +360,7 @@ impl QueryRoute {
             || self.is_event_query()
             || self.is_queue_query()
             || self.is_queue_metrics_query()
+            || self.is_operator_query()
             || self.is_command_probe()
             || self.is_binding_retirement()
             || self.is_binding_reservation()

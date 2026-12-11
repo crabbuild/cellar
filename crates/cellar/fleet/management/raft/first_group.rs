@@ -228,6 +228,17 @@ impl RaftFleetControl {
         namespace: &str,
         timeout: Duration,
     ) -> Result<RaftFleetFirstGroupStandby> {
+        self.observe(timeout, |timeout| {
+            self.first_group_standby_once(namespace, timeout)
+        })
+        .await
+    }
+
+    async fn first_group_standby_once(
+        &self,
+        namespace: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetFirstGroupStandby> {
         let directory = self.managed_namespace(namespace)?;
         let standby = self
             .catalog

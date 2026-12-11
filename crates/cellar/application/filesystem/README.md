@@ -206,6 +206,13 @@ Sampling never initializes the primitive or returns paths/content. It reports
 captured quotas, revision, retained allocation and live handle/pin counts,
 with fixed work budgets and explicit unavailable responses.
 
+Operators can also browse files read-only through
+`FleetClient::filesystem_browse(scope, request)` and the
+[console browsing endpoint](../../../cellar-admin/README.md#cell-filesystem-browsing):
+bounded directory pages, metadata and 64 KiB reads. Raft-hosted classes answer
+from a quorum-confirmed image without a command; browsing never opens handles
+or changes the filesystem.
+
 The [session agent example](../../../../examples/filesystem-agent/README.md)
 uses checked file tools and saved decisions. Mounting and command execution
 belong entirely to the separate [optional adapter design](../../../../docs/design/per-cell-filesystem-fuse-design.md).

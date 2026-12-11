@@ -74,6 +74,10 @@ pub struct CellView {
     pub epoch: Option<u64>,
     pub observed_at: u64,
     pub error: Option<String>,
+    /// The Raft group whose range covers a shared-group cell. It routes the
+    /// cell; it does not prove the cell was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,19 +112,47 @@ pub struct ApplicationView {
     pub crons: Vec<String>,
 }
 
+pub(super) fn valid_application_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+/// Declared applications have no deployment pointer or prefix to revise.
+pub(super) const DECLARED_REVISION: &str = "declared";
+
 impl FleetClient {
+    /// The declared manifest named `name` and whether it is the primary one.
+    /// `None` when this client observes published deployments instead.
+    pub(super) fn declared_application(
+        &self,
+        name: &str,
+    ) -> Option<Result<(&crate::protocol::Manifest, bool)>> {
+        let declared = self.declared.as_deref()?;
+        Some(
+            declared
+                .iter()
+                .position(|manifest| manifest.script_name == name)
+                .map(|index| (&declared[index], index == 0))
+                .context("application not found"),
+        )
+    }
+
     pub(super) async fn application_manifest(
         &self,
         name: &str,
     ) -> Result<(crate::protocol::Manifest, String, String)> {
-        ensure!(
-            !name.is_empty()
-                && name.len() <= 128
-                && name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
-            "invalid application name"
-        );
+        ensure!(valid_application_name(name), "invalid application name");
+        if let Some(declared) = self.declared_application(name) {
+            let (manifest, _) = declared?;
+            return Ok((
+                manifest.clone(),
+                DECLARED_REVISION.into(),
+                DECLARED_REVISION.into(),
+            ));
+        }
         let (bytes, revision) = self
             .bucket
             .get(&format!("deploy/{name}/current.json"))
@@ -141,6 +173,14 @@ impl FleetClient {
     }
 
     pub async fn application(&self, name: &str) -> Result<ApplicationView> {
+        if let Some(declared) = self.declared_application(name) {
+            let (manifest, primary) = declared?;
+            return Ok(application_view(
+                manifest,
+                DECLARED_REVISION.into(),
+                primary,
+            ));
+        }
         let (manifest, revision, prefix) = self.application_manifest(name).await?;
         let primary = self
             .bucket
@@ -263,7 +303,33 @@ impl FleetClient {
         Ok(Page::new(items, page.page_token, warnings))
     }
 
+    /// The cell's bucket ownership record or, for a shared-group cell, the
+    /// Raft group whose range covers it.
     pub async fn cell(&self, scope: &str) -> Result<CellView> {
+        let mut cell = self.bucket_cell(scope).await?;
+        if cell.epoch.is_some() {
+            return Ok(cell);
+        }
+        if let Some(raft) = &self.raft {
+            match raft
+                .cell_group(scope, std::time::Duration::from_secs(10))
+                .await
+            {
+                Ok(Some(group)) => {
+                    cell.group = Some(group);
+                    cell.error = None;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    cell.error = Some(format!("Shared-group placement unavailable: {error}"));
+                }
+            }
+        }
+        Ok(cell)
+    }
+
+    /// Only the bucket ownership record; routing needs no catalog turn.
+    pub(super) async fn bucket_cell(&self, scope: &str) -> Result<CellView> {
         ensure!(
             cellar_logic::cell::valid_cell_scope(scope),
             "invalid cell scope"
@@ -286,6 +352,28 @@ impl FleetClient {
 
     pub async fn applications(&self, request: PageRequest) -> Result<Page<ApplicationView>> {
         let limit = request.limit()?;
+        if let Some(declared) = &self.declared {
+            ensure!(
+                request.cursor.is_none(),
+                "declared applications fit one page"
+            );
+            let items = declared
+                .iter()
+                .enumerate()
+                .take(limit)
+                .map(|(index, manifest)| {
+                    application_view(manifest, DECLARED_REVISION.into(), index == 0)
+                })
+                .collect();
+            let mut warnings = Vec::new();
+            if declared.len() > limit {
+                warnings.push(format!(
+                    "{} declared applications exceed the page limit",
+                    declared.len()
+                ));
+            }
+            return Ok(Page::new(items, None, warnings));
+        }
         let page = self
             .bucket
             .common_prefixes_page("deploy/", None, request.cursor, limit)
@@ -349,6 +437,7 @@ fn cell_view(scope: &str) -> CellView {
         epoch: None,
         observed_at: crate::ownership_store::now_ms(),
         error: None,
+        group: None,
     }
 }
 

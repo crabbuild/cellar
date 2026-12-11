@@ -725,6 +725,17 @@ impl NativeCellFactory {
             }
             CellRpcMethod::Event => {
                 let request = super::native_event_rpc::decode(cell.cell.as_str(), input)?;
+                let reserved = crate::deploy::is_reserved_class(&self.class);
+                anyhow::ensure!(
+                    match &request.authority {
+                        super::native_event_rpc::Authority::Event(_)
+                        | super::native_event_rpc::Authority::Name(_)
+                        | super::native_event_rpc::Authority::Catalog(_) => reserved,
+                        super::native_event_rpc::Authority::Source(_) => !reserved,
+                        super::native_event_rpc::Authority::Sandbox(_) => true,
+                    },
+                    CommandFailure::UnsupportedCapability
+                );
                 (
                     request.method,
                     request.rpc.args,
@@ -1005,9 +1016,7 @@ impl NativeCellFactory {
             })));
         }
         let mut context = self.context(identity, authority)?;
-        if let Some(authority) = event_authority {
-            authority.install(&mut context);
-        }
+        let source = event_authority.and_then(|authority| authority.install(&mut context));
         let fetch_limit = fetch.as_ref().map(|(_, _, limit)| *limit);
         let event = websocket_event.as_ref().map(|request| {
             (
@@ -1304,7 +1313,12 @@ impl NativeCellFactory {
                 })?;
                 return Ok(vec![1]);
             }
-            let future = instance.invoke(context, invocation)?;
+            let future: HandlerFuture<Output> = match source {
+                Some(authority) => Box::pin(crate::runtime::source_control::invoke(
+                    context, invocation, authority,
+                )),
+                None => instance.invoke(context, invocation)?,
+            };
             let output = if workflow {
                 crate::application::workflow::join_turn(future, state, storage.clone()).await?
             } else {

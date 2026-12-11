@@ -66,12 +66,14 @@ mod event_metrics;
 mod event_reply;
 mod event_resources;
 mod event_wait;
+mod filesystem_operator;
 mod ingress;
 mod kv_operator;
 mod maintenance;
 pub(crate) mod operations;
 mod queue_operator;
 mod raft_metrics;
+mod raft_route;
 mod raft_startup;
 mod rpc_deadline;
 #[cfg(test)]
@@ -82,6 +84,7 @@ mod sql_operator;
 mod state_sampling;
 mod stream_operator;
 mod wake_discovery;
+mod websocket_operator;
 mod workflow_operator;
 #[cfg(not(cellar_internal_tests))]
 pub use embedded::*;
@@ -3626,8 +3629,14 @@ async fn handle_internal(
         _ if path.starts_with("/filesystem-state/") && app.runtime.is_some() => {
             state_sampling::handle(&app, request, state_sampling::SampleKind::Filesystem).await
         }
+        _ if path.starts_with("/filesystem/") && app.runtime.is_some() => {
+            filesystem_operator::handle(&app, request).await
+        }
         _ if path.starts_with("/outbox/") && app.runtime.is_some() => {
             source_operator::handle(&app, request).await
+        }
+        _ if path.starts_with("/websockets/") && app.runtime.is_some() => {
+            websocket_operator::handle(&app, request).await
         }
         _ if path.starts_with("/streams/") && app.runtime.is_some() => {
             stream_operator::handle(&app, request).await

@@ -48,6 +48,8 @@ export type Cell = {
   epoch: number | null
   observed_at: number
   error: string | null
+  /** The Raft group whose range covers a shared-group cell. */
+  group?: string
 }
 import type { Definition } from "@/components/workflow-visual"
 

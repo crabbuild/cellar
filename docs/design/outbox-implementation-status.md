@@ -34,7 +34,9 @@ Updated 2026-10-17. The core [outbox, stream, and subscription design](002-outbo
 Shared cell-group Raft integration has a separate
 [adapter contract](multi-raft/cell-groups/event-stream-durable-work.md) and
 [qualification record](multi-raft/cell-groups/progress.md). The earlier LTX/native
-results below do not establish shared-group EventStream qualification.
+results below do not establish shared-group EventStream qualification. Console
+outbox inspection and retry route through the owning group; shared-group source
+destruction and recreation are not implemented and are refused.
 
 ## Bounded finish and readiness
 

@@ -410,6 +410,33 @@ impl From<InitialMember> for Member {
     }
 }
 
+impl FleetHistory {
+    pub(super) fn view(&self) -> Result<super::FleetHistoryView> {
+        let members = |members: &[Member]| {
+            members
+                .iter()
+                .map(|m| super::FleetMemberView {
+                    member: m.member,
+                    node: m.node,
+                })
+                .collect()
+        };
+        Ok(super::FleetHistoryView {
+            scope: self
+                .binding
+                .scope()
+                .map_err(|_| FleetCatalogError::Corrupt("history scope"))?,
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+            epoch: self.epoch,
+            state: self.state.clone(),
+            managed: self.origin == Origin::Managed,
+            voters: members(&self.voters),
+            learners: members(&self.learners),
+        })
+    }
+}
+
 impl Member {
     fn initial(&self) -> Result<InitialMember> {
         Ok(InitialMember {

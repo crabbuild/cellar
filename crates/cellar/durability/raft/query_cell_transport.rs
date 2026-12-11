@@ -386,6 +386,9 @@ impl State {
                         crate::application::consensus::QueryAdmission::BindingPrepare(_) => {
                             route.for_binding_prepare()?
                         }
+                        crate::application::consensus::QueryAdmission::Operator(_) => {
+                            route.for_operator_query()?
+                        }
                     };
                     let body = self
                         .exchange_query(connection, &RaftPeerNode::from(&request.peer), route, body)
@@ -531,6 +534,9 @@ impl IncomingCall {
             return Ok(Self::Shared(CellQueryCall::decode_binding_prepare(
                 bytes, limit,
             )?));
+        }
+        if route.is_operator_query() {
+            return Ok(Self::Shared(CellQueryCall::decode_operator(bytes, limit)?));
         }
         Ok(Self::Shared(CellQueryCall::decode(bytes, limit)?))
     }

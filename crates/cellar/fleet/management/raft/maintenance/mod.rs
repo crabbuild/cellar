@@ -189,6 +189,17 @@ impl RaftFleetControl {
         operation: &str,
         timeout: Duration,
     ) -> Result<RaftFleetMaintenanceStatus> {
+        self.observe(timeout, |timeout| {
+            self.maintenance_status_once(operation, timeout)
+        })
+        .await
+    }
+
+    async fn maintenance_status_once(
+        &self,
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetMaintenanceStatus> {
         let operation_id = ProposalId::new(super::records::id(operation)?)
             .map_err(|_| RaftFleetFailure::invalid("operation ID"))?;
         let turn = Turn::new(&self.domain, timeout)?;

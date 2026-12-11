@@ -43,6 +43,22 @@ fn sample(context: &Context) -> Result<FilesystemState> {
     Ok(result)
 }
 
+fn browse(
+    context: &Context,
+    request: &crate::filesystem_state::FilesystemRequest,
+) -> Result<crate::filesystem_state::FilesystemReply> {
+    context
+        .identity()
+        .context("filesystem browsing has no cell")?;
+    let storage = context.storage()?;
+    let scope = storage.scope()?;
+    crate::storage::filesystem::browse_owned(
+        scope,
+        crate::application::limits::current().filesystem,
+        request,
+    )
+}
+
 pub(crate) async fn invoke(
     context: Context,
     invocation: Invocation,
@@ -65,9 +81,26 @@ pub(crate) async fn invoke(
     )?;
     let bytes = args.payload_bytes();
     ensure!(
-        bytes <= 1024 && crate::application::decode_rpc(&args)?.to_json()? == serde_json::json!({}),
-        "filesystem observation requires an empty request"
+        bytes <= crate::filesystem_state::MAX_REQUEST_BYTES + 1024,
+        "filesystem observation request is too large"
     );
+    let body = crate::application::decode_rpc(&args)?.to_json()?;
+    if body != serde_json::json!({}) {
+        let request: crate::filesystem_state::FilesystemRequest = serde_json::from_value(body)?;
+        let value = match browse(&context, &request) {
+            Ok(reply) => serde_json::json!({"result":reply}),
+            Err(_) => {
+                serde_json::json!({"error":{"code":"Unavailable","message":"filesystem browsing unavailable"}})
+            }
+        };
+        crate::application::event_stream::encoding::json(
+            &value,
+            crate::filesystem_state::MAX_REPLY_BYTES,
+        )?;
+        return Ok(Output::Rpc(crate::application::encode_rpc(
+            &cellar_native::clone::StructuredValue::from_json(value)?,
+        )?));
+    }
     let value = match sample(&context) {
         Ok(sample) => serde_json::json!({"result":sample}),
         Err(_) => {
