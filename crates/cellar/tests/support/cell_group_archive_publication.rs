@@ -159,23 +159,39 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
 }
 
 pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
-    let mut s = Scenario::new(rooted).await?;
+    let mut s = Scenario::with_images(
+        rooted,
+        Default::default(),
+        archive_store::Store::new(),
+        2,
+        131072,
+    )
+    .await?;
     let checkpoint = s.checkpoint(&s.upload).await?;
     let (path, index) = index(s.remote.as_ref(), &checkpoint).await?;
     let sources = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
     let captured = source(&sources, &s.cluster)?;
     let original = captured.marker().clone();
-    let gate = s
-        .remote
-        .hold(cell_objects(&path, &index, "beta")[0].clone());
+    // The producer releases the source once it has read every chunk, even
+    // while writes are pending. Holding the first two chunk creates fills the
+    // upload's two-write window, so with two more chunks behind them the
+    // producer blocks mid-read and the source stays pinned while quorum moves.
+    let objects = chunk_objects(&path, &index, |_| true);
+    anyhow::ensure!(
+        objects.len() >= 4,
+        "cut has too few chunks to block its producer"
+    );
+    let hold = s.remote.hold_chunk_creates(objects[..2].to_vec());
     let mut pending = Box::pin(s.upload.upload_cut(&s.archive_domain, &s.tails, captured));
     let entered = Box::pin(tokio::time::timeout(
         Duration::from_secs(5),
-        gate.entered.notified(),
+        hold.0.until_started(3),
     ));
     match futures_util::future::select(entered, pending.as_mut()).await {
         futures_util::future::Either::Left((result, _)) => result?,
-        futures_util::future::Either::Right(_) => anyhow::bail!("cut upload skipped held B"),
+        futures_util::future::Either::Right(_) => {
+            anyhow::bail!("cut upload skipped its held chunk creates")
+        }
     }
     assert_eq!(sources.usage().sources, 1);
     checkpoint_fixture::advance_partition(
@@ -256,8 +272,18 @@ impl Scenario {
         limits: CellGroupArchiveUploadLimits,
         remote: Arc<archive_store::Store>,
     ) -> Result<Self> {
+        Self::with_images(rooted, limits, remote, 1, 8192).await
+    }
+
+    async fn with_images(
+        rooted: bool,
+        limits: CellGroupArchiveUploadLimits,
+        remote: Arc<archive_store::Store>,
+        additional: usize,
+        padding: usize,
+    ) -> Result<Self> {
         let (cluster, expected) =
-            checkpoint_fixture::populate_images(rooted, true, false, 1, 8192).await?;
+            checkpoint_fixture::populate_images(rooted, true, false, additional, padding).await?;
         let archive = CellGroupArchivePool::new(Default::default())?.for_group(
             remote.clone(),
             Path::from("protected-head"),
