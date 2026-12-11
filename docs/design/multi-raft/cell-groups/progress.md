@@ -28846,25 +28846,24 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   settles. The test reads the status as soon as the copies balance, without
   waiting for it.
 
-### `filesystem_archive_outage_movement_and_park_wake`: real, a read through a former member is refused during the wake
+### `filesystem_archive_outage_movement_and_park_wake`: real, a product gap and a test defect
 
 - The step that fails is the first read after the park. `park_and_wake`
   (`tests/support/cell_group_filesystem.rs`) parks the group, checks that no
   voter is ready, and reads the cell's `Snapshot` through host 0 with
   `QueryOptions::default()`: linearizable, automatic routing, a 5 s timeout
-  and 4 attempts. Every CI failure, and all three local ones, end there with
+  and 4 attempts. Every CI failure ends there with
   `cell dispatch: replica not ready` and `Raft runtime: NotReady`.
+- The test's previous step, `move_voter`, replaces the voter after the leader
+  with member 4. When member 3 leads, member 1, host 0, leaves the group, and
+  host 0 serves the read as a router with no replica of the group.
 - `protocols.md` says a linearizable query that observes the park fence
   "waits for a fresh quorum barrier within the original request deadline".
   The one failure with a debug trace, in slot 6 at `764c30894`, didn't wait.
   The three voters stepped down for the park at 21:18:36.494Z, member 2
   campaigned at .495Z and led term 3 at .496Z, and the read failed at
   .4975Z, about 3 ms after the park, with nearly all of its 5 s left. Member 3
-  then won term 4 at .511Z.
-- In that run host 0 was no longer a voter. The test's previous step,
-  `move_voter`, replaces the voter after the leader with member 4. The leader
-  was member 3, so member 1, host 0, left, and only members 2, 3 and 4 took
-  part in the park and the wake. Host 0 serves the read as a router.
+  then won term 4 at .511Z. In that run host 0 was no longer a voter.
 - The read's attempt loop traces every failed attempt (`cell read attempt
   failed`, 208 lines in the same log), and this read traced none. Its error
   is a runtime `NotReady`, which the invocation's routing setup can't return:
@@ -28873,24 +28872,34 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   (`controller/query_routes.rs`) calls `members`, which asks the managed
   router. With no router view of the group, `refresh_router` runs targeted
   discovery, and `refresh_target` (`group_host/directory.rs`) reports every
-  discovery failure as `NotReady`. `automatic` returns that error at once,
+  discovery failure as `NotReady`. `automatic` returned that error at once,
   while `automatic_from`, which makes every later member selection, retries it
   within the deadline.
 - Slot 9's diagnostic build enabled discovery's debug lines and traced that
-  path. The park began at 23:57:22.302Z. Targeted
-  discovery asked the three voters for their view of the group, and each was
-  `Unavailable` while member 2 campaigned and won term 3. At .3146Z discovery
-  reported `no ready router target quorum observed`, and the read returned
-  `NotReady` at once, 13 ms after the park, with no attempt traced. Member 3
-  won term 4 at .330Z.
-- Local runs: at the head `e4dbd2291`, 4 runs one test at a time, 2 passed
-  (85.6 s and 86.2 s) and 2 failed (9.4 s and 51.6 s), all while other
-  sessions loaded the host. In slot 6 it failed once in chunk c2. The two
-  failures at `e4dbd2291` ran without debug traces, so whether their reads
-  also went through a former member isn't known.
-- A slow host doesn't explain a refusal with nearly all of the deadline left.
-  Like the routing writes, this is a refusal where the contract says to wait
-  for an activation in progress.
+  path. The park began at 23:57:22.302Z. Targeted discovery asked the three
+  voters for their view of the group, and each was `Unavailable` while member
+  2 campaigned and won term 3. At .3146Z discovery reported `no ready router
+  target quorum observed`, and the read returned `NotReady` at once, 13 ms
+  after the park, with no attempt traced. Member 3 won term 4 at .330Z.
+- That is the product gap. A test defect sits behind it: the fixture's hosts
+  start with no query-origin grants, so `authorize_cell_query` on a voter
+  refuses a former member's read by design. With member selection retried,
+  slot 10 forced the read through the removed host and got
+  `Raft transport: Refused` 6 of 6 times.
+- Slot 12 granted the former member a read origin on every voter and read
+  through it. Without the retry it failed 2 of 2 with `NotReady`; with the
+  retry it passed 2 of 2.
+- Local runs of the unchanged test at `e4dbd2291`, one test at a time: 2 of 4
+  passed (85.6 s and 86.2 s) and 2 failed (9.4 s and 51.6 s), all while other
+  sessions loaded the host. In slot 6 it failed once in chunk c2.
+- #374 moved the read to the lowest current voter. The test then passed 6
+  of 6 in slot 11, but its read no longer reached the product gap.
+- Fixed in #378. A read whose first member selection fails with a
+  retryable error now takes the serial lane, which retries selection within
+  the deadline and waits a share of it before each new selection. The test
+  grants the former member a read origin and reads the first wake through it
+  in every run.
+- The 12-10 version of this record missed the test defect.
 
 ### `cargo_dev_restarts_preserve_state_and_refuse_invalid_candidates`: timing
 
