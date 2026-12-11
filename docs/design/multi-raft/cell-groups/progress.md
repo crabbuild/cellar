@@ -28563,3 +28563,321 @@ This record holds no result, because the timed run never took place.
 
 The build slot's driver log, image build log, host samples and VM logs are
 under `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/case30-e0bb63588-build`.
+
+## CG-17 main repair: #369's owed checks — 2026-12-10
+
+This is development evidence, not acceptance. #369 merged as `7619016ba`, and
+#371 as `1b3046bc4`, with #369's Handoff list unverified. This record covers
+that list at main `7619016ba` and at the repair branch's head `764c30894`,
+which adds only the test fixes in #372 to main. #372 merged as `10f8cfbc2`,
+whose tree is `764c30894`'s.
+
+### Method
+
+- Lab slots on this Mac (12 CPUs, 32 GiB), each under the shared lab lock
+  for at most 45 minutes, with a RAM-disk TMPDIR:
+  - slot 1 (17:18–17:32Z) and slot 2 (18:05–18:39Z): main `7619016ba`, and
+    the branch's fixes at `107a1f63a`;
+  - slot 3 (18:57–19:06Z) and slot 4 (19:06–19:20Z): the head `e4dbd2291`;
+  - slots 5 to 8: `native_cell_groups_primitives` at `764c30894`;
+  - slot 9 (23:43–00:11Z): main `10f8cfbc2` with lab-only diagnostics that
+    print a failure's cause or trace router discovery.
+- Builds use CI's test profile (`opt-level=1`, debug assertions, overflow
+  checks) and its campaign selection, `--all-features --locked`.
+- Tests run one at a time (`--exact`, `--test-threads=1`), as CI's shards
+  do, except slot 4's whole-binary run at 12 test threads.
+- A sampler marks a run overlapped when a build ran, or another process
+  used 40% of a CPU or more, during it. Most runs overlapped other sessions'
+  work, mainly a RustFS server, a virtual machine and macOS media analysis.
+
+### Compile checks
+
+All at `d14923304` with CI's toolchain, Rust 1.98.1, unless named:
+- Workspace Clippy, as the Rust SDK workflow runs it (`--all-targets
+  --all-features`, `-D warnings --force-warn dead_code`), found one error:
+  #367's `lose_append` compared the outbox page's decimal-string
+  `dispatch_generation` with `NOTES.to_string()`, which `cmp_owned` rejects.
+  #372 parses the decimal instead. Clippy's own suggestion, `== NOTES`, would
+  compare a JSON string with a number. With that fix, Clippy of
+  `native_cell_groups_primitives` passes at `764c30894`.
+- The workspace doctests pass: 30 passed and 3 ignored in 13 crates.
+- `cellar-main` and `cellar-python` check without default features and with
+  no Python, `cellar-python` checks with `embed` and all targets, and
+  `cellar-primitive-coverage` checks with all targets.
+- The JavaScript example bundles (`examples/javascript`, `streaming` and
+  `bindings`) build offline from their lockfiles, as CI's npm step builds
+  them. With them, at `764c30894`, the JavaScript workflow's Clippy
+  (`cellar-container`, `cellar-guest`, `cellar-javascript` with `embed` and
+  `node`) passes, and so do #369's two touched `cellar-javascript` tests:
+  `sandbox_backups` (3 passed, 1 ignored) and `workers_r2` (1 passed).
+  Without the bundles, both fail to compile with `couldn't read
+  .../app.bundle.js`, a missing build step rather than a product failure.
+- `cargo format --check` and `cargo check-layout`, which both workflows
+  run, pass at `764c30894` over 2,837 Rust files.
+- `audit-exports` passed in all three export modes on rustdoc JSON generated
+  at `7619016ba` (#371). #372 changes no library or example source.
+- The host's Cargo fork warns of unused dependencies, which CI's Cargo
+  doesn't: the workspace's `h2` and `proptest`, and `cellar-python`'s
+  `serde_json`.
+
+### The touched tests
+
+- The test build at `e4dbd2291` compiles all 29 integration-test binaries
+  #369 touched, and cellar-main's unit tests, with warnings only from the
+  vendored `raft` crates. Later commits change only
+  `native_cell_groups_primitives`'s drivers, and its binary was built again
+  at `764c30894`.
+- At `e4dbd2291`, cellar-main's unit tests passed whole: 1,684 passed and 2
+  ignored (slot 3).
+- With the fixes, `native_cell_groups_archive` passed whole, 48 of 48, and
+  `native_cell_groups_effects` passed whole, 11 of 11 (slot 2).
+- cellar-main's `native_raft_daemon` is `harness = false`, so a listing call
+  runs its whole qualification. One such call at `e4dbd2291`, outside a slot
+  with TMPDIR on the volume, printed `production Raft CLI qualification
+  passed`.
+- The other touched binaries run only in CI. Main's `Cellar SDK` run
+  48651639636 at `10f8cfbc2` passed both `Rust SDK and examples` jobs and
+  the Python 3.14 ABI job, primitive coverage and export audit included. Its
+  native shards were still running when this was written. Its Python 3.14t
+  job failed one of four configurations of `cellar-python`'s
+  `python_shared_service_bindings_survive_leader_transfer` (`queue delivery
+  did not settle once`), which isn't classified here.
+
+### #369's stale checks
+
+Three tests failed on every run at main `7619016ba`, from test code that #369
+changed:
+- `storage_reads_and_writes_exact_cell_versions`: `cell_group_erase.rs` reads the
+  application's rejection from `to_string()`.
+- `materialized_cleanup_failure_preserves_outcome_and_group_capacity`:
+  `cell_group_idle_cache.rs` reads the injected cleanup failure the same way.
+- `public_node_shutdown_drains_alarm_background_before_the_durability_cut`: the
+  lease read #369 added runs after the node stops, outside any execution
+  domain, and fails with `execution domain is closed`.
+
+#369 moved a dispatch failure's cause from its text into `source()`, so the
+first two now walk the error chain, and both still require the reason. The
+lease read now runs in its own `ExecutionDomain`, as the file's drain-token
+reads do. `7619016ba` failed each on every run: the storage test 2 of 2, the
+cleanup test 1 of 1 and the node test 2 of 2. With the fixes, each passed
+2 of 2.
+
+### #371's driver coverage
+
+#371 classified #369's new SDK exports into primitive entries, but did not
+declare them in the drivers of six entries: `sql-binding`, `kv-binding`,
+`queue`, `outbox-inbox`, `event-stream` and `event-catalog`. Each case checks
+its drivers' coverage first, so main `1b3046bc4` failed 10 tests in
+`native_cell_groups_primitives` that need no lab. Examples are
+`primitive_drivers_must_cover_every_symbol_of_their_entries`, `sql-binding
+driver misses public symbols on some paths: ["cellar::sdk::SQL_CLASS"]`, and
+every `primitives_*` case of those families. The fix, in #372, declares 13
+symbols. Each is declared next to the classified symbol that names it, which
+is how #371 placed it:
+- `SQL_CLASS`, `KV_CLASS`, `QUEUE_CLASS` and `EVENT_STREAM_CLASS`: the
+  deployment resolves each family's Raft class by its reserved name.
+- `EVENT_CATALOG_CLASS`: the catalog requests' cell scope.
+- `HttpChunkStream`: the source that `put_stream` takes.
+- `queue::QueueBatch` and `queue::QueueMessage`: the batch that
+  `queue::dispatch` takes.
+- `QueueConfigError` and `EventFailure`: the errors of `QueueLimits::validate`
+  and `EventLimits::validate`.
+- `consensus::Refusal`: the error of `ClusterId::new` and `NamespaceId::new`.
+
+`cell-storage` and `workflow` have no driver yet, so `storage::StoredValue`
+and `workflow_class` wait for theirs.
+
+### `native_cell_groups_primitives`, quietly
+
+At `764c30894`, the tree main has as `10f8cfbc2`, the binary's 206
+non-ignored tests ran in four chunks of exact names, one test at a time as
+CI's shard runs them. Each chunk had a lab slot of its own:
+- c1, 86 tests (slot 5, 20:21Z): 86 passed in 2,142 s.
+- c2, 39 tests (slot 6, 21:13Z): 38 passed and 1 failed in 1,744 s. The
+  failure is `filesystem_archive_outage_movement_and_park_wake`'s first read
+  after the park, the wake gap classified in the next record.
+- c3, 39 tests (slot 7, 22:02Z): 36 passed and 3 failed in 1,864 s.
+- c4, 42 tests (slot 8, 22:49Z): 41 passed and 1 failed in 2,297 s.
+
+Every chunk overlapped other sessions' work. The sampler records changes in
+what's busy and its record keeps only each slot's first minutes: a Crab build
+in slot 5, and RustFS, a virtual machine and an editor's language server in
+slot 6. Slot 7 started next to another session's virtual machine, Crab server
+and RustFS, with 6.5 GiB of 8 GiB swap in use. Slot 8 started next to Rust
+compiles and RustFS, with 5.8 GiB of 7 GiB swap in use.
+
+None of the four failures in c3 and c4 is among the native shard failures
+classified in the next record:
+- `axum_sql_bindings_and_operators_use_managed_shared_groups` (c3) and
+  `warm_kv_payloads_preserve_source_proof_and_cold_enrollment` (c4), timing:
+  both failed early in a pass, at an operator call that got HTTP 503 with
+  `Raft runtime: Closed` after its first Raft attempt started with about 2 s
+  of its deadline left (1,972 ms and 2,213 ms). At cleanup, each run's node
+  stops reported `Fenced { reason: NodeLeaseExpired }`. A node lease expires
+  only after missed renewals, so a host stall is the likely cause. Both passed
+  in slot 4's run, and the SQL binding test passed 6 of 6 alone in slot 9. In
+  CI from 12-08 to 12-10, the SQL binding test failed once, with `Raft
+  runtime: NotReady`.
+- `checkpoint_proofs_advance_before_unrelated_queued_sql`, timing most likely:
+  one of its four variants (`rooted=false`, `Quorum`) saw no proof progress in
+  the fixed 1 s window after the source engine's release. The test doesn't
+  record whether the window expired or its poll loop failed. It passed in
+  slot 4's run and 8 of 8 alone in slot 9, and failed once in 12 CI runs,
+  with the same message for `rooted=true`.
+- `provider_journals_keep_checkpoint_and_caller_input_limits_separate`, a
+  test race with the designed settlement. Its S3 case denies archive writes,
+  checks that the original command fails ambiguous after one provider effect,
+  restores the writes and reads the original receipt, which it requires to be
+  uncertain. An RPC's unfinished receipt is due at its dispatch deadline
+  (`execution/cell_rpc.rs`), the command's 5 s. Once that passes, the effect
+  owner settles the receipt as `Interrupted` (`handoff.md`, "Unfinished
+  invocation checkpoint"). Slot 9 printed the error's `Debug`, and its one
+  failure in 16 runs was `Execution(Refused(Interrupted { checkpoints: 1,
+  .. }))` for the original command. That answer is terminal and definite: the
+  command stopped after its one checkpoint, and neither a receipt read nor a
+  resend can run it again, so exactly-once holds. The test's comment rules out
+  a fabricated result or a rerun, and this is neither. `handoff.md` records
+  that the SQL recovery fixture had the same expectation and now accepts
+  `Interrupted`. It never failed in about 14 saved CI runs of the code before
+  #369. Since #369 it failed in c3 and in 1 of 16 slot 9 runs, and passed in
+  slot 4's run.
+
+#369's 12-09 run of this binary was unfiltered, 12 tests at a time and
+without TMPDIR, and left five failures unclassified:
+`workflow_cancellation_recovers_pending_compensation` (a stack overflow),
+`ordinary_json_rpc_uses_raft_owned_context` (a same-ID replay that returned a
+different receipt), `fenced_provider_maintenance_recovers_without_application_requests`,
+`native_container_uses_shared_group_fences_and_owned_invocation_entry` and
+`sdk_queue_metrics_preserve_target_versions_and_independent_minimums`.
+- Alone at main `7619016ba` (slot 1), each passed, the JSON-RPC test 5 of 5.
+- In slot 4's whole-binary run at `e4dbd2291`, 12 tests at a time with a
+  RAM-disk TMPDIR, the shape of the 12-09 run, all five passed. That run's
+  10 failures were the coverage failures above.
+- In the chunks at `764c30894`, the JSON-RPC test passed in c1, the provider
+  and container tests in c2, the queue metrics test in c3 and the workflow
+  test in c4.
+
+The JSON-RPC test now prints both receipts when they differ (#372). No run
+showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
+
+## CG-17 main's native shards, classified — 2026-12-10
+
+### Reclaim: real, a test defect from #348
+
+- `group_reclaim_restart_keeps_history` passed all 15 of its logged CI runs
+  through 12-08 14:14Z. From 12-09 it failed 3 of 5, in about 0.1 s, with
+  `Storage(group manifest: Conflict)`: a state error, not a timeout.
+- #348 made ordinary cell mutations write their durable root lazily. The test
+  calls `recover_selected()` on the live group right after its first command
+  pair, so a lazy root write can move the selection while recovery prepares
+  it. Recovery then refuses, with that `Conflict` or with
+  `Invalid("recovery selection changed")`. Refusing a moved selection is the
+  product's contract; the test raced it.
+- Interleaved in one quiet slot, main `7619016ba` failed 2 of 60 runs (one of
+  each error) and the fix in #372 passed 60 of 60. An earlier slot failed main
+  2 of 20.
+  The fix calls `persist_roots` before pinning the old reader, as the test
+  already does before its other durable-state reads.
+
+### Split routing: real, S3 writes refused while a split child's new leader has no archive
+
+- `old_lookup_cannot_resurrect_parent`, `shared_workers_remain_fair` and
+  `split_repairs_only_overlap` fail the same way: an S3-durable write to a new
+  split child is refused, as `HTTP 503: Unavailable` or, through the SDK,
+  `Execution(Refused(Unavailable))`.
+- Quiet local runs: at main `7619016ba`, `old_lookup` failed 6 of 8,
+  `split_repairs` 1 of 8 and `shared_workers` 3 of 3; at the head `e4dbd2291`,
+  `shared_workers` failed 3 of 3 more. Slow CI machines don't explain them.
+- All 20 failure snapshots, 13 local and 7 from CI, show the child's leader,
+  at term 2 to 4, without a published archive: 19 have no archive on the
+  leader, and one had just attached an archive that had published nothing. A
+  follower runs the child's earlier archive in every case.
+- An S3-durable command needs a ready archive on the leader that executes it.
+  `require_group` (`controller/archive/settlement.rs`) queues late discovery
+  for a leader without one and refuses with `NotReady`. Discovery reads the
+  child's birth and manifest from storage and attaches an archive, which must
+  then publish.
+- The SDK command path gives the write 4 attempts, spread geometrically over
+  its 5 s timeout (`retry_at`, `dispatch/mutation_route.rs`), so the last
+  starts at about 2.3 s. No failing write's leader had a ready archive by then.
+- The test's `split()` returns once the transition is `Retired`; nothing in
+  the product or the test waits for the child to take S3 writes.
+- CI can't date it. Before the 12-08 shard split, the native campaign stopped
+  at its first failing binary: none of the 242 Python 3.14 native job logs of
+  failed runs from 11-18 to 12-07 reached these tests. In five shard-3 logs
+  from 12-08 to 12-10, `old_lookup` failed 4 times, `shared_workers` and
+  `split_repairs` 3 times each.
+
+### `configured_topology_balances_groups_and_resumes`: real, a test race
+
+- Every failure comes after the balance completes: the log prints "three
+  persisted moves", then the read of the resumed service's `automatic_topology`
+  status fails with `automatic status`. That held for all 7 CI failures, and
+  for 5 of 6 quiet local runs at the head `e4dbd2291`; the other passed. The
+  fast host loses the race more often than CI does.
+- After a resume the status is `None` until the service's first policy round.
+  The worker's `round` (`execution/service/worker.rs`) runs the policy only in
+  a round that executes no movement and has none pending, so the policy, and
+  with it the status, waits at least one service interval after the last move
+  settles. The test reads the status as soon as the copies balance, without
+  waiting for it.
+
+### `filesystem_archive_outage_movement_and_park_wake`: real, a read through a former member is refused during the wake
+
+- The step that fails is the first read after the park. `park_and_wake`
+  (`tests/support/cell_group_filesystem.rs`) parks the group, checks that no
+  voter is ready, and reads the cell's `Snapshot` through host 0 with
+  `QueryOptions::default()`: linearizable, automatic routing, a 5 s timeout
+  and 4 attempts. Every CI failure, and all three local ones, end there with
+  `cell dispatch: replica not ready` and `Raft runtime: NotReady`.
+- `protocols.md` says a linearizable query that observes the park fence
+  "waits for a fresh quorum barrier within the original request deadline".
+  The one failure with a debug trace, in slot 6 at `764c30894`, didn't wait.
+  The three voters stepped down for the park at 21:18:36.494Z, member 2
+  campaigned at .495Z and led term 3 at .496Z, and the read failed at
+  .4975Z, about 3 ms after the park, with nearly all of its 5 s left. Member 3
+  then won term 4 at .511Z.
+- In that run host 0 was no longer a voter. The test's previous step,
+  `move_voter`, replaces the voter after the leader with member 4. The leader
+  was member 3, so member 1, host 0, left, and only members 2, 3 and 4 took
+  part in the park and the wake. Host 0 serves the read as a router.
+- The read's attempt loop traces every failed attempt (`cell read attempt
+  failed`, 208 lines in the same log), and this read traced none. Its error
+  is a runtime `NotReady`, which the invocation's routing setup can't return:
+  that setup fails with routing faults. One step before the first attempt can
+  return it on a host without the group: member selection. `automatic`
+  (`controller/query_routes.rs`) calls `members`, which asks the managed
+  router. With no router view of the group, `refresh_router` runs targeted
+  discovery, and `refresh_target` (`group_host/directory.rs`) reports every
+  discovery failure as `NotReady`. `automatic` returns that error at once,
+  while `automatic_from`, which makes every later member selection, retries it
+  within the deadline.
+- Slot 9's diagnostic build enabled discovery's debug lines and traced that
+  path. The park began at 23:57:22.302Z. Targeted
+  discovery asked the three voters for their view of the group, and each was
+  `Unavailable` while member 2 campaigned and won term 3. At .3146Z discovery
+  reported `no ready router target quorum observed`, and the read returned
+  `NotReady` at once, 13 ms after the park, with no attempt traced. Member 3
+  won term 4 at .330Z.
+- Local runs: at the head `e4dbd2291`, 4 runs one test at a time, 2 passed
+  (85.6 s and 86.2 s) and 2 failed (9.4 s and 51.6 s), all while other
+  sessions loaded the host. In slot 6 it failed once in chunk c2. The two
+  failures at `e4dbd2291` ran without debug traces, so whether their reads
+  also went through a former member isn't known.
+- A slow host doesn't explain a refusal with nearly all of the deadline left.
+  Like the routing writes, this is a refusal where the contract says to wait
+  for an activation in progress.
+
+### `cargo_dev_restarts_preserve_state_and_refuse_invalid_candidates`: timing
+
+- The test builds its application with a nested `cargo` under `cellar dev`,
+  then waits up to 600 s for the server to print `ready` and serve the
+  expected counter (`observed` in `tests/native_dev.rs`).
+- In the 78 saved logs of failed CI jobs, it passed 8 times and failed 4.
+  Each failure is `dev never served expected (0, "v1-one", "local")`, on
+  that deadline: the two checked ended 602 s and 612 s after the test began.
+  In one the server was still building the application. In the other it had
+  just printed `ready` and had not yet served the counter.
+- At main `7619016ba`, alone in a slot with RAM-disk TMPDIR, it passed in
+  471 s. That is not a like-for-like time, because this host's Cargo shares
+  dependency builds across projects, and CI's nested build starts cold.
