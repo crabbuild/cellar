@@ -2261,6 +2261,67 @@ class DockerContractTests(unittest.TestCase):
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_two_native_images_from_one_revision_keep_their_own_executables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            revision = "a" * 40
+            inventory = runner.load_inventory()
+            attempts = []
+            expected = {}
+            for entry, variant in (("sql-binding", "b" * 64), ("outbox-inbox", "c" * 64)):
+                planned = runner.plan(inventory, [entry], ["retry"])[0]
+                binary_dir = Path("binaries/native") / variant
+                files = {name: f"{entry} {role}".encode() if role != "test" else b"shared test"
+                         for role, name in docker.BINARIES.items()}
+                digests = {role: coverage.sha(files[name]) for role, name in docker.BINARIES.items()}
+
+                def copy_from_image(command, *args):
+                    if command == "cp":
+                        Path(args[1]).write_bytes(files[Path(args[0]).name])
+                    return "staging"
+
+                instance = mock.Mock()
+                instance.docker.side_effect = copy_from_image
+                instance.run.side_effect = ["", "\n".join(f"{digest}  {role}" for role, digest in digests.items())]
+                digests = docker.stage_image(instance, f"sha256:{variant}", report, "/guest/report", digests,
+                                             binary_dir=binary_dir)
+                self.assertIn(f"/guest/report/{binary_dir}", instance.run.call_args.args[0])
+                execution = Path("executions") / entry
+                prefix = execution / "artifacts"
+                (report / prefix).mkdir(parents=True)
+                for name in ("observations.json", "ledger.json"):
+                    (report / prefix / name).write_text("{}")
+                for name in ("output.log", "journal.jsonl"):
+                    (report / execution / name).write_text("fixture\n")
+                cell = planned["cells"][0]
+                case = planned["case"]
+                context = {"cell": cell["cell"], "case": case, "configuration": cell["configuration"],
+                           "binaries": digests, "artifact_prefix": str(prefix)}
+                context_path = execution / "context.json"
+                (report / context_path).write_text(json.dumps(context))
+                argv = [str(binary_dir / "test"), case, "--exact", "--test-threads=1", "--nocapture"]
+                attempts.append({"execution": entry, "cells": [cell["cell"]], "passed": True, "evidence": True,
+                                 "source_revision": revision, "exit_code": 0, "argv": argv,
+                                 "checks": {str(context_path): {"passed": True}}})
+                expected[cell["cell"]] = argv, digests
+            (report / "attempts.json").write_text(json.dumps(attempts))
+            with mock.patch.object(runner, "source_manifest", return_value={}):
+                summary = runner.assemble(report)
+            self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 2))
+            result = json.loads((report / "report.json").read_text())
+            manifests = {manifest["id"]: manifest for manifest in result["binaries"]}
+            self.assertEqual(len(manifests), 8)
+            for run in result["runs"]:
+                argv, digests = expected[run["cell"]]
+                self.assertEqual(run["command"]["argv"], argv)
+                self.assertEqual(manifests[run["binaries"]["test"]]["artifact"]["path"], argv[0])
+                self.assertEqual({role: manifests[ident]["artifact"]["sha256"]
+                                  for role, ident in run["binaries"].items()}, digests)
+            attempts[1]["argv"][0] = attempts[0]["argv"][0]
+            (report / "attempts.json").write_text(json.dumps(attempts))
+            with self.assertRaisesRegex(lab.RunnerError, "staged native binaries differ"):
+                runner.assemble(report)
+
     def test_the_report_cites_one_passing_docker_run_per_cell(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory)
