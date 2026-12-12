@@ -76,8 +76,8 @@ SHARDS = (
     --test=native_cell_groups_archive_controller --test=native_cell_groups_catalog
     --test=native_cell_groups_contracts --test=native_cell_groups_disaster
     --test=native_cell_groups_docker --test=native_cell_groups_effects
-    --test=native_cell_groups_execution --test=native_cell_groups_harness
-    --test=native_cell_groups_hibernate
+    --test=native_cell_groups_execution --test=native_cell_groups_faults
+    --test=native_cell_groups_harness --test=native_cell_groups_hibernate
     """,
     # Cell-group fixtures, host to transitions.
     """

@@ -12,8 +12,8 @@ After the load and the archive drain, one SDK fence challenge revokes the whole
 old generation and the platform erases every old voter and disk. Stable groups
 restore through the stable managed recovery, and an unpublished parent through
 its transition recovery first. One recovery runs at a time. Replacement voters
-run on a second physical host. The SDK refuses a replacement on a fenced host,
-and this driver never bypasses that rule.
+run under a separately bound host identity. The SDK checks that identity
+against the fenced host inventory.
 """
 import collections
 import hashlib
@@ -214,18 +214,19 @@ class ManagedScenario:
     def common(self):
         return dict(self.credentials, bucket_prefix='tenant/')
 
-    def operator(self, mode, body):
+    def operator(self, mode, body, generation=0):
         """Run one managed operator process; a refused or failed step raises."""
         self.save()
-        reply = self.platform.managed_operator(mode, body)
+        reply = self.platform.managed_operator(mode, body, generation=generation)
         require(reply.get('managed_recovery') == 'ok',
                 f"managed {mode} refused: {json.dumps(reply.get('error', reply))[:400]}")
         return reply['result']
 
-    def control(self, payload):
+    def control(self, payload, generation=0):
         return self.operator('managed-recovery', dict(
             self.common(), connection=self.model['bootstrap']['connection'], principal=PRINCIPAL,
-            namespace_id=NAMESPACE, fence_public=self.fence_public, capacity='cg13', command=payload))
+            namespace_id=NAMESPACE, fence_public=self.fence_public, capacity='cg13', command=payload),
+            generation=generation)
 
     def bootstrap(self):
         self.model['bootstrap'] = self.operator('managed-bootstrap', dict(
@@ -294,7 +295,7 @@ class ManagedScenario:
             'descriptor': descriptor}})
         require(admitted['admission']['applied_revision'] > 0, 'node registration was not applied')
         name = row['label']
-        row['volume'] = self.platform.volume(name)
+        row['volume'] = self.platform.managed_volume(generation, name)
         self.model['nodes'].append(row)
         self.save()
 
@@ -470,8 +471,12 @@ class ManagedScenario:
                 self.ledger.append('enroll', cell=cell, outcome='acknowledged', value=0)
 
     def setup(self):
-        self.platform.start_store(self.credentials)
+        self.platform.start_store({**self.credentials, 'token': self.token})
         self.bootstrap()
+        source = self.control({'step': 'fleet_status'})
+        replacement = self.control({'step': 'fleet_status'}, generation=1)
+        require(source == replacement, 'replacement relay did not open the exact source catalog')
+        self.platform.confirm_store(source, replacement)
         # The launcher declares each deployment's histories before any launch.
         scope = self.model['bootstrap']
         self.first = {'group_id': nonce(), 'incarnation_id': nonce()}
@@ -502,12 +507,14 @@ class ManagedScenario:
             detail = f'{type(error).__name__}: {error}'
             if isinstance(error, VoterFailure):
                 detail += f' (status {error.status}: {json.dumps(error.reply)})'
-            self.evidence.record['errors'].append(detail[:1000])
+            self.evidence.record['errors'].append(self.platform.redact(detail)[:1000])
             raise
         finally:
-            self.ledger.close()
-            self.save()
-            self.platform.close(self.directory)
+            try:
+                self.ledger.close()
+                self.save()
+            finally:
+                self.platform.close(self.directory)
 
     @staticmethod
     def owners(sources):
@@ -865,6 +872,9 @@ class ManagedScenario:
         restore['peer_seed_bytes'] = {row['container']: self.counters[row['container']]
                                       for row in self.rows(1, range(self.cohort['nodes']))}
         self.evidence.record['stops'] = stops
+        # Retain the authority journal separately from credential-bearing configuration.
+        with self.launcher.lock():
+            save(self.directory / self.launcher.ledger_name, self.launcher.read())
         self.save()
 
 

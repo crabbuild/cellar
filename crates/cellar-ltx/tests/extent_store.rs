@@ -934,6 +934,94 @@ fn corrupted_existing_bytes_are_never_overwritten_or_reused_for_a_new_seal() {
 }
 
 #[test]
+fn interrupted_object_and_retired_root_files_are_created_again() {
+    let f = Fixture::new(0);
+    let store = f.store();
+    f.fill(&store);
+    let reference = store
+        .seal_root(f.manifest.clone())
+        .unwrap()
+        .view()
+        .reference();
+    let before = store.usage().unwrap();
+    drop(store);
+    // A killed writer leaves both exclusive names before their bytes complete.
+    let (object, root) = (interrupt(&f, "e-", 1), interrupt(&f, "r-", 0));
+    let store = f.store();
+    // No root accepts an object shorter than its identity: import replaces it.
+    f.fill(&store);
+    assert_eq!(
+        std::fs::metadata(&object).unwrap().len(),
+        u64::from(f.objects[0].0.length())
+    );
+    // Until recovery retires inventory, a cold root may still be authoritative.
+    assert!(matches!(
+        store.seal_root(f.manifest.clone()),
+        Err(StoreError::Integrity)
+    ));
+    assert_eq!(std::fs::metadata(&root).unwrap().len(), 0);
+    store.retain_only(&[]).unwrap();
+    let sealed = store.seal_root(f.manifest.clone()).unwrap();
+    assert_eq!(sealed.view().reference(), reference);
+    assert_eq!(f.query(sealed.view()), 7);
+    let after = store.usage().unwrap();
+    assert_eq!(
+        (after.bytes, after.objects, after.roots),
+        (before.bytes, before.objects, before.roots)
+    );
+}
+
+#[test]
+fn a_retired_root_staged_again_for_a_receive_stays_reclaimable() {
+    let f = Fixture::new(0);
+    let store = f.store();
+    f.fill(&store);
+    let reference = store
+        .seal_root(f.manifest.clone())
+        .unwrap()
+        .view()
+        .reference();
+    drop(store);
+    let root = interrupt(&f, "r-", 0);
+    let store = f.store();
+    store.retain_only(&[]).unwrap();
+    // The receive creates the stale root again, so its view alone pins it.
+    let receiving = store.stage_transient_root(f.manifest.clone()).unwrap();
+    assert_eq!(receiving.reference(), reference);
+    assert_eq!(
+        std::fs::metadata(&root).unwrap().len(),
+        u64::from(reference.encoded_length())
+    );
+    assert_eq!(store.reclaim(32).unwrap(), 0);
+    drop(receiving);
+    assert_eq!(store.reclaim(32).unwrap(), 1 + f.objects.len());
+    assert_eq!(store.usage().unwrap().roots, 0);
+}
+
+/// Truncate the store's first file with this name prefix, as a writer killed
+/// between exclusive creation and its file barrier can leave it.
+fn interrupt(f: &Fixture, prefix: &str, length: u64) -> std::path::PathBuf {
+    let path = std::fs::read_dir(f.root.path().join("store"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(prefix)
+        })
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    path
+}
+
+#[test]
 fn inventory_limits_and_unrecognized_or_symlink_names_refuse_without_source_reads() {
     let f = Fixture::new(0);
     let store = f.store();

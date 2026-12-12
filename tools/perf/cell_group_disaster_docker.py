@@ -112,19 +112,23 @@ class DockerPlatform:
         self.stage(container, config, step)
         self.docker('start', container)
 
+    def voter_docker(self, container):
+        return self.docker
+
     def sample(self, container):
         """Track the cgroup's lifetime peak; a restart starts a new cgroup."""
         if not self.inspect(container)['State']['Running']:
             return
-        peak = int(self.docker('exec', container, 'cat', '/sys/fs/cgroup/memory.peak'))
-        limit = self.docker('exec', container, 'cat', '/sys/fs/cgroup/memory.max')
+        docker = self.voter_docker(container)
+        peak = int(docker('exec', container, 'cat', '/sys/fs/cgroup/memory.peak'))
+        limit = docker('exec', container, 'cat', '/sys/fs/cgroup/memory.max')
         require(limit.isdigit(), 'voter cgroup has no memory limit')
         old = self.peaks.get(container, {'memory_peak': 0, 'memory_max': int(limit)})
         self.peaks[container] = {'memory_peak': max(old['memory_peak'], peak), 'memory_max': int(limit)}
 
     def stop(self, container):
         self.sample(container)
-        self.docker('stop', '--time', '60', container)
+        self.voter_docker(container)('stop', '--time', '60', container)
         state = self.inspect(container)['State']
         require(not state['Running'], 'voter did not stop')
         return state['ExitCode']

@@ -180,6 +180,80 @@ fn corrupt_clone_and_ambiguous_creation_never_publish_or_refund_uncertain_capaci
 }
 
 #[test]
+fn interrupted_preparation_prepares_again_only_after_recovery_retires_it() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("source.sqlite");
+    let bytes = source(&original);
+    let directory = root.path().join("images");
+    let id = ImageId::new([1; 16]).unwrap();
+    let expected = state(&bytes, 1);
+    let open = || {
+        GenerationStore::open(
+            directory.clone(),
+            Arc::new(DirectFileSystem),
+            GenerationLimits::default(),
+        )
+        .unwrap()
+    };
+    let store = open();
+    drop(store.prepare_image_file(id, &original, expected).unwrap());
+    drop(store);
+    // A killed writer leaves a partial image under its exclusive final name.
+    let image = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
+        .unwrap();
+    let partial = bytes.len() as u64 / 2;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(partial)
+        .unwrap();
+    let store = open();
+    // Until recovery retires inventory, a cold name may still be authoritative.
+    assert!(matches!(
+        store.prepare_image_file(id, &original, expected),
+        Err(GenerationError::Exists)
+    ));
+    assert_eq!(std::fs::metadata(&image).unwrap().len(), partial);
+    // Recovery adopted no marker for this name: replay prepares it again and
+    // refunds the partial bytes behind the deletion barrier.
+    store.retain_only(&[]).unwrap();
+    let pin = store.prepare_image_file(id, &original, expected).unwrap();
+    assert_eq!(pin.state(), expected);
+    assert_eq!(std::fs::read(&image).unwrap(), bytes);
+    let usage = store.usage().unwrap();
+    assert_eq!((usage.generations, usage.bytes), (1, bytes.len() as u64));
+    // A prepared image is never stale, even once retired.
+    store.retire(id).unwrap();
+    assert!(matches!(
+        store.prepare_image_file(id, &original, expected),
+        Err(GenerationError::Exists)
+    ));
+    drop(pin);
+    drop(store);
+    // An adopted image is a live recovery selection; preparation refuses it.
+    let store = open();
+    let adopted = store.adopt(id, expected).unwrap();
+    store.retain_only(&[]).unwrap();
+    assert!(matches!(
+        store.prepare_image_file(id, &original, expected),
+        Err(GenerationError::Exists)
+    ));
+    assert_eq!(adopted.state(), expected);
+    drop(adopted);
+    drop(store);
+    // A complete but unadopted name is reclaimed and prepared again exactly.
+    let store = open();
+    store.retain_only(&[]).unwrap();
+    let pin = store.prepare_image_file(id, &original, expected).unwrap();
+    assert_eq!(pin.state(), expected);
+    assert_eq!(std::fs::read(&image).unwrap(), bytes);
+}
+
+#[test]
 fn prepared_image_retry_verifies_identity_without_restoring_retention() {
     let root = tempfile::tempdir().unwrap();
     let original = root.path().join("source.sqlite");

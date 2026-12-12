@@ -416,6 +416,48 @@ not configured limits or synthetic host metrics. A recovered follower is not pro
 that every replica or every cell recovered. Selected-cut Quorum suffix loss is
 reported separately from missing S3-protected history.
 
+### Native transition history and process cuts
+
+The `native_cell_groups_faults` target supplies scoped CG-15 checks.
+`managed_split_history_rejects_cross_cell_loss_materialized` and
+`managed_split_history_rejects_cross_cell_loss_extents` replay public SDK
+receipts and local strong reads for two cells across all nine managed split
+phases. They check both possible group owners at each stable cut. Once a
+writer is active, it verifies the original receipt and exact replay, reads the
+retained bytes from that writer and requires a typed refusal for the other
+cell's minimum version token. The live trace's negative controls remove a
+phase, substitute a logical version, lose an acknowledged value, introduce a
+second writer and simulate duplicate execution.
+
+`group_install_and_membership_survive_process_crash` kills an owned subprocess
+at the six seed-install cuts and both joint-membership cuts in each image mode.
+It reopens the child's retained Raft Engine and image state and checks the
+selected closure.
+
+`registered_writes_survive_process_crash` kills the whole three-voter process
+during a registered creation and during a registered command, both through the
+shared controller, in each image mode. For each write, one cut holds its
+callback before any proposal, one holds the leader's manifest publication after
+the write commits, and one follows the original acknowledgement. Every voter
+reopens from its retained disks under a new process generation. Each selects
+either the root before the write or a complete root after it, and the replicas
+agree on whether the creation exists. Same-identity retries return the
+committed creation record and command outcome. A separate synced ledger counts
+callback executions across both processes; only a write killed inside its own
+callback runs that callback again.
+
+These cuts exposed a restart gap. A follower killed while writing a replayed
+image or extent root left an incomplete file under the name that replay creates
+again, and the restarted follower quarantined the group. Once host startup
+retires such a never-adopted name, both image stores now delete it behind the
+reclamation barrier and create it again. Importing an extent replaces a file
+shorter than its identity. The restart helper retires reopened inventory as host
+startup does.
+
+The broader CG-15 cases still require the transition publication, seal,
+activation, park and wake process cuts, combined public primitive histories and
+the physical campaign profiles.
+
 ## Required fault schedule
 
 Kill/restart at image sync, manifest sync, marker commit, enrollment, snapshot
