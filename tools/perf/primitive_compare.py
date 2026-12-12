@@ -1043,7 +1043,7 @@ if __name__ == '__main__':
                              '0 downloads every object for every verification (default: the node default)')
     parser.add_argument('--archive-background-interval-ms', type=int,
                         help='minimum interval between quiet archive turns for the same Raft group, 10-60000 ms '
-                             '(default: 2000); foreground S3 waiters still wake immediately')
+                             '(default: 2000). A new S3 cohort can bypass one delay.')
     parser.add_argument('--continue-after-failure', action='store_true',
                         help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')

@@ -365,8 +365,8 @@ initialization profile records the bank and its reuse limit as
 
 `--archive-background-interval-ms N` (10–60000) controls how soon the same Raft
 group can start another quiet background archive turn. The primitive harness
-defaults to 2000 ms. The first turn and a foreground S3 waiter can run
-immediately. Other groups can keep the background lane occupied. The runner
+defaults to 2000 ms. A new foreground S3 cohort can bypass one coalescing
+delay. Other groups can keep the background lane occupied. The runner
 requires every voter to report an explicit override and records it as
 `raft_archive_background_interval_ms` in the run profile.
 
