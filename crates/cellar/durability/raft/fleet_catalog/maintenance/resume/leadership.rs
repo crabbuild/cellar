@@ -354,20 +354,10 @@ pub(super) async fn reconcile(
         .run(deadline.remaining()?, async {
             walk.book.basis.check_current(catalog).await?;
             let action = if source == main && walk.mode == ResumeMode::Paused {
-                let (node, member) = voters
-                    .iter()
-                    .find(|(n, m)| {
-                        **n != main
-                            && voting.voters.iter().any(|v| {
-                                v.node == n.bytes()
-                                    && v.member == m.get()
-                                    && v.leader_load.is_some_and(|[n, max]| max > 0 && n < max)
-                            })
-                    })
-                    .ok_or(FleetCatalogError::Overloaded)?;
+                let (node, member) = voting.handoff_target(history, voters, main)?;
                 LeadershipAction::Transfer {
                     destination: catalog
-                        .host_from_record(&walk.snapshot, *node)
+                        .host_from_record(&walk.snapshot, node)
                         .await?
                         .boot_binding()?,
                     member: member.get(),

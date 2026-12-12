@@ -21,7 +21,7 @@ pub struct GroupRepairPlacement {
 
 // Stable load tie-break for a complete physical history. Cell identities never
 // enter placement scoring; the adapter accounts their combined resource peak.
-fn rank_group(history: &GroupHistory, node: NodeId) -> u64 {
+pub(crate) fn rank_group(history: &GroupHistory, node: NodeId) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for bytes in [
         history.cluster.bytes(),

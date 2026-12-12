@@ -29,22 +29,10 @@ pub(in crate::raft::fleet_catalog::maintenance::runtime) async fn reconcile(
                 .await?
                 .boot_binding()?;
             let action = if source == main {
-                let (node, member) = voters
-                    .iter()
-                    .find(|(node, member)| {
-                        **node != main
-                            && voting.voters.iter().any(|v| {
-                                v.node == node.bytes()
-                                    && v.member == member.get()
-                                    && v.leader_load.is_some_and(|[leaders, capacity]| {
-                                        capacity > 0 && leaders < capacity
-                                    })
-                            })
-                    })
-                    .ok_or(FleetCatalogError::Overloaded)?;
+                let (node, member) = voting.handoff_target(history, voters, main)?;
                 LeadershipAction::Transfer {
                     destination: catalog
-                        .host_from_record(&verification.snapshot, *node)
+                        .host_from_record(&verification.snapshot, node)
                         .await?
                         .boot_binding()?,
                     member: member.get(),

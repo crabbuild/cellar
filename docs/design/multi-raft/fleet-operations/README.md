@@ -22,6 +22,12 @@ The [task inventory](tasks.json) records these package boundaries:
 
 Keep the capability default-off until FO-10 passes. Delivered intact maintenance and local fault checks do not complete the full fleet contract.
 
+Managed restart and paused resume share the
+[handoff planner](../../../../crates/cellar-logic/raft_leadership.rs).
+It ranks eligible survivor voters by projected leader utilization for
+one required transfer. FO-05 still needs the autonomous balancing loop,
+including cooldown, workload-based decisions and fleet-wide budgets.
+
 ## Read the owning contract
 
 | Document | Use it to implement |

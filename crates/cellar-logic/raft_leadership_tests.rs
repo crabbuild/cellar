@@ -205,3 +205,31 @@ fn malformed_views_and_foreign_or_duplicate_samples_are_refused() {
         Err(LeaderError::InvalidPolicy)
     );
 }
+
+#[test]
+fn maintenance_handoff_uses_projected_utilization_and_stable_ties() {
+    let (view, samples, policy) = fixture();
+    let [source, mut a, mut b] = std::array::from_fn(|i| HandoffCandidate::from(&samples[i]));
+    let history = GroupHistory::from(&view.scope);
+    let choose = |a, b| select_handoff(&history, source.node, [source, a, b]);
+    let balanced = select_leader(&view, &samples, policy, 1000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(choose(a, b).unwrap().node, balanced.target.node);
+    assert_eq!(choose(a, b), choose(b, a));
+
+    // An empty small node would carry 1/2, the larger one only 3/10.
+    a.capacity = 2;
+    b.leaders = 2;
+    assert_eq!(choose(a, b), Some(b));
+    b.leaders = b.capacity;
+    assert_eq!(choose(a, b), Some(a));
+    a.capacity = 0;
+    assert_eq!(choose(a, b), None);
+
+    a.capacity = u32::MAX;
+    a.leaders = a.capacity - 1;
+    b.capacity = u32::MAX - 1;
+    b.leaders = b.capacity - 2;
+    assert_eq!(choose(a, b), Some(b));
+}

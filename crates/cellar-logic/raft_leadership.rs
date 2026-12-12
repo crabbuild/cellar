@@ -2,8 +2,10 @@
 
 //! Bounded leadership balancing. Observations select a request; only the Raft
 //! owner can admit it against current term, configuration and actual progress.
-use crate::consensus::{GroupScope, LogIndex, MemberId, Term};
-use crate::raft_placement::{rank, NodeHealth, PlacedMember};
+use crate::cell_group::GroupHistory;
+use crate::consensus::{GroupScope, LogIndex, MemberId, NodeId, Term};
+use crate::raft_fleet::rank_group;
+use crate::raft_placement::{NodeHealth, PlacedMember};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +79,51 @@ impl std::fmt::Display for LeaderError {
 
 impl std::error::Error for LeaderError {}
 
+/// A current voter with a fresh, capacity-bound observation. Ranking a
+/// maintenance handoff never grants permission to transfer leadership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffCandidate {
+    pub node: NodeId,
+    pub member: MemberId,
+    pub leaders: u32,
+    pub capacity: u32,
+}
+
+impl HandoffCandidate {
+    fn compare(&self, other: &Self, scope: &GroupHistory) -> std::cmp::Ordering {
+        // Compare projected fractions exactly, including at u32::MAX.
+        ((u64::from(self.leaders) + 1) * u64::from(other.capacity))
+            .cmp(&((u64::from(other.leaders) + 1) * u64::from(self.capacity)))
+            .then_with(|| rank_group(scope, other.node).cmp(&rank_group(scope, self.node)))
+            .then_with(|| self.node.cmp(&other.node))
+    }
+}
+
+/// Rank eligible survivors of a required handoff by projected utilization.
+/// The caller binds each observation to the current voter and must recheck
+/// its boot, term, configuration, capacity and progress at admission.
+pub fn select_handoff(
+    scope: &GroupHistory,
+    source: NodeId,
+    candidates: impl IntoIterator<Item = HandoffCandidate>,
+) -> Option<HandoffCandidate> {
+    candidates
+        .into_iter()
+        .filter(|target| target.node != source && target.leaders < target.capacity)
+        .min_by(|left, right| left.compare(right, scope))
+}
+
+impl From<&LeaderSample> for HandoffCandidate {
+    fn from(sample: &LeaderSample) -> Self {
+        Self {
+            node: sample.binding.node,
+            member: sample.binding.member,
+            leaders: sample.leaders,
+            capacity: sample.leader_capacity,
+        }
+    }
+}
+
 /// Select one current voter with fresh compatible applied/caught-up state.
 /// Normal balancing must strictly reduce peak leader utilization after the
 /// move, without reversing the relative load of the two nodes. Draining may
@@ -140,6 +187,7 @@ pub fn select_leader(
     }
     let c = u128::from(current.leaders);
     let capacity = u128::from(current.leader_capacity);
+    let history = GroupHistory::from(&view.scope);
     let candidate = samples
         .iter()
         .filter(|target| {
@@ -168,12 +216,7 @@ pub fn select_leader(
             })
         })
         .min_by(|left, right| {
-            ((u128::from(left.leaders) + 1) * u128::from(right.leader_capacity))
-                .cmp(&((u128::from(right.leaders) + 1) * u128::from(left.leader_capacity)))
-                .then_with(|| {
-                    rank(&view.scope, right.binding.node).cmp(&rank(&view.scope, left.binding.node))
-                })
-                .then_with(|| left.binding.node.cmp(&right.binding.node))
+            HandoffCandidate::from(*left).compare(&HandoffCandidate::from(*right), &history)
         });
     Ok(candidate.map(|target| LeaderMove {
         scope: view.scope.clone(),
