@@ -37,9 +37,23 @@ pub(super) use disaster_fixture::{
     topology_wins,
 };
 
+// A partially configured campaign must fail closed instead of exercising memory.
+pub(super) fn rustfs_requested() -> bool {
+    ["ENDPOINT", "BUCKET", "PREFIX"]
+        .iter()
+        .any(|key| std::env::var_os(format!("CELLAR_CELL_GROUPS_RUSTFS_{key}")).is_some())
+}
+
+pub(super) fn observed(case: &str, rooted: bool) {
+    let mode = if rooted { "extents" } else { "materialized" };
+    eprintln!("CG-13 RustFS {case} {mode}");
+}
+
 pub(super) fn backend(case: &str, rooted: bool) -> Result<Arc<dyn object_store::ObjectStore>> {
-    if std::env::var_os("CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT").is_some() {
-        rustfs::store(case, rooted)
+    if rustfs_requested() {
+        let store = rustfs::store(case, rooted)?;
+        observed(case, rooted);
+        Ok(store)
     } else {
         Ok(Arc::new(object_store::memory::InMemory::new()))
     }

@@ -4,7 +4,8 @@
 use super::*;
 use cellar::raft::hosting::{
     Catalog, CatalogError, CatalogOptions, FleetCatalogError, FleetRequestIdentity, InitialMember,
-    RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
+    LogOpenMode, NodeRaft, RaftCellsOperator, RaftPeerNode, ReopenedManagedCellGroupTransition,
+    RuntimeError,
 };
 use cellar::raft::verification::{
     cell_groups::{cell_routing_key, TransitionPhase},
@@ -291,21 +292,89 @@ async fn stop_transfer_destination(
     Ok(())
 }
 
-// Allocate the fixture's composite future outside the caller's poll frame.
-// Real S3 adds HTTP stack below retained startup.
-fn exercise(
-    cluster: &mut ManagedCluster,
-    rooted: bool,
-    decision: Decision,
-) -> impl std::future::Future<Output = Result<Option<GroupHistory>>> + '_ {
-    Box::pin(exercise_inner(cluster, rooted, decision))
+async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
+    fixture: &Fixture,
+    root: R,
+    mode: LogOpenMode,
+    generation: u8,
+) -> Result<(R, Node, RaftCells, RaftPeerNode)> {
+    let fixture = fixture.clone();
+    let domain = fixture.domain.clone();
+    // Keep retained boot off the transition scenario's polling stack.
+    let boot = domain.spawn(Box::pin(async move {
+        let node = start_node(
+            root.as_ref(),
+            fixture.application.clone(),
+            &fixture.spec.label,
+        )
+        .await?;
+        let result = Box::pin(async {
+            let (mut config, services) = fixture.config(&node, mode, generation).await?;
+            crate::managed_fixture::archives::configure(&mut config);
+            let peer = config.peers[0].clone();
+            Box::pin(NodeRaft::new(&node).start_raft_cells(config, services))
+                .await
+                .map(|host| (host, peer))
+                .context("open the retained voter Raft host")
+        })
+        .await;
+        match result {
+            Ok((host, peer)) => Ok((root, node, host, peer)),
+            Err(error) => {
+                let stopped = node.shutdown(ShutdownMode::Preserve).await;
+                Err(error.context(format!(
+                    "start retained voter {} at process generation {generation}, shutdown={stopped:?}",
+                    fixture.spec.label
+                )))
+            }
+        }
+    }))?;
+    boot.await?
 }
 
-async fn exercise_inner(
+struct PendingMerge {
+    directory: RangeDirectory,
+    cells: Vec<CellHistory>,
+    recovery_barrier: RecoveryPoint,
+    check_child_fence: bool,
+}
+
+// Finish polling the split before starting the merge. Keeping both controller
+// frames on the stack leaves too little room for cold archive reads in debug
+// builds. Keep both phases in the same task for the operator and effect scopes.
+async fn exercise(
     cluster: &mut ManagedCluster,
     rooted: bool,
     decision: Decision,
 ) -> Result<Option<GroupHistory>> {
+    let Some(next) = split(cluster, rooted, decision).await? else {
+        return Ok(None);
+    };
+    merge::run(
+        cluster,
+        &next.directory,
+        next.cells,
+        rooted,
+        next.recovery_barrier,
+        next.check_child_fence,
+    )
+    .await
+}
+
+// Construct the split future outside the caller's poll frame.
+fn split(
+    cluster: &mut ManagedCluster,
+    rooted: bool,
+    decision: Decision,
+) -> impl std::future::Future<Output = Result<Option<PendingMerge>>> + '_ {
+    Box::pin(exercise_split(cluster, rooted, decision))
+}
+
+async fn exercise_split(
+    cluster: &mut ManagedCluster,
+    rooted: bool,
+    decision: Decision,
+) -> Result<Option<PendingMerge>> {
     let fixture = &cluster.fixtures[0];
     let fleet = &fixture.catalog;
     let directory = &cluster.directory;
@@ -779,17 +848,12 @@ async fn exercise_inner(
                 recovery_barrier,
                 check_child_fence,
                 ..
-            } => {
-                merge::run(
-                    cluster,
-                    directory,
-                    cells,
-                    rooted,
-                    recovery_barrier,
-                    check_child_fence,
-                )
-                .await
-            }
+            } => Ok(Some(PendingMerge {
+                directory: directory.clone(),
+                cells,
+                recovery_barrier,
+                check_child_fence,
+            })),
             _ => Ok(None),
         };
     }

@@ -48,7 +48,11 @@ mod formal;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_disaster_blocks_old_lifecycle() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(formal::cancel_import(rooted)).await?;
+        Box::pin(formal::cancel_import(
+            rooted,
+            formal::backend("managed-disaster-cancel-import", rooted)?,
+        ))
+        .await?;
         Box::pin(formal::import(
             rooted,
             formal::backend("managed-disaster-old-lifecycle", rooted)?,
@@ -170,15 +174,13 @@ async fn rustfs_stable_disaster_preserves_late_archive_write() -> Result<()> {
 async fn transition_disaster_selects_complete_closure() -> Result<()> {
     use bootstrap::transition::RecoveryPoint;
     for rooted in [false, true] {
-        for point in [
-            RecoveryPoint::UnpublishedParents,
-            RecoveryPoint::PublishedChildren,
+        for (point, case) in [
+            (RecoveryPoint::UnpublishedParents, "formal-parent-cuts"),
+            (RecoveryPoint::PublishedChildren, "formal-child-tails"),
         ] {
-            Box::pin(bootstrap::transition::qualify_disaster(
-                rooted,
-                Arc::new(catalog_fault::Store::default()),
-                point,
-            ))
+            Box::pin(with_formal_store(case, rooted, |store| {
+                bootstrap::transition::qualify_disaster(rooted, store, point)
+            }))
             .await
             .with_context(|| format!("managed disaster {point:?}, extents={rooted}"))?;
         }
@@ -189,10 +191,16 @@ async fn transition_disaster_selects_complete_closure() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disaster_retry_and_old_token_refusal() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(bootstrap::transition::qualify_disaster(
+        Box::pin(with_formal_store(
+            "formal-seeded-retries",
             rooted,
-            Arc::new(catalog_fault::Store::default()),
-            bootstrap::transition::RecoveryPoint::PublishedChildren,
+            |store| {
+                bootstrap::transition::qualify_disaster(
+                    rooted,
+                    store,
+                    bootstrap::transition::RecoveryPoint::PublishedChildren,
+                )
+            },
         ))
         .await
         .with_context(|| format!("seeded command retries and old tokens, extents={rooted}"))?;
@@ -249,10 +257,9 @@ async fn rustfs_transition_disaster_selects_complete_closure() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disaster_outbox_ambiguity_refuses() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(qualify_outbox(
-            rooted,
-            Arc::new(catalog_fault::Store::default()),
-        ))
+        Box::pin(with_formal_store("formal-outbox", rooted, |store| {
+            qualify_outbox(rooted, store)
+        }))
         .await
         .with_context(|| format!("managed uncertain outbox recovery, extents={rooted}"))?;
     }
@@ -269,6 +276,24 @@ async fn rustfs_disaster_outbox_ambiguity_refuses() -> Result<()> {
         .await
         .with_context(|| format!("RustFS uncertain outbox recovery, extents={rooted}"))?;
     }
+    Ok(())
+}
+
+// Local CI still exercises the fault model in memory. A campaign always
+// reopens the real store in the cold operator, in addition to the live voters.
+async fn with_formal_store<Work: std::future::Future<Output = Result<()>>>(
+    case: &str,
+    rooted: bool,
+    work: impl FnOnce(Arc<fault::Store>) -> Work,
+) -> Result<()> {
+    if !formal::rustfs_requested() {
+        return work(Arc::new(fault::Store::default())).await;
+    }
+    with_operator_store(case, rooted, |store| {
+        work(Arc::new(fault::Store::around(store)))
+    })
+    .await?;
+    formal::observed(case, rooted);
     Ok(())
 }
 

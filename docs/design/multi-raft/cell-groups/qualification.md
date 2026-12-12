@@ -454,9 +454,13 @@ reclamation barrier and create it again. Importing an extent replaces a file
 shorter than its identity. The restart helper retires reopened inventory as host
 startup does.
 
-The broader CG-15 cases still require the transition publication, seal,
-activation, park and wake process cuts, combined public primitive histories and
-the physical campaign profiles.
+The six CG-15 entry points require explicit external runs. Use the exact
+selectors from the plan, including `--ignored` and `--show-output`. The
+reclaim case runs physical reclamation and transition recovery against
+RustFS. The crash and history cases combine retained inputs with live
+subprocess and history controls. The other three cases check the retained
+disaster, load, wake, soak and domain profiles. The validators cannot
+produce the missing process cuts, primitive histories or physical runs.
 
 ## Required fault schedule
 
@@ -927,8 +931,10 @@ protocol, add old format readers or waive pending obligations after undeploy.
 
 CG17-01 owns the following outputs. The starter catalog, report schema,
 independent gate and compiled export audit are present, and every compiled
-export is classified. The catalog's `partial` status blocks acceptance until
-every CG-17 case has required cells and real evidence producers are delivered.
+export is classified. Every workload case has required cells. Cases 20
+and 31 verify the report and the validator itself. The catalog remains
+`partial` pending real drivers and review. A complete matrix definition
+alone cannot qualify the deployment.
 [SDK export classification](sdk-export-classification.md) records how exports
 were assigned to entries, and the owner decisions that moved the others out of
 `cellar::sdk`:
@@ -1030,6 +1036,54 @@ one-test outputs must be hashed and retained. Every command in `plan.py show`
 verification must appear with exit zero. Earlier failed runs stay in the run
 directory and are described in the final report; do not aggregate passes across
 different binaries into one task record.
+
+### External recovery and campaign inputs
+
+Run `tools/multi-raft/cell_groups.py` with `--suite cg13-recovery` or
+`--suite cg15-reclaim`, an owned `--backend` and a fresh `--output` directory.
+Each invocation captures native test logs and isolates its RustFS data.
+CG-13 requires the exact store observations for both image modes under
+`--show-output`, including cancellation and cold operator verification.
+A memory-only CI run cannot satisfy the task. Keep the separate
+36-deployment `rustfs_disaster` report.
+
+Before running the remaining CG-15 cases or CG-17 case 20, export
+`CELLAR_CELL_GROUPS_CAMPAIGN_RECORD` pointing to a repository-relative
+input record. Use the task record fields above at a clean HEAD, with
+the artifact references available before the test outputs are collected.
+Use the CG-16 record for its combined rerun. To diagnose one input directly,
+run the following from the repository root.
+
+```sh
+python3 docs/design/multi-raft/cell-groups/plan.py campaign-case \
+  load_and_wake_profiles_complete "$CELLAR_CELL_GROUPS_CAMPAIGN_RECORD"
+```
+
+The profile cases read `profiles` and `qualified_executable_sha256`.
+The history and complete coverage cases use the primitive report,
+source inventory and primitive test digest described above. The final
+task check independently verifies the retained evidence and exact logs.
+
+CG-15 and CG-16 also require a `crash_cuts` artifact with `path` and
+`sha256`. Its JSON contains `source_revision` and a `traces` array of
+artifact references, one per cut in `plan.py`'s `CRASH_CUTS` for each
+of `materialized` and `extents`. Each trace binds `source_revision`,
+`image_mode`, `cut`, the retained `executable` artifact and an ordered
+`events` array. Each event has a `kind` and a `launch_id`.
+
+| Kind | Required observations |
+| --- | --- |
+| `started` | A unique launch, `disk` identity and `executable_sha256` |
+| `held` | Same launch, selected `cut` and `acknowledged_sha256` for the acknowledged state |
+| `reaped` | Same launch with `signal` 9 from the owned child wait result |
+| `reopened` | New unique launch on the same `disk` with the same `executable_sha256` |
+| `verified` | Restart launch, matching `replayed_sha256`, zero `duplicate_callbacks`, `partial_admission` false and `joined` true |
+
+The release envelope binds the matrix digest. Retain the original
+observations from the owned process harness. Synthetic verifier fixtures
+cannot establish that a process was killed or that its disks recovered.
+
+### Release binaries
 
 For CG-16, retain the exact binaries as well as their digests. The release
 record's `executables` object has three members, each a repository-relative

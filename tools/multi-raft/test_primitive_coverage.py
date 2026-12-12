@@ -15,21 +15,6 @@ import unittest.mock
 
 import primitive_coverage as coverage
 
-# CG-17 cases that no required cell names yet. A reviewed catalog refuses them,
-# so the reviewed fixture qualifies the plan without them. Remove a case here
-# when the inventory and requirements give it cells.
-UNSPECIFIED_CASES = frozenset({
-    "primitives_async_callbacks_commit_and_retry",
-    "primitives_async_nested_transactions_and_output_gates",
-    "primitives_blob_filesystem_recovery_closure",
-    "primitives_capability_inventory_and_deployment_bounds",
-    "primitives_due_work_recovery_without_requests",
-    "primitives_external_execution_fence_and_reconciliation",
-    "primitives_receipt_retention_pruning_and_recreation",
-    "primitives_schema_definition_and_deployment_changes",
-})
-
-
 def successor_cut(voters):
     schemas = {name: coverage.sha(name.encode()) for name in ("probe", "events", "catalog")}
     return {"selection": "successor", "stopped_ns": 1, "started_ns": 2, "ready_ns": 3,
@@ -78,6 +63,9 @@ def clock_cut(before, after):
 
 
 def fault_kinds(faults):
+    for _, order, _ in coverage.SCOPED_SCENARIOS.values():
+        if faults == set(order):
+            return list(order)
     physical = [kind for kind in coverage.LEADER_FAULT_ORDER if kind in faults]
     return sorted(set(faults) - set(physical) - {"process-resumed"}) + physical + (
         ["process-resumed"] if "process-resumed" in faults else [])
@@ -849,12 +837,10 @@ class CoverageTests(unittest.TestCase):
         package = coverage.ROOT / coverage.PACKAGE
         tasks = json.loads((package / "tasks.json").read_bytes())
         task = next(task for task in tasks["tasks"] if task["id"] == "CG-17")
-        task["test_cases"] = [case for case in task["test_cases"] if case["name"] not in UNSPECIFIED_CASES]
         cls.tasks = cls.encode(tasks)
         cls.cases = {case["name"] for case in task["test_cases"]}
         cls.contracts = {name: (package / name).read_bytes() for name in coverage.CONTRACTS}
-        # Only this synthetic fixture uses a reviewed catalogue. The checked-in
-        # partial inventory must refuse even this otherwise complete report.
+        # The synthetic fixture exercises all current cases without changing the source inventory.
         cls.inventory = json.loads(cls.contracts["primitive-inventory.json"])
         cls.inventory["status"] = "reviewed"
         cls.inventory["unclassified"] = []
@@ -1127,7 +1113,7 @@ class CoverageTests(unittest.TestCase):
                 records.extend(clock_rows)
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
-                      if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
+                      if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster", "closure")
                       else []}
             test = binaries["test"]["artifact"]["path"]
             events = [docker_event("container", "create", process_ids[0],
@@ -1221,7 +1207,7 @@ class CoverageTests(unittest.TestCase):
 
     def test_partial_inventory_cannot_qualify(self):
         contracts = dict(self.contracts)
-        contracts["primitive-inventory.json"] = (coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes()
+        contracts["primitive-inventory.json"] = self.encode(dict(self.inventory, status="partial"))
         with self.assertRaisesRegex(coverage.CoverageError, "inventory is incomplete"):
             self.verify(self.report(), contracts)
 
@@ -1496,12 +1482,58 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_scoped_obligations_cannot_be_removed_or_reassigned(self):
+        for key in coverage.SCOPED_SCENARIOS:
+            for field in ("entries", "faults", "case"):
+                contracts = dict(self.contracts)
+                requirements = json.loads(contracts["primitive-coverage-requirements.json"])
+                requirement = requirements["scoped_scenarios"][key]
+                if field == "case":
+                    requirement[field] = "primitives_storage_sql_kv_atomicity"
+                else:
+                    requirement[field].pop()
+                contracts["primitive-coverage-requirements.json"] = self.encode(requirements)
+                with self.subTest(key=key, field=field), self.assertRaisesRegex(
+                        coverage.CoverageError, "scoped primitive fault schedule"):
+                    coverage.load_contracts(contracts, self.cases)
+
+    def test_scoped_cases_require_every_declared_entry_path_and_axis(self):
+        for scenario, (case, faults, entries) in coverage.SCOPED_SCENARIOS.items():
+            rows = [row for row in self.expected.values() if row[1] == scenario]
+            entries = {entry["id"] for entry in self.inventory["entries"]
+                       if entry.get("native_entry", entry["id"]) in entries}
+            self.assertEqual({entry["id"] for entry, *_ in rows}, entries)
+            self.assertEqual({name for _, _, name, _, _ in rows}, {case})
+            for entry in entries:
+                selected = [(config, required) for item, _, _, config, required in rows if item["id"] == entry]
+                paths = next(item["paths"] for item in self.inventory["entries"] if item["id"] == entry)
+                self.assertEqual(len(selected), len(paths) * 16)
+                self.assertEqual({config["path"] for config, _ in selected}, set(paths))
+                self.assertTrue(all(required == set(faults) for _, required in selected))
+
+    def test_idle_recovery_requires_ordered_faults_without_request_traffic(self):
+        case, order, _ = coverage.SCOPED_SCENARIOS["due-work"]
+        run = next(run for run in self.runs if run["case"] == case)
+        observation = json.loads((self.root / run["observations"]["path"]).read_bytes())
+        config = run["configuration"]
+        binaries = self.binaries[config["feature"]]
+        for kinds, reason in (
+                ((order[1], order[0], *order[2:]), "scoped fault order"),
+                ((order[0], *order), "repeated observation"),
+                ((order[0], "client-request", *order[1:]), "Client traffic")):
+            events = [dict(observation["events"][0], kind=kind, sequence=i)
+                      for i, kind in enumerate(kinds, 1)]
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(coverage.CoverageError, reason):
+                coverage.check_observations(dict(observation, events=events), config, binaries,
+                                            self.revision, case, set(order))
+
     def test_reviewed_catalog_needs_cells_for_every_case_but_the_verifiers(self):
         moved = json.loads(self.contracts["primitive-inventory.json"])
-        next(entry for entry in moved["entries"] if entry["id"] == "workflow").update(
-            case="primitives_event_stream_outbox_inbox_replay")
-        planned = self.cases | UNSPECIFIED_CASES
-        for name, inventory, cases in (("entry moved off its only case", moved, self.cases),
+        for entry in moved["entries"]:
+            if entry["case"] == "primitives_workflow_steps_waits_retries_and_cancel":
+                entry["case"] = "primitives_event_stream_outbox_inbox_replay"
+        planned = self.cases | {"primitives_fixture_case_without_cells"}
+        for name, inventory, cases in (("all workflows moved off their case", moved, self.cases),
                                        ("planned case without cells", self.inventory, planned)):
             contracts = dict(self.contracts)
             contracts["primitive-inventory.json"] = self.encode(inventory)

@@ -189,6 +189,47 @@ def read_host_package(content):
     return name
 
 
+DISASTER_STORES = {
+    "managed_disaster_blocks_old_lifecycle": ("managed-disaster-cancel-import", "managed-disaster-old-lifecycle"),
+    "fence_all_possible_old_writers": ("fence-old-writers-resume", "fence-old-writers-topology"),
+    "all_disks_deleted_restore_all_cells": ("all-disks-deleted",),
+    "transition_disaster_selects_complete_closure": ("formal-parent-cuts", "formal-child-tails"),
+    "disaster_retry_and_old_token_refusal": ("formal-seeded-retries",),
+    "disaster_outbox_ambiguity_refuses": ("formal-outbox",),
+}
+PROFILE_CASES = {
+    "rustfs_zero_quorum_transition_matrix": {"rustfs_disaster"},
+    "load_and_wake_profiles_complete": {"idle_density", "mixed_quorum", "mixed_s3", "hot_cold",
+                                        "split_merge", "hibernate_wake"},
+    "soak_and_domain_loss_history": {"soak_24h", "independent_domain_loss"},
+}
+CRASH_CASE = "all_new_durable_crash_cuts"
+HISTORY_CASE = "history_oracle_rejects_cross_cell_loss"
+RECLAIM_CASE = "rustfs_reclaim_and_transition_recovery"
+COVERAGE_CASE = "primitives_complete_coverage_evidence"
+FAULT_CASES = set(PROFILE_CASES) | {CRASH_CASE, HISTORY_CASE, RECLAIM_CASE}
+CRASH_CUTS = {"image-sync", "manifest-sync", "marker-commit", "enrollment", "snapshot-install",
+              "archive-publication", "reclaim", "seal-authorization", "parent-seal", "child-seed",
+              "root-publication", "activation", "retirement", "park", "wake-generation-closure"}
+
+
+def exact_arguments(task, name):
+    args = [name, "--exact", "--test-threads=1"]
+    if task["id"] == "CG-15" or name == COVERAGE_CASE:
+        # External cases are explicitly invoked, never credited as ignored.
+        args.append("--ignored")
+    if task["id"] in ("CG-13", "CG-15") or name == COVERAGE_CASE:
+        args.append("--show-output")
+    return args
+
+
+def check_stores(output, name):
+    expected = sorted(f"CG-13 RustFS {label} {mode}" for label in DISASTER_STORES[name]
+                      for mode in ("materialized", "extents"))
+    require(sorted(line for line in output.splitlines() if line.startswith("CG-13 RustFS ")) == expected,
+            f"Missing or duplicate RustFS store observations for {name}")
+
+
 def test_command(task, toolchain, host_package):
     return cargo(toolchain, "test", "-p", host_package, "--test", task["test_target"], "--locked", "--")
 
@@ -197,7 +238,7 @@ def task_commands(task, toolchain, host_package):
     test = test_command(task, toolchain, host_package)
     commands = [cargo(toolchain, "check", "-p", host_package, "-p", "cellar-logic", "--all-targets", "--locked"),
                 test + ["--list"]]
-    commands.extend(test + [case["name"], "--exact", "--test-threads=1"] for case in task["test_cases"])
+    commands.extend(test + exact_arguments(task, case["name"]) for case in task["test_cases"])
     commands.extend([cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
                      cargo(toolchain, "clippy", "-p", host_package, "-p", "cellar-logic", "--all-targets",
                            "--locked", "--", "-D", "warnings")])
@@ -313,6 +354,10 @@ def validate_contract(manifest, baseline, profiles, root):
     for tid in ("CG-15", "CG-16"):
         require("CG-17" in by_id[tid]["depends_on"],
                 f"{tid}: full primitive compatibility must gate qualification and cutover")
+    for tid, expected_names in (("CG-13", DISASTER_STORES.keys()), ("CG-15", FAULT_CASES)):
+        require({case["name"] for case in by_id[tid]["test_cases"]} == expected_names,
+                f"{tid}: incomplete recovery or fault cases")
+    require(set.union(*PROFILE_CASES.values()) == PROFILE_IDS, "Unassigned campaign profile")
     release = by_id["CG-16"]
     require("CG-15" in release["depends_on"], "CG-16: CG-15 must gate release qualification")
     require(release["capability"] == "release" and release["test_target"] == "native_cell_groups_release"
@@ -580,6 +625,83 @@ def check_release_regressions(outputs, toolchain, package):
                 f"Release regression did not pass tests: {shlex.join(argv)}")
 
 
+def check_crash_cuts(record, root):
+    """Check each owned child and its independent retained-disk recovery observation."""
+    item = record.get("crash_cuts")
+    campaign = read_json(artifact(root, item))
+    revision = record["source_revision"]
+    require(isinstance(campaign, dict) and campaign.get("source_revision") == revision,
+            "Crash campaign source mismatch")
+    require(isinstance(campaign.get("traces"), list), "Missing process cut traces")
+    missing = {(mode, cut) for mode in ("materialized", "extents") for cut in CRASH_CUTS}
+    launches = set()
+    for trace in campaign["traces"]:
+        row = read_json(artifact(root, trace))
+        require(isinstance(row, dict) and nonempty(row.get("image_mode")) and nonempty(row.get("cut")),
+                "Invalid process cut")
+        key = (row.get("image_mode"), row.get("cut"))
+        require(key in missing, "Duplicate or unknown process cut")
+        missing.remove(key)
+        require(row.get("source_revision") == revision, "Process cut source mismatch")
+        executable = row.get("executable")
+        artifact(root, executable)
+        events = row.get("events")
+        require(isinstance(events, list) and all(isinstance(e, dict) for e in events)
+                and [e.get("kind") for e in events] == ["started", "held", "reaped", "reopened", "verified"],
+                "Incomplete process cut sequence")
+        start, held, reaped, reopened, verified = events
+        launch = start.get("launch_id")
+        require(nonempty(launch) and launch not in launches and start.get("executable_sha256") == executable["sha256"]
+                and all(e.get("launch_id") == launch for e in (held, reaped))
+                and held.get("cut") == key[1] and type(reaped.get("signal")) is int and reaped["signal"] == 9,
+                "Missing owned process kill")
+        launches.add(launch)
+        require(nonempty(start.get("disk")) and reopened.get("disk") == start["disk"]
+                and nonempty(reopened.get("launch_id")) and reopened["launch_id"] not in launches
+                and verified.get("launch_id") == reopened["launch_id"]
+                and reopened.get("executable_sha256") == executable["sha256"], "Wrong retained restart")
+        launches.add(reopened["launch_id"])
+        require(matches_digest(held.get("acknowledged_sha256"))
+                and verified.get("replayed_sha256") == held["acknowledged_sha256"]
+                and type(verified.get("duplicate_callbacks")) is int and verified["duplicate_callbacks"] == 0
+                and verified.get("partial_admission") is False
+                and verified.get("joined") is True, "Unsafe process cut recovery")
+    require(not missing, f"Missing process cuts: {sorted(missing)}")
+    return item["sha256"]
+
+
+def matches_digest(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def campaign_case(name, record):
+    """Replay retained results before the enclosing task command log exists."""
+    manifest, _, profiles, _ = load()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    require(isinstance(record, dict) and record.get("format") == 1, "Invalid campaign record")
+    require(record.get("source_revision") == revision, "Campaign source is not HEAD")
+    require_release_inputs(ROOT, revision)
+    require(record["task_id"] in ({"CG-17", "CG-16"} if name == COVERAGE_CASE else {"CG-15", "CG-16"}),
+            "Wrong campaign task")
+    if name == CRASH_CASE:
+        check_crash_cuts(record, ROOT)
+    elif name in (HISTORY_CASE, COVERAGE_CASE):
+        check_primitive_evidence(record, manifest, ROOT)
+    else:
+        required = PROFILE_CASES[name]
+        seen = set()
+        by_id = {p["id"]: p for p in profiles["profiles"]}
+        for item in record["profiles"]:
+            report = read_json(artifact(ROOT, item))
+            pid = report["profile_id"]
+            require(pid in by_id and pid not in seen, "Unknown or duplicate profile")
+            seen.add(pid)
+            if pid in required:
+                check_profile(report, by_id[pid], digest(ROOT / PROFILE_MANIFEST), revision,
+                              ROOT, record["qualified_executable_sha256"])
+        require(required <= seen, f"Missing campaign profiles: {sorted(required - seen)}")
+
+
 def check_evidence(task, record, manifest, baseline, profiles, profile_digest, root):
     tid = task["id"]
     require(record.get("format") == 1 and record.get("task_id") == tid, "Wrong evidence task identity")
@@ -625,8 +747,10 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
         for case in item["test_cases"]:
             name = case["name"]
             require(re.search(rf"^{re.escape(name)}: test$", inventory, re.M), f"Case absent from inventory: {name}")
-            output = outputs[tuple(prefix + [name, "--exact", "--test-threads=1"])].read_text()
+            output = outputs[tuple(prefix + exact_arguments(item, name))].read_text()
             check_exact_pass(output, name)
+            if item["id"] == "CG-13":
+                check_stores(output, name)
     if tid == "CG-16":
         check_release_regressions(outputs, manifest["toolchain"], host_package)
     required_profiles = {p["id"] for p in profiles["profiles"] if p["required"]} if tid in {"CG-15", "CG-16"} else set()
@@ -645,6 +769,8 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
     missing = required_profiles - profile_results.keys()
     require(not missing, f"Missing required profile evidence: {sorted(missing)}")
     primitive = check_primitive_evidence(record, manifest, root) if tid in {"CG-17", "CG-15", "CG-16"} else None
+    if tid in ("CG-15", "CG-16"):
+        crash_digest = check_crash_cuts(record, root)
     if tid != "CG-16":
         return {"source_revision": revision}
     binaries = record.get("executables")
@@ -659,6 +785,7 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
         "format": 1,
         "source_revision": revision,
         "limitations": record["limitations"],
+        "crash_cuts_sha256": crash_digest,
         "test_executable_sha256": record["executable_sha256"],
         "qualified_executable_sha256": record["qualified_executable_sha256"],
         "profiles_sha256": profile_digest,
@@ -765,7 +892,7 @@ def brief(task, manifest, baseline, root):
     prefix = test_command(task, manifest["toolchain"], host_package)
     for n, step in enumerate(task["steps"], 1):
         lines.extend(["", f'### Step {n}', "", step["action"], "", "After implementation, verify these exact cases (each must select and pass one test):", "", "```sh"])
-        lines.extend(shlex.join(prefix + [name, "--exact", "--test-threads=1"]) for name in step["tests"])
+        lines.extend(shlex.join(prefix + exact_arguments(task, name)) for name in step["tests"])
         lines.append("```")
     lines.extend(["", "## Required behavior", ""])
     for case in task["test_cases"]:
@@ -863,7 +990,14 @@ def main():
     sub.add_parser("release").add_argument("--json", action="store_true", help="emit the verified release envelope")
     sub.add_parser("show").add_argument("task")
     sub.add_parser("preflight").add_argument("--task")
+    campaign = sub.add_parser("campaign-case")
+    campaign.add_argument("case", choices=sorted((FAULT_CASES - {RECLAIM_CASE}) | {COVERAGE_CASE}))
+    campaign.add_argument("record")
     args = parser.parse_args()
+    if args.command == "campaign-case":
+        campaign_case(args.case, read_json(within(ROOT, args.record)))
+        print(f"Verified campaign case {args.case}")
+        return 0
     if args.command == "index":
         manifest, _, _, _ = load()
         print(index_text(manifest), end="")

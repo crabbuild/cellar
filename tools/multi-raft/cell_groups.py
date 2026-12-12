@@ -1192,6 +1192,22 @@ SUITES = {
         "Host-native voters and fixture capacity. Phase-crash schedules, full effect continuity "
         "and permanent platform fencing remain separate gates.",
     ),
+    "cg13-recovery": (
+        "native_cell_groups_disaster",
+        ("managed_disaster_blocks_old_lifecycle", "fence_all_possible_old_writers",
+         "all_disks_deleted_restore_all_cells", "transition_disaster_selects_complete_closure",
+         "disaster_retry_and_old_token_refusal", "disaster_outbox_ambiguity_refuses"),
+        "CG-13 disaster cases on separate RustFS prefixes, including cold operator verification",
+        "The native fence is a fixture. Permanent launch revocation and the 36-deployment "
+        "rustfs_disaster profile require the dedicated campaign.",
+    ),
+    "cg15-reclaim": (
+        "native_cell_groups_faults",
+        ("rustfs_reclaim_and_transition_recovery",),
+        "CG-15 archive reclamation and retained transition restart on RustFS",
+        "This case covers the native reclaim and transition paths. The independent process "
+        "cuts, zero-quorum replacements, loads and soak require separate campaigns.",
+    ),
     "managed-disaster-retry": (
         "native_cell_groups_disaster",
         ("rustfs_disaster_retry_and_old_token_refusal",),
@@ -1698,7 +1714,8 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    isolated_cases = docker_suite or args.suite in ("binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
+    formal = args.suite in ("cg13-recovery", "cg15-reclaim")
+    isolated_cases = formal or docker_suite or args.suite in ("binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
@@ -1810,7 +1827,16 @@ def main():
                 # different declared minima. They must not inherit each other's
                 # catalog, receipts or archive state within the same campaign.
                 env["CELLAR_CELL_GROUPS_RUSTFS_PREFIX"] = f"{prefix}/case-{number:02}"
-            argv = cargo + ([selection] if number == 0 else [selection, "--exact", "--ignored", "--test-threads=1"])
+            argv = cargo + [selection]
+            if number and formal:
+                # Use the exact libtest selectors retained by plan.py. The
+                # disaster cases also run in CI, reclaim is external-only.
+                argv.extend(["--exact", "--test-threads=1"])
+                if args.suite == "cg15-reclaim":
+                    argv.append("--ignored")
+                argv.append("--show-output")
+            elif number:
+                argv.extend(["--exact", "--ignored", "--test-threads=1"])
             if (selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
@@ -1875,7 +1901,7 @@ def main():
                     env["CELLAR_CELL_GROUPS_QUEUE_CLI"] = str(operator_cli)
                 if args.suite == "ordinary-kv-bindings":
                     env["CELLAR_CELL_GROUPS_KV_CLI"] = str(operator_cli)
-            if args.suite in ("managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry"):
+            if args.suite in ("cg13-recovery", "managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry"):
                 current_operator = binaries / "cellar-perf-cell-group" if match else None
                 if current_operator is None or not current_operator.is_file():
                     raise RuntimeError("missing cold managed recovery operator provenance")
