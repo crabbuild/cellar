@@ -16,11 +16,15 @@ import shutil
 import subprocess
 import sys
 
+from cell_groups import cargo_target_directory
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("cell_group_plan", ROOT / "docs/design/multi-raft/cell-groups/plan.py")
 plan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(plan)
 NATIVE = {f"CG-{n:02}" for n in (*range(1, 13), 14)}
+# Targets using cell_group_managed_fixture.rs can invoke the Fleet operator.
+MANAGED = {"CG-07", "CG-09", "CG-10", "CG-11", "CG-12"}
 
 
 def git(*args):
@@ -64,11 +68,29 @@ def test_binary(output, target):
     return ROOT / paths[0]
 
 
-def execute(command, directory, index):
+def retain_operator(directory, prior):
+    # Cargo's shared build store and the checkout's CLI are distinct paths.
+    # Freeze the operator built by --list before launching any managed case.
+    source = cargo_target_directory(os.environ.copy()) / "debug" / "cellar"
+    digest = plan.digest(source)
+    if prior is None:
+        retained = directory / "cellar"
+        shutil.copy2(source, retained)
+        prior = {"path": retained.relative_to(ROOT).as_posix(), "sha256": digest}
+    plan.require(prior["sha256"] == digest, "Managed operator changed between targets")
+    plan.artifact(ROOT, prior)
+    return prior
+
+
+def execute(command, directory, index, operator=None):
     print(shlex.join(command), flush=True)
     output = directory / f"command-{index:03}.log"
     with output.open("xb") as log:
-        result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        env = os.environ.copy()
+        env.pop("CELLAR_RAFT_OPERATOR_CLI", None)
+        if operator is not None:
+            env["CELLAR_RAFT_OPERATOR_CLI"] = str(plan.artifact(ROOT, operator))
+        result = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     plan.require(result.returncode == 0, f"Command exited {result.returncode}, retained output at {output}")
     return {"argv": command, "exit_code": result.returncode, "output": output.relative_to(ROOT).as_posix(),
             "sha256": plan.digest(output)}
@@ -83,6 +105,7 @@ def run(tasks, manifest, baseline, profiles, host, name):
     environment = platform.platform() + " " + subprocess.check_output(
         ["cargo", "+" + manifest["toolchain"], "-V"], cwd=ROOT, text=True).strip()
     cache = {}
+    operator = None
     for task in tasks:
         records = []
         binary = None
@@ -91,7 +114,8 @@ def run(tasks, manifest, baseline, profiles, host, name):
         for command in plan.commands_for(task, manifest, host):
             key = tuple(command)
             if key not in cache:
-                cache[key] = execute(command, directory, len(cache))
+                managed_case = task["id"] in MANAGED and command[:len(prefix)] == prefix and binary is not None
+                cache[key] = execute(command, directory, len(cache), operator if managed_case else None)
             item = cache[key]
             records.append(item)
             if command[:len(prefix)] == prefix:
@@ -101,6 +125,8 @@ def run(tasks, manifest, baseline, profiles, host, name):
                     binary = directory / path.name
                     shutil.copy2(path, binary)
                     executable = plan.digest(binary)
+                    if task["id"] in MANAGED:
+                        operator = retain_operator(directory, operator)
                 else:
                     plan.require(binary and plan.digest(path) == executable, f"Test executable changed for {target}")
                     plan.check_exact_pass(output, command[len(prefix)])
@@ -110,6 +136,8 @@ def run(tasks, manifest, baseline, profiles, host, name):
                   "retained_test_binary": binary.relative_to(ROOT).as_posix(),
                   "executable_sha256": executable, "environment": environment, "source_inputs": inputs,
                   "commands": records, "limitations": "Scoped native checks only. No deployment or release evidence."}
+        if task["id"] in MANAGED:
+            record["retained_operator_cli"] = operator
         plan.check_evidence(task, record, manifest, baseline, profiles, plan.digest(plan.PACKAGE / "profiles.json"), ROOT)
         destination = directory / (task["id"] + "-record.json")
         destination.write_text(json.dumps(record, indent=2) + "\n")

@@ -48,6 +48,31 @@ class NativeRecords(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     gates.execute(["cargo", "check"], Path(tmp), 0)
 
+    def test_managed_cases_use_only_the_verified_operator(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gates, "ROOT", Path(tmp)), \
+                patch.object(gates, "cargo_target_directory", return_value=Path(tmp) / "target"), \
+                patch.dict(gates.os.environ, CELLAR_RAFT_OPERATOR_CLI="/unrelated"), \
+                patch.object(gates.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as child:
+            root = Path(tmp)
+            cli = root / "target/debug/cellar"
+            cli.parent.mkdir(parents=True)
+            cli.write_bytes(b"operator")
+            out = root / "record"
+            out.mkdir()
+            gates.execute(["cargo", "test", "--", "--list"], out, 0)
+            self.assertNotIn("CELLAR_RAFT_OPERATOR_CLI", child.call_args.kwargs["env"])
+            retained = gates.retain_operator(out, None)
+            cli.write_bytes(b"changed after listing")
+            gates.execute(["cargo", "test", "--", "case"], out, 1, retained)
+            frozen = Path(child.call_args.kwargs["env"]["CELLAR_RAFT_OPERATOR_CLI"])
+            self.assertEqual(frozen.read_bytes(), b"operator")
+            with self.assertRaisesRegex(gates.plan.PlanError, "changed between targets"):
+                gates.retain_operator(out, retained)
+            frozen.write_bytes(b"changed archive")
+            with self.assertRaisesRegex(gates.plan.PlanError, "Artifact hash mismatch"):
+                gates.execute(["cargo", "test", "--", "case"], out, 2, retained)
+            self.assertEqual(child.call_count, 2)
+
     def test_refuses_dirty_source_or_reused_directory(self):
         with patch.object(gates, "git", return_value=b" M Cargo.toml"):
             with self.assertRaisesRegex(gates.plan.PlanError, "clean checkout"):
@@ -69,7 +94,7 @@ class NativeRecords(unittest.TestCase):
                 binary = root / (task["test_target"] + "-123abc")
                 binary.write_bytes(b"fixture")
 
-                def execute(command, directory, index):
+                def execute(command, directory, index, operator=None):
                     output = directory / f"{index}.log"
                     log = "synthetic successful check"
                     if command[:len(prefix)] == prefix:

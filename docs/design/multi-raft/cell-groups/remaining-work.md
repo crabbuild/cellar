@@ -60,6 +60,31 @@ physical leader loss and independent ledger reconciliation.
 cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
 ```
 
+### Native development results at `e5a550fd4`
+
+The four CG-10 split and merge cases passed across two serial nextest runs.
+The first run passed the whole-cell split and partial merge checks. A child
+launch failed with a malformed Mach-O error in the adjacency case. The
+precopy case received empty CLI output. Both passed with a private, byte-for-byte
+copy of the checkout's verified operator CLI. Reproduce all four under the
+[native recorder](README.md#reproducing-native-records) before accepting CG-10.
+
+The Fleet workflow test, the formal entry-point check and four in-process
+RF3 checks passed on the default stack. They cover clock rewind, a committed
+event across a deadline, pending compensation after restart and compensation
+during live transfer. Starting the replacement cluster in a joined domain
+task resolved the observed stack overflow in the restart fixture.
+
+The loopback RustFS development run passed the sealed-source archive and
+clock-rewind checks. Both compensation cases and the event case initially
+stopped at catalog confirmation. With separate fresh servers, live transfer
+passed, restart returned `Unconfirmed` while starting retained voter 0, and
+the event case hit an ambiguous enrollment deadline before the command.
+These runs shared the host with other builds. Repeat without concurrent
+builds and capture catalog and enrollment timing before attributing either
+failure. Preserve the original proposal for any reconciliation. Neither the
+local backend nor a successful retry establishes deployment acceptance.
+
 ## Audit on main `4135487d6` — 2026-12-01
 
 Main `4135487d6` adds the runner contract (#251) to `2b52606d6`. CG-01–12 and
