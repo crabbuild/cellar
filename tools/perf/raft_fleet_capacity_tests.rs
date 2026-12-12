@@ -31,8 +31,10 @@ async fn capacity_retry() -> Result<()> {
         &class,
     )?;
     let application = counter::application(counter, class)?;
+    let mut staged = config();
+    staged.nodes = 6;
     let managed =
-        Arc::new(Managed::open(bucket.clone(), config(), namespace, "Counter", true).await?);
+        Arc::new(Managed::open(bucket.clone(), staged, namespace, "Counter", true).await?);
     managed
         .bootstrap(&root.path().join("initialization"))
         .await?;
@@ -133,6 +135,7 @@ async fn capacity_retry() -> Result<()> {
         )?,
         turn: Mutex::new(()),
         recovery: std::sync::Mutex::new(None),
+        topology: std::sync::Mutex::new(None),
     };
     let view = wait_trust(&managed, &cells, id).await?.view;
     // Trusted fixture inputs exercise admission, not measured platform qualification.
@@ -162,6 +165,7 @@ async fn capacity_retry() -> Result<()> {
     .context("qualify native fixture through lab API")?;
     wait_trust(&managed, &cells, id).await?;
     let cut = managed.catalog.read(TIMEOUT).await?;
+    ensure!(api.command(Command::InstallOrigins).await.is_err());
     let request = FleetCapacityRequest {
         identity: managed.config.request(102, cut.revision()),
         attestation: evidence,
@@ -197,6 +201,8 @@ async fn capacity_retry() -> Result<()> {
         .await
         .context("prepare committed activation receipt")?;
     let applied = managed.catalog.read(TIMEOUT).await?.revision();
+    let origins = api.command(Command::InstallOrigins).await?;
+    ensure!(origins["origins"] == json!([]) && origins["revision"] == applied);
     let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await? else {
         anyhow::bail!("native fixture did not join");
     };

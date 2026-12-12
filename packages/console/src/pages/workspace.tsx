@@ -52,10 +52,12 @@ import { useSession } from "@/lib/session"
 
 const SqlWorkbench = lazy(() => import("@/components/sql-workbench"))
 const KvWorkspace = lazy(() => import("@/components/kv-workspace"))
+const BlobWorkspace = lazy(() => import("@/components/blob-workspace"))
 
 const resourceTitles: Record<string, string> = {
   sql: "SQL databases",
   kv: "Key-value",
+  blobs: "Blob buckets",
   queues: "Queues",
   workflows: "Workflows",
   cron: "Cron schedules",
@@ -187,6 +189,20 @@ function ResourceWorkspace({ kind }: { kind: string }) {
         {kind === "kv" ? (
           <Suspense fallback={<p role="status">Loading KV explorer…</p>}>
             <KvWorkspace
+              target={{
+                fleet,
+                application,
+                binding,
+                identity: resource?.identity,
+              }}
+              canRead={canRead}
+              canWrite={canWrite}
+            />
+          </Suspense>
+        ) : null}
+        {kind === "blobs" ? (
+          <Suspense fallback={<p role="status">Loading Blob browser…</p>}>
+            <BlobWorkspace
               target={{
                 fleet,
                 application,

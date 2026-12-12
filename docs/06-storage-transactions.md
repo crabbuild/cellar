@@ -130,6 +130,101 @@ executing atomic file tools. Qualification remains
 [in progress](design/per-cell-filesystem-implementation-status.md); core file
 access has no mounting or execution dependency.
 
+## Opt-in cell storage handles
+
+Register `cell_storage::Capabilities` against a root cell class to expose
+`cell_kv()`, `cell_sql()`, or `cell_workflows()` on its `Context` and `Storage`.
+Transaction callbacks receive a `TransactionStorage` view with `tx.kv()`,
+`tx.sql()`, `tx.fs()`, and `tx.workflow()`.
+Enable whichever handles the class needs. `Registry::cell_storage` takes the
+name of an already registered native class. `RaftClass::cell_storage` adds the
+declaration to the class compatibility digest. `Registry::filesystem` and
+`RaftClass::filesystem` take the filesystem's own policy.
+
+```rust
+use cellar::sdk::{cell_storage::Capabilities, cell_workflow, filesystem};
+
+let registry = registry
+    .cell_storage("Repository", Capabilities {
+        kv: true,
+        sql: true,
+        workflow: Some(cell_workflow::Policy::default()),
+    })?
+    .filesystem("Repository", filesystem::Policy::default())?;
+```
+
+KV shares the data accessed by existing `Storage` KV methods, and scoped SQL
+uses the same application tables as `Storage::sql`. Call
+`tx.storage().sql(query, bindings)` to use the direct SQL API, including schema
+batches, inside the same transaction. Handle opt-in controls the scoped APIs.
+The SQL handle offers read-only `query` and single-statement `execute` under the
+existing authorizer and result limits. Files keep their filesystem quotas. The new
+handles belong to their invocation and exact savepoint. Acquire them through
+the `tx` passed into each callback, including nested callbacks.
+
+```rust
+let db = ctx.storage()?;
+db.tx(|tx| {
+    tx.kv()?.put_json("issue:42:state", &serde_json::json!("open"))?;
+    tx.sql()?.execute("INSERT INTO issues (id) VALUES (?1)",
+        vec![serde_json::json!(42)])?;
+    tx.fs()?.write_file("/issue-42.txt", b"Open")?;
+    tx.workflow()?.create("review:42", b"awaiting approval", None)?;
+    Ok(())
+})?;
+db.sync().await?;
+```
+
+Each write uses the current cell's existing SQLite transaction and durability
+proof. Registered Raft commands acquire handles from `context.storage()?`.
+Registered Raft queries acquire them from `context.storage()` against the
+selected committed image. Queries can read any enabled capability and refuse
+mutations. Changing a Raft capability declaration changes its class digest.
+
+## Per-cell event log
+
+Enable one bounded event log per root cell instance in the Rust SDK. For a
+registered native class use `Registry::event_log("Repository", Policy::default())`.
+For a Raft definition use `RaftClass::event_log(Policy::default())` before
+registering the class. The Raft class digest includes the policy and format.
+`Policy` and the log types live in `cellar::sdk::event_log`.
+
+```rust
+let db = context.storage()?;
+let event = serde_json::to_vec(&serde_json::json!({"issue": 42, "state": "closed"}))?;
+let sequence = db.tx(|tx| {
+    tx.put_json("issue:42:state", &serde_json::json!("closed"))?;
+    Ok(tx.event_log()?.append(&event)?)
+})?;
+db.sync().await?;
+
+let log = context.event_log()?;
+let page = log.read(None, 50)?;
+let resume = page.next.as_ref().map(|cursor| cursor.encode());
+```
+
+Acquire the log from the exact transaction view inside a `Storage` callback.
+An outer handle cannot act inside a child savepoint, and child handles expire
+when their savepoint ends. A handle acquired outside a transaction supports a
+standalone append. Each append and its pruning use the same SQLite rollback
+boundary and durability gate as the business transaction. A sequence or cursor
+that includes pending writes stays provisional until those writes reach their
+configured proof. Retain an application command receipt if a retry must avoid
+duplicate business events.
+
+Reads return up to 256 records per call, in ascending sequence order. The
+default policy retains 128 records and accepts up to 4 KiB per record. An
+unwritten log returns an empty page. Decode a saved `Cursor` and pass it to
+`read` to resume, including after an empty tail read. `CursorExpired` reports
+the first available sequence after retention. Start again with no cursor to
+read the retained window. The cursor belongs to one log incarnation. Cell
+erasure clears the log, and a subsequent append starts a new incarnation.
+
+Registered Raft commands use `context.storage()?.event_log()` and registered
+queries use `context.storage().event_log()`. A query reads the selected committed
+SQLite image and refuses append. For cross-cell publication use the
+[transactional outbox and stream bindings](26-event-delivery.md).
+
 ## Durability and external side effects
 
 A local SQLite commit and an externally acknowledged durable result are

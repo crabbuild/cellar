@@ -495,18 +495,19 @@ def write_guest_artifact(path, data):
                     f"The report binds a different guest artifact at {path.name}. Use a new report.")
 
 
-def stage_guest(report, repository=ROOT):
+def stage_guest(report, repository=ROOT, *, binary_dir=None):
     """Prepare the Node storage application role for a source-bound physical run."""
     revision, _ = source_revision(repository)
     try:
         package = node_storage_from_revision(repository, revision)
     except (coverage.CoverageError, KeyError, tarfile.TarError) as error:
         raise RunnerError(str(error)) from error
-    return stage_guest_package(report, revision, package)
+    return stage_guest_package(report, revision, package, binary_dir=binary_dir)
 
 
-def stage_guest_package(report, revision, package, *, feature="javascript", runtime="node", provenance=None):
-    directory = report / "binaries" / feature
+def stage_guest_package(report, revision, package, *, feature="javascript", runtime="node", provenance=None,
+                        binary_dir=None):
+    directory = report / (binary_dir or Path("binaries") / feature)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "application.tar"
     manifest = {"id": f"{feature}-{runtime}-storage-application", "role": "application", "feature": feature,
@@ -523,36 +524,38 @@ def stage_guest_package(report, revision, package, *, feature="javascript", runt
     return manifest
 
 
-def stage_v8_guest(lab, image, report, revision, manifest):
+def stage_v8_guest(lab, image, report, revision, manifest, *, binary_dir=None):
     package = coverage.pack_storage(read_v8_package(lab, image), coverage.V8_STORAGE_FILES, "V8")
     coverage.verify_v8_storage(package, manifest)
     provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
         {"path": path, "sha256": digest} for path, digest in manifest.items()
     ])}
-    return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance)
+    return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance,
+                               binary_dir=binary_dir)
 
 
-def stage_python_guest(lab, image, report, revision, manifest):
+def stage_python_guest(lab, image, report, revision, manifest, *, binary_dir=None):
     package = coverage.pack_storage(read_python_package(lab, image), coverage.PYTHON_STORAGE_FILES,
                                     "CPython", limit=coverage.MAX_PYTHON_PACKAGE_BYTES)
     coverage.verify_python_storage(package, manifest)
     provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
         {"path": path, "sha256": digest} for path, digest in manifest.items()
     ])}
-    return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance)
+    return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance,
+                               binary_dir=binary_dir)
 
 
-def stage_verified_guest(lab, image, report, revision, manifest, runtime):
+def stage_verified_guest(lab, image, report, revision, manifest, runtime, *, binary_dir=None):
     """Stage the source-bound application and return its verified mount files."""
     if runtime == "V8":
-        guest = stage_v8_guest(lab, image, report, revision, manifest)
+        guest = stage_v8_guest(lab, image, report, revision, manifest, binary_dir=binary_dir)
         verify = coverage.verify_v8_storage
     elif runtime == "CPython":
-        guest = stage_python_guest(lab, image, report, revision, manifest)
+        guest = stage_python_guest(lab, image, report, revision, manifest, binary_dir=binary_dir)
         verify = coverage.verify_python_storage
     else:
         require(runtime == "Node", "Unknown guest storage runtime")
-        guest = stage_guest(report)
+        guest = stage_guest(report, binary_dir=binary_dir)
         verify = coverage.verify_node_storage
     require(guest["source_revision"] == revision, "The staged package comes from another revision")
     artifact = guest["artifact"]
@@ -580,7 +583,7 @@ def check_cells(report, directory, contexts, platform):
     return checks
 
 
-def run_execution(platform, report, planned, binaries, revision, dirty, timeout):
+def run_execution(platform, report, planned, binaries, revision, dirty, timeout, *, binary_dir=None):
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, _ = execution_slots(planned)
@@ -624,7 +627,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         _, contexts = write_plan(report, ident, planned, platform.name, revision, binaries, processes,
                                  slot_records, rustfs)
         feature = planned["deployment"]["feature"]
-        argv = [f"binaries/{feature}/test", planned["case"]]
+        argv = [str((binary_dir or Path("binaries") / feature) / "test"), planned["case"]]
         if planned["case"] in STORAGE_PROBES.values():
             argv.extend(slot["endpoints"]["public"] for slot in slot_records)
         elif binding_capacity:
@@ -705,14 +708,19 @@ def artifact(report, path):
     return {"path": str(path.relative_to(report)), "sha256": sha_file(path)}
 
 
-def report_binaries(report, feature, revision):
+def report_binaries(report, feature, revision, binary_dir):
     require(feature in coverage.FEATURES, f"Unknown report feature {feature}")
-    directory = report / "binaries" / feature
-    binaries = {role: {"id": f"{feature}-{role}", "role": role, "source_revision": revision,
+    feature_dir = Path("binaries") / feature
+    require(binary_dir == feature_dir
+            or (binary_dir.parent == feature_dir and coverage.matches(binary_dir.name, coverage.SHA)),
+            f"Invalid staged {feature} executable directory")
+    directory = report / binary_dir
+    prefix = feature if binary_dir == feature_dir else f"{feature}-{binary_dir.name}"
+    binaries = {role: {"id": f"{prefix}-{role}", "role": role, "source_revision": revision,
                        "feature": feature, "artifact": artifact(report, directory / role)}
                 for role in ("voter", "cli", "test")}
     if feature == "native":
-        application = {**binaries["voter"], "id": "native-application", "role": "application"}
+        application = {**binaries["voter"], "id": f"{prefix}-application", "role": "application"}
     else:
         staged = coverage.read_json((directory / "application.json").read_bytes())
         require(isinstance(staged, dict) and staged.get("feature") == feature and staged.get("role") == "application"
@@ -721,7 +729,7 @@ def report_binaries(report, feature, revision):
         package = artifact(report, directory / "application.tar")
         require(staged.get("artifact") == package and package["sha256"] != binaries["voter"]["artifact"]["sha256"],
                 f"Staged {feature} application package differs")
-        application = {"id": staged["id"], "role": "application", "source_revision": revision,
+        application = {"id": f"{prefix}-application", "role": "application", "source_revision": revision,
                        "feature": feature, "artifact": package}
     return {**binaries, "application": application}
 
@@ -742,23 +750,24 @@ def assemble(report, repository=ROOT):
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
     revision = next(iter(revisions), None)
-    binaries_by_feature = {}
-    if (report / "binaries/native").is_dir():
-        binaries_by_feature["native"] = report_binaries(report, "native", revision)
+    binaries_by_dir = {}
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
         journal = artifact(report, directory / "journal.jsonl")
+        test_path = Path(attempt["argv"][0])
         for context_path in sorted(attempt["checks"]):
             context = json.loads((report / context_path).read_text())
             if context["cell"] in cited:
                 continue
             cited.add(context["cell"])
             feature = context["configuration"]["feature"]
-            if feature not in binaries_by_feature:
-                binaries_by_feature[feature] = report_binaries(report, feature, revision)
-            binaries = binaries_by_feature[feature]
-            require(context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+            binary_dir = test_path.parent
+            if binary_dir not in binaries_by_dir:
+                binaries_by_dir[binary_dir] = report_binaries(report, feature, revision, binary_dir)
+            binaries = binaries_by_dir[binary_dir]
+            require(binaries["test"]["feature"] == feature and attempt["argv"][0] == binaries["test"]["artifact"]["path"]
+                    and context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
                     f"The staged {feature} binaries differ from {context_path}")
             artifacts = report / context["artifact_prefix"]
             runs.append({"cell": context["cell"], "case": context["case"], "configuration": context["configuration"],
@@ -784,8 +793,8 @@ def assemble(report, repository=ROOT):
     value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
-             "binaries": [binary for feature in sorted(binaries_by_feature)
-                          for binary in binaries_by_feature[feature].values()],
+             "binaries": [binary for directory in sorted(binaries_by_dir)
+                          for binary in binaries_by_dir[directory].values()],
              "runs": sorted(runs, key=lambda run: run["cell"])}
     write_json(report / "report.json", value)
     return {"status": status, "inventory_cells": len(expected), "cited_cells": len(cited),
@@ -936,6 +945,7 @@ def main():
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
         revision, dirty = source_revision()
+        binary_dir = Path("binaries") / feature
         if args.platform == "docker":
             require(None not in (args.image, args.colima_profile, args.colima_home),
                     "the Docker platform needs --image, --colima-profile and --colima-home")
@@ -949,19 +959,22 @@ def main():
                                 runtime=runtime, guest_storage_retry=compiled_guest,
                                 sql_child_reply=sql_child_reply or args.guest_sql_retry is not None
                                 or args.guest_named_retry is not None, event_append_reply=event_append_reply)
+            binary_dir /= args.image.removeprefix("sha256:")
             package_files, application = None, None
             if feature != "native":
-                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
+                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime,
+                                                               binary_dir=binary_dir)
                 application = artifact["sha256"]
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
                                    feature=feature, application=application, runtime=runtime,
-                                   guest_storage_retry=compiled_guest)
+                                   guest_storage_retry=compiled_guest, binary_dir=binary_dir)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 deployment = voter_deployment(planned)
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              deployment, ident, args.voter_log, package_files=package_files, runtime=runtime)
+                              deployment, ident, args.voter_log, package_files=package_files, runtime=runtime,
+                              binary_dir=binary_dir)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -980,7 +993,8 @@ def main():
             ident = execution_id(report, planned["name"], private)
             selected = platform(planned, ident)
             selected.ident = ident
-            attempt = run_execution(selected, report, planned, binaries, revision, dirty, args.timeout)
+            attempt = run_execution(selected, report, planned, binaries, revision, dirty, args.timeout,
+                                    binary_dir=binary_dir)
             failed += not attempt["passed"]
             print(json.dumps({key: attempt.get(key) for key in ("execution", "passed", "exit_code", "seconds",
                                                                  "restarts", "error")}), flush=True)

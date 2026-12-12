@@ -604,6 +604,7 @@ pub(crate) use pipeline::unrelated_mutation as pipeline_unrelated_mutation;
 
 #[path = "cell_group_commit_publication.rs"]
 mod commit_publication;
+pub(crate) use commit_publication::append_during_settlement;
 pub(crate) use commit_publication::follower as follower_commit_metadata_publication;
 pub(crate) use commit_publication::foreign_ticket as foreign_commit_ticket;
 pub(crate) use commit_publication::run as commit_metadata_publication;
@@ -842,6 +843,11 @@ pub(crate) use seed_crash::{seed_crash, seed_process_fixture};
 
 #[path = "cell_group_crash_fixture.rs"]
 mod crash_fixture;
+#[path = "cell_group_settlement_crash.rs"]
+mod settlement_crash;
+pub(crate) use settlement_crash::{
+    child as root_settlement_crash_child, run as root_settlement_crash,
+};
 #[path = "cell_group_membership_crash.rs"]
 mod membership_crash;
 pub(crate) use membership_crash::{membership_crash, membership_process_fixture};

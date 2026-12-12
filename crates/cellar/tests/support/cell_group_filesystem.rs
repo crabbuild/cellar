@@ -6,7 +6,7 @@ use super::*;
 use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{NamespaceQueryOrigin, RaftCellsOperator};
 use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
 
 struct Files {
@@ -246,7 +246,12 @@ fn application(writes: Arc<AtomicUsize>) -> Result<Arc<Registry>> {
     ))
 }
 
-async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u64) -> Result<()> {
+async fn park_and_wake(
+    cluster: &ManagedCluster,
+    history: &CellHistory,
+    former_voter: usize,
+    retry: u64,
+) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let membership = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(cluster.history)?
@@ -254,27 +259,26 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
         .await?;
     let voters = membership.configuration().voters.clone();
     ensure!(voters.len() == 3, "filesystem park lost RF3 membership");
+    ensure!(
+        !voters.contains(&(former_voter as u64 + 1)),
+        "filesystem wake must route through the removed voter"
+    );
     drop(membership);
-    // The voter move removed one original member. Grant that host a read
-    // origin: it has no route to the group, so its first read after the park
-    // must discover the woken group while it elects, within its deadline.
-    let reader = (0..cluster.hosts.len())
-        .find(|index| !voters.contains(&(*index as u64 + 1)))
-        .context("filesystem voter move left no former member")?;
     let catalog = &cluster.fixtures[0].catalog;
     let revision = catalog.read(TIMEOUT).await?.revision();
+    // The removed voter is now an ingress node. Its retained membership
+    // cannot grant namespace query authority on the serving voters.
+    let ingress = &cluster.peers[former_voter];
     for member in &voters {
         let index = usize::try_from(member.checked_sub(1).context("zero voter")?)?;
-        let voter = cluster.hosts.get(index).context("unknown voter")?;
-        managed_fixture::inspect_current(voter, cluster.peers[reader].node, revision).await?;
-        RaftCellsOperator::new(voter).grant_query_origin(
-            cellar::raft::hosting::NamespaceQueryOrigin {
-                cluster: cluster.history.cluster,
-                namespace: cluster.history.namespace,
-                revision,
-                peer: cluster.peers[reader].clone(),
-            },
-        )?;
+        let host = cluster.hosts.get(index).context("unknown park voter")?;
+        managed_fixture::inspect_current(host, ingress.node, revision).await?;
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
+            cluster: history.cluster,
+            namespace: history.namespace,
+            revision,
+            peer: ingress.clone(),
+        })?;
     }
     let control = RaftFleetControl::new(
         &cluster.fixtures[0].domain,
@@ -314,7 +318,7 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
             "filesystem group did not park"
         );
     }
-    let cell = cluster.hosts[reader].cell(history.clone())?;
+    let cell = cluster.hosts[former_voter].cell(history.clone())?;
     let observed = cell
         .query(
             ProposalId::new([180; 16])?,
@@ -322,7 +326,8 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
             vec![],
             QueryOptions::default(),
         )
-        .await?;
+        .await
+        .context("first filesystem read through the former voter")?;
     ensure!(
         observed.result == vec![1; 17],
         "first filesystem read after wake lost bytes"
@@ -343,7 +348,7 @@ async fn park_and_wake(cluster: &ManagedCluster, history: &CellHistory, retry: u
     Ok(())
 }
 
-async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64) -> Result<()> {
+async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64) -> Result<usize> {
     use managed_fixture::movement;
     let source = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let obsolete = (source + 1) % 3;
@@ -443,7 +448,7 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
         serde_json::from_slice::<Vec<u8>>(&result.result)? == vec![1; 17],
         "moved filesystem lost its data"
     );
-    Ok(())
+    Ok(obsolete)
 }
 
 pub async fn qualify_cold_gc(real_rustfs: bool) -> Result<()> {
@@ -874,10 +879,10 @@ async fn qualify_mode(real_rustfs: bool, lifecycle: bool) -> Result<()> {
                     );
                 }
                 if lifecycle {
-                    move_voter(&cluster, &histories[0].0, retry)
+                    let former_voter = move_voter(&cluster, &histories[0].0, retry)
                         .await
                         .context("filesystem voter replacement")?;
-                    park_and_wake(&cluster, &histories[0].0, retry)
+                    park_and_wake(&cluster, &histories[0].0, former_voter, retry)
                         .await
                         .context("filesystem park and first wake")?;
                 }

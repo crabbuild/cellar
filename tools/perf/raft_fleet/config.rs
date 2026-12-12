@@ -37,12 +37,16 @@ pub struct StorageBounds {
 }
 
 impl Config {
+    pub fn initial_nodes(&self) -> u8 {
+        self.nodes.min(5)
+    }
+
     pub fn validate(&self) -> Result<()> {
         IncarnationId::new(self.incarnation)?;
         IncarnationId::new(self.physical_host)?;
         ensure!(
-            (3..=5).contains(&self.nodes),
-            "managed lab requires three to five nodes"
+            (3..=6).contains(&self.nodes),
+            "managed lab requires three to six nodes"
         );
         ensure!(
             (1..=4096).contains(&self.group_capacity),
@@ -68,8 +72,9 @@ impl Config {
             "invalid cell-group population"
         );
         let groups = (self.cells as usize).div_ceil(self.cells_per_group as usize);
-        let placement = Placement::new(self.nodes)?;
-        for node in 1..=self.nodes {
+        let initial_nodes = self.initial_nodes();
+        let placement = Placement::new(initial_nodes)?;
+        for node in 1..=initial_nodes {
             ensure!(
                 placement.local_count(groups, node)? <= self.group_capacity as usize,
                 "group capacity is below frozen placement"

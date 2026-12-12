@@ -22,6 +22,7 @@ pub use outbox_inspection::{
 };
 pub(crate) use transaction::Current as TransactionCurrent;
 use transaction::Transaction;
+pub use transaction::TransactionStorage;
 
 #[derive(Default)]
 pub(crate) struct Resources {
@@ -55,6 +56,8 @@ pub(crate) struct Resources {
     pub(crate) facet_owner: std::sync::OnceLock<super::facets::SharedOwner>,
     pub(crate) filesystem: super::filesystem::Registry,
     pub(crate) filesystem_policy: Mutex<Option<super::filesystem::RaftPolicy>>,
+    pub(crate) event_log_policy: std::sync::OnceLock<super::event_log::Policy>,
+    pub(crate) cell_storage: std::sync::OnceLock<super::cell_storage::Capabilities>,
     pub(crate) event_source: std::sync::OnceLock<Arc<EventSourceConfiguration>>,
     pub(crate) provider_bindings:
         std::sync::OnceLock<Arc<super::container_bindings::ProviderDeclarations>>,
@@ -306,8 +309,12 @@ impl Storage {
         matches!(self.0, Owner::RaftCommand(_) | Owner::RaftQuery(_))
     }
 
-    fn is_raft_facet(&self) -> bool {
+    pub(super) fn is_raft_facet(&self) -> bool {
         matches!(&self.0, Owner::RaftCommand(authority) if authority.facet)
+    }
+
+    pub(super) fn is_raft_query(&self) -> bool {
+        matches!(self.0, Owner::RaftQuery(_))
     }
 
     pub(crate) fn arm_raft_work(&self, reason: &str, at_ms: i64) -> Result<()> {
@@ -634,12 +641,33 @@ impl Storage {
         Ok(())
     }
 
+    pub(super) fn is_exact_transaction(&self) -> bool {
+        let current = self.resources().transaction.lock().unwrap();
+        match (&self.1, &*current) {
+            (None, None) => true,
+            (Some(owned), Some(current)) => Arc::ptr_eq(owned, current),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_transaction_view(&self) -> bool {
+        self.1.is_some()
+    }
+
     pub(crate) fn scope(&self) -> Result<&str> {
         self.native_activation()?;
         self.data_scope()
     }
 
     fn cursor_view(&self) -> Result<Self> {
+        let mut view = self.invocation_view()?;
+        // Cursors retain execution authority rather than an ended savepoint.
+        view.1 = None;
+        Ok(view)
+    }
+
+    /// Pin Raft storage to the current command without losing its savepoint.
+    pub(super) fn invocation_view(&self) -> Result<Self> {
         self.data_scope()?;
         let owner = match &self.0 {
             Owner::RaftCommand(authority) => {
@@ -647,8 +675,7 @@ impl Storage {
             }
             owner => owner.clone(),
         };
-        // Cursors retain execution authority rather than an ended savepoint.
-        Ok(Self(owner, None, self.2))
+        Ok(Self(owner, self.1.clone(), self.2))
     }
 
     pub(super) fn data_scope(&self) -> Result<&str> {
@@ -658,6 +685,12 @@ impl Storage {
             anyhow::bail!(error);
         }
         Ok(scope)
+    }
+
+    /// The registry scope of framework-owned writes: a shared group's private
+    /// image rather than the logical cell it serves.
+    pub(crate) fn framework_scope(&self) -> Result<&str> {
+        self.write_scope()
     }
 
     fn write_scope(&self) -> Result<&str> {

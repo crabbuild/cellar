@@ -169,6 +169,11 @@ impl RaftCells {
                     QueryAdmission::QueueMetrics(route.durability)
                 }
                 super::super::CommandAdmission::Public
+                    if route.contract == super::super::native_operator_query::contract() =>
+                {
+                    QueryAdmission::Operator(route.durability)
+                }
+                super::super::CommandAdmission::Public
                     if route.contract.kind == super::super::OperationKind::Query
                         && (class == crate::deploy::SQL_CLASS
                             || class == crate::deploy::KV_CLASS

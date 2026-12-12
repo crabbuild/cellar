@@ -12,48 +12,12 @@ use serde_json::json;
 use std::path::Path;
 
 fn application_config(config: &AppConfig) -> Result<ApplicationConfig> {
-    let graph = deployment::graph(config);
-    let options = &graph.primary.options;
-    let mut bindings = Vec::new();
-    for (name, class) in &options.bindings {
-        bindings.push(json!({"type":"durable_object_namespace", "name":name, "class_name":class}));
-    }
-    for (name, database) in &options.sql_bindings {
-        bindings.push(json!({"type":"sql", "name":name, "database_id":database}));
-    }
-    for (name, namespace) in &options.kv_bindings {
-        bindings.push(json!({"type":"kv", "name":name, "id":namespace}));
-    }
-    for binding in &options.queue_bindings {
-        bindings.push(json!({"type":"queue", "name":binding.environment,
-                             "queue":binding.queue, "delivery_delay":binding.delivery_delay}));
-    }
-    for binding in &options.workflow_bindings {
-        bindings.push(json!({"type":"workflow", "name":binding.environment,
-                             "workflow_name":binding.workflow, "class_name":binding.class}));
-    }
-    for (name, bucket) in &options.blob_bindings {
-        bindings.push(json!({"type":"blob_bucket", "name":name, "bucket_name":bucket}));
-    }
-    for (name, service, entrypoint) in &graph.primary.services {
-        bindings.push(
-            json!({"type":"service", "name":name, "service":service, "entrypoint":entrypoint}),
-        );
-    }
-    for name in &graph.primary.loader_bindings {
-        bindings.push(json!({"type":"worker_loader", "name":name}));
-    }
-    serde_json::from_value(json!({
-        "script_name": graph.primary.script_name,
-        "application_version": graph.primary.version,
-        "cells": options.do_classes,
-        "bindings": bindings,
-        "crons": graph.primary.crons,
-        "queue_consumers": options.queue_consumers,
-        "assets": {"directory":"manual", "binding":"ASSETS",
-                   "run_worker_first":["/api/*", "/diagnostics/*"]}
-    }))
-    .map_err(Into::into)
+    let mut application = deployment::application_config(&deployment::graph(config))?;
+    application.assets = Some(serde_json::from_value(json!({
+        "directory":"manual", "binding":"ASSETS",
+        "run_worker_first":["/api/*", "/diagnostics/*"]
+    }))?);
+    Ok(application)
 }
 
 #[tokio::main]

@@ -29,6 +29,17 @@ mod startup_read;
 mod ready_network;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn overlapping_appends_replay_exact_receipts_across_root_crash() -> Result<()> {
+    Box::pin(runtime_fixture::root_settlement_crash()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "process-kill fixture for overlapping_appends_replay_exact_receipts_across_root_crash"]
+async fn root_settlement_crash_child() -> Result<()> {
+    Box::pin(runtime_fixture::root_settlement_crash_child()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn runtime_replicates_append_while_its_sync_is_pending() -> Result<()> {
     Box::pin(runtime_fixture::append_during_sync()).await
 }
@@ -2209,6 +2220,11 @@ async fn rooted_commit_metadata_joins_applied_root_publication() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn follower_commit_metadata_joins_applied_root_publication() -> Result<()> {
     Box::pin(runtime_fixture::follower_commit_metadata_publication(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn same_group_appends_while_applied_root_directory_sync_is_held() -> Result<()> {
+    Box::pin(runtime_fixture::append_during_settlement()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

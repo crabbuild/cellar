@@ -645,6 +645,292 @@ fn prepared(outcome: StageOutcome) -> Result<PreparedCommand> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_event_log_commits_with_receipt_and_recovers() -> Result<()> {
+    use cellar::sdk::consensus::command_request_digest;
+    use cellar::sdk::{
+        event_log::{Error, Policy},
+        RaftClass,
+    };
+
+    let base = || RaftClass::new("Counter", 1, [91; 32]);
+    let policy = Policy {
+        retained_records: 2,
+        max_record_bytes: 10,
+    };
+    let enabled = base()?.event_log(policy)?;
+    assert_ne!(enabled.schema_digest(), base()?.schema_digest());
+    assert_ne!(
+        enabled.schema_digest(),
+        base()?
+            .event_log(Policy {
+                retained_records: 3,
+                ..policy
+            })?
+            .schema_digest()
+    );
+    assert!(base()?
+        .event_log(Policy {
+            retained_records: 0,
+            ..policy
+        })
+        .is_err());
+    let class = enabled
+        .command("Append", [92; 32], |context, input| {
+            let storage = context.storage()?;
+            let sequence = storage.tx(|tx| {
+                tx.put_json("business", &serde_json::json!(input))?;
+                tx.event_log()?.append(input).map_err(Into::into)
+            })?;
+            if input == b"rollback" {
+                bail!("rollback command after the nested storage savepoint");
+            }
+            Ok(sequence.to_be_bytes().to_vec())
+        })?
+        .query("Read", [93; 32], |context, _| {
+            let storage = context.storage();
+            let log = storage.event_log()?;
+            assert!(matches!(log.append(b"refused"), Err(Error::ReadOnly)));
+            assert!(context
+                .query_row(
+                    "SELECT payload FROM __sys_cell_event_log_records",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0)
+                )
+                .is_err());
+            let page = log.read(None, 2)?;
+            assert_eq!(page.records.len(), 1);
+            let record = &page.records[0];
+            assert_eq!(record.sequence, 1);
+            assert_eq!(
+                storage.get_json("business")?,
+                Some(serde_json::json!(record.payload))
+            );
+            Ok(record.payload.clone())
+        })?;
+    let request = |sequence, tag, input: &[u8]| -> Result<CommandAttempt> {
+        let mut request = attempt(sequence, tag)?;
+        request.request.operation = "Append".into();
+        request.request.contract_digest = [92; 32];
+        request.request.request_digest = command_request_digest(input);
+        Ok(request)
+    };
+    let root = tempfile::tempdir()?;
+    let mut host = Host::open_schema(root.path(), false, 1, None, class.schema_digest()).await?;
+    host.elect().await?;
+    let mut executor = host
+        .private(root.path(), ExecutionLimits::default())
+        .await?;
+    match executor.stage_registered(request(1, 1, b"rollback")?, &class, b"rollback") {
+        Err(ExecutionError::Storage(error)) => {
+            assert_eq!(
+                error.to_string(),
+                "rollback command after the nested storage savepoint"
+            );
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => bail!("expected the event log command to roll back"),
+    }
+    assert_eq!(executor.status(), ExecutionStatus::RebuildRequired);
+    assert!(host.applier.current().is_none());
+    executor.rebuild(host.applier.current(), host.authority().await?)?;
+    let staged =
+        prepared(executor.stage_registered(request(1, 2, b"committed")?, &class, b"committed")?)?;
+    assert!(host.applier.current().is_none());
+    let AppliedExecution::Command(receipt) = host.commit_private(&mut executor, staged, 1).await?
+    else {
+        bail!("expected durable event log command receipt");
+    };
+    assert_eq!(receipt.receipt().result(), 1_i64.to_be_bytes());
+    drop(executor);
+    host.close().await?;
+
+    let mut host = Host::open_schema(root.path(), true, 2, None, class.schema_digest()).await?;
+    host.elect().await?;
+    let published = host
+        .applier
+        .current()
+        .context("missing recovered event log image")?;
+    let query = query_registered(
+        &published,
+        &class,
+        &class.contract("Read").unwrap(),
+        &[],
+        cellar_ltx::generation::ReadServices {
+            now_unix_millis: Arc::new(|| 10),
+            fill_random: Arc::new(|bytes| bytes.fill(17)),
+        },
+        ExecutionLimits::default(),
+    )?;
+    assert_eq!(query.result, b"committed");
+    let mut executor = host
+        .private(root.path(), ExecutionLimits::default())
+        .await?;
+    let StageOutcome::Duplicate(receipt) =
+        executor.stage_registered(request(1, 3, b"committed")?, &class, b"committed")?
+    else {
+        bail!("expected duplicate receipt after recovery");
+    };
+    assert_eq!(receipt.receipt().result(), 1_i64.to_be_bytes());
+    drop(executor);
+    drop(published);
+    host.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_cell_storage_recovers_one_committed_image() -> Result<()> {
+    use cellar::sdk::{
+        cell_storage::{Capabilities, Error},
+        cell_workflow::{self, Status},
+        consensus::command_request_digest,
+        filesystem, RaftClass,
+    };
+    use serde_json::json;
+
+    let base = || RaftClass::new("Counter", 1, [94; 32]);
+    let capabilities = Capabilities {
+        kv: true,
+        sql: true,
+        workflow: Some(cell_workflow::Policy::default()),
+    };
+    let enabled = base()?.cell_storage(capabilities)?;
+    assert_ne!(enabled.schema_digest(), base()?.schema_digest());
+    assert_ne!(
+        enabled.schema_digest(),
+        base()?
+            .cell_storage(Capabilities {
+                workflow: Some(cell_workflow::Policy {
+                    max_instances: 1,
+                    ..Default::default()
+                }),
+                ..capabilities
+            })?
+            .schema_digest()
+    );
+    assert!(base()?.cell_storage(Capabilities::default()).is_err());
+    let class = enabled
+        .filesystem(filesystem::Policy::default())?
+        .command("Store", [95; 32], |context, input| {
+            let storage = context.storage()?;
+            let revision = storage.tx(|tx| {
+                tx.kv()?.put_json("issue", &json!(42))?;
+                let sql = tx.sql()?;
+                sql.execute("CREATE TABLE issues (id INTEGER PRIMARY KEY)", vec![])?;
+                sql.execute("INSERT INTO issues VALUES (?1)", vec![json!(42)])?;
+                tx.fs()?.write_file("/issue", input)?;
+                Ok(tx.workflow()?.create("merge:42", input, Some(50))?)
+            })?;
+            if input == b"rollback" {
+                bail!("discard all four primitives");
+            }
+            Ok(serde_json::to_vec(&revision)?)
+        })?
+        .query("View", [96; 32], |context, _| {
+            let storage = context.storage();
+            let kv = storage.cell_kv()?;
+            let sql = storage.cell_sql()?;
+            let fs = storage.fs()?;
+            let workflows = storage.cell_workflows()?;
+            assert_eq!(kv.get_json("issue")?, Some(json!(42)));
+            assert!(matches!(
+                kv.put_json("issue", &json!(0)),
+                Err(Error::ReadOnly)
+            ));
+            assert_eq!(
+                sql.query("SELECT id FROM issues", vec![])?.rows,
+                vec![vec![json!(42)]]
+            );
+            assert!(matches!(
+                sql.execute("DELETE FROM issues", vec![]),
+                Err(Error::ReadOnly)
+            ));
+            assert!(sql
+                .query("SELECT payload FROM __sys_cell_workflows", vec![])
+                .is_err());
+            assert_eq!(fs.read_file("/issue")?, b"stored");
+            assert_eq!(
+                fs.write_file("/issue", b"refused").unwrap_err().errno,
+                filesystem::Errno::EROFS
+            );
+            assert!(matches!(
+                workflows.create("bad", b"", None),
+                Err(cell_workflow::Error::Access(Error::ReadOnly))
+            ));
+            assert_eq!(workflows.next_deadline()?, Some(50));
+            assert!(workflows.due(49, 1)?.is_empty());
+            let due = workflows.due(50, 1)?;
+            assert_eq!(
+                due[0].status,
+                Status::Active {
+                    deadline_ms: Some(50)
+                }
+            );
+            assert_eq!(due[0].payload, b"stored");
+            Ok(serde_json::to_vec(&due[0].revision)?)
+        })?;
+    let request = |tag, input: &[u8]| -> Result<CommandAttempt> {
+        let mut request = attempt(1, tag)?;
+        request.request.operation = "Store".into();
+        request.request.contract_digest = [95; 32];
+        request.request.request_digest = command_request_digest(input);
+        Ok(request)
+    };
+    let root = tempfile::tempdir()?;
+    let mut host = Host::open_schema(root.path(), false, 1, None, class.schema_digest()).await?;
+    host.elect().await?;
+    let mut executor = host
+        .private(root.path(), ExecutionLimits::default())
+        .await?;
+    match executor.stage_registered(request(1, b"rollback")?, &class, b"rollback") {
+        Err(ExecutionError::Storage(error)) => {
+            assert_eq!(error.to_string(), "discard all four primitives")
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => bail!("expected command rollback"),
+    }
+    assert!(host.applier.current().is_none());
+    executor.rebuild(host.applier.current(), host.authority().await?)?;
+    let staged = prepared(executor.stage_registered(request(2, b"stored")?, &class, b"stored")?)?;
+    let AppliedExecution::Command(receipt) = host.commit_private(&mut executor, staged, 1).await?
+    else {
+        bail!("missing durable workflow receipt");
+    };
+    let result = receipt.receipt().result().to_vec();
+    executor.close()?;
+    host.close().await?;
+
+    let mut host = Host::open_schema(root.path(), true, 2, None, class.schema_digest()).await?;
+    host.elect().await?;
+    let published = host
+        .applier
+        .current()
+        .context("missing recovered cell storage")?;
+    let query = query_registered(
+        &published,
+        &class,
+        &class.contract("View").unwrap(),
+        &[],
+        cellar_ltx::generation::ReadServices {
+            now_unix_millis: Arc::new(|| 50),
+            fill_random: Arc::new(|bytes| bytes.fill(17)),
+        },
+        ExecutionLimits::default(),
+    )?;
+    assert_eq!(query.result, result);
+    let mut executor = host
+        .private(root.path(), ExecutionLimits::default())
+        .await?;
+    let StageOutcome::Duplicate(repeated) =
+        executor.stage_registered(request(3, b"stored")?, &class, b"stored")?
+    else {
+        bail!("expected the original workflow receipt");
+    };
+    assert_eq!(repeated.receipt().result(), result);
+    executor.close()?;
+    drop(published);
+    host.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Result<()> {
     use cellar::sdk::consensus::command_request_digest;
     use cellar::sdk::{OperationKind, RaftClass, RegistrationError};

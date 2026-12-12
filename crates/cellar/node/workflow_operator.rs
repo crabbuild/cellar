@@ -44,12 +44,15 @@ pub(super) async fn dispatch_authenticated(
         ));
     }
     let input = (|| -> anyhow::Result<_> {
-        anyhow::ensure!(
-            name.is_some(),
-            "Workflow resource name differs from its scope"
-        );
         let body: serde_json::Value = serde_json::from_slice(body)
             .map_err(|_| anyhow::anyhow!("WORKFLOW_ERROR: invalid request body"))?;
+        // Inventory visits listed scopes whose names it cannot know. The cell
+        // reads its instance from stored metadata and answers null without one.
+        let inventory = body.get("instance").is_none() && body["command"]["operation"] == "inspect";
+        anyhow::ensure!(
+            name.is_some() || inventory,
+            "Workflow resource name differs from its scope"
+        );
         encode_rpc(&cellar_native::clone::StructuredValue::from_json(
             serde_json::json!([body]),
         )?)

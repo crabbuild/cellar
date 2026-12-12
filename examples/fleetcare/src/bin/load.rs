@@ -298,14 +298,21 @@ async fn seed(client: &Client, config: &Config) -> Result<Value> {
                 payload: json!({"schema": 1}),
                 expected_version: Some(0),
             };
-            let value = fetch(
-                client,
-                config,
-                i % config.urls.len(),
-                &e.path,
-                Some(&serde_json::to_value(&command)?),
-            )
-            .await?;
+            // A shared SQL group may refuse a binding write outright while a
+            // seed burst fills its execution queue. The fixed command ID makes
+            // a retry a deduplicated replay.
+            let body = serde_json::to_value(&command)?;
+            let mut attempt = 0;
+            let value = loop {
+                match fetch(client, config, i % config.urls.len(), &e.path, Some(&body)).await {
+                    Ok(value) => break value,
+                    Err(error) if attempt < 5 && error.to_string().contains("HTTP 5") => {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let receipt: Receipt = serde_json::from_value(value["receipt"].clone())?;
             ensure!(
                 receipt.accepted && receipt.version == 1 && receipt.ordinal == 1,

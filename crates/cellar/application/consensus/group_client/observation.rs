@@ -125,6 +125,38 @@ impl RaftGroupHandle {
         }
     }
 
+    /// List applied cells from the selected in-memory manifest in key order,
+    /// starting at rank `start`. No image is opened and no ReadIndex runs, so
+    /// a follower's page may trail the leader's.
+    pub fn list_cells(
+        &self,
+        start: u32,
+        limit: u16,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<crate::raft::cell_groups::CellGroupCellPage, RuntimeError>>
+           + Send
+           + 'static {
+        let deadline = self.control_deadline(timeout);
+        let group = self.clone();
+        async move {
+            let deadline = deadline?;
+            group.control_live(deadline)?;
+            let page = super::drain::within(
+                &group.owner.handle.domain,
+                deadline,
+                group
+                    .owner
+                    .handle
+                    .core
+                    .runtime
+                    .list_cells(group.history, start, limit),
+            )
+            .await?;
+            group.control_live(deadline)?;
+            Ok(page)
+        }
+    }
+
     /// Last archive-controller publication, sampled independently of the Raft
     /// owner. None means no installed archive owner. Even a published cut grants
     /// no retained physical coverage or authority to compact the local log.

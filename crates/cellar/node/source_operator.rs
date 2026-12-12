@@ -81,30 +81,69 @@ where
         }
     }
     let operator = crate::peer_auth::verified_source(&headers)?.to_owned();
-    let authority = crate::runtime::SourceAuthority::mint(scope.clone(), operator)?;
-    let (reply, receiver) = oneshot::channel();
-    let call = RpcCallReq {
-        reservation: None,
-        parent_cancellation: None,
-        signal: None,
-        deadline_ms: None,
-        authority: Some(crate::runtime::RpcAuthority::Source(authority)),
-        request_id: Some(crate::engine_api::next_request_id()),
-        cancel: None,
-        scope: scope.clone(),
-        name: None,
-        method: crate::runtime::source_control::METHOD.into(),
-        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
-            serde_json::to_value(&command)?,
-        )?)?,
-        reply,
+    let raft = super::raft_route::hosted(app, &scope)?;
+    if raft
+        && matches!(
+            command,
+            crate::runtime::source_control::Request::Destroy { .. }
+                | crate::runtime::source_control::Request::Recreate { .. }
+        )
+    {
+        return Ok(peer_response(response(
+            StatusCode::BAD_REQUEST,
+            "source destruction is unavailable for shared-group cells",
+        )));
+    }
+    let authority = crate::runtime::SourceAuthority::mint(scope.clone(), operator.clone())?;
+    let args = crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
+        serde_json::to_value(&command)?,
+    )?)?;
+    let result = if raft && !command.mutates() {
+        use crate::application::consensus::native_operator_query::OperatorQuery;
+        super::raft_route::operator_query(
+            app,
+            scope.clone(),
+            OperatorQuery::Outbox {
+                operator,
+                request: command.clone(),
+            },
+        )
+        .await
+    } else if raft {
+        super::raft_route::event_operator(
+            app,
+            crate::application::consensus::native_event_rpc::Authority::Source(authority),
+            scope.clone(),
+            None,
+            crate::runtime::source_control::METHOD,
+            args,
+        )
+        .await
+        .and_then(|data| crate::application::decode_rpc_result(&data)?.to_json())
+    } else {
+        let (reply, receiver) = oneshot::channel();
+        let call = RpcCallReq {
+            reservation: None,
+            parent_cancellation: None,
+            signal: None,
+            deadline_ms: None,
+            authority: Some(crate::runtime::RpcAuthority::Source(authority)),
+            request_id: Some(crate::engine_api::next_request_id()),
+            cancel: None,
+            scope: scope.clone(),
+            name: None,
+            method: crate::runtime::source_control::METHOD.into(),
+            args,
+            reply,
+        };
+        let (_, result) =
+            futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
+        result
+            .context("source operator response channel closed")?
+            .and_then(|data| crate::application::decode_rpc_result(&data)?.to_json())
     };
-    let (_, result) =
-        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
-    let result = result.context("source operator response channel closed")?;
     match result {
-        Ok(data) => {
-            let value = crate::application::decode_rpc_result(&data)?.to_json()?;
+        Ok(value) => {
             if let crate::runtime::source_control::Request::Inspect { limit, cursor } = &command {
                 if let Some(result) = value.get("result") {
                     let page: crate::application::OutboxPage =

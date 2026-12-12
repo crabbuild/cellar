@@ -69,8 +69,8 @@ python3 -m unittest discover \
 
 | Check | Required behavior |
 | --- | --- |
-| Package validation | Check dependencies, source anchors, named tests, links, and completion records |
-| Source preflight | Refuse unreviewed hash drift |
+| Package validation | Check dependencies, source hashes at the pinned Git revision, named tests, links, and completion records |
+| Source preflight | Refuse changed or missing source files in the current checkout |
 | Test listing | Require every named case; listing alone cannot establish a pass |
 | DONE evidence | Require retained records and their exact logs; missing artifacts fail validation |
 

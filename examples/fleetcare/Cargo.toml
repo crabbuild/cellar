@@ -11,19 +11,24 @@ description = "Field-service application and repeatable Cellar performance workl
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 cellar.workspace = true
+cellar-admin.workspace = true
 cellar-logic.workspace = true
 futures-util.workspace = true
 fastwebsockets.workspace = true
+hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tikv-jemallocator.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
@@ -48,3 +53,7 @@ path = "src/bin/load.rs"
 [[bin]]
 name = "fleetcare-publish"
 path = "src/bin/publish.rs"
+
+[[bin]]
+name = "fleetcare-raft"
+path = "src/bin/raft.rs"

@@ -2,27 +2,23 @@
 
 //! Platform state sampling is read-only and executes under the original owner gates.
 use crate::application::event_stream::{DeliveryError, ErrorCode};
-use crate::application::{Context, Invocation, OutboxOptions, Output};
+use crate::application::{Context, Invocation, OutboxOptions, Output, Storage};
 use crate::event_state::{Gauge, StateSample};
 use anyhow::{ensure, Context as _, Result};
+use serde_json::Value;
 
 pub(crate) const METHOD: &str = "__eventState";
 pub(crate) const MAX_REPLY_BYTES: usize = 16 << 10;
 
-fn sample(context: &Context) -> Result<StateSample> {
-    let scope = context
-        .identity()
-        .context("state sample has no cell")?
-        .scope
-        .clone();
-    let db = context.storage()?;
-    let mut sample = StateSample::new(scope.clone(), crate::asyncrt::wall_ms().max(0));
+/// Source and SQLite gauges, which every cell image can answer read-only.
+fn source_sample(db: &Storage, scope: &str, allocation: (i64, i64)) -> Result<StateSample> {
+    let mut sample = StateSample::new(scope.to_owned(), crate::asyncrt::wall_ms().max(0));
     let source = db.outbox(&OutboxOptions {
         limit: 1,
         cursor: None,
     })?;
     source.validate(
-        &scope,
+        scope,
         &OutboxOptions {
             limit: 1,
             cursor: None,
@@ -51,9 +47,20 @@ fn sample(context: &Context) -> Result<StateSample> {
             blocked.lanes,
         )?;
     }
-    let (allocated, used) = db.sqlite_allocation()?;
+    let (allocated, used) = allocation;
     sample.set(Gauge::SqliteAllocatedBytes, allocated)?;
     sample.set(Gauge::SqliteUsedBytes, used)?;
+    Ok(sample)
+}
+
+fn sample(context: &Context) -> Result<StateSample> {
+    let scope = context
+        .identity()
+        .context("state sample has no cell")?
+        .scope
+        .clone();
+    let db = context.storage()?;
+    let mut sample = source_sample(&db, &scope, db.sqlite_allocation()?)?;
     if scope.starts_with(&format!("{}:", crate::deploy::EVENT_STREAM_CLASS)) {
         let present = db.system_sql(
             "SELECT 1 AS n FROM sqlite_schema WHERE type='table' AND name='__sys_stream'",
@@ -165,7 +172,26 @@ pub(crate) async fn invoke(
         body == serde_json::json!({}),
         "state sample request must be empty"
     );
-    let result = sample(&context);
+    let value = reply(sample(&context))?;
+    Ok(Output::Rpc(crate::application::encode_rpc(
+        &cellar_native::clone::StructuredValue::from_json(value)?,
+    )?))
+}
+
+/// Sample a shared-group business cell from an immutable image, as `invoke`
+/// would reply. Stream gauges remain with the stream service's own reads.
+pub(crate) fn sample_image(db: &Storage, scope: &str, allocation: (i64, i64)) -> Result<Value> {
+    ensure!(
+        !crate::application::event_stream::is_event_scope(scope),
+        "stream state is observed through its service"
+    );
+    reply(source_sample(db, scope, allocation).and_then(|sample| {
+        sample.values(scope)?;
+        Ok(sample)
+    }))
+}
+
+fn reply(result: Result<StateSample>) -> Result<Value> {
     let value = match result {
         Ok(sample) => serde_json::json!({"result":sample}),
         Err(error) => {
@@ -179,7 +205,5 @@ pub(crate) async fn invoke(
         }
     };
     crate::application::event_stream::encoding::json(&value, MAX_REPLY_BYTES)?;
-    Ok(Output::Rpc(crate::application::encode_rpc(
-        &cellar_native::clone::StructuredValue::from_json(value)?,
-    )?))
+    Ok(value)
 }

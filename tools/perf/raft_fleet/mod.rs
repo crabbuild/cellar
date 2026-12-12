@@ -3,15 +3,17 @@
 //! Opt-in managed lab deployment. The ordinary performance fixture stays static.
 use super::*;
 use cellar::docker::{ContainerId, Docker};
+use cellar::fleet::management::{RaftFleetBegin, RaftFleetControl};
 use cellar::raft::hosting::{
-    fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetCapacityAction,
-    FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetMovementService,
-    FleetNodeSpec, FleetNodeState, FleetReplicaSeparation, FleetRequestIdentity, InitialMember,
-    RaftCellsOperator, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
+    fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetAutomaticTopologyOptions,
+    FleetCapacityAction, FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources,
+    FleetMovementService, FleetMovementServiceOptions, FleetNodeSpec, FleetNodeState,
+    FleetReplicaSeparation, FleetRequestIdentity, InitialMember, RaftCellsOperator,
+    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions,
 };
 use cellar::raft::verification::{
-    cell_groups::RangeDirectory, Catalog, FleetCatalog, NamespaceCatalog,
+    cell_groups::RangeDirectory, Catalog, FleetCatalog, FleetSnapshot, NamespaceCatalog,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +30,7 @@ mod tests;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const PREFIX: &str = "perf/managed-fleet/";
+const TOPOLOGY_NODE: [u8; 16] = [1; 16];
 
 pub struct Managed {
     pub domain: ExecutionDomain,
@@ -212,6 +215,11 @@ impl Managed {
             draining: false,
         });
         host.node_directory = Some(RaftNodeDirectoryOptions::default());
+        if self.config.nodes == 6 && node.bytes() != TOPOLOGY_NODE {
+            // A removed member can only be collected by the owner of its
+            // original local disk. The topology owner uses its combined worker.
+            host.member_cleanup = Some(FleetMovementServiceOptions::default());
+        }
         host.managed = Some(RaftManagedHostOptions {
             authorization,
             namespaces: vec![self.declaration.clone()],
@@ -254,6 +262,15 @@ enum Command {
         cell: u32,
     },
     StartRecovery,
+    StartTopology,
+    StopTopology,
+    InstallOrigins,
+    BeginTopology {
+        request: Box<RaftFleetBegin>,
+    },
+    ObserveVoters {
+        ordinal: u32,
+    },
 }
 
 #[derive(Deserialize)]
@@ -294,9 +311,190 @@ struct Api {
     container: ContainerId,
     turn: Mutex<()>,
     recovery: std::sync::Mutex<Option<FleetMovementService>>,
+    topology: std::sync::Mutex<Option<FleetMovementService>>,
 }
 
 impl Api {
+    async fn install_origins(&self, cut: &FleetSnapshot) -> Result<Value> {
+        let managed = &self.managed;
+        ensure!(
+            managed.config.nodes == 6,
+            "origin policy requires the six-node lab"
+        );
+        let catalog = &managed.catalog;
+        let own = catalog.authorize_host(cut, self.node, TIMEOUT).await?;
+        ensure!(
+            own.state() == FleetNodeState::Active,
+            "origin receiver requires Active capacity"
+        );
+        let namespace = &managed.declaration.namespace;
+        let operator = RaftCellsOperator::new(&self.cells);
+        let mut installed = Vec::new();
+        for index in 1..=managed.config.nodes {
+            let node = NodeId::new([index; 16])?;
+            if node == self.node
+                || catalog.authorize_host(cut, node, TIMEOUT).await?.state()
+                    != FleetNodeState::Active
+            {
+                continue;
+            }
+            let view = operator
+                .inspect_peer_node(node, cut.revision(), TIMEOUT)
+                .await?;
+            ensure!(
+                view.view.fleet_trust_revision == Some(cut.revision()),
+                "origin boot changed during inspection"
+            );
+            // Only this lab's catalog-verified boots receive an explicit local
+            // namespace grant. Group membership grants no traffic authority.
+            operator.grant_managed_query_origin(
+                namespace.cluster,
+                namespace.namespace,
+                node,
+                cut.revision(),
+            )?;
+            operator.grant_managed_command_origin(
+                namespace.cluster,
+                namespace.namespace,
+                node,
+                cut.revision(),
+            )?;
+            installed.push(index);
+        }
+        ensure!(
+            catalog.read(TIMEOUT).await?.revision() == cut.revision(),
+            "origin policy root changed"
+        );
+        Ok(json!({"origins": installed, "revision":cut.revision()}))
+    }
+
+    fn fleet_control(&self) -> Result<RaftFleetControl> {
+        let managed = &self.managed;
+        Ok(RaftFleetControl::new(
+            &managed.domain,
+            managed.catalog.clone(),
+            vec![managed.directory.clone()],
+        )?)
+    }
+
+    fn require_topology_owner(&self) -> Result<()> {
+        ensure!(
+            self.managed.config.nodes == 6 && self.node.bytes() == TOPOLOGY_NODE,
+            "topology control belongs to node one of the six-node lab"
+        );
+        Ok(())
+    }
+
+    fn topology_running(&self) -> Result<bool> {
+        Ok(self
+            .topology
+            .lock()
+            .map_err(|_| anyhow::anyhow!("topology handle poisoned"))?
+            .as_ref()
+            .is_some_and(|service| service.status().running))
+    }
+
+    async fn start_topology(&self) -> Result<Value> {
+        self.require_topology_owner()?;
+        ensure!(
+            self.recovery
+                .lock()
+                .map_err(|_| anyhow::anyhow!("recovery handle poisoned"))?
+                .is_none(),
+            "the standalone recovery service owns this lab"
+        );
+        if self.topology_running()? {
+            return Ok(json!({"running":true}));
+        }
+        let managed = &self.managed;
+        let cut = managed.catalog.read(TIMEOUT).await?;
+        let host = managed
+            .catalog
+            .authorize_host(&cut, self.node, TIMEOUT)
+            .await?;
+        ensure!(
+            host.state() == FleetNodeState::Active,
+            "topology controller requires Active capacity"
+        );
+        let resources = &managed.config.resources;
+        let service = managed
+            .catalog
+            .start_automatic_topology_service(
+                self.cells.clone(),
+                vec![managed.directory.clone()],
+                FleetAutomaticTopologyOptions {
+                    principal: managed.config.owner.clone(),
+                    policy: resources.placement.clone(),
+                    resident: resources.resident,
+                    peak: resources.peak,
+                    reserve: resources.reserve,
+                    movement: FleetMovementServiceOptions {
+                        reclaim_removed_members: true,
+                        ..Default::default()
+                    },
+                    collection: Default::default(),
+                    recovery: None,
+                },
+            )
+            .await?;
+        *self
+            .topology
+            .lock()
+            .map_err(|_| anyhow::anyhow!("topology handle poisoned"))? = Some(service);
+        Ok(json!({"running":true}))
+    }
+
+    async fn observe_voters(&self, ordinal: u32) -> Result<Value> {
+        let managed = &self.managed;
+        let history = managed
+            .layout
+            .groups
+            .get(ordinal as usize)
+            .context("group outside layout")?
+            .history;
+        let cut = managed.catalog.read(TIMEOUT).await?;
+        let birth = managed
+            .catalog
+            .history(&cut, &history, TIMEOUT)
+            .await?
+            .initial_placement()?;
+        let group = RaftCellsOperator::new(&self.cells).group(history)?;
+        let proof = group.quorum_membership(TIMEOUT).await?;
+        let configuration = proof.configuration();
+        ensure!(
+            configuration.voters.len() == 3
+                && configuration.voters_outgoing.is_empty()
+                && configuration.learners.is_empty()
+                && configuration.learners_next.is_empty(),
+            "group has no stable RF3 configuration"
+        );
+        let mut voters = std::collections::BTreeMap::new();
+        for member in &configuration.voters {
+            let member = MemberId::new(*member)?;
+            let node = if let Some((joined, _)) = proof.membership().joined(member)? {
+                joined.node
+            } else {
+                birth
+                    .voters
+                    .iter()
+                    .find(|p| p.member == member)
+                    .context("unbound voter in quorum proof")?
+                    .node
+            };
+            ensure!(
+                voters
+                    .insert(hex::encode(node.bytes()), member.get())
+                    .is_none(),
+                "reused voter node"
+            );
+        }
+        ensure!(
+            managed.catalog.read(TIMEOUT).await?.revision() == cut.revision(),
+            "catalog changed during quorum observation"
+        );
+        Ok(json!({"ordinal":ordinal,"revision":cut.revision(),"members":voters}))
+    }
+
     async fn command(&self, command: Command) -> Result<Value> {
         let _guard = self
             .turn
@@ -305,7 +503,41 @@ impl Api {
         let m = &self.managed;
         let cut = m.catalog.read(TIMEOUT).await?;
         match command {
-            Command::StartRecovery => self.start_recovery().await,
+            Command::StartRecovery => {
+                ensure!(
+                    m.config.nodes != 6,
+                    "the six-node lab uses the topology controller"
+                );
+                self.start_recovery().await
+            }
+            Command::StartTopology => self.start_topology().await,
+            Command::InstallOrigins => self.install_origins(&cut).await,
+            Command::StopTopology => {
+                self.require_topology_owner()?;
+                let service = self
+                    .topology
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("topology handle poisoned"))?
+                    .take();
+                if let Some(service) = service {
+                    service.shutdown().await;
+                }
+                Ok(json!({"running":false}))
+            }
+            Command::BeginTopology { request } => {
+                self.require_topology_owner()?;
+                ensure!(self.topology_running()?, "topology controller is stopped");
+                ensure!(
+                    request.keep.contains(&hex::encode(self.node.bytes())),
+                    "keep set must retain the lab controller"
+                );
+                Ok(serde_json::to_value(
+                    self.fleet_control()?
+                        .begin(&m.config.owner, *request, TIMEOUT)
+                        .await?,
+                )?)
+            }
+            Command::ObserveVoters { ordinal } => self.observe_voters(ordinal).await,
             Command::Capacity { request } => {
                 ensure!(
                     request.attestation.boot.node == self.node.bytes(),
@@ -357,11 +589,15 @@ impl Api {
                 voters,
             } => {
                 ensure!(
-                    voters.iter().all(|n| (1..=m.config.nodes).contains(n)),
+                    voters
+                        .iter()
+                        .all(|n| (1..=m.config.initial_nodes()).contains(n)),
                     "unknown initial voter"
                 );
                 ensure!(
-                    voters == Placement::new(m.config.nodes)?.voters(history.ordinal as usize),
+                    voters
+                        == Placement::new(m.config.initial_nodes())?
+                            .voters(history.ordinal as usize),
                     "initial voters differ from frozen placement"
                 );
                 let selected = m
@@ -396,13 +632,9 @@ impl Api {
                         TIMEOUT,
                     )
                     .await?;
-                m.domain
-                    .run(
-                        m.directory
-                            .materialize_fleet_group_birth(&reserved.authorization),
-                    )
-                    .await??;
-                Ok(json!({"reserved": true, "revision":m.catalog.read(TIMEOUT).await?.revision()}))
+                // Standby selects no routes. Confirm publishes the complete
+                // reserved range map before materializing an individual birth.
+                Ok(json!({"reserved": true, "revision":reserved.commit.applied_revision}))
             }
             Command::Confirm { request, history } => {
                 self.select_initial_ranges().await?;
@@ -411,11 +643,8 @@ impl Api {
                     .catalog
                     .recover_birth_reservation(&cut, &m.directory, &scope, TIMEOUT)
                     .await?;
-                // A lost reserve response can leave either side of the physical
-                // birth boundary. Reconcile its original authorization first.
-                m.domain
-                    .run(m.directory.materialize_fleet_group_birth(&auth))
-                    .await??;
+                // Confirmation materializes the exact originally reserved
+                // birth against the now-selected directory route.
                 let committed = m
                     .catalog
                     .confirm_birth(&cut, &request, &m.directory, &auth, TIMEOUT)
@@ -446,6 +675,16 @@ impl Api {
             .inspect_peer_node(self.node, cut.revision(), TIMEOUT)
             .await?
             .view;
+        let topology = if self.managed.config.nodes == 6 {
+            let status = self.fleet_control()?.status(TIMEOUT).await?;
+            ensure!(
+                status.observed_revision == cut.revision(),
+                "fleet status changed during observation"
+            );
+            Some(status)
+        } else {
+            None
+        };
         Ok(
             json!({"revision":cut.revision(), "state":format!("{:?}",auth.state()),
             "boot":view.fleet_boot, "profile_digest":fleet_capacity_profile_digest(&view.node.profile)?,
@@ -453,7 +692,8 @@ impl Api {
             "bounded_buffer_bytes":view.startup_bounds.bounded_buffer_bytes,
             "registered_histories":view.registered_histories, "trust_revision":view.fleet_trust_revision,
             "group_capacity":view.node.profile.group_capacity, "durable_bytes":view.node.profile.byte_capacity,
-            "recovery":self.recovery_status()?}),
+            "recovery":self.recovery_status()?, "topology":topology,
+            "topology_running":self.topology_running()?}),
         )
     }
 }
@@ -485,6 +725,7 @@ pub fn router(
         container,
         turn: Mutex::new(()),
         recovery: std::sync::Mutex::new(None),
+        topology: std::sync::Mutex::new(None),
     });
     Ok(axum::Router::new().route(
         "/fleet",

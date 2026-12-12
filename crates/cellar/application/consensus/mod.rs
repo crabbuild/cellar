@@ -27,6 +27,7 @@ pub(crate) mod native_event_query;
 pub(crate) mod native_event_rpc;
 pub(crate) mod native_fetch;
 pub(crate) mod native_ingress;
+pub(crate) mod native_operator_query;
 pub(crate) mod native_queue_metrics;
 pub(crate) mod native_queue_query;
 mod native_services;

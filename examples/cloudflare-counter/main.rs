@@ -98,7 +98,7 @@ impl Cell for Counter {
                 }
                 let sequence = sequence.context("sequence validated")?;
                 storage.transaction_sync(|tx| {
-                    let old = tx.sql("SELECT sequence,action,delta,value,revision FROM counter_clients WHERE client=?", &[json!(client)])?;
+                    let old = tx.storage().sql("SELECT sequence,action,delta,value,revision FROM counter_clients WHERE client=?", &[json!(client)])?;
                     if let Some(row) = old.1.first() {
                         let prior=row[0].as_i64().context("invalid receipt sequence")?;
                         if sequence==prior && row[1].as_str()==Some(action) && row[2].as_i64()==Some(delta) {
@@ -109,14 +109,14 @@ impl Cell for Counter {
                         }
                     } else {
                         if sequence!=1 { return Ok((409,json!({"error":"A new client must start at sequence 1"}))); }
-                        let count = tx.sql("SELECT count(*) FROM counter_clients",&[])?;
+                        let count = tx.storage().sql("SELECT count(*) FROM counter_clients",&[])?;
                         if row_integer(&count,0)? >= 256 { return Ok((429,json!({"error":"Demo client limit reached"}))); }
                     }
-                    let rows=tx.sql("SELECT value,revision FROM counter_state WHERE id=1",&[])?;
+                    let rows=tx.storage().sql("SELECT value,revision FROM counter_state WHERE id=1",&[])?;
                     let Some(value) = (if action=="reset" {Some(0)} else {row_integer(&rows,0)?.checked_add(delta)}) else { return Ok((422,json!({"error":"Counter overflow"}))); };
                     let revision=row_integer(&rows,1)?.checked_add(1).context("revision exhausted")?;
-                    tx.sql("UPDATE counter_state SET value=?,revision=? WHERE id=1",&[json!(value),json!(revision)])?;
-                    tx.sql("INSERT INTO counter_clients VALUES(?,?,?,?,?,?) ON CONFLICT(client) DO UPDATE SET sequence=excluded.sequence,action=excluded.action,delta=excluded.delta,value=excluded.value,revision=excluded.revision",&[json!(client),json!(sequence),json!(action),json!(delta),json!(value),json!(revision)])?;
+                    tx.storage().sql("UPDATE counter_state SET value=?,revision=? WHERE id=1",&[json!(value),json!(revision)])?;
+                    tx.storage().sql("INSERT INTO counter_clients VALUES(?,?,?,?,?,?) ON CONFLICT(client) DO UPDATE SET sequence=excluded.sequence,action=excluded.action,delta=excluded.delta,value=excluded.value,revision=excluded.revision",&[json!(client),json!(sequence),json!(action),json!(delta),json!(value),json!(revision)])?;
                     Ok((200,json!({"count":value.to_string(),"version":revision.to_string(),"duplicate":false})))
                 })?
             } else {

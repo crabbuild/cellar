@@ -214,17 +214,26 @@ log compaction follows only a checkpoint, which is captured at the durable root.
 
 ### Combined root and log write
 
-When a flush has completed and the group has a Ready to persist, the durable
-root rides that Ready's `GroupWrite`: one `LogBatch` already holds entries,
-hard state and the group record atomically under one sync. Folding is allowed
-only for an election-stable Ready (no term or vote change, no snapshot, no
-configuration fence) whose root barriers have already settled, so a settle
-never delays a log sync; the folded entries must not rewrite any index at or
-below the root. Otherwise the root takes its own write in the next node batch.
+When an ordinary applied-root flush comes due, the runtime settles its image
+and page barriers outside the group's log write slot. The owner keeps the exact
+applied root pinned and pauses further apply. Eligible peer messages and
+proposals can produce Ready work during settlement. Each Ready uses the
+existing log persistence and message fences, including any deferred commit.
 
-The owner accepts peer messages and proposals while only a root write is in
-flight; that write does not touch the Raft log. Ready collection stays
-serialized behind outstanding persistence.
+After settlement, the next collected Ready can carry the root in its
+`GroupWrite` if eligible. The engine publishes entries, hard state and the
+selected root atomically in one batch. An eligible Ready has no term or vote
+change and installs no snapshot. After one Ready opportunity the owner issues
+a standalone root write if needed. Idle groups issue it immediately.
+Durable-root requests finish after the engine selects the required index.
+Checkpoints and root changes with a held continuation retain their ordered
+persistence path.
+
+`cell_root_settle` measures the runtime interval from scheduling the standalone
+root's barrier work through its completion. `cell_root_settle_append_wait`
+samples the first admitted append demand blocked by that settlement through the
+same completion. These node-wide histograms keep the wait visible without
+adding a metric series per group.
 
 ### Recovery and replay
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Keep a private three-node FleetCare lab and its Cellar console running in Colima."""
+"""Keep a private three-node FleetCare lab and its Cellar console running in Colima or Docker Desktop."""
 
 import argparse
 import fcntl
@@ -61,18 +61,33 @@ def available_port(preferred, fallback):
     raise RuntimeError("Console or node ports are occupied; choose another --port")
 
 
+def mirrored(mirror, image):
+    if not mirror:
+        return image
+    name = image.split("@")[0].split(":")[0]
+    return f"{mirror}/{image}" if "/" in name else f"{mirror}/library/{image}"
+
+
+# Retained disks, credentials and data are created for these choices; a later
+# `up` must repeat them.
+RETAINED = ("profile", "backend", "node_cpus", "node_memory_gib", "node_disk_gib", "durability")
+DEFAULTS = {"profile": "smoke", "backend": "colima", "node_cpus": 1, "node_memory_gib": 2, "node_disk_gib": 4, "durability": "bucket"}
+
+
 class Lab:
     def __init__(self, args):
         self.args = args
         checkout = hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]
         self.profile = f"cellar-fleetcare-{ROOT.parent.name}" if ROOT.parent.parent.name == "worktrees" else f"cellar-fleetcare-{checkout}"
-        self.context = f"colima-{self.profile}"
+        self.desktop = args.backend == "docker-desktop"
+        self.context = "desktop-linux" if self.desktop else f"colima-{self.profile}"
         self.image = f"cellar-fleetcare-console:{checkout}"
+        self.store_image = mirrored(args.image_mirror, RUSTFS)
         self.directory = ROOT / ".cellar/fleetcare-console"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         self.state_path = self.directory / "lab.json"
-        self.vm_root = f"/mnt/lima-colima-{self.profile}/fleetcare"
+        self.vm_root = f"/var/lib/{self.profile}/fleetcare" if self.desktop else f"/mnt/lima-colima-{self.profile}/fleetcare"
 
     def run(self, *args, **kwargs):
         result = subprocess.run(args, text=True, capture_output=True, **kwargs)
@@ -85,6 +100,11 @@ class Lab:
         return self.run("docker", "--context", self.context, *args, **kwargs)
 
     def ssh(self, script):
+        if self.desktop:
+            # Docker Desktop has no VM shell; enter the VM's mount namespace,
+            # where bind-mount sources resolve.
+            return self.docker("run", "--rm", "-i", "--privileged", "--pid=host", "--entrypoint", "nsenter",
+                               self.image, "-t", "1", "-m", "--", "bash", "-s", input=script)
         return self.run("colima", "--profile", self.profile, "ssh", "--", "sudo", "bash", "-s", input=script)
 
     def save(self, state):
@@ -110,9 +130,9 @@ class Lab:
                 time.sleep(1)
         raise RuntimeError(f"Readiness timeout: {url}; inspect docker logs in context {self.context}")
 
-    def ensure_container(self, name, *arguments):
+    def ensure_container(self, name, *arguments, restart="unless-stopped"):
         names = self.docker("ps", "-a", "--format", "{{.Names}}").splitlines()
-        image = self.image if self.image in arguments else RUSTFS
+        image = self.image if self.image in arguments else self.store_image
         if name in names:
             observed = self.docker("inspect", "--format", "{{.Image}}", name)
             desired = self.docker("image", "inspect", "--format", "{{.Id}}", image)
@@ -123,10 +143,22 @@ class Lab:
         if name in names:
             self.docker("start", name)
         else:
-            self.docker("run", "-d", "--name", name, "--restart", "unless-stopped", *arguments)
+            self.docker("run", "-d", "--name", name, "--restart", restart, *arguments)
 
-    def disks(self):
+    def disks(self, state):
         root = shlex.quote(self.vm_root)
+        size = state["node_disk_gib"] * 1024**3
+        # Docker Desktop's VM has no systemd or persistent fstab; nodes there do
+        # not restart automatically, and `up` remounts the retained images.
+        persist = "" if self.desktop else f"""for node in 1 2 3; do
+  entry="{root}/node${{node}}.img {root}/node${{node}} ext4 loop,noatime 0 0"
+  grep -Fqx "$entry" /etc/fstab || echo "$entry" >> /etc/fstab
+done
+mkdir -p /etc/systemd/system/docker.service.d
+echo '[Unit]' > /etc/systemd/system/docker.service.d/fleetcare-disks.conf
+echo 'RequiresMountsFor={self.vm_root}/node1 {self.vm_root}/node2 {self.vm_root}/node3' >> /etc/systemd/system/docker.service.d/fleetcare-disks.conf
+systemctl daemon-reload
+"""
         # Existing disks are only mounted, never formatted again. Fail closed if a
         # retained image is not ext4, or a mount is backed by another image.
         script = f"""set -euo pipefail
@@ -135,10 +167,10 @@ for node in 1 2 3; do
   image={root}/node${{node}}.img
   directory={root}/node${{node}}
   if [ ! -e "$image" ]; then
-    truncate -s 4G "$image"
+    truncate -s {size} "$image"
     mkfs.ext4 -q -F -m 0 "$image"
   fi
-  test "$(stat -c %s "$image")" = 4294967296
+  test "$(stat -c %s "$image")" = {size}
   test "$(blkid -p -s TYPE -o value "$image")" = ext4
   mkdir -p "$directory"
   if mountpoint -q "$directory"; then
@@ -147,37 +179,67 @@ for node in 1 2 3; do
   else
     mount -o loop,noatime "$image" "$directory"
   fi
-  entry="$image $directory ext4 loop,noatime 0 0"
-  grep -Fqx "$entry" /etc/fstab || echo "$entry" >> /etc/fstab
 done
-mkdir -p /etc/systemd/system/docker.service.d
-echo '[Unit]' > /etc/systemd/system/docker.service.d/fleetcare-disks.conf
-echo 'RequiresMountsFor={self.vm_root}/node1 {self.vm_root}/node2 {self.vm_root}/node3' >> /etc/systemd/system/docker.service.d/fleetcare-disks.conf
-systemctl daemon-reload
-df -B1 {root}/node{{1,2,3}}
+{persist}df -B1 {root}/node{{1,2,3}}
 """
         private_file(self.directory / "disks.txt", self.ssh(script) + "\n")
 
-    def up(self):
-        print(f"Starting private Colima profile {self.profile}", flush=True)
-        self.run("colima", "start", self.profile, "--activate=false", "--cpu", "6", "--memory", "10", "--disk", "40")
+    def configure(self):
+        requested = {key: getattr(self.args, key) for key in RETAINED}
         if self.state_path.exists():
             state = self.state()
-            if state["profile"] != self.args.profile or (self.args.port is not None and state["port"] != self.args.port):
-                raise RuntimeError("Use the existing lab's --profile and --port; retained state cannot be reconfigured")
+            retained = {key: state.get(key, DEFAULTS.get(key)) for key in RETAINED}
+            changed = [key for key in RETAINED if requested[key] is not None and requested[key] != retained[key]]
+            if changed or (self.args.port is not None and state["port"] != self.args.port):
+                raise RuntimeError("Use the existing lab's --port and " + ", ".join(
+                    f"--{key.replace('_', '-')} {retained[key]}" for key in changed) + "; retained state cannot be reconfigured")
+            state.update(retained)
         else:
-            state = {"profile": self.args.profile, "port": self.args.port or 4174,
+            state = {**{key: DEFAULTS.get(key) if value is None else value for key, value in requested.items()},
+                     "port": self.args.port or 4174,
                      "access": "fleetcare-" + secrets.token_hex(8), "secret": secrets.token_hex(32),
                      "app_token": secrets.token_hex(32), "console_token": secrets.token_hex(32),
                      "seeded": False}
-            self.save(state)
+        self.save(state)
+        return state
+
+    def build(self):
+        print(f"Building application and console; log: {self.directory / 'build.log'}", flush=True)
+        arguments = ["--build-arg", f"TARGET_CACHE_ID=fleetcare-console-{self.profile}",
+                     "--build-arg", f"BUILD_JOBS={self.args.build_jobs}"]
+        if self.args.image_mirror:
+            arguments += ["--build-arg", f"BUILDKIT_SYNTAX={self.args.image_mirror}/docker/dockerfile:1"]
+            for argument, image in (("RUST_IMAGE", "rust:1.98.1-bookworm"), ("NODE_IMAGE", "node:24-bookworm-slim"),
+                                    ("RUNTIME_IMAGE", "debian:bookworm-slim")):
+                arguments += ["--build-arg", f"{argument}={mirrored(self.args.image_mirror, image)}"]
+        if self.args.cargo_vendor:
+            vendor = pathlib.Path(self.args.cargo_vendor).resolve()
+            if not vendor.is_dir():
+                raise RuntimeError(f"--cargo-vendor {vendor} is not a directory")
+            arguments += ["--build-context", f"vendor={vendor}", "--build-arg", "CARGO_SOURCE=vendored"]
+        if self.args.prebuilt_console:
+            if not (ROOT / "packages/console/dist/index.html").exists():
+                raise RuntimeError("--prebuilt-console requires `npm run build` in packages/console")
+            arguments += ["--build-arg", "CONSOLE_STAGE=prebuilt-browser"]
+        with (self.directory / "build.log").open("w") as output:
+            subprocess.run(["docker", "--context", self.context, "build", "--progress=plain",
+                            "-f", "tools/perf/fleetcare-console.Dockerfile", "-t", self.image, *arguments, "."],
+                           cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, check=True)
+
+    def up(self):
+        state = self.configure()
+        cpus, memory, disk = state["node_cpus"], state["node_memory_gib"], state["node_disk_gib"]
+        if self.desktop:
+            print(f"Using Docker Desktop context {self.context}", flush=True)
+            info = json.loads(self.docker("info", "--format", "{{json .}}"))
+            if info["NCPU"] < 3 * cpus + 3 or info["MemTotal"] < (3 * memory + 4) * 1024**3:
+                raise RuntimeError(f"Docker Desktop needs at least {3 * cpus + 3} CPUs and {3 * memory + 4} GiB memory")
+        else:
+            print(f"Starting private Colima profile {self.profile}", flush=True)
+            self.run("colima", "start", self.profile, "--activate=false", "--cpu", str(max(6, 3 * cpus + 3)),
+                     "--memory", str(max(10, 3 * memory + 4)), "--disk", str(max(40, 3 * disk + 28)))
         if not self.args.no_build:
-            print(f"Building application and console; log: {self.directory / 'build.log'}", flush=True)
-            with (self.directory / "build.log").open("w") as output:
-                subprocess.run(["docker", "--context", self.context, "build", "--progress=plain",
-                                "-f", "tools/perf/fleetcare-console.Dockerfile", "-t", self.image,
-                                "--build-arg", f"TARGET_CACHE_ID=fleetcare-console-{self.profile}", "."],
-                               cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, check=True)
+            self.build()
         image = self.docker("image", "inspect", "--format", "{{.Id}}", self.image)
         if state.get("image") != image:
             state["published"] = False
@@ -187,7 +249,7 @@ df -B1 {root}/node{{1,2,3}}
         if not existing.intersection({"fleetcare-console", "fleetcare-node1", "fleetcare-node2", "fleetcare-node3"}):
             state["port"] = available_port(state["port"], self.args.port is None)
             self.save(state)
-        self.disks()
+        self.disks(state)
         networks = self.docker("network", "ls", "--format", "{{.Name}}").splitlines()
         if "fleetcare" not in networks:
             self.docker("network", "create", "fleetcare")
@@ -197,7 +259,7 @@ df -B1 {root}/node{{1,2,3}}
         self.ensure_container("fleetcare-store", "--network", "fleetcare", "--network-alias", "rustfs",
             "--cpus", "1", "--memory", "2g", "--memory-swap", "2g", "--env-file", store_env,
             "--publish", f"127.0.0.1:{state['port']+10}:9000",
-            "--mount", "type=volume,src=fleetcare-store,dst=/data", RUSTFS, "/data")
+            "--mount", "type=volume,src=fleetcare-store,dst=/data", self.store_image, "/data")
         store_url = f"http://127.0.0.1:{state['port']+10}"
         self.wait(store_url + "/health")
         deadline = time.monotonic() + 90
@@ -229,19 +291,20 @@ df -B1 {root}/node{{1,2,3}}
                 "FLEETCARE_TOKEN": state["app_token"], "FLEETCARE_PROFILE": state["profile"],
                 "FLEETCARE_ASYNC": "1", "FLEETCARE_SIMULATOR": "http://technician:8080",
                 "CELLAR_TEST_DATA_DIR": "/data/state", "CELLAR_ASSET_CACHE_DIR": "/data/asset-cache",
-                "CELLAR_NATIVE_FLEET": "1", "CELLAR_TOKIO_THREADS": "1",
+                "CELLAR_NATIVE_FLEET": "1", "CELLAR_TOKIO_THREADS": str(cpus),
                 "CELLAR_PLACEMENT_WEIGHT": "1",
                 "CELLAR_MAX_RSS_MB": "0", "CELLAR_MAX_RESIDENT_CELLS": "256",
                 "CELLAR_MAX_CACHED_ROUTES": "2048", "CELLAR_MAX_REQUESTS": "128",
-                "CELLAR_DURABILITY": "bucket", "CELLAR_SHUTDOWN_TOTAL_MS": "120000",
+                "CELLAR_DURABILITY": state["durability"], "CELLAR_SHUTDOWN_TOTAL_MS": "120000",
                 "CELLAR_SHUTDOWN_REPORT_JSON": "1", "RUST_LOG": "warn"})
             self.ensure_container(f"fleetcare-node{node}", "--network", "fleetcare", "--network-alias", f"node{node}",
-                "--cpus", "1", "--memory", "2g", "--memory-swap", "2g", "--read-only",
+                "--cpus", str(cpus), "--memory", f"{memory}g", "--memory-swap", f"{memory}g", "--read-only",
                 "--tmpfs", "/tmp:rw,size=64m", "--ulimit", "nofile=65536:65536", "--env-file", env,
                 "--publish", f"127.0.0.1:{state['port']+node}:8080",
                 "--mount", f"type=bind,src={self.vm_root}/node{node},dst=/data",
                 self.image, "--bucket", "fleetcare", "--endpoint", "http://rustfs:9000", "--region", "us-east-1",
-                "--listen", "0.0.0.0:8080", "--internal-listen", "0.0.0.0:8081", "--advertise", f"node{node}:8081")
+                "--listen", "0.0.0.0:8080", "--internal-listen", "0.0.0.0:8081", "--advertise", f"node{node}:8081",
+                restart="no" if self.desktop else "unless-stopped")
         for node in range(1, 4):
             self.wait(f"http://127.0.0.1:{state['port']+node}/.well-known/cellar/health")
         config = self.directory / "console.json"
@@ -294,7 +357,9 @@ df -B1 {root}/node{{1,2,3}}
         print(self.docker("ps", "-a", "--format", "table {{.Names}}\t{{.Status}}\t{{.Ports}}"))
         print(f"\nConsole: http://127.0.0.1:{state['port']}\nDocker context: {self.context}")
         print(f"Login token: {self.directory / 'dashboard-token.txt'}")
-        print("Nodes: 3 × 1 vCPU / 2 GiB RAM / 4 GiB private ext4 disk")
+        resources = {key: state.get(key, DEFAULTS[key]) for key in DEFAULTS}
+        print(f"Nodes: 3 × {resources['node_cpus']} vCPU / {resources['node_memory_gib']} GiB RAM / "
+              f"{resources['node_disk_gib']} GiB private ext4 disk; {resources['durability']} durability")
 
     def stop(self):
         # Stopping retains all disks, bucket objects, configuration and console audit.
@@ -310,12 +375,30 @@ df -B1 {root}/node{{1,2,3}}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["up", "status", "stop", "audit"])
-    parser.add_argument("--profile", choices=["smoke", "full"], default="smoke")
+    # Retained choices default to the existing lab's values, or DEFAULTS on first setup.
+    parser.add_argument("--profile", choices=["smoke", "full"], help="sample inventory (default smoke)")
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--backend", choices=["colima", "docker-desktop"],
+                        help="colima creates a private VM profile; docker-desktop uses the desktop-linux context")
+    parser.add_argument("--node-cpus", type=int, choices=[1, 2], help="CPUs per node (default 1)")
+    parser.add_argument("--node-memory-gib", type=int, choices=[2, 4], help="memory per node (default 2)")
+    parser.add_argument("--node-disk-gib", type=int, choices=range(4, 65), metavar="4..64",
+                        help="private ext4 disk per node (default 4)")
+    parser.add_argument("--durability", choices=["bucket", "fleet"],
+                        help="node write acknowledgement (default bucket)")
+    parser.add_argument("--image-mirror", help="registry host mirroring Docker Hub images, e.g. registry.example.com")
+    parser.add_argument("--prebuilt-console", action="store_true",
+                        help="package the existing packages/console/dist instead of running npm in Docker")
+    parser.add_argument("--cargo-vendor", metavar="DIR",
+                        help="build offline from `cargo vendor --locked DIR` output instead of crates.io")
+    parser.add_argument("--build-jobs", type=int, default=2, choices=range(1, 17), metavar="1..16")
     args = parser.parse_args()
     if args.port is not None and not 1024 <= args.port <= 65525:
         parser.error("port must be in 1024..65525 (reserves the next ten ports)")
+    state_path = ROOT / ".cellar/fleetcare-console/lab.json"
+    if args.backend is None:
+        args.backend = json.loads(state_path.read_text()).get("backend", "colima") if state_path.exists() else "colima"
     lab = Lab(args)
     if args.action == "status":
         lab.status()

@@ -34,21 +34,27 @@ fn attachment(context: &Context, socket: &WebSocket) -> Result<Value> {
 
 type Ordinary = std::sync::Mutex<std::collections::BTreeSet<u64>>;
 
+/// `ordinary` is absent where the host retains only hibernating sessions.
 pub fn upgrade(
     context: &Context,
     tenant: usize,
     request: &Request,
-    ids: &Ordinary,
+    ordinary: Option<&Ordinary>,
 ) -> Result<Output> {
+    let held = ordinary.map_or(0, |ids| ids.lock().unwrap().len());
     ensure!(
-        context.websockets(None)?.len() + ids.lock().unwrap().len() < 8,
+        context.websockets(None)?.len() + held < 8,
         "device subscription capacity exceeded"
     );
-    let pair = context.websocket_pair()?;
-    let ordinary = url::Url::parse(&request.url)?
+    let requested = url::Url::parse(&request.url)?
         .query_pairs()
         .any(|(k, v)| k == "mode" && v == "ordinary");
-    if ordinary {
+    ensure!(
+        !requested || ordinary.is_some(),
+        "this host supports hibernating subscriptions only"
+    );
+    let pair = context.websocket_pair()?;
+    if let Some(ids) = ordinary.filter(|_| requested) {
         pair.server.accept(context)?;
         ids.lock().unwrap().insert(pair.server.id());
     } else {

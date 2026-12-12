@@ -1025,6 +1025,8 @@ fn fingerprint(
         QueryAdmission::QueueMetrics(cellar_logic::consensus::Durability::S3) => 6,
         QueryAdmission::BindingPrepare(cellar_logic::consensus::Durability::Quorum) => 7,
         QueryAdmission::BindingPrepare(cellar_logic::consensus::Durability::S3) => 8,
+        QueryAdmission::Operator(cellar_logic::consensus::Durability::Quorum) => 9,
+        QueryAdmission::Operator(cellar_logic::consensus::Durability::S3) => 10,
     }]);
     hash.update(cell_image_history_digest(cell));
     hash.update(limits.timeout.as_nanos().to_be_bytes());

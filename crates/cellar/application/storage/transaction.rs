@@ -9,6 +9,48 @@ const ACTIVE: u8 = 0;
 const COMMITTED: u8 = 1;
 const ROLLED_BACK: u8 = 2;
 
+/// The exact storage view passed to a transaction or savepoint callback.
+/// Scoped primitive handles acquired here expire when the boundary closes.
+#[derive(Clone)]
+pub struct TransactionStorage {
+    storage: Storage,
+}
+
+impl TransactionStorage {
+    /// Access the ordinary storage API through this same transaction view.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Access this cell's opted-in KV capability.
+    pub fn kv(&self) -> cell_storage::Result<cell_storage::Kv> {
+        self.storage.cell_kv()
+    }
+
+    /// Access this cell's opted-in SQL capability.
+    pub fn sql(&self) -> cell_storage::Result<cell_storage::Sql> {
+        self.storage.cell_sql()
+    }
+
+    /// Access this cell's opted-in filesystem capability.
+    pub fn fs(&self) -> filesystem::Result<filesystem::Filesystem> {
+        self.storage.fs()
+    }
+
+    /// Access this cell's opted-in workflow capability.
+    pub fn workflow(&self) -> cell_workflow::Result<cell_workflow::Workflows> {
+        self.storage.cell_workflows()
+    }
+}
+
+impl std::ops::Deref for TransactionStorage {
+    type Target = Storage;
+
+    fn deref(&self) -> &Storage {
+        &self.storage
+    }
+}
+
 /// Reserve slots at the call boundary, rather than when a waiting gate wakes.
 /// The completion lives inside the scheduled work and releases on every exit.
 #[derive(Default)]
@@ -232,7 +274,7 @@ impl Drop for Current {
 }
 
 struct Guard {
-    view: Storage,
+    view: TransactionStorage,
     previous_open: Option<Arc<Transaction>>,
 }
 
@@ -271,7 +313,9 @@ impl Guard {
         transaction.control(storage, "start")?;
         *resources.open_transaction.lock().unwrap() = Some(transaction.clone());
         Ok(Self {
-            view: Storage(storage.0.clone(), Some(transaction), storage.2),
+            view: TransactionStorage {
+                storage: Storage(storage.0.clone(), Some(transaction), storage.2),
+            },
             previous_open,
         })
     }
@@ -339,9 +383,9 @@ impl Drop for Guard {
     }
 }
 
-async fn callback_result<T, F, Fut>(view: Storage, callback: F) -> Result<T>
+async fn callback_result<T, F, Fut>(view: TransactionStorage, callback: F) -> Result<T>
 where
-    F: FnOnce(Storage) -> Fut,
+    F: FnOnce(TransactionStorage) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
     let future = {
@@ -365,7 +409,7 @@ async fn run_transaction<T, F, Fut>(
     callback: F,
 ) -> Result<T>
 where
-    F: FnOnce(Storage) -> Fut,
+    F: FnOnce(TransactionStorage) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
     let root = parent.is_none();
@@ -474,7 +518,7 @@ impl Storage {
 
     /// Atomically commit synchronous work in this cell. A local commit is
     /// followed by the event's normal discovery and durability output gates.
-    pub fn tx<T>(&self, callback: impl FnOnce(&Storage) -> Result<T>) -> Result<T> {
+    pub fn tx<T>(&self, callback: impl FnOnce(&TransactionStorage) -> Result<T>) -> Result<T> {
         self.transaction_sync(callback)
     }
 
@@ -493,7 +537,7 @@ impl Storage {
     pub fn transaction<T, F, Fut>(&self, context: &Context, callback: F) -> HandlerFuture<T>
     where
         T: Send + 'static,
-        F: FnOnce(Storage) -> Fut + Send + 'static,
+        F: FnOnce(TransactionStorage) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let prepared = (|| -> Result<_> {
@@ -585,7 +629,10 @@ impl Storage {
     /// The callback executes within this poll and commits atomically on
     /// success. Errors and panics roll back; root helpers take the innermost
     /// active layer. An escaped view refuses use after its boundary.
-    pub fn transaction_sync<T>(&self, callback: impl FnOnce(&Storage) -> Result<T>) -> Result<T> {
+    pub fn transaction_sync<T>(
+        &self,
+        callback: impl FnOnce(&TransactionStorage) -> Result<T>,
+    ) -> Result<T> {
         self.write_scope()?;
         let parent = self
             .resources()

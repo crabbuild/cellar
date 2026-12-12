@@ -164,6 +164,18 @@ impl RaftFleetControl {
         request: &RaftFleetParkRequest,
         timeout: Duration,
     ) -> Result<Option<RaftFleetParkStatus>> {
+        self.observe(timeout, |timeout| {
+            self.park_group_status_once(principal, request, timeout)
+        })
+        .await
+    }
+
+    async fn park_group_status_once(
+        &self,
+        principal: &str,
+        request: &RaftFleetParkRequest,
+        timeout: Duration,
+    ) -> Result<Option<RaftFleetParkStatus>> {
         let turn = Turn::new(&self.domain, timeout)?;
         let selection = self.park_selection(principal, request)?;
         self.observe_park(&selection, &turn)
