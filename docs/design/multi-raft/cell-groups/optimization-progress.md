@@ -36,9 +36,58 @@ and checked both acknowledged receipts against their Raft positions and image
 digests. These process cuts preserve the operating system page cache. Power-loss
 qualification requires a filesystem that discards unflushed data.
 
-The C1, C4 and C16 timing comparison is pending. The instrumented baseline and
-candidate expose root-settlement and append-wait histograms. The local guest can
-assign separate block devices to voters and RustFS on a shared physical drive.
+The local KV timing case used 24 cells in one RF3 group, with one pinned vCPU
+and 2 GiB RAM per voter. The three voters and RustFS used separate ext4 guest
+block devices on one physical drive. Both images passed the full source and
+executable inventory checks and used the same locked compiler and lab profile.
+The baseline (`8fae2054e1d6`) passed all 24 windows, including two write windows
+at each concurrency. The candidate (`c90d12aad8f1`) passed its C1 write window
+and hit a deadline in C1 history. Its fresh retry (`52afa697fe39`) passed C1
+and C4 and hit two deadlines in the C16 write window.
+
+The table covers completed, verified write windows. Baseline p99 pools both
+repeats at each concurrency. Engine file syncs per acknowledgement divide each
+voter's sync count by the write acknowledgements in the same windows. Retained
+entry counts were equal across voters at the sampled boundaries.
+
+| Arm | Concurrency | Acknowledgements | p99 (ms) | Engine file syncs per ack, voters 1/2/3 | Retained entries per voter, before → after | Blocked append samples, voters 1/2/3 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| Baseline | 1 | 195 | 3284.2 | 1.769 / 1.728 / 1.744 | 55 → 89, 337 → 498 | 18 / 39 / 27 |
+| Baseline | 4 | 1246 | 1564.3 | 1.164 / 1.219 / 1.205 | 126 → 949, 923 → 1346 | 93 / 114 / 139 |
+| Baseline | 16 | 1226 | 2384.3 | 0.901 / 1.126 / 1.129 | 236 → 749, 806 → 1519 | 59 / 102 / 98 |
+| Candidate | 1 | 98 | 3253.6 | 1.796 / 1.776 / 1.704 | 90 → 188 | 0 / 0 / 0 |
+| Candidate retry | 1 | 233 | 890.7 | 1.622 / 1.506 / 1.519 | 89 → 322 | 0 / 0 / 0 |
+| Candidate retry | 4 | 240 | 1011.8 | 1.012 / 1.212 / 1.217 | 141 → 381 | 0 / 0 / 0 |
+
+Baseline append-wait p99 bucket bounds in voter order were 100/5000/1000 ms
+at C1, 250/100/1000 ms at C4 and 1000/250/1000 ms at C16. The verified candidate
+windows recorded 77/76/69 root settlements in the first C1 case, 137/118/122
+in retry C1 and 66/52/59 in retry C4. The append-wait histograms had zero samples
+in those windows. Other queue and application waits still contribute to write
+latency.
+
+The failed C16 retry window had 353 acknowledgements in 355 attempts. Its
+acknowledged subset measured 7526.1 ms p99, and retained entries rose from 353
+to 708 on each voter. Root-settlement samples were 27/62/57 with p99 bucket upper
+bounds of 1/5/5 s and zero blocked append samples. All 326/405/406 engine file
+syncs succeeded, with p99 bucket upper bounds of 1 s on every voter. In the
+baseline's first C16 window, the corresponding engine-sync bounds were 250 ms
+and the root-settlement bounds were at most 1 s. Retry node logs recorded
+readiness. Across the retry, the 98 resource samples per container recorded zero
+CPU quota throttling and zero OOM events. Peak 10-second full I/O pressure on
+the voters reached 39.22/26.42/28.00 percent.
+
+All three timed-out mutations resolved as committed. The first candidate
+recorded 3/3 voter convergence checks and the retry recorded 8/8. Both recorded
+zero unresolved writes, history violations or receipt mismatches. The HTTP 503
+deadlines leave availability under this load open.
+
+The disk controls exceeded the 25-percent pairing threshold. Mean fixed 4 KiB
+fsync probes in milliseconds for voters 1/2/3 and RustFS were 93.2/98.1/37.9/82.3
+for the baseline, 14.8/37.3/12.9/14.5 for the candidate and 3.9/32.8/5.7/7.4 for
+the retry. The shared physical drive and incomplete candidate matrix limit
+the figures to diagnostics. The deadline cause remains undetermined. An
+isolated-disk comparison is still needed for p99, sync cost and retention claims.
 
 ## Lazy apply durability and deferred live-apply syncs — 2026-12-08
 
