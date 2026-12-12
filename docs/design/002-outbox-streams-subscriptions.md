@@ -235,7 +235,7 @@ let db = context.storage()?;
 let orders = context.stream::<OrderEvent>("ORDERS")?;
 
 db.tx(|tx| {
-    tx.sql(
+    tx.storage().sql(
         "UPDATE orders SET status = 'confirmed' WHERE id = ?",
         &[serde_json::json!(order_id)],
     )?;

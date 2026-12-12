@@ -1157,6 +1157,8 @@ impl CommandDatabase {
         connection.pragma_update(None, "max_page_count", max_image_bytes / page_size)?;
         limit_command_connection(&connection, None)?;
         super::filesystem::validate_raft_existing(&connection)?;
+        super::event_log::validate_existing(&connection)?;
+        super::cell_workflow::validate_existing(&connection)?;
         super::outbox::validate_raft_existing(&connection)?;
         super::event_schema::stream_state(&connection)?;
         super::event_schema::check_version(&connection, "__sys_event_catalog_schema")?;

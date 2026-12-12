@@ -77,6 +77,52 @@ arrivals cannot displace an older expired retry. Source rows are removed only
 after destination acceptance reaches the required durability; destination
 transfer receipts deduplicate retries within their retention period.
 
+## Run a workflow inside a business cell
+
+Enable `cell_workflow::Policy` through the class's
+[cell storage capabilities](06-storage-transactions.md#opt-in-cell-storage-handles).
+`tx.workflow()` persists application-defined checkpoints in protected
+tables in the current cell's database. One cell can host multiple instances
+identified by application-chosen IDs. By default the cell holds up to 128
+active and terminal instances with payloads up to 4 KiB. A class can raise
+these limits to 1,024 instances and 16 KiB per payload.
+
+Create, transition and remove instances from an exact `Storage::tx` view.
+Every transition checks the last observed `Revision`. A stale revision refuses
+the transition, even if a terminal instance was removed and its ID reused.
+Choose `Completed`, `Failed` or `Cancelled` to end an instance and clear its
+deadline. Retain terminal checkpoints through the application's replay window.
+For retries that must return the original result, commit a command receipt with
+the transition. External effects still need a stable receiver idempotency key.
+
+Use `next_deadline()` to set the cell's existing alarm in the transaction that
+changes workflow deadlines. If the cell has other timers, set the alarm to the
+minimum across all of them. Here the application uses its alarm for workflow
+deadlines only:
+
+```rust
+let db = ctx.storage()?;
+db.tx(|tx| {
+    let workflows = tx.workflow()?;
+    let revision = workflows.create("merge:42", b"pending", Some(deadline_ms))?;
+    if let Some(due) = workflows.next_deadline()? {
+        tx.set_alarm(due)?;
+    }
+    Ok(revision)
+})?;
+```
+
+On `Invocation::Alarm`, read a bounded page with `due(scheduled_ms, limit)`.
+Advance or reschedule each selected revision in a transaction, then rearm to
+the earliest remaining deadline. A due read has no claim or execution side
+effect. Clear a workflow-only alarm when a command removes its last deadline.
+Use the same ordinary alarm callback on a Raft class with native
+ingress enabled. A class using registered commands can use its declared named
+alarm handlers. Both paths use the existing durable wake and proof contract.
+
+Cell-local workflows execute application state transitions. Use the workflow
+binding below for named-step replay, recorded retries and compensation.
+
 ## Define replay-safe workflows
 
 Register workflow handlers through `Registry::workflow`. Workflow instances

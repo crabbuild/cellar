@@ -46,6 +46,14 @@
       "guide": "filesystem/README.md"
     },
     {
+      "name": "repository",
+      "project": "repository/project.json",
+      "source": "repository/main.rs",
+      "route": "/repos/alpha/items",
+      "status": "runnable",
+      "guide": "repository/README.md"
+    },
+    {
       "name": "router",
       "project": "router/project.json",
       "source": "counter/main.rs",

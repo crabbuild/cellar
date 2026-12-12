@@ -103,8 +103,11 @@
         : { aborted: true, reason };
     });
     observed.catch(() => {});
+    // Node can drop upstream abort propagation when the Request is collected,
+    // even while its signal is still alive. Retain it until the lease ends.
+    let activeRequest = request;
     const onAbort = () => {
-      if (!apply(aborted, signal, []) || aborting) return;
+      if (!activeRequest || !apply(aborted, signal, []) || aborting) return;
       try {
         const current = context._current();
         aborting =
@@ -116,7 +119,10 @@
         rejectSignal(error);
       }
     };
-    const unsubscribe = () => apply(remove, signal, ["abort", onAbort]);
+    const unsubscribe = () => {
+      activeRequest = undefined;
+      apply(remove, signal, ["abort", onAbort]);
+    };
     try {
       apply(add, signal, ["abort", onAbort, { once: true }]);
       onAbort();

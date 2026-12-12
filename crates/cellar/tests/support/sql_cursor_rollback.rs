@@ -14,8 +14,10 @@ pub(super) fn check(storage: &Storage) -> Result<()> {
     let mut cursor = storage.sql_cursor("SELECT n FROM cursor_rollback ORDER BY n", &[])?;
     ensure!(cursor.next_raw()? == Some(vec![SqlValue::Integer(1)]));
     let rolled_back: Result<()> = storage.transaction_sync(|tx| {
-        tx.sql("CREATE TABLE cursor_rollback_schema(n INTEGER)", &[])?;
-        tx.sql("UPDATE cursor_rollback SET n=30 WHERE n=3", &[])?;
+        tx.storage()
+            .sql("CREATE TABLE cursor_rollback_schema(n INTEGER)", &[])?;
+        tx.storage()
+            .sql("UPDATE cursor_rollback SET n=30 WHERE n=3", &[])?;
         anyhow::bail!("deliberate cursor rollback");
     });
     ensure!(rolled_back.is_err());

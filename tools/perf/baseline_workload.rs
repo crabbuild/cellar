@@ -136,7 +136,7 @@ impl Workload {
                 previous["sequence"].as_u64().filter(|value| *value <= 4096).and_then(|value| value.checked_add(1)).context("corrupt client floor")?
             } else { 1 };
             ensure!(sequence == next, "command sequence gap or expired receipt");
-            let transition = apply(tx, change)?;
+            let transition = apply(tx.storage(), change)?;
             let response = serde_json::json!({"state":transition.state, "changed":transition.changed,
                 "durability":self.options.contract(), "scope":scope, "command_id":id,
                 "sequence":sequence, "owner":self.node.as_ref(), "receipt_kind":"application-transaction"});

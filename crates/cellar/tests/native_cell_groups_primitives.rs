@@ -2016,22 +2016,26 @@ async fn rustfs_axum_alarms_recover_through_shared_quorum() -> Result<()> {
 
 fn update(storage: &Storage, delta: i64) -> Result<i64> {
     storage.tx(|tx| {
-        let (_, rows, _) = tx.sql("SELECT value FROM counter", &[])?;
+        let (_, rows, _) = tx.storage().sql("SELECT value FROM counter", &[])?;
         let value = rows[0][0].as_i64().context("integer counter")?;
         ensure!(tx.get_json("value")? == Some(json!(value)));
         let next = value.checked_add(delta).context("counter overflow")?;
-        tx.sql("UPDATE counter SET value=?1", &[json!(next)])?;
+        tx.storage()
+            .sql("UPDATE counter SET value=?1", &[json!(next)])?;
         tx.put_json("value", &json!(next))?;
         tx.tx(|nested| {
-            nested.sql("UPDATE counter SET value=999", &[])?;
+            nested.storage().sql("UPDATE counter SET value=999", &[])?;
             nested.put_json("temporary", &json!(true))?;
             nested.rollback()
         })?;
         ensure!(tx.get_json("temporary")?.is_none());
-        let (_, rows, _) = tx.sql("SELECT value FROM counter", &[])?;
+        let (_, rows, _) = tx.storage().sql("SELECT value FROM counter", &[])?;
         ensure!(rows == vec![vec![json!(next)]]);
-        ensure!(tx.sql("COMMIT", &[]).is_err());
-        ensure!(tx.sql("SELECT v FROM __sys_cell_kv", &[]).is_err());
+        ensure!(tx.storage().sql("COMMIT", &[]).is_err());
+        ensure!(tx
+            .storage()
+            .sql("SELECT v FROM __sys_cell_kv", &[])
+            .is_err());
         Ok(next)
     })
 }
@@ -2842,7 +2846,7 @@ async fn exercise_raft_transactions(storage: Storage, context: Context) -> Resul
     for _ in 0..4 {
         drop(storage.transaction(&context, |tx| async move {
             yield_transaction().await;
-            tx.sql(
+            tx.storage().sql(
                 "UPDATE transaction_items SET value=value+1 WHERE name='quota'",
                 &[],
             )?;

@@ -861,7 +861,7 @@ pub(crate) async fn maintain(
     if let Some(row) = rows.first() {
         reconcile(&context, &store::text(row, "id")?, Driver::Maintenance).await?;
     }
-    db.tx(schedule)?;
+    db.tx(|tx| schedule(tx))?;
     Ok(Output::Done)
 }
 

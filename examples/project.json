@@ -16,7 +16,8 @@
       "Account",
       "Outbox",
       "Agent",
-      "Notebook"
+      "Notebook",
+      "Repository"
     ],
     "bindings": [
       {
@@ -169,6 +170,11 @@
         "type": "durable_object_namespace",
         "name": "NOTEBOOKS",
         "class_name": "Notebook"
+      },
+      {
+        "type": "durable_object_namespace",
+        "name": "REPOSITORIES",
+        "class_name": "Repository"
       }
     ],
     "queue_consumers": [
@@ -217,7 +223,8 @@
         "/outbox/*",
         "/agents/*",
         "/wsclient/*",
-        "/notebooks/*"
+        "/notebooks/*",
+        "/repos/*"
       ]
     },
     "compatibility_flags": [

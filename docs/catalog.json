@@ -1741,6 +1741,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/per-cell-primitives.md",
+      "title": "Per-cell event log and job queue",
+      "summary": "Define class-scoped storage, durable queue scheduling, and the evidence needed before SDK extraction.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/sandbox-provider-compatibility.md",
       "title": "Sandbox providers and Cloudflare compatibility",
       "summary": "Define sandbox provider boundaries, Cloudflare compatibility targets, portable controls, and production acceptance requirements.",

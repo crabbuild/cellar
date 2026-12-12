@@ -174,7 +174,7 @@ impl Cell for Caller {
                             },
                         )?;
                         ensure!(
-                            tx.sql("SELECT random()", &[]).is_err(),
+                            tx.storage().sql("SELECT random()", &[]).is_err(),
                             "event emission replaced the command authorizer"
                         );
                         if method == "Rollback" {

@@ -552,6 +552,8 @@ pub struct RaftClass {
     outbox: Option<Arc<super::RaftOutbox>>,
     cell_factory: Option<Arc<CellRpcFactory>>,
     filesystem: Option<crate::application::filesystem::Policy>,
+    event_log: Option<crate::application::event_log::Policy>,
+    cell_storage: Option<crate::application::cell_storage::Capabilities>,
     providers: Arc<crate::application::container_bindings::ProviderDeclarations>,
     provider_supervision: Option<Arc<crate::application::container_supervision::Supervision>>,
     container_adapter: Option<Arc<crate::application::containers::backend::Binding>>,
@@ -690,6 +692,8 @@ impl RaftClass {
             outbox: None,
             cell_factory: None,
             filesystem: None,
+            event_log: None,
+            cell_storage: None,
             providers: Arc::default(),
             container_adapter: None,
             sandbox_catalog: false,
@@ -748,17 +752,67 @@ impl RaftClass {
         Ok(self)
     }
 
-    fn configure_filesystem(
+    /// Enable a transactional event log for this class. The policy and log
+    /// format participate in namespace compatibility.
+    pub fn event_log(
+        mut self,
+        policy: crate::application::event_log::Policy,
+    ) -> Result<Self, RegistrationError> {
+        policy
+            .validate()
+            .map_err(|_| RegistrationError::Invalid("event log policy"))?;
+        if self.event_log.is_some() {
+            return Err(RegistrationError::Invalid("duplicate event log capability"));
+        }
+        self.event_log = Some(policy);
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    /// Enable checked root-cell KV, SQL or workflow views. These declarations
+    /// participate in Raft class compatibility.
+    pub fn cell_storage(
+        mut self,
+        capabilities: crate::application::cell_storage::Capabilities,
+    ) -> Result<Self, RegistrationError> {
+        capabilities
+            .validate()
+            .map_err(|_| RegistrationError::Invalid("cell storage policy"))?;
+        if self.cell_storage.is_some() {
+            return Err(RegistrationError::Invalid(
+                "duplicate cell storage declaration",
+            ));
+        }
+        self.cell_storage = Some(capabilities);
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    fn has_local_storage_policy(&self) -> bool {
+        self.filesystem.is_some() || self.event_log.is_some() || self.cell_storage.is_some()
+    }
+
+    fn configure_local_storage(
         &self,
         storage: &crate::application::Storage,
         identity: &CellHistory,
         read_only: bool,
     ) {
-        *storage.resources().filesystem_policy.lock().unwrap() =
-            self.filesystem.map(|mut policy| {
-                policy.read_only |= read_only;
-                crate::application::filesystem::RaftPolicy::new(policy, identity)
-            });
+        if let Some(mut policy) = self.filesystem {
+            policy.read_only |= read_only;
+            *storage.resources().filesystem_policy.lock().unwrap() = Some(
+                crate::application::filesystem::RaftPolicy::new(policy, identity),
+            );
+        }
+        if let Some(policy) = self.event_log {
+            storage.resources().event_log_policy.get_or_init(|| policy);
+        }
+        if let Some(capabilities) = self.cell_storage {
+            storage
+                .resources()
+                .cell_storage
+                .get_or_init(|| capabilities);
+        }
     }
 
     /// Register schema initialization for shared-group enrollment. The digest
@@ -807,9 +861,11 @@ impl RaftClass {
                 .durable_callbacks
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if self.filesystem.is_some() {
+        if self.has_local_storage_policy() {
             let storage = transaction.storage()?;
-            self.configure_filesystem(&storage, cell, false);
+            self.configure_local_storage(&storage, cell, false);
+        }
+        if self.filesystem.is_some() {
             crate::storage::filesystem::initialize(
                 crate::storage::RAFT_STORAGE_SCOPE,
                 crate::application::limits::current().filesystem,
@@ -1672,6 +1728,8 @@ impl RaftClass {
             outbox: self.outbox.clone(),
             cell_factory: self.cell_factory.clone(),
             filesystem: self.filesystem,
+            event_log: self.event_log,
+            cell_storage: self.cell_storage,
             providers: self.providers.clone(),
             provider_supervision: self.provider_supervision.clone(),
             container_adapter: self.container_adapter.clone(),
@@ -1913,8 +1971,8 @@ impl RaftClass {
             CommandHandler::NativeWebSocket => CellRpcMethod::WebSocket,
             CommandHandler::Registered(_) => return Err(RegistrationError::KindMismatch.into()),
         };
-        if self.filesystem.is_some() {
-            self.configure_filesystem(&transaction.storage()?, target.cell, false);
+        if self.has_local_storage_policy() {
+            self.configure_local_storage(&transaction.storage()?, target.cell, false);
         }
         if !self.providers.is_empty() {
             let storage = transaction.storage()?;
@@ -2623,8 +2681,8 @@ impl RaftClass {
             return result;
         };
         let _guard = CallbackGuard::enter()?;
-        if self.filesystem.is_some() {
-            self.configure_filesystem(&transaction.storage()?, target.cell, false);
+        if self.has_local_storage_policy() {
+            self.configure_local_storage(&transaction.storage()?, target.cell, false);
         }
         callback(
             &CommandContext {
@@ -2696,8 +2754,8 @@ impl RaftClass {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = CallbackGuard::enter()?;
             QueryFrame::run(database, |frame| {
-                if self.filesystem.is_some() {
-                    self.configure_filesystem(&frame.storage(), identity, true);
+                if self.has_local_storage_policy() {
+                    self.configure_local_storage(&frame.storage(), identity, true);
                 }
                 let context = QueryContext {
                     identity,
@@ -2799,6 +2857,23 @@ impl RaftClass {
             hash.update(b"filesystem-1");
             hash.update(policy.creation_mask.to_be_bytes());
             hash.update([u8::from(policy.read_only)]);
+        }
+        if let Some(policy) = self.event_log {
+            hash.update(b"cell-event-log-1");
+            hash.update(policy.retained_records.to_be_bytes());
+            hash.update(policy.max_record_bytes.to_be_bytes());
+        }
+        if let Some(capabilities) = self.cell_storage {
+            hash.update(b"cell-storage-1");
+            hash.update([
+                u8::from(capabilities.kv),
+                u8::from(capabilities.sql),
+                u8::from(capabilities.workflow.is_some()),
+            ]);
+            if let Some(policy) = capabilities.workflow {
+                hash.update(policy.max_instances.to_be_bytes());
+                hash.update(policy.max_payload_bytes.to_be_bytes());
+            }
         }
         if self.has_native_ingress() {
             hash.update(b"native-cell-ingress-1");
