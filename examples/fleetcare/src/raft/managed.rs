@@ -138,7 +138,10 @@ pub async fn prepare(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits()?;
+    let mut shared = limits()?;
+    if let Some(pages) = config.manifest_pages {
+        shared.manifest_pages = pages;
+    }
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,

@@ -77,12 +77,13 @@ CHECKPOINT_OPERATIONS = SETTLEMENT_OPERATIONS + (
     'cell_checkpoint_proof',
 )
 APPLY_PHASE_OFFSET = CHECKPOINT_OPERATIONS.index('sql_archive_capture')
-OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
+APPLY_PHASE_OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
     'sql_image_prepare',
     'sql_image_inspect',
     'sql_manifest_prepare',
     'sql_manifest_recheck',
 ) + CHECKPOINT_OPERATIONS[APPLY_PHASE_OFFSET:]
+OPERATIONS = APPLY_PHASE_OPERATIONS + ('cell_root_settle', 'cell_root_settle_append_wait')
 SETTLEMENT_COUNTERS = (
     'engine_file_read_bytes',
     'engine_file_write_requested_bytes',
@@ -258,9 +259,10 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (COMMAND_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS, BOUNDS),
-           (OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
-           (OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
-           (OPERATIONS, RETAINED_COUNTERS, BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
+           (APPLY_PHASE_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

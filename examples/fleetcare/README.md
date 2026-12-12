@@ -114,8 +114,21 @@ A run ID makes the commands idempotent, so repeating a run resumes it. A new run
 ID adds more history. `--samples` sets the number of readings per device and
 `--orders` the number of orders per book.
 
-Manifest pages are not reclaimed while a group runs, so each group's
-`manifest_pages` quota bounds its lifetime writes.
+To qualify live manifest reclamation, start a fresh lab with a smaller page
+quota and run the sustained Inventory workload:
+
+```sh
+python3 tools/perf/fleetcare_quorum.py up --manifest-pages 1024
+python3 tools/perf/fleetcare_quorum.py reclaim-test --run gc1
+```
+
+The test writes past two page budgets while checking the physical page counts
+and encoded bytes on each of the three voters. It then kills the Inventory
+leader, writes through the surviving quorum, and checks the returning voter's
+catch-up, exact stock balances and versions, and sampled receipts. The report
+is saved under `.cellar/fleetcare-quorum/reclamation-gc1.json`. Use a fresh run
+label for each trial. The [RF3 run record](../../docs/design/multi-raft/cell-groups/manifest-page-packs.md#sustained-rf3-fleetcare-run)
+lists the observed plateau and recovery results.
 
 ## Performance suite
 

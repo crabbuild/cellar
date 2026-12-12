@@ -93,7 +93,7 @@ impl Images {
         let backend = self.apply(namespace, options)?;
         log.domain()
             .blocking(move || {
-                Ok::<_, anyhow::Error>(CellGroupApplier::recover(
+                Ok::<_, anyhow::Error>(CellGroupApplier::recover_live(
                     group,
                     pages(&path, limits)?,
                     backend,

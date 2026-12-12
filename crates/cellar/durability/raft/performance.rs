@@ -101,9 +101,11 @@ pub(crate) enum Operation {
     CellCheckpointSubmit,
     CellCheckpointHandoff,
     CellCheckpointProof,
+    CellRootSettle,
+    CellRootSettleAppendWait,
 }
 
-const OPERATIONS: [Operation; 64] = [
+const OPERATIONS: [Operation; 66] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -168,6 +170,8 @@ const OPERATIONS: [Operation; 64] = [
     Operation::CellCheckpointSubmit,
     Operation::CellCheckpointHandoff,
     Operation::CellCheckpointProof,
+    Operation::CellRootSettle,
+    Operation::CellRootSettleAppendWait,
 ];
 
 impl Operation {
@@ -237,6 +241,8 @@ impl Operation {
             Self::CellCheckpointSubmit => "cell_checkpoint_submit",
             Self::CellCheckpointHandoff => "cell_checkpoint_handoff",
             Self::CellCheckpointProof => "cell_checkpoint_proof",
+            Self::CellRootSettle => "cell_root_settle",
+            Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }
 }

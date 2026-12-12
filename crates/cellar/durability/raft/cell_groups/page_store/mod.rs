@@ -17,6 +17,7 @@ use super::{
 };
 pub(crate) use barrier::PageBarrier;
 use cellar_ltx::{FileSystem, HostFileLock};
+pub(crate) use collection::LIVE_COLLECTION_BYTES;
 use pack::{Pack, Pending, Record, FOOTER_BYTES, FRAME_BYTES, HEADER_BYTES};
 use std::{
     collections::BTreeMap,
@@ -468,6 +469,7 @@ impl ManifestPageStore {
                 length: pending.data_end + FOOTER_BYTES,
                 records: pending.records.into_boxed_slice(),
                 persisted: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
             }),
             file,
         ))
@@ -613,7 +615,8 @@ impl ManifestPageStore {
             .ok_or(ManifestError::Invalid("missing page"))?
             .pack
             .clone();
-        if pack.persisted.load(Ordering::Acquire) || self.defer && self.barriers.owes(&pack)? {
+        if pack.persisted.load(Ordering::Acquire) || self.defer && pack.owed.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         if let Some(batch) = self.directory_batch.as_ref() {
