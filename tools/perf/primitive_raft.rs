@@ -554,7 +554,8 @@ async fn serve(
                     let mut groups=Vec::new();
                     for group in &layout.groups {
                         let status=RaftCellsOperator::new(&service).group(group.history)?.observe(Duration::from_secs(5)).await?;
-                        groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,"term":status.status.term.get()}));
+                        groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,
+                            "term":status.status.term.get(),"retained_entries":status.retained_entries}));
                     }
                     Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":RaftCellsOperator::new(&service).performance()}))
                 }.await;

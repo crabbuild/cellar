@@ -19,6 +19,7 @@ import urllib.request
 
 from primitive_load import (CONVERGENCE_SECONDS, MAX_PENDING_SAMPLES, convergence_round, history_violations,
                             latency_summary, phases, value_for)
+from raft_metrics import phases as metric_phases
 from raft_run import ROOT, RUSTFS, input_digest, parse_manifest, require, source_manifest
 sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
@@ -541,6 +542,75 @@ class Engine:
         return state
 
 
+def data_bind(path):
+    require(path.startswith('/') and path != '/' and ',' not in path and '\n' not in path,
+            'data mounts must be absolute Docker host paths without commas')
+    return ['--mount', f'type=bind,source={path},destination=/data']
+
+
+def disk_devices(mountinfo):
+    """Read one container's view of the tested /data and root filesystems."""
+    mounts = {}
+    for line in mountinfo.splitlines():
+        left, right = line.split(' - ', 1)
+        fields = left.split()
+        if fields[4] in ('/', '/data'):
+            require(fields[4] not in mounts, 'ambiguous container data mount')
+            filesystem, source, _ = right.split()
+            mounts[fields[4]] = {'device': fields[2], 'filesystem': filesystem, 'source': source}
+    data = mounts.get('/data')
+    require(data is not None and '/' in mounts and data['device'] != mounts['/']['device']
+            and data['source'].startswith('/dev/'), 'data mount needs a block-backed filesystem')
+    return data
+
+
+def case_data_mounts(args, engine, prefix, owner):
+    if args.data_mounts is None:
+        names = [prefix + f'-node{i}' for i in range(1, 4)] + [prefix + '-store']
+        for name in names:
+            engine.call('volume', 'create', '--label', owner, name)
+        return [['-v', name + ':/data'] for name in names], None
+    specs = [data_bind(path) for path in args.data_mounts]
+    devices = [disk_devices(engine.call(
+        'run', '--rm', '--network', 'none', '--label', owner, *engine.limits.arguments(slot),
+        *spec, '--entrypoint', 'sh', args.image, '-ec',
+        'test -z "$(find /data -mindepth 1 -maxdepth 1 -print -quit)"; cat /proc/self/mountinfo',
+    )) for slot, spec in enumerate(specs)]
+    require(len({disk['device'] for disk in devices}) == len(specs),
+            'voters and RustFS must use distinct block devices')
+    return specs, dict(zip(('voter1', 'voter2', 'voter3', 'rustfs'), devices))
+
+
+def summarize_write_metrics(row, group_count):
+    samples = row.get('write_metrics')
+    require(isinstance(samples, dict) and set(samples) == {'before', 'after'},
+            'missing write-window metrics')
+    retention, boundaries = {}, {}
+    for endpoint, snapshots in samples.items():
+        retained = {sample['node']: sample['retained_entries'] for sample in snapshots}
+        require(set(retained) == {1, 2, 3} and all(
+            isinstance(entries, list) and len(entries) == group_count
+            and all(type(entry) is int and entry >= 0 for entry in entries)
+            for entries in retained.values()), 'invalid retained group entries')
+        retention[endpoint] = retained
+        boundaries[endpoint] = [{key: sample[key] for key in ('node', 'started_ns', 'finished_ns', 'sample')}
+                                for sample in snapshots]
+    parsed = metric_phases({'measurement': boundaries}, False)['measurement']
+    nodes, acknowledged = {}, row['successful_requests']
+    for sample in parsed:
+        node = sample['node']
+        operations = sample['operations']
+        syncs = operations['engine_file_sync']['count']
+        nodes[node] = {'engine_file_syncs': syncs,
+                       'engine_file_syncs_per_ack': syncs / acknowledged if acknowledged else None,
+                       'retained_entries_before': retention['before'][node],
+                       'retained_entries_after': retention['after'][node],
+                       'settlement': operations['cell_root_settle'],
+                       'append_wait': operations['cell_root_settle_append_wait']}
+    return {'concurrency': row['concurrency'], 'repeat': row['repeat'], 'acknowledged': acknowledged,
+            'acknowledgement_p99_ms': row['success_latency']['p99_ms'], 'voters': nodes}
+
+
 def sample_container(engine, container, run_id, cpu, image, load):
     """A successful load may exit between inspect and exec; retain its terminal state."""
     def terminal(state):
@@ -647,7 +717,7 @@ def record_load_evidence(case_dir, record):
         require(json.loads(index.read_text()) == rows, 'window index differs from retained load log')
     else:
         save(index, rows)
-    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches','operations')} for row in rows]
+    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches','operations','write_metrics')} for row in rows]
     for row, window in zip(rows, record['windows']):
         if row['family'] == 'queue' and not row['verified']:
             window['queue_failure_evidence'] = queue_failure_evidence(row)
@@ -727,11 +797,11 @@ def case(args, engine, report, family, mode, config, token):
         helper = engine.call('create', '--name', prefix + '-config-copy', '--label', owner, '--network', 'none', '-v', config_volume + ':/config', '--entrypoint', '/bin/true', args.image)
         record['config_helper'] = helper
         engine.call('cp', str(config) + '/.', helper + ':/config')
-        store_volume = prefix + '-store'
-        engine.call('volume', 'create', '--label', owner, store_volume)
-        engine.call('run', '--rm', '--network', 'none', '--label', owner, *engine.limits.arguments(3), '-v', store_volume + ':/data', '--entrypoint', 'chown', args.image, '10001:10001', '/data')
+        mounts, devices = case_data_mounts(args, engine, prefix, owner)
+        record['data_devices'] = devices
+        engine.call('run', '--rm', '--network', 'none', '--label', owner, *engine.limits.arguments(3), *mounts[3], '--entrypoint', 'chown', args.image, '10001:10001', '/data')
         store = engine.call('run', '-d', '--name', prefix + '-store', '--label', owner, '--network', network, '--network-alias', 'rustfs', *engine.limits.arguments(3),
-                            '-p', '127.0.0.1::9000', '-v', store_volume + ':/data', '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
+                            '-p', '127.0.0.1::9000', *mounts[3], '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
         owned.append((store, 3, None))
         record['store'] = store
         store_state = engine.owned(store, run_id, 3)
@@ -771,11 +841,9 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
         if args.archive_background_interval_ms is not None:
             common += ['-e', f'CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
-        for i in range(1, 4):
-            engine.call('volume', 'create', '--label', owner, prefix + f'-node{i}')
         if mode.startswith('raft-'):
             init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *engine.limits.arguments(0),
-                               '-v', prefix + '-node1:/data', *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
+                               *mounts[0], *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
             record['initialization'] = init
             engine.call('start', init)
             exit_code = int(engine.call('wait', init))
@@ -785,7 +853,7 @@ def case(args, engine, report, family, mode, config, token):
             require(exit_code == 0, 'Raft namespace initialization failed')
         for i in range(1, 4):
             command = ['run', '-d', '--name', prefix + f'-node{i}', '--label', owner, '--network', network, '--ip', f'{network_prefix}.{i+10}',
-                       *engine.limits.arguments(i-1), '-p', '127.0.0.1::8080', '-v', prefix + f'-node{i}:/data', *common]
+                       *engine.limits.arguments(i-1), '-p', '127.0.0.1::8080', *mounts[i-1], *common]
             if mode.startswith('raft-'):
                 command += ['-p', '127.0.0.1::8082', '-e', f'RAFT_NODE={i}', args.image]
             else:
@@ -842,6 +910,7 @@ def case(args, engine, report, family, mode, config, token):
                            *(['--admin-hosts', *[f'{network_prefix}.{i+10}:8082' for i in range(1,4)]] if bases else []),
                            '--seconds', str(args.seconds), '--warmup', str(args.warmup), '--repetitions', str(args.repetitions),
                            '--concurrency', *map(str, args.concurrency), '--entities', str(entities),
+                           *(['--raft-write-metrics'] if args.raft_write_metrics else []),
                            *(['--continue-after-failure'] if args.continue_after_failure else []))
         owned.append((load, 4, args.image))
         record['load'] = load
@@ -877,6 +946,9 @@ def case(args, engine, report, family, mode, config, token):
             record['raft_end'] = [request(base + '/state', token) for base in bases]
         require(record['load_exit_code'] == 0 and not record['load_state']['state']['OOMKilled'], 'load process failed')
         validate_rows(rows, family, args, entities, raft=bool(bases))
+        if args.raft_write_metrics:
+            record['write_metrics'] = [summarize_write_metrics(row, layout['groups'])
+                                       for row in rows if row['phase'] == 'write']
         require(record['resources'] and all(cgroup['memory.events'].get('oom',0) == cgroup['memory.events'].get('oom_kill',0) == 0
                                           for sample in record['resources'] for cgroup in sample['containers'].values()), 'missing samples or cgroup OOM')
         record['status'] = 'PASSED'
@@ -937,6 +1009,13 @@ def run(args):
         require(10 <= args.archive_background_interval_ms <= 60_000, 'archive background interval must be 10-60000 ms')
         require(all(mode.startswith('raft-') for mode in args.modes), 'archive background interval requires only Raft modes')
     require_family_modes(args.families, args.modes)
+    if args.data_mounts is not None:
+        require(len(args.families) == len(args.modes) == 1, 'use a single case for explicit data mounts')
+        for path in args.data_mounts:
+            data_bind(path)
+    require(not args.raft_write_metrics or (all(mode.startswith('raft-') for mode in args.modes)
+                                            and all('write' in phases(family) for family in args.families)),
+            'Raft write metrics require Raft write windows')
     require(args.entities is None or args.cells is None, 'choose --cells or --entities')
     if args.entities is None and args.cells is None:
         args.entities = DEFAULT_ENTITIES
@@ -981,6 +1060,7 @@ def run(args):
                          'payload_bytes':256,'queue_batch_messages':8,'actor_operation_ms':5000,'actor_lease_ms':5000,
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
                          'trace_targets':args.trace,
+                         'raft_write_metrics':args.raft_write_metrics,
                          'raft_max_callbacks':args.max_callbacks,
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
@@ -1030,6 +1110,10 @@ if __name__ == '__main__':
     parser.add_argument('--node-memory-gib', type=int, choices=(2, 3, 4), default=2,
                         help='memory per node container in GiB, with no swap (default 2)')
     parser.add_argument('--concurrency',nargs='+',type=int,default=[1,4,16])
+    parser.add_argument('--data-mounts', nargs=4, metavar=('VOTER1', 'VOTER2', 'VOTER3', 'RUSTFS'),
+                        help='four empty Docker-host directories on distinct block devices for a single case')
+    parser.add_argument('--raft-write-metrics', action='store_true',
+                        help='record each voter’s root settlement, syncs and retained entries for write windows')
     parser.add_argument('--lease-trace',action='store_true',help='record existing Raft node-lease attempt and store-request traces')
     parser.add_argument('--version-clock-trace', action='store_true', help='record signed time bounds on Raft cell version refusals')
     parser.add_argument('--trace', action='append', default=[], metavar='TARGET',

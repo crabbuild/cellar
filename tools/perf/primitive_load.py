@@ -342,7 +342,29 @@ def parallel(hosts, token, items, call, record=None):
     return results
 
 
-def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None):
+def write_samples(admin, token):
+    def sample(host):
+        connection = http.client.HTTPConnection(host, timeout=7)
+        try:
+            started_ns = time.monotonic_ns()
+            connection.request('GET', '/state', headers={'authorization': 'Bearer ' + token})
+            response = connection.getresponse()
+            body = response.read(4 * 1024 * 1024 + 1)
+            require(response.status == 200 and len(body) <= 4 * 1024 * 1024,
+                    f'write metrics HTTP {response.status}')
+            finished_ns = time.monotonic_ns()
+            state = json.loads(body)
+            return {'node': state['node'], 'started_ns': started_ns, 'finished_ns': finished_ns,
+                    'sample': {name: state[name] for name in ('resources', 'performance')},
+                    'retained_entries': [group['retained_entries'] for group in state['groups']]}
+        finally:
+            connection.close()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(admin)) as executor:
+        return list(executor.map(sample, admin))
+
+
+def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None,
+           metrics=False):
     barrier = threading.Barrier(concurrency + 1)
     deadline = [0.0]
     def worker(worker_id):
@@ -417,6 +439,7 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, 
         finally:
             client.close()
         return attempts, successful, failures, expected, batches, refusals, refused
+    measurement = {'before': write_samples(admin, token)} if metrics else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(worker, i) for i in range(concurrency)]
         start = time.monotonic()
@@ -471,6 +494,12 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, 
         except ConvergenceError as error:
             row['convergence'] = error.evidence
             raise
+    if measurement is not None:
+        row['write_metrics'] = measurement
+        try:
+            measurement['after'] = write_samples(admin, token)
+        except Exception as error:
+            row['write_metrics_error'] = str(error)[:512]
     try:
         if admin and phase != 'read' and family != 'queue':
             # Readback and resolution follow quiescence; no proposal can still commit.
@@ -1168,6 +1197,8 @@ def phases(family):
 
 def run(args):
     require(args.family in FAMILIES, 'invalid family')
+    require(not args.raft_write_metrics or (args.admin_hosts is not None and 'write' in phases(args.family)),
+            'Raft write metrics require three voter endpoints and write windows')
     require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
     require(1 <= args.seconds <= 120 and 1 <= args.repetitions <= 5 and 1 <= args.warmup <= 30, 'invalid timing')
     require(len(args.hosts) == 3 and all(1 <= c <= 32 for c in args.concurrency), 'invalid offered topology/concurrency')
@@ -1227,7 +1258,8 @@ def run(args):
                                          args.seconds, args.admin_hosts)
                 else:
                     row = window(args.hosts, token, args.family, args.entities, prefix, phase, concurrency,
-                                 args.warmup if phase == 'warmup' else args.seconds, args.admin_hosts)
+                                 args.warmup if phase == 'warmup' else args.seconds, args.admin_hosts,
+                                 metrics=args.raft_write_metrics and phase == 'write')
                 row.update(family=args.family, repeat=repeat, started_unix_ms=started_unix_ms,
                            finished_unix_ms=time.time_ns() // 1_000_000)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
@@ -1247,6 +1279,8 @@ if __name__ == '__main__':
     parser.add_argument('--hosts', nargs=3, required=True)
     parser.add_argument('--admin-hosts', nargs=3,
                         help='Raft voters\' admin endpoints, in node order: compare replicas after each window')
+    parser.add_argument('--raft-write-metrics', action='store_true',
+                        help='sample per-voter performance and log retention at write-window boundaries')
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repetitions', type=int, default=2)

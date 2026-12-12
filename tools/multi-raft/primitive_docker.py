@@ -204,7 +204,7 @@ class Docker:
              "control": 7001, "data": 7002, "query": 7003}
 
     def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn", *, package_files=None,
-                 runtime="Node"):
+                 runtime="Node", binary_dir=None):
         self.lab, self.image, self.private, self.log = lab, image, Path(private), log
         self.mode, self.deployment, self.ident = mode, deployment, ident
         self.feature = deployment.get("feature", "native")
@@ -227,6 +227,7 @@ class Docker:
         self.package_files = package_files
         self.root = f"{guest_root}/{ident}"
         self.report = f"{guest_root}/report"
+        self.binary_dir = f"{self.report}/{binary_dir or Path('binaries') / self.feature}"
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
         self.operator = None
@@ -345,7 +346,7 @@ class Docker:
             f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
             f"AWS_SECRET_ACCESS_KEY={self.secrets['secret']} AWS_REGION=us-east-1 "
             f"AWS_EC2_METADATA_DISABLED=true RUST_LOG={shlex.quote(self.log)}\n"
-            f"exec {shlex.quote(self.report)}/binaries/native/voter provision {shlex.quote(self.root + '/provision')}\n",
+            f"exec {shlex.quote(self.binary_dir + '/voter')} provision {shlex.quote(self.root + '/provision')}\n",
             timeout=300)
         (self.private / "provision.log").write_text(redact((output + errors).decode(errors="replace"),
                                                            self.secret_values()))
@@ -518,7 +519,7 @@ done'''
     def execute(self, argv, environment):
         settings = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items())
         code, output, errors = self.lab.guest(
-            settings + f"exec {shlex.quote(self.report)}/binaries/{self.feature}/cli " + " ".join(map(shlex.quote, argv))
+            settings + f"exec {shlex.quote(self.binary_dir + '/cli')} " + " ".join(map(shlex.quote, argv))
             + "\n", timeout=180)
         return code, output.decode(errors="replace"), errors.decode(errors="replace")
 
@@ -1116,7 +1117,7 @@ def read_image_package(lab, image, package, members, limit):
 
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
-                guest_storage_retry=False, voter_only=False):
+                guest_storage_retry=False, voter_only=False, binary_dir=None):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
     binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
                                            voter_only=voter_only)
@@ -1124,7 +1125,8 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
-    directory = report / "binaries" / feature
+    binary_dir = binary_dir or Path("binaries") / feature
+    directory = report / binary_dir
     directory.mkdir(parents=True, exist_ok=True)
     helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
     try:
@@ -1136,7 +1138,7 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
             with open(target, "rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == digests[role],
                         f"The report binds a different {role} executable; use a new report")
-        quoted = shlex.quote(f"{guest_report}/binaries/{feature}")
+        quoted = shlex.quote(f"{guest_report}/{binary_dir}")
         lab.run(f"mkdir -p -m 700 {quoted} && " + " && ".join(
             f"docker cp {helper}:{binary_root}/{name} {quoted}/{role}"
             for role, name in binaries.items()))

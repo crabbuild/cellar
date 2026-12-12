@@ -13,6 +13,7 @@ import urllib.error
 from unittest.mock import patch
 
 from primitive_compare import DEFAULT_FAMILIES, Engine, FAMILIES, GIB, Limits, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import case_data_mounts, summarize_write_metrics
 from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
                             Client, ConvergenceError, Refused, Unconfirmed, alarm_batch, await_convergence,
                             convergence_round, history_violations, history_window, latency_summary, phases,
@@ -102,6 +103,40 @@ def topology(family='sql', leaders=(1,2,3), shape=None):
 
 
 class ComparisonEvidenceTests(unittest.TestCase):
+    def test_data_mounts_require_distinct_block_devices(self):
+        mounts = [f'/disks/{slot}/run' for slot in range(4)]
+        engine = Engine('test', {})
+        def mountinfo(*args):
+            source = args[args.index('--mount') + 1]
+            slot = mounts.index(source.split('source=')[1].split(',')[0])
+            return ('1 0 0:1 / / rw - overlay overlay rw\n'
+                    f'2 1 7:{slot} /run /data rw - ext4 /dev/loop{slot} rw')
+        with patch.object(engine, 'call', side_effect=mountinfo):
+            _, devices = case_data_mounts(SimpleNamespace(image='test', data_mounts=mounts),
+                                          engine, 'test', 'test')
+        self.assertEqual(devices['rustfs']['device'], '7:3')
+        shared = mountinfo('--mount', 'type=bind,source=/disks/0/run,destination=/data')
+        with (patch.object(engine, 'call', return_value=shared),
+              self.assertRaisesRegex(ValueError, 'distinct block devices')):
+            case_data_mounts(SimpleNamespace(image='test', data_mounts=mounts), engine, 'test', 'test')
+
+    def test_write_metrics_use_each_voters_delta_and_window_acknowledgements(self):
+        from test_raft_metrics import completed, rows as samples
+        before, after = samples(1), samples(2)
+        for node, (start, end) in enumerate(zip(before, after)):
+            start['retained_entries'] = [10, 11]
+            end['retained_entries'] = [12 + node, 13]
+            completed(end['sample']['performance'], 51)
+        write = rows('kv')[1]
+        write['write_metrics'] = {'before': before, 'after': after}
+        summary = summarize_write_metrics(write, 2)
+        self.assertEqual(summary['acknowledgement_p99_ms'], 4)
+        self.assertEqual(summary['voters'][3]['retained_entries_after'], [14, 13])
+        self.assertEqual(summary['voters'][3]['engine_file_syncs_per_ack'], 0.5)
+        self.assertEqual(summary['voters'][3]['settlement']['count'], 0)
+        with self.assertRaisesRegex(ValueError, 'retained group entries'):
+            summarize_write_metrics(write, 1)
+
     def test_population_derives_rf3_groups_from_explicit_width(self):
         self.assertEqual(layout('sql'), {'entities':24,'cells':24,'cells_per_group':8,'groups':3,'group_cells':[8,8,8]})
         self.assertEqual(layout('queue')['cells'], 48)
@@ -1609,7 +1644,7 @@ class ContinueAfterFailureTests(unittest.TestCase):
             def __init__(self, *_): pass
             def close(self): pass
             def request(self, node, operation, body): return {'family': 'cell', 'entities': 4}
-        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None):
+        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None, metrics=False):
             calls.append((concurrency, phase))
             return {'phase': phase, 'concurrency': concurrency, 'verified': (concurrency, phase) != (16, 'write')}
         def alarms(hosts, token, entities, prefix, concurrency):
@@ -1617,7 +1652,7 @@ class ContinueAfterFailureTests(unittest.TestCase):
             return {'phase': 'alarm', 'concurrency': concurrency, 'verified': True}
         args = SimpleNamespace(family='cell', entities=4, seconds=1, warmup=1, repetitions=1, hosts=['a', 'b', 'c'],
                                admin_hosts=None, concurrency=[16, 4], case='diagnostic',
-                               continue_after_failure=continue_after_failure)
+                               continue_after_failure=continue_after_failure, raft_write_metrics=False)
         with (patch('primitive_load.Client', Ready), patch('primitive_load.window', window),
               patch('primitive_load.alarm_batch', alarms), patch('primitive_load.parallel'),
               patch('primitive_load.Path') as config, patch('builtins.print')):

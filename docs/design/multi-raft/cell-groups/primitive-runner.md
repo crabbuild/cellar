@@ -724,8 +724,14 @@ and `leader` refuse unresolved operations.
 
 - the source revision and source input digest;
 - the contract digests;
-- one executable manifest per role and feature;
+- executable manifests for each image's roles and feature;
 - one run per cell, with its command, output, Docker journal, observations and ledger.
+
+Docker executions stage their binaries and guest packages by feature and
+immutable image ID. Assembly selects the manifests from the recorded test
+path and checks all four hashes against the cell context. This allows the
+outbox reply-loss image and the ordinary voter image to contribute to the
+same source-pinned report.
 
 The report's status is `acceptance` only when the inventory is reviewed and every
 cell has a passing run; otherwise it is `failed` or `diagnostic`.

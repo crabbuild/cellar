@@ -8,6 +8,7 @@ use super::{
         LocalParkChange, LocalParkRecord, ParkAcknowledgement, ParkPreparation, ParkPrepareRequest,
         MAX_PARK_NEGOTIATION_MS,
     },
+    root::RootBarriers,
     CellGroupBootstrapPermit, GroupManifest, GroupParkCut, ParkCertificate,
     PreparedCellGroupCheckpoint, PreparedGroupManifest, PreparedLocalCellGroupCheckpoint,
 };
@@ -42,6 +43,13 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootSettlement {
+    Running,
+    Ready,
+    Standalone,
 }
 
 #[derive(Clone)]
@@ -419,6 +427,9 @@ pub struct CellGroupOwner {
     // An idle tick found the applied root leading, or a durable-root
     // consumer requested its flush.
     flush_due: bool,
+    // Runtime-only barrier work. While it runs the exact applied root stays
+    // pinned and apply stays paused, but Raft Ready processing can continue.
+    root_settlement: Option<RootSettlement>,
     // A Ready write carrying the applied root, and a persisted root not yet
     // reported to the controller.
     folded_root: Option<GroupManifest>,
@@ -568,6 +579,7 @@ impl CellGroupOwner {
             startup_candidate,
             durable_wanted: AtomicU8::new(0),
             flush_due: false,
+            root_settlement: None,
             folded_root: None,
             persisted_root: None,
         })
@@ -3119,16 +3131,29 @@ impl CellGroupOwner {
     /// Persisted responses, read states and applied publication still require
     /// its exact physical completion; queue admission grants no output proof.
     pub fn poll(&mut self) -> Result<Option<CellGroupEffect>, RuntimeError> {
-        self.poll_budget(true, true)
+        self.poll_effect(true, true, false)
     }
 
     pub(super) fn poll_budget(
         &mut self,
         collect: bool,
         emit: bool,
+    ) -> Result<(Option<CellGroupEffect>, Option<RootBarriers>), RuntimeError> {
+        let was_settling = self.settling_root();
+        let effect = self.poll_effect(collect, emit, true)?;
+        let barriers =
+            (!was_settling && self.settling_root()).then(|| self.current.barriers.clone());
+        Ok((effect, barriers))
+    }
+
+    fn poll_effect(
+        &mut self,
+        collect: bool,
+        emit: bool,
+        settle_in_background: bool,
     ) -> Result<Option<CellGroupEffect>, RuntimeError> {
         self.live()?;
-        let result = self.poll_inner(collect, emit);
+        let result = self.poll_inner(collect, emit, settle_in_background);
         if let Err(error) = &result {
             self.failed = Some(error.clone());
             self.revoke_execution();
@@ -3142,6 +3167,22 @@ impl CellGroupOwner {
             && self.waiting.is_none()
             && self.effects.is_empty()
             && !self.node.has_ready()
+    }
+
+    pub(super) fn settling_root(&self) -> bool {
+        self.root_settlement == Some(RootSettlement::Running)
+    }
+
+    pub(super) fn has_root_settlement(&self) -> bool {
+        self.root_settlement.is_some()
+    }
+
+    pub(super) fn complete_root_settlement(&mut self) -> Result<(), RuntimeError> {
+        if !self.settling_root() || !self.current.barriers.settled() {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        self.root_settlement = Some(RootSettlement::Ready);
+        Ok(())
     }
 
     pub(super) fn retirement_idle(&self) -> bool {
@@ -3176,6 +3217,15 @@ impl CellGroupOwner {
         self.durable_wanted
             .store(DURABLE_WANTED_TICKS, Ordering::Release);
         Err(RuntimeError::NotReady)
+    }
+
+    fn root_flush_due(&self, lag: u64) -> bool {
+        self.flush_due
+            || self.durable_wanted.load(Ordering::Acquire) != 0
+            || self
+                .apply
+                .front()
+                .is_some_and(|pending| lag >= MAX_LAZY_ENTRIES || !self.lazy_entry(&pending.entry))
     }
 
     /// An ordinary cell mutation whose root may serve before its engine write.
@@ -3587,6 +3637,7 @@ impl CellGroupOwner {
         &mut self,
         collect: bool,
         emit: bool,
+        settle_in_background: bool,
     ) -> Result<Option<CellGroupEffect>, RuntimeError> {
         loop {
             if let Some(ticket) = &self.waiting {
@@ -3884,6 +3935,32 @@ impl CellGroupOwner {
                     } else {
                         return Ok(None);
                     }
+                    if self.root_settlement == Some(RootSettlement::Standalone) {
+                        self.root_settlement = None;
+                        self.flush_due = false;
+                        self.phase = Some(Phase::Root(false, None));
+                        continue;
+                    }
+                    if settle_in_background
+                        && self.root_settlement.is_none()
+                        && self.applying.is_none()
+                        && self.checkpoint.is_none()
+                        && (self.flush_due
+                            || self.durable_wanted.load(Ordering::Acquire) != 0
+                            || !self.apply.is_empty())
+                    {
+                        let lag = self.durable_lag()?;
+                        if lag != 0 && self.root_flush_due(lag) {
+                            // Begin even when RawNode already has more work.
+                            // A sustained append stream must not delay release
+                            // of the retained log or a durable-root waiter.
+                            if !self.current.barriers.settled() {
+                                self.root_settlement = Some(RootSettlement::Running);
+                                return Ok(None);
+                            }
+                            self.root_settlement = Some(RootSettlement::Ready);
+                        }
+                    }
                     // Include one already-pending Ready, then freeze the finite
                     // send boundary. Later heartbeat work cannot starve Apply.
                     // An admitted snapshot keeps its existing priority.
@@ -3908,6 +3985,11 @@ impl CellGroupOwner {
                                 index,
                                 announced: false,
                             });
+                        }
+                        if self.root_settlement == Some(RootSettlement::Ready) {
+                            // Offer the settled root to one pending Ready. Even
+                            // continuous ineligible Ready work cannot defer it.
+                            self.root_settlement = Some(RootSettlement::Standalone);
                         }
                         let ready = self.node.ready();
                         if !ready.snapshot().is_empty()
@@ -3986,10 +4068,13 @@ impl CellGroupOwner {
                                 })
                                 && self.durable_lag()? != 0
                                 // Settling deferred syncs would delay this Ready's log sync.
+                                && !self.settling_root()
                                 && self.current.barriers.settled()
                             {
                                 write.group_manifest = Some(self.current.clone());
                                 self.folded_root = Some(self.current.marker().clone());
+                                self.root_settlement = None;
+                                self.flush_due = false;
                             }
                             return self.persistence(write).map(Some);
                         }
@@ -3998,15 +4083,16 @@ impl CellGroupOwner {
                     if self.applying.is_some() {
                         return Ok(None);
                     }
-                    let due = std::mem::take(&mut self.flush_due);
+                    if self.settling_root() {
+                        return Ok(None);
+                    }
                     let lag = self.durable_lag()?;
-                    if lag != 0
-                        && (due
-                            || self.durable_wanted.load(Ordering::Acquire) != 0
-                            || self.apply.front().is_some_and(|pending| {
-                                lag >= MAX_LAZY_ENTRIES || !self.lazy_entry(&pending.entry)
-                            }))
-                    {
+                    let due = lag != 0
+                        && (self.root_flush_due(lag)
+                            || self.root_settlement == Some(RootSettlement::Ready));
+                    self.flush_due = false;
+                    if due {
+                        self.root_settlement = None;
                         self.phase = Some(Phase::Root(false, None));
                         continue;
                     }
