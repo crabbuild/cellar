@@ -1003,7 +1003,7 @@ def run(args):
         for path in args.data_mounts:
             data_bind(path)
     require(not args.raft_write_metrics or (all(mode.startswith('raft-') for mode in args.modes)
-                                            and 'queue' not in args.families),
+                                            and all('write' in phases(family) for family in args.families)),
             'Raft write metrics require Raft write windows')
     require(args.entities is None or args.cells is None, 'choose --cells or --entities')
     if args.entities is None and args.cells is None:

@@ -1197,6 +1197,8 @@ def phases(family):
 
 def run(args):
     require(args.family in FAMILIES, 'invalid family')
+    require(not args.raft_write_metrics or (args.admin_hosts is not None and 'write' in phases(args.family)),
+            'Raft write metrics require three voter endpoints and write windows')
     require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
     require(1 <= args.seconds <= 120 and 1 <= args.repetitions <= 5 and 1 <= args.warmup <= 30, 'invalid timing')
     require(len(args.hosts) == 3 and all(1 <= c <= 32 for c in args.concurrency), 'invalid offered topology/concurrency')
