@@ -2,9 +2,11 @@
 
 //! Read-only S3 results at a later cut, with bounded payload allocation.
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 
 #[path = "cell_group_s3_covered_prefix.rs"]
 mod covered_prefix;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 pub(crate) use covered_prefix::s3_evicted_receipt_ignores_unarchived_sibling;
 
 impl Harness {
@@ -684,8 +686,10 @@ pub(crate) async fn s3_receipt_observations(
         foreign
             .select(runtime, pool, h.fixture.cell_options(&h.cell).await?)
             .await
-            .err(),
-        Some(CellDispatchError::Runtime(RuntimeError::Invalid(_)))
+            .as_ref()
+            .err()
+            .and_then(dispatch_fault),
+        Some(DispatchFault::Runtime(RuntimeError::Invalid(_)))
     ));
     drop(foreign);
     assert_eq!(h.calls.load(Ordering::SeqCst), 2);
@@ -749,7 +753,7 @@ pub(crate) async fn s3_receipt_minimums(rooted: bool, store: Arc<dyn ObjectStore
             let gateway = h.fixture.transports[0].install_cell_command_gateway(
                 h.dispatcher.clone(),
                 h.controllers[0].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     h.fixture.cell_options(&h.cell).await?,
                 )?,
             )?;
@@ -759,7 +763,7 @@ pub(crate) async fn s3_receipt_minimums(rooted: bool, store: Arc<dyn ObjectStore
                 .install_cell_query_group(h.fixture.tcp_route(h.route.history)?)?;
             router.grant(&h.fixture, 1)?;
             h.fixture.transports[0].grant_command_origin(
-                cellar::application::consensus::NamespaceCommandOrigin {
+                cellar::raft::hosting::NamespaceCommandOrigin {
                     cluster: h.route.history.cluster,
                     namespace: h.route.history.namespace,
                     revision: 1,
@@ -889,10 +893,10 @@ pub(crate) async fn s3_receipt_failures(rooted: bool, store: Arc<dyn ObjectStore
             .err()
             .context("typed archived refusal")?;
         assert!(
-            matches!(error, CellDispatchError::Execution(ExecutionError::Refused(failure)) if match profile {
-                "conflict" => failure == CommandFailure::CommandConflict,
-                "expiry" => failure == CommandFailure::CommandExpired,
-                _ => failure == CommandFailure::Overloaded,
+            matches!(dispatch_fault(&error), Some(DispatchFault::Execution(ExecutionError::Refused(failure))) if match profile {
+                "conflict" => *failure == CommandFailure::CommandConflict,
+                "expiry" => *failure == CommandFailure::CommandExpired,
+                _ => *failure == CommandFailure::Overloaded,
             })
         );
         drop(lookup);
@@ -968,8 +972,13 @@ pub(crate) async fn s3_receipt_deadline(
     assert_eq!(pool.usage()?.retained_operations, 0);
     if !cancel {
         assert!(matches!(
-            pending.as_mut().await.err(),
-            Some(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+            pending
+                .as_mut()
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
     }
     drop(pending);

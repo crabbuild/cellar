@@ -110,6 +110,34 @@ permanent host reference, including when final sealing fails. This batching adds
 neither an asynchronous wait nor a new quota, and supplies no Raft acknowledgement
 or archive authority by itself.
 
+When the host file accepts a writeback hint (Linux
+`sync_file_range(SYNC_FILE_RANGE_WRITE)` on the native provider), a new extent
+defers its file sync to the publication's seal. It keeps its original
+descriptor open, so a later sync observes any writeback error. The seal syncs
+the result root first and then each deferred extent that the root references,
+so a single journal commit can cover every file the publication created. Only
+then does it run the shared directory barrier. Deferred extents read back
+during preparation are not synced early. Superseded intermediate extents and
+any extent left unsynced when preparation fails return to unverified. A failed
+deferred sync quarantines the inventory like a failed barrier: the written
+pages may already be lost, so no reopened descriptor may re-establish the
+proof in this process. A failed hint removes its new file like a failed sync.
+Providers without the hint keep the immediate file sync.
+
+A deferred publication (`prepare_deferred_image_root`,
+`prepare_deferred_transient_image_root`, `recheck_image_root`) skips even the
+seal's syncs. It registers its descriptors, its new root file and the
+directory barrier with the inventory's owed set under a new generation, and
+returns a verified root that is not yet durable. `NodeExtentStore::barrier`
+captures the current generation; settling an `ExtentBarrier` syncs every file
+registered at or before it, then the directory once, and only then marks
+those files durable. The host must settle the barrier before any durable
+record selects the root. A seal that promises durability and reclamation
+settle the owed set first, and a cached read of an owed extent rechecks its
+block proof without syncing it. The owed set holds at most 1,024 descriptors;
+a publication that fills it settles inline. A failed settle quarantines the
+inventory.
+
 Each committed LTX cut independently checks its physical SQLite header and
 lock-page geometry. The last cut supplies the final geometry check before the
 exact result binding and commitment are sealed. Empty chains are refused, and a
@@ -134,7 +162,14 @@ bytes against the extent identity even when the destination already exists.
 Existing objects are independently reverified rather than overwritten. Peer and
 archive receives share this path, as does an image update whose changed extent
 already occupies its admitted workspace. Streaming source callbacks retain the
-separate 64 KiB contract.
+separate 64 KiB contract. A crash between exclusive creation and the file barrier
+can leave an object shorter than the length its identity names, or an incomplete
+root manifest. No root or reader can accept such an object, so an import of the
+same identity deletes it behind a directory barrier and creates it again. A root
+is deleted and staged again only after recovery retired it and while no view,
+reference or earlier write or read of this owner selected it. It then counts as
+newly created, so a transient receive root stays reclaimable once its view
+closes. Any other root is verified.
 
 `RootView::image` caches read-only handles to its pinned local extents. Full
 independent verification derives bounded block hashes that the inventory retains
@@ -334,7 +369,15 @@ handle, syncs the file, then syncs the directory. It does not create a staging
 file or rename over a placeholder. The in-progress entry stays busy: adoption
 cannot expose it before both barriers complete. A final filename alone grants
 no authority, including after a crash; recovery still requires an exact durable
-marker and verifies its image. Directory creation also syncs ancestor entries.
+marker and verifies its image. A crash can therefore leave a partial image under
+the name that replay of the same committed input prepares again. Once recovery
+has retired that never-adopted name, and no pin, reference or operation holds
+it, preparation deletes it behind the ordinary reclamation barrier, then creates
+the name exclusively again. Any other existing name still refuses with `Exists`.
+
+Directory creation also syncs ancestor entries,
+each once, up to the filesystem's durable root or `/`. A node establishes that
+root with `RootedFileSystem::acquire_root`, one full walk of its data directory.
 Unsupported operations fail. Failed creation with uncertain ownership or failed
 cleanup quarantines the store until it is closed and recovered; it does not
 refund unknown disk usage or overwrite an unexpected image.
@@ -481,8 +524,7 @@ The Python interpreter's SQLite version does not establish the Rust host's
 version. WAL capture, checkpointing, immutable readers and crash recovery must
 be qualified when this dependency changes.
 
-Use the checkout-specific target directory in
-[build guidance](../../AGENTS.md#build-and-validation). The ordinary library test
+Follow [build guidance](../../AGENTS.md#build-and-validation). The ordinary library test
 target is disabled; replication changes also need the owning host's integration
 and recovery tests. Internal tests require their external harness.
 

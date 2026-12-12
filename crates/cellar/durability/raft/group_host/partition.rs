@@ -2,7 +2,7 @@
 
 //! Configured partition management shares the node's private verifier stores.
 use super::*;
-use crate::management::RaftFleetControl;
+use crate::fleet::management::RaftFleetControl;
 use crate::raft::fleet_catalog::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 
 pub(super) fn archive_verifier(

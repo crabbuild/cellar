@@ -50,11 +50,7 @@ fn claim() -> Result<ExecutionClaim> {
     };
     let mut key = Sha256::new();
     key.update(b"cellar-provider-execution-resource-1");
-    key.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    key.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     key.update(6u16.to_be_bytes());
     key.update(b"DOCKER");
     let key: [u8; 32] = key.finalize().into();
@@ -129,7 +125,7 @@ impl Fixture {
                                         cellar::asyncrt::mono_ms() + open.lifetime_ms,
                                     )
                                 },
-                                |token| Custody::leased(token, open.lifetime_ms),
+                                |token| Custody::leased_with_lifetime(token, open.lifetime_ms),
                             ),
                             stdout: Vec::new(),
                             stderr: Vec::new(),
@@ -311,6 +307,24 @@ async fn relay_lease_keeps_raw_bytes_through_invocation_revocation() -> Result<(
                 relay.read(&mut reply).await? == 0,
                 "retried write reached the relay twice"
             );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn relay_lease_reserves_time_for_the_physical_join() -> Result<()> {
+    let fixture = Fixture::new(1, 8);
+    fixture
+        .run(async {
+            let before = cellar::asyncrt::mono_ms();
+            let custody = Custody::leased([19; 32]);
+            let after = cellar::asyncrt::mono_ms();
+            let Custody::Leased { lifetime_ms, .. } = &custody else {
+                anyhow::bail!("relay has no lease")
+            };
+            ensure!(*lifetime_ms + RELAY_JOIN_MS == 90_000);
+            ensure!((before + *lifetime_ms..=after + *lifetime_ms).contains(&custody.deadline()));
             Ok(())
         })
         .await

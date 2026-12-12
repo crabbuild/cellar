@@ -87,7 +87,7 @@ impl ManifestTree {
         // I/O. The unchanged candidate also supplies the idempotent apply path.
         let unchanged = self.prepare_unchanged(store, previous, apply.position)?;
         let entry = CellGroupEntry::decode(apply.entry, &self.route, apply.limits)
-            .map_err(EnrollmentError::Protocol)?;
+            .map_err(EnrollmentError::protocol)?;
         let GroupCommand::Enroll { cell, .. } = entry.command else {
             return Err(EnrollmentError::NotEnrollment.into());
         };

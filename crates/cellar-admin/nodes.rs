@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     Extension, Json,
 };
-use cellar::management::NodeAction;
+use cellar::fleet::management::NodeAction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -73,16 +73,14 @@ pub(crate) async fn action(
             match &request.action {
                 NodeAction::Stop { .. } => "stop",
                 NodeAction::FleetStop { request } => match request.action() {
-                    cellar::sdk::consensus::FleetStopAction::Stop => "fleet_stop",
-                    cellar::sdk::consensus::FleetStopAction::Fence => "fleet_stop_fence",
-                    cellar::sdk::consensus::FleetStopAction::Quiesce => "fleet_quiesce",
-                    cellar::sdk::consensus::FleetStopAction::ObserveQuiescence => {
+                    cellar::raft::hosting::FleetStopAction::Stop => "fleet_stop",
+                    cellar::raft::hosting::FleetStopAction::Fence => "fleet_stop_fence",
+                    cellar::raft::hosting::FleetStopAction::Quiesce => "fleet_quiesce",
+                    cellar::raft::hosting::FleetStopAction::ObserveQuiescence => {
                         "fleet_observe_quiescence"
                     }
-                    cellar::sdk::consensus::FleetStopAction::ObserveResume => {
-                        "fleet_observe_resume"
-                    }
-                    cellar::sdk::consensus::FleetStopAction::Resume => "fleet_resume",
+                    cellar::raft::hosting::FleetStopAction::ObserveResume => "fleet_observe_resume",
+                    cellar::raft::hosting::FleetStopAction::Resume => "fleet_resume",
                 },
                 _ => label.as_str().unwrap_or("evict"),
             },

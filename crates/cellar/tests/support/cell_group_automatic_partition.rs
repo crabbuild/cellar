@@ -2,7 +2,16 @@
 
 //! Configured RF3 placement drives actual SQL, archives, split and merge.
 use super::*;
-use cellar::application::consensus::verification::{FleetCatalog, FleetTable};
+use cellar::fleet::management::{
+    RaftFleetAutomaticPartitionOptions, RaftFleetPartitionExecutionPolicy,
+    RaftFleetPartitionPlacementPolicy, RaftFleetPartitionPressure, RaftFleetPartitionScheduler,
+    RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
+};
+use cellar::raft::hosting::{
+    CellGroupRecoveryLimits, LeadershipTransfer, PartitionPolicy, RaftCellsOperator,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
+use cellar::raft::verification::{FleetCatalog, FleetTable};
 use cellar_logic::cell_group::CellId;
 
 fn configuration(reserve: u32) -> RaftFleetAutomaticPartitionOptions {
@@ -263,10 +272,9 @@ async fn qualify_placement(
         .await;
     let joined = movement::close(cluster.nodes, &cluster.hosts).await;
     ensure!(
-        cluster
-            .hosts
-            .iter()
-            .all(|h| h.partition_service_status().is_none_or(|s| !s.running)),
+        cluster.hosts.iter().all(|h| RaftCellsOperator::new(h)
+            .partition_service_status()
+            .is_none_or(|s| !s.running)),
         "node close did not join automatic controllers"
     );
     cluster.fixtures[0].domain.shutdown().await;
@@ -283,7 +291,7 @@ fn statuses(cluster: &ManagedCluster) -> Vec<Option<RaftFleetPartitionServiceSta
     cluster
         .hosts
         .iter()
-        .map(|h| h.partition_service_status())
+        .map(|h| RaftCellsOperator::new(h).partition_service_status())
         .collect()
 }
 
@@ -314,13 +322,13 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
     let origin = cluster.peers[0].clone();
     for host in cluster.hosts.iter().skip(1) {
         managed_fixture::inspect_current(host, origin.node, cut.revision()).await?;
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
             peer: origin.clone(),
         })?;
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: cut.revision(),
@@ -331,7 +339,9 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
     // Pause execution, leaving automatic sizing/placement on the source voters.
     // No test callback supplies a child identity, destination or operator plan.
     ensure!(statuses(cluster).iter().all(Option::is_some));
-    cluster.hosts[3].suspend_automatic_partitions().await;
+    RaftCellsOperator::new(&cluster.hosts[3])
+        .suspend_automatic_partitions()
+        .await;
     let seed = seed_cells(&cluster.hosts, cluster.history)
         .await
         .context("seed original cells")?;
@@ -405,7 +415,9 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
         .flatten()
         .find_map(|s| s.operation_id);
     for host in &cluster.hosts {
-        host.suspend_automatic_partitions().await;
+        RaftCellsOperator::new(host)
+            .suspend_automatic_partitions()
+            .await;
     }
     if reserve == 4 {
         ensure!(
@@ -451,12 +463,14 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
     ensure!(cluster.directory.observe().await?.groups() == 1);
     // Rebuild every configured controller with fresh volatile state. Neither
     // request IDs nor private verifier stores are passed to the resume API.
-    cluster.hosts[0]
+    RaftCellsOperator::new(&cluster.hosts[0])
         .resume_automatic_partitions(TIMEOUT)
         .await?;
     ensure!(active(&observer).await?.as_ref() == Some(&selected));
     for host in cluster.hosts.iter().skip(1) {
-        host.resume_automatic_partitions(TIMEOUT).await?;
+        RaftCellsOperator::new(host)
+            .resume_automatic_partitions(TIMEOUT)
+            .await?;
     }
     let split = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -496,7 +510,9 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
     }
     ensure!(children.len() == 2 && !children.contains(&cluster.history));
     for host in &cluster.hosts {
-        host.suspend_automatic_partitions().await;
+        RaftCellsOperator::new(host)
+            .suspend_automatic_partitions()
+            .await;
     }
     ensure!(
         active(&observer)
@@ -529,7 +545,8 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
         );
         ensure!(
             cluster.hosts.iter().all(|host| {
-                !(host.group(histories[0]).is_ok() && host.group(histories[1]).is_ok())
+                !(RaftCellsOperator::new(host).group(histories[0]).is_ok()
+                    && RaftCellsOperator::new(host).group(histories[1]).is_ok())
             }),
             "a controller has both merge parents locally"
         );
@@ -553,7 +570,7 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
             .iter()
             .position(|f| f.spec.node == target.node)
             .context("target node")?;
-        let group = cluster.hosts[right].group(histories[1])?;
+        let group = RaftCellsOperator::new(&cluster.hosts[right]).group(histories[1])?;
         let progress = group.replication_status(TIMEOUT).await?;
         group
             .transfer_leadership(
@@ -582,7 +599,9 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
         "merge must work across different leaders"
     );
     for host in &cluster.hosts {
-        host.resume_automatic_partitions(TIMEOUT).await?;
+        RaftCellsOperator::new(host)
+            .resume_automatic_partitions(TIMEOUT)
+            .await?;
     }
     // Load has stopped. The same configured owner merges quiet adjacent groups
     // after its normal cooldown/hysteresis and rooted source cleanup complete.
@@ -614,7 +633,9 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
         "merge did not consume remote leader observations"
     );
     for host in &cluster.hosts {
-        host.suspend_automatic_partitions().await;
+        RaftCellsOperator::new(host)
+            .suspend_automatic_partitions()
+            .await;
     }
     let merged_history = cluster
         .directory
@@ -623,7 +644,7 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
         .history;
     ensure!(merged_history != cluster.history && !children.contains(&merged_history));
     let elected = current_leader(cluster, merged_history, &observer).await?;
-    cluster.hosts[elected]
+    RaftCellsOperator::new(&cluster.hosts[elected])
         .group(merged_history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -700,7 +721,10 @@ async fn current_leader(
     tokio::time::timeout(TIMEOUT, async {
         loop {
             for (index, member) in &members {
-                let status = cluster.hosts[*index].group(history)?.status().await?;
+                let status = RaftCellsOperator::new(&cluster.hosts[*index])
+                    .group(history)?
+                    .status()
+                    .await?;
                 if status.ready && status.leader == Some(member.get()) {
                     return Ok::<_, anyhow::Error>(*index);
                 }
@@ -714,13 +738,13 @@ async fn current_leader(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sampling_retains_fractional_write_pressure() -> Result<()> {
-    use cellar::application::consensus::CellGroupPartitionContext;
+    use cellar::raft::hosting::CellGroupPartitionContext;
     for rooted in [false, true] {
         let cluster = Box::pin(ManagedCluster::start(rooted, &[])).await?;
         let result = async {
             let _seed = seed_cells(&cluster.hosts, cluster.history).await?;
             let first = leader(&cluster.hosts, cluster.history).await?;
-            let mut current = cluster.hosts[first]
+            let mut current = RaftCellsOperator::new(&cluster.hosts[first])
                 .group(cluster.history)?
                 .observe_partition(TIMEOUT)
                 .await?;
@@ -778,8 +802,8 @@ async fn replay_acknowledged(
     history: GroupHistory,
     latest: &CommandReceipt,
 ) -> Result<()> {
-    use cellar::application::consensus::verification::TransportError;
-    use cellar::application::consensus::{CellDispatchError, CellReceiptRequest};
+    use cellar::application::consensus::CellReceiptRequest;
+    use cellar::raft::verification::TransportError;
     let started = std::time::Instant::now();
     let remaining = || {
         TIMEOUT
@@ -799,8 +823,8 @@ async fn replay_acknowledged(
         Err(error)
             if error.ambiguous
                 && matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Transport(TransportError::Io(_))
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Io(_)))
                 ) =>
         {
             // The SDK never repeats a transmitted mutation automatically. This

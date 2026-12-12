@@ -34,12 +34,12 @@ fn request(body: &Value) -> Result<(Retirement, String)> {
 }
 
 fn facts(db: &Storage, force: bool, now: i64, end: i64) -> Result<()> {
-    let unsealed = db.system_sql(
+    let unsealed = db.system_sql_read(
         "SELECT count(*) AS n FROM __sys_stream_producers WHERE sealed=0",
         &[],
     )?;
-    let lagging=db.system_sql("SELECT count(*) AS n FROM __sys_stream_subscriptions WHERE state!='deleted' AND checkpoint<?",&[(end-1).into()])?;
-    let leases = db.system_sql(
+    let lagging=db.system_sql_read("SELECT count(*) AS n FROM __sys_stream_subscriptions WHERE state!='deleted' AND checkpoint<?",&[(end-1).into()])?;
+    let leases = db.system_sql_read(
         "SELECT count(*) AS n FROM __sys_stream_leases WHERE expires_ms>?",
         &[now.into()],
     )?;
@@ -61,8 +61,14 @@ fn authorized(context: &Context) -> Result<(Storage, super::Definition, SqlRow, 
 }
 
 pub(crate) fn check(context: &Context, body: &Value) -> Result<Value> {
+    let caller = store::authority(context, Action::Administer)?;
+    check_read(&context.storage()?, &caller, body)
+}
+
+pub(super) fn check_read(db: &Storage, caller: &Authority, body: &Value) -> Result<Value> {
     let (request, digest) = request(body)?;
-    let (db, definition, row, _) = authorized(context)?;
+    let (definition, row) = store::load_state(db)?;
+    store::authorize(&definition, caller, Action::Administer, None)?;
     if store::text(&row, "lifecycle")? != "active" {
         return Err(error(ErrorCode::DestinationDeleted, "stream is closed"));
     }
@@ -74,7 +80,7 @@ pub(crate) fn check(context: &Context, body: &Value) -> Result<Value> {
     }
     let now = crate::asyncrt::wall_ms().max(store::number(&row, "logical_ms")?);
     facts(
-        &db,
+        db,
         request.force(),
         now,
         store::number(&row, "next_offset")?,
@@ -222,7 +228,7 @@ pub(crate) fn cleanup(db: &Storage, now: i64) -> Result<()> {
             let mut remaining_bytes=i64::try_from(limits.sweep_bytes.min(4<<20))?;
             let mut deleted=0usize;
             'tables: for (table,key,size) in [
-                ("__sys_stream_producers","lane","length(CAST(lane AS BLOB))+length(CAST(source AS BLOB))+length(CAST(incarnation AS BLOB))+length(CAST(principal AS BLOB))+length(CAST(grant_id AS BLOB))+32"),
+                ("__sys_stream_producers","lane","length(CAST(lane AS BLOB))+length(CAST(source AS BLOB))+length(CAST(incarnation AS BLOB))+length(CAST(principal AS BLOB))+length(CAST(grant_id AS BLOB))+40"),
                 ("__sys_stream_leases","subscription","length(CAST(subscription AS BLOB))+length(CAST(token AS BLOB))+length(CAST(fetch_id AS BLOB))+48"),
                 ("__sys_stream_ack_receipts","subscription","length(CAST(subscription AS BLOB))+length(CAST(receipt AS BLOB))"),
                 ("__sys_stream_subscriptions","id","length(CAST(id AS BLOB))+length(CAST(name AS BLOB))+length(CAST(generation AS BLOB))+length(CAST(start AS BLOB))+length(CAST(state AS BLOB))+48"),

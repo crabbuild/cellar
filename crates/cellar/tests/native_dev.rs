@@ -356,6 +356,12 @@ async fn scenario(root: &Path) -> Result<()> {
         "fixture dependency resolution failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The fixture binary lands where Cargo reports, even when Cargo ignores
+    // CARGO_TARGET_DIR and keeps the project's own target directory.
+    let binaries = serde_json::from_slice::<Value>(&output.stdout)?["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .context("fixture target directory")?;
     let project_path = directory.join("project.json");
     let mut project = json!({"cargo_manifest":"Cargo.toml", "package":"native-dev-fixture", "binary":"native-dev-fixture", "profile":"dev",
         "primary":{"script_name":"native-dev-fixture", "application_version":"v1", "cells":["Counter"],
@@ -367,6 +373,24 @@ async fn scenario(root: &Path) -> Result<()> {
         "GREETING=dotenv\nCOUNTERS=ignored\n",
     )?;
     std::fs::write(directory.join(".env.local"), "GREETING=local\n")?;
+    // The fixture builds Cellar without default features, a set no earlier CI
+    // build compiles, so its first build starts cold and can outlast a
+    // readiness wait. Run the build `cellar dev` runs once, untimed; every
+    // timed wait then covers an incremental build and the server's start.
+    let staged = tempfile::tempdir_in(root)?;
+    let warm = Command::new(env!("CARGO_BIN_EXE_cellar"))
+        .arg("build-dev")
+        .arg(&project_path)
+        .arg("--output")
+        .arg(staged.path())
+        .env("CARGO_TARGET_DIR", &target)
+        .output()?;
+    anyhow::ensure!(
+        warm.status.success(),
+        "fixture warm-up build failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    drop(staged);
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
     let mut dev = Supervisor::start(root, &project_path, &target, "watch", &[])?;
     let mut origin = dev
@@ -425,7 +449,7 @@ async fn scenario(root: &Path) -> Result<()> {
     assert_eq!(counter(&client, &origin, false).await?.0, 1);
 
     let snapshot = root.join("checked-application");
-    std::fs::copy(target.join("debug/native-dev-fixture"), &snapshot)?;
+    std::fs::copy(binaries.join("debug/native-dev-fixture"), &snapshot)?;
     check_packages(&snapshot, root, &project["primary"])?;
 
     std::fs::write(directory.join(".dev.vars"), "GREETING=\n")?;

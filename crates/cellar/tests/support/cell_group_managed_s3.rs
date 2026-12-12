@@ -3,7 +3,11 @@
 //! Refusing S3 bytes retains the exact nonserving learner, without peer fallback.
 use super::*;
 use crate::managed_fixture::seed_failures::{restart_seed_cleanup, retained_seed_debt};
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft::hosting::{
+    CellGroupControllerError, CellGroupStartupError, FleetMovementPhase, LearnerActivation,
+    RaftCellsOperator, RuntimeError,
+};
+use cellar::raft::verification::TransportError;
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -97,7 +101,7 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
     let (seed, primary, _, _, execution) = Box::pin(reserve_replacement(cluster, true)).await?;
     let source = &cluster.hosts[primary];
     let spare = &cluster.hosts[3];
-    let group = source.group(cluster.history)?;
+    let group = RaftCellsOperator::new(source).group(cluster.history)?;
     let fixture = &cluster.fixtures[0];
     let cell = source.cell(seed.cells[1].clone())?;
     let original = &seed.receipts[1];
@@ -153,7 +157,7 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
             .fleet_status()
             .context("committed repair")?;
         ensure!(
-            status.phase == Some(cellar::application::consensus::FleetPermitPhase::Seeding)
+            status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Seeding)
                 && proof.configuration().learners == vec![4]
         );
         let authorization = fixture
@@ -176,12 +180,20 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
     let claims = list_claims().await?;
     ensure!(claims.len() == 3, "expected the original three claims");
     ensure!(
-        spare.observe_node(TIMEOUT).await?.node.groups == 0
-            && matches!(spare.group(cluster.history), Err(RuntimeError::NotFound))
+        RaftCellsOperator::new(spare)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+            && matches!(
+                RaftCellsOperator::new(spare).group(cluster.history),
+                Err(RuntimeError::NotFound)
+            )
     );
     for (index, voter) in cluster.hosts[..3].iter().enumerate() {
         if index != primary {
-            let report = voter.close().await?;
+            let report = RaftCellsOperator::new(voter).close().await?;
             ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
         }
     }
@@ -197,14 +209,14 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
         let store = &cluster.fixtures[3].store;
         let reads = store.group_payload_reads.load(Ordering::Acquire);
         let started = std::time::Instant::now();
-        let activation = spare
+        let activation = RaftCellsOperator::new(spare)
             .activate_managed_learner_group(
                 authorization,
                 permit,
                 LearnerActivation {
                     member: MemberId::new(4)?,
                     source: MemberId::new(primary as u64 + 1)?,
-                    source_node: source.identity().node,
+                    source_node: RaftCellsOperator::new(source).identity().node,
                     from_s3: true,
                     timeout: Duration::from_millis(500),
                 },
@@ -240,8 +252,16 @@ async fn check_minority_replacement(cluster: &ManagedCluster, committed_begin: b
         .await?;
     ensure!(pending.len() == 1 && pending[0].reservation == execution.reservation);
     ensure!(
-        spare.observe_node(TIMEOUT).await?.node.groups == 0
-            && matches!(spare.group(cluster.history), Err(RuntimeError::NotFound))
+        RaftCellsOperator::new(spare)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+            && matches!(
+                RaftCellsOperator::new(spare).group(cluster.history),
+                Err(RuntimeError::NotFound)
+            )
     );
     ensure!(
         list_claims().await? == claims,

@@ -14,7 +14,7 @@ impl CellCommandInvocation {
     ) -> Result<(), CellCommandError> {
         self.session
             .constrain_deadline(deadline)
-            .map_err(|error| self.error(CellDispatchError::Routing(error)))?;
+            .map_err(|error| self.error(CellDispatchError::routing(error)))?;
         self.remote_route = Some(route);
         Ok(())
     }
@@ -38,7 +38,7 @@ impl CellCommandInvocation {
         let attempt = self.current()?.clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         if self.dispatched
             || self.origin.is_some()
             || self.output.is_some()
@@ -62,10 +62,11 @@ impl CellCommandInvocation {
             .checked_sub(now)
             .filter(|n| *n > 0)
             .ok_or_else(|| {
-                self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+                self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))
             })?;
         let call = CellCommandCall {
             request: self.request.clone(),
+            binding_arm: self.binding_arm.clone(),
             inputs: self.inputs,
             timeout_ms,
             route_epoch: attempt.route().epoch.get(),
@@ -75,7 +76,7 @@ impl CellCommandInvocation {
         let submission = self
             .session
             .mark_remote_submitted(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         self.dispatched = true;
         self.ambiguous = true;
         let admission = self.admission_kind;
@@ -102,23 +103,23 @@ impl CellCommandInvocation {
                 // A rejection settles only this attempt. Never erase
                 // uncertainty retained from a preceding attempt.
                 if let Err(error) = self.session.reject_remote_submission(submission) {
-                    return self.error(CellDispatchError::Routing(error));
+                    return self.error(CellDispatchError::routing(error));
                 }
                 self.ambiguous = previous_ambiguity;
             }
             self.error(match error {
                 TransportError::Command(CommandFailure::Ambiguous { .. }) => {
-                    CellDispatchError::Execution(ExecutionError::Uncertain)
+                    CellDispatchError::execution(ExecutionError::Uncertain)
                 }
                 TransportError::Command(failure) | TransportError::CommandRejected(failure) => {
-                    CellDispatchError::Execution(ExecutionError::Refused(failure))
+                    CellDispatchError::execution(ExecutionError::Refused(failure))
                 }
-                other => CellDispatchError::Transport(other),
+                other => CellDispatchError::transport(other),
             })
         })?;
         self.session
             .validate_attempt(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         Ok(response)
     }
 }

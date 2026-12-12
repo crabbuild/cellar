@@ -2,6 +2,7 @@
 
 //! Advisory physical-group metadata stays separate from logical cell versions.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::completion::RuntimeError;
 
 impl RaftCells {
@@ -12,7 +13,7 @@ impl RaftCells {
             cellar_logic::consensus::NamespaceId,
         )],
     ) -> Result<[u8; 32], RuntimeError> {
-        if self.is_closed() || self.handle.admission.is_draining() {
+        if RaftCellsOperator::new(self).is_closed() || self.handle.admission.is_draining() {
             return Err(RuntimeError::Closed);
         }
         self.handle.core.controller.partition_revision(scopes)
@@ -29,7 +30,7 @@ impl RaftCells {
         capacity: usize,
         limit: usize,
     ) -> Result<crate::raft::cell_groups::PartitionGroupPage, RuntimeError> {
-        if self.is_closed() || self.handle.admission.is_draining() {
+        if RaftCellsOperator::new(self).is_closed() || self.handle.admission.is_draining() {
             return Err(RuntimeError::Closed);
         }
         self.handle
@@ -50,18 +51,20 @@ impl RaftGroupHandle {
         let observed = self
             .observe_partition(timeout)
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         match self
             .owner
             .handle
             .core
             .controller
             .s3_client(&self.owner.handle.domain)
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
             .require_group(&observed.route)
         {
             Ok(()) => Ok(true),
-            Err(CellDispatchError::Runtime(RuntimeError::NotReady)) => Ok(false),
+            Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::NotReady,
+            )))) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -122,11 +125,43 @@ impl RaftGroupHandle {
         }
     }
 
+    /// List applied cells from the selected in-memory manifest in key order,
+    /// starting at rank `start`. No image is opened and no ReadIndex runs, so
+    /// a follower's page may trail the leader's.
+    pub fn list_cells(
+        &self,
+        start: u32,
+        limit: u16,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<crate::raft::cell_groups::CellGroupCellPage, RuntimeError>>
+           + Send
+           + 'static {
+        let deadline = self.control_deadline(timeout);
+        let group = self.clone();
+        async move {
+            let deadline = deadline?;
+            group.control_live(deadline)?;
+            let page = super::drain::within(
+                &group.owner.handle.domain,
+                deadline,
+                group
+                    .owner
+                    .handle
+                    .core
+                    .runtime
+                    .list_cells(group.history, start, limit),
+            )
+            .await?;
+            group.control_live(deadline)?;
+            Ok(page)
+        }
+    }
+
     /// Last archive-controller publication, sampled independently of the Raft
     /// owner. None means no installed archive owner. Even a published cut grants
     /// no retained physical coverage or authority to compact the local log.
     pub fn archive_status(&self) -> Result<Option<CellGroupArchiveStatus>, RuntimeError> {
-        if self.owner.is_closed() {
+        if RaftCellsOperator::new(&self.owner).is_closed() {
             return Err(RuntimeError::Closed);
         }
         self.owner

@@ -2,6 +2,10 @@
 
 //! Reconcile every acknowledged business command after both topology changes.
 use super::*;
+use cellar::raft::hosting::{
+    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator, RuntimeError,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[derive(Clone)]
 struct Entry {
@@ -58,17 +62,17 @@ pub(super) async fn authorize(
         let host = &cluster.hosts[index];
         for peer in &cluster.peers[origins.clone()] {
             let node = peer.node;
-            if node == host.identity().node {
+            if node == RaftCellsOperator::new(host).identity().node {
                 continue;
             }
             crate::managed_fixture::inspect_current(host, node, revision).await?;
-            host.grant_query_origin(NamespaceQueryOrigin {
+            RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
                 peer: peer.clone(),
             })?;
-            host.grant_command_origin(NamespaceCommandOrigin {
+            RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,
                 revision: 1,
@@ -103,8 +107,10 @@ async fn read(
             match result {
                 Err(error)
                     if matches!(
-                        error.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::NotFound | RuntimeError::NotReady)
+                        dispatch_fault(error.as_ref()),
+                        Some(DispatchFault::Runtime(
+                            RuntimeError::NotFound | RuntimeError::NotReady
+                        ))
                     ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -176,7 +182,7 @@ pub(super) async fn closed(cached: &[Cached]) -> Result<()> {
             )
             .await;
         ensure!(
-            matches!(response, Err(error) if matches!(error.as_ref(), CellDispatchError::Runtime(RuntimeError::Closed))),
+            matches!(response, Err(error) if matches!(dispatch_fault(error.as_ref()), Some(DispatchFault::Runtime(RuntimeError::Closed)))),
             "a stopped native handle reopened application admission"
         );
     }
@@ -203,7 +209,7 @@ pub(super) async fn audit(
     let origin = endpoint
         .hosts
         .iter()
-        .find(|host| !host.is_closed())
+        .find(|host| !RaftCellsOperator::new(host).is_closed())
         .context("live former-parent ingress")?;
     let handles = [origin.cell(cell(0)?)?, origin.cell(cell(1)?)?];
     values(&entries, &handles, merged).await?;

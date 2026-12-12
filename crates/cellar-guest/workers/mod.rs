@@ -109,7 +109,7 @@ impl State {
         let candidate = context.invocation_authority()?;
         let authority = self.authority.get_or_init(|| candidate);
         authority.check(context)?;
-        transport.response_capacity(context, options)?;
+        let reservation = transport.reserve_response(context, options)?;
         let call = namespace::fetch_response(context, input, options);
         let response = match signal {
             None => call.await,
@@ -121,7 +121,7 @@ impl State {
             }
         }?;
         authority.check(context)?;
-        transport.retain_response(context, response, options)
+        reservation.publish(context, response, options)
     }
 
     pub async fn execute(

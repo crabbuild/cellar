@@ -48,6 +48,11 @@ pub struct Metrics {
     /// 4: forward to the native provider.
     pub streaming_mode: AtomicUsize,
     pub streaming_calls: AtomicUsize,
+    /// 0: unsupported; 1: accepted; 2: I/O failure.
+    pub writeback_mode: AtomicUsize,
+    pub writeback_calls: AtomicUsize,
+    /// `r` for each root-file sync attempt and `e` for each other file.
+    pub sync_log: Mutex<String>,
 }
 
 struct File {
@@ -127,6 +132,18 @@ impl HostFileIo for File {
         }
     }
 
+    fn start_writeback(&mut self) -> io::Result<()> {
+        self.metrics.writeback_calls.fetch_add(1, Ordering::AcqRel);
+        match self.metrics.writeback_mode.load(Ordering::Acquire) {
+            1 => Ok(()),
+            2 => Err(io::Error::other("injected writeback failure")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "fixture has no writeback hint",
+            )),
+        }
+    }
+
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.write_bound(bytes.len())?;
         if self.metrics.fail_append.swap(false, Ordering::AcqRel) {
@@ -191,6 +208,10 @@ impl HostFileIo for File {
             }
         }
         self.metrics.file_sync_calls.fetch_add(1, Ordering::AcqRel);
+        if !self.scratch {
+            let kind = if self.root_metadata { 'r' } else { 'e' };
+            self.metrics.sync_log.lock().unwrap().push(kind);
+        }
         let countdown = self.metrics.fail_file_sync_countdown.fetch_update(
             Ordering::AcqRel,
             Ordering::Acquire,

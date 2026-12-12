@@ -84,6 +84,13 @@ fn position(value: Option<&str>) -> Result<i64> {
 }
 
 impl Request {
+    pub(crate) fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::Retry { .. } | Self::Destroy { .. } | Self::Recreate { .. }
+        )
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Inspect { limit, cursor } => {
@@ -157,14 +164,15 @@ fn stored_number(row: &crate::application::storage::SqlRow, key: &str) -> Result
 }
 
 fn present(db: &Storage) -> Result<bool> {
-    Ok(!db.system_sql("SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='__sys_outbox_operations'",&[])?.is_empty())
+    Ok(!db.system_sql_read("SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='__sys_outbox_operations'",&[])?.is_empty())
 }
 
 fn retry(db: &Storage, operator: &str, change: &Retry) -> Result<Value> {
     change.validate()?;
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(change)?));
     db.tx(|tx| {
-        crate::storage::outbox_control::ensure_schema(&change.expected.source)?;
+        let scope = tx.framework_scope()?;
+        crate::storage::outbox_control::ensure_schema(scope)?;
         let prior=tx.system_sql("SELECT digest,operator,receipt FROM __sys_outbox_operations WHERE operation=?",&[change.operation.clone().into()])?;
         let facts=if let Some(prior)=prior.first() {
             cellar_logic::event_stream::OperationReceipt::Existing {
@@ -183,7 +191,7 @@ fn retry(db: &Storage, operator: &str, change: &Retry) -> Result<Value> {
             cellar_logic::event_stream::OperationRefusal::Capacity=>error(ErrorCode::OperationLimit,"source operation receipt capacity exhausted"),
         })?;
         if !apply {return Ok(serde_json::from_str(&stored_text(prior.first().context("source replay lacks receipt")?,"receipt")?)?);}
-        if crate::storage::outbox_control::source_admission(&change.expected.source)?.1 {
+        if crate::storage::outbox_control::source_admission(scope)?.1 {
             return Err(error(ErrorCode::ProducerSealed,"source closure prevents retrying its lanes"));
         }
         let rearmed=tx.retry_outbox_lane(&change.expected)?;
@@ -215,7 +223,7 @@ fn run(db: &Storage, operator: &str, request: Request) -> Result<Value> {
                     "source operation receipt is unknown",
                 ));
             }
-            let rows = db.system_sql(
+            let rows = db.system_sql_read(
                 "SELECT operator,receipt FROM __sys_outbox_operations WHERE operation=?",
                 &[operation.into()],
             )?;
@@ -237,7 +245,7 @@ fn run(db: &Storage, operator: &str, request: Request) -> Result<Value> {
             if !present(db)? {
                 return Ok(json!({"records":[],"next":null}));
             }
-            let rows=db.system_sql("SELECT sequence,receipt FROM __sys_outbox_operations WHERE sequence>? ORDER BY sequence LIMIT ?",&[position(after.as_deref())?.into(),i64::try_from(limit+1)?.into()])?;
+            let rows=db.system_sql_read("SELECT sequence,receipt FROM __sys_outbox_operations WHERE sequence>? ORDER BY sequence LIMIT ?",&[position(after.as_deref())?.into(),i64::try_from(limit+1)?.into()])?;
             let records=rows.iter().take(limit).map(|row|->Result<Value>{Ok(json!({"sequence":stored_number(row,"sequence")?.to_string(),"receipt":serde_json::from_str::<Value>(&stored_text(row,"receipt")?)?}))}).collect::<Result<Vec<_>>>()?;
             let next = if rows.len() > limit {
                 Some(stored_number(&rows[limit - 1], "sequence")?.to_string())
@@ -247,6 +255,30 @@ fn run(db: &Storage, operator: &str, request: Request) -> Result<Value> {
             Ok(json!({"records":records,"next":next}))
         }
     }
+}
+
+/// Answer an observation from an immutable image, as `invoke` would reply.
+pub(crate) fn read(db: &Storage, operator: &str, request: Request) -> Result<Value> {
+    anyhow::ensure!(
+        !request.mutates(),
+        "source mutations require the owning turn"
+    );
+    reply(run(db, operator, request))
+}
+
+fn reply(result: Result<Value>) -> Result<Value> {
+    let mut value = match result {
+        Ok(result) => json!({"result":result}),
+        Err(failure) => match failure.downcast_ref::<DeliveryError>() {
+            Some(error) => json!({"error":error}),
+            None => return Err(failure),
+        },
+    };
+    if crate::application::event_stream::encoding::json(&value, MAX_REPLY_BYTES).is_err() {
+        value = json!({"error":DeliveryError::new(ErrorCode::PayloadTooLarge,
+            "source diagnostic reply is too large; reduce the page limit")});
+    }
+    Ok(value)
 }
 
 pub(crate) async fn invoke(
@@ -268,6 +300,14 @@ pub(crate) async fn invoke(
         let request: Request =
             serde_json::from_value(crate::application::decode_rpc(&args)?.to_json()?)?;
         request.validate()?;
+        if matches!(request, Request::Destroy { .. } | Request::Recreate { .. })
+            && context.storage()?.is_raft()
+        {
+            return Err(error(
+                ErrorCode::InvalidRequest,
+                "source destruction is unavailable for shared-group cells",
+            ));
+        }
         if let Request::Destroy { change } = &request {
             let result = super::source_destruction::begin(&context, authority.operator(), change)?;
             if result["state"] == "deleted" {
@@ -301,18 +341,7 @@ pub(crate) async fn invoke(
         run(&context.storage()?, authority.operator(), request)
     }
     .await;
-    let mut value = match result {
-        Ok(result) => json!({"result":result}),
-        Err(failure) => match failure.downcast_ref::<DeliveryError>() {
-            Some(error) => json!({"error":error}),
-            None => return Err(failure),
-        },
-    };
-    if crate::application::event_stream::encoding::json(&value, MAX_REPLY_BYTES).is_err() {
-        value = json!({"error":DeliveryError::new(ErrorCode::PayloadTooLarge,
-            "source diagnostic reply is too large; reduce the page limit")});
-    }
     Ok(Output::Rpc(crate::application::encode_rpc(
-        &cellar_native::clone::StructuredValue::from_json(value)?,
+        &cellar_native::clone::StructuredValue::from_json(reply(result)?)?,
     )?))
 }

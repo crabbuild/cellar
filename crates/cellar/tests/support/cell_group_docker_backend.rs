@@ -5,10 +5,8 @@
 use super::docker_execution::LostReply;
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::{
-    application::consensus::verification::cell_groups::cell_image_history_digest,
-    sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture},
-};
+use cellar::raft::verification::cell_groups::cell_image_history_digest;
+use cellar::sdk::{consensus::*, containers::*, ExecutionDomain, HandlerFuture};
 use cellar_container::{
     controller::{
         docker::{DockerBackend, DockerHistoryFence, DockerOptions},
@@ -25,6 +23,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cell_group_docker_custody.rs"]
+pub(super) mod custody;
 #[path = "cell_group_docker_receipts.rs"]
 pub(super) mod receipts;
 
@@ -160,6 +160,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
     let root = tempfile::tempdir()?.keep();
     eprintln!("retained Docker shutdown fault: {}", root.display());
     let options = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
@@ -270,6 +271,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
 
 fn physical_options(root: &Path) -> Result<DockerOptions> {
     Ok(DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,

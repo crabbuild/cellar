@@ -97,6 +97,11 @@ worth revisiting once that path exists; see D2.
 
 `Port::upgrade_websocket(url, headers)` runs inside an invocation:
 
+Use `Port::upgrade_websocket_with_tags(url, headers, tags)` on a shared Raft
+cell to assign tags when opening. Cellar validates the tags before submitting
+the provider upgrade and stores them in the same row as the session. The open
+callback and later leaders can look up the live session by tag.
+
 1. **One `Execute` mutation, `container.port.connect_websocket`.** This is the
    bridge vocabulary's existing opening, and its result already records either
    the upgrade, with protocol and headers, or the declined response. It takes
@@ -138,8 +143,10 @@ Two rules differ from an invocation-scoped session:
 
 - **Lease.** Only the holder of the lease token can call the session, and every
   read or write renews the lease. An idle owner renews it every 10 seconds.
-  Without a renewal for 90 seconds, the provider closes the relay and joins its
-  custody. These durations mirror the owner's own lease toward the cell.
+  The provider closes and joins the relay within 90 seconds of the last
+  renewal. It reserves the final three seconds for the physical join. Each
+  renewal refreshes the full window, which matches the owner's lease toward
+  the cell.
 - **Fence.** Calls are checked against the session name, the lease token and the
   binding generation, not against the opening claim. A generation change,
   history revocation, `destroy` or backend shutdown closes the session. A leader

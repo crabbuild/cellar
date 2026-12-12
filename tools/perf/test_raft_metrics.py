@@ -6,9 +6,9 @@ from pathlib import Path
 import re
 import unittest
 from raft_metrics import (
-    BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, SETTLEMENT_COUNTERS,
-    SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
+    APPLY_PHASE_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
+    SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
 )
 
 
@@ -164,6 +164,20 @@ class Measurements(unittest.TestCase):
         with self.assertRaises(ValueError):
             periodic([bad], sources)
 
+    def test_window_delta_requires_exact_noncontiguous_cohort_and_same_boots(self):
+        keep = [1, 3, 4, 6]
+        before, after = [[row for row in rows(stamp, 6) if row['node'] in keep] for stamp in (1, 2)]
+        start = node_samples(before, keep)
+        end = node_samples(after, keep)
+        self.assertEqual([row['node'] for row in window_delta(start, end)], keep)
+        with self.assertRaisesRegex(ValueError, 'cohort changed'):
+            window_delta(start, node_samples(rows(2, 6), range(1, 7)))
+        with self.assertRaisesRegex(ValueError, 'overlapping phase'):
+            window_delta(end, start)
+        after[-1]['sample']['performance']['source'] = '7' * 32
+        with self.assertRaisesRegex(ValueError, 'source changed'):
+            window_delta(start, end)
+
     def test_overlapping_boundaries_or_missing_phase_refuse(self):
         for raw in ({}, {'measurement': {'before': rows(2), 'after': rows(1)}},
                     {'measurement': {'before': rows(1)}}):
@@ -207,10 +221,10 @@ class ReclamationVocabulary(unittest.TestCase):
                 snapshot(raw)
         # Retained evidence ends at a complete earlier vocabulary; every partial
         # truncation of the two newest counter blocks still refuses.
-        oldest = COUNTERS.index('sql_worker_queue_waits')
-        retained = {oldest, COUNTERS.index('sql_read_admission_refusals')}
-        for kept in range(oldest + 1, len(COUNTERS)):
-            raw = observation()
+        oldest = RETAINED_COUNTERS.index('sql_worker_queue_waits')
+        retained = {oldest, RETAINED_COUNTERS.index('sql_read_admission_refusals')}
+        for kept in range(oldest + 1, len(RETAINED_COUNTERS)):
+            raw = observation(operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
             raw['counters'] = raw['counters'][:kept]
             with self.subTest(kept=kept):
                 if kept in retained:
@@ -218,6 +232,27 @@ class ReclamationVocabulary(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         snapshot(raw)
+
+        older = observation(operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
+        later = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
+        self.assertEqual(tuple(delta(older, later)['counters']), RETAINED_COUNTERS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(older, observation(stamp=2))
+        for name in ('sql_invocation_writer_parks', 'sql_invocation_writer_resumes'):
+            raw = observation()
+            raw['counters'] = [counter for counter in raw['counters'] if counter['name'] != name]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                snapshot(raw)
+
+    def test_root_settlement_histograms_preserve_the_previous_schema(self):
+        before = observation(operations=APPLY_PHASE_OPERATIONS)
+        after = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS)
+        self.assertEqual(tuple(delta(before, after)['operations']), APPLY_PHASE_OPERATIONS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(before, observation(stamp=2))
+        partial = observation(operations=OPERATIONS[:-1])
+        with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+            snapshot(partial)
 
     def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
         for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),

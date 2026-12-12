@@ -22,7 +22,16 @@ pub(super) async fn dependency_reads_once(
     let checkpoint = s.checkpoint(&s.upload).await?;
     let uploaded = s.tail(&s.upload, &checkpoint).await?;
     s.remote.object_gets.lock().unwrap().clear();
+    // This publication's only immutable create is its root. Lose the
+    // actual response so success requires the exact remote GET.
+    s.remote
+        .lose_immutable_put_response
+        .store(true, Ordering::Release);
     let coverage = s.publish(&s.upload, &uploaded).await?;
+    anyhow::ensure!(
+        !s.remote.lose_immutable_put_response.load(Ordering::Acquire),
+        "publication did not exercise the lost root create response"
+    );
     tail_fixture::check_images(&s.cluster, coverage.recovery().manifest(), &s.expected).await?;
     {
         let reads = s.remote.object_gets.lock().unwrap();
@@ -37,11 +46,14 @@ pub(super) async fn dependency_reads_once(
                 "publication reread verified {kind} dependencies: {selected:?}"
             );
         }
+        let root_reads = reads
+            .iter()
+            .filter(|(path, _)| path.as_ref().contains("/roots/"))
+            .map(|(_, count)| *count)
+            .sum::<usize>();
         anyhow::ensure!(
-            reads
-                .iter()
-                .any(|(path, count)| path.as_ref().contains("/roots/") && *count >= 2),
-            "publication did not independently read back its new root"
+            root_reads == 1,
+            "publication must read back its exact new root once, got {root_reads}"
         );
     }
     drop(coverage);
@@ -147,23 +159,41 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
 }
 
 pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
-    let mut s = Scenario::new(rooted).await?;
+    let mut s = Scenario::with_images(
+        rooted,
+        Default::default(),
+        archive_store::Store::new(),
+        2,
+        131072,
+    )
+    .await?;
     let checkpoint = s.checkpoint(&s.upload).await?;
     let (path, index) = index(s.remote.as_ref(), &checkpoint).await?;
     let sources = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
     let captured = source(&sources, &s.cluster)?;
     let original = captured.marker().clone();
-    let gate = s
-        .remote
-        .hold(cell_objects(&path, &index, "beta")[0].clone());
+    // The producer releases the source once it has read every chunk, even
+    // while writes are pending. This upload already wrote the same chunks for
+    // the checkpoint above, so it confirms each with a read instead of a new
+    // create. Holding the first two reads fills the upload's two-write window;
+    // with two more chunks behind them the producer blocks mid-read and the
+    // source stays pinned while quorum moves.
+    let objects = chunk_objects(&path, &index, |_| true);
+    anyhow::ensure!(
+        objects.len() >= 4,
+        "cut has too few chunks to block its producer"
+    );
+    let hold = s.remote.hold_object_reads(objects[..2].to_vec());
     let mut pending = Box::pin(s.upload.upload_cut(&s.archive_domain, &s.tails, captured));
     let entered = Box::pin(tokio::time::timeout(
         Duration::from_secs(5),
-        gate.entered.notified(),
+        hold.0.until_started(3),
     ));
     match futures_util::future::select(entered, pending.as_mut()).await {
         futures_util::future::Either::Left((result, _)) => result?,
-        futures_util::future::Either::Right(_) => anyhow::bail!("cut upload skipped held B"),
+        futures_util::future::Either::Right(_) => {
+            anyhow::bail!("cut upload ended before both held chunk reads")
+        }
     }
     assert_eq!(sources.usage().sources, 1);
     checkpoint_fixture::advance_partition(
@@ -185,8 +215,7 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
             .index
             > original.position().index
     );
-    s.remote.clear();
-    gate.release.notify_one();
+    drop(hold);
     let uploaded = pending.await?;
     assert_eq!(sources.usage().sources, 0);
     // The same single-source pool must admit the independent receiver. Upload
@@ -244,8 +273,18 @@ impl Scenario {
         limits: CellGroupArchiveUploadLimits,
         remote: Arc<archive_store::Store>,
     ) -> Result<Self> {
+        Self::with_images(rooted, limits, remote, 1, 8192).await
+    }
+
+    async fn with_images(
+        rooted: bool,
+        limits: CellGroupArchiveUploadLimits,
+        remote: Arc<archive_store::Store>,
+        additional: usize,
+        padding: usize,
+    ) -> Result<Self> {
         let (cluster, expected) =
-            checkpoint_fixture::populate_images(rooted, true, false, 1, 8192).await?;
+            checkpoint_fixture::populate_images(rooted, true, false, additional, padding).await?;
         let archive = CellGroupArchivePool::new(Default::default())?.for_group(
             remote.clone(),
             Path::from("protected-head"),
@@ -573,14 +612,36 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         "an independent reader hold protects the old root"
     );
     s.registry.release(&s.archive_domain, &reader).await?;
-    s.collect().await?;
-    assert!(
-        s.remote.get(&first_root).await.is_ok(),
-        "pending child retains its exact parent"
-    );
+    let limits = CellGroupArchiveCollectionLimits {
+        max_scan_objects: 1,
+        max_delete_objects: 1,
+    };
+    let scan = s
+        .gc_registry
+        .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
+        .await?;
+    let CellGroupArchiveCollectionProgress::Pending(mut scan) =
+        scan.scan_next(&s.gc_domain).await?
+    else {
+        anyhow::bail!("the archive inventory must span multiple turns");
+    };
+    assert!(s.remote.get(&first_root).await.is_ok());
     s.registry
         .abort(&s.archive_domain, &pending.ticket())
         .await?;
+    // Release the parent between turns. This inventory must still protect
+    // the entire cut captured by its original verified mark.
+    let pinned = loop {
+        match scan.scan_next(&s.gc_domain).await? {
+            CellGroupArchiveCollectionProgress::Pending(next) => scan = next,
+            CellGroupArchiveCollectionProgress::Complete(report) => break report,
+        }
+    };
+    assert!(pinned.scanned_objects > 1);
+    assert!(
+        s.remote.get(&first_root).await.is_ok(),
+        "the scan lost the pending child's parent from its captured mark"
+    );
     // All old bytes still exist, but the current head's complete checkpoint
     // no longer owns the old checkpoint index. A new publisher cannot resurrect
     // that arbitrary old reference, even after successful physical replay.
@@ -617,8 +678,32 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         .await?;
     drop(candidate);
     drop(unprotected);
-    let report = s.collect().await?;
-    assert!(report.deleted_objects > 0);
+    let deletes = s.remote.deletes.load(Ordering::Acquire);
+    assert!(matches!(
+        s.gc_registry
+            .collect(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits,)
+            .await,
+        Err(CellGroupArchiveError::Limit)
+    ));
+    assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+    assert!(s.remote.get(&first_root).await.is_ok());
+    let mut scan = s
+        .gc_registry
+        .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
+        .await?;
+    let reclaimed = loop {
+        match scan.scan_next(&s.gc_domain).await? {
+            CellGroupArchiveCollectionProgress::Pending(next) => {
+                assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+                scan = next;
+            }
+            CellGroupArchiveCollectionProgress::Complete(report) => break report,
+        }
+    };
+    assert!(reclaimed.revision > pinned.revision);
+    assert!(reclaimed.scanned_objects > 1);
+    assert_eq!(reclaimed.deleted_objects, 1);
+    s.collect().await?;
     assert!(matches!(
         s.remote.get(&first_root).await,
         Err(object_store::Error::NotFound { .. })

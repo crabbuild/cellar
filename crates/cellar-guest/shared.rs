@@ -61,12 +61,23 @@ pub struct Events {
     pub websocket_close: bool,
     /// The class provides typed RPC methods from the adapter's catalog.
     pub rpc: bool,
+    /// The host admits ingress-owned server-sent event sessions.
+    pub sse: bool,
 }
 
 impl Events {
     fn websockets(self) -> bool {
         self.websocket_open || self.websocket_message || self.websocket_close
     }
+}
+
+/// A child class that a shared parent may open as a facet. The child's
+/// database lives inside the parent image; change `schema_digest` whenever
+/// the child's SQL schema or stored formats change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacetClass {
+    pub class: String,
+    pub schema_digest: [u8; 32],
 }
 
 /// One declared shared class with its registrations.
@@ -76,6 +87,8 @@ pub struct Class<'a> {
     pub declaration: &'a SharedCell,
     pub events: Events,
     pub filesystem: Option<filesystem::Policy>,
+    /// The facet classes this parent may open, in declaration order.
+    pub facets: &'a [FacetClass],
 }
 
 /// One typed RPC registration, replayed into the Registry in the adapter's
@@ -98,6 +111,7 @@ pub type Factory = Arc<dyn Fn(Context, &CellIdentity) -> Result<Arc<dyn Cell>> +
 const CONTRACT: &[u8] = b"cellar-language-shared-class-1";
 const INITIALIZER: &[u8] = b"cellar-language-initializer-1";
 const FETCH: &[u8] = b"cellar-language-cell-fetch-1";
+const FACET: &[u8] = b"cellar-language-facet-1";
 const BRIDGE_FORMAT: u32 = 1;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -133,6 +147,27 @@ pub fn validate(class: &Class<'_>) -> Result<()> {
         "shared cell {} declares WebSocket events but no websocket_close handler",
         class.name
     );
+    ensure!(
+        !events.sse || (events.fetch && events.websocket_close),
+        "shared cell {} needs fetch and websocket_close for SSE",
+        class.name
+    );
+    for (index, facet) in class.facets.iter().enumerate() {
+        ensure!(
+            facet.schema_digest != [0; 32] && facet.class != class.name,
+            "shared cell {} declares an invalid facet class {}",
+            class.name,
+            facet.class
+        );
+        ensure!(
+            !class.facets[..index]
+                .iter()
+                .any(|other| other.class == facet.class),
+            "shared cell {} declares facet class {} twice",
+            class.name,
+            facet.class
+        );
+    }
     Ok(())
 }
 
@@ -165,6 +200,9 @@ pub fn definition(class: &Class<'_>, backend: Backend) -> Result<RaftClass> {
     if events.websockets() {
         definition = definition.cell_websockets()?;
     }
+    if events.sse {
+        definition = definition.cell_sse()?;
+    }
     if let Some(policy) = class.filesystem {
         definition = definition.filesystem(policy)?;
     }
@@ -181,10 +219,39 @@ pub fn registry<'a>(
     handler: impl Fn(Context, Invocation) -> HandlerFuture<Output> + Send + Sync + 'static,
     factory: Factory,
 ) -> Result<Registry> {
+    registry_with_bindings(backend, classes, rpc, handler, factory, &Default::default())
+}
+
+#[doc(hidden)]
+pub fn registry_with_bindings<'a>(
+    backend: Backend,
+    classes: impl IntoIterator<Item = Class<'a>>,
+    rpc: &[RpcRegistration],
+    handler: impl Fn(Context, Invocation) -> HandlerFuture<Output> + Send + Sync + 'static,
+    factory: Factory,
+    bindings: &crate::containers::Bindings,
+) -> Result<Registry> {
     let mut registry = Registry::new(handler);
     for class in classes {
         let factory = factory.clone();
-        registry = registry.raft_cell(definition(&class, backend)?, move |context, identity| {
+        let mut definition = bindings.declare_shared(definition(&class, backend)?)?;
+        for facet in class.facets {
+            // The factory receives the child's identity, whose class is the
+            // facet class, so the adapter constructs the child's own handlers.
+            let factory = factory.clone();
+            let digest = sha256(&[
+                FACET,
+                backend.name().as_bytes(),
+                &BRIDGE_FORMAT.to_be_bytes(),
+                facet.class.as_bytes(),
+                &facet.schema_digest,
+            ]);
+            definition =
+                definition.facet_class(&facet.class, digest, move |context, identity| {
+                    factory(context, identity)
+                })?;
+        }
+        registry = registry.raft_cell(definition, move |context, identity| {
             factory(context, identity)
         })?;
     }
@@ -201,21 +268,19 @@ pub fn registry<'a>(
     Ok(registry)
 }
 
+pub fn refuses_with_bindings(operation: &str, bindings: &crate::containers::Bindings) -> bool {
+    refuses(operation) && !(operation.starts_with("container.") && bindings.has_shared_binding())
+}
+
 /// Whether a shared cell must refuse a guest operation before any effect.
 ///
-/// The Workers profile needs Fleet lifetimes and `wait_until`; containers and
-/// sandboxes have no shared-group design; an early response head cannot leave
-/// before the command's receipt. Refusals use [`crate::failure::SharedRefusal`].
+/// The Workers profile needs Fleet lifetimes and `wait_until`. The shared
+/// fetch command drains a finite response into its receipt. Waiting for the
+/// client to close or upgrading a raw response still needs a live transport.
+/// Refusals use [`crate::failure::SharedRefusal`].
 pub fn refuses(operation: &str) -> bool {
     operation.starts_with("workers.")
         || operation.starts_with("container.")
         || operation.starts_with("sandbox.")
-        || matches!(
-            operation,
-            "response.start"
-                | "response.write"
-                | "response.finish"
-                | "response.closed"
-                | "response.upgrade"
-        )
+        || matches!(operation, "response.closed" | "response.upgrade")
 }

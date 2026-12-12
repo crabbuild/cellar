@@ -32,6 +32,10 @@ ALARM_DELAY_MS = 500
 # installed counters and a heartbeat at most this far apart. Counts stay exact.
 MAX_PENDING_SAMPLES = 32
 PENDING_HEARTBEAT_MS = 5000
+# Bound for every group on all three voters to quiesce after a window.
+CONVERGENCE_SECONDS = 60
+# Retained history violations per window; the count stays exact.
+MAX_RETAINED_VIOLATIONS = 64
 
 
 def require(condition, message):
@@ -86,8 +90,29 @@ class Client:
         detail = f'HTTP {response.status}: {body[:2048].decode(errors="replace")}'
         if refusal(response.status, body):
             raise Refused(detail)
-        require(response.status == 200, detail)
+        if response.status != 200:
+            raise Unconfirmed(detail, ambiguous_command(response.status, body))
         return json.loads(body)
+
+
+class Unconfirmed(ValueError):
+    """A failed reply, with the ambiguous binding call's identity if it names one."""
+
+    def __init__(self, detail, command=None):
+        super().__init__(detail)
+        self.command = command
+
+
+def ambiguous_command(status, body):
+    """The application's record of an ambiguous call's command identity."""
+    if status != 503:
+        return None
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        return None
+    command = reply.get('command') if isinstance(reply, dict) else None
+    return command if isinstance(command, dict) else None
 
 
 def value_for(identity):
@@ -99,6 +124,174 @@ def matching(writes, entity, key, digest):
     """Identities among unacknowledged writes whose value a readback observed."""
     return [item['identity'] for item in writes
             if item['entity'] == entity and item['key'] == key and item['value_sha256'] == digest]
+
+
+def sha256_text(value):
+    return hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else None
+
+
+def convergence_round(observations):
+    """Judge one round of the three voters' `/convergence` replies.
+
+    Returns `(settled, divergent)`. A group settles when every voter reports
+    the same term and leader, has applied and persisted exactly its committed
+    index, and all three applied the same position. No proposal can then still
+    commit, so the selected manifests must match: equal positions and roots,
+    membership and cell counts. Each voter verified its replayed images against
+    that root when it applied them; a mismatch is divergence, not lag.
+    """
+    require(isinstance(observations, list) and len(observations) == 3
+            and sorted(item.get('node') for item in observations) == [1, 2, 3], 'three voter observations required')
+    counts = {len(item.get('groups') or []) for item in observations}
+    require(len(counts) == 1 and counts != {0}, 'voters disagree on the group inventory')
+    settled, divergent = True, []
+    for ordinal in range(counts.pop()):
+        replicas = [item['groups'][ordinal] for item in sorted(observations, key=lambda item: item['node'])]
+        leaders = {replica['leader'] for replica in replicas}
+        terms = {replica['term'] for replica in replicas}
+        applied = {(replica['applied']['index'], replica['applied']['term']) for replica in replicas}
+        if len(terms) != 1 or len(leaders) != 1 or None in leaders or len(applied) != 1 or any(
+                replica['applied']['index'] != replica['committed'] or replica['persisted'] != replica['committed']
+                for replica in replicas):
+            settled = False
+            continue
+        selected = {(replica['manifest_position']['index'], replica['manifest_position']['term'],
+                     replica['manifest_root'], replica['cells'], replica['membership_revision'])
+                    for replica in replicas}
+        if len(selected) != 1:
+            divergent.append({'group': ordinal, 'replicas': replicas})
+    return settled, divergent
+
+
+def await_convergence(admin, token, seconds=CONVERGENCE_SECONDS):
+    """Poll every voter until all groups quiesce, then require equal manifests.
+
+    Divergence fails at once. An unreachable voter or a group that never
+    quiesces within the bound fails too, with the last observations kept.
+    """
+    evidence = {'rounds': 0, 'settled': False, 'divergent': [], 'observations': None, 'errors': 0}
+    deadline = time.monotonic() + seconds
+    started = time.monotonic()
+    while True:
+        evidence['rounds'] += 1
+        observations, failed = [], None
+        for host in admin:
+            connection = http.client.HTTPConnection(host, timeout=7)
+            try:
+                connection.request('GET', '/convergence', headers={'authorization': 'Bearer ' + token})
+                response = connection.getresponse()
+                body = response.read(4 * 1024 * 1024 + 1)
+                require(response.status == 200 and len(body) <= 4 * 1024 * 1024,
+                        f'convergence HTTP {response.status}: {body[:512].decode(errors="replace")}')
+                observations.append(json.loads(body))
+            except Exception as error:
+                failed = str(error)[:512]
+            finally:
+                connection.close()
+        if failed is None:
+            evidence['observations'] = observations
+            settled, divergent = convergence_round(observations)
+            if divergent:
+                evidence['divergent'] = divergent
+                raise ConvergenceError('replica divergence: ' + json.dumps(divergent, sort_keys=True)[:4096], evidence)
+            if settled:
+                evidence.update(settled=True, seconds=time.monotonic() - started)
+                return evidence
+        else:
+            evidence['errors'] += 1
+            evidence['last_error'] = failed
+        if time.monotonic() >= deadline:
+            raise ConvergenceError('replicas did not quiesce within the convergence bound', evidence)
+        time.sleep(.25)
+
+
+class ConvergenceError(ValueError):
+    def __init__(self, message, evidence):
+        super().__init__(message)
+        self.evidence = evidence
+
+
+def resolution(unconfirmed_sha256, acknowledged_sha256, observed_sha256):
+    """Classify one unconfirmed write from a read after every group quiesced.
+
+    The write was its worker's last to that key and carries a value no other
+    write uses, so only it or the key's prior acknowledged value can remain.
+    """
+    if observed_sha256 == unconfirmed_sha256:
+        return 'committed'
+    if observed_sha256 == acknowledged_sha256:
+        return 'not_committed'
+    return 'unresolved'
+
+
+def history_violations(operations, resolutions):
+    """Lamport's atomicity conditions for every single-writer register.
+
+    `operations` are completed reads and writes, each with its register
+    (`entity`, `key`), worker, and monotonic `start_ns`/`end_ns` from one
+    client clock. A write's value is `value_for(identity)`; a read keeps the
+    sha256 it observed, `None` for absent. A write's `outcome` is `ok`,
+    `refused` (still refused when the window ended) or `unconfirmed`; an
+    unconfirmed write has no end, and its `resolutions` entry decides whether
+    it took effect. With unique values and
+    one writer per register, a history is linearizable exactly when no read
+    returns a value never written or resolved uncommitted, no read precedes
+    its value's write, no read starts after the next write completed, and no
+    read observes an older write than one that completed before it began.
+    """
+    registers = collections.defaultdict(lambda: ([], []))
+    for operation in operations:
+        registers[operation['entity'], operation['key']][operation['op'] == 'read'].append(operation)
+    violations = []
+
+    def violate(register, kind, **evidence):
+        violations.append(dict(entity=register[0], key=register[1], kind=kind, **evidence))
+
+    for register, (writes, reads) in sorted(registers.items()):
+        if len({write['worker'] for write in writes}) > 1:
+            violate(register, 'multiple writers')
+            continue
+        effective, index = [], {None: 0}
+        for write in sorted(writes, key=lambda write: write['start_ns']):
+            digest = sha256_text(value_for(write['identity']))
+            # A write still refused at the window's end proved it cannot commit.
+            outcome = {'ok': 'ok', 'refused': 'not_committed'}.get(
+                write['outcome'], resolutions.get(write['identity'], 'unresolved'))
+            if outcome == 'unresolved':
+                violate(register, 'unresolved write', identity=write['identity'])
+            elif outcome in ('ok', 'committed'):
+                if effective and (effective[-1]['end_ns'] is None or write['start_ns'] < effective[-1]['end_ns']):
+                    violate(register, 'overlapping writes', identity=write['identity'])
+                effective.append(write)
+                index[digest] = len(effective)
+        observed = []
+        for read in reads:
+            rank = index.get(read['observed_sha256'])
+            if rank is None:
+                violate(register, 'value never written', observed_sha256=read['observed_sha256'],
+                        start_ns=read['start_ns'], end_ns=read['end_ns'])
+                continue
+            if rank and read['end_ns'] < effective[rank - 1]['start_ns']:
+                violate(register, 'future read', identity=effective[rank - 1]['identity'],
+                        start_ns=read['start_ns'], end_ns=read['end_ns'])
+            if rank < len(effective) and effective[rank]['end_ns'] is not None \
+                    and effective[rank]['end_ns'] < read['start_ns']:
+                violate(register, 'stale read', overwritten_by=effective[rank]['identity'],
+                        observed_rank=rank, start_ns=read['start_ns'], end_ns=read['end_ns'])
+            observed.append((read, rank))
+        # Sweep reads by start, tracking the newest value among reads that
+        # completed strictly earlier: a lower rank is a new-old inversion.
+        by_end = sorted(observed, key=lambda item: item[0]['end_ns'])
+        newest, finished = None, 0
+        for read, rank in sorted(observed, key=lambda item: item[0]['start_ns']):
+            while finished < len(by_end) and by_end[finished][0]['end_ns'] < read['start_ns']:
+                if newest is None or by_end[finished][1] > newest[1]:
+                    newest = by_end[finished]
+                finished += 1
+            if newest is not None and rank < newest[1]:
+                violate(register, 'new-old inversion', observed_rank=rank, earlier_rank=newest[1],
+                        start_ns=read['start_ns'], earlier_end_ns=newest[0]['end_ns'])
+    return violations
 
 
 def latency_summary(micros):
@@ -149,7 +342,29 @@ def parallel(hosts, token, items, call, record=None):
     return results
 
 
-def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
+def write_samples(admin, token):
+    def sample(host):
+        connection = http.client.HTTPConnection(host, timeout=7)
+        try:
+            started_ns = time.monotonic_ns()
+            connection.request('GET', '/state', headers={'authorization': 'Bearer ' + token})
+            response = connection.getresponse()
+            body = response.read(4 * 1024 * 1024 + 1)
+            require(response.status == 200 and len(body) <= 4 * 1024 * 1024,
+                    f'write metrics HTTP {response.status}')
+            finished_ns = time.monotonic_ns()
+            state = json.loads(body)
+            return {'node': state['node'], 'started_ns': started_ns, 'finished_ns': finished_ns,
+                    'sample': {name: state[name] for name in ('resources', 'performance')},
+                    'retained_entries': [group['retained_entries'] for group in state['groups']]}
+        finally:
+            connection.close()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(admin)) as executor:
+        return list(executor.map(sample, admin))
+
+
+def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None,
+           metrics=False):
     barrier = threading.Barrier(concurrency + 1)
     deadline = [0.0]
     def worker(worker_id):
@@ -207,7 +422,9 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
                                              'ingress_node': (worker_id + sequence) % len(hosts) + 1,
                                              'finished_unix_ms': time.time_ns() // 1_000_000,
                                              'finished_window_us': (finished - started_ns) // 1000,
-                                             'identity': identity, 'error': str(error), 'mutation_outcome': 'unconfirmed' if phase != 'read' else 'read_failed'})
+                                             'identity': identity, 'error': str(error),
+                                             'mutation_outcome': 'unconfirmed' if phase != 'read' else 'read_failed',
+                                             **({} if phase == 'read' else {'command': getattr(error, 'command', None)})})
                             attempts.append((finished - entered) // 1000)
                 if outcome != 'acknowledged':
                     break  # Never replace an unknown mutation with a fresh-ID retry.
@@ -222,6 +439,7 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
         finally:
             client.close()
         return attempts, successful, failures, expected, batches, refusals, refused
+    measurement = {'before': write_samples(admin, token)} if metrics else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(worker, i) for i in range(concurrency)]
         start = time.monotonic()
@@ -263,11 +481,29 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
                                         for (entity, key), (identity, value) in expected.items()],
                    unconfirmed_writes=[{'entity': error['entity'], 'key': f"{prefix}.{error['worker']}",
                                         'identity': error['identity'],
-                                        'value_sha256': hashlib.sha256(value_for(error['identity']).encode()).hexdigest()}
+                                        'value_sha256': hashlib.sha256(value_for(error['identity']).encode()).hexdigest(),
+                                        'command': error['command']}
                                        for error in errors],
                    readback_observations=[], readback_probe_pending=None, readback_probe_complete=False)
     client = None
+
+    def converge():
+        row['convergence'] = None
+        try:
+            row['convergence'] = await_convergence(admin, token)
+        except ConvergenceError as error:
+            row['convergence'] = error.evidence
+            raise
+    if measurement is not None:
+        row['write_metrics'] = measurement
+        try:
+            measurement['after'] = write_samples(admin, token)
+        except Exception as error:
+            row['write_metrics_error'] = str(error)[:512]
     try:
+        if admin and phase != 'read' and family != 'queue':
+            # Readback and resolution follow quiescence; no proposal can still commit.
+            converge()
         client = Client(hosts, token)
         if family == 'queue':
             drain_deadline = time.monotonic() + 60
@@ -316,6 +552,9 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
             row['delivery_set_verified'] = True
             require(all(metric['backlog'] == 0 and metric['dead'] == 0 for metric in metrics), 'Queue backlog or dead-letter messages remain')
             row['queue_settlement_verified'] = True
+            if admin:
+                # Delivery appends acknowledgements until settlement; compare after it.
+                converge()
         elif phase != 'read':
             # Every acknowledged key must show its latest acknowledgement, which
             # also excludes a later refused write. A key whose only write was
@@ -347,7 +586,202 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     finally:
         if client is not None:
             client.close()
+    if family != 'queue' and phase != 'read' and row['unconfirmed_writes'] \
+            and (row.get('convergence') or {}).get('settled'):
+        resolve_writes(hosts, token, row, expected, refused)
     return row
+
+
+def probe_read(client, entity, key):
+    """One read-only probe; a lost or refused reply may be reissued."""
+    for attempt in range(1, PROBE_ATTEMPTS + 1):
+        try:
+            return client.request(entity, 'read', {'entity': entity, 'key': key})
+        except Exception:
+            if attempt == PROBE_ATTEMPTS:
+                raise
+            time.sleep(.2 * attempt)
+
+
+def resolve_writes(hosts, token, row, expected, refused):
+    """Resolve each unconfirmed write after quiescence, then check every key.
+
+    This probes all keys the window wrote, independently of the readback that
+    stops at its first mismatch, so one committed unconfirmed write cannot hide
+    another key's loss. It never retries or replays a write. The window itself
+    stays unqualified: its request failures remain.
+    """
+    acknowledged = {register: sha256_text(value) for register, (_, value) in expected.items()}
+    pending = {(item['entity'], item['key']): item for item in row['unconfirmed_writes']}
+    registers = sorted(set(acknowledged) | set(pending) | {(item['entity'], item['key']) for item in refused})
+    observed = {}
+    row.update(ambiguity_resolution=[], resolved_history_mismatches=[], resolved_history_verified=False)
+    try:
+        parallel(hosts, token, registers, lambda client, register: probe_read(client, *register),
+                 lambda register, value: observed.__setitem__(register, sha256_text(value)))
+    except Exception as error:
+        row['resolution_error'] = str(error)[:512]
+        return
+    for register in registers:
+        item = pending.get(register)
+        if item is not None:
+            outcome = resolution(item['value_sha256'], acknowledged.get(register), observed[register])
+            row['ambiguity_resolution'].append({'identity': item['identity'], 'command': item['command'],
+                                                'entity': register[0], 'key': register[1], 'resolution': outcome,
+                                                'observed_sha256': observed[register]})
+            if outcome != 'unresolved':
+                continue
+        elif observed[register] == acknowledged.get(register):
+            continue
+        row['resolved_history_mismatches'].append({'entity': register[0], 'key': register[1],
+                                                   'expected_sha256': acknowledged.get(register),
+                                                   'observed_sha256': observed[register]})
+    row['resolved_history_verified'] = not row['resolved_history_mismatches']
+
+
+def history_window(hosts, token, family, entities, prefix, concurrency, seconds, admin=None):
+    """Concurrent reads and writes on single-writer registers, checked for
+    linearizability against every operation's client invocation and completion.
+
+    Worker `w` alone writes register `prefix.w` on entity `w % entities`, with a
+    unique value per write, and alternately reads the next worker's register,
+    or its own when it is alone. A refused write is resent with its identity as
+    in a write window; any other write failure stops the worker, and the write
+    stays in the history without an end until quiescence resolves it.
+    """
+    barrier = threading.Barrier(concurrency + 1)
+    deadline = [0.0]
+
+    def worker(worker_id):
+        client = Client(hosts, token)
+        operations, successful, failures, refused, refusals = [], [], [], [], []
+        own = (worker_id % entities, f'{prefix}.{worker_id}')
+        sequence = reads = 0
+        barrier.wait()
+        try:
+            while time.monotonic() < deadline[0]:
+                writing = (sequence + reads) % 2 == 0
+                if writing:
+                    sequence += 1
+                    entity, key = own
+                    identity = f'{prefix}.{worker_id}.{sequence}'
+                    request, operation = {'entity': entity, 'key': key, 'value': value_for(identity)}, 'write'
+                else:
+                    reads += 1
+                    target = (worker_id + 1) % concurrency
+                    entity, key = target % entities, f'{prefix}.{target}'
+                    request, operation = {'entity': entity, 'key': key}, 'read'
+                entered = tried = time.monotonic_ns()
+                tries, outcome, reply = 0, None, None
+                while outcome is None:
+                    try:
+                        reply = client.request(worker_id + sequence + reads, operation, request)
+                        require(not writing or reply is True, 'mutation result was not acknowledged')
+                        outcome = 'ok'
+                    except Exception as error:
+                        finished = time.monotonic_ns()
+                        if isinstance(error, Refused) and writing:
+                            refusals.append((finished - tried) // 1000)
+                            tries += 1
+                            if time.monotonic() < deadline[0]:
+                                time.sleep(backoff(tries))
+                                tried = time.monotonic_ns()
+                                continue
+                            outcome = 'refused'
+                            refused.append({'worker': worker_id, 'sequence': sequence, 'entity': entity, 'key': key,
+                                            'identity': identity, 'value_sha256': sha256_text(request['value']),
+                                            'tries': tries, 'error': str(error)})
+                            operations.append({'op': 'write', 'worker': worker_id, 'entity': entity, 'key': key,
+                                               'identity': identity, 'outcome': 'refused',
+                                               'start_ns': tried - started_ns, 'end_ns': finished - started_ns})
+                        else:
+                            outcome = 'failed'
+                            failures.append({'worker': worker_id, 'sequence': sequence, 'entity': entity, 'key': key,
+                                             'identity': identity if writing else None, 'error': str(error),
+                                             'command': getattr(error, 'command', None),
+                                             'mutation_outcome': 'unconfirmed' if writing else 'read_failed'})
+                            if writing:
+                                operations.append({'op': 'write', 'worker': worker_id, 'entity': entity, 'key': key,
+                                                   'identity': identity, 'outcome': 'unconfirmed',
+                                                   'start_ns': tried - started_ns, 'end_ns': None})
+                if outcome != 'ok':
+                    break
+                finished = time.monotonic_ns()
+                successful.append((finished - entered) // 1000)
+                record = {'op': operation, 'worker': worker_id, 'entity': entity, 'key': key,
+                          'start_ns': tried - started_ns, 'end_ns': finished - started_ns}
+                if writing:
+                    record.update(identity=identity, outcome='ok')
+                else:
+                    record['observed_sha256'] = sha256_text(reply)
+                operations.append(record)
+        finally:
+            client.close()
+        return operations, successful, failures, refused, refusals
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = [executor.submit(worker, i) for i in range(concurrency)]
+        start = time.monotonic()
+        started_ns = time.monotonic_ns()
+        deadline[0] = start + seconds
+        barrier.wait()
+        results = [future.result() for future in futures]
+    elapsed = time.monotonic() - start
+    operations = sorted((operation for result in results for operation in result[0]),
+                        key=lambda operation: (operation['start_ns'], operation['worker']))
+    successful = [latency for result in results for latency in result[1]]
+    errors = [error for result in results for error in result[2]]
+    refused = [item for result in results for item in result[3]]
+    refusals = [latency for result in results for latency in result[4]]
+    row = {'phase': 'history', 'prefix': prefix, 'concurrency': concurrency, 'requested_seconds': seconds,
+           'elapsed_seconds': elapsed, 'attempts': len(successful) + len(errors), 'successful_requests': len(successful),
+           'errors': errors, 'requests_per_second': len(successful) / elapsed,
+           'success_latency_us': successful, 'success_latency': latency_summary(successful),
+           'refusals': len(refusals), 'refusal_latency_us': refusals, 'refusal_latency': latency_summary(refusals),
+           'refused_writes': refused, 'operations': operations, 'convergence': None,
+           'ambiguity_resolution': [], 'history_violations': [], 'history_violation_count': None,
+           'history_verified': False, 'verified': False}
+    try:
+        if admin:
+            try:
+                row['convergence'] = await_convergence(admin, token)
+            except ConvergenceError as error:
+                row['convergence'] = error.evidence
+                raise
+            resolve_history(hosts, token, row, operations, [
+                operation for operation in operations
+                if operation['op'] == 'write' and operation['outcome'] == 'unconfirmed'])
+        resolutions = {item['identity']: item['resolution'] for item in row['ambiguity_resolution']}
+        violations = history_violations(operations, resolutions)
+        row['history_violation_count'] = len(violations)
+        row['history_violations'] = violations[:MAX_RETAINED_VIOLATIONS]
+        require(not violations, 'history is not linearizable: ' + json.dumps(violations[:4], sort_keys=True))
+        row['history_verified'] = True
+        require(not errors, 'request failures retained; this window is not qualified')
+        require(len(successful) > 0 and elapsed >= seconds, 'incomplete offered measurement interval')
+        row['verified'] = True
+    except Exception as error:
+        row['verification_error'] = str(error)
+    return row
+
+
+def resolve_history(hosts, token, row, operations, unconfirmed):
+    """Resolve each history's unconfirmed final write by one quiesced read."""
+    if not unconfirmed:
+        return
+    last = {}
+    for operation in operations:
+        if operation['op'] == 'write' and operation['outcome'] == 'ok':
+            last[operation['entity'], operation['key']] = sha256_text(value_for(operation['identity']))
+    registers = [(operation['entity'], operation['key']) for operation in unconfirmed]
+    observed = {}
+    parallel(hosts, token, registers, lambda client, register: probe_read(client, *register),
+             lambda register, value: observed.__setitem__(register, sha256_text(value)))
+    for operation, register in zip(unconfirmed, registers):
+        outcome = resolution(sha256_text(value_for(operation['identity'])), last.get(register), observed[register])
+        command = next((error['command'] for error in row['errors'] if error['identity'] == operation['identity']), None)
+        row['ambiguity_resolution'].append({'identity': operation['identity'], 'command': command,
+                                            'entity': register[0], 'key': register[1], 'resolution': outcome,
+                                            'observed_sha256': observed[register]})
 
 
 def retain_pending(trace, sample):
@@ -751,8 +1185,20 @@ def workflow_batch(hosts, token, entities, prefix, concurrency):
     return row
 
 
+def phases(family):
+    """Each concurrency level's windows. SQL and KV end with a history window."""
+    if family == 'queue':
+        return ['warmup', 'enqueue']
+    if family == 'workflow':
+        # Seeds already completed in setup; each batch creates fresh instances.
+        return ['read', 'workflow']
+    return ['warmup', 'write', 'read'] + {'sql': ['history'], 'kv': ['history'], 'cell': ['alarm']}.get(family, [])
+
+
 def run(args):
     require(args.family in FAMILIES, 'invalid family')
+    require(not args.raft_write_metrics or (args.admin_hosts is not None and 'write' in phases(args.family)),
+            'Raft write metrics require three voter endpoints and write windows')
     require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
     require(1 <= args.seconds <= 120 and 1 <= args.repetitions <= 5 and 1 <= args.warmup <= 30, 'invalid timing')
     require(len(args.hosts) == 3 and all(1 <= c <= 32 for c in args.concurrency), 'invalid offered topology/concurrency')
@@ -800,22 +1246,22 @@ def run(args):
     for repeat in range(args.repetitions):
         order = args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency))
         for concurrency in order:
-            phases = ['warmup', 'enqueue'] if args.family == 'queue' else ['warmup', 'write', 'read']
-            if args.family == 'cell':
-                phases.append('alarm')
-            if args.family == 'workflow':
-                # Seeds already completed in setup; each batch creates fresh instances.
-                phases = ['read', 'workflow']
-            for phase in phases:
+            for phase in phases(args.family):
                 prefix = f'{args.case}.{repeat}.{concurrency}.{phase}'
+                started_unix_ms = time.time_ns() // 1_000_000
                 if phase == 'alarm':
                     row = alarm_batch(args.hosts, token, args.entities, prefix, concurrency)
                 elif phase == 'workflow':
                     row = workflow_batch(args.hosts, token, args.entities, prefix, concurrency)
+                elif phase == 'history':
+                    row = history_window(args.hosts, token, args.family, args.entities, prefix, concurrency,
+                                         args.seconds, args.admin_hosts)
                 else:
                     row = window(args.hosts, token, args.family, args.entities, prefix, phase, concurrency,
-                                 args.warmup if phase == 'warmup' else args.seconds)
-                row.update(family=args.family, repeat=repeat)
+                                 args.warmup if phase == 'warmup' else args.seconds, args.admin_hosts,
+                                 metrics=args.raft_write_metrics and phase == 'write')
+                row.update(family=args.family, repeat=repeat, started_unix_ms=started_unix_ms,
+                           finished_unix_ms=time.time_ns() // 1_000_000)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
                 if not row['verified']:
                     # A diagnostic run keeps measuring the remaining windows;
@@ -831,6 +1277,10 @@ if __name__ == '__main__':
     parser.add_argument('--family', required=True)
     parser.add_argument('--case', required=True)
     parser.add_argument('--hosts', nargs=3, required=True)
+    parser.add_argument('--admin-hosts', nargs=3,
+                        help='Raft voters\' admin endpoints, in node order: compare replicas after each window')
+    parser.add_argument('--raft-write-metrics', action='store_true',
+                        help='sample per-voter performance and log retention at write-window boundaries')
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repetitions', type=int, default=2)

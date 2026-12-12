@@ -311,6 +311,11 @@ Ordinary Storage and application continuations still require a healthy writer;
 the I/O scope grants neither SQL access nor additional dispatch authority. The
 same owned task, buffer admission, cancellation and original deadlines cover
 both phases, without a detached task or another command admission slot.
+A call to the parent's own cell commits its target sequence reservation on that
+cell while the parent is parked. Reservation and sequence retirement write only
+framework rows, so their settlement advances the parked native instance's fence
+to the committed image under the same leader. Any other commit to the cell
+retires that instance.
 
 A successful call verifies the target receipt's identity, history and durability
 before marking its private source intent resolved. The next source effect or final
@@ -324,6 +329,20 @@ ambiguous result or a transient leadership or availability refusal. The task
 keeps its target history, input and minimum durability. It stops retrying at the
 parent's original deadline, on fence loss or on abort. An earlier ambiguous
 attempt keeps the outcome ambiguous until the original receipt proves it.
+A child callback that fails before staging any root checkpoint, such as a
+response over the result bound, rolled back every write it made. Its refusal is
+known, so the parent receives it without a retry.
+
+The child's fresh source proof can run while the parent and child hold the
+ordinary controller and namespace invocation slots. Authenticated binding
+source reads have separate controller and namespace dispatcher banks.
+Binding-maintenance classes also reserve independent namespace capacity for
+target routing. A target route can hold its reservation while asking for a
+source proof or waiting for a local system command. The namespace registration
+charges both banks. Each fits one maximum-size request, uses the configured
+invocation item limit, and otherwise caps bytes at the ordinary retention
+limit. Routing and physical execution retain the original deadlines and still
+require quorum and SQL admission.
 Initializer and application failures retain their existing settlement rules.
 See [unfinished invocations](unfinished-invocations.md#dependent-call-retry-by-identity).
 
@@ -351,6 +370,161 @@ cannot settle a response or advance compaction. Initial registration, restart
 and foreground S3 requests retain actual verification; idle groups retain no
 additional image pins or replay slots. Duplicate enrollment responses may share
 the same still-live verified cut while retaining separate response admission.
+
+## Source-proven KV reads
+
+Calls with effects stay on the journaled protocol above. A stateful source's
+eligible KV get and list read the target on the source-proven query route
+instead. This narrows the earlier rule that stateful source calls stay journaled
+([inline KV reads](remaining-work.md#inline-kv-reads-and-current-priorities)).
+The journaled child protected no effect. On an initialized namespace, the
+`__kvGet` and `__kvList` commands and their inline callbacks
+`__cellar_kv_inline_read` and `__cellar_kv_inline_list` write nothing durable.
+Expiry deletes rows only in the alarm sweep, `try_expire` and `__kvSweep`. The
+sweep records its cutoff in the same transaction, and the recorded cutoff only
+increases.
+
+`call_at` chooses the route before any publication. The call needs a stateful
+source, a `__kvGet` or `__kvList` method and an encoded request within the
+route's inline input limit. Larger requests keep the published external input.
+The read also needs a target locator: the co-located fence hint, the applied
+route metadata or this invocation's last verified target. A locator grants no
+authority. Without one, discovery and enrollment stay on the command, which also
+warms the applied metadata for the next read.
+
+The read uses the binding's existing read path. It charges one subrequest and
+keeps the call's authorization, identity check, original deadline and node/group
+buffer admission. `schedule_read` proves the source first: it reuses a live
+Quorum watermark or S3 verification, or takes one checkpoint. The target runs a
+linearizable query, with ReadIndex supplying freshness. The leader is preferred,
+and followers serve only as fallbacks. Lists are served by the leader, which also
+samples their expiry. An S3-minimum namespace also needs archive coverage of the
+selected image. Stale private reads refuse before decoding.
+
+The callback returns its Null eligibility marker for an uninitialized namespace,
+an external value or a reply over the result budget. Only that marker enters the
+original command. The command keeps the ordinal reserved when the call started,
+so child identities keep program order, and it charges no second subrequest.
+Every other error keeps its cause: quorum loss, missing archive coverage, refusals
+and deadlines are not retried as commands. A journaled put earlier in the same
+callback completes before its promise resolves, so the next read observes it.
+Revisions and metadata come from the same row and codec as the command's reply.
+
+### TTL monotonicity
+
+A read evaluates expiry at the later of two times: the serving member's wall
+clock and the committed sweep cutoff. After a sweep commits a cutoff covering a
+key's expiry, no later linearizable read returns the key, whichever voter serves
+it and whatever that voter's clock reads. ReadIndex applies the cutoff before the
+read, and the cutoff never decreases. Before that commit, absence rests on the
+observing member's clock. A leader whose clock has passed the expiry can report
+the key absent, and a member whose clock still precedes the expiry can then
+return it until the cutoff commits. So can any member after a backward clock
+step. Stateless inline reads give the same guarantee, and the journaled command
+shares the window across leader changes and clock rewinds.
+
+Case 30 depends only on the committed part. It rewinds every voter only after a
+committed witness shows a cutoff covering each expiry. Its rewind window is the
+interval in which every voter clock precedes the expiry, so only the committed
+cutoff can explain an absent read. All readbacks must finish inside that window,
+which lasts 2.5 to 5.5 seconds.
+
+The in-process clock drill checks the same order with get and list on both
+source paths. The leader, its clock past the expiry, reads the key absent after
+the sweep commits. Every voter is then rewound behind the expiry, and the old
+leader still reads the key absent. A former follower trailing the others by
+300 ms then takes leadership and serves a stateless and a stateful read. Both
+stay absent, and the stateful read appends nothing to the target group. As in
+case 30, the voters hold the production 10-second node lease that the step
+budget assumes. A voter stepped back by its lease TTL or more cannot renew.
+
+The drill moves leadership because an integration test has no public way to
+send this read to a chosen follower. `QueryRouting::Replicas` can pin a member,
+but the inline read's request and reply framing is `native_rpc`, which is
+`pub(crate)`. A linearizable read leads with the leader. A trusted follower
+serves a get when the leader's attempt fails or stalls, so a follower whose
+clock lags can serve production reads. The drill's lagging leader is the
+equivalent case, because the leader and a follower fallback run the same
+member-local check:
+
+1. Stateless and stateful reads both call `query_resource`
+   (`crates/cellar/application/consensus/group_client/sql_ingress.rs:781-783`,
+   `crates/cellar/application/consensus/group_client/cell_bindings.rs:246`).
+   It sends a linearizable query with automatic routing
+   (`crates/cellar/application/consensus/group_client/resource_read.rs:247-256`).
+2. The candidate plan puts the leader first and keeps trusted followers as
+   fallbacks
+   (`crates/cellar/durability/raft/cell_groups/controller/query_routes.rs:409-430`).
+   Every attempt, primary or fallback, runs `execute_retained` on a local member
+   or `execute_remote` to another one (`query_routes.rs:446-467` and
+   `query_routes.rs:607-613`).
+3. The receiving member admits a remote attempt as a forwarded query
+   (`crates/cellar/durability/raft/query_cell_transport.rs:620-648`). A
+   forwarded query uses local routing
+   (`crates/cellar/durability/raft/cell_groups/dispatch/mod.rs:463-464`), so it
+   also ends in `execute_retained` (`query_routes.rs:109` and
+   `query_routes.rs:666-693`).
+4. `execute_at` takes a linearizable read authority on the serving member
+   (`crates/cellar/durability/raft/cell_groups/dispatch/query_execution.rs:283-299`).
+   A leader and a follower select the image only after applying the ReadIndex
+   barrier (`crates/cellar/durability/raft/cell_groups/owner.rs:778-799`), so
+   the image holds every cutoff committed before the read began.
+5. The registered callback runs on that image
+   (`crates/cellar/durability/raft/host_sql/cell_groups/query.rs:847-861`,
+   `crates/cellar/application/consensus/class.rs:2674-2679`). It is `read::query`
+   (`crates/cellar/application/consensus/native_services.rs:53-68`), which takes
+   the later of the member's clock and the committed cutoff for get and list
+   (`crates/cellar/application/kv/read.rs:104` and `read.rs:178`).
+
+Role changes how a member obtains its read authority (`owner.rs:789-799`), not
+the image or the callback. The one role check in the path is the list's leader
+policy: a follower refuses a list with `NotReady` (`query_execution.rs:244-263`
+and `query_execution.rs:335-345`), so a follower fallback serves only gets. The
+unit test
+`inline_reads_hide_unswept_rows_behind_a_cutoff_ahead_of_the_member_clock`
+calls `read::query` directly
+(`crates/cellar/application/kv/raft_expiry_tests.rs:298`). Its rows are what a
+bounded sweep leaves on disk, and its member clock lags the committed cutoff.
+Get and list both hide those rows, so the test covers a follower fallback as
+well as the leader. The drill's post-transfer stateless read enters at the
+former leader. Once that member has observed the transfer, the read reaches the
+lagging leader through step 3.
+
+### Latency
+
+The journaled get waits for four durable steps in series before the parent's
+output proof. They are the source's prepared intent and reservation, the target
+reservation, the source arm and the child's command receipt. When the source and
+target require S3, each step waits for a group archive publication. The passing
+`mes1-11` clock run at `9a9ecb2f` completed 133 publications:
+
+| Stage | p50 ms | p90 ms | Max ms |
+| --- | ---: | ---: | ---: |
+| Drive to captured | 29 | 61 | 173 |
+| Captured to uploaded | 33 | 94 | 789 |
+| Uploaded to verified | 72 | 201 | 817 |
+| Verified to published | 22 | 52 | 704 |
+| Drive to published | 160 | 412 | 2,375 |
+
+Four publications in series cost about 0.6 s at p50 and 1.6 s at p90 before any
+queueing. In the failed `mes1-10` run, the four steps of one readback took 6.8,
+3.8, 5.0 and 5.0 s, 21.6 s in all, against a 1.3 s window. At `7804b155` the
+case failed again under other builds: the readback batch took 1,943 ms with
+1,600 ms left, 1,530 ms of it in the SDK callback
+([record](progress.md#cg-17-p0-kv-clock-rerun--2026-12-08)).
+
+A traced rerun at `7804b155` passed on a loaded host, but its SDK readback after
+the rewind used 1,052 ms of the 1,874 ms window. Its four steps took 268, 324,
+244 and 215 ms. The two source steps each took one checkpoint, and those waited
+174 and 184 ms in `CheckpointPhase::Archiving` for S3 coverage. Across the run,
+that wait was 137 ms at p50, 230 ms at p90 and 282 ms at most over 48
+checkpoints. Its 132 publications took 116 ms at p50, 179 ms at p90 and 826 ms
+at most. The native and Axum paths read the rearmed values in 22 and 21 ms; the
+SDK path took 1,307 ms.
+
+A source-proven read waits for at most one source checkpoint, then one target
+query and, on S3, the selected image's coverage. Measurements of the read route
+itself are pending.
 
 ## Sequences and retained obligations
 
@@ -435,6 +609,14 @@ schema and incarnation still apply. The target allocates its own private system
 sequence; its response binds the immutable retirement request and proves the
 original target minimum. Source and target response admission are released before
 loopback work needs the same SQL/archive slot.
+
+A target reservation takes the next sequence of the same private system client
+that the target cell's own effect commands use. One of those commands, such as a
+claim for the target's own finished callback, can commit that sequence first.
+Identity inspection then refuses the reservation at stage, before any proposal.
+When a fresh allocator read is past the refused sequence, the target takes a new
+turn, repeats the source proof and reservation observation, and allocates again
+within the original deadline. Any other conflict keeps its typed refusal.
 
 A final source command settles only the claimed metadata digest and exact lane
 serial at the original source minimum. It releases that lane, discards the

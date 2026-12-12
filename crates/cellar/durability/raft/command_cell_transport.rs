@@ -9,7 +9,7 @@ use super::*;
 use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
-    CellRoutingLimits, EnrollmentRecord,
+    CellRoutingLimits, DispatchFailure, DispatchFault, EnrollmentRecord,
 };
 use crate::raft::leader_advice::MutationDisposition;
 use crate::raft::query_identity::QueryRoute;
@@ -171,7 +171,7 @@ impl CellRemoteReceiptResponse {
 }
 
 enum WriteCall {
-    Command(CellCommandCall, CommandAdmission),
+    Command(Box<CellCommandCall>, CommandAdmission),
     Binding(wire::binding::TargetCall),
     Probe(CellCommandProbe),
     Enrollment(CellEnrollmentCall),
@@ -208,7 +208,9 @@ impl WriteCall {
             Self::Command(c, _) => c.request.input.len(),
             Self::Binding(call) => match call.operation.kind() {
                 crate::raft::execution::binding_seal::TargetRead::Retirement => 4096,
-                crate::raft::execution::binding_seal::TargetRead::Reservation => 8192,
+                crate::raft::execution::binding_seal::TargetRead::Reservation
+                | crate::raft::execution::binding_seal::TargetRead::Abort
+                | crate::raft::execution::binding_seal::TargetRead::RetireReservation => 8192,
             },
             Self::Enrollment(_) | Self::Probe(_) | Self::Name(_) => 0,
             Self::Receipt(c) => c.request.input.len(),
@@ -346,7 +348,7 @@ impl RaftTransport {
                 route,
                 cell,
                 member,
-                WriteCall::Command(call, admission),
+                WriteCall::Command(Box::new(call), admission),
                 Some(keys),
                 deadline,
             )
@@ -695,6 +697,10 @@ impl State {
                                 route.for_binding_retirement()?,
                             crate::raft::execution::binding_seal::TargetRead::Reservation =>
                                 route.for_binding_reservation()?,
+                            crate::raft::execution::binding_seal::TargetRead::Abort =>
+                                route.for_binding_abort()?,
+                            crate::raft::execution::binding_seal::TargetRead::RetireReservation =>
+                                route.for_binding_retire_reservation()?,
                         },
                         WriteCall::Probe(_) => route.for_command_probe()?,
                         WriteCall::Enrollment(_) => route.for_enrollment()?,
@@ -821,7 +827,7 @@ impl State {
                         WriteCall::Receipt(call) => {
                             let now = u64::try_from(crate::asyncrt::wall_ms())
                                 .map_err(|_| TransportError::Authentication)?;
-                            wire::receipt::decode_result(
+                            let result = wire::receipt::decode_result(
                                 &body,
                                 (call.request.id, &request.cell, call.request.durability),
                                 request.route.schema_digest,
@@ -829,8 +835,26 @@ impl State {
                                 now,
                                 self.options.max_query_response_bytes,
                                 request.peer.replica.member,
-                            )?
-                            .map(WriteValue::Receipt)
+                            )?;
+                            #[cfg(feature = "qualification-sql-reply-loss")]
+                            if let Some(value) = result.as_ref().ok().filter(|value| value.retained) {
+                                let source = NodeIdentity {
+                                    node: local.node,
+                                    disk: local.disk,
+                                    process: local.process,
+                                };
+                                crate::raft::verification::sql_reply_loss_probe::observe_receipt(
+                                    (source, &request.peer.replica, &request.cell),
+                                    &call.request,
+                                    crate::raft::verification::sql_reply_loss_probe::ReceivedReceipt {
+                                        durability: value.value.durability,
+                                        minimum: value.minimum_durability,
+                                        result: &value.value.value.result,
+                                        token: value.value.value.token.as_str(),
+                                    },
+                                );
+                            }
+                            result.map(WriteValue::Receipt)
                         }
                         WriteCall::Enrollment(call) => {
                             return Ok(
@@ -845,13 +869,13 @@ impl State {
                                     Err(error) => {
                                         if matches!(
                                             error.cause.as_ref(),
-                                            crate::raft::cell_groups::CellDispatchError::Runtime(
+                                            crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                                                 crate::raft::completion::RuntimeError::NotLeader
-                                            ) | crate::raft::cell_groups::CellDispatchError::Execution(
+                                            ))) | crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                                                 crate::raft::execution::ExecutionError::Refused(
                                                     CommandFailure::NotLeader { .. }
                                                 )
-                                            )
+                                            )))
                                         ) {
                                             self.suspect_cell_leader(
                                                 &request.route,
@@ -916,7 +940,13 @@ impl State {
         route: &QueryRoute,
         call: CellReceiptCall,
     ) -> Result<super::query_replies::Reply, TransportError> {
-        let (_, target, cell) = route.decode_shared()?;
+        let route_identity = route.decode_shared()?;
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_receipt(
+            (route_identity.0, &route_identity.1, &route_identity.2),
+            &call.request,
+        );
+        let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways
             .lock()
@@ -958,7 +988,18 @@ impl State {
                 .map_err(|e| invocation_failure(&e, command))
         }
         .await;
-        super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let witness = probe.and_then(|probe| {
+            crate::raft::verification::sql_reply_loss_probe::completed_receipt(
+                probe,
+                result.as_ref().ok()?,
+            )
+        });
+        let reply =
+            super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)?;
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let reply = reply.with_qualification_receipt(witness);
+        Ok(reply)
     }
 
     pub(super) async fn execute_cell_enrollment(
@@ -988,7 +1029,7 @@ impl State {
             Arc::new(crate::raft::cell_groups::CellEnrollmentError {
                 creation: call.request.creation,
                 ambiguous,
-                cause: Box::new(CellDispatchError::Execution(
+                cause: Box::new(CellDispatchError::execution(
                     crate::raft::execution::ExecutionError::Refused(reason),
                 )),
             })
@@ -1109,7 +1150,14 @@ impl State {
         if route.command_admission() != Some(admission) {
             return Err(TransportError::Authentication);
         }
-        let (_, target, cell) = route.decode_shared()?;
+        let route_identity = route.decode_shared()?;
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_command(
+            (route_identity.0, &route_identity.1, &route_identity.2),
+            admission,
+            &call.request,
+        );
+        let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways
             .lock()
@@ -1159,7 +1207,7 @@ impl State {
                 timeout: Duration::from_millis(call.timeout_ms.min(remaining)),
                 max_attempts: 1,
             };
-            let mut invocation = gateway
+            let mut pending = gateway
                 .dispatcher
                 .prepare_command(
                     cell,
@@ -1169,7 +1217,9 @@ impl State {
                     Some(call.inputs),
                     admission,
                 )
-                .map_err(|error| invocation_failure(&error.cause, command))?
+                .map_err(|error| invocation_failure(&error.cause, command))?;
+            pending.bind_source_arm(call.binding_arm);
+            let mut invocation = pending
                 .finish()
                 .await
                 .map_err(|error| invocation_failure(&error.cause, command))?;
@@ -1191,8 +1241,9 @@ impl State {
             // its response waiter expires, so a generic error is never a
             // rejection. A delivered definite error is one: a command becomes
             // ambiguous when it is offered to SQL staging, only a refusal before
-            // enqueue or an exact seal of a preparation after no committed RPC
-            // checkpoint clears it, and a waiter's own expiry is ambiguous.
+            // enqueue, a callback failure before any staged RPC checkpoint or
+            // an exact seal of a preparation after no committed RPC checkpoint
+            // clears it, and a waiter's own expiry is ambiguous.
             disposition = MutationDisposition::AdmittedOrUnknown;
             call.response().await.map_err(|error| {
                 if !error.ambiguous {
@@ -1208,16 +1259,27 @@ impl State {
             result,
             Err(CommandFailure::Interrupted { .. }
                 | CommandFailure::Ambiguous { .. }
-                | CommandFailure::ApplicationOverloaded)
+                | CommandFailure::ApplicationOverloaded
+                | CommandFailure::InvocationRetired)
         ) {
             disposition = MutationDisposition::AdmittedOrUnknown;
         }
-        super::query_replies::Reply::command(
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let drop_candidate = match (probe, &result, disposition) {
+            (Some(probe), Ok(result), MutationDisposition::Applied) => {
+                crate::raft::verification::sql_reply_loss_probe::completed(probe, command, result)
+            }
+            _ => None,
+        };
+        let reply = super::query_replies::Reply::command(
             result,
             disposition,
             advice.as_ref(),
             self.options.max_query_response_bytes,
-        )
+        );
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let reply = reply.map(|reply| reply.with_reply_loss(drop_candidate));
+        reply
     }
 }
 
@@ -1227,7 +1289,9 @@ fn invocation_failure(
 ) -> CommandFailure {
     if matches!(
         error,
-        CellDispatchError::Execution(crate::raft::execution::ExecutionError::Uncertain)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            crate::raft::execution::ExecutionError::Uncertain
+        )))
     ) {
         return CommandFailure::Ambiguous { command };
     }
@@ -1237,11 +1301,15 @@ fn invocation_failure(
 fn command_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::execution::ExecutionError;
     match error {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        ))) => CommandFailure::NotLeader { leader: None },
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,
         _ => CommandFailure::Unavailable,
     }

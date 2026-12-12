@@ -6,6 +6,7 @@ use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CheckpointCell {
@@ -119,10 +120,7 @@ pub(crate) async fn rpc_checkpoint_pending_progress(rooted: bool) -> Result<()> 
             .err()
             .context("unfinished RPC returned output")?;
         anyhow::ensure!(error.ambiguous);
-        anyhow::ensure!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Uncertain)
-        ));
+        anyhow::ensure!(error.cause.is_uncertain());
         anyhow::ensure!(pool.usage()?.active_cells == 1 && calls.load(Ordering::SeqCst) == 1);
     }
     let after = fixture.cluster.voters[0].log.performance_snapshot();

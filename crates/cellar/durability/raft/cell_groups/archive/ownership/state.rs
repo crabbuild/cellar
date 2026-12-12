@@ -18,6 +18,15 @@ pub(super) struct State {
     pub pending: Vec<Pending>,
     pub holds: Vec<CellGroupArchiveHold>,
     pub selected: Option<Descriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<RecoveryFreeze>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryFreeze {
+    owner: [u8; 32],
+    hold_id: u64,
 }
 
 impl State {
@@ -71,6 +80,7 @@ impl State {
             pending: Vec::new(),
             holds: Vec::new(),
             selected: None,
+            recovery: None,
         }
     }
 
@@ -119,6 +129,21 @@ impl State {
             }
             previous = hold.id;
             hold.root.check(identity, hold.id)?;
+        }
+        if let Some(freeze) = &self.recovery {
+            if freeze.owner == [0; 32]
+                || freeze.hold_id > self.revision
+                || !ids.insert(freeze.hold_id)
+                || !self.pending.is_empty()
+            {
+                return Err(CellGroupArchiveError::Invalid("archive recovery freeze"));
+            }
+            self.selected
+                .as_ref()
+                .ok_or(CellGroupArchiveError::Invalid(
+                    "missing frozen archive root",
+                ))?
+                .check(identity, freeze.hold_id)?;
         }
         let mut generations = BTreeMap::new();
         for root in self.roots() {
@@ -181,6 +206,14 @@ impl State {
     pub fn allocate(&mut self, intent: &CellGroupArchiveIntent) -> Result<Allocation> {
         if let Some(result) = self.reconcile(intent)? {
             return Ok(result);
+        }
+        if self.recovery.is_some()
+            && matches!(
+                intent.action,
+                Action::Reserve { .. } | Action::Publish { .. }
+            )
+        {
+            return Err(CellGroupArchiveError::Conflict);
         }
         let next = self
             .revision
@@ -259,6 +292,59 @@ impl State {
         Ok(Allocation::Hold(Box::new(hold)))
     }
 
+    pub fn recovery_hold(&self, owner: [u8; 32]) -> Result<Option<CellGroupArchiveHold>> {
+        match &self.recovery {
+            Some(freeze) if freeze.owner == owner => Ok(Some(CellGroupArchiveHold {
+                registry: self.identity.id,
+                id: freeze.hold_id,
+                allocation: owner,
+                root: self
+                    .selected
+                    .clone()
+                    .ok_or(CellGroupArchiveError::Unconfirmed)?,
+            })),
+            Some(_) => Err(CellGroupArchiveError::Conflict),
+            None => Ok(None),
+        }
+    }
+
+    pub fn freeze_recovery(&mut self, owner: [u8; 32]) -> Result<CellGroupArchiveHold> {
+        if owner == [0; 32] {
+            return Err(CellGroupArchiveError::Invalid("archive recovery owner"));
+        }
+        if let Some(hold) = self.recovery_hold(owner)? {
+            return Ok(hold);
+        }
+        let root = self
+            .selected
+            .clone()
+            .ok_or(CellGroupArchiveError::Unconfirmed)?;
+        let hold = CellGroupArchiveHold {
+            registry: self.identity.id,
+            id: self.advance()?,
+            allocation: owner,
+            root,
+        };
+        // These uploads can no longer commit. Retire their tickets even if a
+        // permanently fenced publisher never returns to abort the upload.
+        self.pending.clear();
+        self.recovery = Some(RecoveryFreeze {
+            owner,
+            hold_id: hold.id,
+        });
+        Ok(hold)
+    }
+
+    pub fn retains(&self, hold: &CellGroupArchiveHold) -> bool {
+        self.holds.contains(hold)
+            || self.recovery.as_ref().is_some_and(|freeze| {
+                hold.registry == self.identity.id
+                    && hold.id == freeze.hold_id
+                    && hold.allocation == freeze.owner
+                    && self.selected.as_ref() == Some(&hold.root)
+            })
+    }
+
     pub fn retire(
         &mut self,
         hold: Option<&CellGroupArchiveHold>,
@@ -270,6 +356,13 @@ impl State {
             _ => return Err(CellGroupArchiveError::Invalid("archive retirement purpose")),
         };
         if id < 2 || id > self.revision {
+            return Err(CellGroupArchiveError::Conflict);
+        }
+        if hold.is_some_and(|hold| {
+            self.recovery
+                .as_ref()
+                .is_some_and(|freeze| freeze.hold_id == hold.id)
+        }) {
             return Err(CellGroupArchiveError::Conflict);
         }
         if hold.is_some_and(|h| self.holds.iter().any(|p| p.id == h.id && p != h))

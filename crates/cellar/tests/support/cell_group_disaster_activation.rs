@@ -11,7 +11,7 @@ pub(crate) use receipts::{
     all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
     sealed_split_restores_parent,
 };
-pub(crate) use receipts::{filesystem_disaster, registered_receipts};
+pub(crate) use receipts::{facets_disaster, filesystem_disaster, registered_receipts};
 
 struct FreshVoter {
     log: ReplicaLog,
@@ -49,7 +49,9 @@ async fn pump(
                         .complete(&voter.runtime)
                         .await?;
                 }
-                CellGroupEffect::Applied { .. } | CellGroupEffect::ReadIndex { .. } => (),
+                CellGroupEffect::Applied { .. }
+                | CellGroupEffect::ReadIndex { .. }
+                | CellGroupEffect::RootPersisted { .. } => (),
                 _ => anyhow::bail!("unexpected recovered event on {ordinal}"),
             }
         }
@@ -83,6 +85,27 @@ async fn applied(voters: &mut [FreshVoter], history: GroupHistory, index: LogInd
                 return Ok::<_, anyhow::Error>(());
             }
         }
+    })
+    .await?
+}
+
+/// Persist every voter's lazily applied root, pumping the group meanwhile.
+async fn persisted(voters: &mut [FreshVoter], history: GroupHistory) -> Result<()> {
+    let mut messages = VecDeque::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for n in 0..voters.len() {
+            let runtime = voters[n].runtime.clone();
+            let mut persisted = Box::pin(async move { runtime.persist_root(history).await });
+            loop {
+                if let std::task::Poll::Ready(result) = futures_util::poll!(persisted.as_mut()) {
+                    result?;
+                    break;
+                }
+                pump(voters, history, &mut messages).await?;
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
     })
     .await?
 }
@@ -615,6 +638,7 @@ fn mutate_voters<'a>(
             .propose(history, entry.encode(route, GroupEntryLimits::default())?)
             .await?;
         applied(voters, history, proposal.position.index).await?;
+        persisted(voters, history).await?;
         s.expected.insert("alpha".into(), after);
         for voter in voters.iter() {
             let applier = voter.applier.clone();
@@ -750,7 +774,7 @@ fn restart_voters<'a>(
 }
 
 fn reopen_applier(
-    group: cellar::application::consensus::verification::GroupLog<GroupHistory>,
+    group: cellar::raft::verification::GroupLog<GroupHistory>,
     base: std::path::PathBuf,
     rooted: bool,
 ) -> Result<(

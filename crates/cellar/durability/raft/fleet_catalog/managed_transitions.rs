@@ -5,6 +5,7 @@ use super::disruption::{Disruption, SLOT_KEY};
 use super::histories::{catalog_error, history_mutation, validate_request, Origin};
 use super::*;
 use crate::application::consensus::RaftCells;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::{CatalogError, ManagedRecoveryOwner},
     cell_groups::{
@@ -1278,7 +1279,7 @@ impl FleetCatalog {
                 .run(deadline.remaining()?, self.host_from(&current, node))
                 .await?
                 .boot_binding()?;
-            let sample = observer
+            let sample = RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(node, current.revision(), deadline.remaining()?)
                 .await
                 .map_err(FleetCatalogError::Observation)?;

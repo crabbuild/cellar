@@ -26,11 +26,62 @@ to accepted CG-11/12 status is claimed.
 CG-16 remains pending CG-17 compatibility and the combined release gate.
 Follow the [primitive delivery priorities](remaining-work.md#primitive-delivery-priority)
 for the next delivery.
+At `067c9bc4c`, the managed case 14 Queue and SQL runs independently verify
+24 [Quorum](#cg-17-case-14-managed-quorum-queue-and-sql--2026-12-11) and
+24 [S3](#cg-17-case-14-managed-s3-queue-and-sql--2026-12-11) cells.
 The [Queue transfer identity audit](#cg-17-queue-transfer-payload-identity) and
 [Workflow deletion checkpoint](#cg-17-workflow-committed-delete-settlement) retain
 their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
+
+### CG-17 catalog after guest facets and volume custody
+
+Source: [#329](https://github.com/crabbuild/cellar/pull/329) on main `f73830937`.
+**It reviews the catalog and the verifier. No CG-17 cell has evidence.**
+
+- #326 changed two SDK roots, `index.d.ts` and `cellar.py`, only to add
+  [guest facets](facets.md#javascript-and-python-cells): `FacetStartup`, and
+  `Context.facets` with `get`, the handle's `fetch`, `abort` and `delete`.
+  The facades forward to native `Facets::get`, `Facet::fetch`,
+  `Facets::abort` and `Facets::delete`, which the `auxiliary` entry
+  classifies under case 12. Decision 6 gives `auxiliary` no language entry,
+  so, like `ctx.containers` on shared cells, they add no language cells. Both
+  roots are re-pinned. Qualifying language facets within CG-17 needs a change
+  to [decision 6](language-adapters.md#decisions).
+- #327 exported 102 symbols for Docker volume custody: the
+  `controller::volume` authority, its client, server, manifests and store, and
+  `DockerBackend`'s checkpoint, release, restore and activation operations.
+  They join `container`, under its component root `controller/mod.rs`, because
+  the entry is at its 64-owner limit. The entry gains the custody journal as a
+  schema. Its ordering now records that a checkpoint or restore journals its
+  hold before any physical effect, and that the binding's provider effects
+  refuse until the operation settles.
+- A reviewed catalog must give a required cell to every CG-17 case except
+  the verifier's own, cases 20 and 31. Before this rule, `plan.py` would admit
+  a case that no cell names on an ordinary pass of its named test, which case
+  31 forbids. `check-catalog` lists the eight cases without cells as
+  `cases_without_cells`: 1, 3, 8, 22, 23, 24, 28 and 29. A partial catalog
+  still passes. The reviewed synthetic fixture plans without those eight
+  cases, and a new refusal fixture covers an entry moved off its only case and
+  a planned case without cells.
+- #318 placed six expiry-witness instruments in `kv-binding`: `KvExpiryRow`,
+  its three variants, `KvExpiryWitness` and `kv_expiry_witness`. They live in
+  the hidden `consensus::verification` module, and the coverage app's ingress
+  calls them to read each voter's KV expiry rows. They are not KV binding
+  operations, so the KV driver cannot truthfully claim them, and
+  `check_coverage` stopped every `kv-binding` execution before its workload.
+  `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` join the other
+  1,534 verification exports in `unclassified`, pending an owner decision. The
+  variants leave the catalog: the audit requires an enum's variants only once
+  one of them is classified.
+
+| Check | Result |
+| --- | --- |
+| `audit-exports --rustdoc` with rustdoc JSON of `native`, `native-no-default` and `mixed` on `aarch64-apple-darwin` | **PASS**; 9,726 compiled symbols per mode, 5,299 required, 2,421 classified, 2,878 unclassified |
+| `check-catalog` | **PASS**; partial, 38 entries, 2,619 symbols, 6,560 required cells, eight cases without cells |
+| `primitive_runner.py plan` | 3,200 executions for 6,560 cells, 1,184 of them guest executions |
+| `test_primitive_coverage.py` and `test_plan.py` | **PASS**; 92 and 45 tests |
 
 ### CG-17 shared-group TCP sockets, auxiliary increment 4
 
@@ -27658,3 +27709,1537 @@ the imported scaffold image afterwards.
 - Independent voters, a real SIGKILL, RustFS, the remote TLS controller under
   RF3, Linux CI, the CG17-08 lifecycle matrix and
   `primitive_coverage.py audit-exports`.
+
+## CG-17 P0 blocker reruns — 2026-12-07
+
+Source: main `f73830937`, which includes #327 and #328. Each run used
+`cargo nextest run` for one test on the shared 12-CPU Mac, held the lab lock
+and started no VM. Load is the 1-minute average. A run that overlapped another
+checkout's build is marked as overlapped.
+
+### Fixture fixes in #327 and #328
+
+| Test | Result on `f73830937` | Cause and fix |
+| --- | --- | --- |
+| `event_startup_refuses_missing_or_ambiguous_resource_owners` | Passed twice alone, in 0.51 s and 0.95 s, and twice in one process with its sibling | Before ownership validation, the fixture's four namespaces reserved 17.07 MiB with 2 MiB directory caches, over the 16 MiB node bank, after #312 added per-namespace binding banks. Admission refused with `Overloaded` first. #327 bounds each directory cache to 1 MiB. |
+| `admitted_s3_checkpoint_waits_for_held_output_capacity` | Passed all eight cases in 58.2 s: both image modes with `Release`, `Deadline`, `Cancel` and `Close` | The oracle predated #300, which settles an expired invocation in its receipt slot. #328 waits out the original deadline after a dropped response and requires the expired checkpoint to settle as `Interrupted` with one committed checkpoint. |
+
+The first checkpoint run was stopped by the coordinator at 31.1 s, after the
+materialized `Release`, `Deadline` and `Cancel` cases. It has no verdict.
+
+### EventStream initial activation
+
+The [11-30 failure](#the-two-open-failures) stays on record: node 0's first
+activation, with materialized images, passed its 3 s deadline after its catalog
+configure logged `prepared` and nothing more. Its log no longer exists, and
+other builds ran on the host during that run.
+
+It did not recur on `f73830937`:
+
+- Six traced runs of
+  `ordinary_event_streams_activate_deliver_and_recover_through_shared_quorum`
+  passed in 40.9–45.6 s at load 7.7–8.5. Node 0's first catalog configure went
+  from `prepared` to `lane_entered` in under 1 ms and enrolled the catalog in
+  50–62 ms.
+- 21 runs of the ignored `trace_cold_event_stream_quorum_activation` passed.
+  Node 0's cold activation took 203–286 ms at load up to 11.
+- From 00:22Z another checkout's release build ran. It overlapped five of the
+  six gate runs and 15 of the 21 cold activations.
+
+No product cause was found. The failure stays open without a reproduction;
+qualifying the gate still needs passing runs on a quiet host or Linux CI.
+
+### KV clock
+
+The managed extent-S3 clock execution cannot start on `f73830937`. The runner
+stops at the coverage check: the inventory lists the six
+`verification::cell_groups` expiry-witness symbols under `kv-binding`, and the
+KV driver does not declare them. #329 moves them to `unclassified`. The clock
+exercise requires the Docker platform. The `9a9ecb2fa` failure stays as
+recorded: a 21,637 ms readback with 1,344 ms left, during an overlapping host
+build.
+
+### Native SQL gates
+
+The two 11-30 SQL failures, `Raft storage: Closed` during Axum managed startup
+and a loaded public read without a response, have not recurred. Three runs of
+`axum_sql_bindings_and_operators_use_managed_shared_groups`:
+
+| Run | Load | Result |
+| --- | --- | --- |
+| 1 | 9.1 | Failed, overlapping another checkout's release build. The materialized half failed in a new way, described below; the extent half passed. |
+| 2 | 7.4 | Passed in 127.7 s, overlapping the same build. |
+| 3 | 7.2 | Stopped by me at 90.6 s when two more builds started. No verdict. |
+
+In run 1, the test moved SQL-group leadership and then sent node 0's first
+operator call. The call spent 2,404 ms enrolling the operator database and
+then returned HTTP 503 `DeadlineExceeded`, ambiguous with an unknown outcome,
+at its 3 s operation deadline. In runs 2 and 3 the same enrollment took 64 and
+34 ms, and 86 ms in run 1's extent half.
+
+## CG-17 P0 KV clock rerun — 2026-12-08
+
+This is development evidence, not acceptance. Source: main `7804b1553`, which
+includes #329 and #336. #336 cuts idle object-store requests: retirement
+reads, recruitment and erasure scans. It can change S3 request timing.
+
+The runner used the Docker platform on a dedicated Colima lab: 8 CPUs, 16 GiB,
+Docker 29.5.2 and cgroup v2. The image was built from `git archive` of the
+revision, and the run held the lab lock. Deadlines and the rewind window are
+unchanged. As in the `9a9ecb2fa` runs, voters logged binding, SDK binding and
+resource-read phases.
+
+| Attempt | Host | Result |
+| --- | --- | --- |
+| `f4da0ed7d` | Not reached | Interrupted by a coordinator stop during the image build. No verdict. |
+| `kv-binding-clock-mes1-1` on `7804b1553` | Quiet at the start: load 4.69, no builds. From 07:02Z, other checkouts' Cargo builds ran through the readback, with up to five compiler processes, load up to 9.72 and swap at 6.70–6.87 GB. Overlapped. | **Failed** in 232.6 s with `absent readbacks missed the rewind window`. The absent readback batch took 1,943 ms with 1,600 ms left before the first original expiry. |
+
+Native HTTP and Axum completed their reads in 12 and 13 ms. The SDK readback
+took 1,941 ms, 1,530 ms of it in its callback:
+
+- 229 ms reaching source proof;
+- 456 ms on target reservation;
+- 365 ms reaching the dispatch proof;
+- 478 ms submitting the child and receiving its result.
+
+The two source-decision proofs took 20 and 18 ms. Earlier passes spent
+777–888 ms in the same callback, with 1,611–1,771 ms available.
+
+The failure matches the `9a9ecb2fa` failure, which had a 21,637 ms readback
+with 1,344 ms left, also under a host build. This overrun is smaller. Host load
+remains a hypothesis.
+
+## CG-17 retirement receipt oracle — 2026-12-08
+
+`controller_retirement_confirmation_survives_lost_s3_proof` failed in #337's CI
+run on `77df8bf60` with `framework confirmation fabricated a business
+completion`. No completion existed. The oracle came with the
+[`57dc9e0d0` retirement custody](#cg-17-retirement-confirmation-and-maintenance-durability-custody)
+and required the original `MaintainRetirement` receipt to stay `Uncertain`.
+It predated #300. Past the original deadline, once retirement settles the
+binding intent, the shared effect owner records the invocation as
+`Interrupted` in its receipt slot, as the
+[unfinished-invocation contract](unfinished-invocations.md#contract) requires.
+
+The one-shot lookup raced that settlement. On `7804b1553`, two of six passes
+saw `Interrupted` with three checkpoints, 35–58 ms after retirement; both used
+extents. With a 2 s delay before the lookup, both materialized passes did.
+
+The oracle now waits with the shared `interrupted_receipt` helper. The original
+receipt must settle as `Interrupted` with the original command and a positive
+checkpoint count, within the helper's 60 s budget, and must never be a success.
+Four runs of the fix on `522885feb` passed both image modes, including the
+later `ReadRetirement`, while another checkout's release build ran:
+
+| Image mode | Deadline response to `ReadRetirement` |
+| --- | --- |
+| Materialized | 560–786 ms |
+| Extents | 637–992 ms |
+
+That window includes retirement confirmation and bounds the settlement wait.
+
+## CG-17 guest Queue cells and #345's EventStream variants — 2026-12-08
+
+This is development evidence for #341 and #345, which merged without it.
+Deadlines, oracles and fixtures are unchanged. Each test and cell below ran
+once, and no run was repeated.
+
+### Guest Queue retry cells of case 4
+
+Source: #341's head `28875f213`, which merged as `d94025001`. Between them,
+main gained #342 to #347, including #342's KV read route in
+`application/cell_bindings.rs`, so these runs do not cover main.
+
+The runner used the Docker platform on the dedicated Colima lab: 8 CPUs and
+16 GiB, restarted at each slot's start, with one network and one RustFS
+container per execution. Both images were built from `git archive` of the
+revision with `QUALIFICATION_SQL_REPLY_LOSS=0`. Each runtime ran its 16 cells
+once in its own slot under the lab lock. Node ran the JavaScript cells; V8
+serves the same cells and has no run. Load is the 1-minute average. An earlier
+smoke at the same source passed `mes2` on both runtimes and Node's SQL binding
+retry.
+
+| Runtime | Slot (UTC) | Result | Host |
+| --- | --- | --- | --- |
+| CPython | 12-08 22:46–22:54 | **16 of 16 passed** in 443 s | Overlapped: another checkout's nice-19 Clippy ran throughout, and another repository's build for a minute. Load 3.0–3.7. |
+| Node | 12-09 02:15–02:23 | **16 of 16 passed** in 486 s | Overlapped: another repository's nice-0 release build ran 02:15–02:22. Load 3.8–8.5. |
+
+| Runtime | Image | Attempt manifest SHA-256 |
+| --- | --- | --- |
+| CPython | `sha256:5864501bc43270b022de52b04e243e3a9f2bd5a31cfc401d92f4409a16db16e5` | `3d568aac3b6f71312babb8207746b319badf31f305b7ee2b9a3739ee4d01854e` |
+| Node | `sha256:7a8a1da81a781aca2be6c1927407eae43e1e677d63a034e801149dd13728b2ef` | `5432efdd06b792ff283a07af23e46575ab7c09c09ffda5dab1000dd7f4b18cc6` |
+
+In each runtime's 16 cells, the delivery log matches the driver's design:
+
+- the source queue's second batch was always the exhausted message's second
+  delivery with the filler;
+- every retried pair came back as one batch: 16 source pairs and eight
+  neighbor pairs at occupancy two;
+- the driver recorded each filled batch within 4,528 ms (CPython) and
+  4,573 ms (Node) of its later member's enqueue time, far inside the
+  60-second batch timeout.
+
+### #345's EventStream variants at `d94025001`
+
+Source: main `d94025001`, which contains #345 as `7314a43ac`. Before the
+RustFS slot, the build check ran the two default variants once under
+`cargo nextest run`, at load 3.5. Another checkout's nice-19 test build
+started 5 s into the run. Both failed:
+
+| Test | Result |
+| --- | --- |
+| `retained_event_activation_uses_locators_but_requires_current_quorum` | **Failed** in 19.2 s: node 0's initial retained-metadata activation returned `DeadlineExceeded` from cell enrollment reconciliation, ambiguous. |
+| `outbox_claim_and_intent_share_the_first_source_proof` | **Failed** in 19.5 s with `Raft runtime: DeadlineExceeded`. |
+
+Both passed on #345's head `a61fc260e`. Since then the source gained #341 to
+#347, and the test disks moved from the internal disk to a USB SSD volume.
+On that volume, `F_FULLFSYNC` of a 4 KiB write took a median 12.9 ms, against
+2.9 ms on the internal disk; Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
+The RustFS variants did not run.
+
+### Same-disk source A/B for #345's variants
+
+To separate the source from the disk, one quiet lab slot ran both tests at
+#345's head `a61fc260e` and at main `d94025001`, with the test disks on the
+same USB SSD volume. Agents held off new builds during the slot. Each run
+started both tests at once, as `cargo nextest run` does, in the order A, B, A,
+B. Both binaries came from detached checkouts built with the huacnlee/cargo
+fork. `d94025001` built through the Kache rustc wrapper, which the host retired
+before `a61fc260e` built.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `a61fc260e` 1 | 3.2 | Passed in 58.7 s | **Failed** in 20.4 s |
+| `d94025001` 1 | 1.9 | Passed in 49.7 s | **Failed** in 15.5 s |
+| `a61fc260e` 2 | 2.1 | **Failed** in 15.5 s with `Raft runtime: DeadlineExceeded` | **Failed** in 18.9 s |
+| `d94025001` 2 | 2.4 | Passed in 56.6 s | **Failed** in 45.6 s |
+
+Each retained-activation failure was node 0's initial retained-metadata
+activation. Two more runs, one per revision, overlapped another session's
+build; they were labelled and repeated. They match: the outbox test passed in
+70.6 and 55.0 s, and the retained activation failed. At the slot's start and
+end, the volume's `F_FULLFSYNC` medians were 15.7 and 11.6 ms.
+
+On the internal disk, `a61fc260e` passed both tests, the outbox test in 33.4 s.
+On the volume it fails them as `d94025001` does, so the `d94025001` failures
+come from disk latency, not from #341 to #347. These tests need a faster disk
+than this volume to pass locally. The RustFS variants did not run.
+
+### RAM-disk rerun of #345's variants
+
+One lab slot on 2026-12-09, 05:02:27–05:06:03 UTC, reran the A/B's two
+binaries with `TMPDIR`, where the tests keep their nodes' local data, on a
+4 GiB RAM disk. Their SHA-256 digests were checked before the slot. On the RAM
+disk, `F_FULLFSYNC` of a 4 KiB write took a median 0.33 ms at the slot's start
+and 0.35 ms at its end. Builds were allowed to overlap, but a check every
+second saw none during any test. Each run again started both tests at once.
+
+| Run | Load | `outbox_claim_and_intent_share_the_first_source_proof` | `retained_event_activation_uses_locators_but_requires_current_quorum` |
+| --- | --- | --- | --- |
+| `d94025001` 1 | 3.6 | Passed in 23.3 s | Passed in 29.8 s |
+| `a61fc260e` 1 | 2.5 | Passed in 24.1 s | Passed in 31.2 s |
+| `d94025001` 2 | 2.2 | Passed in 24.3 s | Passed in 33.1 s |
+
+With flush latency near zero, both revisions pass both tests on the first
+attempt. This confirms the A/B: the volume's latency caused the `d94025001`
+failures.
+
+The same slot ran #345's two RustFS variants for the first time, with the
+`d94025001` binary, one at a time. The backend was an owned RustFS server in
+the lab's Colima VM, profile `cellar-multi-raft-fc`, and `TMPDIR` stayed on the
+RAM disk. `rustfs_outbox_claim_and_intent_share_the_first_source_proof` passed
+in 33.6 s at load 2.1, and
+`rustfs_retained_event_activation_uses_locators_but_requires_current_quorum`
+passed in 37.6 s at load 2.5. RustFS kept its objects in a Docker volume on the
+VM's data disk. In the VM, `fsync` of a 4 KiB write in the runner's directory
+on the root disk took a median 0.99 ms (p90 3.0 ms); the data disk was not
+probed.
+
+## CG-17 source-proven KV reads — 2026-12-08
+
+This is development evidence, not acceptance. Source: `claude/cg17-kv-source-read`
+on main `3be19da6e`.
+
+The managed extent-S3 KV clock case missed its rewind window twice under host
+builds: `mes1-10` at `9a9ecb2fa` spent 21,637 ms in one SDK readback with
+1,344 ms left, and the `7804b1553` rerun's readback batch took 1,943 ms with
+1,600 ms left ([record](#cg-17-p0-kv-clock-rerun--2026-12-08)). In both, the
+stateful get waited for four serial durable steps: the source's prepared intent,
+the target reservation, the source arm and the child's command receipt. A KV
+get or list on an initialized namespace writes nothing durable, so the
+journaled child protected no effect.
+
+### Delivered
+
+- A stateful source's inline-sized `__kvGet` or `__kvList` reads the target on
+  the source-proven query route, chosen in `call_at` before any publication
+  ([design](named-bindings.md#source-proven-kv-reads)).
+- Only the callback's fallback marker re-enters the journaled command: an
+  uninitialized namespace, an external value or a reply over the result budget.
+  The command keeps the ordinal reserved when the call started and charges no
+  second subrequest. Every other error keeps its cause.
+- The design note states the TTL guarantee with member clock skew: after a
+  sweep commits a cutoff covering a key's expiry, no linearizable read returns
+  the key. Before that commit, absence rests on the observing member's clock,
+  as it does for stateless inline reads and the journaled command. It traces
+  the leader read and a follower-fallback read to the same cutoff check.
+- The clock drill reads get and list on both source paths. It checks absence on
+  the old leader after the rewind, then moves leadership to a member trailing
+  the others by 300 ms and checks absence again. The stateful read there must
+  append nothing to the target group.
+- The inline-read qualification adds stateful reads that append nothing, the
+  fallbacks that keep their command, and stateful refusals during an archive
+  outage. A unit test drives the read callback with rows a bounded sweep leaves
+  on disk and a member clock behind the committed cutoff.
+- The [main-173 note](three-node-primitive-main-173-2026-11-15.md) no longer
+  says KV reads mutate TTL or metrics state.
+
+### Lab evidence at `7804b1553`
+
+A traced rerun of the clock case passed in 189.8 s on a loaded host
+(overlapped: load up to 12.41, other checkouts building). Its SDK readback
+after the rewind used 1,052 ms of the 1,874 ms window, in four steps of 268,
+324, 244 and 215 ms. The two source checkpoints waited 174 and 184 ms for S3
+archive coverage. The [latency section](named-bindings.md#latency) has the
+run-wide distribution.
+
+### Lab evidence at `582e0fe8c`
+
+The runner used the same Docker lab, Colima profile and RustFS voters as the
+`7804b1553` rerun, with an image built from `git archive` of the revision.
+Deadlines, the rewind window and the 5,500 ms rewind budget are unchanged.
+Voters also logged checkpoint and group-archive phases.
+
+| Attempt | Host | Result |
+| --- | --- | --- |
+| `kv-binding-clock-mes1-1` on `582e0fe8c` | Load 9.0 at the start, 19.2 at 21:11:25Z and 34.8 by 21:12:56Z. The USB build disk averaged 1,074 tps (max 3,857) under Spotlight indexing. Another checkout's `cellar-xtask` started at 21:11:45Z; no Cargo build was sampled. Overlapped and disturbed. | **Failed** in 181.2 s with `KV expiry witness ran out of the 5500 ms rewind budget`, before the rewind. The last committed cutoff covered one of three keys. |
+
+A second attempt was deferred until the host is fixed. Spotlight indexing
+still saturated the USB disk, and another agent's image builds were running in
+the shared lab VM.
+
+The failure is in the idle-expiry witness, which sends no KV request. It waits
+for alarm-driven sweeps to commit a cutoff that covers every key. The cutoff
+at index 52 covered the first key; the other two expired 176 and 619 ms after
+it. At minimum S3 each sweep waits for its group's archive publication, and a
+group publishes one index at a time. Index 52's publication took 4,029 ms,
+2,880 ms of it in S3 verification. The next sweep's publication started after
+the budget had run out and took 3,636 ms, 2,637 ms verifying. Earlier in the
+same run, publications across all groups had 30-second medians of 81 and
+113 ms, with a maximum of 394 ms. The read route is not on this path, so the
+attempt gives no product verdict.
+
+Before the idle wait, the drill's original readbacks took the read route.
+Their dispatch times include the probe invocation's own completion: its result
+commit and one archive publication of the source group, as the journaled get
+also paid. All were measured on the disturbed host.
+
+| Call | Dispatch | Source proof | Query | After the callback |
+| --- | ---: | ---: | ---: | ---: |
+| `get` | 304 ms | 138 ms | 25 ms | 139 ms |
+| `get` | 299 ms | 127 ms | 16 ms | 151 ms |
+| `getWithMetadata` | 410 ms | 114 ms | 17 ms | 278 ms |
+| `getMany` | 310 ms | 159 ms | 19 ms | 130 ms |
+| `getManyWithMetadata` | 300 ms | 151 ms | 18 ms | 130 ms |
+| `list` | 283 ms | 128 ms | 16 ms | 137 ms |
+| `list` through a follower | 756 ms | 177 ms | 21 ms | 556 ms |
+
+On the journaled route at `7804b1553`, the drill's SDK reads took
+751–1,312 ms: gets had a 1,156 ms median (n=5) and lists took 891 and 915 ms. Both hosts
+were loaded, so the comparison is not controlled. The follower list's extra time came after its callback returned: its
+completion publication launched 361 ms later, a gap the trace does not cover,
+then took 191 ms. The first get read a streamed value. It took the read route
+(132 ms of proof, 20 ms of query), then the designed fallback into the
+journaled command, for 1,839 ms in all. The run prepared one journaled
+`__kvGet` and no journaled `__kvList`.
+
+### Verified
+
+At `2ec7d2976`; `582e0fe8c` only drops an always-true check from `call_at`.
+
+- 11 KV and binding unit tests pass, including
+  `inline_reads_hide_unswept_rows_behind_a_cutoff_ahead_of_the_member_clock`.
+- `cargo clippy -p cellar-main --all-targets --all-features --locked -- -D warnings`
+  passes.
+- `cargo check-layout`, `python3 tools/docs/check.py` and
+  `python3 tools/check_native_dependencies.py` pass.
+
+### CI at `582e0fe8c`
+
+#342 merged while its CI was still queued, so the KV tests it changed had not
+run. On the 3.14 shards of
+[run 48132236106](https://github.com/crabbuild/cellar/actions/runs/48132236106),
+12 of the 13 KV tests passed. `kv_inline_reads_require_current_archive_and_quorum`
+failed in both image modes: the first stateful read after the archive outage
+was refused with `SequenceGap { next: 4 }`.
+
+The test fixture caused the failure. `StatefulSource` advanced its sequence
+before every command. The outage `Read` at sequence 4 was refused definitely
+and committed nothing, so the cell refused the next `List` and the
+post-recovery `Read` for the gap. The outage loop accepted any reply except
+`true`, so the `List` refusal never tested archive coverage. #352 makes the
+fixture follow the receipt contract; its local runs are listed there.
+
+The run's other failures do not trace to #342:
+
+- `old_lookup_cannot_resurrect_parent`,
+  `outbox_claim_and_intent_share_the_first_source_proof`,
+  `retained_event_activation_uses_locators_but_requires_current_quorum`,
+  `owned_queue_callbacks_do_not_repeat_discovery_sql` and the
+  `native_raft_daemon` startup also failed on main at `3be19da6e`
+  (run 48104758784).
+- `sdk_many_cells_share_group` failed in run 48011440937, before #342.
+- #346 and #347 fixed shard 6's two failures.
+- `fenced_provider_maintenance_recovers_without_application_requests`,
+  `repair_preserves_failure_domains_and_reserve` and
+  `admitted_balance_yields_to_repair_across_controller_restart` reach no KV
+  binding.
+
+### Not run or not closed
+
+- A clean extent-S3 clock run on the read route. The witness phase that
+  failed in attempt 1 needs a host where archive verification is not
+  saturated.
+- The fixture fix in #352 is a draft. Two other tests that use the fixture
+  still fail on the USB-disk host, and their classification is open.
+- The run's 3.14t shards were still running when this record was written.
+
+## CG-17 held-callback discovery skip — 2026-12-09
+
+#351 merged as `152b12bcf` with its local proof unchecked, and no CI job ran
+on it: its head's checks stayed queued and the merge commit's runs were
+cancelled. Both proofs had passed at its head `c52a1648b` ten minutes before
+the merge. That head's tree equals `152b12bcf`'s. Since then, main has changed
+only tests and docs (#352, #353, #356), so the results hold at main
+`dfd5f1528`. The one fixture change, `node_lease_ttl_ms`, defaults to the
+same 1,000 ms node lease.
+
+- `cargo nextest run -p cellar-main --lib --locked -E 'test(/effects::turn::tests::/)'`
+  passed all 17 tests, including the new
+  `owned_invocation_deadline_keeps_discovery_only_once_due` and the changed
+  `independent_work_keeps_discovery_behind_an_owned_callback`. Nothing
+  compiled during the run.
+- `owned_queue_callbacks_do_not_repeat_discovery_sql` passed both image modes
+  in 20.6 s, on the first attempt. Before #351 it failed on main `522885feb`
+  in both modes, at load 10.8–15.7.
+
+Both ran in one lab slot at 05:02 UTC, with `TMPDIR` on a 4 GiB RAM disk
+(`F_FULLFSYNC` median 0.33 ms) at load 3.0. A check every second saw no build
+during the oracle. The test binary was built at `c52a1648b` with the
+huacnlee/cargo fork.
+
+### Control run without #351
+
+A later slot ran the oracle without the fix and with it, interleaved, three
+times each. The control binary was built at `4f9820e97`, the parent of
+`152b12bcf`, with the huacnlee/cargo fork. Its SHA-256 is
+`c52befeca07856bbb79cb6b1fdde3da873801ce916785ec60011f76ae1084770`. The
+oracle test is identical at both revisions; #351 changed only
+`effects/turn.rs` and `turn_tests.rs`. The slot ran from 09:43 to 09:45 UTC
+on a 4 GiB RAM-disk `TMPDIR` (`F_FULLFSYNC` median 0.32 ms before, 0.43 ms
+after) at load 1.6 to 2.2. A check every second saw no build during any
+sample.
+
+| Sample | Revision | Result | Discovery queries, `extents=false` / `true` |
+| --- | --- | --- | --- |
+| control 1 | `4f9820e97` | Failed in 20.4 s | 6 → 9 / 6 → 9 |
+| fixed 1 | `c52a1648b` | Passed in 20.0 s | — |
+| control 2 | `4f9820e97` | Failed in 19.4 s | 5 → 8 / 6 → 9 |
+| fixed 2 | `c52a1648b` | Passed in 17.7 s | — |
+| control 3 | `4f9820e97` | Failed in 18.3 s | 6 → 9 / 5 → 8 |
+| fixed 3 | `c52a1648b` | Passed in 21.5 s | — |
+
+Every control sample failed in both image modes with "owned callback repeated
+discovery SQL" after three completed discovery turns. On this quiet host the
+oracle fails without #351 and passes with it, so the earlier pass is not an
+artifact of low load.
+
+### Not run or not closed
+
+- CI for #351.
+
+## CG-17 KV clock drill on the production node lease — 2026-12-09
+
+This is development evidence, not acceptance. Source: main `dfd5f1528` (#356)
+against `0a0576982`, main before #356.
+
+`kv_ttl_uses_receiving_voter_across_clock_changes` steps every voter back by
+2.5 to 5.5 s after a committed expiry. That budget assumes case 30's production
+10-second node lease, but the managed fixture's voters held 1 s. A voter
+stepped back by its lease TTL or more cannot renew, so every voter fenced
+within 1 s of the step, and the drill passed only while its reads beat that
+fence. #356 gives only the drill's voters the 10-second lease
+([design](named-bindings.md#ttl-monotonicity)). Its steps, read window, lag,
+oracles and deadlines are unchanged. #356 merged before it was built, so its
+proof ran at main.
+
+### Verified at `dfd5f1528`
+
+- `cargo check -p cellar-main --all-targets` passes. None of its warnings come
+  from a file that #351 to #356 changed.
+- The primitives test binary builds. The `0a0576982` binary was built from the
+  same tree with #356's four files restored, which is `0a0576982`'s tree.
+
+### A/B on a RAM disk
+
+The two binaries ran the drill alternately in one lab slot from 08:12 to
+08:50Z. Test data used a RAM-disk TMPDIR, whose `F_FULLFSYNC` median was
+0.30 ms against 12.9 ms on the USB volume. The last four runs shared the
+12-core host with 11 busy loops. Other agents' throttled builds also ran, so
+every run is overlapped. Each run covers four variants: extents off and on,
+at minimum Quorum and S3.
+
+| Start (UTC) | Binary | Host load | Result |
+| --- | --- | --- | --- |
+| 08:12:27 | `0a0576982` | 1.4–2.7 | 4 of 4 passed in 265.9 s |
+| 08:16:54 | `dfd5f1528` | 3.0–5.2 | 4 of 4 passed in 267.0 s |
+| 08:21:21 | `0a0576982` | 2.9–5.6 | 4 of 4 passed in 266.0 s |
+| 08:25:47 | `dfd5f1528` | 2.3–5.3 | 4 of 4 passed in 268.1 s |
+| 08:30:36 | `0a0576982` | 7.7–20.1 with busy loops | 4 of 4 passed in 271.3 s |
+| 08:35:27 | `dfd5f1528` | 19.0–32.1 with busy loops | 4 of 4 passed in 270.4 s |
+| 08:40:18 | `0a0576982` | 16.7–24.8 with busy loops | **Failed** at extents on, minimum Quorum, in 270.5 s |
+| 08:45:10 | `dfd5f1528` | 17.4–25.8 with busy loops | 4 of 4 passed in 271.6 s |
+
+- In the failed variant, the lagging leader's public read took 307 ms. A voter
+  then logged `node_lease_watchdog_fence`, its lease not renewed within the
+  1-second TTL, before the stateful read returned. The variant then failed
+  with `Raft runtime: Closed`.
+- No `dfd5f1528` voter fenced in any run. Its loaded reads were no faster: the
+  slowest took 264 ms public and 359 ms stateful, against 307 and 124 ms in
+  the failed run.
+- The 10-second lease did not lengthen the drill. Both binaries took 266 to
+  272 s per run.
+
+The failure matches the one #356 traced at `4f9820e97` under load 11.1, where
+voters fenced 0.55 to 0.85 s after the step in two variants.
+
+### Shard 3 failures of run 48132236106
+
+The [#342 record](#cg-17-source-proven-kv-reads--2026-12-08) lists
+`outbox_claim_and_intent_share_the_first_source_proof` and
+`retained_event_activation_uses_locators_but_requires_current_quorum` among
+the run's failures. The run tested #342's merge ref, `582e0fe8c` on
+`522885feb`. In both image modes, each test failed 41 to 51 ms after it
+started, while node 0 assembled its Raft cell host, with
+`cell dispatch: Runtime(Overloaded)`. #345 (`7314a43ac`) found the cause: the
+fixtures' producer, broker and catalog namespaces overflow the fixture's
+16-MiB namespace bank before the host finishes startup, so the refusal is
+deterministic. #345 fits both fixtures, and `522885feb` does not contain it.
+These failures are unrelated to the clock drill.
+
+### Not run or not closed
+
+- Workspace Clippy at `dfd5f1528`.
+- CI at `dfd5f1528`: Cellar SDK run 48234575516 has been pending since 05:15Z.
+- Case 30 at `dfd5f1528`.
+
+## CG-17 cold EventStream activation under I/O load — 2026-12-09
+
+This is development evidence, not acceptance. Source: main `dfd5f1528`, using
+the primitives test binary built there.
+
+The [11-30 record](#the-two-open-failures) left one EventStream failure open:
+node 0's first activation, with materialized images, passed its 3 s operation
+deadline with only `prepared` logged. It did not recur in the
+[12-07 reruns](#eventstream-initial-activation). This slot ran the ignored
+`trace_cold_event_stream_quorum_activation`, node 0's cold materialized
+activation at minimum Quorum under the managed fixture's 3 s deadline, with
+synthetic I/O load on the USB volume. It reproduced the miss with traces.
+
+### Slot
+
+One lab slot, from 09:22:00 to 09:26:42Z, ran the test 14 times, alternating
+two TMPDIRs:
+
+- a 3 GiB RAM disk, `F_FULLFSYNC` median 0.13 ms (p90 0.31 ms) at slot start;
+- the USB volume, `F_FULLFSYNC` median 28.3 ms (p90 63.5 ms) at slot start.
+
+Four quiet runs came first and four last. Between them, from 09:23:00 to
+09:25:36Z, a synthetic load ran on the volume:
+
+- three writers each rewrote 256 MiB files at 20 MB/s, ending each with
+  `F_FULLFSYNC`;
+- two churners each wrote 400 files of 16–256 KiB at 5 MB/s, with a full
+  flush every 50 files, then read them back and deleted them.
+
+At those rates it wrote about 11 GB. Under it the volume's `F_FULLFSYNC`
+median was 198.5 ms (p90 359.5 ms); 20 s after it stopped, 14.4 ms (p90
+24.5 ms). As planned, the load phase ended once two activations over 1 s had
+been traced. The host's load average stayed at 1.7–3.7, but another
+checkout's throttled build and a VM shared the host, so every run is
+overlapped.
+
+| Start (UTC) | TMPDIR | Load | Activation | Catalog enrolled | Result |
+| --- | --- | --- | --- | --- | --- |
+| 09:22:07 | RAM disk | Quiet | 105 ms | 47 ms | Passed |
+| 09:22:15 | Volume | Quiet | 918 ms | 292 ms | Passed |
+| 09:22:34 | RAM disk | Quiet | 98 ms | 28 ms | Passed |
+| 09:22:41 | Volume | Quiet | 976 ms | 350 ms | Passed |
+| 09:23:34 | RAM disk | I/O | 913 ms | 278 ms | Passed |
+| 09:23:45 | Volume | I/O | 1,170 ms | 373 ms | Passed |
+| 09:24:21 | RAM disk | I/O | 89 ms | 25 ms | Passed |
+| 09:24:31 | Volume | I/O | — | — | **Failed** in managed startup |
+| 09:24:53 | RAM disk | I/O | 375 ms | 102 ms | Passed |
+| 09:25:03 | Volume | I/O | 3,006 ms | 912 ms | **Failed**: `Raft runtime: DeadlineExceeded` |
+| 09:25:56 | RAM disk | Quiet | 99 ms | 28 ms | Passed |
+| 09:26:04 | Volume | Quiet | 992 ms | 273 ms | Passed |
+| 09:26:19 | RAM disk | Quiet | 100 ms | 27 ms | Passed |
+| 09:26:28 | Volume | Quiet | 1,141 ms | 229 ms | Passed |
+
+Activation is the test's elapsed time for node 0's activation. Catalog
+enrolled, like every step time below, counts from the catalog configure's
+`prepared`.
+
+### The failed activation
+
+The 09:25:03 trace has no single stall; its longest gap between trace lines
+is 447 ms. Each step finished 2.6 to 4.3 times later than in the quiet volume
+runs:
+
+| Step | Failed run | Quiet volume runs |
+| --- | --- | --- |
+| Catalog cell enrolled (executed locally) | 912 ms | 229–350 ms |
+| Catalog checkpoint captured | 1,445 ms | 365–426 ms |
+| Catalog checkpoint applied | 2,353 ms | 546–608 ms |
+| Catalog read returned | Not by 3,006 ms | 913–1,078 ms |
+
+Between the checkpoint and the deadline, the stream's name discovery ran
+from 2,429 to 2,766 ms: a first attempt on the local replica ended `Ok(false)`
+after 75 ms and a second ended `Ok(true)` after 314 ms. The stream read
+returned at 2,978 ms. The catalog read was still pending when the activation
+failed at 3,006 ms with `Raft runtime: DeadlineExceeded`.
+
+### Diagnosis
+
+A cold activation is a chain of sequential durable steps: the catalog
+enrollment's quorum commit, the catalog checkpoint's capture and apply, the
+stream's name discovery and the reads. Its time follows the device's flush
+latency:
+
+- about 0.1 s on the RAM disk;
+- 0.2–0.3 s on the internal disk, in 21 runs at `f73830937`;
+- about 1 s on the USB volume;
+- more than 3 s once the volume's flush median reaches about 200 ms.
+
+This matches the 11-30 failure, a cold materialized first activation that
+passed 3 s while the host ran builds. At `e4abaa676` the ingress logged only
+`prepared`, so the whole chain was silent. It is a liveness failure, the
+fixture's 3 s operation deadline against device flush latency. No step hung,
+and the activation failed with a definite `DeadlineExceeded`.
+
+With test data on the RAM disk, the load still slowed one activation to
+913 ms, probably through the test binary and logs on the volume. No RAM-disk
+run exceeded 1 s.
+
+### A missed first activation ends the node's Raft host
+
+Embedded nodes defer event activation to `Node::activate_event_resources`. If
+that first activation misses its deadline or is cancelled, the readiness
+latch finishes with the error, and the node driver returns it at
+[`crates/cellar/node/driver.rs:357`](https://github.com/crabbuild/cellar/blob/dfd5f1528a387a8b8feab8c0e108fc7667247b91/crates/cellar/node/driver.rs#L357).
+The driver then closes the node's whole Raft host, so node 0 stops voting in
+every group it hosts, and a retry is refused because the node is closing.
+Three other paths keep the node running:
+
+- a failed activation after a successful one;
+- a failed reload;
+- `RaftCells::activate_event_generation`.
+
+Decision on 2026-12-09: keep this behaviour and document it.
+[EventStream durability](event-stream-durability.md#remaining-public-adapters)
+now states it. This record changes no code.
+
+### Managed startup failure under load
+
+The 09:24:31 volume run failed before its activation with `activate the first
+group on node 1: group startup unconfirmed: cell-group controller:
+Transport(Timeout)`. The fixture gives each node's managed first-group
+activation 5 s, and `Transport(Timeout)` is that deadline, not a peer or
+network timeout. The whole activation runs inside the transport's deadline
+wrapper `seed_control_until`, which reports expiry as
+`TransportError::Timeout`. The provision request had already been submitted,
+so the result is `Unconfirmed`.
+
+Modification times on the three retained disks show where the time went. The
+object store is in memory, and its reads were sub-millisecond.
+
+- Node 0's activation created its archive verifier's page store from
+  09:24:42.969 to 43.400. Its group page store's directories followed by
+  43.582, and that store's `LOCK` appeared at 47.602. Node 0 opened its group
+  owner at 47.606, at least 4.6 s into its 5 s.
+- Node 1 started between 47.61 and 47.93. It created the six directory levels
+  of its verifier store from 47.934 to 49.845, 185–550 ms per level, and that
+  store's `LOCK` appeared at 52.023. Its group store's directories took until
+  52.917 and its `LOCK` appeared at 52.953, after the deadline. Node 1 never
+  opened its group owner.
+- Node 2 never began its activation.
+
+Both nodes spent nearly all of their activation opening the two page stores.
+`ManifestPageStore::open` creates its directory with
+[`create_dir_all_durable`](https://github.com/crabbuild/cellar/blob/dfd5f1528a387a8b8feab8c0e108fc7667247b91/crates/cellar-ltx/src/host.rs#L370-L412).
+That helper calls `sync_all` twice for each directory it creates. Then, on
+every call, it calls `sync_all` on each ancestor up to `/`, because an
+existing directory is no evidence that its entry was synced. On macOS, Rust's
+`sync_all` issues `F_FULLFSYNC`. Under this run's TMPDIR, node 1's two new
+six-level stores cost 57 full flushes. Their cost was bursty: the final
+ancestor syncs took 4.0 s for node 0's group store, 2.2 s for node 1's
+verifier store and 36 ms for node 1's group store.
+
+In the other runs, the gap between successive nodes opening their first-group
+owners, about one node's activation, was:
+
+- 27–144 ms on the RAM disk;
+- 0.36–1.18 s on the quiet volume;
+- 0.89–2.78 s on the loaded volume.
+
+Cleanup's `RaftCloseError` with `Closed` on all three nodes is expected, not a
+second fault. After a failed startup the fixture cancels each node before
+closing its Raft host. Cancellation closes the node's execution domain, so the
+controller, the close-time inventory and the log all report `Closed`.
+
+This is the same liveness class as the activation miss: the fixture's 5 s
+deadline against device flush latency. No match with the 11-30 Axum SQL
+managed startup failure can be shown. That failure's primary error was
+`Raft storage: Closed` and named no step. Here the primary error names node
+1's activation, and `Closed` appears only in cleanup. Earlier records of
+managed startup failing with `Transport(Timeout)` and a `Closed` cleanup
+established no cause, and this record does not attribute them.
+
+The helper has 12 non-test calls. It could change in three ways:
+
+- Sync each directory once, from the new directory up to the node's data
+  root, and none above it. Node 1's activation here would take about 17 full
+  flushes instead of 57. The node's data root must then already be durable.
+- Sync a directory again only if it changed since this process last synced
+  it. Node startup had already synced every ancestor above the new
+  directories, so this activation would take about 24. It keeps the current
+  guarantee only if every change to a synced directory is detected.
+- Flatten the page stores' four group-identity directory levels into one.
+  This activation would take about 39, and the on-disk layout changes.
+
+None of them makes a 5 s deadline safe at a 200 ms flush median: even 17 full
+flushes take about 3.4 s there, before the Raft engine's own syncs. This
+record changes no code.
+
+The three retained disks are under
+`/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528/retained/092431-vol-ioload`.
+
+### Caveats
+
+- One slot: 1 failure in 3 loaded volume runs, and none in 3 loaded RAM-disk
+  runs.
+- The load was synthetic: the writer and churner rates above, not a build.
+- `iostat` sampled the APFS volume (`disk7`) instead of its physical store
+  (`disk6`) and recorded nothing, so the slot has flush probes but no
+  throughput series.
+- The startup timeline comes from modification times on the retained disks,
+  not traces. A directory's time marks its last entry change.
+
+Run logs, the slot log, the retained disks and the slot scripts are under
+`/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/evidence/cold-act-dfd5f1528`.
+
+## CG-17 durable directory walks, counted — 2026-12-10
+
+This is development evidence, not acceptance. #365 merged as `008de768f`
+without its Level 3 count, and this record supplies that count. It traced three
+binaries:
+- main `e0bb63588`, before #365;
+- #365's head, `92e70fbcc`;
+- run 092431's own binary, built from main `dfd5f1528`.
+
+### Method
+
+`trace_cold_event_stream_quorum_activation` ran directly from its test
+binary, with an interposer loaded through `DYLD_INSERT_LIBRARIES`. The
+interposer logged:
+- every `F_FULLFSYNC`, with the synced path read back through `F_GETPATH`;
+- every `mkdir`.
+
+On macOS, Rust's `sync_all` issues `F_FULLFSYNC`.
+
+Test data used a RAM-disk TMPDIR, `/Volumes/CellarRAM-coordinator/tmp/a/b/c/d`.
+It has seven components, like run 092431's TMPDIR on the volume, so a walk
+from a node root to `/` covers 9 directories. Every figure below depends on
+that depth. No synthetic load ran.
+
+The counted slot ran on 2026-12-10 from 16:43:43 to 16:45:01Z under the lab
+lock, on a quiet host:
+- no builds ran, the lab VM was stopped and only the default Colima VM was up;
+- load stayed between 1.8 and 2.6, and swap held at 10.7 of 12 GB;
+- on the RAM disk, a flush probe measured `F_FULLFSYNC` at a median of
+  0.41 ms and a p90 of 0.49 ms over 100 calls.
+
+Each binary listed its tests once, untimed, before its first counted run.
+
+Main's and the head's test binaries were built with `--all-features
+--locked` on the same toolchain. The `dfd5f1528` binary is the one run
+092431 used.
+
+### Counts
+
+`create_dir_all_durable` calls on node 1 for its two new page stores. Both
+stores are six levels deep below `raft-cells`:
+
+| Run | Start (UTC) | Binary | Result | Group store | Verifier store | Both |
+| --- | --- | --- | --- | --- | --- | --- |
+| `old-dfd5f1528` | 16:43:47 | `dfd5f1528` | Passed in 10.66 s | 28 | 29 | 57 |
+| `main-e0bb63588-1` | 16:43:59 | `e0bb63588` | Passed in 9.30 s | 28 | 29 | 57 |
+| `head-1` | 16:44:23 | `92e70fbcc` | Passed in 8.56 s | 8 | 9 | 17 |
+| `main-e0bb63588-2` | 16:44:32 | `e0bb63588` | Passed in 9.37 s | 28 | 29 | 57 |
+| `head-2` | 16:44:41 | `92e70fbcc` | Passed in 8.28 s | 8 | 9 | 17 |
+
+All five runs passed and are counted. Each measured the derived figure: 57
+at `dfd5f1528` and at main, and 17 at the head.
+
+Across a whole run:
+- 38 walks reached `/` at `dfd5f1528` and at main, against 5 at the head: one
+  acquisition walk per node, plus the two fixture walks described under
+  check 3 below. Each of these walks syncs `/` and the seven directories
+  between a node root and `/`.
+- Each node issued 193 to 210 directory `F_FULLFSYNC` calls per run at
+  `dfd5f1528` and at main, against 121 to 133 at the head.
+- No sync failed.
+
+### Checks at `92e70fbcc`
+
+Both head runs gave the same result for each of the four checks. Checks 1, 2
+and 4 held. Check 3 failed only for two walks that a test fixture makes.
+
+1. **New stores:** every directory from each new store up to and including
+   its node root was synced after its creation. This held.
+2. **Acquisition:** each node made one acquisition walk, from its root up to
+   `/`. This held.
+3. **Above a root:** after acquisition, nothing above a node root is synced.
+   This failed for two walks per run, both from the test fixture.
+   - The fixture's `named_service::activate_at` creates node 0's
+     `stream-archive` and `catalog-archive` directories with
+     `create_dir_all_durable`. It goes through the fixture's
+     `DirectFileSystem`, which has no durable root.
+   - As the helper specifies, each walk therefore continues past node 0's root
+     to `/`. The interposer shows, on one thread, the `mkdir` of
+     `stream-archive`, then syncs of that directory, node 0's root, the seven
+     directories above it and `/`.
+   - No sync of a node's own path went above its root after acquisition.
+4. **Coverage against main:** every directory that main syncs after creating
+   it, together with its parent, gets the same at the head. This held.
+   - All five runs leave the same 14 created directories unsynced, once node
+     numbers and the per-run 64-hex workspace names are normalized. Neither
+     the directory nor its parent is synced after the creation.
+   - The 14 are SQL workspace directories under `raft-cells/sql`, seven on
+     each of two nodes. No durable helper creates those directories, at main
+     or at the head.
+   - The analyzer's raw comparison reports 16 to 22 differences per pair of
+     runs. They come from those per-run names and from which node hosted each
+     workspace.
+
+### Not counted
+
+- The first slot's `dfd5f1528` run started at 06:23:38Z. After 32.7 s it
+  failed node 0's first group activation with `Transport(Timeout)`.
+  - Swap was at 20.5 of 21.5 GB and load at 21.7, from processes outside the lab.
+  - Node 1 never began its activation, and the slot stopped there.
+  - The run is not counted.
+
+The counted slot's fsync logs, test logs, slot log, slot script, retained
+disks and analysis are under
+`/Volumes/Workspace/crabbuild-target/scratch/coordinator/fsync-count`. The
+interposer source, the analyzer and the first slot's logs are under
+`/Volumes/Workspace/crabbuild-target/scratch/agent3/fsync-paths`.
+
+## CG-17 case 30 at main `e0bb63588`, not run — 2026-12-10
+
+Case 30 is `kv-binding-clock-mes1`: managed extent-S3, on the Docker platform.
+This record holds no result, because the timed run never took place.
+
+- On 2026-12-09, from 14:34 to 14:51Z, a build-only slot built
+  `cellar-primitive-coverage:p0-e0bb63588` from `git archive` of `e0bb63588`
+  (`sha256:c18836748c00…`, labelled with that revision). It used the same
+  Docker lab and Colima profile as the
+  [`582e0fe8c` attempt](#lab-evidence-at-582e0fe8c).
+- The timed run was to follow in its own quiet slot. That slot never ran, so
+  there is no attempt, report or host sample.
+- Main has moved past `e0bb63588`, including #365's durable directory walks
+  and #369's opaque dispatch errors. A run of this image would no longer
+  describe main, so it will not be run.
+- The `582e0fe8c` attempt remains case 30's latest. The next attempt needs an
+  image built from current main.
+
+The build slot's driver log, image build log, host samples and VM logs are
+under `/Volumes/Workspace/crabbuild-target/cellar-p0-blockers/case30-e0bb63588-build`.
+
+## CG-17 main repair: #369's owed checks — 2026-12-10
+
+This is development evidence, not acceptance. #369 merged as `7619016ba`, and
+#371 as `1b3046bc4`, with #369's Handoff list unverified. This record covers
+that list at main `7619016ba` and at the repair branch's head `764c30894`,
+which adds only the test fixes in #372 to main. #372 merged as `10f8cfbc2`,
+whose tree is `764c30894`'s.
+
+### Method
+
+- Lab slots on this Mac (12 CPUs, 32 GiB), each under the shared lab lock
+  for at most 45 minutes, with a RAM-disk TMPDIR:
+  - slot 1 (17:18–17:32Z) and slot 2 (18:05–18:39Z): main `7619016ba`, and
+    the branch's fixes at `107a1f63a`;
+  - slot 3 (18:57–19:06Z) and slot 4 (19:06–19:20Z): the head `e4dbd2291`;
+  - slots 5 to 8: `native_cell_groups_primitives` at `764c30894`;
+  - slot 9 (23:43–00:11Z): main `10f8cfbc2` with lab-only diagnostics that
+    print a failure's cause or trace router discovery.
+- Builds use CI's test profile (`opt-level=1`, debug assertions, overflow
+  checks) and its campaign selection, `--all-features --locked`.
+- Tests run one at a time (`--exact`, `--test-threads=1`), as CI's shards
+  do, except slot 4's whole-binary run at 12 test threads.
+- A sampler marks a run overlapped when a build ran, or another process
+  used 40% of a CPU or more, during it. Most runs overlapped other sessions'
+  work, mainly a RustFS server, a virtual machine and macOS media analysis.
+
+### Compile checks
+
+All at `d14923304` with CI's toolchain, Rust 1.98.1, unless named:
+- Workspace Clippy, as the Rust SDK workflow runs it (`--all-targets
+  --all-features`, `-D warnings --force-warn dead_code`), found one error:
+  #367's `lose_append` compared the outbox page's decimal-string
+  `dispatch_generation` with `NOTES.to_string()`, which `cmp_owned` rejects.
+  #372 parses the decimal instead. Clippy's own suggestion, `== NOTES`, would
+  compare a JSON string with a number. With that fix, Clippy of
+  `native_cell_groups_primitives` passes at `764c30894`.
+- The workspace doctests pass: 30 passed and 3 ignored in 13 crates.
+- `cellar-main` and `cellar-python` check without default features and with
+  no Python, `cellar-python` checks with `embed` and all targets, and
+  `cellar-primitive-coverage` checks with all targets.
+- The JavaScript example bundles (`examples/javascript`, `streaming` and
+  `bindings`) build offline from their lockfiles, as CI's npm step builds
+  them. With them, at `764c30894`, the JavaScript workflow's Clippy
+  (`cellar-container`, `cellar-guest`, `cellar-javascript` with `embed` and
+  `node`) passes, and so do #369's two touched `cellar-javascript` tests:
+  `sandbox_backups` (3 passed, 1 ignored) and `workers_r2` (1 passed).
+  Without the bundles, both fail to compile with `couldn't read
+  .../app.bundle.js`, a missing build step rather than a product failure.
+- `cargo format --check` and `cargo check-layout`, which both workflows
+  run, pass at `764c30894` over 2,837 Rust files.
+- `audit-exports` passed in all three export modes on rustdoc JSON generated
+  at `7619016ba` (#371). #372 changes no library or example source.
+- The host's Cargo fork warns of unused dependencies, which CI's Cargo
+  doesn't: the workspace's `h2` and `proptest`, and `cellar-python`'s
+  `serde_json`.
+
+### The touched tests
+
+- The test build at `e4dbd2291` compiles all 29 integration-test binaries
+  #369 touched, and cellar-main's unit tests, with warnings only from the
+  vendored `raft` crates. Later commits change only
+  `native_cell_groups_primitives`'s drivers, and its binary was built again
+  at `764c30894`.
+- At `e4dbd2291`, cellar-main's unit tests passed whole: 1,684 passed and 2
+  ignored (slot 3).
+- With the fixes, `native_cell_groups_archive` passed whole, 48 of 48, and
+  `native_cell_groups_effects` passed whole, 11 of 11 (slot 2).
+- cellar-main's `native_raft_daemon` is `harness = false`, so a listing call
+  runs its whole qualification. One such call at `e4dbd2291`, outside a slot
+  with TMPDIR on the volume, printed `production Raft CLI qualification
+  passed`.
+- The other touched binaries run only in CI. Main's `Cellar SDK` run
+  48651639636 at `10f8cfbc2` passed both `Rust SDK and examples` jobs and
+  the Python 3.14 ABI job, primitive coverage and export audit included. Its
+  native shards were still running when this was written. Its Python 3.14t
+  job failed one of four configurations of `cellar-python`'s
+  `python_shared_service_bindings_survive_leader_transfer` (`queue delivery
+  did not settle once`), which isn't classified here.
+
+### #369's stale checks
+
+Three tests failed on every run at main `7619016ba`, from test code that #369
+changed:
+- `storage_reads_and_writes_exact_cell_versions`: `cell_group_erase.rs` reads the
+  application's rejection from `to_string()`.
+- `materialized_cleanup_failure_preserves_outcome_and_group_capacity`:
+  `cell_group_idle_cache.rs` reads the injected cleanup failure the same way.
+- `public_node_shutdown_drains_alarm_background_before_the_durability_cut`: the
+  lease read #369 added runs after the node stops, outside any execution
+  domain, and fails with `execution domain is closed`.
+
+#369 moved a dispatch failure's cause from its text into `source()`, so the
+first two now walk the error chain, and both still require the reason. The
+lease read now runs in its own `ExecutionDomain`, as the file's drain-token
+reads do. `7619016ba` failed each on every run: the storage test 2 of 2, the
+cleanup test 1 of 1 and the node test 2 of 2. With the fixes, each passed
+2 of 2.
+
+### #371's driver coverage
+
+#371 classified #369's new SDK exports into primitive entries, but did not
+declare them in the drivers of six entries: `sql-binding`, `kv-binding`,
+`queue`, `outbox-inbox`, `event-stream` and `event-catalog`. Each case checks
+its drivers' coverage first, so main `1b3046bc4` failed 10 tests in
+`native_cell_groups_primitives` that need no lab. Examples are
+`primitive_drivers_must_cover_every_symbol_of_their_entries`, `sql-binding
+driver misses public symbols on some paths: ["cellar::sdk::SQL_CLASS"]`, and
+every `primitives_*` case of those families. The fix, in #372, declares 13
+symbols. Each is declared next to the classified symbol that names it, which
+is how #371 placed it:
+- `SQL_CLASS`, `KV_CLASS`, `QUEUE_CLASS` and `EVENT_STREAM_CLASS`: the
+  deployment resolves each family's Raft class by its reserved name.
+- `EVENT_CATALOG_CLASS`: the catalog requests' cell scope.
+- `HttpChunkStream`: the source that `put_stream` takes.
+- `queue::QueueBatch` and `queue::QueueMessage`: the batch that
+  `queue::dispatch` takes.
+- `QueueConfigError` and `EventFailure`: the errors of `QueueLimits::validate`
+  and `EventLimits::validate`.
+- `consensus::Refusal`: the error of `ClusterId::new` and `NamespaceId::new`.
+
+`cell-storage` and `workflow` have no driver yet, so `storage::StoredValue`
+and `workflow_class` wait for theirs.
+
+### `native_cell_groups_primitives`, quietly
+
+At `764c30894`, the tree main has as `10f8cfbc2`, the binary's 206
+non-ignored tests ran in four chunks of exact names, one test at a time as
+CI's shard runs them. Each chunk had a lab slot of its own:
+- c1, 86 tests (slot 5, 20:21Z): 86 passed in 2,142 s.
+- c2, 39 tests (slot 6, 21:13Z): 38 passed and 1 failed in 1,744 s. The
+  failure is `filesystem_archive_outage_movement_and_park_wake`'s first read
+  after the park, the wake gap classified in the next record.
+- c3, 39 tests (slot 7, 22:02Z): 36 passed and 3 failed in 1,864 s.
+- c4, 42 tests (slot 8, 22:49Z): 41 passed and 1 failed in 2,297 s.
+
+Every chunk overlapped other sessions' work. The sampler records changes in
+what's busy and its record keeps only each slot's first minutes: a Crab build
+in slot 5, and RustFS, a virtual machine and an editor's language server in
+slot 6. Slot 7 started next to another session's virtual machine, Crab server
+and RustFS, with 6.5 GiB of 8 GiB swap in use. Slot 8 started next to Rust
+compiles and RustFS, with 5.8 GiB of 7 GiB swap in use.
+
+None of the four failures in c3 and c4 is among the native shard failures
+classified in the next record:
+- `axum_sql_bindings_and_operators_use_managed_shared_groups` (c3) and
+  `warm_kv_payloads_preserve_source_proof_and_cold_enrollment` (c4), timing:
+  both failed early in a pass, at an operator call that got HTTP 503 with
+  `Raft runtime: Closed` after its first Raft attempt started with about 2 s
+  of its deadline left (1,972 ms and 2,213 ms). At cleanup, each run's node
+  stops reported `Fenced { reason: NodeLeaseExpired }`. A node lease expires
+  only after missed renewals, so a host stall is the likely cause. Both passed
+  in slot 4's run, and the SQL binding test passed 6 of 6 alone in slot 9. In
+  CI from 12-08 to 12-10, the SQL binding test failed once, with `Raft
+  runtime: NotReady`.
+- `checkpoint_proofs_advance_before_unrelated_queued_sql`, timing most likely:
+  one of its four variants (`rooted=false`, `Quorum`) saw no proof progress in
+  the fixed 1 s window after the source engine's release. The test doesn't
+  record whether the window expired or its poll loop failed. It passed in
+  slot 4's run and 8 of 8 alone in slot 9, and failed once in 12 CI runs,
+  with the same message for `rooted=true`.
+- `provider_journals_keep_checkpoint_and_caller_input_limits_separate`, a
+  test race with the designed settlement. Its S3 case denies archive writes,
+  checks that the original command fails ambiguous after one provider effect,
+  restores the writes and reads the original receipt, which it requires to be
+  uncertain. An RPC's unfinished receipt is due at its dispatch deadline
+  (`execution/cell_rpc.rs`), the command's 5 s. Once that passes, the effect
+  owner settles the receipt as `Interrupted` (`handoff.md`, "Unfinished
+  invocation checkpoint"). Slot 9 printed the error's `Debug`, and its one
+  failure in 16 runs was `Execution(Refused(Interrupted { checkpoints: 1,
+  .. }))` for the original command. That answer is terminal and definite: the
+  command stopped after its one checkpoint, and neither a receipt read nor a
+  resend can run it again, so exactly-once holds. The test's comment rules out
+  a fabricated result or a rerun, and this is neither. `handoff.md` records
+  that the SQL recovery fixture had the same expectation and now accepts
+  `Interrupted`. It never failed in about 14 saved CI runs of the code before
+  #369. Since #369 it failed in c3 and in 1 of 16 slot 9 runs, and passed in
+  slot 4's run.
+  #379 lets the check accept this settled answer, for the original command
+  after its one checkpoint, as well as an uncertain one.
+
+#369's 12-09 run of this binary was unfiltered, 12 tests at a time and
+without TMPDIR, and left five failures unclassified:
+`workflow_cancellation_recovers_pending_compensation` (a stack overflow),
+`ordinary_json_rpc_uses_raft_owned_context` (a same-ID replay that returned a
+different receipt), `fenced_provider_maintenance_recovers_without_application_requests`,
+`native_container_uses_shared_group_fences_and_owned_invocation_entry` and
+`sdk_queue_metrics_preserve_target_versions_and_independent_minimums`.
+- Alone at main `7619016ba` (slot 1), each passed, the JSON-RPC test 5 of 5.
+- In slot 4's whole-binary run at `e4dbd2291`, 12 tests at a time with a
+  RAM-disk TMPDIR, the shape of the 12-09 run, all five passed. That run's
+  10 failures were the coverage failures above.
+- In the chunks at `764c30894`, the JSON-RPC test passed in c1, the provider
+  and container tests in c2, the queue metrics test in c3 and the workflow
+  test in c4.
+
+The JSON-RPC test now prints both receipts when they differ (#372). No run
+showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
+
+## CG-17 main's native shards, classified — 2026-12-10
+
+### Reclaim: real, a test defect from #348
+
+- `group_reclaim_restart_keeps_history` passed all 15 of its logged CI runs
+  through 12-08 14:14Z. From 12-09 it failed 3 of 5, in about 0.1 s, with
+  `Storage(group manifest: Conflict)`: a state error, not a timeout.
+- #348 made ordinary cell mutations write their durable root lazily. The test
+  calls `recover_selected()` on the live group right after its first command
+  pair, so a lazy root write can move the selection while recovery prepares
+  it. Recovery then refuses, with that `Conflict` or with
+  `Invalid("recovery selection changed")`. Refusing a moved selection is the
+  product's contract; the test raced it.
+- Interleaved in one quiet slot, main `7619016ba` failed 2 of 60 runs (one of
+  each error) and the fix in #372 passed 60 of 60. An earlier slot failed main
+  2 of 20.
+  The fix calls `persist_roots` before pinning the old reader, as the test
+  already does before its other durable-state reads.
+
+### Split routing: real, S3 writes refused while a split child's leader attaches its archive
+
+- `old_lookup_cannot_resurrect_parent`, `shared_workers_remain_fair` and
+  `split_repairs_only_overlap` fail the same way: an S3-durable write to a new
+  split child is refused, as `HTTP 503: Unavailable` or, through the SDK,
+  `Execution(Refused(Unavailable))`.
+- Quiet local runs: at main `7619016ba`, `old_lookup` failed 6 of 8,
+  `split_repairs` 1 of 8 and `shared_workers` 3 of 3; at the head `e4dbd2291`,
+  `shared_workers` failed 3 of 3 more. Slow CI machines don't explain them.
+- All 20 failure snapshots, 13 local and 7 from CI, show the child's leader,
+  at term 2 to 4, without a published archive: 19 have no archive on the
+  leader, and one had just attached an archive that had published nothing. A
+  follower runs the child's earlier archive in every case.
+- An S3-durable command needs a ready archive on the leader that executes it.
+  `require_group` (`controller/archive/settlement.rs`) queues late discovery
+  for a leader without one and refuses with `NotReady`.
+- Split children often have unattached voters at `Retired`. During `Active`
+  the coordinator initializes each child's archive binding, and each voter's
+  transition service kicks discovery once per round (`attach-child-archive`).
+  A voter whose kicks all ran before the binding existed has no archive, and
+  nothing before `Retired` waits for each voter's attach.
+- The refusal is final. The leader's preparation loop
+  (`dispatch/command/owned.rs`) retries once on a newly observed ready cut,
+  then refuses, 1 ms after the first refusal. The reply is a definite
+  `Unavailable`, and the originating invocation retries only `NotLeader`,
+  `Overloaded` and unsent commands. The 12-10 version of this record said the
+  write's 4 attempts ended about 2.3 s into its 5 s timeout. That spacing
+  (`retry_at`, `dispatch/mutation_route.rs`) applies to leader selection; the
+  leader's definite refusal ended each of these writes at once, with most of
+  its deadline left.
+- Slot 11 ran a diagnostic build of main `10f8cfbc2` (`9b19c9239`, local
+  only) and caught five failures (`old_lookup` 3, `shared_workers` 2). Each
+  shows the gate refusing twice within 1 ms, then discovery succeeding on
+  its first attempt about 3 ms later and the archive attaching 15–21 ms
+  after that.
+- CI can't date it. Before the 12-08 shard split, the native campaign stopped
+  at its first failing binary: none of the 242 Python 3.14 native job logs of
+  failed runs from 11-18 to 12-07 reached these tests. Since 12-08 the three
+  tests failed 31 times in 18 saved job logs, main `10f8cfbc2` included, each
+  ending in `HTTP 503` `Unavailable` (17) or a non-ambiguous
+  `Execution(Refused(Unavailable))` (14).
+- Fixed in #375. When the gate refuses an S3 command while this node's
+  discovery of the group is pending, the leader waits for that discovery
+  once, inside the command's deadline, then rechecks the gate. A failed
+  discovery still refuses.
+- With the fix (`cd994b3bc`, slot 12, CI test profile, RAM-disk `TMPDIR`,
+  another session's builds running): `old_lookup` passed 2 of 4,
+  `shared_workers` 3 of 4 and `split_repairs` 2 of 2. All three failures
+  came in managed setup, not at an S3 write: each missed the operator
+  CLI's 5 s deadline, twice on the first launches of a freshly linked
+  `cellar` binary, which macOS scans first (4.6–11.5 s measured on four
+  fresh builds, 0.06 s after that), and once under memory pressure.
+
+### `configured_topology_balances_groups_and_resumes`: real, a test race
+
+- Every failure comes after the balance completes: the log prints "three
+  persisted moves", then the read of the resumed service's `automatic_topology`
+  status fails with `automatic status`. That held for all 7 CI failures, and
+  for 5 of 6 quiet local runs at the head `e4dbd2291`; the other passed. The
+  fast host loses the race more often than CI does.
+- After a resume the status is `None` until the service's first policy round.
+  The worker's `round` (`execution/service/worker.rs`) runs the policy only in
+  a round that executes no movement and has none pending, so the policy, and
+  with it the status, waits at least one service interval after the last move
+  settles. The test reads the status as soon as the copies balance, without
+  waiting for it.
+- Fixed in #376: after the resume, the test waits up to 60 s for the
+  service's first policy round to publish the status, then keeps its 150 ms
+  idle check. With the fix, 4 of 4 local runs passed (35–47 s).
+
+### `filesystem_archive_outage_movement_and_park_wake`: real, a product gap and a test defect
+
+- The step that fails is the first read after the park. `park_and_wake`
+  (`tests/support/cell_group_filesystem.rs`) parks the group, checks that no
+  voter is ready, and reads the cell's `Snapshot` through host 0 with
+  `QueryOptions::default()`: linearizable, automatic routing, a 5 s timeout
+  and 4 attempts. Every CI failure ends there with
+  `cell dispatch: replica not ready` and `Raft runtime: NotReady`.
+- The test's previous step, `move_voter`, replaces the voter after the leader
+  with member 4. When member 3 leads, member 1, host 0, leaves the group, and
+  host 0 serves the read as a router with no replica of the group.
+- `protocols.md` says a linearizable query that observes the park fence
+  "waits for a fresh quorum barrier within the original request deadline".
+  The one failure with a debug trace, in slot 6 at `764c30894`, didn't wait.
+  The three voters stepped down for the park at 21:18:36.494Z, member 2
+  campaigned at .495Z and led term 3 at .496Z, and the read failed at
+  .4975Z, about 3 ms after the park, with nearly all of its 5 s left. Member 3
+  then won term 4 at .511Z. In that run host 0 was no longer a voter.
+- The read's attempt loop traces every failed attempt (`cell read attempt
+  failed`, 208 lines in the same log), and this read traced none. Its error
+  is a runtime `NotReady`, which the invocation's routing setup can't return:
+  that setup fails with routing faults. One step before the first attempt can
+  return it on a host without the group: member selection. `automatic`
+  (`controller/query_routes.rs`) calls `members`, which asks the managed
+  router. With no router view of the group, `refresh_router` runs targeted
+  discovery, and `refresh_target` (`group_host/directory.rs`) reports every
+  discovery failure as `NotReady`. `automatic` returned that error at once,
+  while `automatic_from`, which makes every later member selection, retries it
+  within the deadline.
+- Slot 9's diagnostic build enabled discovery's debug lines and traced that
+  path. The park began at 23:57:22.302Z. Targeted discovery asked the three
+  voters for their view of the group, and each was `Unavailable` while member
+  2 campaigned and won term 3. At .3146Z discovery reported `no ready router
+  target quorum observed`, and the read returned `NotReady` at once, 13 ms
+  after the park, with no attempt traced. Member 3 won term 4 at .330Z.
+- That is the product gap. A test defect sits behind it: the fixture's hosts
+  start with no query-origin grants, so `authorize_cell_query` on a voter
+  refuses a former member's read by design. With member selection retried,
+  slot 10 forced the read through the removed host and got
+  `Raft transport: Refused` 6 of 6 times.
+- Slot 12 granted the former member a read origin on every voter and read
+  through it. Without the retry it failed 2 of 2 with `NotReady`; with the
+  retry it passed 2 of 2.
+- Local runs of the unchanged test at `e4dbd2291`, one test at a time: 2 of 4
+  passed (85.6 s and 86.2 s) and 2 failed (9.4 s and 51.6 s), all while other
+  sessions loaded the host. In slot 6 it failed once in chunk c2.
+- #374 moved the read to the lowest current voter. The test then passed 6
+  of 6 in slot 11, but its read no longer reached the product gap.
+- Fixed in #378. A read whose first member selection fails with a
+  retryable error now takes the serial lane, which retries selection within
+  the deadline and waits a share of it before each new selection. The test
+  grants the former member a read origin and reads the first wake through it
+  in every run.
+- The 12-10 version of this record missed the test defect.
+
+### `cargo_dev_restarts_preserve_state_and_refuse_invalid_candidates`: timing
+
+- The test builds its application with a nested `cargo` under `cellar dev`,
+  then waits up to 600 s for the server to print `ready` and serve the
+  expected counter (`observed` in `tests/native_dev.rs`).
+- In the 78 saved logs of failed CI jobs, it passed 8 times and failed 4.
+  Each failure is `dev never served expected (0, "v1-one", "local")`, on
+  that deadline: the two checked ended 602 s and 612 s after the test began.
+  In one the server was still building the application. In the other it had
+  just printed `ready` and had not yet served the counter.
+- At main `7619016ba`, alone in a slot with RAM-disk TMPDIR, it passed in
+  471 s. That is not a like-for-like time, because this host's Cargo shares
+  dependency builds across projects, and CI's nested build starts cold.
+- Fixed in #379: the test first runs `cellar build-dev`, the build `cellar
+  dev` runs for each candidate, outside any timed wait. That untimed build
+  takes the cold compile, so every readiness wait covers an incremental build
+  and the server's start. The deadline is unchanged.
+
+### `archive_cut_upload_survives_quorum_progress`: real, a test race
+
+- The test holds one chunk of a cut upload, checks that the captured
+  checkpoint source is still pinned, then advances the group while the
+  upload waits (`moving_upload_cut` in
+  `tests/support/cell_group_archive_publication.rs`). The upload already
+  wrote that chunk for the test's first checkpoint, so it confirms the chunk
+  with a read, and the test holds that read.
+- The upload's producer releases the source once it has read every chunk,
+  even while writes are pending (`upload` in `archive/checkpoint.rs`). The
+  fixture's checkpoint is small, and one held chunk leaves the second slot of
+  the upload's two-write window free. So the producer can read every chunk
+  and release the source before the check runs.
+- In the saved CI logs it failed once in 21 runs, with no source pinned at
+  that check. On 11-30 it failed once and then in 1 of 8 isolated reruns.
+- Fixed in #379: the test uses the upload-window test's larger images and
+  holds the confirmation reads of the first two chunks. They fill the window,
+  and with at least two more chunks behind them the producer blocks
+  mid-read, so the source stays pinned at the check and while the group
+  advances. No existing gate can hold the producer's own reads, which come
+  from local checkpoint files.
+
+## CG-17 case 14 managed Quorum Queue and SQL — 2026-12-11
+
+The eight managed Quorum executions passed at
+`067c9bc4cb2b2d175670669d168a0df365259d19` on the same native image
+`sha256:c0adbdbef2423ddfb03fef05d2b7b0cd78eae5d99c2bf36df7a0d3de699256ba`.
+The first image build stopped during a host restart. The rebuilt image
+passed the runner's source and executable checks. All eight executions
+passed on their first attempt with independent Docker voters and RustFS.
+
+| Image mode | Cells per group | Queue | SQL binding |
+| --- | ---: | ---: | ---: |
+| Extents | 1 | 409.8 s | 92.2 s |
+| Extents | 2 | 397.0 s | 95.9 s |
+| Materialized | 1 | 391.7 s | 103.4 s |
+| Materialized | 2 | 390.1 s | 102.2 s |
+
+Each execution contributed three cells, one each for SDK, native HTTP and
+Axum. An independent recheck verified all 24 cells against the exact Rust
+test output, source and binary digests, Docker event journals and result
+ledgers. It confirmed the leader kill, minority refusal, follower catch-up,
+voter replacement and retained restart. Queue observed three RF3 group
+histories per cell and SQL observed two. All voter slots exited zero at
+teardown.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-case14-iyXVUa`. The assembled
+`report/report.json` has SHA-256
+`46d20f2ee72947d514eefd04333bd6993ac92ee969d061f814166f68e8410992`.
+The independent `verified-case14.json` has SHA-256
+`f70d2f0634d453b3bd438687a987d8508f3e732ca3f4ccc6ae37e3dc3ed87fb6`.
+These are elapsed fault-schedule times. The report has diagnostic status
+and full case 14 acceptance remains open.
+
+## CG-17 case 14 managed S3 Queue and SQL — 2026-12-11
+
+The eight matching managed S3 profiles used the same source and native image
+as the Quorum campaign above. The assembled report cites 24 independently
+verified cells across SDK, native HTTP and Axum. Six profiles passed on their
+first attempt. Both failed profiles passed a fresh execution with their
+original deadlines.
+
+| Image mode | Cells per group | Queue passing time | SQL binding passing time |
+| --- | ---: | ---: | ---: |
+| Extents | 1 | 464.8 s | 173.8 s (rerun) |
+| Extents | 2 | 464.2 s | 218.6 s |
+| Materialized | 1 | 450.7 s | 205.8 s |
+| Materialized | 2 | 500.0 s (rerun) | 285.0 s |
+
+The first materialized two-cell Queue run timed out waiting for the successor
+to enter the held second delivery. On the rerun, a read-only observer sampled
+both surviving voters. The successor applied and settled both original
+messages at attempt two, then the exact test completed minority refusal,
+replacement and retained restart. The observer establishes the retry's
+sequence. The cause of the first timeout remains open.
+
+The first extent one-cell SQL run returned an ambiguous SDK write refusal.
+Reusing the same command identity eventually returned a typed interruption
+after one committed checkpoint. The run stopped before its fault schedule.
+The rerun completed the original lifecycle checks under the S3 minimum.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-case14-s3-do9ZDa`. The assembled
+`report/report.json` has SHA-256
+`79ce3e287d75d68fee71e48404672fe0597a9f815589317de19a8cdee8d16cf2`.
+The independent `verified-case14.json` has SHA-256
+`a82073102bfc1187e1fb7958e4d16dadcf79908c78859c43e6019fa28bbb6e7c`.
+The failed attempts are retained in `report/attempts.json` and their execution
+directories. The Quorum and S3 campaigns together verify 48 managed Queue
+and SQL cells at one revision. Full case 14 acceptance remains open.
+
+## CG-17 case 30 managed KV clock recheck — 2026-12-11
+
+Three occupancy-one KV clock profiles ran from
+`067c9bc4cb2b2d175670669d168a0df365259d19` on the same native Docker image
+as the case 14 campaigns above. The original clock offsets, request
+deadlines and expiry witness budget were used.
+
+| Image mode | Minimum | Elapsed | Result |
+| --- | --- | ---: | --- |
+| Extents | Quorum | 181.9 s | Passed SDK, native HTTP and Axum. |
+| Extents | S3 | 162.0 s | The group identity and term guard failed during idle expiry, before the coordinated rewind. |
+| Materialized | Quorum | 54.7 s | The first SDK KV write returned an ambiguous 504 with `Refused(Unavailable)`, before clock control began. |
+
+All three voter slots shut down with exit zero in every profile. The extent
+Quorum control completed both coordinated clock changes and the verifier
+checked expiry and rearm against the original key identities. The extent/S3
+run recorded the transfer and the successor's forward offset. The retained
+log identifies the failed guard. The changed field in the group observation
+remains unknown. Materialized Quorum failed in baseline setup.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/clock`.
+The assembled `report/report.json` has SHA-256
+`5e567e1bfc08842d02006ccc1c77320cf92269ffedbee9f20102304e64c437cd`
+and cites three of nine attempted cells. The independent `verified.json`
+has SHA-256
+`0b79563fcbd93c41dc9f4a6ca7817af8981ae94e32e2f315e0d23257c3a6b376`.
+The two first-attempt failures are retained. See the
+[rerun](#cg-17-case-30-managed-kv-clock-reruns--2026-12-11) below.
+
+## CG-17 case 14 managed KV leader matrix — 2026-12-11
+
+All 24 planned native managed KV leader profiles ran at
+`067c9bc4cb2b2d175670669d168a0df365259d19`. Each family used both image
+modes, both durability minima and occupancies one and two. An independent
+recheck accepted 22 cells from the 11 passing executions.
+
+| Entry | Passing executions | Verified public-path cells | First-attempt failures |
+| --- | ---: | ---: | ---: |
+| Ordinary KV binding | 4 of 8 | 12 | 4 |
+| Signed operator revision edits | 4 of 8 | 4 | 4 |
+| Identified stateless KV | 3 of 8 | 6 | 5 |
+
+The four ordinary KV failures occurred before the physical cut. An
+extent/S3 two-cell deployment exceeded the warm-up write's deadline. The
+other three failed on materialized SDK reads. The four signed-operator S3
+profiles passed. The Quorum profiles stopped at the pre-kill guard with a
+self-reported leader and `ready: false` after independent readback of the
+edit.
+
+Five identified KV attempts got an unresolved minority response, then
+observed the written value after recovery. A read-only observer sampled two
+materialized Quorum attempts. Committed indexes stayed constant in both
+groups across 21 samples during each single-voter interval, over 15.6 and
+16.0 seconds. Indexes advanced after another voter returned. Those samples
+establish the observed intervals. The command's exact commit point and
+original-identity recovery still need a dedicated witness. The five
+attempts retain their failures under the existing post-recovery oracle.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/leader`.
+The report SHA-256 is
+`d0f9cae7e0dc815711d8ebbf8e79d8811da68edadf39112ef106bb5ff56120f6`.
+The independent verification SHA-256 is
+`bb560ba9de2b25752a5510a16aa839537691a2f24460ec8da0c4cb6b13a35c36`.
+The report keeps all 13 failed attempts and their original deadlines.
+
+The combined source-pinned report at
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/combined/report.json`
+cites 73 of 105 attempted cells across the Queue, SQL, KV leader and KV
+clock campaigns. Its SHA-256 is
+`ae5a42253a994257100761dad95c8d864f4e4b7d16af5efacd6539c867e29197`.
+The independent `combined-verified.json` has SHA-256
+`6171d5f113fcfbd2e57846428fe73e2db7da3670c97620dc8ce0b95657f2ad2b`.
+Missing cells keep the combined report in failed status. Formal CG-17 case
+acceptance remains open.
+
+## CG-17 case 31 pinned evidence gate — 2026-12-11
+
+The exact `primitives_coverage_manifest_and_rejection` entry point passed at
+`067c9bc4cb2b2d175670669d168a0df365259d19` (one selected, zero skipped).
+It ran the catalog and Python rejection oracles from the clean checkout
+with the same verified Linux test executable as the Queue, SQL and KV
+campaigns. The catalog still identifies itself as partial. It lists 39
+entries, 3,020 symbols and 6,636 required cells. Cases 1, 3, 8, 22, 23, 24, 28
+and 29 still need required cells.
+
+The exact invocation and exit status are in
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/case31`.
+Its `output.log` has SHA-256
+`54dd90c6e6226d8ac1b0cb0dfa1236bb95864abfbfac6e9f4db3d5e405a4ad21`.
+The compiled export audit also passed on the same revision in `native`,
+`native-no-default` and `mixed` modes on aarch64-apple-darwin with Rust
+1.98.1. Each mode had 5,018 compiled symbols, with all 2,822 required Rust
+exports classified. The retained `export-audit.log` has SHA-256
+`065c6412400061a92647c7a8e4c834947497096f256861153d4bd9eb516e695d`.
+
+Full plan validation still refuses the missing historical
+`CG-01-06-gates-e32115aa-02/CG-01-record.json` custody artifact. The exact
+test pass qualifies the evidence gate's behavior. Case 31 acceptance still
+requires a reviewed inventory.
+
+## CG-17 case 14 signed KV leader readiness — 2026-12-11
+
+`6e07653d5836d93b297572b8f081a0bb4d7ba22a` makes the signed KV operator
+driver wait for the aligned leader to regain readiness after an
+independent read proved the edit. The shared pre-kill guard still checks
+the original term and group history. The change is limited to the driver.
+
+All eight managed signed-operator cells passed and were independently
+verified, covering both image modes, both durability minima and occupancies
+one and two. The four Quorum profiles that previously stopped before the cut
+passed on the first attempt. The first materialized S3 one-cell control
+returned an ambiguous operator read deadline before the physical fault.
+It passed a fresh execution with the original deadlines. The other three
+S3 controls passed on the first attempt.
+
+This run used the separately built image
+`sha256:2cf787b367ef19013e1aa0ed0e1583b4c771ebe082908381b3b9d7279905b02e`.
+Evidence at `/Volumes/Workspace/crabbuild-target/cg17-kv-operator-check-BANeCG`
+includes nine attempts. The diagnostic `report/report.json` has SHA-256
+`6f6374ce5efe240fc6342c3ee4b843aa034a5016704c4b6f07d759246741a277`.
+The independent `verified-final.json` has SHA-256
+`a51ecdb4ab99ed0820e9a34926d34d3a732623412a1d0868796d2184e2a0409a`.
+The `067c9bc4c` evidence remains a separate source-pinned report.
+
+## CG-17 case 30 managed KV clock reruns — 2026-12-11
+
+The two failed occupancy-one profiles were rerun at `067c9bc4c` with the
+original image, clock offsets, request deadlines and expiry witness budget.
+Extent/S3 passed in 204.7 s and materialized Quorum passed in 165.9 s. The
+continuation report independently verifies nine cells across those two
+profiles and the original extent/Quorum control. It retains the two failed
+first attempts.
+
+On the extent/S3 rerun, 165 read-only status samples captured the leadership
+transfer from term 2 to term 3. All 129 samples after the transfer observed
+the same successor, term and group history. The test completed expiry,
+coordinated rewind and timer rearm. The samples describe this rerun. The
+first attempt's changed group field remains unknown.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/clock-continuation`.
+The diagnostic `report/report.json` has SHA-256
+`6d3651e7524e738195c1edf21c46630d5d2f1fec0e27e36492e4ac2c3507ef4c`.
+The independent `verified-continuation.json` has SHA-256
+`9e782f40fcf01757f0b6e9ab064b933f6e0a4f7787beddbf5ff3b7779a0893fe`.
+Full case 30 still requires the remaining KV and Queue configurations and
+the Alarm, cron and Workflow drivers.
+
+## CG-17 case 5 EventStream and catalog admission — 2026-12-11
+
+All 16 managed EventStream and catalog retry profiles at `067c9bc4c`
+stopped before the Rust case command. The first voter consistently failed
+deployment validation with `event binding consumes an undeclared
+subscription`. The fixture requested `pinned` in the initial binding,
+although revision 2 is the first definition that declares that reader.
+
+`5f76a903886758b59b8053865583057680b1c284` limits the initial binding to
+its declared readers and adds the required reader and the broker's matching
+grant together in revision 2. A fixture test calls the same deployment
+validator for both occupancies and both resource selections. That exact
+test passed on the pinned fix with `cargo nextest`. The log
+`/Volumes/Workspace/crabbuild-target/cg17-event-check-DxRAFc/admission-test-retry.log`
+has SHA-256
+`9fd8f4e9763663aee5e59e347872e330a0f1b8ca98f74b3358dfa14aa3d4ec3d`.
+
+Six catalog profiles on the fixed image reached the physical test. Five
+passed and were independently verified. The extent/S3 two-cell profile
+reached retirement and the SDK returned a typed `Unavailable` refusal.
+The runner stopped after those six attempts because free space on
+`/Volumes/Workspace` had fallen below 4 GiB. Two catalog and eight
+EventStream profiles have no completed execution at this source.
+
+The built image is
+`sha256:9ffbb8babdf3e9352f8e7d97439059ea4096da62aaa0b9ac67c7bd79a7c268d5`.
+Evidence remains under
+`/Volumes/Workspace/crabbuild-target/cg17-event-check-DxRAFc`.
+The partial `report/report.json` has SHA-256
+`2dd597c8915e19b62ba1d8aac951d72c4302a1fee5420dcc1a01291e3a04ea8d`.
+The independent `verified.json` has SHA-256
+`5825dde2a6ee6cadf5fb063fc3ca17a4c32501e0eb774458cba35741f9f2c5d6`.
+
+## CG-17 managed Queue, EventStream and SQL retry matrix — 2026-12-11
+
+All 32 selected profiles ran through the pinned Docker runner at
+`067c9bc4cb2b2d175670669d168a0df365259d19`. The SQL and Queue passes were
+independently rechecked against the exact command, physical journal and
+ledgers on SDK, native HTTP and Axum.
+
+| Case and entry | Passing profiles | Verified cells |
+| --- | ---: | ---: |
+| 4, Queue | 3 of 8 | 9 |
+| 5, EventStream and catalog | 0 of 16 | 0 |
+| 26, SQL binding | 8 of 8 | 24 |
+
+The Queue passes were extent/Quorum at occupancies one and two and
+materialized/S3 at occupancy two. In extent/S3 at occupancy one, the
+scheduled leader kill completed. During recovery, the two live voters
+self-fenced within 189 ms of each other after lease renewals exceeded
+their 2.5-second bound. The observation endpoint then refused the connection.
+The source of the lease-renewal delay remains open. The other four failures
+were a missing reply cut, a `VersionUnavailable` metrics read, an ambiguous
+baseline send refusal and a baseline drain deadline. The EventStream and
+catalog profiles stopped at the admission error above.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/retry`.
+The assembled `report/report.json` has SHA-256
+`61a844fd3fdee9eb6a30454c52179ae98007b9342770a05e8756fdb7b6ca9c1b`.
+The independent `verified-continuation.json` has SHA-256
+`7c9d882b4e9d47e81958f3471bb7f8532a7c6540384242c7eea4b3aa2f4ec66f`.
+
+The extended combined report for `067c9bc4c` independently verifies 112
+of 185 attempted cells across 41 of 75 profiles. It retains 79 attempts,
+including the first failures of profiles that later passed. Its status
+is failed because 34 selected profiles have no passing attempt on this
+source. The report is
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/extended/report/report.json`,
+SHA-256
+`cec589af05903f33167b129ca227aadb056effc9663ec968af58bed5bc8dce54`.
+The independent verification is `extended/verified.json`, SHA-256
+`40fe2922947dda38853c2c8409895f0426172a254ece54fc993fe33dadc35fa1`.
+Throughput and latency qualification requires the measured CG-15 profiles.

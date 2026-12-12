@@ -30,6 +30,8 @@ mod kv;
 mod outbox;
 #[path = "queues/main.rs"]
 mod queues;
+#[path = "repository/main.rs"]
+mod repository;
 #[path = "team-services/main.rs"]
 mod services;
 #[path = "sql/main.rs"]
@@ -98,6 +100,7 @@ async fn dispatch(context: Context, invocation: Invocation) -> Result<Output> {
                 }
                 "facets" => support::route(&context, request, "SUPERVISORS").await,
                 "notebooks" => support::route(&context, request, "NOTEBOOKS").await,
+                "repos" => support::route(&context, request, "REPOSITORIES").await,
                 "tenants" => tenants::fetch(&context, request).await,
                 "outbox" => support::route(&context, request, "OUTBOX").await,
                 "agents" => support::route(&context, request, "AGENTS").await,
@@ -137,6 +140,9 @@ fn application() -> Result<Arc<dyn Application>> {
         .cell("Outbox", |_, _| Ok(support::cell(outbox::Outbox)))?
         .cell("Agent", |_, _| Ok(support::cell(agent::Agent)))?
         .cell("Notebook", |_, _| Ok(support::cell(filesystem::Notebook)))?
+        .cell("Repository", |_, _| {
+            Ok(support::cell(repository::Repository))
+        })?
         .filesystem("Notebook", cellar::sdk::filesystem::Policy::default())?
         .workflow("Report", |context, event, steps| {
             Box::pin(workflow::run(context, event, steps))
@@ -168,6 +174,7 @@ const SCRIPTS: &[&str] = &[
     "native-transactional-outbox",
     "native-durable-agent",
     "native-filesystem",
+    "native-repository",
 ];
 
 fn main() -> Result<()> {

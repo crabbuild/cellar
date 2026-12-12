@@ -47,6 +47,8 @@ pub(super) struct Pack {
     pub records: Box<[Record]>,
     // A completed barrier from this owner, never an integrity cache.
     pub persisted: AtomicBool,
+    // Remains set while a deferred barrier owns this pack, including in-flight sync.
+    pub owed: AtomicBool,
 }
 
 pub(super) struct Pending {
@@ -142,6 +144,7 @@ pub(super) fn open(
         length,
         records: records.into_boxed_slice(),
         persisted: AtomicBool::new(false),
+        owed: AtomicBool::new(false),
     })
 }
 

@@ -4,7 +4,12 @@
 //! key outside every voter/operator mount and signs only after destructive fencing.
 //! The library intentionally does not embed this fixture's trust configuration.
 use anyhow::{ensure, Context, Result};
-use cellar::sdk::consensus::{verification::Catalog, *};
+use cellar::raft::hosting::{
+    ArchiveLimits, ArchiveReference, BirthProposal, CatalogOptions, DisasterFenceAuthority,
+    DisasterFenceRequest, DisasterRecoveryRequest, InitialMember,
+};
+use cellar::raft::verification::Catalog;
+use cellar::sdk::consensus::*;
 use futures_util::future::BoxFuture;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -14,7 +19,7 @@ const PURPOSE: &[u8] = b"cellar-docker-disaster-fence-1\0";
 
 pub fn node_id(node: u8, generation: u8) -> Result<NodeId> {
     ensure!(
-        generation <= 1 && (1..=5).contains(&node),
+        generation <= 1 && (1..=6).contains(&node),
         "invalid fixture identity"
     );
     Ok(NodeId::new([node + generation * 32; 16])?)

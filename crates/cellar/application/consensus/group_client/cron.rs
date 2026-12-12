@@ -93,7 +93,7 @@ impl RaftCells {
             let work = async {
                 for (cell, creation) in cells {
                     loop {
-                        if owner.is_closed() {
+                        if RaftCellsOperator::new(&owner).is_closed() {
                             return;
                         }
                         match owner.enroll_cron(&cell, creation).await {

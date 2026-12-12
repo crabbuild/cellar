@@ -71,7 +71,7 @@ cargo build -p cellar-main --bin cellar --example python-package-qualification -
 "$PYO3_PYTHON" tools/python/environment.py verify "$CELLAR_PYTHON_INVENTORY"
 ```
 
-Use the checkout's Rust toolchain and unique writable target directory from
+Use the checkout's Rust toolchain and the build rules in
 [AGENTS.md](../../AGENTS.md). Keep bytecode writes disabled throughout building;
 Python probes can otherwise mutate the tree after capture. The runtime disables
 bytecode writes independently. Do not install or edit packages after capture.

@@ -36,8 +36,8 @@ Use SDK contexts and handles for operations that require runtime authority.
 
 The [primitives example](examples/primitives.rs) compresses text, computes a
 SHA-256 digest, matches an upload route and round-trips a multipart form.
-Run it from the repository root after configuring the checkout-specific target
-directory in [build guidance](../../AGENTS.md#build-and-validation):
+Run it from the repository root, following
+[build guidance](../../AGENTS.md#build-and-validation):
 
 ```sh
 cargo run -p cellar-native --example primitives --locked

@@ -4,7 +4,7 @@
 //! that publication or fences its pending ticket before allocating again.
 use super::reuse::{Admission, Eligibility};
 use super::*;
-use crate::raft::cell_groups::archive::CellGroupArchiveReservationRenewal;
+use crate::raft::cell_groups::archive::CellGroupArchiveAllocationPlan;
 use crate::raft::cell_groups::archive::ObjectReuse;
 use journal::{Journal, Pending, Record};
 
@@ -289,6 +289,18 @@ pub(super) enum Maintenance {
     PublicationRequired,
 }
 
+/// The durable root after persisting any lazily applied successor, so a quiet
+/// decision never misses an applied update its next intent could combine.
+async fn persisted_root(runtime: &CellGroupRuntime, group: GroupHistory) -> Result<GroupManifest> {
+    let _ = runtime.persist_root(group).await;
+    runtime
+        .log()
+        .cell_group(&group)
+        .and_then(|group| group.group_manifest())
+        .map_err(|error| Error::Runtime(error.into()))?
+        .ok_or(Error::Runtime(RuntimeError::NotReady))
+}
+
 /// Quiet predecessor release owns no new ticket, image or archive proof. Clear
 /// its durable debt while still quiet; if apply advances during I/O, the next
 /// intent combines that update with its existing barrier. A crash retries the
@@ -307,12 +319,7 @@ pub(super) async fn maintain(
         return Ok(Maintenance::PublicationRequired);
     };
     let retirement = retire(context, execution, &mut record).await?;
-    let current = runtime
-        .log()
-        .cell_group(&context.registry.route().history)
-        .and_then(|group| group.group_manifest())
-        .map_err(|error| Error::Runtime(error.into()))?
-        .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+    let current = persisted_root(runtime, context.registry.route().history).await?;
     if current.position().index <= published.position().index {
         retirement.flush(context, execution, &record).await?;
     }
@@ -384,6 +391,7 @@ pub(super) async fn drive(
         .map_err(CellGroupArchiveBindingError::from)?;
     let mut record = load(context, execution).await?;
     let mut retirement = retire(context, execution, &mut record).await?;
+    tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "predecessor-checked");
     let allocation_ready = retirement != Retirement::Retained;
     if let Some(head) = record.head.as_ref().filter(|head| {
         demand.outputs
@@ -421,12 +429,7 @@ pub(super) async fn drive(
             .as_ref()
             .filter(|coverage| record.head.as_ref() == Some(coverage.hold()))
         {
-            let current = runtime
-                .log()
-                .cell_group(&registration.birth.route().history)
-                .and_then(|group| group.group_manifest())
-                .map_err(|error| Error::Runtime(error.into()))?
-                .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+            let current = persisted_root(runtime, registration.birth.route().history).await?;
             if coverage.marker().position().index >= current.position().index {
                 retirement.flush(context, execution, &record).await?;
                 return Ok(Outcome::Verified(Driven {
@@ -505,12 +508,7 @@ pub(super) async fn drive(
         retirement = Retirement::Unchanged;
     }
     if matches!(record.pending, Pending::None) {
-        let current = runtime
-            .log()
-            .cell_group(&registration.birth.route().history)
-            .and_then(|group| group.group_manifest())
-            .map_err(|error| Error::Runtime(error.into()))?
-            .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+        let current = persisted_root(runtime, registration.birth.route().history).await?;
         if let Some(head) = &record.head {
             // Only this owner's prior physical verification enables the quiet
             // maintenance path. Restart/initial activation has no observation,
@@ -574,39 +572,22 @@ pub(super) async fn drive(
                 .await
                 .map_err(Error::Runtime)?
                 .role
-                == crate::application::consensus::RaftReplicaRole::Leader;
-        record.pending = match context.registry.prepare_acquire(execution).await {
-            Ok(intent) => {
-                let selected = intent.acquire_marker()?;
-                let newer_prefix = !publishing
-                    && selected.route() == current.route()
-                    && selected.position().index < current.position().index
-                    && record.head.as_ref().is_none_or(|head| {
-                        selected.position().index > head.marker().position().index
-                    });
-                if selected == &current || newer_prefix {
-                    Pending::Acquire(intent)
-                } else if publishing {
-                    Pending::Reserve(context.registry.prepare_upload(execution).await?)
-                } else {
-                    return Err(CellGroupArchiveError::Busy.into());
-                }
-            }
-            Err(CellGroupArchiveError::Unconfirmed) => {
-                // A late-bound archive may have no published prefix while its
-                // only attached replica is a follower. Bootstrap through the
-                // ordinary journaled reservation and verified publication; the
-                // registry CAS, not this role sample, grants archive authority.
-                let intent = context.registry.prepare_upload(execution).await?;
-                if !publishing {
-                    // Another publisher may have advanced between the two
-                    // observations. A follower's bootstrap intent must still
-                    // reserve against no predecessor, including at its CAS.
-                    intent.require_initial_upload()?;
-                }
-                Pending::Reserve(intent)
-            }
-            Err(error) => return Err(error.into()),
+                == crate::raft::hosting::RaftReplicaRole::Leader;
+        let allocation = context
+            .registry
+            .prepare_archive_allocation(execution, publishing, |selected| {
+                selected == &current
+                    || (!publishing
+                        && selected.route() == current.route()
+                        && selected.position().index < current.position().index
+                        && record.head.as_ref().is_none_or(|head| {
+                            selected.position().index > head.marker().position().index
+                        }))
+            })
+            .await?;
+        record.pending = match allocation {
+            CellGroupArchiveAllocationPlan::Acquire(intent) => Pending::Acquire(intent),
+            CellGroupArchiveAllocationPlan::Upload(intent) => Pending::Reserve(intent),
         };
         store(context, execution, &record).await?;
     }
@@ -633,12 +614,7 @@ pub(super) async fn drive(
                 if !renewed =>
             {
                 context.authority.require_current().await?;
-                let current = runtime
-                    .log()
-                    .cell_group(&registration.birth.route().history)
-                    .and_then(|group| group.group_manifest())
-                    .map_err(|error| Error::Runtime(error.into()))?
-                    .ok_or(Error::Runtime(RuntimeError::NotReady))?;
+                let current = persisted_root(runtime, registration.birth.route().history).await?;
                 let Some(successor) = context
                     .registry
                     .renew_superseded_reservation(execution, &intent, &current)
@@ -649,8 +625,8 @@ pub(super) async fn drive(
                     return Err(error.into());
                 };
                 record.pending = match successor {
-                    CellGroupArchiveReservationRenewal::Acquire(intent) => Pending::Acquire(intent),
-                    CellGroupArchiveReservationRenewal::Upload(intent) => Pending::Reserve(intent),
+                    CellGroupArchiveAllocationPlan::Acquire(intent) => Pending::Acquire(intent),
+                    CellGroupArchiveAllocationPlan::Upload(intent) => Pending::Reserve(intent),
                 };
                 // Journal before the successor CAS. A crash can replay only
                 // this exact allocation; the superseded slot stays consumed.
@@ -732,6 +708,7 @@ pub(super) async fn drive(
         intent: publication.intent().clone(),
     };
     store(context, execution, &record).await?;
+    tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "publication-intent-stored");
     let coverage = publication.commit(execution).await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "published");
     select(

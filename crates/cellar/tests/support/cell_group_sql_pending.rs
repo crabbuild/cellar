@@ -2,6 +2,7 @@
 
 //! Repeated progress must not requeue SQL for the same live pending producer.
 use super::*;
+use cellar::raft::hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn calls(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {
@@ -91,10 +92,7 @@ pub(crate) async fn pending_progress(rooted: bool) -> Result<()> {
                 .err()
                 .context("pending command resolved")?;
             anyhow::ensure!(error.ambiguous);
-            anyhow::ensure!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Uncertain)
-            ));
+            anyhow::ensure!(error.cause.is_uncertain());
             anyhow::ensure!(pool.usage()?.active_cells == 1);
         }
         let after = fixture.cluster.voters[0].log.performance_snapshot();
@@ -305,7 +303,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::sync_channel(1);
     let release = ReleaseWork(Some(release));
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = wait.recv_timeout(Duration::from_secs(15));
     }));
@@ -383,10 +381,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
         .err()
         .context("stale observation resolved a command")?;
     anyhow::ensure!(error.ambiguous);
-    anyhow::ensure!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Execution(ExecutionError::Uncertain)
-    ));
+    anyhow::ensure!(error.cause.is_uncertain());
     anyhow::ensure!(pool.usage()?.active_cells == 1);
     let after = fixture.cluster.voters[0].log.performance_snapshot();
     let work = (|| -> Result<()> {
@@ -402,10 +397,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
         .await
         .err()
         .context("unapplied term resolved a command")?;
-    anyhow::ensure!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::NotReady)
-    ));
+    anyhow::ensure!(error.cause.is_not_ready());
     let target = fixture.runtimes[1]
         .status(route.history)
         .await?

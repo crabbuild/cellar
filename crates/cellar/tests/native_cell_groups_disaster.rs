@@ -5,9 +5,10 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::*;
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::*;
 use cellar::sdk::{consensus::*, *};
-use managed_fixture::{fault, limits, request, start_node, Fixture, TIMEOUT};
+use managed_fixture::{fault, request, start_node, Fixture, TIMEOUT};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -130,10 +131,37 @@ async fn managed_stable_disaster_restores_all_cells() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(bootstrap::transition::merge::stable::qualify(
             rooted,
+            Durability::Quorum,
             Arc::new(catalog_fault::Store::default()),
         ))
         .await
         .with_context(|| format!("stable managed disaster, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_stable_disaster_preserves_late_archive_write() -> Result<()> {
+    for rooted in [false, true] {
+        for (minimum, cohort) in [
+            (Durability::Quorum, "disaster-late-archive-quorum"),
+            (Durability::S3, "disaster-late-archive-s3"),
+        ] {
+            Box::pin(with_operator_store(cohort, rooted, |store| {
+                bootstrap::transition::merge::stable::qualify(
+                    rooted,
+                    minimum,
+                    Arc::new(catalog_fault::Store::around(store)),
+                )
+            }))
+            .await
+            .with_context(|| {
+                format!(
+                    "RustFS stable late-archive recovery, extents={rooted}, minimum={minimum:?}"
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -395,7 +423,7 @@ async fn qualify_failure_observations(extra_nodes: &[u8]) -> Result<()> {
                     node.shutdown(ShutdownMode::Preserve).await?,
                     NodeOutcome::Stopped(_)
                 ));
-                Ok::<_, anyhow::Error>(host.close().await?)
+                Ok::<_, anyhow::Error>(RaftCellsOperator::new(host).close().await?)
             }),
     )
     .await;

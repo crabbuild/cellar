@@ -29,7 +29,7 @@ pub(super) fn register(class: RaftClass) -> Result<RaftClass> {
             storage.tx(|tx| {
                 tx.delete_all()?;
                 ensure!(tx.get_json("value")?.is_none());
-                ensure!(tx.sql("SELECT * FROM counter", &[]).is_err());
+                ensure!(tx.storage().sql("SELECT * FROM counter", &[]).is_err());
                 tx.put_json("rolled-erase", &json!(true))?;
                 tx.rollback()
             })?;
@@ -106,9 +106,11 @@ pub(super) async fn exercise(
         )
         .await
         .expect_err("application rejects the erased private image");
-    ensure!(rejected
+    // A dispatch failure's text names only its condition; the application's
+    // rejection is in its source chain.
+    ensure!(anyhow::Chain::new(&rejected).any(|cause| cause
         .to_string()
-        .contains("reject the erased private image"));
+        .contains("reject the erased private image")));
     first
         .command(&first.contract("EraseRollback")?, Vec::new(), options(1)?)
         .await?;

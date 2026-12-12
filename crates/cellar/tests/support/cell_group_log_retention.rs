@@ -171,6 +171,8 @@ pub(crate) async fn retained_log_admission(rooted: bool) -> Result<()> {
     // Only actual selected local checkpoints retire debt. Use the original
     // one-source pool and wait for each physical publication before recapture.
     let checkpoints = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    // Capture reads the durable root, which follows lazily applied mutations.
+    fixture.persist_roots(route.history).await?;
     for node in 0..3 {
         let source = fixture.runtimes[node]
             .capture_checkpoint(route.history, &checkpoints)

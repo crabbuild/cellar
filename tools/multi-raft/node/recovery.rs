@@ -49,7 +49,7 @@ pub(super) async fn seed(
         options.generation == 1 && !options.retained,
         "fresh target seed required"
     );
-    let app = service::application()?;
+    let app = service::application(config.facets)?;
     let directory = config.directory(domain, app.class.schema_digest()).await?;
     let proof = Box::pin(fenced(domain, config, &options.data, &directory)).await?;
     let route = proof.request().replacement().route().clone();
@@ -87,11 +87,11 @@ pub(super) async fn operator(
     options: &Options,
     action: &str,
 ) -> Result<()> {
-    let app = service::application()?;
+    let app = service::application(config.facets)?;
     let schema = app.class.schema_digest();
     if action == "init" {
         let catalog = Catalog::new(config.store()?, Default::default())?;
-        let namespace = catalog.open_namespace(config::namespace(schema)?).await?;
+        let namespace = catalog.open_namespace(config.namespace(schema)?).await?;
         let directory = RangeDirectory::new(namespace, Default::default())?;
         let birth = directory.prepare_group_birth(config.spec(0)?)?;
         directory.reserve_group_birth(&birth).await?;

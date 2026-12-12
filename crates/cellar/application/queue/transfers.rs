@@ -22,6 +22,11 @@ const NEXT_RETRY_RAFT: &str = "SELECT leased_until FROM __sys_queue_messages
      WHERE dlq_target IS NOT NULL
      ORDER BY COALESCE(leased_until, -9223372036854775808),seq LIMIT 1";
 
+const NEXT_RETENTION: &str = "SELECT enqueued_at FROM __sys_queue_messages
+     INDEXED BY __sys_queue_messages_moving_retention
+     WHERE dlq_target IS NOT NULL AND purge_on_settle=0
+     ORDER BY enqueued_at,seq LIMIT 1";
+
 /// Stamp new native work with its ready time so continual arrivals cannot
 /// displace an older expired retry. Consumer lease IDs remain absent. Fleet
 /// retains its existing immediate-dispatch representation and ordering.
@@ -58,6 +63,7 @@ pub(super) fn pending(
 pub(super) fn claim<'a>(
     storage: &Storage,
     rows: &[&'a SqlRow],
+    cutoff: i64,
     at: i64,
     until: i64,
 ) -> Result<Vec<&'a SqlRow>> {
@@ -66,11 +72,12 @@ pub(super) fn claim<'a>(
         let mut claimed = Vec::new();
         for row in rows {
             // An earlier target group can have parked this invocation. A
-            // successor writer may have deleted, replaced or claimed this row.
+            // successor may have changed the row, or retention may have elapsed.
             let changed = storage.system_sql(
                 "UPDATE __sys_queue_messages SET leased_until=?
                  WHERE seq=? AND dlq_target=? AND dlq_transfer_id=? AND transfer_kind=?
                    AND lease_id IS NULL AND (leased_until IS NULL OR leased_until<=?)
+                   AND enqueued_at>?
                  RETURNING seq",
                 &[
                     until.into(),
@@ -79,6 +86,7 @@ pub(super) fn claim<'a>(
                     text(row, "dlq_transfer_id")?.into(),
                     text(row, "transfer_kind")?.into(),
                     at.into(),
+                    cutoff.into(),
                 ],
             )?;
             if !changed.is_empty() {
@@ -87,6 +95,14 @@ pub(super) fn claim<'a>(
         }
         Ok(claimed)
     })
+}
+
+pub(super) fn retention_deadline(storage: &Storage, retention_ms: i64) -> Result<Option<i64>> {
+    storage
+        .system_sql(NEXT_RETENTION, &[])?
+        .first()
+        .map(|row| number(row, "enqueued_at").map(|enqueued| enqueued.saturating_add(retention_ms)))
+        .transpose()
 }
 
 pub(super) fn next_retry(storage: &Storage, at: i64) -> Result<Option<i64>> {

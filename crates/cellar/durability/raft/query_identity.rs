@@ -61,6 +61,8 @@ enum Purpose {
     CommandProbe,
     BindingRetirement,
     BindingReservation,
+    BindingAbort,
+    BindingRetireReservation,
     BindingPrepare,
     BindingCommand,
     BindingEventCommand,
@@ -68,6 +70,7 @@ enum Purpose {
     EventQuery,
     QueueQuery,
     QueueMetricsQuery,
+    OperatorQuery,
     Enrollment,
     Receipt,
     Name,
@@ -247,6 +250,16 @@ impl QueryRoute {
         self.purpose == Purpose::QueueMetricsQuery
     }
 
+    pub fn for_operator_query(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::OperatorQuery;
+        Ok(self)
+    }
+
+    pub fn is_operator_query(&self) -> bool {
+        self.purpose == Purpose::OperatorQuery
+    }
+
     pub fn for_command_probe(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::CommandProbe;
@@ -274,6 +287,26 @@ impl QueryRoute {
     pub fn for_binding_reservation(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::BindingReservation;
+        Ok(self)
+    }
+
+    pub(crate) fn is_binding_abort(&self) -> bool {
+        self.purpose == Purpose::BindingAbort
+    }
+
+    pub(crate) fn for_binding_abort(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::BindingAbort;
+        Ok(self)
+    }
+
+    pub(crate) fn is_binding_retire_reservation(&self) -> bool {
+        self.purpose == Purpose::BindingRetireReservation
+    }
+
+    pub(crate) fn for_binding_retire_reservation(mut self) -> Result<Self, TransportError> {
+        self.decode_shared()?;
+        self.purpose = Purpose::BindingRetireReservation;
         Ok(self)
     }
 
@@ -327,9 +360,12 @@ impl QueryRoute {
             || self.is_event_query()
             || self.is_queue_query()
             || self.is_queue_metrics_query()
+            || self.is_operator_query()
             || self.is_command_probe()
             || self.is_binding_retirement()
             || self.is_binding_reservation()
+            || self.is_binding_abort()
+            || self.is_binding_retire_reservation()
             || self.is_binding_prepare()
             || self.is_enrollment()
             || self.is_receipt()

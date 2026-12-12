@@ -16,6 +16,8 @@
 //! either, so it refuses once the estimate reaches its deadline, well before
 //! the response deadline whose expiry would report the wait as ambiguous.
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{Condvar, Mutex};
 
 /// Holds the next command callback on its SQL worker until released.
@@ -94,7 +96,8 @@ impl Drop for ArchivePause {
 }
 
 fn counter(host: &RaftCells, name: &str) -> Result<u64> {
-    host.performance()
+    RaftCellsOperator::new(host)
+        .performance()
         .counters
         .iter()
         .find(|counter| counter.name == name)
@@ -104,7 +107,14 @@ fn counter(host: &RaftCells, name: &str) -> Result<u64> {
 
 async fn ordinary_items(host: &RaftCells, items: usize) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
-        while host.resource_usage().host.controller.ordinary.items != items {
+        while RaftCellsOperator::new(host)
+            .resource_usage()
+            .host
+            .controller
+            .ordinary
+            .items
+            != items
+        {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -116,8 +126,8 @@ async fn ordinary_items(host: &RaftCells, items: usize) -> Result<()> {
 fn outcome(error: &CellCommandError) -> (bool, String) {
     let refused = matches!(error.cause.refusal(), Some(CommandFailure::Overloaded))
         || matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         );
     (refused && !error.ambiguous, format!("{error}"))
 }

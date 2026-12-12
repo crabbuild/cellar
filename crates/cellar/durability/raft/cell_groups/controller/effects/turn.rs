@@ -5,7 +5,7 @@
 use super::*;
 use crate::raft::cell_groups::{
     CellCommandRequest, CellCommandResponse, CellEffectAuthority, CellReadConsistency,
-    CellRoutingLimits, EffectSummary,
+    CellRoutingLimits, DispatchFailure, DispatchFault, EffectSummary,
 };
 use crate::raft::effects::{outbox, scan::DueEffect, RaftDeliveryRequest, RaftEffectSink};
 use cellar_logic::consensus::{CommandFailure, CommandId, Durability};
@@ -23,6 +23,7 @@ pub(super) enum Error {
     BindingRetirement(anyhow::Error),
     BindingAllocator(Box<crate::raft::cell_groups::CellDispatchError>),
     BindingReceipt(Box<crate::raft::cell_groups::CellDispatchError>),
+    InvocationSettlement(Box<crate::raft::cell_groups::CellDispatchError>),
     Effect(CommandFailure),
     Invalid(&'static str),
 }
@@ -36,6 +37,7 @@ impl std::fmt::Display for Error {
             Self::BindingRetirement(e) => write!(f, "binding retirement: {e:#}"),
             Self::BindingAllocator(e) => write!(f, "binding settlement allocator: {e}"),
             Self::BindingReceipt(e) => write!(f, "binding recovery receipt: {e}"),
+            Self::InvocationSettlement(e) => write!(f, "invocation expiry: {e}"),
             Self::Effect(e) => std::fmt::Display::fmt(e, f),
             Self::Invalid(e) => f.write_str(e),
         }
@@ -125,21 +127,30 @@ pub(super) fn callback_admissible(
     }
 }
 
-fn native_callback_only(class: &RaftClass, effects: EffectSummary) -> bool {
+fn native_callback_only(class: &RaftClass, effects: EffectSummary, now: u64) -> bool {
     // KV service operations and admitted KV bindings can journal payload
     // dependencies. Their retirement is not represented in EffectSummary, so
     // those cells must retain discovery even after their callback's SQL joins.
+    // Without a pending call, the call hint is an owned invocation's deadline:
+    // the scan's only work for it is that expiry, once due.
     class.name() != crate::deploy::KV_CLASS
         && class
             .cell_binding_classes()
             .is_none_or(|classes| !classes.contains(crate::deploy::KV_CLASS))
         && class.alarm_limits().is_none()
         && effects.next_alarm_unix_millis.is_some()
-        && effects.next_call_unix_millis.is_none()
+        && effects.next_call_unix_millis.is_none_or(|due| due > now)
         && effects.next_outbox_unix_millis.is_none()
         && effects.pending_calls == 0
         && effects.pending_outbox == 0
         && effects.pending_inbox == 0
+}
+
+fn wraps_effect_cursor(after: Option<&CellId>, cell: &CellHistory) -> bool {
+    use crate::application::consensus::cell_routing_key;
+    after.is_some_and(|after| {
+        cell_routing_key(cell.namespace, &cell.cell) <= cell_routing_key(cell.namespace, after)
+    })
 }
 
 pub(super) async fn run(
@@ -149,11 +160,13 @@ pub(super) async fn run(
     shared: &Arc<Shared>,
     reservation: crate::raft::budget::Permit,
     cursor: &mut Option<CellId>,
+    recovery_preference: &mut RecoveryScanPreference,
 ) -> Result<bool, Error> {
     open(shared)?;
+    let now = wall()?;
     let Some(execution) = shared
         .runtime
-        .next_effect(group, wall()?, after)
+        .next_effect(group, now, after.clone())
         .await
         .map_err(Error::Runtime)?
     else {
@@ -163,6 +176,11 @@ pub(super) async fn run(
         return Err(Error::Invalid("effect group schema"));
     }
     let cell = execution.cell().version.history.clone();
+    // Each pass gives one recovery lane priority regardless of what the
+    // previous pass committed. A full ordinary bank cannot mask due recovery.
+    if wraps_effect_cursor(after.as_ref(), &cell) {
+        *recovery_preference = recovery_preference.next();
+    }
     *cursor = Some(cell.cell.clone());
     // One physically retained callback already excludes another native work
     // command for this cell, and admission refuses while every node callback
@@ -175,7 +193,7 @@ pub(super) async fn run(
     // Independent alarm capabilities, possible KV payload retirement and any
     // binding/outbox/inbox work keep the ordinary scan; its exact callback
     // check and atomic slot admission remain below as well.
-    if native_callback_only(&registration.class, execution.cell().effects)
+    if native_callback_only(&registration.class, execution.cell().effects, now)
         && !callback_admissible(&shared.callback_cells, &cell, cursor)?
     {
         return Ok(false);
@@ -246,6 +264,7 @@ pub(super) async fn run(
             authority,
             registration.class.clone(),
             wall()?,
+            *recovery_preference,
             reservation,
         )
         .await
@@ -256,9 +275,36 @@ pub(super) async fn run(
         _reservation: metadata,
         ..
     } = *scan.into_scan();
-    let Some(mut due) = due else {
-        return Ok(false);
+    let mut due = match due {
+        Some(DueEffect::Invocation(staged)) => {
+            use crate::raft::cell_groups::CellDispatchError;
+            let expiry_deadline = clock(shared)?
+                .checked_add(registration.options.operation_timeout_ms)
+                .ok_or(Error::Invalid("invocation expiry deadline"))?;
+            super::super::binding_settlement::expire_invocation(
+                shared,
+                &registration.dispatcher,
+                options,
+                &execution,
+                staged,
+                expiry_deadline,
+            )
+            .await
+            .map_err(|error| match error {
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => {
+                    Error::Runtime(error)
+                }
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(error))) => {
+                    Error::Execution(error)
+                }
+                other => Error::InvocationSettlement(Box::new(other)),
+            })?;
+            return Ok(true);
+        }
+        Some(due) => due,
+        None => return Ok(false),
     };
+    let next = next.ok_or(Error::Invalid("effect system command ID missing"))?;
     if let DueEffect::Binding(pending) = &due {
         if let Some(reference) = &pending.recovery {
             super::binding_receipts::resume(
@@ -335,15 +381,17 @@ pub(super) async fn run(
         .ok_or(Error::Invalid("local effect receipt"))?;
     match due {
         DueEffect::Binding(pending) => {
-            check_result(receipt.result())?;
-            if receipt.result() == [0] {
+            use crate::storage::raft_binding_recovery::ClaimOutcome;
+            let outcome = ClaimOutcome::from_result(receipt.result())
+                .ok_or(Error::Invalid("binding claim receipt output"))?;
+            if outcome == ClaimOutcome::Gone {
                 return Ok(false);
             }
             let route = execution.route().clone();
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
                 .map_err(Error::Runtime)?;
-            let reference = super::binding_receipts::receipt_reference(local, false);
+            let reference = super::binding_receipts::receipt_reference(local, false, outcome);
             // Release the source proof's SQL/archive response slot before a
             // loopback target needs the same admission bank.
             drop(receipt);
@@ -364,10 +412,13 @@ pub(super) async fn run(
             .await?;
             Ok(true)
         }
-        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Invocation { .. } => {
+        DueEffect::Alarm(_) | DueEffect::Work { .. } => {
             check_result(receipt.result())?;
             Ok(true)
         }
+        DueEffect::Invocation(_) => Err(Error::Invalid(
+            "invocation expiry used the system command path",
+        )),
         DueEffect::Delivery {
             selected,
             definition,

@@ -4,6 +4,7 @@
 use super::*;
 use crate::raft::fleet_stop::FleetStopAction;
 use crate::raft::host::{FleetMembershipConfiguration, RaftHostObservation};
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{FleetMembershipPermit, FleetMembershipStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -160,7 +161,7 @@ async fn physical_inner(
     if let Some(local) = local {
         local.check(&request.selector)?;
     } else {
-        let accepted = observer
+        let accepted = RaftCellsOperator::new(observer)
             .request_peer_fleet_stop(request.clone(), basis.revision, deadline.remaining()?)
             .await?;
         if accepted.action() != FleetStopAction::Quiesce
@@ -172,7 +173,7 @@ async fn physical_inner(
         }
     }
     let started = now(catalog)?;
-    let observed = observer
+    let observed = RaftCellsOperator::new(observer)
         .inspect_peer_physical_inventory(target, basis.revision, deadline.remaining()?)
         .await
         .map_err(FleetCatalogError::Observation)?;
@@ -374,7 +375,7 @@ pub(in crate::raft::fleet_catalog::maintenance) fn observe_current_voting<'a>(
                 .checked_div(shares)
                 .filter(|budget| budget.as_millis() > 0)
                 .ok_or(FleetCatalogError::Unconfirmed)?;
-            let observation = observer
+            let observation = RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     peer,
                     authorization.clone(),

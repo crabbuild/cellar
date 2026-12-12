@@ -49,6 +49,11 @@ class PackageProfiles(unittest.TestCase):
                     deployed = []
 
                     def output(command, **kwargs):
+                        if command[:2] == ["cargo", "metadata"]:
+                            # Binaries follow Cargo's report, not CARGO_TARGET_DIR.
+                            self.assertEqual(kwargs["cwd"], package_example.ROOT)
+                            self.assertFalse(prefix.exists())
+                            return json.dumps({"target_directory": str(target)})
                         if command[:3] == ["uv", "python", "find"]:
                             self.assertEqual(command[-1], runtime)
                             self.assertEqual(kwargs["env"]["UV_PYTHON_INSTALL_DIR"], str(prefix / "runtime"))
@@ -88,7 +93,8 @@ class PackageProfiles(unittest.TestCase):
                             "--runtime", runtime, "--version", "test-v2"]
                     if profile is not None:
                         argv.extend(["--profile", profile])
-                    with patch.dict(os.environ, CARGO_TARGET_DIR=str(target), CELLAR_PYTHON_INVENTORY="stale"), \
+                    ignored = root / "ignored-target"
+                    with patch.dict(os.environ, CARGO_TARGET_DIR=str(ignored), CELLAR_PYTHON_INVENTORY="stale"), \
                             patch.object(sys, "argv", argv), \
                             patch.object(subprocess, "check_output", side_effect=output), \
                             patch.object(subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):

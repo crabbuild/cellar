@@ -2,7 +2,7 @@
 
 //! The receiving process independently resolves its current canonical permit.
 use super::*;
-use crate::application::consensus::LearnerActivation;
+use crate::raft::hosting::{LearnerActivation, RaftCellsOperator};
 use crate::raft::member_state::RepairStep;
 use cellar_logic::consensus::{LogIndex, MemberId};
 
@@ -165,7 +165,7 @@ impl FleetHostAuthorization {
             .authorize_membership(&snapshot, &scope, deadline.remaining()?)
             .await?;
         if !matches!(command.action, MovementAction::Activate { .. }) {
-            let group = gateway
+            let group = RaftCellsOperator::new(gateway)
                 .group(scope)
                 .map_err(|_| FleetCatalogError::Conflict)?;
             let history = catalog
@@ -211,7 +211,7 @@ impl FleetHostAuthorization {
                 source,
                 source_node,
                 from_s3,
-            } => gateway
+            } => RaftCellsOperator::new(gateway)
                 .activate_managed_learner_group(
                     history,
                     authorization,
@@ -231,11 +231,9 @@ impl FleetHostAuthorization {
     }
 }
 
-fn control_failure(
-    error: crate::application::consensus::CellGroupControlError,
-) -> FleetCatalogError {
-    use crate::application::consensus::CellGroupControlError;
+fn control_failure(error: crate::raft::hosting::CellGroupControlError) -> FleetCatalogError {
     use crate::raft::completion::RuntimeError;
+    use crate::raft::hosting::CellGroupControlError;
     match error {
         CellGroupControlError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,
         CellGroupControlError::Refused(RuntimeError::Overloaded) => FleetCatalogError::Overloaded,
@@ -249,11 +247,9 @@ fn control_failure(
     }
 }
 
-fn startup_failure(
-    error: crate::application::consensus::CellGroupStartupError,
-) -> FleetCatalogError {
-    use crate::application::consensus::CellGroupStartupError;
+fn startup_failure(error: crate::raft::hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
+    use crate::raft::hosting::CellGroupStartupError;
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

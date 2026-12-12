@@ -42,12 +42,27 @@ pub fn stub(
     )
 }
 
+/// The entity classes, in manifest order.
+pub const ENTITY_CLASSES: [&str; 3] = ["Device", "WorkOrderBook", "Inventory"];
+
 struct Entity {
     config: Arc<AppConfig>,
     class: String,
     tenant: usize,
     entity: usize,
+    /// Shared cell groups retain hibernating sessions only on devices and run
+    /// no code loader, so ordinary subscriptions and diagnostics are refused.
+    shared: bool,
     ordinary_subscriptions: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+}
+
+impl Entity {
+    fn notify(&self, context: &Context) -> Result<()> {
+        if self.shared && self.class != "Device" {
+            return Ok(());
+        }
+        crate::subscriptions::broadcast(context, &self.ordinary_subscriptions)
+    }
 }
 
 impl Cell for Entity {
@@ -56,11 +71,16 @@ impl Cell for Entity {
             let storage = context.storage()?;
             let identity = context.identity().context("missing cell identity")?;
             let scope = identity.scope.clone();
+            // Only the cell-group deployment declares the work-order stream.
+            let events = (self.shared && self.class == "WorkOrderBook")
+                .then(|| context.stream::<crate::events::WorkOrderEvent>(crate::events::BINDING))
+                .transpose()?;
             let key = state::EntityKey {
                 class: &self.class,
                 tenant: self.tenant,
                 entity: self.entity,
                 scope: &scope,
+                events: events.as_ref(),
             };
             match event {
                 Invocation::Alarm { .. } => {
@@ -72,7 +92,7 @@ impl Cell for Entity {
                         &scope,
                         cellar::asyncrt::wall_ms(),
                     )?;
-                    crate::subscriptions::broadcast(&context, &self.ordinary_subscriptions)?;
+                    self.notify(&context)?;
                     asynchronous::flush(&context, &self.config, self.tenant).await?;
                     state::schedule(
                         &storage,
@@ -94,10 +114,7 @@ impl Cell for Entity {
                             cellar::asyncrt::wall_ms(),
                         )?;
                         if receipt.accepted && !replay {
-                            crate::subscriptions::broadcast(
-                                &context,
-                                &self.ordinary_subscriptions,
-                            )?;
+                            self.notify(&context)?;
                         }
                         Ok(Output::Rpc(cellar::sdk::encode_rpc(
                             &cellar::sdk::clone::StructuredValue::from_json(
@@ -125,13 +142,13 @@ impl Cell for Entity {
                             &context,
                             self.tenant,
                             &request,
-                            &self.ordinary_subscriptions,
+                            (!self.shared).then_some(&self.ordinary_subscriptions),
                         );
                     }
                     if let Some((_, case)) = path.rsplit_once("/diagnostics/") {
                         ensure!(
-                            self.class == "Device",
-                            "only devices expose technician diagnostics"
+                            self.class == "Device" && !self.shared,
+                            "only devices on the fleet host expose technician diagnostics"
                         );
                         return crate::diagnostics::cell(&context, self.tenant, case).await;
                     }
@@ -147,12 +164,11 @@ impl Cell for Entity {
                             cellar::asyncrt::wall_ms(),
                         )?;
                         if receipt.accepted && !replay {
-                            crate::subscriptions::broadcast(
-                                &context,
-                                &self.ordinary_subscriptions,
-                            )?;
+                            self.notify(&context)?;
                         }
-                        if self.config.asynchronous {
+                        // Shared-group commands refuse background work outside
+                        // workflow turns; their committed alarm flushes instead.
+                        if self.config.asynchronous && !self.shared {
                             let config = self.config.clone();
                             let child = context.clone();
                             let tenant = self.tenant;
@@ -209,10 +225,11 @@ impl Cell for Entity {
     }
 }
 
-pub fn application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
-    let root = config.clone();
-    let mut registry = Registry::new(move |context, invocation| {
-        let config = root.clone();
+/// The stateless entrypoint shared by both hosts. Diagnostics name a code
+/// loader binding, which only the fleet-host deployment declares.
+fn registry(config: Arc<AppConfig>, diagnostics: bool) -> Registry {
+    Registry::new(move |context, invocation| {
+        let config = config.clone();
         Box::pin(async move {
             match invocation {
                 Invocation::Queue(batch) => asynchronous::consume(context, config, batch).await,
@@ -221,58 +238,152 @@ pub fn application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
                     Ok(Output::Done)
                 }
                 Invocation::Fetch(request) => {
-                    let allowed = request.headers.iter().any(|(key, value)| {
-                        key.eq_ignore_ascii_case("authorization")
-                            && value == &format!("Bearer {}", config.token)
-                    });
-                    if !allowed {
-                        return Ok(Output::Http(
-                            Response::new(401, "application authentication required", Vec::new())
-                                .into_http(&context)?,
-                        ));
-                    }
-                    let url = url::Url::parse(&request.url)?;
-                    if url.path() == "/metadata" {
-                        return response(
-                            &context,
-                            json!({
-                                "application": SCRIPT, "version": VERSION, "profile": config.profile,
-                                "counts": config.profile.counts(), "node": config.node.as_ref(), "asynchronous": config.asynchronous
-                            }),
-                        );
-                    }
-                    if url.path() == "/manifest" {
-                        return response(&context, manifest(&context, &config)?);
-                    }
-                    if url.path().starts_with("/system/") {
-                        return asynchronous::system(&context, &config, request).await;
-                    }
-                    if url.path().starts_with("/attachments/") {
-                        return crate::attachments::handle(&context, &config, request).await;
-                    }
-                    if let Some(case) = url.path().strip_prefix("/diagnostics/") {
-                        return crate::diagnostics::root(&context, &config, case).await;
-                    }
-                    let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
-                    ensure!(
-                        parts.len() >= 4 && parts[0] == "api",
-                        "use /api/TENANT/KIND/ID"
-                    );
-                    let tenant = parts[1].parse::<usize>()?;
-                    let id = parts[3].parse::<usize>()?;
-                    config.validate_target(tenant, parts[2], id)?;
-                    let mut result = stub(&context, tenant, parts[2], id)?
-                        .fetch(&context, request)
-                        .await?;
-                    result
-                        .headers
-                        .push(("x-fleetcare-ingress".into(), config.node.to_string()));
-                    Ok(Output::Http(result))
+                    root_fetch(context, config, request, diagnostics).await
                 }
                 _ => anyhow::bail!("unsupported application event"),
             }
         })
+    })
+}
+
+async fn root_fetch(
+    context: Context,
+    config: Arc<AppConfig>,
+    request: cellar::sdk::Request,
+    diagnostics: bool,
+) -> Result<Output> {
+    let allowed = request.headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("authorization") && value == &format!("Bearer {}", config.token)
     });
+    if !allowed {
+        return Ok(Output::Http(
+            Response::new(401, "application authentication required", Vec::new())
+                .into_http(&context)?,
+        ));
+    }
+    let url = url::Url::parse(&request.url)?;
+    if url.path() == "/metadata" {
+        return response(
+            &context,
+            json!({
+                "application": SCRIPT, "version": VERSION, "profile": config.profile,
+                "counts": config.profile.counts(), "node": config.node.as_ref(), "asynchronous": config.asynchronous,
+                "host": if diagnostics { "fleet" } else { "cell-groups" }
+            }),
+        );
+    }
+    if url.path() == "/manifest" {
+        return response(&context, manifest(&context, &config)?);
+    }
+    if url.path().starts_with("/system/") {
+        return asynchronous::system(&context, &config, request).await;
+    }
+    if url.path().starts_with("/attachments/") {
+        return crate::attachments::handle(&context, &config, request).await;
+    }
+    if let Some(case) = url.path().strip_prefix("/diagnostics/") {
+        ensure!(diagnostics, "diagnostics are not deployed on cell groups");
+        return crate::diagnostics::root(&context, &config, case).await;
+    }
+    let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
+    ensure!(
+        parts.len() >= 4 && parts[0] == "api",
+        "use /api/TENANT/KIND/ID"
+    );
+    let tenant = parts[1].parse::<usize>()?;
+    let id = parts[3].parse::<usize>()?;
+    config.validate_target(tenant, parts[2], id)?;
+    let mut result = stub(&context, tenant, parts[2], id)?
+        .fetch(&context, request)
+        .await?;
+    result
+        .headers
+        .push(("x-fleetcare-ingress".into(), config.node.to_string()));
+    Ok(Output::Http(result))
+}
+
+fn entity(
+    config: &Arc<AppConfig>,
+    kind: &'static str,
+    identity: &cellar::sdk::CellIdentity,
+    shared: bool,
+) -> Result<Arc<dyn Cell>> {
+    let name = identity
+        .name
+        .as_deref()
+        .context("entity requires a stable business name")?;
+    let mut parts = name.split('/');
+    let tenant = parts
+        .next()
+        .context("missing tenant")?
+        .strip_prefix("tenant-")
+        .context("invalid tenant identity")?
+        .parse()?;
+    let entity = parts
+        .next()
+        .context("missing entity")?
+        .strip_prefix("entity-")
+        .context("invalid entity identity")?
+        .parse()?;
+    Ok(Arc::new(Entity {
+        config: config.clone(),
+        class: kind.into(),
+        tenant,
+        entity,
+        shared,
+        ordinary_subscriptions: Default::default(),
+    }))
+}
+
+fn raft_digest(label: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("fleetcare/raft/v1/{label}").as_bytes()).into()
+}
+
+/// One entity class on shared cell groups. Commands and reads are retained
+/// cell RPCs; HTTP requests are buffered fetch commands; deadlines and outbox
+/// retries are durable alarms; devices keep hibernating subscription sessions.
+pub fn raft_class(kind: &'static str) -> Result<cellar::sdk::RaftClass> {
+    let mut class = cellar::sdk::RaftClass::new(kind, 1, state::schema_digest(kind))?
+        .initializer(raft_digest(&format!("{kind}/initializer")), move |_, tx| {
+            state::initialize(&tx.storage()?, kind)
+        })?
+        .cell_rpc("command", raft_digest(&format!("{kind}/command")))?
+        .cell_rpc("read", raft_digest(&format!("{kind}/read")))?
+        .cell_fetch(raft_digest(&format!("{kind}/fetch")))?
+        .durable_callbacks()?;
+    if kind == "Device" {
+        class = class.cell_websockets()?;
+    }
+    if kind == "Inventory" {
+        class = class.filesystem(cellar::sdk::filesystem::Policy::default())?;
+    }
+    Ok(class)
+}
+
+/// FleetCare on shared Raft cell groups: the entity classes, the Dispatch
+/// workflow and the SQL, KV, Queue and cron services each own a namespace.
+/// The Reports service, diagnostics and containers stay on the fleet host.
+pub fn raft_application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
+    let mut registry = registry(config.clone(), false)
+        .raft_primitives()?
+        .raft_event_stream(crate::events::definition())?;
+    for kind in ENTITY_CLASSES {
+        let config = config.clone();
+        registry = registry.raft_cell(raft_class(kind)?, move |_, identity| {
+            entity(&config, kind, identity, true)
+        })?;
+    }
+    registry = registry.raft_workflow(
+        "Dispatch",
+        raft_digest("workflow/dispatch"),
+        move |context, event, steps| asynchronous::dispatch(context, config.clone(), event, steps),
+    )?;
+    Ok(Arc::new(registry))
+}
+
+pub fn application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
+    let mut registry = registry(config.clone(), true);
     registry = registry.entrypoint("Reports", |context, invocation| Box::pin(async move {
         match invocation {
             Invocation::Fetch(request) => response(&context, json!({"service":"Reports", "props":cellar::sdk::clone::decode(&request.entrypoint.context("missing report entrypoint")?.props)?.to_json()?})),
@@ -281,35 +392,11 @@ pub fn application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
             _ => anyhow::bail!("unsupported report service event"),
         }
     }))?;
-    for kind in ["Device", "WorkOrderBook", "Inventory"] {
+    for kind in ENTITY_CLASSES {
         let config = config.clone();
         registry = registry.cell(kind, move |context, identity| {
             state::initialize(&context.storage()?, kind)?;
-            let name = identity
-                .name
-                .as_deref()
-                .context("entity requires a stable business name")?;
-            let tenant = name
-                .split('/')
-                .next()
-                .context("missing tenant")?
-                .strip_prefix("tenant-")
-                .context("invalid tenant identity")?
-                .parse()?;
-            let entity = name
-                .split('/')
-                .nth(1)
-                .context("missing entity")?
-                .strip_prefix("entity-")
-                .context("invalid entity identity")?
-                .parse()?;
-            Ok(Arc::new(Entity {
-                config: config.clone(),
-                class: kind.into(),
-                tenant,
-                entity,
-                ordinary_subscriptions: Default::default(),
-            }))
+            entity(&config, kind, identity, false)
         })?;
     }
     registry = registry.workflow("Dispatch", move |context, event, steps| {

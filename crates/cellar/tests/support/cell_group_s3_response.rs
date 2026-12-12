@@ -2,6 +2,8 @@
 
 //! A reachable S3 backend cannot substitute for an exact output durability proof.
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn unproved_s3_responses(
@@ -124,9 +126,9 @@ pub(crate) async fn unproved_s3_responses(
 
 fn refusal(error: &CellDispatchError) {
     assert!(matches!(
-        error,
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(error),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
 }

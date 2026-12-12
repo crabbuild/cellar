@@ -3,6 +3,7 @@
 //! Normal native Container API, real processes and retained provider bytes.
 use super::{catalog_fault, configuration, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -409,7 +410,10 @@ pub(super) async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
             .await?;
         managed_fixture::archives::configure(&mut config);
         let peer = config.peers[0].clone();
-        let host = match node.start_raft_cells(config, services).await {
+        let host = match NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
+        {
             Ok(host) => host,
             Err(error) => {
                 node.shutdown(ShutdownMode::Preserve).await?;
@@ -465,6 +469,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
             eprintln!("retained Docker backend and controller: {}", root.display());
             let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
             let policy = DockerOptions {
+                custody: None,
                 directory: root.join("backend"),
                 socket: socket.clone(),
                 image: image.clone(),
@@ -576,9 +581,9 @@ pub async fn qualify(outage: bool) -> Result<()> {
                 call(&cluster,&a,minimum,6,"Detach").await?;
                 let old=fault.latest.lock().unwrap().clone().context("original Docker execution claim missing")?;
                 let leader=managed_fixture::leader(&cluster.hosts,cluster.history).await?;
-                let status=cluster.hosts[leader].group(cluster.history)?.replication_status(TIMEOUT).await?;
+                let status=RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?.replication_status(TIMEOUT).await?;
                 let next=(leader+1)%3;
-                cluster.hosts[leader].group(cluster.history)?.transfer_leadership(LeadershipTransfer{
+                RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?.transfer_leadership(LeadershipTransfer{
                     target:MemberId::new(next as u64+1)?,expected_term:status.term,expected_revision:status.membership_revision
                 },TIMEOUT).await?;
                 cellar::asyncrt::timeout(TIMEOUT,async {

@@ -22,7 +22,8 @@ pub(crate) use archive::ControllerExecution as ArchiveExecution;
 pub(crate) mod archive_compaction;
 pub use archive::{
     CellGroupArchive, CellGroupArchiveCheckpointReceiver, CellGroupArchiveCollectionLimits,
-    CellGroupArchiveCollectionReport, CellGroupArchiveCoverage, CellGroupArchiveCreation,
+    CellGroupArchiveCollectionProgress, CellGroupArchiveCollectionReport,
+    CellGroupArchiveCollectionScan, CellGroupArchiveCoverage, CellGroupArchiveCreation,
     CellGroupArchiveError, CellGroupArchiveExecution, CellGroupArchiveHold, CellGroupArchiveIntent,
     CellGroupArchiveLimits, CellGroupArchivePool, CellGroupArchiveReference,
     CellGroupArchiveRegistry, CellGroupArchiveStore, CellGroupArchiveTailLimits,
@@ -65,12 +66,13 @@ pub(crate) use apply::images::image_id as materialized_image_id;
 pub(crate) use apply::{ApplyPreparation, PrefetchedApply};
 pub use apply::{CellGroupApplier, CellGroupApplyImages};
 pub use dispatch::{
-    CellCommandError, CellCommandInvocation, CellCommandPreparation, CellCommandRequest,
-    CellCommandResponse, CellCommandSettlement, CellCommandSubmission, CellDispatchError,
-    CellDispatchLimits, CellEnrollmentError, CellEnrollmentInvocation, CellEnrollmentRequest,
-    CellEnrollmentResponse, CellGroupDispatcher, CellQueryConsistency, CellQueryInvocation,
-    CellQueryRequest, CellQueryResponse, CellQueryRouting, CellReceiptInvocation,
-    CellReceiptRequest, CellReceiptResponse, CellReceiptSelection,
+    dispatch_error, dispatch_fault, CellCommandError, CellCommandInvocation,
+    CellCommandPreparation, CellCommandRequest, CellCommandResponse, CellCommandSettlement,
+    CellCommandSubmission, CellDispatchError, CellDispatchLimits, CellEnrollmentError,
+    CellEnrollmentInvocation, CellEnrollmentRequest, CellEnrollmentResponse, CellGroupDispatcher,
+    CellQueryConsistency, CellQueryInvocation, CellQueryRequest, CellQueryResponse,
+    CellQueryRouting, CellReceiptInvocation, CellReceiptRequest, CellReceiptResponse,
+    CellReceiptSelection, DispatchFailure, DispatchFault,
 };
 pub(crate) use dispatch::{MutationRouting, PendingCellCommand};
 pub use host::{
@@ -82,10 +84,10 @@ mod effect_index;
 mod payload;
 pub(crate) use payload::MAX_BYTES as MAX_CELL_GROUP_PAYLOAD_BYTES;
 pub use payload::{
-    CellGroupPayloadBytes, CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionReport,
-    CellGroupPayloadError, CellGroupPayloadHold, CellGroupPayloadLimits, CellGroupPayloadPool,
-    CellGroupPayloadReference, CellGroupPayloadStore, CellGroupPayloadUsage,
-    PublishedCellGroupPayload,
+    CellGroupPayloadBytes, CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress,
+    CellGroupPayloadCollectionReport, CellGroupPayloadCollectionScan, CellGroupPayloadError,
+    CellGroupPayloadHold, CellGroupPayloadLimits, CellGroupPayloadPool, CellGroupPayloadReference,
+    CellGroupPayloadStore, CellGroupPayloadUsage, PublishedCellGroupPayload,
 };
 mod execution_authority;
 pub(crate) mod member_reclaim;
@@ -117,8 +119,9 @@ mod owner;
 mod startup;
 pub use membership_observation::CellGroupQuorumMembership;
 pub use observation::{
-    CellGroupObservation, CellGroupPartitionCell, CellGroupPartitionContext,
-    CellGroupPartitionObservation, CellGroupPartitionWriter, CellGroupWorkload,
+    CellGroupCellEntry, CellGroupCellPage, CellGroupObservation, CellGroupPartitionCell,
+    CellGroupPartitionContext, CellGroupPartitionObservation, CellGroupPartitionWriter,
+    CellGroupWorkload,
 };
 mod park_certificate;
 pub(crate) use park_certificate::ParkCertificate;
@@ -176,6 +179,7 @@ pub use crate::raft::catalog::{
 };
 pub use enrollment::{
     decide_enrollment, EnrollmentDecision, EnrollmentError, EnrollmentPhase, EnrollmentRecord,
+    ProtocolFailure,
 };
 pub use enrollment_apply::{EnrollmentApply, EnrollmentApplyError, EnrollmentImage};
 pub use image_pin::{cell_image_history_digest, CellImagePin};

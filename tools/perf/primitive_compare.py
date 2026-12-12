@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Owned Colima comparison: three 1-vCPU/2-GiB nodes, RustFS and a capped client."""
+"""Owned Colima comparison: three capped nodes (1 vCPU/2 GiB by default), RustFS and a capped client."""
 import argparse
 import base64
 import hashlib
@@ -17,7 +17,9 @@ import time
 import urllib.error
 import urllib.request
 
-from primitive_load import MAX_PENDING_SAMPLES, latency_summary, value_for
+from primitive_load import (CONVERGENCE_SECONDS, MAX_PENDING_SAMPLES, convergence_round, history_violations,
+                            latency_summary, phases, value_for)
+from raft_metrics import phases as metric_phases
 from raft_run import ROOT, RUSTFS, input_digest, parse_manifest, require, source_manifest
 sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
@@ -223,7 +225,7 @@ def save(path, value):
     temporary.replace(path)
 
 
-def parse_cgroup(value):
+def parse_cgroup(value, cpus=1, memory=2 * GIB):
     result, name = {}, None
     for line in value.splitlines():
         if '.' in line and ' ' not in line:
@@ -244,19 +246,77 @@ def parse_cgroup(value):
             key, number = line.split()
             result[name][key] = int(number)
     quota, period = result['cpu.max'].split()
-    require(quota != 'max' and int(quota) == int(period), 'cgroup CPU ceiling differs from one core')
-    require(int(result['memory.max']) == 2 * GIB and int(result['memory.swap.max']) == 0,
-            'cgroup memory/swap ceiling differs from 2 GiB/no swap')
+    require(quota != 'max' and int(quota) == cpus * int(period), 'cgroup CPU ceiling differs from the requested cores')
+    require(int(result['memory.max']) == memory and int(result['memory.swap.max']) == 0,
+            'cgroup memory/swap ceiling differs from the requested memory/no swap')
     return result
 
 
-def phases(family):
-    if family == 'queue':
-        return ['warmup', 'enqueue']
-    if family == 'workflow':
-        # Setup completes every seed instance; each batch creates fresh ones.
-        return ['read', 'workflow']
-    return ['warmup', 'write', 'read'] + (['alarm'] if family == 'cell' else [])
+def validate_convergence(row):
+    """Every group quiesced on all three voters with equal selected manifests."""
+    evidence = row.get('convergence')
+    require(isinstance(evidence, dict) and evidence.get('settled') is True and evidence.get('divergent') == []
+            and convergence_round(evidence.get('observations')) == (True, []), 'replicas did not converge')
+
+
+def validate_history_row(row, args, entities):
+    """Recheck a history window's operations for linearizability from its raw ledger."""
+    require(row['verified'] and row.get('history_verified') is True and not row['errors'], 'failed/unverified history window')
+    require(row['requested_seconds'] == args.seconds and row['elapsed_seconds'] >= args.seconds, 'short history window')
+    operations, prefix = row.get('operations'), row.get('prefix')
+    require(isinstance(operations, list) and isinstance(prefix, str) and prefix, 'missing history ledger')
+    sequences = {}
+    for operation in operations:
+        require(isinstance(operation, dict) and operation.get('op') in ('read', 'write')
+                and type(operation.get('worker')) is int and 0 <= operation['worker'] < row['concurrency']
+                and type(operation.get('start_ns')) is int and type(operation.get('end_ns')) is int
+                and 0 <= operation['start_ns'] <= operation['end_ns'], 'invalid history operation')
+        worker = operation['worker']
+        owner = worker if operation['op'] == 'write' else (worker + 1) % row['concurrency']
+        require(operation.get('entity') == owner % entities and operation.get('key') == f'{prefix}.{owner}',
+                'history register differs from its single writer')
+        if operation['op'] == 'write':
+            sequences[worker] = sequences.get(worker, 0) + 1
+            require(operation.get('outcome') in ('ok', 'refused')
+                    and operation.get('identity') == f'{prefix}.{worker}.{sequences[worker]}', 'history write identity mismatch')
+        else:
+            digest = operation.get('observed_sha256')
+            require(digest is None or isinstance(digest, str) and len(digest) == 64, 'invalid history read observation')
+    completed = [operation for operation in operations if operation['op'] == 'read' or operation['outcome'] == 'ok']
+    require(row['successful_requests'] == row['attempts'] == len(completed) == len(row['success_latency_us']) > 0
+            and row['success_latency'] == latency_summary(row['success_latency_us']), 'history accounting mismatch')
+    require(math.isclose(row['requests_per_second'], row['successful_requests'] / row['elapsed_seconds'], rel_tol=1e-10),
+            'history rate accounting mismatch')
+    validate_refusals(row)
+    require(sorted(item['identity'] for item in row['refused_writes'])
+            == sorted(operation['identity'] for operation in operations
+                      if operation['op'] == 'write' and operation['outcome'] == 'refused'), 'history refusal ledger mismatch')
+    violations = history_violations(operations, {})
+    require(not violations and row.get('history_violation_count') == 0, 'history is not linearizable')
+
+
+def correctness_summary(rows):
+    """Correctness evidence across every emitted window, qualified or not."""
+    summary = {'convergence_checks': 0, 'converged': 0, 'divergent': 0, 'unconverged': 0,
+               'unconfirmed_writes': 0, 'resolved_committed': 0, 'resolved_not_committed': 0, 'unresolved': 0,
+               'resolved_history_mismatches': 0, 'history_windows': 0, 'linearizable_histories': 0,
+               'history_violations': 0}
+    for row in rows:
+        if 'convergence' in row:
+            summary['convergence_checks'] += 1
+            evidence = row['convergence'] or {}
+            summary['converged' if evidence.get('settled') else 'divergent' if evidence.get('divergent') else 'unconverged'] += 1
+        summary['unconfirmed_writes'] += sum(error.get('mutation_outcome') == 'unconfirmed' for error in row.get('errors', []))
+        for item in row.get('ambiguity_resolution') or []:
+            summary['resolved_' + item['resolution'] if item['resolution'] != 'unresolved' else 'unresolved'] += 1
+        summary['resolved_history_mismatches'] += len(row.get('resolved_history_mismatches') or [])
+        if row.get('phase') == 'history':
+            summary['history_windows'] += 1
+            summary['linearizable_histories'] += row.get('history_verified') is True
+            summary['history_violations'] += row.get('history_violation_count') or 0
+    resolved = summary['resolved_committed'] + summary['resolved_not_committed'] + summary['unresolved']
+    summary['unresolved'] += summary['unconfirmed_writes'] - resolved
+    return summary
 
 
 ALARM_STATE_FIELDS = {'due_ms', 'attempts', 'retry', 'counted_retry', 'claimed'}
@@ -385,13 +445,20 @@ def validate_workflow_row(row, entities):
     require(row['complete_seconds'] >= row['elapsed_seconds'], 'workflow completion precedes creation')
 
 
-def validate_rows(rows, family, args, entities):
+def validate_rows(rows, family, args, entities, raft=False):
     expected = [(repeat, concurrency, phase)
                 for repeat in range(args.repetitions)
                 for concurrency in (args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency)))
                 for phase in phases(family)]
     require([(r['repeat'], r['concurrency'], r['phase']) for r in rows] == expected, 'incomplete/reordered workload matrix')
     for row in rows:
+        # Raft voters compare their selected manifests after every mutating window.
+        if raft and row['phase'] in ('warmup', 'write', 'enqueue', 'history'):
+            validate_convergence(row)
+        if row['phase'] == 'history':
+            require(row['family'] == family, 'failed/unverified window')
+            validate_history_row(row, args, entities)
+            continue
         if row['phase'] == 'alarm':
             require(row['family'] == family, 'failed/unverified window')
             validate_alarm_row(row, entities)
@@ -421,9 +488,42 @@ def validate_rows(rows, family, args, entities):
             validate_write_ledger(row, entities)
 
 
+class Limits:
+    """Container limits by slot: 0-2 are the nodes, 3 the store and 4 the load.
+
+    Every slot owns a disjoint CPU set. Only the nodes' CPU and memory vary;
+    the store and load keep one CPU and 2 GiB.
+    """
+
+    def __init__(self, node_cpus=1, node_memory_gib=2):
+        require(node_cpus in (1, 2) and node_memory_gib in (2, 3, 4), 'unsupported node limits')
+        self.node_cpus, self.node_memory_gib = node_cpus, node_memory_gib
+
+    def cpus(self, slot):
+        return self.node_cpus if slot < 3 else 1
+
+    def memory(self, slot):
+        return (self.node_memory_gib if slot < 3 else 2) * GIB
+
+    def cpuset(self, slot):
+        first = slot * self.node_cpus if slot < 3 else 3 * self.node_cpus + slot - 3
+        return ','.join(str(cpu) for cpu in range(first, first + self.cpus(slot)))
+
+    def arguments(self, slot):
+        memory = f'{self.memory(slot) // GIB}g'
+        return ['--cpus', str(self.cpus(slot)), '--cpuset-cpus', self.cpuset(slot), '--memory', memory,
+                '--memory-swap', memory, '--pids-limit', '512', '--ulimit', 'nofile=65536:65536']
+
+    def matches(self, state, slot):
+        memory = self.memory(slot)
+        return (state['cpus'], state['memory'], state['swap'], state['cpuset']) == (
+            self.cpus(slot) * 10**9, memory, memory, self.cpuset(slot))
+
+
 class Engine:
-    def __init__(self, context, env):
+    def __init__(self, context, env, limits=None):
         self.context, self.env = context, env
+        self.limits = limits or Limits()
 
     def call(self, *args):
         process = subprocess.run(['docker', '--context', self.context, *args], env=self.env,
@@ -437,13 +537,78 @@ class Engine:
     def owned(self, container, run_id, cpu, image=None):
         state = self.inspect(container)
         require(state['id'] == container and state['owner'] == run_id, 'container identity/ownership changed')
-        require((state['cpus'], state['memory'], state['swap'], state['cpuset']) == (10**9, 2 * GIB, 2 * GIB, str(cpu)), 'container limits changed')
+        require(self.limits.matches(state, cpu), 'container limits changed')
         require(image is None or state['image'] == image, 'container image changed')
         return state
 
 
-def bounds(cpu):
-    return ['--cpus', '1', '--cpuset-cpus', str(cpu), '--memory', '2g', '--memory-swap', '2g', '--pids-limit', '512', '--ulimit', 'nofile=65536:65536']
+def data_bind(path):
+    require(path.startswith('/') and path != '/' and ',' not in path and '\n' not in path,
+            'data mounts must be absolute Docker host paths without commas')
+    return ['--mount', f'type=bind,source={path},destination=/data']
+
+
+def disk_devices(mountinfo):
+    """Read one container's view of the tested /data and root filesystems."""
+    mounts = {}
+    for line in mountinfo.splitlines():
+        left, right = line.split(' - ', 1)
+        fields = left.split()
+        if fields[4] in ('/', '/data'):
+            require(fields[4] not in mounts, 'ambiguous container data mount')
+            filesystem, source, _ = right.split()
+            mounts[fields[4]] = {'device': fields[2], 'filesystem': filesystem, 'source': source}
+    data = mounts.get('/data')
+    require(data is not None and '/' in mounts and data['device'] != mounts['/']['device']
+            and data['source'].startswith('/dev/'), 'data mount needs a block-backed filesystem')
+    return data
+
+
+def case_data_mounts(args, engine, prefix, owner):
+    if args.data_mounts is None:
+        names = [prefix + f'-node{i}' for i in range(1, 4)] + [prefix + '-store']
+        for name in names:
+            engine.call('volume', 'create', '--label', owner, name)
+        return [['-v', name + ':/data'] for name in names], None
+    specs = [data_bind(path) for path in args.data_mounts]
+    devices = [disk_devices(engine.call(
+        'run', '--rm', '--network', 'none', '--label', owner, *engine.limits.arguments(slot),
+        *spec, '--entrypoint', 'sh', args.image, '-ec',
+        'test -z "$(find /data -mindepth 1 -maxdepth 1 -print -quit)"; cat /proc/self/mountinfo',
+    )) for slot, spec in enumerate(specs)]
+    require(len({disk['device'] for disk in devices}) == len(specs),
+            'voters and RustFS must use distinct block devices')
+    return specs, dict(zip(('voter1', 'voter2', 'voter3', 'rustfs'), devices))
+
+
+def summarize_write_metrics(row, group_count):
+    samples = row.get('write_metrics')
+    require(isinstance(samples, dict) and set(samples) == {'before', 'after'},
+            'missing write-window metrics')
+    retention, boundaries = {}, {}
+    for endpoint, snapshots in samples.items():
+        retained = {sample['node']: sample['retained_entries'] for sample in snapshots}
+        require(set(retained) == {1, 2, 3} and all(
+            isinstance(entries, list) and len(entries) == group_count
+            and all(type(entry) is int and entry >= 0 for entry in entries)
+            for entries in retained.values()), 'invalid retained group entries')
+        retention[endpoint] = retained
+        boundaries[endpoint] = [{key: sample[key] for key in ('node', 'started_ns', 'finished_ns', 'sample')}
+                                for sample in snapshots]
+    parsed = metric_phases({'measurement': boundaries}, False)['measurement']
+    nodes, acknowledged = {}, row['successful_requests']
+    for sample in parsed:
+        node = sample['node']
+        operations = sample['operations']
+        syncs = operations['engine_file_sync']['count']
+        nodes[node] = {'engine_file_syncs': syncs,
+                       'engine_file_syncs_per_ack': syncs / acknowledged if acknowledged else None,
+                       'retained_entries_before': retention['before'][node],
+                       'retained_entries_after': retention['after'][node],
+                       'settlement': operations['cell_root_settle'],
+                       'append_wait': operations['cell_root_settle_append_wait']}
+    return {'concurrency': row['concurrency'], 'repeat': row['repeat'], 'acknowledged': acknowledged,
+            'acknowledgement_p99_ms': row['success_latency']['p99_ms'], 'voters': nodes}
 
 
 def sample_container(engine, container, run_id, cpu, image, load):
@@ -467,7 +632,7 @@ def sample_container(engine, container, run_id, cpu, image, load):
         if state['state']['Running']:
             raise
         return terminal(state)
-    return parse_cgroup(raw), None
+    return parse_cgroup(raw, engine.limits.cpus(cpu), engine.limits.memory(cpu)), None
 
 
 def port(state, container_port):
@@ -552,7 +717,7 @@ def record_load_evidence(case_dir, record):
         require(json.loads(index.read_text()) == rows, 'window index differs from retained load log')
     else:
         save(index, rows)
-    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches')} for row in rows]
+    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches','operations','write_metrics')} for row in rows]
     for row, window in zip(rows, record['windows']):
         if row['family'] == 'queue' and not row['verified']:
             window['queue_failure_evidence'] = queue_failure_evidence(row)
@@ -563,7 +728,7 @@ def record_load_evidence(case_dir, record):
     return rows
 
 
-def serving_leaders(observations, family, layout):
+def serving_leaders(observations, family, layout, archive_background_interval_ms=None):
     """Ready grants serving leadership; healthy followers do not report ready."""
     total, count = layout['cells'], layout['groups']
     require(len(observations) == 3, 'three node observations required')
@@ -576,6 +741,10 @@ def serving_leaders(observations, family, layout):
                 and profile.get('entities') == layout['entities']
                 and profile.get('groups') == count and profile.get('votersPerGroup') == 3
                 and profile.get('cellsPerGroup') == layout['cells_per_group'], 'wrong declared Raft population')
+        if archive_background_interval_ms is not None:
+            observed_interval = profile.get('archiveBackgroundIntervalMs')
+            require(type(observed_interval) is int and observed_interval == archive_background_interval_ms,
+                    'node did not apply the requested archive background interval')
         declared = profile.get('layout', {}).get('groups', [])
         require([group.get('cells') for group in declared] == layout['group_cells'], 'wrong declared group partition')
         require(profile == observations[0]['profile'], 'node profiles differ')
@@ -628,11 +797,11 @@ def case(args, engine, report, family, mode, config, token):
         helper = engine.call('create', '--name', prefix + '-config-copy', '--label', owner, '--network', 'none', '-v', config_volume + ':/config', '--entrypoint', '/bin/true', args.image)
         record['config_helper'] = helper
         engine.call('cp', str(config) + '/.', helper + ':/config')
-        store_volume = prefix + '-store'
-        engine.call('volume', 'create', '--label', owner, store_volume)
-        engine.call('run', '--rm', '--network', 'none', '--label', owner, *bounds(3), '-v', store_volume + ':/data', '--entrypoint', 'chown', args.image, '10001:10001', '/data')
-        store = engine.call('run', '-d', '--name', prefix + '-store', '--label', owner, '--network', network, '--network-alias', 'rustfs', *bounds(3),
-                            '-p', '127.0.0.1::9000', '-v', store_volume + ':/data', '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
+        mounts, devices = case_data_mounts(args, engine, prefix, owner)
+        record['data_devices'] = devices
+        engine.call('run', '--rm', '--network', 'none', '--label', owner, *engine.limits.arguments(3), *mounts[3], '--entrypoint', 'chown', args.image, '10001:10001', '/data')
+        store = engine.call('run', '-d', '--name', prefix + '-store', '--label', owner, '--network', network, '--network-alias', 'rustfs', *engine.limits.arguments(3),
+                            '-p', '127.0.0.1::9000', *mounts[3], '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
         owned.append((store, 3, None))
         record['store'] = store
         store_state = engine.owned(store, run_id, 3)
@@ -670,11 +839,11 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
         if args.archive_reuse_bytes is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
-        for i in range(1, 4):
-            engine.call('volume', 'create', '--label', owner, prefix + f'-node{i}')
+        if args.archive_background_interval_ms is not None:
+            common += ['-e', f'CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
         if mode.startswith('raft-'):
-            init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *bounds(0),
-                               '-v', prefix + '-node1:/data', *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
+            init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *engine.limits.arguments(0),
+                               *mounts[0], *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
             record['initialization'] = init
             engine.call('start', init)
             exit_code = int(engine.call('wait', init))
@@ -684,7 +853,7 @@ def case(args, engine, report, family, mode, config, token):
             require(exit_code == 0, 'Raft namespace initialization failed')
         for i in range(1, 4):
             command = ['run', '-d', '--name', prefix + f'-node{i}', '--label', owner, '--network', network, '--ip', f'{network_prefix}.{i+10}',
-                       *bounds(i-1), '-p', '127.0.0.1::8080', '-v', prefix + f'-node{i}:/data', *common]
+                       *engine.limits.arguments(i-1), '-p', '127.0.0.1::8080', *mounts[i-1], *common]
             if mode.startswith('raft-'):
                 command += ['-p', '127.0.0.1::8082', '-e', f'RAFT_NODE={i}', args.image]
             else:
@@ -711,7 +880,7 @@ def case(args, engine, report, family, mode, config, token):
             try:
                 if bases:
                     observations = [request(base + '/state', token) for base in bases]
-                    leaders = serving_leaders(observations, family, layout)
+                    leaders = serving_leaders(observations, family, layout, args.archive_background_interval_ms)
                     balanced = True
                     for ordinal, leader in enumerate(leaders):
                         if leader != ordinal % 3 + 1:
@@ -733,22 +902,29 @@ def case(args, engine, report, family, mode, config, token):
                 time.sleep(1)
         record['status'] = 'RUNNING'
         checkpoint()
-        print(json.dumps({'case':stem,'event':'ready','nodes':3,'node_cpu':1,'node_memory_gib':2}), flush=True)
-        load = engine.call('run', '-d', '--name', prefix + '-load', '--label', owner, '--network', network, *bounds(4),
+        print(json.dumps({'case':stem,'event':'ready','nodes':3,'node_cpu':engine.limits.node_cpus,
+                          'node_memory_gib':engine.limits.node_memory_gib}), flush=True)
+        load = engine.call('run', '-d', '--name', prefix + '-load', '--label', owner, '--network', network, *engine.limits.arguments(4),
                            '-v', config_volume + ':/config:ro', '--entrypoint', 'python3', args.image, '/usr/local/bin/primitive_load.py',
                            '--family', family, '--case', run_id, '--hosts', *[f'{network_prefix}.{i+10}:8080' for i in range(1,4)],
+                           *(['--admin-hosts', *[f'{network_prefix}.{i+10}:8082' for i in range(1,4)]] if bases else []),
                            '--seconds', str(args.seconds), '--warmup', str(args.warmup), '--repetitions', str(args.repetitions),
                            '--concurrency', *map(str, args.concurrency), '--entities', str(entities),
+                           *(['--raft-write-metrics'] if args.raft_write_metrics else []),
                            *(['--continue-after-failure'] if args.continue_after_failure else []))
         owned.append((load, 4, args.image))
         record['load'] = load
         started = time.monotonic()
         max_seconds = 300 + entities + args.repetitions * len(args.concurrency) * ((2 if family != 'queue' else 1) * args.seconds + args.warmup + 300
                                                                                     + (120 + entities if family == 'cell' else 0)
-                                                                                    + (120 + entities if family == 'workflow' else 0))
+                                                                                    + (120 + entities if family == 'workflow' else 0)
+                                                                                    + (args.seconds + 60 if family in ('sql', 'kv') else 0)
+                                                                                    + (4 * CONVERGENCE_SECONDS if bases else 0))
         while engine.owned(load, run_id, 4, args.image)['state']['Running']:
             require(time.monotonic() - started < max_seconds, 'bounded load controller expired')
-            sample = {'elapsed_seconds':time.monotonic()-started,'containers':{},'terminal':{}}
+            sample = {'elapsed_seconds': time.monotonic() - started,
+                      'observed_unix_ms': time.time_ns() // 1_000_000,
+                      'containers': {}, 'terminal': {}}
             for container, cpu, image in owned:
                 cgroup, terminal = sample_container(engine, container, run_id, cpu, image, load)
                 if cgroup is not None:
@@ -764,11 +940,15 @@ def case(args, engine, report, family, mode, config, token):
         log_path = case_dir / 'load.log'
         log_path.write_text(engine.call('logs', load) + '\n')
         rows = record_load_evidence(case_dir, record)
+        record['correctness'] = correctness_summary(rows)
         record['elapsed_seconds'] = time.monotonic() - started
         if bases:
             record['raft_end'] = [request(base + '/state', token) for base in bases]
         require(record['load_exit_code'] == 0 and not record['load_state']['state']['OOMKilled'], 'load process failed')
-        validate_rows(rows, family, args, entities)
+        validate_rows(rows, family, args, entities, raft=bool(bases))
+        if args.raft_write_metrics:
+            record['write_metrics'] = [summarize_write_metrics(row, layout['groups'])
+                                       for row in rows if row['phase'] == 'write']
         require(record['resources'] and all(cgroup['memory.events'].get('oom',0) == cgroup['memory.events'].get('oom_kill',0) == 0
                                           for sample in record['resources'] for cgroup in sample['containers'].values()), 'missing samples or cgroup OOM')
         record['status'] = 'PASSED'
@@ -795,7 +975,7 @@ def case(args, engine, report, family, mode, config, token):
                     record['load_state'] = final
                     record['load_exit_code'] = final['state']['ExitCode']
                     recovered = not (case_dir / 'windows.json').exists()
-                    record_load_evidence(case_dir, record)
+                    record['correctness'] = correctness_summary(record_load_evidence(case_dir, record))
                     if recovered:
                         record['window_index_recovered_after_failure'] = True
                 if final['state']['OOMKilled'] or final['restarts'] != 0 or final['state']['ExitCode'] != 0:
@@ -825,7 +1005,17 @@ def run(args):
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
     require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
     require(args.archive_reuse_bytes is None or 0 <= args.archive_reuse_bytes <= GIB, 'invalid archive reuse bank')
+    if args.archive_background_interval_ms is not None:
+        require(10 <= args.archive_background_interval_ms <= 60_000, 'archive background interval must be 10-60000 ms')
+        require(all(mode.startswith('raft-') for mode in args.modes), 'archive background interval requires only Raft modes')
     require_family_modes(args.families, args.modes)
+    if args.data_mounts is not None:
+        require(len(args.families) == len(args.modes) == 1, 'use a single case for explicit data mounts')
+        for path in args.data_mounts:
+            data_bind(path)
+    require(not args.raft_write_metrics or (all(mode.startswith('raft-') for mode in args.modes)
+                                            and all('write' in phases(family) for family in args.families)),
+            'Raft write metrics require Raft write windows')
     require(args.entities is None or args.cells is None, 'choose --cells or --entities')
     if args.entities is None and args.cells is None:
         args.entities = DEFAULT_ENTITIES
@@ -838,12 +1028,14 @@ def run(args):
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
     env = dict(os.environ, AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, RUSTFS_ACCESS_KEY=access,
                RUSTFS_SECRET_KEY=secret, CELLAR_PERF_TOKEN=token, CELLAR_PERF_PEER_KEY=base64.b64encode(bytes([19])*32).decode())
-    engine = Engine(args.context, env)
+    limits = Limits(args.node_cpus, args.node_memory_gib)
+    engine = Engine(args.context, env, limits)
     inputs = source_manifest()
     actual = parse_manifest(engine.call('run', '--rm', '--network', 'none', '--entrypoint', 'cat', args.image, '/usr/local/bin/raft-source.sha256'))
     require(actual == inputs, 'image compiler inputs differ from current checkout')
     info = json.loads(engine.call('info','--format','{"id":{{json .ID}},"cpus":{{.NCPU}},"memory":{{.MemTotal}}}'))
-    require(info['cpus'] >= 5 and info['memory'] >= 11*GIB, 'VM cannot fit the explicit node/store/client resource envelope')
+    require(info['cpus'] >= 3*limits.node_cpus + 2 and info['memory'] >= (3*limits.node_memory_gib + 5)*GIB,
+            'VM cannot fit the explicit node/store/client resource envelope')
     require(not engine.call('ps', '-q', '--filter', 'label='+LABEL), 'another owned comparison is running')
     config = args.output / 'config'
     config.mkdir(mode=0o700)
@@ -861,17 +1053,20 @@ def run(args):
               'source_inputs_sha256':input_digest(inputs),'cases':[],
               'purpose':'diagnostic' if args.continue_after_failure else
                         'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
-              'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':1,'node_memory_bytes':2*GIB,'store_cpu':1,
+              'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':limits.node_cpus,'node_memory_bytes':limits.memory(0),'store_cpu':1,
                           'store_memory_bytes':2*GIB,'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
-                          'cpu_sets':{'nodes':[0,1,2],'store':3,'load':4}},'populations':layouts,
+                          'cpu_sets':{'nodes':[limits.cpuset(i) for i in range(3)],'store':limits.cpuset(3),'load':limits.cpuset(4)}},'populations':layouts,
                          'cells_per_group':args.cells_per_group,
                          'payload_bytes':256,'queue_batch_messages':8,'actor_operation_ms':5000,'actor_lease_ms':5000,
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
+                         'trace_targets':args.trace,
+                         'raft_write_metrics':args.raft_write_metrics,
                          'raft_max_callbacks':args.max_callbacks,
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
                          'raft_archive_reuse_bytes':args.archive_reuse_bytes,
+                         'raft_archive_background_interval_ms':args.archive_background_interval_ms,
                          'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
@@ -911,7 +1106,14 @@ if __name__ == '__main__':
     parser.add_argument('--seconds',type=int,default=30)
     parser.add_argument('--warmup',type=int,default=5)
     parser.add_argument('--repetitions',type=int,default=2)
+    parser.add_argument('--node-cpus', type=int, choices=(1, 2), default=1, help='CPUs per node container (default 1)')
+    parser.add_argument('--node-memory-gib', type=int, choices=(2, 3, 4), default=2,
+                        help='memory per node container in GiB, with no swap (default 2)')
     parser.add_argument('--concurrency',nargs='+',type=int,default=[1,4,16])
+    parser.add_argument('--data-mounts', nargs=4, metavar=('VOTER1', 'VOTER2', 'VOTER3', 'RUSTFS'),
+                        help='four empty Docker-host directories on distinct block devices for a single case')
+    parser.add_argument('--raft-write-metrics', action='store_true',
+                        help='record each voter’s root settlement, syncs and retained entries for write windows')
     parser.add_argument('--lease-trace',action='store_true',help='record existing Raft node-lease attempt and store-request traces')
     parser.add_argument('--version-clock-trace', action='store_true', help='record signed time bounds on Raft cell version refusals')
     parser.add_argument('--trace', action='append', default=[], metavar='TARGET',
@@ -923,6 +1125,9 @@ if __name__ == '__main__':
     parser.add_argument('--archive-reuse-bytes', type=int,
                         help='size the Raft nodes\' verified archive object reuse bank in bytes, at most 1 GiB; '
                              '0 downloads every object for every verification (default: the node default)')
+    parser.add_argument('--archive-background-interval-ms', type=int,
+                        help='minimum interval between quiet archive turns for the same Raft group, 10-60000 ms '
+                             '(default: 2000). A new S3 cohort can bypass one delay.')
     parser.add_argument('--continue-after-failure', action='store_true',
                         help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')

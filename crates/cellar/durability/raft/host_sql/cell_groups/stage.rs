@@ -3,7 +3,7 @@
 //! Registered and verification SQL capture shares the native RPC image owner.
 
 use super::*;
-use crate::raft::execution::CellStageCapture;
+use crate::raft::execution::{CellStageCapture, ReceiptSettlementCapture};
 
 impl Cells {
     pub(super) fn capture_stage(
@@ -24,6 +24,14 @@ impl Cells {
             bytes,
         } = stage;
         let max_result = options.limits().max_result_bytes;
+        // A binding reservation or retirement keeps this cell's writer until
+        // its settlement, which may advance a parked shared instance's fence.
+        let maintenance = matches!(
+            &callback,
+            Callback::Registered { admission, .. } if admission.is_system()
+        ) && crate::raft::execution::binding_seal::maintains_bindings(
+            &attempt.request.operation,
+        );
         let captured = match callback {
             Callback::Verification(callback) => {
                 executor.capture(attempt, mode.allows_new(), callback)
@@ -46,6 +54,26 @@ impl Cells {
                     )
                 }
             }
+            Callback::ReceiptSettlement(settlement) => {
+                match executor.capture_receipt_settlement(attempt, settlement) {
+                    Ok(ReceiptSettlementCapture::Captured(input)) => {
+                        Ok(CellStageCapture::Captured(input))
+                    }
+                    Ok(ReceiptSettlementCapture::Observed(proof)) => {
+                        let closed = executor.close();
+                        drop(lease);
+                        let success = closed.is_ok();
+                        let result = closed.map(|()| {
+                            CellSqlOutcome::Queried(CellSqlQueryResult::receipt_settlement(
+                                *proof, bytes,
+                            ))
+                        });
+                        let _ = reply.send(result);
+                        return success;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
         };
         let retention = StageRetention {
             lease,
@@ -54,6 +82,13 @@ impl Cells {
         };
         let result = match captured {
             Ok(CellStageCapture::Captured(input)) => {
+                if maintenance {
+                    // Without the hold, a parked invocation only loses its
+                    // instance and resumes as Unavailable.
+                    let _ = self
+                        .activations
+                        .hold_for_maintenance(&cell, &executor.rpc_activation_fence());
+                }
                 self.preparing.push_back(Preparing {
                     task: Preparation::new(*input, domain.clone(), mode),
                     executor,

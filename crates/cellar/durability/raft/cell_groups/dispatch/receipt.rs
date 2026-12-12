@@ -146,6 +146,16 @@ impl CellReceiptResponse {
         }
     }
 
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> Option<&GroupManifest> {
+        match &self.output {
+            ReceiptOutput::Local {
+                s3: Some(proof), ..
+            } => Some(proof.qualification_archive_marker()),
+            _ => None,
+        }
+    }
+
     pub fn command(&self) -> CommandId {
         match &self.output {
             ReceiptOutput::Local { command, .. } => *command,
@@ -217,7 +227,7 @@ impl CellGroupDispatcher {
             .durability
             .max(self.directory.namespace_config().minimum_durability);
         if request.durability == Durability::S3 && self.s3.is_none() {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 CommandFailure::UnsupportedCapability,
             )));
         }
@@ -235,18 +245,18 @@ impl CellGroupDispatcher {
         if request.contract.operation.len() > 128
             || request.input.len() > self.limits.max_input_bytes
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
+            return Err(CellDispatchError::runtime(RuntimeError::Overloaded));
         }
         let bytes = request
             .input
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(8192))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         let permit = self
             .budget
             .acquire(bytes)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         request.contract.operation = request.contract.operation.into_boxed_str().into_string();
         request.input = request.input.into_boxed_slice().into_vec();
         let started = self.domain.mono_ms().map_err(|_| closed())?;
@@ -283,7 +293,7 @@ impl CellGroupDispatcher {
                 cached,
                 started,
             )
-            .map_err(CellDispatchError::Routing)?
+            .map_err(CellDispatchError::routing)?
             .using_cache(self.routes.clone());
         Ok(CellReceiptInvocation {
             dispatcher: self.clone(),
@@ -315,7 +325,7 @@ impl CellReceiptInvocation {
             self.session
                 .refresh(&previous)
                 .await
-                .map_err(CellDispatchError::Routing)?,
+                .map_err(CellDispatchError::routing)?,
         );
         self.dispatched = false;
         Ok(())
@@ -366,7 +376,7 @@ impl CellReceiptInvocation {
         } else {
             self.session.begin().await
         }
-        .map_err(CellDispatchError::Routing)?;
+        .map_err(CellDispatchError::routing)?;
         if self
             .remote_route
             .as_ref()
@@ -386,7 +396,7 @@ impl CellReceiptInvocation {
             self.session
                 .retry(&previous)
                 .await
-                .map_err(CellDispatchError::Routing)?,
+                .map_err(CellDispatchError::routing)?,
         );
         self.dispatched = false;
         Ok(())
@@ -399,7 +409,7 @@ impl CellReceiptInvocation {
             self.session
                 .redirect(&previous, hint)
                 .await
-                .map_err(CellDispatchError::Routing)?,
+                .map_err(CellDispatchError::routing)?,
         );
         self.dispatched = false;
         Ok(())
@@ -431,7 +441,7 @@ impl CellReceiptInvocation {
         let attempt = self.current()?.clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if self.dispatched {
             return Err(CellDispatchError::Invalid("consumed receipt attempt"));
         }
@@ -447,7 +457,7 @@ impl CellReceiptInvocation {
         let attempt = self.current()?.clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if self.dispatched || self.remote_route.is_some() {
             return Err(CellDispatchError::Invalid("consumed receipt attempt"));
         }
@@ -506,7 +516,7 @@ impl<'a> ReceiptExecution<'a> {
         let attempt = &self.attempt;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if !runtime.uses_domain(&self.dispatcher.domain)
             || !sql.uses_domain(&self.dispatcher.domain)
         {
@@ -541,7 +551,7 @@ impl<'a> ReceiptExecution<'a> {
                 attempt.deadline_ms(),
             )
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != attempt.route() || authority.cell().version.history != *self.cell {
             return Err(CellDispatchError::Invalid("receipt destination route"));
         }
@@ -564,10 +574,10 @@ impl<'a> ReceiptExecution<'a> {
             )
             .await
         }
-        .map_err(CellDispatchError::Execution)?;
+        .map_err(CellDispatchError::execution)?;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         let required = self.request.durability.max(
             selected
                 .receipt()
@@ -578,7 +588,7 @@ impl<'a> ReceiptExecution<'a> {
                 .dispatcher
                 .s3
                 .as_ref()
-                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::UnsupportedCapability,
                 )))?;
             Selected::S3(Box::new(owner.prepare_lookup(
@@ -607,7 +617,7 @@ impl<'a> ReceiptExecution<'a> {
         let attempt = &self.attempt;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         let (selected, s3, authority) = match selected {
             Selected::Quorum(selected) => (selected, None, None),
             Selected::S3(prepared) => {
@@ -626,7 +636,7 @@ impl<'a> ReceiptExecution<'a> {
                         attempt.deadline_ms(),
                     )
                     .await
-                    .map_err(CellDispatchError::Runtime)?;
+                    .map_err(CellDispatchError::runtime)?;
                 if authority.route() != attempt.route()
                     || authority.cell().version.history != *self.cell
                 {
@@ -637,7 +647,7 @@ impl<'a> ReceiptExecution<'a> {
                 if authority.cell().version.sequence
                     < settled.selected.observation().version.sequence
                 {
-                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                    return Err(CellDispatchError::runtime(RuntimeError::NotReady));
                 }
                 if authority.cell().version == settled.selected.observation().version
                     && authority.cell().witness != settled.selected.observation().witness
@@ -660,14 +670,14 @@ impl<'a> ReceiptExecution<'a> {
             .map_err(CellDispatchError::Version)?;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if let Some(authority) = authority {
             authority
                 .check(self.dispatcher.domain.mono_ms().map_err(|_| closed())?)
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
         }
         if let Some(failure) = selected.receipt().and_then(StoredReceipt::interruption) {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 failure,
             )));
         }
@@ -689,7 +699,7 @@ impl<'a> ReceiptExecution<'a> {
         let attempt = &self.attempt;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if !transport.uses_command_domain(&self.dispatcher.domain) {
             return Err(CellDispatchError::Invalid("receipt transport domain"));
         }
@@ -697,7 +707,7 @@ impl<'a> ReceiptExecution<'a> {
             .deadline_ms()
             .checked_sub(self.dispatcher.domain.mono_ms().map_err(|_| closed())?)
             .filter(|n| *n > 0)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
         let call = crate::raft::query_wire::receipt::CellReceiptCall {
             request: CellReceiptRequest {
                 id: self.request.id,
@@ -725,15 +735,15 @@ impl<'a> ReceiptExecution<'a> {
             .map_err(|error| match error {
                 crate::raft::transport::TransportError::Command(CommandFailure::Ambiguous {
                     ..
-                }) => CellDispatchError::Execution(ExecutionError::Uncertain),
+                }) => CellDispatchError::execution(ExecutionError::Uncertain),
                 crate::raft::transport::TransportError::Command(failure) => {
-                    CellDispatchError::Execution(ExecutionError::Refused(failure))
+                    CellDispatchError::execution(ExecutionError::Refused(failure))
                 }
-                other => CellDispatchError::Transport(other),
+                other => CellDispatchError::transport(other),
             })?;
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         Ok(response)
     }
 }

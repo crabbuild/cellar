@@ -2,7 +2,8 @@
 
 //! Independent disk and Fleet observations after real checkpoint reclamation.
 use super::*;
-use cellar::application::consensus::verification::{FleetTable, RaftSegmentId};
+use cellar::raft::hosting::{FleetCatalog, RaftCellsOperator};
+use cellar::raft::verification::{FleetTable, RaftSegmentId};
 use cellar::sdk::RaftClass;
 use raft_engine::FileNameExt as _;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -75,7 +76,7 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
     let selected = leader(&cluster.hosts, cluster.history).await?;
     let host = &cluster.hosts[selected];
     let fixture = &cluster.fixtures[selected];
-    let group = host.group(cluster.history)?;
+    let group = RaftCellsOperator::new(host).group(cluster.history)?;
     let cell = host.cell(seeded.cells[0].clone())?;
     let add = cell.contract("Add")?;
     let disk = cluster.nodes[selected].info().data_dir.join("raft/log");
@@ -118,7 +119,9 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
                 group.observe(TIMEOUT).await?.checkpoint.index < original.witness.position.index,
                 "archive gate must leave new writes in the local log"
             );
-            let floor = host.reclaim_raft_segments(number, TIMEOUT).await?;
+            let floor = RaftCellsOperator::new(host)
+                .reclaim_raft_segments(number, TIMEOUT)
+                .await?;
             let before = files(&fixture.domain, disk.clone()).await?;
             ensure!(before.len() > 4, "fixture must rotate real log segments");
             Ok::<_, anyhow::Error>((original, payload, options, floor, before))
@@ -173,7 +176,9 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
         .context("waiting for an installed checkpoint covering the writes")??;
         let mut credit = None;
         for _ in 0..8 {
-            let floor = host.reclaim_raft_segments(number, TIMEOUT).await?;
+            let floor = RaftCellsOperator::new(host)
+                .reclaim_raft_segments(number, TIMEOUT)
+                .await?;
             let after = files(&fixture.domain, disk.clone()).await?;
             let surviving = before
                 .iter()
@@ -189,9 +194,19 @@ async fn exercise(cluster: &ManagedCluster) -> Result<()> {
         }
         let (replayed_number, credited_floor) = credit.context("real file-byte credit")?;
         let cut = fixture.catalog.read(TIMEOUT).await?;
-        let floor = floor_at(&fixture.catalog, &cut, host.identity().node).await?;
+        let floor = floor_at(
+            &fixture.catalog,
+            &cut,
+            RaftCellsOperator::new(host).identity().node,
+        )
+        .await?;
         ensure!(floor == (replayed_number, credited_floor));
-        ensure!(host.reclaim_raft_segments(replayed_number, TIMEOUT).await? == credited_floor);
+        ensure!(
+            RaftCellsOperator::new(host)
+                .reclaim_raft_segments(replayed_number, TIMEOUT)
+                .await?
+                == credited_floor
+        );
         ensure!(fixture.catalog.read(TIMEOUT).await?.revision() == cut.revision());
         number = replayed_number + 1;
         let replayed = cell.command(&add, payload, options).await?;
@@ -243,8 +258,10 @@ async fn exercise_periodic(cluster: &ManagedCluster, store: &catalog_fault::Stor
     let seeded = seed_cells(&cluster.hosts, cluster.history).await?;
     let observer = &cluster.hosts[0];
     let catalog = &cluster.fixtures[0].catalog;
-    let node = observer.identity().node;
-    let first = observer.reclaim_raft_segments(1, TIMEOUT).await?;
+    let node = RaftCellsOperator::new(observer).identity().node;
+    let first = RaftCellsOperator::new(observer)
+        .reclaim_raft_segments(1, TIMEOUT)
+        .await?;
     let cut = catalog.read(TIMEOUT).await?;
     ensure!(floor_at(catalog, &cut, node).await? == (1, first));
 
@@ -314,7 +331,14 @@ async fn exercise_periodic(cluster: &ManagedCluster, store: &catalog_fault::Stor
 
 async fn wait_for_command_exit(host: &RaftCells) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
-        while host.resource_usage().host.controller.ordinary.items != 0 {
+        while RaftCellsOperator::new(host)
+            .resource_usage()
+            .host
+            .controller
+            .ordinary
+            .items
+            != 0
+        {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -324,7 +348,7 @@ async fn wait_for_command_exit(host: &RaftCells) -> Result<()> {
 
 async fn floor_at(
     catalog: &FleetCatalog,
-    cut: &cellar::application::consensus::verification::FleetSnapshot,
+    cut: &cellar::raft::verification::FleetSnapshot,
     node: NodeId,
 ) -> Result<(u64, u64)> {
     let key = format!("segment-floor/{}", hex::encode(node.bytes()));

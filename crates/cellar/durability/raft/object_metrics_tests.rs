@@ -13,10 +13,7 @@ async fn setup() -> anyhow::Result<(crate::asyncrt::ExecutionDomain, Arc<Registr
     Ok((domain, registry))
 }
 
-fn operation(
-    registry: &Registry,
-    name: &str,
-) -> crate::application::consensus::RaftOperationPerformance {
+fn operation(registry: &Registry, name: &str) -> crate::raft::hosting::RaftOperationPerformance {
     registry
         .snapshot()
         .operations

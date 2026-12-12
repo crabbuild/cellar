@@ -2,6 +2,8 @@
 
 //! Shared catalog dispatch over the production query TLS lane and SQL owners.
 use super::*;
+use cellar::raft::hosting::{RaftPeerNode, VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use futures_util::FutureExt;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -73,7 +75,7 @@ pub(super) async fn gateways(
         gateways.push(fixture.transports[n].install_cell_query_gateway(
             dispatcher(fixture, class.clone(), keys(190)?)?,
             controller.clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&cell, n).await?,
             )?,
         )?);
@@ -123,11 +125,12 @@ pub(crate) async fn remote_execution_deadlines() -> Result<()> {
         let dispatch = dispatcher(&fixture, class.clone(), keys(190)?)?;
         let options = fixture.cell_options(&cell).await?;
         let command_owner = fixture.transports[0].install_cell_command_gateway(
-            dispatch.clone(), controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            dispatch.clone(),
+            controllers[0].clone(),
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         fixture.transports[0].grant_command_origin(
-            cellar::application::consensus::NamespaceCommandOrigin {
+            cellar::raft::hosting::NamespaceCommandOrigin {
                 cluster: cell.cluster,
                 namespace: cell.namespace,
                 revision: 1,
@@ -263,7 +266,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
             fixture.transports[0].install_cell_query_gateway(
                 dispatch.clone(),
                 controllers[0].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -273,7 +276,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
             fixture.transports[0].install_cell_query_gateway(
                 dispatch.clone(),
                 controllers[1].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -328,8 +331,8 @@ pub(crate) async fn remote_queries() -> Result<()> {
             expected
         );
         assert!(matches!(
-            first.retry().await,
-            Err(CellDispatchError::Routing(CellRoutingError {
+            first.retry().await.as_ref().err().and_then(dispatch_fault),
+            Some(DispatchFault::Routing(CellRoutingError {
                 reason: CellRoutingFailure::AttemptsExhausted,
                 ..
             }))
@@ -421,8 +424,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
             )
             .await?;
             assert!(matches!(
-                wrong.execute_remote(source, leader).await,
-                Err(CellDispatchError::Transport(TransportError::Query(
+                wrong
+                    .execute_remote(source, leader)
+                    .await
+                    .as_ref()
+                    .err()
+                    .and_then(dispatch_fault),
+                Some(DispatchFault::Transport(TransportError::Query(
                     CommandFailure::WrongIncarnation
                 )))
             ));
@@ -456,8 +464,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
         .await
         .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         assert!(matches!(
-            wrong.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::Authentication))
+            wrong
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::Authentication))
         ));
         drop(wrong);
         // Dropping the host registration refuses new reads; transport does not
@@ -479,7 +492,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
         let replacement = fixture.transports[0].install_cell_query_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         absent
             .retry()
@@ -549,8 +562,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         let before = calls.load(Ordering::SeqCst);
         assert!(matches!(
-            stale.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::Query(
+            stale
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::Query(
                 CommandFailure::Unavailable
             )))
         ));
@@ -565,8 +583,13 @@ pub(crate) async fn remote_queries() -> Result<()> {
         );
         assert_eq!(stale.attempt().context("redirect")?.ordinal(), 2);
         assert!(matches!(
-            stale.execute_remote(source, leader).await,
-            Err(CellDispatchError::Transport(TransportError::UnknownGroup))
+            stale
+                .execute_remote(source, leader)
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::UnknownGroup))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), before);
         drop(stale);

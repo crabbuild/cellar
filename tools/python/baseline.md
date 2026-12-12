@@ -48,8 +48,8 @@ replacement produces complete native and Python joined shutdown reports.
 
 ## Build and run
 
-Export a checkout-specific writable `CARGO_TARGET_DIR` on the workspace volume
-for these lab builds, and use the repository Rust toolchain. Select actual
+Use the repository Rust toolchain and the build rules in
+[AGENTS.md](../../AGENTS.md) for these lab builds. Select actual
 CPython paths; standard and free-threaded builds are separate ABIs. This
 standard-library workload measures the adapter without third-party packages;
 installed dependency qualification is separate.
@@ -58,15 +58,15 @@ installed dependency qualification is separate.
 export CELLAR_BASELINE_BIN="$(mktemp -d /tmp/cellar-baseline-XXXXXX)"
 cargo build -p cellar-python --example python-baseline --profile lab \
   --no-default-features --locked
-cp "$CARGO_TARGET_DIR/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/native"
+cp "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/native"
 
 PYO3_PYTHON=/absolute/path/python3.14 \
   cargo build -p cellar-python --example python-baseline --profile lab --features embed --locked
-cp "$CARGO_TARGET_DIR/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/python-gil"
+cp "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/python-gil"
 
 PYO3_PYTHON=/absolute/path/python3.14t \
   cargo build -p cellar-python --example python-baseline --profile lab --features embed --locked
-cp "$CARGO_TARGET_DIR/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/python-free-threaded"
+cp "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-baseline" "$CELLAR_BASELINE_BIN/python-free-threaded"
 
 python3 tools/python/baseline.py --native-host "$CELLAR_BASELINE_BIN/native" \
   --python-host "gil=$CELLAR_BASELINE_BIN/python-gil" \
@@ -113,9 +113,9 @@ the closed-loop client above can hide. Build the hosts as above, then run:
 ```sh
 cargo build -p cellar-python --example python-offered-load --profile lab \
   --no-default-features --locked
-python3 tools/python/test_offered.py "$CARGO_TARGET_DIR/lab/examples/python-offered-load"
+python3 tools/python/test_offered.py "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load"
 python3 tools/python/offered.py \
-  --client "$CARGO_TARGET_DIR/lab/examples/python-offered-load" \
+  --client "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load" \
   --native-host "$CELLAR_BASELINE_BIN/native" \
   --python-host "free-threaded=$CELLAR_BASELINE_BIN/python-free-threaded" \
   --output "$CELLAR_BASELINE_BIN/offered" --build-profile lab \

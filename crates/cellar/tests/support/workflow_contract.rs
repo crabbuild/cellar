@@ -2,7 +2,7 @@
 
 //! Shared Workflow behavior and assertions for Fleet and shared-group execution.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use cellar::application::workflow::{
     Backoff, BatchCreateOptions, CreateOptions, Delay, Duration as WfDuration, Event,
     InstanceEventType, RestartFrom, RestartOptions, Retention, Retries, RollbackOptions, SendEvent,
@@ -20,6 +20,11 @@ use std::sync::{
 use tokio::sync::Notify;
 
 pub(crate) const SCRIPT: &str = "native-workflow-cell";
+pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
+pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
+pub(crate) const UTF16_INSTANCE: &str = "utf16-step-identity";
+pub(crate) const UTF16_NAMES: [u16; 3] = [0xd800, 0xd801, 0xfffd];
+pub(crate) const EXPIRING_STREAM_INSTANCE: &str = "expiring-stream";
 
 pub(crate) fn sink_scope() -> String {
     cellar_native::cell_id::Namespace::new(
@@ -45,10 +50,15 @@ pub(crate) struct Signals {
     pub(crate) race_started: Notify,
     pub(crate) release_race: Notify,
     pub(crate) race_calls: AtomicUsize,
+    pub(crate) race_continuations: AtomicUsize,
+    pub(crate) race_exits: AtomicUsize,
     pub(crate) hung_started: Notify,
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
     pub(crate) v2_rollback: Mutex<Vec<(String, u64)>>,
+    pub(crate) compensation_provider: bool,
+    pub(crate) reserve_activity_key: Mutex<Option<String>>,
+    pub(crate) provider_receipts: Mutex<Vec<(String, bool)>>,
     pub(crate) compensation_overlap: AtomicBool,
     pub(crate) stream_runs: AtomicUsize,
     pub(crate) extra_cells: Mutex<Vec<String>>,
@@ -58,6 +68,48 @@ pub(crate) struct Signals {
     pub(crate) stream_retries: AtomicUsize,
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
+    pub(crate) utf16_steps: Mutex<Vec<(Vec<u16>, String)>>,
+    pub(crate) absolute_sleep_deadline: std::sync::atomic::AtomicI64,
+    pub(crate) absolute_sleep_sample: std::sync::atomic::AtomicI64,
+    pub(crate) absolute_sleep_woke_ms: std::sync::atomic::AtomicI64,
+    pub(crate) event_wait_started_ms: std::sync::atomic::AtomicI64,
+}
+
+async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {
+    use cellar::sdk::blob::{Conditional, GetOptions, GetResult, WriteOptions};
+
+    let bucket = context.blob(COMPENSATION_BINDING)?;
+    let expected = b"undo-reserve";
+    match bucket.get(context, key, GetOptions::default()).await? {
+        GetResult::Body(mut body) => {
+            ensure!(body.bytes(context).await? == expected);
+            return Ok(false);
+        }
+        GetResult::Missing => (),
+        GetResult::Unmet(_) => anyhow::bail!("unconditional compensation lookup was refused"),
+    }
+    let created = bucket
+        .put(
+            context,
+            key,
+            expected.to_vec(),
+            WriteOptions {
+                only_if: Some(Conditional {
+                    etag_does_not_match: Some("*".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    if created.is_some() {
+        return Ok(true);
+    }
+    let GetResult::Body(mut body) = bucket.get(context, key, GetOptions::default()).await? else {
+        anyhow::bail!("provider refused creation without a retained compensation receipt");
+    };
+    ensure!(body.bytes(context).await? == expected);
+    Ok(false)
 }
 
 struct Dropped(Arc<Signals>);
@@ -236,29 +288,42 @@ pub(crate) async fn workflow(
             assert!(failure.to_string().contains("duration"));
             steps.wait_for_event("continue", "approve").await
         }
-        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held"
+        "rollback"
+        | "terminate-rollback"
+        | "rollback-failed"
+        | "rollback-held"
+        | "rollback-held-failure"
         | "cancel-restart" => {
             let restarting = event.instance_id == "cancel-restart";
             let terminating = event.instance_id == "terminate-rollback" || restarting;
             let failing = event.instance_id == "rollback-failed";
-            let held = event.instance_id == "rollback-held";
+            let held_failure = event.instance_id == "rollback-held-failure";
+            let held = event.instance_id == "rollback-held" || held_failure;
             for name in ["reserve", "charge"] {
                 let forward = signals.clone();
                 let reverse = signals.clone();
                 let ctx = context.clone();
+                let forward_step = steps.clone();
                 steps
                     .run_with_rollback(
                         name,
                         StepConfig::default(),
-                        move |_| async move {
+                        move |attempt| async move {
                             forward.v2_forward.fetch_add(1, Ordering::SeqCst);
+                            if forward.compensation_provider && name == "reserve" {
+                                *forward.reserve_activity_key.lock().unwrap() =
+                                    Some(forward_step.idempotency_key(&attempt));
+                            }
                             StructuredValue::from_json(json!(name))
                         },
                         RollbackOptions::new(move |rollback| {
                             let reverse = reverse.clone();
                             let ctx = ctx.clone();
                             async move {
-                                assert_eq!(rollback.output.unwrap().to_json()?, json!(name));
+                                assert_eq!(
+                                    rollback.output.as_ref().unwrap().to_json()?,
+                                    json!(name)
+                                );
                                 {
                                     let mut observed = reverse.v2_rollback.lock().unwrap();
                                     if restarting
@@ -277,11 +342,26 @@ pub(crate) async fn workflow(
                                 }
                                 if restarting && name == "reserve" {
                                     let _owned = Dropped(reverse.clone());
+                                    if reverse.compensation_provider {
+                                        let key = rollback.idempotency_key();
+                                        let created = reconcile_compensation(&ctx, &key).await?;
+                                        reverse
+                                            .provider_receipts
+                                            .lock()
+                                            .unwrap()
+                                            .push((key, created));
+                                    }
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
                                 } else if held && name == "charge" {
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
+                                    if held_failure {
+                                        return Err(StepFailure::non_retryable(
+                                            "held refund failed",
+                                        )
+                                        .into());
+                                    }
                                 } else if name == "charge" && rollback.ctx.attempt == 1 {
                                     return Err(anyhow!("retry refund"));
                                 }
@@ -360,7 +440,12 @@ pub(crate) async fn workflow(
             }
             StructuredValue::from_json(json!({"bytes":output.size()}))
         }
-        "stream" => {
+        "stream" | EXPIRING_STREAM_INSTANCE => {
+            let length = if event.instance_id == EXPIRING_STREAM_INSTANCE {
+                3
+            } else {
+                2 * 1024 * 1024 + 17
+            };
             let captured = signals.clone();
             let producer_context = context.clone();
             let mut output = steps
@@ -369,7 +454,7 @@ pub(crate) async fn workflow(
                     let pipe = cellar::sdk::streams::IdentityTransformStream::new();
                     let writer = pipe.writable.get_writer()?;
                     producer_context.wait_until_byte_stream(&pipe.readable, async move {
-                        writer.write(vec![7; 2 * 1024 * 1024 + 17]).await?;
+                        writer.write(vec![7; length]).await?;
                         writer.close().await?;
                         Ok(())
                     })?;
@@ -381,9 +466,51 @@ pub(crate) async fn workflow(
                 assert!(bytes.iter().all(|byte| *byte == 7));
                 total += bytes.len();
             }
-            assert_eq!(total, 2 * 1024 * 1024 + 17);
+            assert_eq!(total, length);
             steps.wait_for_event("finish", "approve").await?;
             StructuredValue::from_json(json!({"bytes":total}))
+        }
+        UTF16_INSTANCE => {
+            let capturing = signals.clone();
+            let step = steps.clone();
+            let stream = steps
+                .run_stream(vec![UTF16_NAMES[0]], move |attempt| async move {
+                    let key = step.idempotency_key(&attempt);
+                    capturing
+                        .utf16_steps
+                        .lock()
+                        .unwrap()
+                        .push((attempt.name, key));
+                    let pipe = cellar::sdk::streams::IdentityTransformStream::new();
+                    let writer = pipe.writable.get_writer()?;
+                    context.wait_until_byte_stream(&pipe.readable, async move {
+                        writer.write(vec![7; 3]).await?;
+                        writer.close().await?;
+                        Ok(())
+                    })?;
+                    Ok(pipe.readable)
+                })
+                .await?;
+            let mut results = vec![json!(stream.size())];
+            for unit in &UTF16_NAMES[1..] {
+                let unit = *unit;
+                let counted = signals.clone();
+                let step = steps.clone();
+                let result = steps
+                    .run(vec![unit], move |attempt| async move {
+                        let key = step.idempotency_key(&attempt);
+                        counted
+                            .utf16_steps
+                            .lock()
+                            .unwrap()
+                            .push((attempt.name, key));
+                        StructuredValue::from_json(json!(unit))
+                    })
+                    .await?;
+                results.push(result.to_json()?);
+            }
+            steps.wait_for_event("utf16-gate", "approve").await?;
+            StructuredValue::from_json(json!(results))
         }
         "sensitive" => {
             steps
@@ -488,6 +615,14 @@ pub(crate) async fn workflow(
             StructuredValue::from_json(json!("timeout caught"))
         }
         "race" => {
+            struct RecordExit(Arc<Signals>);
+
+            impl Drop for RecordExit {
+                fn drop(&mut self) {
+                    self.0.race_exits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let _exit = RecordExit(signals.clone());
             let counted = signals.clone();
             steps
                 .run("held", move |_| async move {
@@ -497,6 +632,7 @@ pub(crate) async fn workflow(
                     Ok(StructuredValue::undefined())
                 })
                 .await?;
+            signals.race_continuations.fetch_add(1, Ordering::SeqCst);
             steps.wait_for_event("gate", "approve").await
         }
         "hung" => {
@@ -597,13 +733,16 @@ pub(crate) async fn worker(
                 CreateOptions {
                     id: Some(id.into()),
                     params: Some(complex()),
-                    retention: if id == "terminate-rollback" {
-                        Retention {
+                    retention: match id {
+                        "terminate-rollback" => Retention {
                             success: None,
                             error: Some(WfDuration::Milliseconds(1.0)),
-                        }
-                    } else {
-                        Default::default()
+                        },
+                        EXPIRING_STREAM_INSTANCE => Retention {
+                            success: Some(WfDuration::Milliseconds(0.0)),
+                            error: None,
+                        },
+                        _ => Default::default(),
                     },
                     ..Default::default()
                 },
@@ -623,7 +762,12 @@ pub(crate) async fn worker(
                 } else if id.starts_with("cron-")
                     || matches!(
                         id,
-                        "stream" | "stream-retry" | "stream-rollback" | "sensitive" | "lifecycle"
+                        "stream"
+                            | "stream-retry"
+                            | "stream-rollback"
+                            | "sensitive"
+                            | "lifecycle"
+                            | UTF16_INSTANCE
                     )
                 {
                     Some(output.to_json()?)
@@ -634,6 +778,26 @@ pub(crate) async fn worker(
                 None
             };
             json!({"state":status.state, "error":status.error.map(|error| error.message_lossy()),"rollback":status.rollback.map(|r|r.to_json()).transpose()?,"output":output})
+        }
+        "utf16-history" => {
+            let mut history = instance
+                .subscribe(
+                    &context,
+                    SubscribeOptions {
+                        filter: Some(vec![InstanceEventType::StepCompleted]),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let mut names = Vec::new();
+            while let Some(event) = history.next().await? {
+                let name = field(&event.data, "stepName");
+                let CloneValue::String(units) = name.root else {
+                    anyhow::bail!("Workflow history returned a non-string step name");
+                };
+                names.push(units);
+            }
+            json!(names)
         }
         "history" | "history-resume" | "filtered" | "live" => {
             let filter = if matches!(action, "filtered" | "live") {
@@ -690,9 +854,15 @@ pub(crate) async fn worker(
             json!(true)
         }
         "read-stream" => {
-            let mut stream = instance
-                .step_stream(&context, StepSelector::new("bytes"))
-                .await?;
+            let selector = if id == UTF16_INSTANCE {
+                StepSelector {
+                    name: vec![UTF16_NAMES[0]],
+                    count: 1,
+                }
+            } else {
+                StepSelector::new("bytes")
+            };
+            let mut stream = instance.step_stream(&context, selector).await?;
             let mut count = 0;
             while let Some(bytes) = stream.next(&context).await? {
                 assert!(bytes.iter().all(|b| *b == 7));
@@ -739,9 +909,28 @@ pub(crate) async fn worker(
                     &context,
                     RestartOptions {
                         from: Some(RestartFrom {
-                            name: "last".encode_utf16().collect(),
+                            name: if id == UTF16_INSTANCE {
+                                vec![UTF16_NAMES[1]]
+                            } else {
+                                "last".encode_utf16().collect()
+                            },
                             count: 1,
                             kind: StepKind::Do,
+                        }),
+                    },
+                )
+                .await?;
+            json!("restarted")
+        }
+        "select-stream-wait" => {
+            instance
+                .restart(
+                    &context,
+                    RestartOptions {
+                        from: Some(RestartFrom {
+                            name: "finish".encode_utf16().collect(),
+                            count: 1,
+                            kind: StepKind::WaitForEvent,
                         }),
                     },
                 )

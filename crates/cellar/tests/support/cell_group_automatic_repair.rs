@@ -3,7 +3,15 @@
 //! Configured repair uses declared domains and real RF3/S3 owners. The joined
 //! fixture fence is not an independent-host or Docker launch-revocation proof.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft::hosting::{
+    FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetBootBinding, FleetCatalog,
+    FleetCatalogError, FleetFailureRecoveryContext, FleetFailureRecoveryOptions,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
+    FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
+    FleetResourceBounds, FleetTopologyCollectionOptions, FleetTopologyPhase, FleetTopologyPolicy,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault, RangeDirectory};
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -52,7 +60,7 @@ impl FleetFailureRecoveryPlatform for Platform {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetIsolationAttestation>> + Send + 'a>> {
         Box::pin(async move {
-            if context.boot() != &self.boot || !self.stopped.is_closed() {
+            if context.boot() != &self.boot || !RaftCellsOperator::new(&self.stopped).is_closed() {
                 return Err(FleetCatalogError::Invalid("fixture boot is not joined"));
             }
             let cut = self.catalog.read(timeout).await?;
@@ -159,7 +167,9 @@ async fn stop(cluster: &ManagedCluster, nodes: &mut [Option<Node>], index: usize
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = cluster.hosts[index].close().await?;
+    let report = RaftCellsOperator::new(&cluster.hosts[index])
+        .close()
+        .await?;
     ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
     Ok(())
 }
@@ -170,7 +180,7 @@ async fn wait(
 ) -> Result<FleetMovementServiceStatus> {
     tokio::time::timeout(TIMEOUT * 16, async {
         loop {
-            let status = host
+            let status = RaftCellsOperator::new(host)
                 .automatic_topology_status()
                 .context("configured repair owner")?;
             ensure!(status.running, "repair owner stopped: {status:?}");
@@ -184,7 +194,7 @@ async fn wait(
     .with_context(|| {
         format!(
             "configured repair deadline: {:?}",
-            host.automatic_topology_status()
+            RaftCellsOperator::new(host).automatic_topology_status()
         )
     })?
 }
@@ -238,7 +248,7 @@ async fn exercise(
                 && receipt.durability == Durability::S3
         );
     }
-    let failed_boot = cluster.hosts[0]
+    let failed_boot = RaftCellsOperator::new(&cluster.hosts[0])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -256,7 +266,11 @@ async fn exercise(
     let verifier =
         managed_fixture::verifier::open(&cluster.fixtures[0], replay, rooted, Default::default())
             .await?;
-    let profile = cluster.hosts[5].observe_node(TIMEOUT).await?.node.profile;
+    let profile = RaftCellsOperator::new(&cluster.hosts[5])
+        .observe_node(TIMEOUT)
+        .await?
+        .node
+        .profile;
     let bound = FleetResourceBounds {
         engine_slots: 1,
         durable_bytes: profile.bytes_per_group,
@@ -308,7 +322,9 @@ async fn exercise(
         }),
     });
     cluster.peers[5] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.hosts[5] = host.clone();
     nodes[5] = Some(node);
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, 170).await?;
@@ -328,7 +344,9 @@ async fn exercise(
     tokio::time::timeout(TIMEOUT * 16, platform.entered.notified())
         .await
         .context("automatic exact-boot isolation")?;
-    host.suspend_automatic_topology().await;
+    RaftCellsOperator::new(&host)
+        .suspend_automatic_topology()
+        .await;
     ensure!(
         platform.active.load(Ordering::Acquire) == 0,
         "suspend did not join isolation"
@@ -362,7 +380,9 @@ async fn exercise(
     // is ambiguous; retain and reconcile this exact zero-delta mutation later.
     stop(cluster, nodes, 1).await?;
     platform.hold.store(false, Ordering::Release);
-    host.resume_automatic_topology().await?;
+    RaftCellsOperator::new(&host)
+        .resume_automatic_topology()
+        .await?;
     wait(&host, |status| {
         status
             .failure_recovery
@@ -399,7 +419,9 @@ async fn exercise(
         )
         .await;
     ensure!(failed_read.is_err(), "minority served a linearizable read");
-    host.suspend_automatic_topology().await;
+    RaftCellsOperator::new(&host)
+        .suspend_automatic_topology()
+        .await;
     let isolation_calls = platform.contexts.lock().unwrap().len();
     ensure!(platform.active.load(Ordering::Acquire) == 0);
     let cut = catalog.read(TIMEOUT).await?;
@@ -409,7 +431,12 @@ async fn exercise(
                 .isolated_removal_receipt(&cut, context.operation(), TIMEOUT)
                 .await?
                 .is_none()
-            && host.observe_node(TIMEOUT).await?.node.groups == 0,
+            && RaftCellsOperator::new(&host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0,
         "active repair fabricated a replacement without quorum"
     );
     eprintln!("automatic repair: extents={rooted}, active controller refused replacement and strong requests without quorum");
@@ -423,7 +450,9 @@ async fn exercise(
     let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 92).await?;
     managed_fixture::archives::configure(&mut config);
     cluster.peers[1] = config.peers[0].clone();
-    cluster.hosts[1] = node.start_raft_cells(config, services).await?;
+    cluster.hosts[1] = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     nodes[1] = Some(node);
     managed_fixture::admit_capacity(fixture, &cluster.hosts[1], &cluster.directory, 175).await?;
     movement::discover_survivors(cluster, Some(0)).await?;
@@ -431,20 +460,20 @@ async fn exercise(
     for index in [1, 5] {
         let target = &cluster.hosts[index];
         managed_fixture::inspect_current(target, cluster.peers[2].node, revision).await?;
-        target.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(target).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision,
             peer: cluster.peers[2].clone(),
         })?;
-        target.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(target).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision,
             peer: cluster.peers[2].clone(),
         })?;
     }
-    let original_membership = cluster.hosts[2]
+    let original_membership = RaftCellsOperator::new(&cluster.hosts[2])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -471,10 +500,10 @@ async fn exercise(
             {
                 Err(error)
                     if matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Execution(
-                            cellar::application::consensus::verification::ExecutionError::Busy
-                        )
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Execution(
+                            cellar::raft::verification::ExecutionError::Busy
+                        ))
                     ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await
@@ -486,7 +515,9 @@ async fn exercise(
     .await
     .context("reconcile original minority command")??;
     ensure!(recovered.id == command && recovered.result == seed.receipts[0].result);
-    host.resume_automatic_topology().await?;
+    RaftCellsOperator::new(&host)
+        .resume_automatic_topology()
+        .await?;
     let terminal = wait(&host, |status| {
         status.failure_recovery.as_ref().is_some_and(|recovery| {
             recovery.phase == FleetFailureRecoveryPhase::Removed
@@ -497,7 +528,7 @@ async fn exercise(
     if terminal.is_err() {
         let cut = catalog.read(TIMEOUT).await?;
         for index in [1, 2, 5] {
-            let physical = host
+            let physical = RaftCellsOperator::new(&host)
                 .inspect_peer_physical_inventory(
                     cluster.fixtures[index].spec.node,
                     cut.revision(),
@@ -527,7 +558,9 @@ async fn exercise(
             .context
             == context
     );
-    host.suspend_automatic_topology().await;
+    RaftCellsOperator::new(&host)
+        .suspend_automatic_topology()
+        .await;
     ensure!(platform.active.load(Ordering::Acquire) == 0);
     ensure!(
         platform.contexts.lock().unwrap().len() == isolation_calls,
@@ -563,7 +596,7 @@ async fn exercise(
         "repair reclaimed the fenced disk"
     );
     ensure!(cluster.directory.observe().await?.digest() == directory.digest());
-    let proof = host
+    let proof = RaftCellsOperator::new(&host)
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -580,7 +613,7 @@ async fn exercise(
     );
     for index in [3, 4] {
         ensure!(
-            cluster.hosts[index]
+            RaftCellsOperator::new(&cluster.hosts[index])
                 .observe_node(TIMEOUT)
                 .await?
                 .node
@@ -589,7 +622,7 @@ async fn exercise(
             "repair selected a co-located spare"
         );
     }
-    let installed = host.observe_node(TIMEOUT).await?;
+    let installed = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
     ensure!(
         installed.node.groups == 1
             && installed.node.profile.group_capacity == 2

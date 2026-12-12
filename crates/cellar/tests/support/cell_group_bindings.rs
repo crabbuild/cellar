@@ -3,7 +3,9 @@
 //! Ordinary declared bindings route through durable shared-group commands.
 
 use super::*;
+use cellar::raft::hosting::{LogOpenMode, NodeRaft};
 use cellar::sdk::clone::{Object, StructuredValue, Value};
+use std::sync::atomic::AtomicBool;
 
 const SCRIPT: &str = "named-binding-service";
 
@@ -13,7 +15,39 @@ pub(super) struct RecoveryObserver {
     pub(super) next_phase: AtomicUsize,
 }
 
-struct BoundCounter(Storage, Arc<Notify>, Option<Arc<RecoveryObserver>>);
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryCapacity {
+    pub(super) retained_receipts: usize,
+    pub(super) clients: usize,
+    pub(super) image_bytes: Option<u64>,
+    pub(super) minimum: Durability,
+}
+
+struct BoundCounter(
+    Storage,
+    Arc<Notify>,
+    Option<Arc<RecoveryObserver>>,
+    Option<FullImage>,
+);
+
+struct FullImage {
+    limit: u64,
+    returning_result: AtomicBool,
+}
+
+impl Drop for BoundCounter {
+    fn drop(&mut self) {
+        if self
+            .3
+            .as_ref()
+            .is_some_and(|image| image.returning_result.load(Ordering::Relaxed))
+        {
+            // The failed final stage rolls back before the SQL owner retires
+            // this activation. Notify after retirement can no longer race it.
+            self.1.notify_one();
+        }
+    }
+}
 
 fn graph() -> StructuredValue {
     StructuredValue {
@@ -51,6 +85,27 @@ impl Cell for BoundCounter {
                 }
                 "Hold" => {
                     update(&self.0, 1)?;
+                    if let Some(image) = &self.3 {
+                        tracing::debug!(
+                            target: "cellar::raft::binding",
+                            phase = "full-image-target-entered",
+                            at_ms = cellar::asyncrt::mono_ms(),
+                        );
+                        fill_recovery_image(&self.0, image.limit)?;
+                        tracing::debug!(
+                            target: "cellar::raft::binding",
+                            phase = "full-image-target-filled",
+                            at_ms = cellar::asyncrt::mono_ms(),
+                        );
+                        self.0.sync().await?;
+                        update(&self.0, 1)?;
+                        ensure!(self.0.sql_database_size()? == image.limit);
+                        let result = json!("r".repeat(32 << 10)).to_string();
+                        // The result is within the command budget but needs
+                        // new pages in the same transaction as this increment.
+                        image.returning_result.store(true, Ordering::Relaxed);
+                        return Ok(Output::Rpc(RpcData::Json(result)));
+                    }
                     self.0.sync().await?;
                     self.1.notify_one();
                     // The durable target checkpoint survives the lost response.
@@ -211,6 +266,26 @@ impl Cell for BoundCounter {
     }
 }
 
+fn fill_recovery_image(storage: &Storage, image_bytes: u64) -> Result<()> {
+    const PAGE_BYTES: u64 = 4096;
+    let remaining = image_bytes
+        .checked_sub(storage.sql_database_size()?)
+        .context("binding image already exceeds its configured ceiling")?;
+    ensure!(remaining != 0 && remaining.is_multiple_of(PAGE_BYTES));
+    // An overflow page leaves four bytes for the next-page pointer. The
+    // existing empty leaf page absorbs the row header.
+    let blob_bytes = (remaining / PAGE_BYTES) * (PAGE_BYTES - 4);
+    storage.sql(
+        "INSERT INTO pressure VALUES(1,zeroblob(?1))",
+        &[json!(blob_bytes)],
+    )?;
+    ensure!(
+        storage.sql_database_size()? == image_bytes,
+        "target must fill the image ceiling before sync"
+    );
+    Ok(())
+}
+
 pub(super) fn identity(name: &str) -> Result<CellId> {
     let namespace = cellar_native::cell_id::Namespace::new(
         "Counter",
@@ -308,7 +383,7 @@ pub(super) async fn start_with_checkpoint(
     store: Arc<catalog_fault::Store>,
     checkpoint: Arc<Notify>,
 ) -> Result<ManagedCluster> {
-    start_with_recovery_observer(rooted, store, checkpoint, None).await
+    start_with_recovery_observer(rooted, store, checkpoint, None, None).await
 }
 
 pub(super) async fn start_with_recovery_observer(
@@ -316,27 +391,46 @@ pub(super) async fn start_with_recovery_observer(
     store: Arc<catalog_fault::Store>,
     checkpoint: Arc<Notify>,
     observer: Option<Arc<RecoveryObserver>>,
+    capacity: Option<RecoveryCapacity>,
 ) -> Result<ManagedCluster> {
+    let image_bytes = capacity.and_then(|limits| limits.image_bytes);
     let mut class = RaftClass::new("Counter", 1, [111; 32])?
-        .initializer([112; 32], |_, tx| {
-            tx.execute_batch(
-                "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0);",
-            )?;
-            tx.storage()?.put_json("value", &json!(0))
-        })?
+        .initializer(
+            [if image_bytes.is_some() { 132 } else { 112 }; 32],
+            move |_, tx| {
+                tx.execute_batch(
+                    "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0);",
+                )?;
+                if image_bytes.is_some() {
+                    tx.execute_batch(
+                        "CREATE TABLE pressure(id INTEGER PRIMARY KEY, body BLOB NOT NULL);",
+                    )?;
+                }
+                tx.storage()?.put_json("value", &json!(0))
+            },
+        )?
         .json_cell_rpc("Add", [113; 32])?
         .json_cell_rpc("Relay", [114; 32])?
         .json_cell_rpc("Recursive", [115; 32])?
         .json_cell_rpc("Atomic", [116; 32])?
         .cell_rpc("Echo", [117; 32])?
         .json_cell_rpc("Cancel", [123; 32])?
-        .json_cell_rpc("Hold", [125; 32])?
         .json_cell_rpc("Abandon", [126; 32])?
         .json_cell_rpc("Again", [127; 32])?
         .json_cell_rpc("RecoveryProbe", [128; 32])?
         .query("Get", [118; 32], |context, _| {
             Ok(serde_json::to_vec(&context.storage().get_json("value")?)?)
         })?;
+    if image_bytes.is_some() {
+        class =
+            class
+                .cell_rpc("Hold", [125; 32])?
+                .query("ImageBytes", [133; 32], |context, _| {
+                    Ok(serde_json::to_vec(&context.storage().sql_database_size()?)?)
+                })?;
+    } else {
+        class = class.json_cell_rpc("Hold", [125; 32])?;
+    }
     if observer.is_some() {
         class = class
             .json_cell_rpc("Reject", [129; 32])?
@@ -351,6 +445,10 @@ pub(super) async fn start_with_recovery_observer(
                     context.storage()?,
                     checkpoint.clone(),
                     observer.clone(),
+                    image_bytes.map(|limit| FullImage {
+                        limit,
+                        returning_result: AtomicBool::new(false),
+                    }),
                 )))
             },
         )?,
@@ -359,9 +457,22 @@ pub(super) async fn start_with_recovery_observer(
     declared.do_classes = vec!["Counter".into()];
     declared.bindings = vec![("COUNTERS".into(), "Counter".into())];
     application.validate_deployment(&configuration::deployment(declared.clone()))?;
-    let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let minimum = capacity.map_or(Durability::Quorum, |limits| limits.minimum);
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
+    if let Some(capacity) = capacity {
+        // Keep one slot for the parent and one for its child. The child's
+        // independent source proof must run while both are retained.
+        fixture.ordinary_admission = Some((2, 64 * 1024));
+        fixture.max_dispatch_invocations = Some(2);
+        fixture.max_retained_receipts = Some(capacity.retained_receipts);
+        fixture.max_client_identities = capacity.clients;
+        fixture.max_cell_image_bytes = image_bytes;
+    }
     Box::pin(ManagedCluster::start_with_applications(
         fixture,
         &[],
@@ -543,7 +654,8 @@ pub(super) async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
                 .await?;
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            node.start_raft_cells(config, services)
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
                 .await
                 .map(|host| (host, peer))
         }

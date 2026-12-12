@@ -2,13 +2,43 @@
 
 use super::cell::*;
 use super::*;
-use crate::application::{Context, HandlerFuture, Storage};
+use crate::application::{Context, HandlerFuture, ListOptions, Storage};
 use futures_util::task::AtomicWaker;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll};
+
+#[cfg(test)]
+#[path = "replay_tests.rs"]
+mod tests;
+
+fn find_queued_event(
+    storage: &Storage,
+    generation: &str,
+    event_type: &str,
+    deadline: f64,
+) -> Result<Option<(String, StructuredValue, f64)>> {
+    let mut options = ListOptions {
+        prefix: Some(format!("{}event.", prefix(generation))),
+        limit: Some(1),
+        ..Default::default()
+    };
+    while let Some((key, stored)) = storage.list_clone(&options)?.pop() {
+        let event = stored.value;
+        if text(&event, "type")? == event_type {
+            // A callback can replay after expiry. The event must have arrived
+            // before the deadline retained for this wait.
+            let timestamp = number(&event, "timestampMs")?;
+            if timestamp < deadline {
+                return Ok(Some((key, event, timestamp)));
+            }
+        }
+        options.start_after = Some(key);
+    }
+    Ok(None)
+}
 
 pub(super) fn failure(error: &anyhow::Error) -> StepFailure {
     let mut failure = error
@@ -234,6 +264,20 @@ pub struct Step(pub(super) Arc<Shared>);
 pub use self::Step as Steps;
 
 impl Step {
+    /// Derive a provider idempotency key from an activity's callback attempt.
+    ///
+    /// The key stays stable through retries and owner changes in the same
+    /// Workflow generation. Another occurrence or generation gets its own
+    /// key. Provider-side reconciliation, retention and fencing remain
+    /// separate requirements.
+    pub fn idempotency_key(&self, attempt: &Attempt) -> String {
+        super::steps::idempotency_key(
+            &self.0.generation,
+            attempt,
+            super::steps::EffectPhase::Forward,
+        )
+    }
+
     fn frame(
         &self,
         name: Vec<u16>,
@@ -267,11 +311,7 @@ impl Step {
         let ordinal = state.ordinal;
         state.running += 1;
         state.activity += 1;
-        let key = format!(
-            "{}step.{count}.{}",
-            prefix(&self.0.generation),
-            String::from_utf16_lossy(&name)
-        );
+        let name = super::journal_key::JournalName::new(&name);
         let (send, receive) = tokio::sync::oneshot::channel();
         let shared = self.0.clone();
         state.queued.push(Box::pin(async move {
@@ -291,6 +331,7 @@ impl Step {
                 if property(&meta, "rollbackTarget")?.is_some() && !shared.rollback_mode {
                     return Ok(StepResult::Pause);
                 }
+                let key = name.checked_key(&shared.storage, &shared.generation, count)?;
                 body(shared.clone(), key, count, ordinal).await
             }
             .await;
@@ -324,15 +365,27 @@ impl Step {
         }));
         drop(state);
         self.0.wake.wake();
+        let shared = self.0.clone();
         Box::pin(async move {
-            match receive.await {
-                Ok(result) => result,
-                Err(_) => futures_util::future::pending().await,
+            if let Ok(result) = receive.await {
+                // A checkpoint can yield the writer to restart, terminate or
+                // pause. Recheck at delivery, even if the step already sent
+                // its result before another parallel step yielded.
+                if shared.current()? {
+                    return result;
+                }
+                shared.state.lock().unwrap().pause = true;
+                shared.wake.wake();
             }
+            futures_util::future::pending().await
         })
     }
 
     /// Execute a named durable step, reusing its recorded result on replay.
+    ///
+    /// Names preserve their exact UTF-16 code units. If an older journal entry
+    /// collapsed this name into a replacement-character spelling, the step
+    /// reports an ambiguous identity before invoking the callback.
     ///
     /// Rust reserves `do`, so Cellar uses `run` for Cloudflare's `step.do`.
     #[doc(alias = "do")]
@@ -649,7 +702,6 @@ impl Step {
                 timestamp_ms.is_finite() && timestamp_ms < i64::MAX as f64,
                 "WORKFLOW_ERROR: invalid sleepUntil timestamp"
             );
-            check_horizon((timestamp_ms - now() as f64).max(0.0), "sleepUntil")?;
             Ok((timestamp_ms, true))
         })();
         self.sleep_deadline(name, checked)
@@ -675,18 +727,28 @@ impl Step {
                     return Ok(StepResult::Value(StructuredValue::undefined()));
                 }
                 if shared.rollback_mode { return Err(StepFailure::non_retryable("Workflow is rolling back").into()); }
+                let sampled = now();
                 let (at, ordinal) = match &record {
                     Some(record) => (number(record, "deadline")?, number(record, "ordinal")?),
                     None => {
-                        let at = if absolute { deadline } else { now() as f64 + deadline };
-                        ensure!(!absolute || at >= now() as f64, "WORKFLOW_ERROR: sleepUntil needs a future timestamp");
+                        let at = if absolute {
+                            // Later owners resume the journaled deadline even
+                            // if their wall clock makes it fall outside the
+                            // horizon for new sleeps.
+                            let remaining = deadline - sampled as f64;
+                            ensure!(remaining >= 0.0, "WORKFLOW_ERROR: sleepUntil needs a future timestamp");
+                            check_horizon_at(remaining, "sleepUntil", sampled)?;
+                            deadline
+                        } else {
+                            sampled as f64 + deadline
+                        };
                         shared.put(&key, &data(json!({
                             "kind": "sleep", "status": "sleeping", "deadline": at, "ordinal": ordinal,
                         }))?)?;
                         (at, ordinal as f64)
                     }
                 };
-                if at <= now() as f64 {
+                if at <= sampled as f64 {
                     shared.put(&key, &data(json!({
                         "kind": "sleep", "status": "completed", "ordinal": ordinal,
                     }))?)?;
@@ -763,8 +825,37 @@ impl Step {
                 }
                 let record = record.unwrap();
                 let deadline = number(&record, "deadline")?;
-                // A late event cannot satisfy an already-expired wait even
-                // if the cell only reopens after both deadlines have passed.
+                let consumed = shared.track(shared.storage.transaction_sync(|transaction| {
+                    let current = read(transaction, &key)?.ok_or_else(|| error("event ledger disappeared"))?;
+                    if text(&current, "status")? == "completed" { return property(&current, "value"); }
+                    if text(&current, "status")? == "failed" { return Err(revive(&current)?); }
+                    let event_type = text(&current, "type")?;
+                    let Some((event_key, event, timestamp)) =
+                        find_queued_event(transaction, &shared.generation, &event_type, deadline)?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut value = data(json!({"type": event_type}))?;
+                    if let Some(payload) = property(&event, "payload")? { set(&mut value, "payload", &payload)?; }
+                    set(&mut value, "timestamp", &StructuredValue {
+                        root: CloneValue::Reference(0),
+                        objects: vec![cellar_native::clone::Object::Date(timestamp)],
+                    })?;
+                    transaction.delete(&event_key)?;
+                    let mut completed = data(json!({
+                        "kind": "event", "status": "completed", "ordinal": number(&current, "ordinal")?,
+                    }))?;
+                    set(&mut completed, "value", &value)?;
+                    let mut meta = required(transaction)?;
+                    ensure!(text(&meta, "generation")? == shared.generation && !terminal(&meta)?, "WORKFLOW_ERROR: workflow generation retired");
+                    super::history::step_change(transaction, &mut meta, &key, Some(&current), &completed)?;
+                    transaction.put_clone(&key, &completed)?;
+                    transaction.put_clone(META, &meta)?;
+                    Ok(Some(value))
+                }))?;
+                if let Some(value) = consumed {
+                    return Ok(StepResult::Value(value));
+                }
                 if deadline <= now() as f64 {
                     let error = error(format!(
                         "waitForEvent {:?} timed out waiting for event of type {:?}",
@@ -777,36 +868,7 @@ impl Step {
                     shared.put(&key, &failed)?;
                     return Err(error);
                 }
-                let consumed = shared.track(shared.storage.transaction_sync(|transaction| {
-                    let current = read(transaction, &key)?.ok_or_else(|| error("event ledger disappeared"))?;
-                    if text(&current, "status")? == "completed" { return property(&current, "value"); }
-                    if text(&current, "status")? == "failed" { return Err(revive(&current)?); }
-                    for (event_key, event) in list(transaction, &format!("{}event.", prefix(&shared.generation)))? {
-                        if text(&event, "type")? != text(&current, "type")? { continue; }
-                        let mut value = data(json!({"type": text(&event, "type")?}))?;
-                        if let Some(payload) = property(&event, "payload")? { set(&mut value, "payload", &payload)?; }
-                        set(&mut value, "timestamp", &StructuredValue {
-                            root: CloneValue::Reference(0),
-                            objects: vec![cellar_native::clone::Object::Date(number(&event, "timestampMs")?)],
-                        })?;
-                        transaction.delete(&event_key)?;
-                        let mut completed = data(json!({
-                            "kind": "event", "status": "completed", "ordinal": number(&current, "ordinal")?,
-                        }))?;
-                        set(&mut completed, "value", &value)?;
-                        let mut meta = required(transaction)?;
-                        ensure!(text(&meta, "generation")? == shared.generation && !terminal(&meta)?, "WORKFLOW_ERROR: workflow generation retired");
-                        super::history::step_change(transaction, &mut meta, &key, Some(&current), &completed)?;
-                        transaction.put_clone(&key, &completed)?;
-                        transaction.put_clone(META, &meta)?;
-                        return Ok(Some(value));
-                    }
-                    Ok(None)
-                }))?;
-                Ok(match consumed {
-                    Some(value) => StepResult::Value(value),
-                    None => StepResult::Block(deadline),
-                })
+                Ok(StepResult::Block(deadline))
             })
         })
     }

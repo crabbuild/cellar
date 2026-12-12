@@ -153,6 +153,21 @@ impl State {
             busy: self.entries.values().filter(|entry| entry.busy).count(),
         }
     }
+
+    /// A name inventoried at open that recovery never adopted and has retired.
+    /// No pin, reference or operation owns it, so ordinary reclamation could
+    /// already delete it. It may hold an interrupted preparation's bytes.
+    fn stale(&self, id: &ImageId) -> bool {
+        self.entries.get(id).is_some_and(|entry| {
+            entry.image.is_none()
+                && !entry.retained
+                && !entry.busy
+                && !self
+                    .references
+                    .values()
+                    .any(|reference| reference.active && reference.image == *id)
+        })
+    }
 }
 
 struct StateGuard<'a>(MutexGuard<'a, State>);
@@ -916,10 +931,21 @@ impl GenerationStore {
         }
         let token = Arc::new(());
         let mut reclaimed_for_capacity = false;
+        let mut reclaimed_stale = false;
         loop {
             let mut state = self.lock()?;
             if state.entries.contains_key(&id) {
-                return Err(GenerationError::Exists);
+                // A crash during an earlier preparation of this identity leaves
+                // its exclusive name behind with no authority. Once recovery
+                // retired it, delete it behind the ordinary reclamation barrier
+                // and create the name again; never write over existing bytes.
+                if reclaimed_stale || !state.stale(&id) {
+                    return Err(GenerationError::Exists);
+                }
+                drop(state);
+                self.reclaim_stale(id)?;
+                reclaimed_stale = true;
+                continue;
             }
             if state.entries.len() >= self.inner.limits.max_generations
                 || state
@@ -1198,6 +1224,38 @@ impl GenerationStore {
         self.inner.filesystem.sync_all(&self.inner.directory)?;
         let mut state = self.lock()?;
         selected.finish(&mut state)
+    }
+
+    /// Reclaim one stale name before preparing the same identity again. The
+    /// selection, removal, directory barrier and refund are those of `reclaim`.
+    fn reclaim_stale(&self, id: ImageId) -> Result<(), GenerationError> {
+        let mut selected = {
+            let mut state = self.lock()?;
+            if !state.stale(&id) {
+                return Ok(());
+            }
+            let entry = state.entries.get_mut(&id).ok_or(GenerationError::Missing)?;
+            if entry.files.is_empty() {
+                return Err(GenerationError::Layout);
+            }
+            entry.busy = true;
+            Reclamation {
+                entries: vec![ReclaimEntry {
+                    reservation: Reservation {
+                        inner: self.inner.clone(),
+                        id,
+                        token: entry.token.clone(),
+                        finished: false,
+                    },
+                    files: entry.files.clone(),
+                }],
+            }
+        };
+        selected.remove(self.inner.filesystem.as_ref(), &self.inner.directory)?;
+        self.inner.filesystem.sync_all(&self.inner.directory)?;
+        let mut state = self.lock()?;
+        selected.finish(&mut state)?;
+        Ok(())
     }
 
     fn select_reclamation(&self, max_files: usize) -> Result<Reclamation, GenerationError> {

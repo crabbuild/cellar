@@ -3,6 +3,7 @@
 //! Public SQL bindings across separately managed RF3 source/database groups.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[path = "cell_group_sql_operator.rs"]
 mod operator;
@@ -75,8 +76,11 @@ impl Cell for Caller {
                         .raw(&context, true).await?)
                 }
                 "ReadOnlyReject" => {
-                    ensure!(database.prepare_read_only("DELETE FROM data")
-                        .all(&context).await.is_err());
+                    let error = database.prepare_read_only("DELETE FROM data")
+                        .all(&context).await.err().context("read-only SQL accepted DELETE")?;
+                    if error.family != "SQL_ERROR" || error.cause() != "not authorized" {
+                        return Err(error.into());
+                    }
                     json!(true)
                 }
                 "ReadOnlyFirst" => {
@@ -301,7 +305,7 @@ fn applied_hints(cluster: &ManagedCluster) -> Result<u64> {
 fn observations(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     let mut total = 0;
     for host in &cluster.hosts {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         total += sample
             .counters
@@ -314,7 +318,7 @@ fn observations(cluster: &ManagedCluster, name: &str) -> Result<u64> {
 }
 
 fn host_observation(host: &RaftCells, name: &str) -> Result<u64> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     Ok(sample
         .counters
@@ -336,14 +340,18 @@ async fn cold_read_with_one_control_item(
     let host = &cluster.hosts[node];
     let discoveries = host_observation(host, "cell_resource_history_discoveries")?;
     let refusals = host_observation(host, "cell_name_discovery_admission_refusals")?;
-    let usage = host.resource_usage().control;
+    let usage = RaftCellsOperator::new(host).resource_usage().control;
     let free = usage
         .max_items
         .checked_sub(usage.items)
         .filter(|free| *free > 0)
         .context("no free control item before the cold read")?;
     let held = (1..free)
-        .map(|_| host.hold_control_metadata(1).context("hold control item"))
+        .map(|_| {
+            RaftCellsOperator::new(host)
+                .hold_control_metadata(1)
+                .context("hold control item")
+        })
         .collect::<Result<Vec<_>>>()?;
     let read = public_sql(cluster, node, "ReadOnly", json!(null)).await;
     drop(held);
@@ -479,7 +487,7 @@ async fn run(
         let sql_leader = managed_fixture::leader(&cluster.hosts, sql_group).await?;
         let target = (leader + 1) % 3;
         if sql_leader != target {
-            let handle = cluster.hosts[sql_leader].group(sql_group)?;
+            let handle = RaftCellsOperator::new(&cluster.hosts[sql_leader]).group(sql_group)?;
             let status = handle.replication_status(TIMEOUT).await?;
             handle.transfer_leadership(LeadershipTransfer {
                 target: MemberId::new(target as u64 + 1)?,
@@ -503,7 +511,7 @@ async fn run(
         );
         if raced.is_err() {
             for (node, host) in cluster.hosts.iter().enumerate() {
-                eprintln!("SQL race performance node={node}: {}", serde_json::to_string(&host.performance())?);
+                eprintln!("SQL race performance node={node}: {}", serde_json::to_string(&RaftCellsOperator::new(host).performance())?);
             }
         }
         let raced = raced?;
@@ -545,17 +553,19 @@ async fn run(
             eprintln!("SQL binding {method}: elapsed_ms={} completed={}", cellar::asyncrt::mono_ms()-started, result.is_ok());
             let result = result.with_context(|| format!("SQL binding {method}"))?;
             ensure!(serde_json::from_slice::<serde_json::Value>(&result.result)? == *expected, "SQL binding {method}: {:?}", result.result);
-            // Eligible local metadata supplies only a locator: one source
-            // checkpoint and one final result remain required. A cold locator
-            // retains ordinary enrollment/selection; an undeclared call emits
-            // no child. Observe actual eligibility, not follower catchup timing.
+            // Eligible local metadata supplies only a locator. The source still
+            // proves its reservation request, then the armed target
+            // reservation before dispatch, then the final result. A cold
+            // locator retains ordinary enrollment/selection; an undeclared call
+            // emits no child. Observe actual eligibility, not follower catchup
+            // timing.
             let hints = applied_hints(&cluster)?.checked_sub(hints_before)
                 .context("binding observations regressed")?;
             ensure!(hints <= 1, "SQL binding {method}: duplicated locator selection");
             let mutations = if *method == "Undeclared" { ensure!(hints == 0); 1 }
-                else if hints == 1 { 2 } else { 3 };
+                else if hints == 1 { 3 } else { 4 };
             ensure!(result.version.sequence.get() == source_sequence + mutations,
-                "SQL binding {method}: redundant source mutations: {} -> {}",
+                "SQL binding {method}: redundant source mutations: {} -> {} applied_hints={hints}",
                 source_sequence, result.version.sequence.get());
             eprintln!("SQL binding {method}: applied_hints={hints} source_mutations={mutations}");
             source_sequence = result.version.sequence.get();

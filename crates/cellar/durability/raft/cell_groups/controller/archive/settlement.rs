@@ -6,13 +6,18 @@ use super::*;
 use crate::raft::budget::Permit;
 use crate::raft::cell_groups::{
     CellDispatchError, CellSqlEnrollment, CellSqlQueryResult, CellSqlReceipt, CellSqlReceiptLookup,
+    DispatchFailure, DispatchFault,
 };
 use crate::raft::execution::{CommandRequest, ExecutionError, ExecutionLimits};
 use cellar_logic::cell_group::GroupRoute;
-use std::sync::{atomic::AtomicBool, Mutex, Weak};
+use std::sync::{atomic::AtomicBool, Mutex};
+
+// The SQL worker holds a client while the controller holds a weak SQL pool.
+// Erase the captured weak reference so worker auto-trait checks stop here.
+type UpgradeController = dyn Fn() -> Option<Arc<Shared>> + Send + Sync;
 
 #[derive(Clone)]
-pub(crate) struct Client(Weak<Shared>);
+pub(crate) struct Client(Arc<UpgradeController>);
 
 pub(crate) struct OutputProof {
     _coverage: CellGroupArchiveCoverage,
@@ -26,6 +31,11 @@ pub(crate) struct OutputProof {
 }
 
 impl OutputProof {
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> &GroupManifest {
+        self._coverage.marker()
+    }
+
     pub(crate) async fn require_current(
         &self,
         domain: &crate::asyncrt::DomainToken,
@@ -42,25 +52,25 @@ pub(super) async fn require_current(
 ) -> std::result::Result<(), CellDispatchError> {
     let now = domain
         .mono_ms()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     if now >= deadline {
-        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
     }
     let timer = domain
         .sleep_until(deadline)
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     let result = crate::asyncrt::select! {
-        result = domain.run(authority.require_current()) => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
-        _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+        result = domain.run(authority.require_current()) => result.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
+        _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
     };
     if domain
         .mono_ms()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
         >= deadline
     {
-        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
     }
-    result.map_err(|error| CellDispatchError::Archive(Arc::new(error)))
+    result.map_err(|error| CellDispatchError::archive(Arc::new(error)))
 }
 
 pub(crate) struct CommandSettled {
@@ -168,7 +178,7 @@ impl Output {
         }
         .checked_mul(2)
         .and_then(|n| n.checked_add(8192))
-        .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))
+        .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))
     }
 
     fn retain(self, permit: Arc<Mutex<Permit>>) -> Self {
@@ -220,11 +230,16 @@ impl CellGroupController {
         if !self.handle.0.domain.same_owner(domain) {
             return Err(RuntimeError::Invalid("S3 controller domain".into()));
         }
-        Ok(Client(Arc::downgrade(&self.handle.0)))
+        let controller = Arc::downgrade(&self.handle.0);
+        Ok(Client(Arc::new(move || controller.upgrade())))
     }
 }
 
 impl Client {
+    fn controller(&self) -> std::result::Result<Arc<Shared>, CellDispatchError> {
+        (self.0)().ok_or(CellDispatchError::runtime(RuntimeError::Closed))
+    }
+
     /// Coalesce background cuts while an admitted native callback creates its
     /// dependent checkpoints. This hint owns no proof, timer or I/O work. Only
     /// a successful final S3 proof can mark archive progress for its cohort.
@@ -237,18 +252,15 @@ impl Client {
     ) -> std::result::Result<super::foreground::Invocation, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let now = shared
             .domain
             .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         shared
             .foregrounds
             .admit(route.history, deadline, now, entered)
-            .map_err(CellDispatchError::Runtime)
+            .map_err(CellDispatchError::runtime)
     }
 
     pub(crate) async fn query(
@@ -274,12 +286,9 @@ impl Client {
         &self,
         runtime: &CellGroupRuntime,
     ) -> std::result::Result<(), CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if !shared.runtime.same_owner(runtime) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Invalid(
+            return Err(CellDispatchError::runtime(RuntimeError::Invalid(
                 "S3 runtime owner".into(),
             )));
         }
@@ -290,42 +299,40 @@ impl Client {
         &self,
         route: &GroupRoute,
     ) -> std::result::Result<(), CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         let state = shared
             .archives
             .lock()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
             .get(&route.history)
             .cloned();
         let Some(state) = state else {
             // A transfer can activate before its archive binding exists. An S3
             // request still refuses until an owned, verified local publisher is
-            // installed. Coalesce discovery before enqueueing to preserve the
-            // ordinary command queue during a missing-binding outage.
+            // installed; its preparation waits once for this discovery's outcome.
+            // Coalesce discovery before enqueueing to preserve the ordinary
+            // command queue during a missing-binding outage.
             let configured = shared
                 .provisioning
                 .lock()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
                 .as_ref()
                 .is_some_and(|config| config.archives.is_some());
             if configured
                 && shared
                     .groups
                     .contains(&route.history)
-                    .map_err(CellDispatchError::Runtime)?
+                    .map_err(CellDispatchError::runtime)?
             {
                 let mut pending = shared
                     .archive_discovery
                     .lock()
-                    .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
                 if !pending.contains(&route.history) && pending.len() >= shared.limits.max_groups {
-                    return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
+                    return Err(CellDispatchError::runtime(RuntimeError::Overloaded));
                 }
                 if pending.insert(route.history) {
                     if let Err(error) = shared
@@ -333,7 +340,7 @@ impl Client {
                         .try_send(requests::Request::EnsureArchive(route.history))
                     {
                         pending.remove(&route.history);
-                        return Err(CellDispatchError::Runtime(match error {
+                        return Err(CellDispatchError::runtime(match error {
                             tokio::sync::mpsc::error::TrySendError::Full(_) => {
                                 RuntimeError::Overloaded
                             }
@@ -344,15 +351,29 @@ impl Client {
                     }
                 }
             }
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         };
         if state.stopped {
             return Err(state.error.clone().map_or(
-                CellDispatchError::Runtime(RuntimeError::Closed),
-                CellDispatchError::Archive,
+                CellDispatchError::runtime(RuntimeError::Closed),
+                CellDispatchError::archive,
             ));
         }
         Ok(())
+    }
+
+    /// Whether this node's discovery of `group`'s archive is queued or running.
+    /// Discovery installs its outcome before leaving this set.
+    pub(crate) fn discovering(
+        &self,
+        group: &GroupHistory,
+    ) -> std::result::Result<bool, CellDispatchError> {
+        Ok(self
+            .controller()?
+            .archive_discovery
+            .lock()
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
+            .contains(group))
     }
 
     pub(crate) async fn command(
@@ -405,9 +426,9 @@ impl Client {
             deadline,
         ) {
             Ok(prepared) => prepared,
-            Err(CellDispatchError::Runtime(RuntimeError::Overloaded | RuntimeError::NotReady)) => {
-                return Ok(None)
-            }
+            Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::Overloaded | RuntimeError::NotReady,
+            )))) => return Ok(None),
             Err(error) => return Err(error),
         };
         Ok(prepared.try_enqueue()?.map(CheckpointQueued))
@@ -427,40 +448,37 @@ impl Client {
     ) -> std::result::Result<CommandSettled, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(&route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let output = Output::Command(receipt);
         let bytes = output.retained_bytes()?;
         let (max_bytes, max_items) = shared.s3.capacity();
         if bytes > max_bytes || max_items == 0 {
-            return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
+            return Err(CellDispatchError::runtime(RuntimeError::Overloaded));
         }
         let timer = shared
             .domain
             .sleep_until(deadline)
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         tokio::pin!(timer);
         let permit = loop {
             let changed = shared.s3.wake.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if shared.closing.load(Ordering::Acquire) {
-                return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+                return Err(CellDispatchError::runtime(RuntimeError::Closed));
             }
             let now = shared
                 .domain
                 .mono_ms()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
             if now >= deadline {
-                return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
             }
             if let Some(permit) = shared.s3.acquire(bytes) {
                 break permit;
             }
             crate::asyncrt::select_biased! { "original checkpoint S3 capacity deadline";
-                _ = &mut timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = &mut timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
                 _ = changed => (),
             }
         };
@@ -545,14 +563,11 @@ impl Client {
     ) -> std::result::Result<Prepared, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(&route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let permit = shared
             .s3
             .acquire(output.retained_bytes()?)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         self.prepare_admitted(route, output, limits, deadline, permit)
     }
 
@@ -564,12 +579,9 @@ impl Client {
         deadline: u64,
         permit: Permit,
     ) -> std::result::Result<Prepared, CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         let permit = Arc::new(Mutex::new(permit));
         let output = output.retain(permit.clone());
@@ -578,9 +590,9 @@ impl Client {
         let now = shared
             .domain
             .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         if now >= deadline {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         Ok(Prepared {
             client: self.clone(),
@@ -628,14 +640,11 @@ impl Prepared {
             receiver,
             _cancel,
         } = self;
-        let shared = client
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = client.controller()?;
         let timer = shared
             .domain
             .sleep_until(request.deadline)
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         let waiting = PendingSettlement {
             shared,
             deadline: request.deadline,
@@ -657,7 +666,7 @@ impl Prepared {
             Ok(()) => Ok(Some(waiting)),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(None),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                Err(CellDispatchError::Runtime(RuntimeError::Closed))
+                Err(CellDispatchError::runtime(RuntimeError::Closed))
             }
         }
     }
@@ -680,24 +689,24 @@ impl Prepared {
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 if shared.closing.load(Ordering::Acquire) {
-                    return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+                    return Err(CellDispatchError::runtime(RuntimeError::Closed));
                 }
                 crate::asyncrt::select_biased! { "original checkpoint S3 enqueue deadline";
-                    _ = waiting.timer.as_mut() => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
-                    result = &mut queued => break result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+                    _ = waiting.timer.as_mut() => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
+                    result = &mut queued => break result.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
                     _ = changed => (),
                 }
             };
             if shared.closing.load(Ordering::Acquire) {
-                return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+                return Err(CellDispatchError::runtime(RuntimeError::Closed));
             }
             if shared
                 .domain
                 .mono_ms()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
                 >= deadline
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
             }
             slot.send(requests::Request::S3(Box::new(request)));
         } else {
@@ -705,7 +714,7 @@ impl Prepared {
                 .requests
                 .try_send(requests::Request::S3(Box::new(request)))
                 .map_err(|e| {
-                    CellDispatchError::Runtime(match e {
+                    CellDispatchError::runtime(match e {
                         tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
                         tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
                     })
@@ -726,16 +735,16 @@ struct PendingSettlement {
 impl PendingSettlement {
     fn check(&self) -> std::result::Result<(), CellDispatchError> {
         if self.shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         if self
             .shared
             .domain
             .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
             >= self.deadline
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         Ok(())
     }
@@ -743,8 +752,8 @@ impl PendingSettlement {
     async fn response(mut self) -> std::result::Result<Settled, CellDispatchError> {
         self.check()?;
         let result = crate::asyncrt::select! {
-            result = &mut self.receiver => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
-            _ = self.timer.as_mut() => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            result = &mut self.receiver => result.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
+            _ = self.timer.as_mut() => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.check()?;
         result
@@ -782,7 +791,7 @@ impl Request {
     }
 
     pub(super) fn fail(self, error: Arc<Error>) {
-        let _ = self.reply.send(Err(CellDispatchError::Archive(error)));
+        let _ = self.reply.send(Err(CellDispatchError::archive(error)));
     }
 
     fn expired(&self, now: u64) -> bool {
@@ -817,7 +826,7 @@ pub(super) fn prune(requests: &mut Vec<Request>, now: u64) {
     let mut live = Vec::new();
     for request in requests.drain(..) {
         if now >= request.deadline {
-            let _ = request.reply.send(Err(CellDispatchError::Runtime(
+            let _ = request.reply.send(Err(CellDispatchError::runtime(
                 RuntimeError::DeadlineExceeded,
             )));
         } else if !request.expired(now) {
@@ -989,7 +998,7 @@ pub(super) async fn prove(
             Err(CellGroupArchiveError::Replay(error))
                 if matches!(&request.output, Output::Lookup(_)) =>
             {
-                let _ = request.reply.send(Err(CellDispatchError::Execution(error)));
+                let _ = request.reply.send(Err(CellDispatchError::execution(error)));
             }
             Err(error) => request.fail(Arc::new(Error::Archive(error))),
             Ok(true) => verified.push(request),

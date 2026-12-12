@@ -32,6 +32,7 @@ pub(crate) mod catalog_inventory;
 mod catalog_schema;
 mod client;
 mod config;
+pub(crate) use config::Successor;
 pub(crate) mod decimal;
 pub(crate) mod encoding;
 mod error;
@@ -48,6 +49,7 @@ pub(crate) mod retirement_proof;
 mod retirement_store;
 pub(crate) use retirement_store::acceptance as validate_retirement_acceptance;
 mod schema;
+pub(crate) use schema::BROKER_SCHEMA;
 pub(crate) mod service;
 pub(crate) mod source_inventory;
 pub(crate) mod statistics;
@@ -112,14 +114,28 @@ pub(crate) async fn call_authorized(
     method: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    call_authorized_scoped(context, authority, scope, name, method, args, call_scope).await
+}
+
+pub(crate) async fn call_authorized_scoped(
+    context: &Context,
+    authority: Authority,
+    scope: String,
+    name: Option<String>,
+    method: &str,
+    args: serde_json::Value,
+    call_scope: crate::host_rpc::CallScope,
+) -> Result<serde_json::Value> {
     let args = cellar_native::clone::StructuredValue::from_json(args)?;
-    let result = crate::native_worker::event_rpc(
+    let result = crate::native_worker::event_rpc_scoped(
         context,
         scope,
         name,
         method.into(),
         super::encode_rpc(&args)?,
         authority,
+        call_scope,
     )
     .await?;
     error::decode_reply(&result)
@@ -219,6 +235,12 @@ pub struct Resource {
 }
 
 impl Resource {
+    pub(crate) fn same_name(&self, other: &Self) -> bool {
+        self.tenant == other.tenant
+            && self.application == other.application
+            && self.name == other.name
+    }
+
     pub fn same_identity(&self, other: &Self) -> bool {
         self.tenant == other.tenant
             && self.application == other.application

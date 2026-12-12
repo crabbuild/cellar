@@ -7,9 +7,15 @@
 mod bindings;
 mod capabilities;
 mod child_executor;
+pub mod cloudflare;
 pub mod controller;
+pub mod daytona;
 pub mod e2b;
 mod files;
+mod gateway;
+mod linux_helper;
+pub mod modal;
+mod named_remote;
 mod native;
 mod native_profile;
 mod outbound;
@@ -18,6 +24,7 @@ mod reconciliation;
 mod remote_http;
 mod response;
 mod results;
+pub mod runloop;
 mod values;
 pub mod vercel;
 
@@ -314,8 +321,13 @@ pub trait Provider: Send + Sync {
         None
     }
 
-    /// Whether exec/exec_output accept terminal allocation. Unsupported
-    /// providers refuse this option before any provider call.
+    /// Maximum body size this provider can bridge, before per-operation limits.
+    fn max_body_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Whether interactive exec accepts terminal allocation. A provider may
+    /// further restrict terminal allocation on the bounded exec_output path.
     fn exec_pty(&self) -> bool {
         false
     }
@@ -333,6 +345,23 @@ pub trait Provider: Send + Sync {
     }
 
     fn operations(&self) -> &[Operation];
+
+    /// Identity admitted into a shared class for this provider's named slot.
+    #[doc(hidden)]
+    fn shared_binding(&self) -> Option<cellar::sdk::containers::BackendIdentity> {
+        None
+    }
+
+    /// Route a supported operation through an invocation-owned shared container
+    /// adapter. The adapter owns source proof, lifecycle admission and fencing.
+    #[doc(hidden)]
+    fn session_adapter(
+        &self,
+        _operation: Operation,
+        _limits: &Limits,
+    ) -> Result<Option<Arc<dyn cellar::sdk::containers::ContainerAdapter>>> {
+        Ok(None)
+    }
 
     fn open(&self) -> Box<dyn ProviderSession>;
 }
@@ -534,6 +563,7 @@ impl Adapter {
             authority: OnceLock::new(),
             control: tokio::sync::Mutex::new(()),
             queued: Default::default(),
+            resources: native::Resources::default(),
         }
     }
 }
@@ -546,6 +576,7 @@ pub struct Session {
     authority: OnceLock<ProviderAuthority>,
     control: tokio::sync::Mutex<()>,
     queued: queued::Queue,
+    resources: native::Resources,
 }
 
 impl Default for Session {
@@ -555,6 +586,11 @@ impl Default for Session {
 }
 
 impl Session {
+    #[doc(hidden)]
+    pub fn supports_shared_binding(&self) -> bool {
+        self.provider.shared_binding().is_some()
+    }
+
     /// Cancel an invocation-owned operation by dropping its provider future.
     /// After dispatch this proves neither rollback nor termination of remote work.
     pub async fn execute_with_signal(
@@ -673,6 +709,9 @@ impl Session {
         input: Value,
         limits: &Limits,
     ) -> Result<Value> {
+        let limits = &Limits {
+            max_body_bytes: limits.max_body_bytes.min(self.provider.max_body_bytes()),
+        };
         (|| -> Result<()> {
             values::check_depth(&input)?;
             ensure!(input.is_object(), "container input must be an object");
@@ -698,6 +737,9 @@ impl Session {
         let candidate = context.container_provider_authority()?;
         let authority = self.authority.get_or_init(|| candidate);
         authority.check(context)?;
+        if let Some(binding) = self.provider.shared_binding() {
+            context.check_named_container_binding(&binding)?;
+        }
         if operation == Operation::Capabilities {
             return Ok(serde_json::to_value(Capabilities::new(
                 self.provider.as_ref(),
@@ -710,6 +752,25 @@ impl Session {
         } else {
             Some(self.control.lock().await)
         };
+        if let Some(adapter) = self.provider.session_adapter(operation, limits)? {
+            authority.check(context)?;
+            let container = context.named_container(adapter)?;
+            let result = native::execute_on(
+                context,
+                &container,
+                &self.resources,
+                operation.name(),
+                input,
+                limits,
+            )
+            .await;
+            authority.check(context)?;
+            if let Ok(value) = &result {
+                values::check_depth(value)?;
+                results::validate(operation, value, limits.max_body_bytes)?;
+            }
+            return result;
+        }
         // Event-local sessions and native maintenance share the activation's
         // lifecycle admission. Fenced backends may also protect bounded data
         // proofs from background maintenance. Observation/stream admission

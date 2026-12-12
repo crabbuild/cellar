@@ -2,6 +2,11 @@
 
 //! A separately owned repair destination with public capacity admission.
 use super::*;
+use cellar::fleet::management::{RaftFleetNodeDescriptor, RaftFleetNodeStatus};
+use cellar::raft::hosting::{
+    FleetCapacityAttestation, FleetDockerIsolation, FleetNodeState, RaftCellsOperator,
+    RaftManagedHostOptions,
+};
 
 pub(crate) const INDEX: u8 = 3;
 pub(crate) const ENABLED: &str = "CELLAR_RAFT_DAEMON_STANDBY_GATE";
@@ -9,7 +14,9 @@ const ATTESTATION: &str = "repair-standby-capacity.json";
 const WAITING: &str = "repair standby waiting for its local replica";
 
 pub(super) async fn wait_for_attachment(service: &RaftCells, root: &Path) -> Result<()> {
-    let view = service.observe_node(TIMEOUT).await?;
+    let view = RaftCellsOperator::new(service)
+        .observe_node(TIMEOUT)
+        .await?;
     ensure!(
         view.node.groups == 0 && view.node.identity.node == node(INDEX)?,
         "repair standby already owns a group"
@@ -19,8 +26,12 @@ pub(super) async fn wait_for_attachment(service: &RaftCells, root: &Path) -> Res
     cellar::note!("{WAITING}");
     tokio::time::timeout(TIMEOUT * 16, async {
         loop {
-            if service.resource_usage().retained_manifest_cells == Some(2) {
-                let group = service.group(history()?)?;
+            if RaftCellsOperator::new(service)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+            {
+                let group = RaftCellsOperator::new(service).group(history()?)?;
                 let promoted = group.quorum_membership(TIMEOUT).await.is_ok_and(|proof| {
                     proof.replica().member.get() == u64::from(INDEX) + 1
                         && proof
@@ -33,7 +44,9 @@ pub(super) async fn wait_for_attachment(service: &RaftCells, root: &Path) -> Res
                     cellar::asyncrt::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                let view = service.observe_node(TIMEOUT).await?;
+                let view = RaftCellsOperator::new(service)
+                    .observe_node(TIMEOUT)
+                    .await?;
                 ensure!(
                     view.node.groups == 1 && view.fleet_boot.as_ref() == Some(&attestation.boot),
                     "repair changed the selected standby boot"
@@ -224,7 +237,9 @@ pub(crate) async fn qualify(
             let mut process = launch(&operator, root, admin, ledger).await?;
             let (controller, observer) = Box::pin(repair::start_observer(&operator, root)).await?;
             let inspected = async {
-                let own = observer.observe_node(TIMEOUT).await?;
+                let own = RaftCellsOperator::new(&observer)
+                    .observe_node(TIMEOUT)
+                    .await?;
                 ensure!(own.node.groups == 0 && own.fleet_boot.is_some());
                 let cut = operator.fleet.read(TIMEOUT).await?;
                 let remote = inspect_current(&observer, node(INDEX)?, cut.revision()).await?;

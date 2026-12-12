@@ -4,8 +4,8 @@
 
 `primitive_compare.py` measures the public SQL, KV and Queue bindings against
 shared local RustFS. Each case launches three independent node containers, each
-limited to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
-have separate containers, each also limited to 1 vCPU and 2 GiB. CPU sets isolate
+limited by default to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
+have separate containers, each also limited to 1 vCPU and 2 GiB. By default, CPU sets isolate
 the three nodes (0–2), store (3) and client (4). The Colima VM needs at least five
 CPUs and 11 GiB available memory; the measured VM capacity is recorded.
 
@@ -45,6 +45,21 @@ Bucket/Fleet receive the same binding population and requests. Each case gets a
 fresh RustFS process, data volume and bucket. The runner waits for
 [storage/IAM readiness](https://docs.rustfs.com/en/operations/status-check) at
 `/health/ready` before issuing S3 mutations. Failed resources remain retained.
+
+For a matched same-group append experiment, use one `kv` case in
+`raft-quorum`, place all test cells in one group, and pass
+`--concurrency 1 4 16 --raft-write-metrics`. Build each arm with the same
+runner and instrumentation. The runner samples all three voters immediately
+before and after each write window. It retains engine file syncs per
+acknowledged write, settlement and append-wait histograms, acknowledgement
+p99, and retained entries per group at both boundaries.
+
+Pass `--data-mounts VOTER1 VOTER2 VOTER3 RUSTFS` with four fresh, empty directories
+on the Docker host. The runner verifies that each is on a distinct block device
+and records the device and filesystem. Use fresh directories for each arm.
+Guest loop devices backed by the same physical disk support a local diagnostic.
+For a physical-disk comparison, provision separate physical devices for the
+voters and RustFS and keep other jobs off those devices.
 
 The explicit comparison policy uses one host executor thread and one core
 executor thread per node, a five-second actor operation deadline and a
@@ -235,6 +250,51 @@ value hashes, then reconciles producer counts and every readback observation.
 Missing, duplicated or inconsistent evidence refuses qualification. Historical
 artifacts retain their original matching client and verifier scope.
 
+### Replica convergence, ambiguity resolution and history
+
+In Raft modes the load client also polls each node's authenticated
+`GET /convergence` on its admin port. For every group the node reports
+`CellGroupObservation`: term, leader, applied, committed and persisted
+positions, membership revision, and the selected manifest's position, cell
+count and authenticated root. The root binds every cell's image commitment,
+version, witness and receipt table, and each follower verified its replayed
+images against it when it applied them. A group is quiescent when all three
+voters report one term and leader, the same applied position, and applied and
+persisted equal to committed. No proposal can then still commit, so the voters'
+selected manifests must be identical. Any difference fails the window at once
+as divergence. A group that does not quiesce within 60 seconds fails the window
+too. Every warmup, write and history window, and the Queue enqueue window
+after settlement, must converge; the controller rechecks the retained
+observations. The root is a sampled per-voter value, not a quorum
+certificate or a re-read of image bytes.
+
+An HTTP 503 reply carries the first ambiguous `CellBindingCallError`'s command
+identity (client and sequence) and target, so each unconfirmed write keeps it.
+After quiescence the client reads every key the window wrote. A worker's
+unconfirmed write is its last to that key and carries a value no other write
+uses, so the read resolves it as `committed` when it returns that value,
+`not_committed` when it returns the key's previous acknowledged value, and
+`unresolved` otherwise. Resolution never retries or replays the request. The
+row records `ambiguity_resolution`, `resolved_history_mismatches` and
+`resolved_history_verified`; the window itself still fails, because its request
+failures remain. Cellar has no public receipt lookup for binding commands, so
+this resolution is by value, not by receipt.
+
+SQL and KV add a `history` window after the read window. Worker `w` alone writes
+register `w` on cell `w mod cells`, with a unique value per write, and
+alternately reads the next worker's register. Every operation keeps its client
+invocation and completion times on one monotonic clock. With one writer per
+register and unique values, the history is linearizable exactly when no read
+returns a value that was never written or was resolved as not committed, no
+read completes before its value's write starts, no read starts after the next
+write completed, and no read observes an older write than a read that completed
+before it began. Refused writes follow the refusal rule above; a write still
+refused when the window ends cannot have committed. An unconfirmed write is
+resolved as above before the check, and an unresolved one is itself a
+violation. The row keeps the operations, the first 64 violations and their
+count; the controller reruns the checker on the retained operations. SQL reads
+use the read-only path's quorum barrier; a KV get runs as a cell command.
+
 Queue rows retain acknowledged message hashes and every attempted batch before
 verification starts. Delivery and per-queue metrics observations carry probe
 rounds and completion flags, preserving partial replies if a later probe fails.
@@ -271,6 +331,11 @@ untraced measurements. A started CAS without a completed store trace does not
 distinguish transport loss from cancellation; retain its ambiguity and actual
 readback outcome. This switch changes no lease, deadline, admission or resource
 limit.
+
+`--node-cpus N` (1 or 2) and `--node-memory-gib N` (2–4) size the three node
+containers; the store and load client keep one CPU each. The runner requires
+the Docker VM to hold three nodes plus two CPUs and five GiB, and records the
+limits in the run profile. Unset keeps one CPU and 2 GiB.
 
 For matched callback-concurrency experiments, `--max-callbacks N` (1–7) sets
 the Raft nodes' native-callback slots, which carry Queue deliveries, on the same
@@ -312,6 +377,49 @@ profile records the value as `raft_archive_reuse_bytes`, and each node's
 initialization profile records the bank and its reuse limit as
 `archiveReuseBytes` and `archiveObjectReuses`. See
 [archive verification reuse](../../docs/design/multi-raft/cell-groups/archive-verification-reuse.md).
+
+`--archive-background-interval-ms N` (10–60000) controls how soon the same Raft
+group can start another quiet background archive turn. The primitive harness
+defaults to 2000 ms. A new foreground S3 cohort can bypass one coalescing
+delay. Other groups can keep the background lane occupied. The runner
+requires every voter to report an explicit override and records it as
+`raft_archive_background_interval_ms` in the run profile.
+
+To test lease renewal under background archive load, run the same immutable
+image twice on the same otherwise idle VM with fresh per-run volumes. Use the
+following arguments with `INTERVAL=2000` and `INTERVAL=60000`, using a fresh
+output directory for each. Repeat in the reverse arm order when comparing
+performance.
+
+```sh
+python3 tools/perf/primitive_compare.py \
+  --context "$CONTEXT" --image "$IMAGE" --output "$OUTPUT" \
+  --families workflow --modes raft-quorum --entities 1024 --cells-per-group 64 \
+  --concurrency 1 4 16 --repetitions 1 --seconds 30 --warmup 5 \
+  --archive-background-interval-ms "$INTERVAL" \
+  --archive-reuse-bytes 134217728 --lease-trace --trace cellar::raft::group_archive \
+  --continue-after-failure
+```
+
+Compare matching windows by setup and completed population. Use each load
+window's wall-clock timestamps and the resource samples' observation times to
+align guest logs and host samples, allowing for clock skew. Compare renewal
+latency, deadline overrun, headroom, ambiguous or rejected renewals and fences
+on every voter. Compare RustFS I/O pressure, CPU pressure and block I/O. Archive
+launches with zero waiters and archive GET bytes per committed entry show
+whether the interval reduced work. Check the final observed archive debt,
+including lag entries and retained bytes, beside the exact Workflow outcome
+ledger. Treat changed phase coverage, missing pressure counters and a later
+failing window as limits on the comparison.
+
+The Workflow workload uses quorum acknowledgements. Run
+`native_cell_groups_archive_controller::s3_commands_require_exact_archived_results`
+and `s3_foreground_progresses_during_background_publication` for the foreground
+S3 contract. The separate native-node
+`filesystem_s3_socket_stalls_fence_unproven_writes_and_refuse_failed_recovery`
+control requires a private loopback S3 bucket and credentials. It checks that
+a real transport stall still fences the owner with an unproven write and a
+failed recovery refuses admission.
 
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock

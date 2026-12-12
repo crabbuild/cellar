@@ -19,8 +19,9 @@ class BindingProbe:
             return Response.json({"value": 7})
         if path == "/chunk":
             return Response("chunk")
-        if path == "/setup":
-            await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)")
+        if path in ("/setup", "/setup/deliveries"):
+            if path == "/setup":
+                await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)")
             await db.query("CREATE TABLE deliveries (id TEXT NOT NULL)")
             return Response.json({"ready": True})
         if path == "/children":
@@ -38,6 +39,12 @@ class BindingProbe:
         key = path.rsplit("/", 1)[-1]
         if path.startswith("/cron/"):
             return Response.json({"event": await ctx.kv("CACHE").get(f"cron/{key}")})
+        if path.startswith("/only-queue/"):
+            await ctx.queue("JOBS").send({"key": key})
+            return Response.json({"queued": key})
+        if path.startswith("/delivery-count/"):
+            deliveries = await db.query("SELECT count(*) AS count FROM deliveries WHERE id = ?", [key])
+            return Response.json({"delivered": int(deliveries["results"][0]["count"])})
         if path.startswith("/write/"):
             await db.query("INSERT INTO writes VALUES (?)", [key])
             await ctx.kv("CACHE").put(key, {"value": key})

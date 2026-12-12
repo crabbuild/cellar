@@ -200,11 +200,18 @@ which could lose integer precision at extreme logical sizes. There is no
 automatic legacy migration or destructive reset.
 
 Owner-routed aggregate inspection is available through
-`cellar::management::FleetClient::filesystem(scope)` and the authenticated
+`cellar::fleet::management::FleetClient::filesystem(scope)` and the authenticated
 [console filesystem endpoint](../../../cellar-admin/README.md#cell-filesystem-usage).
 Sampling never initializes the primitive or returns paths/content. It reports
 captured quotas, revision, retained allocation and live handle/pin counts,
 with fixed work budgets and explicit unavailable responses.
+
+Operators can also browse files read-only through
+`FleetClient::filesystem_browse(scope, request)` and the
+[console browsing endpoint](../../../cellar-admin/README.md#cell-filesystem-browsing):
+bounded directory pages, metadata and 64 KiB reads. Raft-hosted classes answer
+from a quorum-confirmed image without a command; browsing never opens handles
+or changes the filesystem.
 
 The [session agent example](../../../../examples/filesystem-agent/README.md)
 uses checked file tools and saved decisions. Mounting and command execution
@@ -212,7 +219,7 @@ belong entirely to the separate [optional adapter design](../../../../docs/desig
 
 ## Verification
 
-Use the checkout-specific target directory from [AGENTS.md](../../../../AGENTS.md).
+Follow the build rules in [AGENTS.md](../../../../AGENTS.md).
 Run independent node fixtures serially, matching the
 [qualification guide](../../../../docs/19-testing-qualification.md) and SDK CI:
 

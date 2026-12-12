@@ -20,6 +20,7 @@ cargo format --check
 cargo check-layout
 python3 tools/docs/check.py
 python3 tools/check_native_dependencies.py
+python3 tools/native_test_shards.py check
 cargo check --workspace --all-targets --all-features --locked
 cargo test -p cellar-main --test native_cli --test native_artifacts --locked
 cargo test -p cellar-main --test allocator_startup --locked
@@ -33,13 +34,33 @@ Run independent test cases serially, as CI does. Node fixtures own several
 concurrent runtimes and short leases; unrelated fixtures competing for the
 runner can expire those leases. Concurrency inside each fixture stays enabled.
 
-SDK CI runs the serial native campaign independently from Python ABI/package
-qualification in both Python threading modes. Each campaign retains the original
-commands, assertions and job ceiling; individual request and test deadlines stay
-unchanged. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
+SDK CI runs three campaigns as parallel jobs in both Python threading modes:
+Python ABI and package qualification, the Rust SDK checks and examples, and the
+serial native campaign in shards. Each job retains the original commands,
+assertions and job ceiling; individual request and test deadlines stay unchanged.
+[`native_test_shards.py`](../tools/native_test_shards.py) assigns every library,
+binary and test target of the native campaign to exactly one shard. Its `check`
+fails CI on a target that no shard runs, that two shards run, or that the
+campaign does not test, so assign a new test target to a shard there. Each shard
+keeps the campaign's package and feature selection, runs its targets serially
+and continues past a failing binary. `native_cell_groups_primitives` alone runs
+longer than one job may, so each shard also runs a round-robin share of its
+listed tests by exact name. Shards print and upload per-binary and per-test
+durations for rebalancing. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
 `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true` and
 `CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true`. Use these same settings when
 reproducing its bounded native campaign locally.
+
+Workflows run for pull requests and for pushes to `main`. Pushing any other
+branch starts no run, so each pull request commit is tested once. To test a
+branch without a pull request, dispatch the workflow with `gh workflow run`. A
+new commit cancels its pull request's older run. Runs on `main` share one
+group per workflow: the run holding the group always completes, even while its
+jobs wait for runners, and a newer merge replaces a run still waiting behind
+it. Each dispatched run has its own group, so back-to-back diagnostic
+dispatches are never cancelled. Aggregate gate jobs run on `!cancelled()`, not
+`always()`, so a cancelled run releases its group at once. The release
+workflow keeps its own `candidate` branch trigger.
 
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh
@@ -53,6 +74,13 @@ in the background and 16 MiB overall, with one-second expiry and 500 ms writebac
 intervals. This limits interference between buffered writes and FULL-sync
 commits; it does not disable syncs or filesystem barriers. An always-run cleanup
 step restores the runner's original writeback policy.
+
+Lease-store commits on the root disk occasionally stalled for longer than the
+one-second lease. The hosted runners have no separate local disk at `/mnt`, so
+fixture stores stay on the root disk. A
+[flush probe](../tools/perf/flush_probe.py) prints that disk's flush latency
+beside the live RPC campaigns and the dense filesystem cold-recovery
+qualification. Syncs, barriers, leases and deadlines are unchanged.
 
 The [shared durable fixture bucket](../tools/qualification/durable_bucket.rs)
 keeps node-record CAS independent of application-data writers using FULL-sync
@@ -74,80 +102,76 @@ sources or claim those tests ran in an ordinary build.
 
 ### Shared local builds
 
-Concurrent agents build separate checkouts on one development machine. They
-share dependency builds through one compiler cache and keep all other build
-state per checkout. The repository keeps those builds identical:
+Concurrent agents build separate checkouts and worktrees on one development
+machine with [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo fork
+tuned for fast local builds and a bounded disk footprint; CI uses stock Cargo.
+All worktrees of this repository share one build directory,
+`~/.cargo/targets/cellar-<hash>/`. The fork keys workspace crates by the content
+of their files, so a worktree reuses what another built from the same sources;
+crates with a build script, or that read `env!("CARGO_MANIFEST_DIR")`, still
+build per worktree. Registry and Git dependencies build once in
+`~/.cargo/targets/shared-deps/` for every project, and `cargo check`, Clippy and
+`cargo doc` reuse those builds. The repository keeps builds identical:
 [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler, and the dev
 profile keeps line tables for workspace code and no debuginfo for dependencies.
 
-Configure each development machine once, outside the repository. In
-`~/.cargo/config.toml`:
+Build output stays on the workspace volume, never on the Mac's internal disk.
+Configure each development machine once, with no build running:
 
-```toml
-[build]
-rustc-wrapper = "/opt/homebrew/bin/sccache"
-# One build directory per checkout, on the workspace volume.
-build-dir = "/Volumes/Workspace/crabbuild-target/build/{workspace-path-hash}"
-# sccache cannot cache incremental crates, and incremental state dominates disk.
-incremental = false
-# Per Cargo process: about cores divided by concurrent agents.
-jobs = 4
-```
+1. Install the fork with its [installer](https://huacnlee.github.io/cargo/). It
+   replaces `~/.cargo/bin/cargo` and keeps itself current.
+2. Move the build directory to the volume:
 
-The sccache configuration file sets the cache location and size. It is
-`~/Library/Application Support/Mozilla.sccache/config` on macOS and
-`~/.config/sccache/config` on Linux:
+   ```sh
+   mkdir -p /Volumes/Workspace/CrabBuild/cargo-targets
+   rm -rf ~/.cargo/targets
+   ln -s /Volumes/Workspace/CrabBuild/cargo-targets ~/.cargo/targets
+   ```
 
-```toml
-[cache.disk]
-dir = "/Volumes/Workspace/sccache"
-size = 32212254720 # 30 GiB
-```
+3. Merge these settings into `~/.cargo/config.toml`:
 
-sccache keys each crate by compiler, arguments, source and dependency files,
-working directory and `CARGO_*` environment variables, apart from a few such as
-`CARGO_BUILD_JOBS`. Registry crates can therefore compile once for all
-checkouts, while workspace and vendored crates compile in each checkout because
-their paths differ. sccache never caches build scripts or procedural macros. On
-macOS a procedural macro's dylib records its build directory, and some crates
-compile files from their build script's `OUT_DIR`; crates built on either one
-then miss in every checkout.
+   ```toml
+   [build]
+   jobs = 4 # per Cargo process: about cores divided by concurrent agents
 
-The shared development machine sets `rustc-wrapper` to `~/.cargo/sccache-rustc`,
-a filter in front of sccache. It rewrites those build-directory paths and drops
-Cargo variables that steer only directories, profiles and terminal output, so
-nearly all registry crates are shared. Plain sccache keeps separate entries for a
-checkout-specific `CARGO_TARGET_DIR` or a `CARGO_PROFILE_*` override, and
-sccache 0.16 rejects `CARGO_INCREMENTAL`. In either setup, other `RUSTFLAGS`,
-another toolchain or another feature selection creates separate entries. Make
-one-off changes with command-line options:
+   [build.gc]
+   shared-max-size = "500 GiB" # shared dependencies; the default is 50 GiB
+   ```
+
+When migrating from sccache or Kache, delete `rustc-wrapper`, `rustdoc`,
+`build-dir`, `incremental` and the Kache `[env]` entries from
+`~/.cargo/config.toml`, and the Kache `PATH` block from `~/.zshrc`. Afterwards
+`which cargo` names `~/.cargo/bin/cargo` and `df -h ~/.cargo/targets/` shows
+`/Volumes/Workspace`.
+
+The fork ignores `CARGO_TARGET_DIR`, `--target-dir`, `build.target-dir` and
+`build.build-dir` with a warning. It still copies final libraries, binaries and
+examples into the checkout's `./target`, which
+`cargo metadata --format-version 1 --no-deps` reports as `target_directory`.
+Test executables and intermediate files stay in the build directory, reported
+as `build_directory`, with one directory per build unit. Integration tests find
+binaries through `CARGO_BIN_EXE_<name>`; scripts must not expect them under
+`$CARGO_TARGET_DIR` or beside a test executable.
+
+Workspace crates build incrementally, and worktrees share rustc's incremental
+caches. rustc records `.` as the compile directory, so start a debugger from the
+workspace root. Make one-off changes with command-line options; a profile change
+builds separately from ordinary builds:
 
 | Need | Option |
 | --- | --- |
-| Another target directory | `--target-dir DIR` |
-| Faster edit loops in a large workspace crate such as `crates/cellar` | `--config build.incremental=true` |
 | Full debuginfo for a debugger session | `--config profile.dev.debug=true` |
 | Fewer parallel jobs | `-j N` or `CARGO_BUILD_JOBS=N` |
 
-`sccache --show-stats` reports hit rates. With a separate build directory, a
-checkout's `target/` receives only final libraries, binaries and examples. Test
-executables and intermediate files stay in the build directory that
-`cargo metadata --format-version 1 --no-deps` reports as `build_directory`.
-Runners that look for binaries beside a test executable, such as the
-[multi-raft runner](../tools/multi-raft/cell_groups.py), need Cargo's default
-layout; export `CARGO_BUILD_BUILD_DIR` with the same path as their target
-directory.
-
-`cargo clean` removes both directories. The hashed build-directory names do not
-identify their checkout, so run `cargo clean` before removing one. Build
-directories are caches. This lists those without a fingerprint written in the
-last week; they can be deleted and rebuilt from the shared cache:
+After a build, at most once an hour, Cargo removes this project's units unused
+for a day and shared dependencies unused for 7 days; the fork's
+[documentation](https://huacnlee.github.io/cargo/) lists every limit. Never run
+a bare `cargo clean`: it deletes the build directory that every worktree shares,
+without waiting for builds that use it. Check usage with:
 
 ```sh
-for dir in /Volumes/Workspace/crabbuild-target/build/*/*/; do
-  find "$dir" -path '*/.fingerprint/*' -mtime -7 -print -quit | grep -q . ||
-    echo "$dir"
-done
+du -sh ~/.cargo/targets/*/
+df -h "$HOME/Workspace"
 ```
 
 Run rust-analyzer only in the checkout you edit; each instance indexes the
@@ -199,8 +223,8 @@ Ordinary SDK qualification retains the same observation files from its private
 test directory, so evidence survives runner teardown. No cell databases,
 node directories or private keys are uploaded. A passing replay run covers only
 its selected fixtures; full release qualification still requires the regular
-Python ABI matrix and native examples. Ordinary push/PR runs and dispatch mode
-`qualification` retain the complete SDK checks.
+Python ABI matrix and native examples. Pull request and `main` runs and dispatch
+mode `qualification` retain the complete SDK checks.
 
 ## Application test layers
 

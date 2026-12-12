@@ -2,6 +2,7 @@
 
 //! A newer heartbeat cannot renew an entered query's source proof or free its image.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 const SOURCE_AGE: Duration = Duration::from_millis(500);
 
@@ -89,7 +90,10 @@ fn read(
 async fn caught_up(host: &RaftCells, receipt: &CommandReceipt) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let status = host.group(receipt.witness.group)?.status().await?;
+            let status = RaftCellsOperator::new(host)
+                .group(receipt.witness.group)?
+                .status()
+                .await?;
             if status.applied.index >= receipt.witness.position.index {
                 return Ok::<_, anyhow::Error>(());
             }
@@ -181,7 +185,7 @@ pub(super) async fn run() -> Result<()> {
                     .context("fresh source result")?;
                 drill.verify(&warm, &expected, member.get())?;
                 drill.drained().await?;
-                let status = host.group(group)?.status().await?;
+                let status = RaftCellsOperator::new(host).group(group)?.status().await?;
                 ensure!(status.leader == Some(leader as u64 + 1));
                 let barriers = drill.barriers()?;
                 let before = callbacks.queries.load(Ordering::Acquire);
@@ -192,7 +196,7 @@ pub(super) async fn run() -> Result<()> {
                 readers.spawn(pending);
                 drill.wait("actual recent-source SQL callback owns its image", || {
                     Ok(callbacks.queries.load(Ordering::Acquire) == before + 1
-                        && host.resource_usage().runtime.read_pins.items == 1)
+                        && RaftCellsOperator::new(host).resource_usage().runtime.read_pins.items == 1)
                 }).await?;
                 ensure!(readers.try_join_next().is_none(), "held source query completed early");
                 let joined = tokio::time::timeout(SOURCE_AGE * 4, readers.join_next())
@@ -201,7 +205,7 @@ pub(super) async fn run() -> Result<()> {
                 let result = joined.context("joined expired query task")??;
                 ensure!(result.is_none() && started.elapsed() < TIMEOUT);
                 let elapsed_ms = started.elapsed().as_millis();
-                let retained = host.resource_usage();
+                let retained = RaftCellsOperator::new(host).resource_usage();
                 ensure!(retained.runtime.read_pins.items == 1
                     && retained.host.controller.ordinary.items == 1);
                 ensure!(callbacks.queries.load(Ordering::Acquire) == before + 1);
@@ -212,8 +216,8 @@ pub(super) async fn run() -> Result<()> {
                 let next = increment(&cluster, expected.id.sequence() + 1).await?;
                 ensure!(callbacks.commands.load(Ordering::Acquire) == commands + 1);
                 ensure!(next.version.sequence > expected.version.sequence);
-                ensure!(host.resource_usage().runtime.read_pins.items == 1);
-                let current = host.group(group)?.status().await?;
+                ensure!(RaftCellsOperator::new(host).resource_usage().runtime.read_pins.items == 1);
+                let current = RaftCellsOperator::new(host).group(group)?.status().await?;
                 ensure!(current.term == status.term && current.leader == status.leader);
                 ensure!(drill.barriers()? == barriers);
                 drop(hold);
@@ -225,7 +229,7 @@ pub(super) async fn run() -> Result<()> {
                 drill.drained().await?;
                 ensure!(callbacks.queries.load(Ordering::Acquire) == before + 2);
                 ensure!(drill.barriers()? == barriers);
-                let fresh_status = host.group(group)?.status().await?;
+                let fresh_status = RaftCellsOperator::new(host).group(group)?.status().await?;
                 ensure!(fresh_status.term == status.term && fresh_status.leader == status.leader);
                 cellar::note!("READ_SOURCE_EXPIRY_EVIDENCE {}", serde_json::json!({
                     "schema": 1, "case": "recent_source_expiry_keeps_physical_image",
@@ -235,8 +239,8 @@ pub(super) async fn run() -> Result<()> {
                     "member": member.get(), "term": status.term.get(),
                     "expired_failure": "VersionUnavailable", "held_read_pins": retained.runtime.read_pins.items,
                     "held_ordinary": retained.host.controller.ordinary.items,
-                    "released_read_pins": host.resource_usage().runtime.read_pins.items,
-                    "released_ordinary": host.resource_usage().host.controller.ordinary.items,
+                    "released_read_pins": RaftCellsOperator::new(host).resource_usage().runtime.read_pins.items,
+                    "released_ordinary": RaftCellsOperator::new(host).resource_usage().host.controller.ordinary.items,
                     "old_version": format!("{:?}", expected.version),
                     "new_version": format!("{:?}", next.version), "command": format!("{:?}", next.id),
                     "result_be": hex::encode(&next.result), "receipt": format!("{:?}", next.witness),

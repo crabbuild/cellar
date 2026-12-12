@@ -13,9 +13,16 @@ mod network;
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
 mod relay;
+#[cfg(test)]
+#[path = "restart_tests.rs"]
+mod restart_tests;
 mod session;
 mod submission;
 mod upgrade;
+#[cfg(test)]
+#[path = "volume_tests.rs"]
+mod volume_tests;
+mod volumes;
 mod work;
 use super::{Reply, Request};
 use admission::Admission;
@@ -39,6 +46,7 @@ use std::{
     },
 };
 use tokio::sync::{Notify, Semaphore};
+pub use volumes::{DockerVolumeCheckpoint, DockerVolumeCustody, DockerVolumeRestore};
 
 pub(super) const PROVIDER: &str = "docker-exec";
 pub(super) const OPERATIONS: &[crate::Operation] = &[
@@ -136,12 +144,19 @@ pub struct DockerOptions {
     /// routes through the provider's fenced proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<DockerOutboundOptions>,
+    /// Serve the workspace volume through an independent custody authority,
+    /// for checkpointed volumes. Without it, only a retained volume recovers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<DockerVolumeCustody>,
 }
 
 impl DockerOptions {
     fn validate(&self) -> Result<()> {
         if let Some(outbound) = &self.outbound {
             outbound.validate()?;
+        }
+        if let Some(custody) = &self.custody {
+            custody.validate()?;
         }
         ensure!(
             self.directory.is_absolute() && self.socket.is_absolute(),
@@ -231,6 +246,11 @@ struct Job {
     operation: [u8; 16],
 }
 
+enum FencePurpose {
+    Activate,
+    Restore,
+}
+
 #[derive(PartialEq, Eq)]
 enum FenceTransition {
     Active,
@@ -284,8 +304,11 @@ impl DockerBackend {
         create: bool,
     ) -> Result<Arc<Self>> {
         let identity = options.identity()?;
-        let engine = Engine::new(&options);
+        let engine = Engine::new(&options)?;
         let id = domain.run(engine.check()).await??;
+        if let Some(custody) = &options.custody {
+            domain.run(custody.verify()).await??;
+        }
         if create {
             ensure!(
                 domain.run(engine.resources(None)).await??.is_empty()
@@ -308,6 +331,10 @@ impl DockerBackend {
                 }
             })?
             .await??;
+        engine
+            .records
+            .set(journal.clone())
+            .map_err(|_| anyhow::anyhow!("Docker custody journal already established"))?;
         if !create {
             // Journal::open has made every slot durably inactive under the
             // original store lock. Join the old processes even if an unresolved
@@ -503,7 +530,25 @@ impl DockerBackend {
             .and(stopped_after_join)
     }
 
-    async fn revoke_to(self: &Arc<Self>, successor: ExecutionClaim) -> Result<()> {
+    fn fence(
+        self: Arc<Self>,
+        successor: Option<ExecutionClaim>,
+        purpose: FencePurpose,
+    ) -> HandlerFuture<()> {
+        Box::pin(async move {
+            let claim = successor.context("Docker revocation requires an exact successor")?;
+            let service = self.clone();
+            self.domain
+                .run(async move { service.revoke_to(claim, purpose).await })
+                .await?
+        })
+    }
+
+    async fn revoke_to(
+        self: &Arc<Self>,
+        successor: ExecutionClaim,
+        purpose: FencePurpose,
+    ) -> Result<()> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
             ExecutionControllerFailure::Unavailable
@@ -523,12 +568,17 @@ impl DockerBackend {
         self.domain
             .spawn(async move {
                 let _admission = admission;
-                service.fence_claim(key, successor).await
+                service.fence_claim(key, successor, purpose).await
             })?
             .await?
     }
 
-    async fn fence_claim(&self, key: String, successor: ExecutionClaim) -> Result<()> {
+    async fn fence_claim(
+        &self,
+        key: String,
+        successor: ExecutionClaim,
+        purpose: FencePurpose,
+    ) -> Result<()> {
         let claim = successor.clone();
         let transition = self
             .update(move |state| {
@@ -625,7 +675,7 @@ impl DockerBackend {
             Ok(())
         })?;
         self.engine
-            .resume_scaffold(self, &successor, !stop_namespace)
+            .resume_scaffold(self, &successor, !stop_namespace, purpose)
             .await?;
         self.update(move |state| {
             let slot = state.slots.get_mut(&key).context("Docker fence missing")?;
@@ -750,13 +800,16 @@ impl ExecutionControllerBackend for DockerBackend {
         successor: Option<ExecutionClaim>,
         _: Vec<ExecutionPendingOperation>,
     ) -> HandlerFuture<()> {
-        Box::pin(async move {
-            let claim = successor.context("Docker revocation requires an exact successor")?;
-            let service = self.clone();
-            self.domain
-                .run(async move { service.revoke_to(claim).await })
-                .await?
-        })
+        self.fence(successor, FencePurpose::Activate)
+    }
+
+    fn restore_fence(
+        self: Arc<Self>,
+        _: Option<ExecutionClaim>,
+        successor: Option<ExecutionClaim>,
+        _: Vec<ExecutionPendingOperation>,
+    ) -> HandlerFuture<()> {
+        self.fence(successor, FencePurpose::Restore)
     }
 
     fn execute(

@@ -7,6 +7,8 @@
 mod bounded_files;
 #[path = "support/extent_image_publication.rs"]
 mod image_publication;
+#[path = "support/extent_owed_syncs.rs"]
+mod owed_syncs;
 
 use cellar_ltx::{
     apply::{ApplyLimits, LtxSegment},

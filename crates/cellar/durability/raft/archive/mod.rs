@@ -8,7 +8,7 @@ use super::cache::GroupLog;
 use super::manifest::{
     self, Image, Manifest, ObjectKind, ObjectRef, Position, PositionRange, Snapshot, Tail,
 };
-use crate::application::consensus::{CellUpdate, EnvelopeLimits};
+use crate::raft::hosting::{CellUpdate, EnvelopeLimits};
 use ::raft::prelude::{ConfState, Entry, EntryType};
 use cellar_logic::consensus::{GroupScope, LogPosition};
 use cellar_ltx::apply::{ApplyLimits, ImageState};

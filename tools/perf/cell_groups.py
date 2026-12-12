@@ -31,7 +31,8 @@ def main():
     if arguments.action == 'preflight':
         result = campaign.preflight(campaign.config(arguments.config), arguments.profile)
         result = {'ready': True, 'profile': arguments.profile, 'cohorts': len(result['cohorts']),
-                  'build': result['build'], 'vm': result['vm']}
+                  'build': result['build'], 'vm': result['vm'],
+                  **({'replacement': result['replacement']} if 'replacement' in result else {})}
     elif arguments.action == 'run':
         result = campaign.run(campaign.config(arguments.config), arguments.profile, arguments.output)
     elif arguments.action == 'verify':
@@ -43,14 +44,18 @@ def main():
         record = read_json(arguments.run / 'campaign.json')
         require(arguments.run.resolve() == Path(record['settings']['data_root']) / record['settings']['run_id'],
                 'campaign stop directory differs from retained ownership')
-        result = [stop(path.parent, record['settings']['run_id'])
-                  for path in sorted(arguments.run.glob('cohort-*/resources.json'))]
-        # Only ownership observations may change. Never re-sign a drifted ledger
-        # or source/profile report simply because an operator needed to stop it.
-        receipt = read_json(arguments.run / 'receipt.json')
-        for path in arguments.run.glob('cohort-*/resources.json'):
-            receipt['artifacts'][path.relative_to(arguments.run).as_posix()] = campaign.digest(path)
-        save(arguments.run / 'receipt.json', receipt)
+        if record['profile'] in campaign.LIFECYCLE:
+            import cell_group_disaster
+            result = cell_group_disaster.stop(record)
+        else:
+            result = [stop(path.parent, record['settings']['run_id'])
+                      for path in sorted(arguments.run.glob('cohort-*/resources.json'))]
+            # Only ownership observations may change. Never re-sign a drifted ledger
+            # or source/profile report simply because an operator needed to stop it.
+            receipt = read_json(arguments.run / 'receipt.json')
+            for path in arguments.run.glob('cohort-*/resources.json'):
+                receipt['artifacts'][path.relative_to(arguments.run).as_posix()] = campaign.digest(path)
+            save(arguments.run / 'receipt.json', receipt)
     print(json.dumps(result, indent=2, allow_nan=False))
     if isinstance(result, dict) and 'qualified' in result:
         require(result['qualified'], 'campaign retained but release profile gates remain failed or unmeasured')

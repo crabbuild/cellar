@@ -86,30 +86,58 @@ fn contiguous_prefix_preserves_later_expiry_and_latest_receipt() -> anyhow::Resu
 
 #[test]
 fn confirmation_holds_preserve_their_prefix_without_blocking_other_clients() -> anyhow::Result<()> {
-    let mut connection = database(&[1, 2])?;
-    crate::storage::raft_bindings::install(&connection)?;
-    connection.execute(
-        "INSERT INTO __sys_raft_binding_intents
-         (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at,
-          recovery_receipt,recovery_client,recovery_sequence)
-         VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',5,10,x'01',?3,?4)",
-        params![
-            id(9).bytes().as_slice(),
-            1_u64.to_be_bytes().as_slice(),
-            id(1).bytes().as_slice(),
-            2_u64.to_be_bytes().as_slice()
-        ],
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference, CLAIM, SETTLE};
+    let mut connection = database(&[2])?;
+    let mut oldest_pin = request(1, 2, 10);
+    oldest_pin.operation = SETTLE.into();
+    let mut later_pin = request(1, 3, 10);
+    later_pin.operation = CLAIM.into();
+    connection.execute_batch("BEGIN")?;
+    receipts::record(&connection, &request(1, 1, 10), vec![1])?;
+    receipts::record_pinned_binding_recovery(&connection, &oldest_pin, vec![1])?;
+    receipts::record_pinned_binding_recovery(
+        &connection,
+        &later_pin,
+        vec![ClaimOutcome::RetireReservation as u8],
     )?;
+    receipts::record(&connection, &request(1, 4, 10), vec![4])?;
+    connection.execute_batch("COMMIT")?;
     let selected = plan(&connection, 20, ReceiptMaintenanceLimits::default(), None)?;
     assert_eq!(selected.rows_removed, 3);
     apply(&mut connection, &selected, 20)?;
-    assert_eq!(receipts::client(&connection, id(1))?, Some((3, 1)));
+    assert_eq!(receipts::client(&connection, id(1))?, Some((4, 1)));
     assert_eq!(receipts::client(&connection, id(2))?, Some((3, 2)));
-    assert_eq!(receipts::retained_count(&connection)?, 3);
-    let pinned =
-        receipts::lookup_identity(&connection, &request(1, 2, 10), &ExecutionLimits::default())?
-            .expect("confirmation receipt retained");
-    assert_eq!(pinned.result(), &[2]);
+    assert_eq!(receipts::retained_count(&connection)?, 4);
+    let pinned = receipts::lookup_identity(&connection, &oldest_pin, &ExecutionLimits::default())?
+        .expect("oldest pinned receipt retained");
+    assert_eq!(pinned.result(), &[1]);
+
+    connection.execute_batch("BEGIN")?;
+    receipts::release_binding_recovery_pin(
+        &connection,
+        &ReceiptReference {
+            client: oldest_pin.id.client.bytes(),
+            sequence: oldest_pin.id.sequence(),
+            retry_until_ms: oldest_pin.retry_until_ms,
+            durability: 1,
+            candidate_lost: false,
+            outcome: ClaimOutcome::BeforeDispatch,
+        },
+        SETTLE,
+        oldest_pin.request_digest,
+        1,
+    )?;
+    connection.execute_batch("COMMIT")?;
+    let selected = plan(&connection, 20, ReceiptMaintenanceLimits::default(), None)?;
+    assert_eq!(selected.rows_removed, 1);
+    apply(&mut connection, &selected, 20)?;
+    assert_eq!(receipts::client(&connection, id(1))?, Some((4, 2)));
+    assert_eq!(
+        receipts::lookup_identity(&connection, &later_pin, &ExecutionLimits::default())?
+            .expect("later pinned receipt retained")
+            .result(),
+        &[ClaimOutcome::RetireReservation as u8],
+    );
     Ok(())
 }
 

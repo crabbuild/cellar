@@ -26,8 +26,12 @@ mod replay_memo;
 mod snapshot_upload;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::*;
-use cellar::application::consensus::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft::hosting::{
+    ArchiveLimits, ArchiveReference, BirthProposal, Catalog, CatalogOptions, InitialMember,
+    JoiningMember, LogOpenMode, ReplicaLogOptions,
+};
+use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxImage, LtxUpdate};
+use cellar::raft::verification::*;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
@@ -476,10 +480,10 @@ async fn archive_replay_refuses_an_overwritten_intermediate_image_digest() -> Re
     let first = fixture.commit(1, vec![]).await?;
     fixture.publish(first.clone()).await?;
     let middle = images::image(Some(&fixture.bytes), "UPDATE counter SET value=2")?;
-    let mut false_digest = cellar::sdk::consensus::ImageCommitment::Sha256([0; 32]);
+    let mut false_digest = cellar::raft::hosting::ImageCommitment::Sha256([0; 32]);
     fixture
         .commit_bytes(middle, vec![], |update| {
-            let cellar::sdk::consensus::ImageCommitment::Sha256(digest) =
+            let cellar::raft::hosting::ImageCommitment::Sha256(digest) =
                 &mut update.result.commitment
             else {
                 panic!("materialized fixture returned a root commitment");

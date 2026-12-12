@@ -281,3 +281,100 @@ confirmation reads, and registry, ownership and directory reads.
 Reuse does not settle the node-lease fences. A and D fenced, without and with
 reuse; in both, RustFS was stalled on disk I/O with idle CPU while renewals
 waited.
+
+## Background archive cadence and lease renewal
+
+For a group-led publisher, the quiet interval begins when a publication
+finishes. The controller also uses the longer of that interval and its
+ordinary retry interval for a retryable publication failure with no foreground
+waiter. A new foreground S3 cohort can bypass one coalescing delay. Waiters
+in that cohort share the attempt and its bounded retries. Each voter can still
+launch work for other eligible groups, so a longer interval can leave RustFS
+busy even when it reduces work for one group.
+
+The [primitive comparison](../../../../tools/perf/primitive_compare.md) exposes
+the interval and records the value from all three voters. Its lease trace
+records renewal attempts and completed S3 requests separately. A timed-out
+renewal may cancel the store call before a completion is logged and leave
+the S3 outcome uncertain. The completed-call duration measures time at the
+store boundary. Renewal overrun measures elapsed time beyond the actor's
+wait bound, including time the caller waited to be polled.
+Compare both with RustFS I/O and CPU pressure and with the Workflow
+acknowledgements and archive lag. Run the separate foreground S3 and
+socket-stall controls to check exact proof and fencing.
+
+### Workflow cadence trial · 2026-12-11
+
+The Linux lab ran Raft Quorum on 1,024 Workflow seeds across 16 RF3 groups of
+64, with one CPU and 2 GiB per voter, one CPU and 2 GiB for RustFS, and a
+128 MiB archive reuse bank. It used an instrumented build of `9339e7f77` and
+fresh volumes on one Colima guest. Both arms ran the same immutable image
+(`sha256:5ba1dd6e5d8203dd1fa91b9cab87f6b99edc2ca3aca13a4a2e037736c916ba32`).
+The arms used separate Workflow instance identities, so individual instances
+could land in different groups.
+
+The first 2-second attempt `36245877df70` stopped at RustFS readiness.
+Colima could not forward the assigned host port, which an existing SSH
+listener already held. RustFS exited cleanly and the attempt emitted zero
+load windows. The runnable arms therefore ran in 60-second, 2-second order.
+
+All voters reported the 60-second setting in run `ab1db2568ee6`. C1 created
+and verified all 1,024 new workflows. C4 verified all 474 acknowledged
+workflows and retained four creates with unknown outcomes after deadlines.
+C16 read passed. All voters self-fenced during the C16 creation phase, before
+that phase could emit a terminal ledger. All three reported exit code 1 and
+zero OOM flags.
+
+The three watchdogs fenced within 525 ms. Their first ambiguous renewals around
+the stall took 1,666–1,668 ms and exceeded the actor wait bound by 1–3 ms.
+The final S3 readbacks took 6.820–7.391 seconds and completed after the
+watchdogs fired. Eight RustFS samples spanning 17.0 seconds around those
+fences showed 70.54% full I/O pressure, 3.46% of one CPU in use and no
+CPU-throttled periods. The 60-second per-group interval left the voters
+exposed to a storage stall on this guest.
+
+The fresh 2-second run `319a5dace7e1` confirmed the configured interval on
+all voters, then voter 1 fenced during Workflow seeding. Its last renewal
+started 4.13 seconds after the preceding successful renewal completed, with
+833 ms of authority left. The CAS attempt was ambiguous after 466 ms against
+a 416 ms wait bound. Its 858 ms S3 readback completed after the fence. The
+other voters also logged ambiguous renewals and stayed up until teardown.
+Two RustFS samples around the fence covered 14.6 seconds and recorded 12.88%
+full CPU pressure and 1.71% full I/O pressure. The sampled interval and late
+renewal start limit what this run establishes about the source of the stall.
+
+The 2-second run emitted zero timed windows. The pair shows that the longer
+per-group interval left lease renewal exposed in this lab and provides no
+matched C1, C4 or C16 measurements for estimating a speedup. Both runs
+retained their failed status and original evidence.
+
+The 24-cell 60-second S3 SQL smoke `8162cf08d102` passed the conditional
+S3 probe. All three watchdogs fenced during startup and the smoke emitted
+zero acknowledgement or readback windows.
+
+The fresh three-cell S3 SQL smoke `a3791d3c70db` used the same image and
+60-second interval on all three voters. All four windows passed. The write
+window acknowledged nine writes under RF3 quorum and shared-store
+publication and verified exact final write readback for all three keys.
+The 21-operation history rechecked with zero violations. RustFS passed
+conditional creation, CAS and stale-CAS rejection. All five containers
+exited with code zero. This qualifies the small foreground S3 control at
+the longer interval. The Workflow runs establish the behavior of that
+interval under their larger Quorum workload.
+
+Three native archive-controller checks passed on `1d52fb1e6`, the separate
+append-settlement follow-up. They verified exact archived command results,
+foreground S3 progress while background publication was held, and preservation
+of the background cadence after a foreground credit waiter expired. These are
+controller contract checks with their fixture timing.
+
+The native filesystem bucket-proof test on the same revision passed with
+intentional TCP forwarding stalls against a private RustFS. The fixture
+observed nine stalled lease connections, one stalled publication connection
+and two stalled recovery connections. The owner fenced on lease expiry,
+the local write without a publication proof retained an unknown outcome,
+and the faulted recovery returned HTTP 500. Healthy recovery returned the
+exact original acknowledged receipt. A later restart returned the exact
+acknowledged takeover receipt. All three fault proxies joined with zero
+connections remaining. This test exercises bucket-proof recovery and uses
+its own fixture timing.

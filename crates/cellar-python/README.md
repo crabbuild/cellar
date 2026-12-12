@@ -368,15 +368,19 @@ A class can run on a shared-group Raft namespace instead of a Fleet activation.
 Register its events, then declare it shared:
 
 ```rust
+# #[cfg(feature = "embed")]
 use cellar_python::{EventKind, SharedCell, Source};
 
-let source = Source::new(include_str!("app.py"), "app.py")
-    .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
-    .shared_cell("Counter", SharedCell {
-        schema_version: 1,
-        schema_digest: COUNTER_SCHEMA, // nonzero; change it with the schema
-        initializer: "CREATE TABLE visits(id INTEGER PRIMARY KEY);".into(),
-    })?;
+# #[cfg(feature = "embed")]
+fn register_counter(app: &str, schema_digest: [u8; 32]) -> anyhow::Result<Source> {
+    Source::new(app, "app.py")
+        .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
+        .shared_cell("Counter", SharedCell {
+            schema_version: 1,
+            schema_digest, // nonzero; change it with the schema
+            initializer: "CREATE TABLE visits(id INTEGER PRIMARY KEY);".into(),
+        })
+}
 ```
 
 The adapter derives the class's Raft definition from its events, as the
@@ -385,16 +389,35 @@ and binds the Python backend into the class's voting identity. Only the group
 leader runs Python for a shared cell; followers apply the committed image. A
 source with shared classes declares no Fleet classes or sandbox executors, and
 a shared class registers only `Fetch`, `Alarm`, WebSocket events and typed RPC
-services. Operations without a shared-group owner refuse before any effect with
-`UnsupportedCapability`: containers, sandboxes, streamed or early response
-heads, polled WebSockets and dials from a class without `WebSocketOpen`. Accept
-sockets with `accept(hibernating=True)`.
+services. Finite response streams drain into the command receipt within the
+result limit and the invocation's original deadline. The durability proof
+gates the response head and body. Operations without a shared-group owner
+refuse before any effect with `UnsupportedCapability`. These include
+containers, sandboxes, polled WebSockets and dials from a class without
+`WebSocketOpen`. Accept sockets with `accept(hibernating=True)`.
 
 [Declared initial reads](#read-snapshots-with-fewer-bridge-calls) work on shared
 cells too: the adapter captures them in the command's turn on the leader, from
 the cell's private image. As on Fleet, use checked writes to detect changes
 after the capture. See the
 [design](../../docs/design/multi-raft/cell-groups/language-adapters.md).
+
+Shared classes can also open child cells through `ctx.facets`; declare each
+child with `Source::shared_facet(parent, child, schema_digest)` after
+registering its `Fetch` handler:
+
+```python
+ledger = ctx.facets.get("ledger", {"class": "Ledger", "id": "account"})
+response = await ledger.fetch(Request("http://facet/add", method="POST"))
+await ctx.facets.abort("ledger", "reset")  # keeps the child's database
+await ctx.facets.delete("ledger")  # deletes the child's subtree
+```
+
+The child's database lives inside the parent's replicated image and its writes
+commit with the parent's command. The
+[JavaScript adapter](../cellar-javascript/README.md#facets) describes the
+handle and failure rules, which Python shares; a stale handle raises
+`SDKError` with code `FacetAborted`.
 
 ## Read snapshots with fewer bridge calls
 

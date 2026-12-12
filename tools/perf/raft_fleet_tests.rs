@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::raft::hosting::{
+    FleetDockerResourcePolicy, FleetNodeState, FleetResourceBounds, FleetTopologyPolicy,
+};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
 #[path = "raft_fleet_capacity_tests.rs"]
@@ -90,15 +93,25 @@ fn namespace() -> Result<NamespaceConfig> {
 #[tokio::test]
 async fn managed_bootstrap_reopens_exact_requests_without_activating_capacity() -> Result<()> {
     let bucket = bucket()?;
-    let first = Managed::open(bucket.clone(), config(), namespace()?, "Counter", true).await?;
+    let mut staged = config();
+    staged.nodes = 6;
+    ensure!(staged.initial_nodes() == 5);
+    let first = Managed::open(
+        bucket.clone(),
+        staged.clone(),
+        namespace()?,
+        "Counter",
+        true,
+    )
+    .await?;
     let journal = tempfile::tempdir()?;
     let before = first.bootstrap(journal.path()).await?;
-    ensure!(before["revision"] == 7);
+    ensure!(before["revision"] == 8 && before["nodes"] == 6);
     first.domain.shutdown().await;
-    let second = Managed::open(bucket, config(), namespace()?, "Counter", true).await?;
+    let second = Managed::open(bucket, staged, namespace()?, "Counter", true).await?;
     ensure!(second.bootstrap(journal.path()).await? == before);
     let cut = second.catalog.read(TIMEOUT).await?;
-    for index in 1..=5 {
+    for index in 1..=6 {
         let auth = second
             .catalog
             .authorize_host(&cut, NodeId::new([index; 16])?, TIMEOUT)
@@ -183,7 +196,7 @@ fn managed_config_refuses_unbacked_image_reservations_and_unknown_commands() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_configuration_opens_the_native_runtime_with_its_installed_bounds() -> Result<()> {
-    use cellar::sdk::consensus::verification::{RaftRuntime, ReplicaLog};
+    use cellar::raft::verification::{RaftRuntime, ReplicaLog};
     let m = Managed::open(bucket()?, config(), namespace()?, "Counter", true).await?;
     let journal = tempfile::tempdir()?;
     m.bootstrap(journal.path()).await?;

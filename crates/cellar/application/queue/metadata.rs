@@ -79,10 +79,12 @@ pub(super) fn limit(body: &Value, default: i64, maximum: usize) -> Result<i64> {
 
 pub(crate) fn read(storage: &Storage, body: &Value) -> Result<Value> {
     let (retention, maximum) = crate::queue_policy::inspection_limits();
-    Metadata::new(storage, retention, maximum).read(body, super::now())
+    let at = super::clock::observe(storage, super::now())?;
+    Metadata::new(storage, retention, maximum).read(body, at)
 }
 
 pub(crate) fn metrics(storage: &Storage) -> Result<Value> {
     let (retention, maximum) = crate::queue_policy::inspection_limits();
-    Metadata::new(storage, retention, maximum).metrics(super::now(), false)
+    let at = super::clock::observe(storage, super::now())?;
+    Metadata::new(storage, retention, maximum).metrics(at, false)
 }

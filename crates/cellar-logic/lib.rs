@@ -3093,6 +3093,16 @@ impl State {
             };
             return;
         }
+        if pending
+            .prior
+            .as_ref()
+            .is_some_and(|prior| !prior.live(self.now_ms, self.now_mono_ms))
+        {
+            // The shell sampled both clocks at completion. Even an applied
+            // renewal cannot bridge a gap peers were entitled to act on.
+            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+            return;
+        }
         match result {
             Ok(LeaseCasOutcome::Applied { etag }) => {
                 let mut record = pending.desired.clone();
@@ -3414,13 +3424,21 @@ impl State {
                 else {
                     unreachable!("held checked above")
                 };
-                prior.last_attempt_mono_ms = now_mono_ms;
                 let spec = prior.spec.clone();
+                let expires_ms = now_ms.saturating_add(spec.ttl_ms);
+                if expires_ms <= self.now_ms {
+                    // A backward clock sample cannot make an already expired
+                    // candidate a renewal. Keep the existing published lease
+                    // and its original fence while waiting for a usable sample.
+                    self.resume_node_lease_after_failure(prior, self.now_mono_ms, effects);
+                    return;
+                }
+                prior.last_attempt_mono_ms = now_mono_ms;
                 let desired = NodeLeaseRecord {
                     lineage: spec.lineage.clone(),
                     node: self.node.clone(),
                     addr: spec.addr.clone(),
-                    expires_ms: now_ms.saturating_add(spec.ttl_ms),
+                    expires_ms,
                     peer_protocol: spec.peer_protocol,
                     generation: spec.generation.clone(),
                     // The write discipline the fold's safety rests on
@@ -7251,6 +7269,8 @@ fn event_now_ms(event: &Event) -> Option<u64> {
     match event {
         Event::StartNodeLease { now_ms, .. }
         | Event::SelfNodeLeaseRead { now_ms, .. }
+        | Event::NodeLeaseCasCompleted { now_ms, .. }
+        | Event::NudgeNodeLease { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
         | Event::TimerFired { now_ms, .. }
@@ -7265,6 +7285,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         Event::StartNodeLease { now_mono_ms, .. }
         | Event::SelfNodeLeaseRead { now_mono_ms, .. }
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
+        | Event::NudgeNodeLease { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
         | Event::NativeSandboxRequestAt { now_mono_ms, .. }
         | Event::EvictRequested { now_mono_ms, .. }
@@ -7331,6 +7352,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             now_mono_ms,
             result,
             stamped_log_state,
+            ..
         } => {
             state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
         }

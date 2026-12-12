@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 pub const SOURCE_SCRIPT: &str = "primitive-queue-consumer";
 pub const DESTINATION_SCRIPT: &str = "primitive-queue-dlq";
 const SOURCE: [&str; 2] = ["primitive-q0", "primitive-q1"];
-const DEAD: [&str; 2] = ["primitive-dlq0", "primitive-dlq1"];
+pub const DEAD: [&str; 2] = ["primitive-dlq0", "primitive-dlq1"];
+/// Queues a packaged guest consumes. They dead-letter into the native DLQs.
+pub const GUEST: [&str; 2] = ["primitive-guest-q0", "primitive-guest-q1"];
 const CLOCK_LEASE: &str = "clock-lease";
 const CRASH_ACK: &str = "crash-batch/ack";
 const CRASH_RETRY: &str = "crash-batch/retry";
@@ -52,6 +54,33 @@ pub fn producer_bindings() -> Vec<QueueBinding> {
     .into_iter()
     .map(|(name, queue)| binding(name, queue))
     .collect()
+}
+
+/// The guest producer bindings. The neighbor gives each group a second cell.
+pub fn guest_bindings() -> Vec<QueueBinding> {
+    vec![
+        binding("QUEUE", GUEST[0]),
+        binding("QUEUE_NEIGHBOR", GUEST[1]),
+    ]
+}
+
+/// The guest consumers. A full batch of two dispatches at once, and one retry
+/// exhausts a message. The longest batch timeout leaves a lone message a
+/// minute for its partner on a loaded host.
+pub fn guest_consumers() -> Vec<QueueConsumerConfig> {
+    GUEST
+        .into_iter()
+        .zip(DEAD)
+        .map(|(queue, dead)| QueueConsumerConfig {
+            queue: queue.into(),
+            max_batch_size: 2,
+            max_batch_timeout: 60,
+            max_retries: 1,
+            dead_letter_queue: Some(dead.into()),
+            max_concurrency: Some(1),
+            retry_delay: Some(0),
+        })
+        .collect()
 }
 
 pub fn deployment(namespace: Namespace) -> LoadedDeployment {

@@ -223,8 +223,10 @@ impl Reachable {
                 Some(crate::runtime::event_state::MAX_REPLY_BYTES)
             } else if route == "filesystem-state" {
                 Some(crate::runtime::filesystem_state::MAX_REPLY_BYTES)
+            } else if route == "filesystem" {
+                Some(crate::filesystem_state::MAX_REPLY_BYTES)
             } else {
-                matches!(route, "outbox" | "streams" | "catalogs")
+                matches!(route, "outbox" | "streams" | "catalogs" | "websockets")
                     .then_some(crate::runtime::source_control::MAX_REPLY_BYTES)
             },
             entrances: nodes

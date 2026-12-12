@@ -9,6 +9,7 @@ use crate::application::consensus::{native_rpc, CellHistory, CommandFailure, Inc
 use crate::raft::cell_groups::{
     CellGroupPayloadBytes, CellGroupPayloadReference, CellGroupPayloadStore,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,7 +60,7 @@ impl std::ops::Deref for Reply {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
     format: u8,
@@ -139,7 +140,7 @@ pub(super) fn deadline(context: &Context) -> Result<u64> {
     };
     let deadline = crate::asyncrt::mono_ms()
         .checked_add(u64::try_from(timeout.as_millis())?)
-        .ok_or(super::super::consensus::RuntimeError::DeadlineExceeded)?;
+        .ok_or(crate::raft::completion::RuntimeError::DeadlineExceeded)?;
     Ok(context
         .io
         .rpc_deadline_ms
@@ -147,12 +148,12 @@ pub(super) fn deadline(context: &Context) -> Result<u64> {
         .map_or(deadline, |parent| deadline.min(*parent)))
 }
 
-pub(super) fn remaining(deadline: u64) -> Result<Duration> {
+pub(crate) fn remaining(deadline: u64) -> Result<Duration> {
     Ok(Duration::from_millis(
         deadline
             .checked_sub(crate::asyncrt::mono_ms())
             .filter(|ms| *ms != 0)
-            .ok_or(super::super::consensus::RuntimeError::DeadlineExceeded)?,
+            .ok_or(crate::raft::completion::RuntimeError::DeadlineExceeded)?,
     ))
 }
 
@@ -207,6 +208,11 @@ pub(super) async fn call_at(
             .kv_wire_input_limit(&scope, method)?
     };
     let request = native_rpc::encode_request(Some(&name), &args, MAX_BYTES)?;
+    // Chosen before any publication: a stateful source reads an inline-sized
+    // get or list on the source-proven route.
+    let source_read = context.raft_storage.is_some()
+        && request.len() <= limit
+        && matches!(method, "__kvGet" | "__kvList");
     let (method, args) = if request.len() > limit {
         drop(args);
         let reference = publish_bytes(context, identity, request.into(), deadline).await?;
@@ -220,7 +226,19 @@ pub(super) async fn call_at(
         drop(request);
         (method, args)
     };
-    let result = raw(context, identity, method, args, deadline).await?;
+    let result = if source_read {
+        crate::application::cell_bindings::kv_read(
+            context,
+            scope,
+            Some(name),
+            method.into(),
+            args,
+            deadline,
+        )
+        .await?
+    } else {
+        raw(context, identity, method, args, deadline).await?
+    };
     let value = decode_rpc_result(&result)?;
     if let Some(encoded) = external_reply(&value)? {
         let reference = Reference::parse(&encoded)?;
@@ -507,8 +525,8 @@ async fn transfer(
             futures_util::future::poll_fn(|cx| {
                 if let Err(error) = context.check_turn().and_then(|()| {
                     ensure!(
-                        !owner.is_closed(),
-                        super::super::consensus::RuntimeError::Closed
+                        !RaftCellsOperator::new(&owner).is_closed(),
+                        crate::raft::completion::RuntimeError::Closed
                     );
                     remaining(deadline).map(|_| ())
                 }) {
@@ -518,7 +536,7 @@ async fn transfer(
             }),
         )
         .await
-        .map_err(|_| super::super::consensus::RuntimeError::DeadlineExceeded)?
+        .map_err(|_| crate::raft::completion::RuntimeError::DeadlineExceeded)?
     }
 }
 
@@ -712,8 +730,8 @@ pub(super) async fn publish_admin_bytes(
         bail!(CommandFailure::CorruptState)
     };
     ensure!(
-        !owner.is_closed(),
-        super::super::consensus::RuntimeError::Closed
+        !RaftCellsOperator::new(owner).is_closed(),
+        crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;
     Ok(reference)
@@ -737,8 +755,8 @@ pub(super) async fn fetch_admin_value(
         bail!(CommandFailure::CorruptState)
     };
     ensure!(
-        !owner.is_closed(),
-        super::super::consensus::RuntimeError::Closed
+        !RaftCellsOperator::new(owner).is_closed(),
+        crate::raft::completion::RuntimeError::Closed
     );
     remaining(deadline)?;
     Ok(bytes)
@@ -760,6 +778,81 @@ pub(crate) async fn stage_admin(
     drop(args);
     let reference = publish_admin_bytes(owner, scope, name, request.into(), deadline).await?;
     encode_rpc(&StructuredValue::from_json(json!({(INPUT):reference}))?)
+}
+
+pub(crate) struct PreparedEdit {
+    pub args: RpcData,
+    uploads: Vec<(Reference, bytes::Bytes)>,
+}
+
+impl PreparedEdit {
+    pub(crate) fn new(
+        identity: &PutIdentity,
+        name: Option<&str>,
+        mut body: Value,
+        input_limit: usize,
+    ) -> Result<Self> {
+        // The original horizon participates in the receipt's input digest.
+        body["__editRetryUntilMs"] = json!(identity.retry_until_ms);
+        let mut uploads = Vec::new();
+        if let Some(bytes) = super::raft_value::take_operator_value(&mut body) {
+            body["externalValue"] =
+                json!(edit_upload(identity, b"value", bytes.into(), &mut uploads,)?);
+        }
+        let mut args = encode_rpc(&StructuredValue::from_json(json!([body]))?)?;
+        let request = native_rpc::encode_request(name, &args, MAX_BYTES)?;
+        if request.len() > input_limit {
+            let reference = edit_upload(identity, b"envelope", request.into(), &mut uploads)?;
+            args = encode_rpc(&StructuredValue::from_json(json!({(INPUT):reference}))?)?;
+        }
+        Ok(Self { args, uploads })
+    }
+
+    /// Publish only after receipt lookup and admission of the original budget.
+    pub(crate) async fn publish(
+        self,
+        owner: &super::super::consensus::RaftCells,
+        identity: &PutIdentity,
+        deadline: u64,
+    ) -> Result<RpcData> {
+        if !self.uploads.is_empty() {
+            let store = owner.kv_wire_store(&identity.target)?;
+            for (reference, bytes) in self.uploads {
+                execute(store.clone(), reference, Some(bytes), remaining(deadline)?).await?;
+            }
+        }
+        Ok(self.args)
+    }
+}
+
+fn edit_upload(
+    identity: &PutIdentity,
+    purpose: &[u8],
+    bytes: bytes::Bytes,
+    uploads: &mut Vec<(Reference, bytes::Bytes)>,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"cellar-signed-kv-edit-allocation-1\0");
+    hash.update(crate::raft::cell_groups::cell_image_history_digest(
+        &identity.target,
+    ));
+    hash.update(identity.command.client.bytes());
+    hash.update(identity.command.sequence().to_be_bytes());
+    hash.update(purpose);
+    let mut allocation = [0; 16];
+    allocation.copy_from_slice(&hash.finalize()[..16]);
+    allocation[0] |= 1;
+    let object = CellGroupPayloadReference::for_allocation(
+        &identity.target,
+        Sha256::digest(&bytes).into(),
+        bytes.len() as u64,
+        allocation,
+    );
+    let pending = Reference::pending(&identity.target, object);
+    let mut published = pending.clone();
+    published.published = true;
+    uploads.push((pending, bytes));
+    Ok(serde_json::to_string(&published)?)
 }
 
 pub(crate) async fn expand_admin(
@@ -786,3 +879,7 @@ pub(crate) async fn expand_admin(
     };
     super::raft_value::expand_operator(owner, scope, value, deadline).await
 }
+
+#[cfg(test)]
+#[path = "raft_wire_tests.rs"]
+mod tests;

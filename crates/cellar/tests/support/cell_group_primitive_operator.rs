@@ -93,6 +93,35 @@ impl Operator {
     ) -> Result<(u16, Value)> {
         let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
         let path = format!("/runtime/{scope}?name={name}");
+        let reply = self.send(deployment, slot, address, &path, body).await?;
+        Ok((reply.status().as_u16(), reply.json().await?))
+    }
+
+    /// Send `body` to the catalog entrance that `FleetClient`'s EventStream
+    /// catalog calls use. The node refuses a malformed command with a plain
+    /// text body, so the reply is returned unparsed.
+    pub(super) async fn catalog(
+        &self,
+        deployment: &Deployment,
+        slot: usize,
+        scope: &str,
+        body: &Value,
+    ) -> Result<(u16, String)> {
+        let path = format!("/catalogs/{scope}");
+        let reply = self
+            .send(deployment, slot, self.address(slot)?, &path, body)
+            .await?;
+        Ok((reply.status().as_u16(), reply.text().await?))
+    }
+
+    async fn send(
+        &self,
+        deployment: &Deployment,
+        slot: usize,
+        address: &str,
+        path: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response> {
         let payload = serde_json::to_vec(body)?;
         let request = deployment
             .client
@@ -101,10 +130,10 @@ impl Operator {
         let node = format!("primitive-{slot}");
         let reply = self
             .auth
-            .sign(request, "POST", &path, &payload, &node)?
+            .sign(request, "POST", path, &payload, &node)?
             .send()
             .await?;
         peer_auth::validate_response(reply.headers())?;
-        Ok((reply.status().as_u16(), reply.json().await?))
+        Ok(reply)
     }
 }

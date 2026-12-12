@@ -2,7 +2,14 @@
 
 //! Merge the live children of a closed split and retire both sources.
 use super::*;
-use cellar::application::consensus::verification::{
+use cellar::raft::hosting::{
+    Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetCatalogError,
+    FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
+    FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, NodeRaft, PartitionBasis,
+    PartitionDecision, RaftCellsOperator, RaftPeerNode, ReopenedManagedCellGroupTransition,
+    RuntimeError, SplitReason,
+};
+use cellar::raft::verification::{
     cell_groups::{
         CellGroupArchiveHold, CellGroupArchiveTailLimits, CellGroupArchiveTailPool, CellGroupBirth,
         CellGroupCheckpointPool, CellGroupTransitionSource, CellImagePin, CellRoutingError,
@@ -10,7 +17,6 @@ use cellar::application::consensus::verification::{
     },
     FleetChange, FleetHistoryState, FleetMutation, FleetSnapshot, FleetTable,
 };
-use cellar::application::consensus::{DisasterFenceAuthority, FleetNodeSpec};
 
 #[path = "cell_group_transition_archive_fault.rs"]
 mod archive_fault;
@@ -19,8 +25,7 @@ mod archive_fault;
 #[allow(dead_code)]
 #[path = "cell_group_managed_stable_recovery.rs"]
 pub(crate) mod stable;
-use cellar::sdk::fleet_operations::{
-    FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryFenceRequest,
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
     RaftFleetTransitionAdmission, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
@@ -116,7 +121,7 @@ pub(super) async fn admit_operator_split(
     ensure!(fixture.catalog.read(TIMEOUT).await?.revision() == basis.fleet_revision);
     let voters = &cluster.hosts[..3];
     let leader = &voters[leader(voters, cluster.history).await?];
-    let sample = leader
+    let sample = RaftCellsOperator::new(leader)
         .group(cluster.history)?
         .observe_partition(TIMEOUT)
         .await?;
@@ -417,6 +422,7 @@ async fn rustfs_managed_recovery_barrier_fences_transfer_and_reopens() -> Result
 
 #[path = "cell_group_managed_transition_fence.rs"]
 mod fence;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use fence::TransitionFence;
 
 struct ArchiveInputs {
@@ -930,7 +936,7 @@ async fn run_inner(
                     Err(failure) if failure.code == RaftFleetFailureCode::NotFound)
             );
             let candidate = &cluster.hosts[0];
-            let attached = candidate
+            let attached = RaftCellsOperator::new(candidate)
                 .attach_managed_transfer_child(transition.clone(), child.clone(), TIMEOUT)
                 .await;
             ensure!(
@@ -939,7 +945,7 @@ async fn run_inner(
                 "uninstalled merge child must refuse attachment: {attached:?}"
             );
             ensure!(matches!(
-                candidate.group(child.history),
+                RaftCellsOperator::new(candidate).group(child.history),
                 Err(RuntimeError::NotFound)
             ));
 
@@ -948,7 +954,12 @@ async fn run_inner(
             }
             let revision = fleet.read(TIMEOUT).await?.revision();
             for host in &cluster.hosts[4..] {
-                inspect_current(&cluster.hosts[3], host.identity().node, revision).await?;
+                inspect_current(
+                    &cluster.hosts[3],
+                    RaftCellsOperator::new(host).identity().node,
+                    revision,
+                )
+                .await?;
             }
             leader(&cluster.hosts[3..], parents[1].history)
                 .await
@@ -1044,22 +1055,26 @@ async fn run_inner(
     ensure!(matches!(
         installed.result,
         RaftFleetTransitionChildSetupResult::Installed { member: 1, ref node_id, .. }
-            if node_id == &hex::encode(operator_voter.identity().node.bytes())
+            if node_id == &hex::encode(RaftCellsOperator::new(operator_voter).identity().node.bytes())
     ));
     ensure!(matches!(
-        operator_voter.group(child.history)?.status().await,
+        RaftCellsOperator::new(operator_voter)
+            .group(child.history)?
+            .status()
+            .await,
         Err(RuntimeError::NotFound)
     ));
     for host in &cluster.hosts[1..3] {
-        host.install_managed_transfer_child(
-            transition.clone(),
-            sources.clone(),
-            child.history,
-            recovery.clone(),
-            TIMEOUT,
-        )
-        .await
-        .context("install merged child")?;
+        RaftCellsOperator::new(host)
+            .install_managed_transfer_child(
+                transition.clone(),
+                sources.clone(),
+                child.history,
+                recovery.clone(),
+                TIMEOUT,
+            )
+            .await
+            .context("install merged child")?;
     }
     drop(sources);
     drop(verifier);
@@ -1084,7 +1099,8 @@ async fn run_inner(
             && attached.result == RaftFleetTransitionChildSetupResult::Attached
     );
     for host in &voters[1..] {
-        host.attach_managed_transfer_child(transition.clone(), child.clone(), TIMEOUT)
+        RaftCellsOperator::new(host)
+            .attach_managed_transfer_child(transition.clone(), child.clone(), TIMEOUT)
             .await
             .context("attach merged child")?;
     }
@@ -1213,12 +1229,14 @@ async fn run_inner(
         ))
         .await;
         ensure!(
-            matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+                && !fixture
+                    .store
+                    .fail_recovery_record_confirmation
+                    .load(Ordering::Acquire),
+            "recovery intent confirmation cut was not observed: {:?}",
+            unknown.as_ref().err()
         );
-        ensure!(!fixture
-            .store
-            .fail_recovery_record_confirmation
-            .load(Ordering::Acquire));
         let staged = Box::pin(recovery_control.stage_transition_recovery_intent(
             principal,
             &recovery_operation,
@@ -1521,7 +1539,7 @@ async fn run_inner(
 }
 
 pub(crate) struct SelectedDisasterRecovery {
-    pub(crate) intent: cellar::sdk::fleet_operations::FleetTransitionRecoveryIntent,
+    pub(crate) intent: cellar::raft::hosting::FleetTransitionRecoveryIntent,
     pub(crate) principal: String,
     pub(crate) routed: Vec<(CellHistory, i64)>,
     pub(crate) receipts: Vec<CommandReceipt>,
@@ -1642,6 +1660,29 @@ pub(crate) async fn recover_selected(
     ensure!(confirmed.intent_digest() == parent_intent.digest());
     let locked = domain.run(directory.observe()).await??;
     ensure!(locked.digest() == confirmed.directory_digest());
+    fixture
+        .store
+        .fail_recovery_record_confirmation
+        .store(true, Ordering::Release);
+    let unconfirmed = Box::pin(recovery_control.transition_recovery_challenge(
+        principal,
+        &namespace,
+        &parent_intent,
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(
+        matches!(&unconfirmed, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery cuts confirmation loss was not observed: {:?}",
+        unconfirmed.as_ref().err()
+    );
+    let recovery_control = fresh
+        .clone()
+        .with_transition_preparer(recovery_verifier.clone(), preparation::recovery_pool()?);
     let (portable, challenge) = Box::pin(recovery_control.transition_recovery_challenge(
         principal,
         &namespace,
@@ -1649,7 +1690,7 @@ pub(crate) async fn recover_selected(
         TIMEOUT,
     ))
     .await?;
-    let portable: cellar::sdk::fleet_operations::RaftFleetTransitionRecoverySelection =
+    let portable: cellar::fleet::management::RaftFleetTransitionRecoverySelection =
         serde_json::from_slice(&serde_json::to_vec(&portable)?)?;
     let challenge: serde_json::Value = serde_json::from_slice(&challenge)?;
     ensure!(challenge["request_digest"] == portable.fence_digest);
@@ -1698,11 +1739,15 @@ pub(crate) async fn recover_selected(
             .fence_selected_transition_recovery(principal, &portable, &authority, TIMEOUT),
     )
     .await;
-    ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
-    ensure!(!fixture
-        .store
-        .fail_recovery_record_confirmation
-        .load(Ordering::Acquire));
+    ensure!(
+        matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery fence confirmation cut was not observed: {:?}",
+        unknown.as_ref().err()
+    );
     ensure!(authority.fences.load(Ordering::Acquire) == 1);
     ensure!(authority.erased_disks().await == cluster.fixtures.len());
     disaster_effects::source_fenced(uncertain.as_ref())?;
@@ -1731,8 +1776,17 @@ pub(crate) async fn recover_selected(
     ensure!(fenced
         .archives()
         .iter()
-        .map(|cut| cut.hold())
-        .eq(parent_holds.iter()));
+        .map(|cut| cut.marker().route())
+        .eq(parent_holds.iter().map(|hold| hold.marker().route())));
+    if let Some(tail) = &tail {
+        let selected = fenced.archives().iter().find_map(|archive| {
+            archive
+                .recovery()
+                .manifest()
+                .pin_cell(&tail.version.history.cell)
+        });
+        ensure!(selected.is_some_and(|(cell, _)| cell.version == tail.version));
+    }
     ensure!(authority.fences.load(Ordering::Acquire) == 1);
     ensure!(authority.verifications.load(Ordering::Acquire) == 2);
     if let Some(store) = crate::rustfs_operator::config() {
@@ -1753,7 +1807,7 @@ pub(crate) async fn recover_selected(
         domain
             .run(directory.require_current_group_birth(&birth))
             .await?,
-        Err(cellar::application::consensus::CatalogError::Fenced)
+        Err(cellar::raft::hosting::CatalogError::Fenced)
     ));
     match &operation_id {
         Some(operation_id) => {
@@ -1887,7 +1941,15 @@ async fn check_recovery_replacements(
         TIMEOUT,
     ))
     .await;
-    ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
+    ensure!(
+        matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+            && !fixture
+                .store
+                .fail_recovery_record_confirmation
+                .load(Ordering::Acquire),
+        "recovery replacement confirmation cut was not observed: {:?}",
+        unknown.as_ref().err()
+    );
     let plan = Box::pin(fresh.reopen_transition_recovery_replacement(namespace, fenced, TIMEOUT))
         .await?
         .context("reopen selected recovery replacements")?;
@@ -1971,7 +2033,7 @@ async fn check_recovery_voter_reservations(
     fresh: &RaftFleetControl,
     namespace: &str,
     fenced: &Arc<FleetFencedTransitionRecovery>,
-    plan: &Arc<cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement>,
+    plan: &Arc<cellar::raft::hosting::FleetTransitionRecoveryReplacement>,
     sql: &RecoveryScenario<'_>,
 ) -> Result<()> {
     let routed = sql.routed;
@@ -1986,7 +2048,7 @@ async fn check_recovery_voter_reservations(
             standbys.push(voter);
             let (_, _, host, peer) = standbys.last().context("started recovery voter")?;
             Box::pin(admit_capacity(peer, host, &directory, capacity_request)).await?;
-            let view = host.observe_node(TIMEOUT).await?;
+            let view = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
             ensure!(view.node.groups == 0);
             boots.push(view.fleet_boot.context("new recovery voter boot")?);
         }
@@ -2059,7 +2121,7 @@ async fn check_recovery_voter_reservations(
             let node = NodeId::new(boots[voter_index].node)?;
             inspect_current(host, node, revision).await?;
             for (range_index, reservation) in reserved.iter().enumerate() {
-                let prepared = Box::pin(host.prepare_managed_recovery_seed(
+                let prepared = Box::pin(RaftCellsOperator::new(host).prepare_managed_recovery_seed(
                     fenced,
                     plan,
                     reservation,
@@ -2072,7 +2134,7 @@ async fn check_recovery_voter_reservations(
                         .store
                         .fail_recovery_record_confirmation
                         .store(true, Ordering::Release);
-                    let lost = Box::pin(host.seed_managed_recovery_range(
+                    let lost = Box::pin(RaftCellsOperator::new(host).seed_managed_recovery_range(
                         fenced.clone(),
                         plan.clone(),
                         reservation.clone(),
@@ -2080,14 +2142,15 @@ async fn check_recovery_voter_reservations(
                         TIMEOUT,
                     ))
                     .await;
-                    ensure!(lost.is_err());
-                    ensure!(!fixture
-                        .store
-                        .fail_recovery_record_confirmation
-                        .load(Ordering::Acquire));
-                    ensure!(host.observe_node(TIMEOUT).await?.node.groups == 1);
+                    ensure!(
+                        lost.is_err()
+                            && !fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire),
+                        "recovery seed confirmation cut was not observed: {:?}",
+                        lost.as_ref().err()
+                    );
+                    ensure!(RaftCellsOperator::new(host).observe_node(TIMEOUT).await?.node.groups == 1);
                 }
-                let receipt = Box::pin(host.seed_managed_recovery_range(
+                let receipt = Box::pin(RaftCellsOperator::new(host).seed_managed_recovery_range(
                     fenced.clone(),
                     plan.clone(),
                     reservation.clone(),
@@ -2117,8 +2180,12 @@ async fn check_recovery_voter_reservations(
                 let unknown = Box::pin(control.select_transition_recovery_seed_quorums(
                     namespace, fenced, plan, TIMEOUT,
                 )).await;
-                ensure!(matches!(unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
-                ensure!(!fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire));
+                ensure!(
+                    matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
+                        && !fixture.store.fail_recovery_record_confirmation.load(Ordering::Acquire),
+                    "recovery quorum confirmation cut was not observed: {:?}",
+                    unknown.as_ref().err()
+                );
                 let readonly = Box::pin(fresh.reopen_transition_recovery_seed_quorums(
                     namespace, fenced, plan, TIMEOUT,
                 )).await?.context("reopen selected seeds after losing selection response")?;
@@ -2134,7 +2201,7 @@ async fn check_recovery_voter_reservations(
                 }));
                 quorum_digest = Some(selected.digest());
             }
-            let view = host.observe_node(TIMEOUT).await?;
+            let view = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
             ensure!(view.node.groups == reserved.len() as u32 && view.registered_histories == 0);
         }
         let reopened = Box::pin(control.reopen_transition_recovery_seed_quorums(
@@ -2151,7 +2218,7 @@ async fn check_recovery_voter_reservations(
         Box::pin(restart_recovery_voter(&mut standbys, 1, 197, reserved.len(), (false, false)))
             .await.context("restart a selected recovery voter before publication")?;
         let (_, _, host, peer) = &standbys[1];
-        let view = host.observe_node(TIMEOUT).await?;
+        let view = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
         let new_boot = view.fleet_boot.context("restarted recovery voter boot")?;
         ensure!(
             new_boot.disk == boots[1].disk && new_boot.engine == boots[1].engine
@@ -2167,10 +2234,10 @@ async fn check_recovery_voter_reservations(
         )).await?;
         ensure!(confirmed.digest() == reopened.digest());
         let first_host = &standbys[0].2;
-        let premature = Box::pin(first_host.attach_managed_recovery_voter(
+        let premature = Box::pin(RaftCellsOperator::new(first_host).attach_managed_recovery_voter(
             request.clone(), first, TIMEOUT,
         )).await;
-        ensure!(premature.is_err() && first_host.observe_node(TIMEOUT).await?.registered_histories == 0);
+        ensure!(premature.is_err() && RaftCellsOperator::new(first_host).observe_node(TIMEOUT).await?.registered_histories == 0);
         let locked = fixture.domain.run(directory.observe()).await??;
         let work = control.publish_transition_recovery(namespace, fenced, plan, &reopened, TIMEOUT);
         let (unknown, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
@@ -2190,18 +2257,18 @@ async fn check_recovery_voter_reservations(
         ensure!(page.next.is_none() && page.routes.iter().eq(plan.births().iter().map(|birth| birth.route())));
         for birth in plan.births() {
             let denied = fixture.domain.run(directory.materialize_selected_history(birth.route().history)).await?;
-            ensure!(matches!(denied, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(denied, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         let revision = fixture.catalog.read(TIMEOUT).await?.revision();
         let hosts: Vec<_> = standbys.iter().map(|(_, _, host, _)| host).collect();
         for host in &hosts {
             for peer in &hosts {
-                inspect_current(host, peer.identity().node, revision).await?;
+                inspect_current(host, RaftCellsOperator::new(peer).identity().node, revision).await?;
             }
         }
         let wrong = FleetRecoveryAttachRequest { seed_digest: [1; 32], ..request.clone() };
-        let denied = Box::pin(first_host.attach_managed_recovery_voter(wrong, first, TIMEOUT)).await;
-        ensure!(denied.is_err() && first_host.observe_node(TIMEOUT).await?.registered_histories == 0);
+        let denied = Box::pin(RaftCellsOperator::new(first_host).attach_managed_recovery_voter(wrong, first, TIMEOUT)).await;
+        ensure!(denied.is_err() && RaftCellsOperator::new(first_host).observe_node(TIMEOUT).await?.registered_histories == 0);
         let mut activations = Vec::new();
         for (birth, archive) in plan.births().iter().zip(fenced.archives()) {
             let history = birth.route().history;
@@ -2295,7 +2362,7 @@ async fn check_recovery_voter_reservations(
             let live = fixture.catalog.history(&cut, &history, TIMEOUT).await?;
             ensure!(live.state() == &FleetHistoryState::Live);
             let fenced = fixture.domain.run(directory.materialize_selected_history(history)).await?;
-            ensure!(matches!(fenced, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(fenced, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         let work = fresh.record_transition_recovery_directory_completion(namespace, &request, TIMEOUT);
         let (lost, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
@@ -2321,7 +2388,7 @@ async fn check_recovery_voter_reservations(
             && after_completion.digest() != before_directory.digest());
         for birth in plan.births() {
             let fenced = fixture.domain.run(directory.materialize_selected_history(birth.route().history)).await?;
-            ensure!(matches!(fenced, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(fenced, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         Box::pin(restart_recovery_voter(&mut standbys, 2, 199, reserved.len(), (true, false)))
             .await.context("restart an activated recovery voter after directory completion")?;
@@ -2329,12 +2396,12 @@ async fn check_recovery_voter_reservations(
         Box::pin(admit_capacity(peer, restarted, &directory, 199)).await?;
         let revision = fixture.catalog.read(TIMEOUT).await?.revision();
         for (_, _, other, _) in &standbys {
-            inspect_current(restarted, other.identity().node, revision).await?;
-            inspect_current(other, restarted.identity().node, revision).await?;
+            inspect_current(restarted, RaftCellsOperator::new(other).identity().node, revision).await?;
+            inspect_current(other, RaftCellsOperator::new(restarted).identity().node, revision).await?;
         }
         for &(history, position) in &activations {
-            Box::pin(restarted.attach_managed_recovery_voter(request.clone(), history, TIMEOUT)).await?;
-            let group = restarted.group(history)?;
+            Box::pin(RaftCellsOperator::new(restarted).attach_managed_recovery_voter(request.clone(), history, TIMEOUT)).await?;
+            let group = RaftCellsOperator::new(restarted).group(history)?;
             let status = group.status().await?;
             ensure!(!status.ready && status.applied.index >= position.index);
             let reopened = Box::pin(group.activate_managed_recovery(request.clone(), TIMEOUT)).await?;
@@ -2375,7 +2442,7 @@ async fn check_recovery_voter_reservations(
         for archive in fenced.archives() {
             let history = archive.marker().route().history;
             let old = fixture.domain.run(directory.materialize_selected_history(history)).await?;
-            ensure!(matches!(old, Err(cellar::application::consensus::CatalogError::Fenced)));
+            ensure!(matches!(old, Err(cellar::raft::hosting::CatalogError::Fenced)));
         }
         for &(history, position) in &activations {
             let selected = fixture.domain.run(directory.materialize_selected_history(history)).await??;
@@ -2385,7 +2452,7 @@ async fn check_recovery_voter_reservations(
             )).await?;
             ensure!(reopened == Some(position));
             // Existing owners require a new attachment under the serving decision.
-            ensure!(!standbys[0].2.group(history)?.status().await?.ready);
+            ensure!(!RaftCellsOperator::new(&standbys[0].2).group(history)?.status().await?.ready);
         }
 
         for (index, generation) in [201, 203, 205].into_iter().enumerate() {
@@ -2395,8 +2462,8 @@ async fn check_recovery_voter_reservations(
             Box::pin(admit_capacity(peer, restarted, &directory, generation)).await?;
             let revision = fixture.catalog.read(TIMEOUT).await?.revision();
             for (_, _, other, _) in &standbys {
-                inspect_current(restarted, other.identity().node, revision).await?;
-                inspect_current(other, restarted.identity().node, revision).await?;
+                inspect_current(restarted, RaftCellsOperator::new(other).identity().node, revision).await?;
+                inspect_current(other, RaftCellsOperator::new(restarted).identity().node, revision).await?;
             }
         }
         Box::pin(check_recovered_sql(&standbys, plan, fenced, sql, &activations)).await?;
@@ -2457,7 +2524,7 @@ async fn check_recovery_voter_reservations(
     let mut shutdown = Ok(());
     for (_root, node, host, peer) in standbys {
         let stopped = node.shutdown(ShutdownMode::Preserve).await;
-        let closed = host.close().await;
+        let closed = RaftCellsOperator::new(&host).close().await;
         let joined = (|| {
             ensure!(
                 matches!(&stopped, Ok(NodeOutcome::Stopped(_))),
@@ -2495,12 +2562,12 @@ async fn restart_recovery_voter(
 ) -> Result<()> {
     let (activated, serving) = expected;
     let (root, node, host, peer) = voters.remove(index);
-    let previous = host.identity();
+    let previous = RaftCellsOperator::new(&host).identity();
     ensure!(matches!(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = host.close().await?;
+    let report = RaftCellsOperator::new(&host).close().await?;
     ensure!(
         report.groups_total == ranges
             && report.omitted_groups == 0
@@ -2517,8 +2584,11 @@ async fn restart_recovery_voter(
     let voter = start_recovery_voter(peer, root, LogOpenMode::Resume, generation).await?;
     voters.insert(index, voter);
     let host = &voters[index].2;
-    ensure!(host.identity().disk == previous.disk && host.identity().process != previous.process);
-    let view = host.observe_node(TIMEOUT).await?;
+    ensure!(
+        RaftCellsOperator::new(host).identity().disk == previous.disk
+            && RaftCellsOperator::new(host).identity().process != previous.process
+    );
+    let view = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
     ensure!(view.node.groups == ranges as u32);
     ensure!(view.registered_histories == if serving { ranges as u32 } else { 0 });
     Ok(())
@@ -2526,7 +2596,7 @@ async fn restart_recovery_voter(
 
 async fn check_recovered_sql(
     voters: &[RecoveryVoter],
-    plan: &cellar::sdk::fleet_operations::FleetTransitionRecoveryReplacement,
+    plan: &cellar::raft::hosting::FleetTransitionRecoveryReplacement,
     fenced: &FleetFencedTransitionRecovery,
     sql: &RecoveryScenario<'_>,
     activations: &[(GroupHistory, LogPosition)],
@@ -2550,7 +2620,10 @@ async fn check_recovered_sql(
         let host = tokio::time::timeout(TIMEOUT, async {
             loop {
                 for (index, host) in hosts.iter().enumerate() {
-                    let status = host.group(history)?.status().await?;
+                    let status = RaftCellsOperator::new(host)
+                        .group(history)?
+                        .status()
+                        .await?;
                     if status.ready
                         && status.leader == Some(21 + index as u64)
                         && status.term > activation.term
@@ -2622,6 +2695,8 @@ async fn check_recovered_sql(
                     && restored.observation().version == query.version
                     && restored.observation().witness.group == history
             );
+            // A receipt holds its output permit until the caller releases it.
+            drop(restored);
             // The read-only lookup confirms this command committed before the
             // disaster. Its normal SDK replay must consume the restored receipt,
             // return the old result and prove it under the fresh cell history.
@@ -2659,7 +2734,9 @@ async fn check_recovered_sql(
                 ensure!(
                     restored.observation().version == query.version
                         && restored.observation().witness.group == history
+                        && restored.durability() == Durability::S3
                 );
+                drop(restored);
                 let replayed = handle
                     .command(
                         &add,
@@ -2782,7 +2859,7 @@ async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
             let (mut config, services) = fixture.config(&node, mode, generation).await?;
             crate::managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
-            Box::pin(node.start_raft_cells(config, services))
+            Box::pin(NodeRaft::new(&node).start_raft_cells(config, services))
                 .await
                 .map(|host| (host, peer))
                 .context("open the retained voter Raft host")
@@ -2804,13 +2881,11 @@ async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
 
 fn pending_recovery_route_fenced(error: &CellDispatchError) -> bool {
     matches!(
-        error,
-        CellDispatchError::Routing(CellRoutingError {
-            reason: CellRoutingFailure::Catalog(
-                cellar::application::consensus::CatalogError::Fenced
-            ),
+        dispatch_fault(error),
+        Some(DispatchFault::Routing(CellRoutingError {
+            reason: CellRoutingFailure::Catalog(cellar::raft::hosting::CatalogError::Fenced),
             ambiguous_command: None,
-        })
+        }))
     )
 }
 
@@ -2820,19 +2895,27 @@ async fn check_pending_recovery_quorum(
     history: GroupHistory,
 ) -> Result<()> {
     for (index, host) in hosts.iter().enumerate() {
-        Box::pin(host.attach_managed_recovery_voter(request.clone(), history, TIMEOUT))
-            .await
-            .with_context(|| {
-                format!(
-                    "attach recovery group {history:?} on {:?}",
-                    host.identity().node
-                )
-            })?;
+        Box::pin(RaftCellsOperator::new(host).attach_managed_recovery_voter(
+            request.clone(),
+            history,
+            TIMEOUT,
+        ))
+        .await
+        .with_context(|| {
+            format!(
+                "attach recovery group {history:?} on {:?}",
+                RaftCellsOperator::new(host).identity().node
+            )
+        })?;
         if index == 0 {
-            let status = host.group(history)?.status().await?;
+            let status = RaftCellsOperator::new(host)
+                .group(history)?
+                .status()
+                .await?;
             ensure!(!status.ready && status.committed.get() == 1);
             let refused = Box::pin(
-                host.group(history)?
+                RaftCellsOperator::new(host)
+                    .group(history)?
                     .activate_managed_recovery(request.clone(), TIMEOUT),
             )
             .await;
@@ -2851,7 +2934,10 @@ async fn check_pending_recovery_quorum(
         loop {
             let mut fresh = true;
             for host in hosts {
-                let status = host.group(history)?.status().await?;
+                let status = RaftCellsOperator::new(host)
+                    .group(history)?
+                    .status()
+                    .await?;
                 ensure!(!status.ready);
                 fresh &= status.leader.is_some()
                     && status.term.get() > 1
@@ -2867,14 +2953,20 @@ async fn check_pending_recovery_quorum(
     })
     .await
     .context("pending recovery did not form a fresh Raft quorum")??;
-    Box::pin(hosts[0].attach_managed_recovery_voter(request.clone(), history, TIMEOUT))
-        .await
-        .with_context(|| {
-            format!(
-                "replay recovery attachment for {history:?} on {:?}",
-                hosts[0].identity().node
-            )
-        })?;
+    Box::pin(
+        RaftCellsOperator::new(hosts[0]).attach_managed_recovery_voter(
+            request.clone(),
+            history,
+            TIMEOUT,
+        ),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "replay recovery attachment for {history:?} on {:?}",
+            RaftCellsOperator::new(hosts[0]).identity().node
+        )
+    })?;
     Ok(())
 }
 
@@ -2891,7 +2983,7 @@ async fn check_managed_recovery_activation(
         let mut lost = false;
         loop {
             for host in hosts {
-                let group = host.group(history)?;
+                let group = RaftCellsOperator::new(host).group(history)?;
                 let observed =
                     Box::pin(group.activate_managed_recovery(request.clone(), TIMEOUT)).await;
                 match observed {
@@ -2906,7 +2998,7 @@ async fn check_managed_recovery_activation(
                     Err(CellGroupControllerError::Catalog(error))
                         if matches!(
                             error.as_ref(),
-                            cellar::application::consensus::CatalogError::Storage(_)
+                            cellar::raft::hosting::CatalogError::Storage(_)
                         ) && !store
                             .fail_recovery_record_confirmation
                             .load(Ordering::Acquire) =>
@@ -2926,7 +3018,10 @@ async fn check_managed_recovery_activation(
         loop {
             let mut applied = true;
             for host in hosts {
-                let status = host.group(history)?.status().await?;
+                let status = RaftCellsOperator::new(host)
+                    .group(history)?
+                    .status()
+                    .await?;
                 ensure!(
                     !status.ready,
                     "committed recovery activated serving before settlement"
@@ -2943,7 +3038,7 @@ async fn check_managed_recovery_activation(
     .await
     .context("managed recovery activation did not reach all voters")??;
     let replayed = Box::pin(
-        hosts[2]
+        RaftCellsOperator::new(hosts[2])
             .group(history)?
             .activate_managed_recovery(request.clone(), TIMEOUT),
     )
@@ -2988,7 +3083,7 @@ async fn admit_merge(
     child: GroupHistory,
     operation: ProposalId,
 ) -> Result<(
-    cellar::sdk::fleet_operations::RaftFleetTransitionAdmission,
+    cellar::fleet::management::RaftFleetTransitionAdmission,
     FleetSnapshot,
 )> {
     let fixture = &cluster.fixtures[0];
@@ -3107,7 +3202,7 @@ async fn verify_minority(
     retry: u64,
 ) -> Result<()> {
     let unsealed = parents[1].history;
-    let group = survivor.group(unsealed)?;
+    let group = RaftCellsOperator::new(survivor).group(unsealed)?;
     let committed = tokio::time::timeout(TIMEOUT, async {
         loop {
             let status = group.status().await?;
@@ -3137,7 +3232,7 @@ async fn verify_minority(
     ensure!(
         historical.result == cells[1].1.to_be_bytes()
             && historical.witness.group == unsealed
-            && historical.served_by_node == survivor.identity()
+            && historical.served_by_node == RaftCellsOperator::new(survivor).identity()
     );
     let fresh = handle
         .query(
@@ -3152,8 +3247,12 @@ async fn verify_minority(
         .await;
     ensure!(
         matches!(
-            fresh.as_ref().err().map(Arc::as_ref),
-            Some(CellDispatchError::Runtime(
+            fresh
+                .as_ref()
+                .err()
+                .map(Arc::as_ref)
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Runtime(
                 RuntimeError::NotLeader | RuntimeError::NotReady | RuntimeError::DeadlineExceeded
             ))
         ),
@@ -3193,7 +3292,7 @@ async fn verify_durable_seal(
     history: GroupHistory,
     seal: &GroupSourceSeal,
 ) -> Result<()> {
-    let source = host.group(history)?;
+    let source = RaftCellsOperator::new(host).group(history)?;
     let observed = source.seal_managed_source(transition, TIMEOUT).await?;
     ensure!(matches!(observed, CellGroupSealOutcome::Applied(ref applied) if applied == seal));
     ensure!(!source.status().await?.ready);
@@ -3384,7 +3483,10 @@ async fn finish_merge_inner(
             loop {
                 let mut applied_on_all = true;
                 for voter in &cluster.hosts[3..] {
-                    let status = voter.group(parent.history)?.status().await?;
+                    let status = RaftCellsOperator::new(voter)
+                        .group(parent.history)?
+                        .status()
+                        .await?;
                     applied_on_all &= status.applied.index.get() >= applied.index;
                 }
                 if applied_on_all {
@@ -3441,7 +3543,12 @@ async fn finish_merge_inner(
     let cut = fleet.read(TIMEOUT).await?;
     let observer = &cluster.hosts[0];
     for source in &cluster.hosts[3..] {
-        inspect_current(observer, source.identity().node, cut.revision()).await?;
+        inspect_current(
+            observer,
+            RaftCellsOperator::new(source).identity().node,
+            cut.revision(),
+        )
+        .await?;
     }
     let premature = RaftFleetTransitionResume {
         request_id: hex::encode([248; 16]),
@@ -3466,9 +3573,9 @@ async fn finish_merge_inner(
     let cut = fleet.read(TIMEOUT).await?;
     let observer = &cluster.hosts[0];
     for source in &cluster.hosts[3..] {
-        let node = source.identity().node;
+        let node = RaftCellsOperator::new(source).identity().node;
         inspect_current(observer, node, cut.revision()).await?;
-        let parked = observer
+        let parked = RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(node, cut.revision(), TIMEOUT)
             .await?;
         ensure!(
@@ -3590,7 +3697,7 @@ async fn wait_archive(
     tokio::time::timeout(TIMEOUT, async {
         loop {
             for host in voters {
-                if host
+                if RaftCellsOperator::new(host)
                     .group(history)?
                     .archive_status()?
                     .and_then(|status| status.published)
@@ -3627,12 +3734,12 @@ async fn stop_voter(
 ) -> Result<NodeIdentity> {
     let node = cluster.nodes.remove(index);
     let old = cluster.hosts.remove(index);
-    let identity = old.identity();
+    let identity = RaftCellsOperator::new(&old).identity();
     ensure!(matches!(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = old.close().await?;
+    let report = RaftCellsOperator::new(&old).close().await?;
     ensure!(
         report.groups_total == 2
             && report.omitted_groups == 0
@@ -3666,14 +3773,17 @@ async fn start_voter(
     cluster.peers[index] = peer;
     cluster.hosts.insert(index, host);
     let host = &cluster.hosts[index];
-    ensure!(host.identity().disk == previous.disk && host.identity().process != previous.process);
-    let view = host.observe_node(TIMEOUT).await?;
+    ensure!(
+        RaftCellsOperator::new(host).identity().disk == previous.disk
+            && RaftCellsOperator::new(host).identity().process != previous.process
+    );
+    let view = RaftCellsOperator::new(host).observe_node(TIMEOUT).await?;
     ensure!(view.node.groups == 2 && view.registered_histories == registered);
     Ok(())
 }
 
 fn assert_recovery_lineages(
-    restored: &cellar::sdk::fleet_operations::RaftFleetVerifiedTransitionRecovery,
+    restored: &cellar::fleet::management::RaftFleetVerifiedTransitionRecovery,
     expected: &[(GroupHistory, usize, FleetNodeSpec)],
 ) -> Result<()> {
     let required = restored.required_voter_lineages();
@@ -3752,7 +3862,7 @@ pub(super) async fn close(
                 node.shutdown(ShutdownMode::Preserve).await?,
                 NodeOutcome::Stopped(_)
             ));
-            Ok::<_, anyhow::Error>(host.close().await?)
+            Ok::<_, anyhow::Error>(RaftCellsOperator::new(host).close().await?)
         },
     ))
     .await;

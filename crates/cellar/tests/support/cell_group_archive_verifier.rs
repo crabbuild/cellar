@@ -2,14 +2,14 @@
 
 //! Private replay inventory: serving image pins cannot satisfy terminal proof.
 use anyhow::Result;
-use cellar::application::consensus::verification::cell_groups::{
+use cellar::raft::hosting::{
+    CellGroupNodeLimits, FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier,
+};
+use cellar::raft::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchivePool, CellGroupArchiveTailLimits,
     CellGroupArchiveTailPool, CellGroupCheckpointLimits, CellGroupCheckpointPool,
 };
-use cellar::sdk::{
-    consensus::{CellGroupNodeLimits, FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier},
-    ExecutionDomain,
-};
+use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     generation::{GenerationStore, ReadServices},
     internal::{CacheLimits, NodeExtentStore, EXTENT_BYTES},

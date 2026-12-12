@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import time
 
-from raft_run import ROOT, RUSTFS, read_json, request, require, verify_image
+from raft_run import ROOT, RUSTFS, read_json, request, require, validate_profile, verify_image
 from run import create_bucket
 from raft_groups import Layout, MAX_OCCUPANCY
 from raft_fleet_storage import Storage, TMPFS_BYTES, validate_storage
@@ -64,7 +64,7 @@ def engine(context, failure_directory=None):
 
 
 def validate_policy(policy):
-    require(type(policy['nodes']) is int and 3 <= policy['nodes'] <= 5, 'three to five nodes required')
+    require(type(policy['nodes']) is int and 3 <= policy['nodes'] <= 6, 'three to six nodes required')
     require(type(policy['group_capacity']) is int and 1 <= policy['group_capacity'] <= 4096, 'invalid group capacity')
     require(type(policy['cells']) is int and 1 <= policy['cells'] <= 1000000
             and type(policy['cells_per_group']) is int and 1 <= policy['cells_per_group'] <= MAX_OCCUPANCY,
@@ -87,6 +87,10 @@ def validate_policy(policy):
             and all(c.isascii() and (c.isalnum() or c == '-') for c in owner), 'invalid owner')
 
 
+def initial_nodes(policy):
+    return min(policy['nodes'], 5)
+
+
 def provision(args):
     policy = read_json(args.policy)
     validate_policy(policy)
@@ -94,12 +98,24 @@ def provision(args):
     require(1024 <= args.port_base <= 65535 - count, 'invalid port range')
     require(1 <= args.cells <= 10000, 'invalid cell count')
     require(policy['cells'] == args.cells, 'cell population differs from deployment policy')
-    layout = Layout(args.cells, policy['cells_per_group'], 'Counter')
-    require(policy['group_capacity'] >= max(row['replica_groups'] for row in layout.placement(count)),
+    profile = validate_profile(read_json(args.workload_profile)) if args.workload_profile else None
+    if profile is not None:
+        require(count == 6 and profile['topology'] == {'nodes': 6, 'voters': 3, 'failure_domains': 1}
+                and args.cells == profile['cells']['total']
+                and policy['cells_per_group'] == profile['cells']['per_group']
+                and profile['timing']['retry_window_ms'] <= 600000
+                and profile.get('image_mode', 'extents') == 'extents',
+                'workload profile must match the six-node RF3 deployment')
+    layout = Layout(args.cells, policy['cells_per_group'], 'Workload' if profile else 'Counter')
+    initial = initial_nodes(policy)
+    require(policy['group_capacity'] >= max(row['replica_groups'] for row in layout.placement(initial)),
             'group capacity is below the planned replicas per node')
     docker = engine(args.context)
     # An existing owned deployment is never replaced by an implicit cleanup.
-    require(not docker('ps', '-aq', '--filter', f'label={LABEL}'), 'retained managed deployment exists')
+    # A separate cohort may retain the previous cohort's stopped containers
+    # and volumes. A running managed cohort always blocks a fresh deployment.
+    containers = '-q' if args.allow_stopped_runs else '-aq'
+    require(not docker('ps', containers, '--filter', f'label={LABEL}'), 'retained managed deployment exists')
     info = json.loads(docker('info', '--format', '{{json .}}'))
     require(info['OSType'] == 'linux' and info['NCPU'] >= count + 2
             and info['MemTotal'] >= (count * 3 + 4) * 1024**3, 'insufficient VM CPU/memory')
@@ -117,7 +133,7 @@ def provision(args):
     for name in ('ca.der', 'server.der', 'key.der'):
         shutil.copyfile(ROOT / 'crates/cellar/transport/tcp/fixtures' / name, config / name)
     save_new(config / 'fleet.json', policy)
-    save_new(config / 'layout.json', layout.json(count))
+    save_new(config / 'layout.json', layout.json(initial))
     for path in config.iterdir():
         path.chmod(0o600)
     run_id = secrets.token_hex(12)
@@ -125,7 +141,8 @@ def provision(args):
     label = f'{LABEL}={run_id}'
     report = {'format': 1, 'run_id': run_id, 'context': args.context, 'prefix': prefix,
               'build': build, 'policy': policy, 'port_base': args.port_base,
-              'cells': args.cells, 'layout': layout.json(count), 'containers': [], 'registered': False,
+              'cells': args.cells, 'layout': layout.json(initial), 'workload_profile': profile,
+              'containers': [], 'registered': False,
               'capacity_qualified': False, 'deployed_recovery_qualified': False,
               'limits': {'cpu_millis': 1000, 'memory_bytes': 3 * 1024**3},
               'limitations': ['One shared VM; node separation only.',
@@ -135,7 +152,7 @@ def provision(args):
     docker = engine(args.context, root)
     try:
         storage = Storage(docker, save_new, root, prefix, label, args.image, policy,
-                          args.backing_disk, args.host_backing)
+                          args.backing_disk, args.host_backing, nodes_on_vm_root=args.nodes_on_vm_root)
         storage.prepare()
         # Docker copies bytes from the client host. A host bind mount would
         # instead resolve inside Colima, where external workspace volumes may
@@ -183,6 +200,9 @@ def provision(args):
                   '-e', 'RAFT_FLEET_CONFIG=/config/fleet.json',
                   '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
                   '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret]
+        if profile is not None:
+            common += ['-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
+                       '-e', f"RAFT_TICK_MS={profile['tick_ms']}"]
         # Only the pre-voter initializer writes the persisted standby intent.
         boot_common = [config_volume + ':/config' if item == config_volume + ':/config:ro' else item for item in common]
         boot = json.loads(docker('run', '--rm', '--label', label, *boot_common,
@@ -253,6 +273,7 @@ def apply(args):
     save_new(root / f'operator-{digest}-response-{time.time_ns()}.json', {'status': code, 'response': response})
     print(json.dumps({'status': code, 'response': response}))
     require(code == 200, 'operator outcome unconfirmed; reconcile the retained exact request')
+    return response
 
 
 def main():
@@ -267,7 +288,12 @@ def main():
                        / '.colima/_lima/_disks/colima-cellar-raft-perf/datadisk')
     setup.add_argument('--host-backing', type=Path,
                        help='Existing directory mounted at the same guest path through virtiofs')
+    setup.add_argument('--nodes-on-vm-root', action='store_true',
+                       help='Place node volumes on the separate VM root disk and keep RustFS on the data disk')
     setup.add_argument('--cells', type=int, default=15)
+    setup.add_argument('--workload-profile', type=Path)
+    setup.add_argument('--allow-stopped-runs', action='store_true',
+                       help='Preserve stopped cohorts while provisioning a fresh deployment')
     setup.add_argument('--port-base', type=int, default=19800)
     operator = commands.add_parser('apply')
     operator.add_argument('--run', type=Path, required=True)

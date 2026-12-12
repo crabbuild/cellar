@@ -83,6 +83,9 @@ pub(crate) async fn execute(
             } else {
                 state.container_bindings.get(binding)?
             };
+            if state.shared && (binding == "container" || !session.supports_shared_binding()) {
+                continue;
+            }
             let capabilities = session
                 .execute(
                     context,
@@ -126,13 +129,24 @@ pub(crate) fn select<'a>(
     let object = value
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!(Validation))?;
-    match object.remove("binding") {
-        None => Ok(&state.containers),
-        Some(serde_json::Value::String(name)) if name == "container" => Ok(&state.containers),
+    let session = match object.remove("binding") {
+        None => {
+            anyhow::ensure!(!state.shared, crate::failure::SharedRefusal);
+            Ok(&state.containers)
+        }
+        Some(serde_json::Value::String(name)) if name == "container" => {
+            anyhow::ensure!(!state.shared, crate::failure::SharedRefusal);
+            Ok(&state.containers)
+        }
         Some(serde_json::Value::String(name)) => state
             .container_bindings
             .get(&name)
             .map_err(|error| error.context(Validation)),
         _ => anyhow::bail!(Validation),
-    }
+    }?;
+    anyhow::ensure!(
+        !state.shared || session.supports_shared_binding(),
+        crate::failure::SharedRefusal
+    );
+    Ok(session)
 }

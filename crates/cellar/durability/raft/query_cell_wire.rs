@@ -16,11 +16,15 @@ enum Family {
     Queue,
     QueueMetrics,
     BindingPrepare,
+    Operator,
 }
 
 pub(in crate::raft) struct CellQueryCall {
     pub request: CellQueryRequest,
     pub admission: QueryAdmission,
+    /// Issued by an admitted command for its proven source. The receiving
+    /// controller admits it in its forwarded source-read lane.
+    pub source_proven: bool,
     pub timeout_ms: u64,
     pub route_epoch: u64,
     pub birth_digest: [u8; 32],
@@ -48,6 +52,10 @@ impl CellQueryCall {
             return Err(TransportError::Protocol);
         }
         if matches!(self.admission, QueryAdmission::BindingPrepare(_)) {
+            // A source decision read has its own proof lane and no marker.
+            if self.source_proven {
+                return Err(TransportError::Protocol);
+            }
             validate_prepare_read(self.timeout_ms, &request.consistency, request.input.len())?;
         }
         let mut body = match self.admission {
@@ -56,6 +64,7 @@ impl CellQueryCall {
             QueryAdmission::QueueOperator(_) => b"CLGCQY01".to_vec(),
             QueryAdmission::QueueMetrics(_) => b"CLGQMY01".to_vec(),
             QueryAdmission::BindingPrepare(_) => b"CLGBPQ01".to_vec(),
+            QueryAdmission::Operator(_) => b"CLGOPQ01".to_vec(),
         };
         if let Some(minimum) = self.admission.minimum() {
             if !request.consistency.is_linearizable() {
@@ -66,6 +75,7 @@ impl CellQueryCall {
                 cellar_logic::consensus::Durability::S3 => 1,
             });
         }
+        body.push(u8::from(self.source_proven));
         body.extend_from_slice(&request.invocation.bytes());
         body.extend_from_slice(&self.route_epoch.to_be_bytes());
         body.extend_from_slice(&self.birth_digest);
@@ -125,6 +135,10 @@ impl CellQueryCall {
         Self::decode_inner(bytes, limit, Family::BindingPrepare)
     }
 
+    pub fn decode_operator(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
+        Self::decode_inner(bytes, limit, Family::Operator)
+    }
+
     fn decode_inner(bytes: &[u8], limit: usize, family: Family) -> Result<Self, TransportError> {
         if bytes.len() > limit {
             return Err(TransportError::Limit);
@@ -136,6 +150,7 @@ impl CellQueryCall {
             Family::Queue => b"CLGCQY01",
             Family::QueueMetrics => b"CLGQMY01",
             Family::BindingPrepare => b"CLGBPQ01",
+            Family::Operator => b"CLGOPQ01",
         };
         if body.take(8)? != expected {
             return Err(TransportError::Protocol);
@@ -153,8 +168,14 @@ impl CellQueryCall {
                 Family::Queue => QueryAdmission::QueueOperator(minimum),
                 Family::QueueMetrics => QueryAdmission::QueueMetrics(minimum),
                 Family::BindingPrepare => QueryAdmission::BindingPrepare(minimum),
+                Family::Operator => QueryAdmission::Operator(minimum),
                 Family::Public => return Err(TransportError::Protocol),
             }
+        };
+        let source_proven = match body.byte()? {
+            0 => false,
+            1 if !matches!(family, Family::BindingPrepare) => true,
+            _ => return Err(TransportError::Protocol),
         };
         let invocation = ProposalId::new(body.array()?).map_err(|_| TransportError::Identity)?;
         let route_epoch = u64::from_be_bytes(body.array()?);
@@ -208,6 +229,7 @@ impl CellQueryCall {
         }
         Ok(Self {
             admission,
+            source_proven,
             request: CellQueryRequest {
                 invocation,
                 contract,

@@ -3,6 +3,7 @@
 //! A completed immutable read joins the catalog confirmation it raced with.
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -64,7 +65,7 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
                 max_attempts: 4,
             },
             None,
-            cellar::application::consensus::verification::cell_groups::CellQueryRouting::Automatic,
+            cellar::raft::verification::cell_groups::CellQueryRouting::Automatic,
         )?;
         let call = controllers[0].query(query, fixture.cell_options_at(&cell, 0).await?)?;
         let result: Result<()> = async {
@@ -138,19 +139,19 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
                 let error = response.err().context("catalog refusal")?;
                 anyhow::ensure!(
                     matches!(
-                        (mode, error.as_ref()),
+                        (mode, dispatch_fault(error.as_ref())),
                         (
                             1,
-                            CellDispatchError::Routing(CellRoutingError {
+                            Some(DispatchFault::Routing(CellRoutingError {
                                 reason: CellRoutingFailure::StaleAttempt,
                                 ..
-                            })
+                            }))
                         ) | (
                             2,
-                            CellDispatchError::Routing(CellRoutingError {
+                            Some(DispatchFault::Routing(CellRoutingError {
                                 reason: CellRoutingFailure::Catalog(_),
                                 ..
-                            })
+                            }))
                         )
                     ),
                     "mode {mode}: expected catalog refusal, observed {error}"

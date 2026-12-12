@@ -3,6 +3,7 @@
 use super::Database;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
 
 impl Database<'_> {
     pub fn pending_gc(&self) -> Result<bool> {
@@ -34,11 +35,19 @@ impl Database<'_> {
     /// capability in this activation, including directory-relative handles.
     /// No capability survives activation replacement, so recovery supplies an
     /// empty pin set and resumes persisted work.
-    pub fn collect(&self, pinned: &std::collections::HashSet<u64>) -> Result<usize> {
+    pub fn collect(&self, pinned: &HashSet<u64>) -> Result<usize> {
         let budget = self.limits.gc_batch_chunks;
         let range: Option<(u64,u64,u64,u64,u64)> = self.connection.query_row(
             "SELECT id,inode,last_chunk,cutoff,cursor FROM __sys_fs_discarded_ranges ORDER BY id LIMIT 1", [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?;
+        // Inode versions and discard cutoffs share the same monotonic revision.
+        // A newly truncated range cannot keep an older, unpinned orphan waiting.
+        // Newer orphans leave the oldest range a turn to advance its cursor.
+        let cutoff = range.as_ref().map(|&(_, _, _, cutoff, _)| cutoff);
+        let reclaimed = self.collect_orphans(pinned, budget, cutoff)?;
+        if reclaimed > 0 {
+            return Ok(reclaimed);
+        }
         if let Some((id, inode, last, cutoff, cursor)) = range {
             let chunks = self.connection.prepare("SELECT chunk_index,revision FROM __sys_fs_chunks WHERE inode=?1 AND chunk_index BETWEEN ?2 AND ?3 ORDER BY chunk_index LIMIT ?4")?
                 .query_map(params![inode,cursor,last,budget], |row| Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -61,10 +70,27 @@ impl Database<'_> {
             }
             return Ok(chunks.len().max(1));
         }
+        Ok(0)
+    }
+
+    fn collect_orphans(
+        &self,
+        pinned: &HashSet<u64>,
+        budget: usize,
+        cutoff: Option<u64>,
+    ) -> Result<usize> {
+        let has_orphans: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_fs_inodes WHERE nlink=0)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_orphans {
+            return Ok(0);
+        }
         // An open directory retains its parent chain for directory-relative
         // `..`, including after rmdir of the directory and its ancestors.
         let mut protected = pinned.clone();
-        let mut ancestors = std::collections::HashSet::new();
+        let mut ancestors = HashSet::new();
         for inode in pinned {
             if self.stat(*inode)?.kind != crate::application::filesystem::Kind::Directory {
                 continue;
@@ -85,18 +111,18 @@ impl Database<'_> {
                 protected.insert(current);
             }
         }
-        // At most protected.len() candidates can be blocked. The handle and
-        // ancestry ceilings bound the extra scan without starving later orphans.
+        // Account for protected inodes, then apply the cutoff after the indexed
+        // scan so a turn never scans all newer orphans to find an older one.
         let orphans = self
             .connection
-            .prepare("SELECT id FROM __sys_fs_inodes WHERE nlink=0 ORDER BY id LIMIT ?1")?
+            .prepare("SELECT id,version FROM __sys_fs_inodes WHERE nlink=0 ORDER BY id LIMIT ?1")?
             .query_map([budget.saturating_add(protected.len())], |row| {
-                row.get::<_, u64>(0)
+                Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut remaining = budget;
-        for inode in orphans {
-            if protected.contains(&inode) {
+        for (inode, version) in orphans {
+            if protected.contains(&inode) || cutoff.is_some_and(|cutoff| version > cutoff) {
                 continue;
             }
             let indices=self.connection.prepare("SELECT chunk_index FROM __sys_fs_chunks WHERE inode=?1 ORDER BY chunk_index LIMIT ?2")?

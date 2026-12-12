@@ -35,6 +35,7 @@ fn service(catalog: bool) -> Result<RaftClass> {
     Ok(super::super::native_services::event_service(
         &configuration,
         &[definition()],
+        &Default::default(),
         catalog,
     )?)
 }
@@ -345,7 +346,7 @@ async fn event_stream_enrollment_installs_declared_state_and_subscriptions_atomi
         let options = super::super::NativeCellConfiguration::default().options("shop");
         let configuration = super::super::AdmittedCellConfiguration::from_options(&options)?;
         let class = super::super::native_services::event_service(
-            &configuration, std::slice::from_ref(&definition), false,
+            &configuration, std::slice::from_ref(&definition), &Default::default(), false,
         )?;
         let root = tempfile::tempdir()?;
         let mut database = crate::storage::CommandDatabase::open(
@@ -565,6 +566,8 @@ fn event_metadata_reader_excludes_clock_lease_and_configuration_mutations() {
     use super::super::native_event_query::is_metadata;
     for method in [
         "__catalogStatus",
+        "__catalogRetirementStatus",
+        "__streamRetirementCheck",
         super::super::native_event_query::CATALOG_READY,
         "__catalogConfigureReceipt",
         "__catalogResolveName",
@@ -600,7 +603,7 @@ fn configuration_missing_target_excludes_proof_and_authorization_failures() {
     use crate::raft::{cell_groups::CellDispatchError, completion::RuntimeError};
     assert!(configuration_target_missing(&RuntimeError::NotFound.into()));
     assert!(configuration_target_missing(
-        &CellDispatchError::Runtime(RuntimeError::NotFound).into()
+        &CellDispatchError::runtime(RuntimeError::NotFound).into()
     ));
     for error in [
         RuntimeError::NotReady,
@@ -609,7 +612,7 @@ fn configuration_missing_target_excludes_proof_and_authorization_failures() {
         RuntimeError::Closed,
     ] {
         assert!(!configuration_target_missing(
-            &CellDispatchError::Runtime(error).into()
+            &CellDispatchError::runtime(error).into()
         ));
     }
     assert!(!configuration_target_missing(&anyhow::anyhow!(
@@ -808,7 +811,12 @@ fn event_services_refuse_sql_only_profiles_without_raising_their_quotas() -> Res
         }));
     let options = super::super::NativeCellConfiguration::default().options("shop");
     let configuration = super::super::AdmittedCellConfiguration::from_options(&options)?;
-    let large = super::super::native_services::event_service(&configuration, &[large], false)?;
+    let large = super::super::native_services::event_service(
+        &configuration,
+        &[large],
+        &Default::default(),
+        false,
+    )?;
     assert!(large.validate_event_host(&host, limits).is_err());
     assert_eq!(host.max_input_bytes, 16 << 10);
     host.max_input_bytes = 2 << 20;

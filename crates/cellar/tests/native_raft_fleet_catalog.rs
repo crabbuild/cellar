@@ -4,9 +4,9 @@
 pub mod fault;
 
 use anyhow::{ensure, Result};
-use cellar::application::consensus::verification::*;
 use cellar::bucket::{Bucket, StorageBackend};
-use cellar::sdk::consensus::FleetReplicaSeparation;
+use cellar::raft::hosting::FleetReplicaSeparation;
+use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::{ClusterId, IncarnationId};
 use futures_util::TryStreamExt;
@@ -130,6 +130,47 @@ async fn fleet_root_concurrent_cas() -> Result<()> {
             } else {
                 b"b".to_vec()
             })
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_commit_prepares_both_paths_before_root_publication() -> Result<()> {
+    let f = Fixture::new().await?;
+    let observer = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let root = f.catalog.read(TIMEOUT).await?;
+    let request = mutation(8, root.revision(), "prepared", b"visible after CAS");
+    // The first mutation from genesis produces exactly one table page and
+    // one journal page. Neither can finish until both have entered the store.
+    let gate = Arc::new(tokio::sync::Barrier::new(3));
+    let commit = fault::gate_fleet_pages(gate.clone(), f.catalog.commit(&root, &request, TIMEOUT));
+    let (committed, ()) =
+        futures_util::future::try_join(async { Ok::<_, anyhow::Error>(commit.await?) }, async {
+            let before = observer.read(TIMEOUT).await?;
+            ensure!(before.revision() == root.revision());
+            ensure!(observer
+                .get(&before, FleetTable::Operations, "prepared", TIMEOUT)
+                .await?
+                .is_none());
+            gate.wait().await;
+            Ok(())
+        })
+        .await?;
+    let current = observer.read(TIMEOUT).await?;
+    ensure!(current.revision() == committed.applied_revision);
+    ensure!(
+        observer
+            .get(&current, FleetTable::Operations, "prepared", TIMEOUT)
+            .await?
+            == Some(b"visible after CAS".to_vec())
+    );
+    ensure!(
+        observer
+            .commit(&current, &request, TIMEOUT)
+            .await?
+            .applied_revision
+            == committed.applied_revision
     );
     f.close().await;
     Ok(())

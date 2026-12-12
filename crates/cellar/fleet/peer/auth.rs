@@ -129,6 +129,31 @@ impl PeerAuth {
         })
     }
 
+    /// The fleet's peer authentication key for [`Self::new`], read from
+    /// `bucket` or created there on first use. Concurrent creators agree on
+    /// the key whose conditional write wins.
+    pub async fn load_or_create(bucket: &Bucket) -> anyhow::Result<[u8; 32]> {
+        if let Some(key) = load(bucket).await? {
+            return Ok(key);
+        }
+        let mut key = [0_u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let stored = StoredSecret {
+            version: SECRET_VERSION,
+            key: encode_hex(&key),
+        };
+        match bucket
+            .put_cas(SECRET_KEY, serde_json::to_vec(&stored)?, None)
+            .await
+        {
+            Ok(Some(_)) => Ok(key),
+            Ok(None) => load(bucket)
+                .await?
+                .context("peer authentication secret disappeared after create race"),
+            Err(error) => Err(error.context("create fleet peer authentication secret")),
+        }
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -316,28 +341,6 @@ impl PeerAuth {
             <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("HMAC accepts a 32-byte key");
         mac.update(canonical.as_bytes());
         mac
-    }
-}
-
-pub async fn load_or_create(bucket: &Bucket) -> anyhow::Result<[u8; 32]> {
-    if let Some(key) = load(bucket).await? {
-        return Ok(key);
-    }
-    let mut key = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
-    let stored = StoredSecret {
-        version: SECRET_VERSION,
-        key: encode_hex(&key),
-    };
-    match bucket
-        .put_cas(SECRET_KEY, serde_json::to_vec(&stored)?, None)
-        .await
-    {
-        Ok(Some(_)) => Ok(key),
-        Ok(None) => load(bucket)
-            .await?
-            .context("peer authentication secret disappeared after create race"),
-        Err(error) => Err(error.context("create fleet peer authentication secret")),
     }
 }
 

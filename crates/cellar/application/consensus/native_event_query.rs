@@ -5,6 +5,7 @@
 
 use super::{native_event_rpc, native_rpc, OperationContract, OperationKind, QueryContext};
 use crate::application::{event_stream, Output};
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use sha2::{Digest, Sha256};
 
 const OPERATION: &str = "__sys_raft_event_query";
@@ -30,6 +31,7 @@ pub(crate) fn is_metadata(method: &str) -> bool {
     matches!(
         method,
         "__catalogStatus"
+            | "__catalogRetirementStatus"
             | CATALOG_READY
             | "__catalogConfigureReceipt"
             | "__catalogResolveName"
@@ -38,6 +40,7 @@ pub(crate) fn is_metadata(method: &str) -> bool {
             | "__streamResolve"
             | "__streamRead"
             | "__streamSubscriptionStatus"
+            | "__streamRetirementCheck"
             | "__streamAckReceipt"
     )
 }
@@ -90,13 +93,17 @@ pub(crate) fn configuration_target_missing(error: &anyhow::Error) -> bool {
         Some(RuntimeError::NotFound)
     ) || matches!(
         error.downcast_ref::<CellDispatchError>(),
-        Some(CellDispatchError::Runtime(RuntimeError::NotFound))
+        Some(CellDispatchError::Failed(DispatchFailure(
+            DispatchFault::Runtime(RuntimeError::NotFound)
+        )))
     ) || error
         .downcast_ref::<std::sync::Arc<CellDispatchError>>()
         .is_some_and(|error| {
             matches!(
                 error.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::NotFound)
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                    RuntimeError::NotFound
+                )))
             )
         })
 }
@@ -104,6 +111,11 @@ pub(crate) fn configuration_target_missing(error: &anyhow::Error) -> bool {
 pub(crate) fn contract(class: &str) -> OperationContract {
     let mut hash = Sha256::new();
     hash.update(b"cellar-raft-private-event-query-1");
+    if class == crate::deploy::EVENT_CATALOG_CLASS {
+        hash.update(b"catalog-retirement-status");
+    } else if class == crate::deploy::EVENT_STREAM_CLASS {
+        hash.update(b"stream-retirement-check");
+    }
     hash.update((class.len() as u64).to_be_bytes());
     hash.update(class.as_bytes());
     OperationContract {

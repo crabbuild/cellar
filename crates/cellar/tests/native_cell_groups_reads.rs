@@ -10,10 +10,14 @@ pub mod public_node;
 mod read_gate;
 
 use anyhow::{Context as _, Result};
-use cellar::application::consensus::verification::cell_groups::{
-    CellRoutingError, CellRoutingFailure,
+use cellar::raft::hosting::{
+    CellGroupNodeLimits, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle, RaftHostOptions,
+    RuntimeError,
 };
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft::verification::cell_groups::{
+    dispatch_fault, CellRoutingError, CellRoutingFailure, DispatchFault,
+};
+use cellar::raft::verification::TransportError;
 use cellar::sdk::{consensus::*, Application, Output, Registry};
 use std::{
     sync::{
@@ -92,13 +96,15 @@ fn query_id() -> ProposalId {
 fn read_deadline(error: &CellDispatchError) -> bool {
     error.refusal() == Some(&CommandFailure::VersionUnavailable)
         || matches!(
-            error,
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
-                | CellDispatchError::Transport(TransportError::Timeout)
-                | CellDispatchError::Routing(CellRoutingError {
-                    reason: CellRoutingFailure::Deadline,
-                    ..
-                })
+            dispatch_fault(error),
+            Some(
+                DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+                    | DispatchFault::Transport(TransportError::Timeout)
+                    | DispatchFault::Routing(CellRoutingError {
+                        reason: CellRoutingFailure::Deadline,
+                        ..
+                    })
+            )
         )
 }
 
@@ -114,8 +120,10 @@ fn assert_strong_refused(result: Result<QueryResult, Arc<CellDispatchError>>) {
     assert!(
         read_deadline(&error)
             || matches!(
-                error.as_ref(),
-                CellDispatchError::Transport(TransportError::Query(CommandFailure::Unavailable))
+                dispatch_fault(error.as_ref()),
+                Some(DispatchFault::Transport(TransportError::Query(
+                    CommandFailure::Unavailable
+                )))
             ),
         "unexpected read failure: {error:?}"
     );
@@ -194,7 +202,7 @@ impl Fixture {
                 TIMEOUT,
             )
             .await?;
-        let enrollment = cluster.services[primary]
+        let enrollment = RaftCellsOperator::new(&cluster.services[primary])
             .group(cluster.history)?
             .status()
             .await?
@@ -204,7 +212,7 @@ impl Fixture {
         // code also serve the initial SQL image through their local SDK.
         for (index, handle) in handles.iter().enumerate() {
             if !definitions[index].serves_queries {
-                cluster.services[index]
+                RaftCellsOperator::new(&cluster.services[index])
                     .group(cluster.history)?
                     .quorum_membership_after(enrollment, TIMEOUT)
                     .await?;
@@ -231,7 +239,7 @@ impl Fixture {
             .context("commit the baseline write")?;
         for (index, handle) in handles.iter().enumerate() {
             if !definitions[index].serves_queries {
-                cluster.services[index]
+                RaftCellsOperator::new(&cluster.services[index])
                     .group(cluster.history)?
                     .quorum_membership_after(initial.witness.position.index, TIMEOUT)
                     .await?;
@@ -255,11 +263,11 @@ impl Fixture {
     }
 
     fn group(&self, replica: usize) -> Result<RaftGroupHandle> {
-        Ok(self.cluster.services[replica].group(self.cluster.history)?)
+        Ok(RaftCellsOperator::new(&self.cluster.services[replica]).group(self.cluster.history)?)
     }
 
     fn sql_idle(&self, replica: usize) -> bool {
-        self.cluster.services[replica]
+        RaftCellsOperator::new(&self.cluster.services[replica])
             .resource_usage()
             .sql
             .is_some_and(|usage| usage.queued_or_running == 0)
@@ -268,7 +276,8 @@ impl Fixture {
     async fn join_reads(&self, replicas: &[usize], timeout: Duration) -> Result<()> {
         tokio::time::timeout(timeout, async {
             while replicas.iter().any(|replica| {
-                let usage = self.cluster.services[*replica].resource_usage();
+                let usage =
+                    RaftCellsOperator::new(&self.cluster.services[*replica]).resource_usage();
                 usage.host.controller.retained_commands != 0
                     || usage.runtime.read_pins.items != 0
                     || !usage.sql.is_some_and(|sql| sql.queued_or_running == 0)
@@ -345,7 +354,7 @@ async fn remote_query_wait_cannot_block_its_ltx_catchup() -> Result<()> {
     };
     let query = fixture.handles[source].query(query_id(), &fixture.definition.get, vec![], options);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.cluster.services[target]
+        while RaftCellsOperator::new(&fixture.cluster.services[target])
             .resource_usage()
             .runtime
             .read_pins
@@ -404,7 +413,7 @@ async fn lost_read_index_response_retries_without_leader_change() -> Result<()> 
             .is_err()
     );
     assert_eq!(
-        fixture.cluster.services[follower]
+        RaftCellsOperator::new(&fixture.cluster.services[follower])
             .resource_usage()
             .runtime
             .read_pins
@@ -587,7 +596,7 @@ async fn minority_strong_read_refused() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()> {
-    use cellar::application::consensus::RaftReplicaRole;
+    use cellar::raft::hosting::RaftReplicaRole;
 
     let definition = Definition::new(Some(Arc::new(get)))?;
     let definitions: [Definition; 4] = std::array::from_fn(|_| definition.clone());
@@ -605,7 +614,7 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
             cell: CellId::new("Counter:one")?,
             incarnation: IncarnationId::new([7; 16])?,
         };
-        let leader = cluster.services[primary].group(cluster.history)?;
+        let leader = RaftCellsOperator::new(&cluster.services[primary]).group(cluster.history)?;
         let initial = leader.status().await?.applied.index;
         let historical = QueryOptions {
             consistency: QueryConsistency::Stale,
@@ -619,7 +628,7 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
             _ => RaftReplicaRole::Voter,
         };
         for (index, service) in cluster.services.iter().enumerate() {
-            let group = service.group(cluster.history)?;
+            let group = RaftCellsOperator::new(service).group(cluster.history)?;
             let membership = group.quorum_membership_after(initial, TIMEOUT).await?;
             assert_eq!(membership.configuration().voters, [1, 2, 3]);
             assert_eq!(membership.configuration().learners, [4]);
@@ -629,7 +638,12 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
                 assert!(!observed.status.ready);
             }
             assert_eq!(observed.cells, 0);
-            assert_eq!(service.resource_usage().retained_manifest_cells, Some(0));
+            assert_eq!(
+                RaftCellsOperator::new(service)
+                    .resource_usage()
+                    .retained_manifest_cells,
+                Some(0)
+            );
             let error = service
                 .cell(cell.clone())?
                 .query(query_id(), &definition.get, vec![], historical.clone())
@@ -637,8 +651,8 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
                 .expect_err("the empty group must refuse a cell read");
             assert!(
                 matches!(
-                    error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotFound)
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Runtime(RuntimeError::NotFound))
                 ),
                 "empty replica {index} returned {error:?}"
             );
@@ -676,13 +690,21 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
                 assert_eq!(read.version, written.version);
                 assert_eq!(read.witness, written.witness);
             }
-            let observed = service.group(cluster.history)?.observe(TIMEOUT).await?;
+            let observed = RaftCellsOperator::new(service)
+                .group(cluster.history)?
+                .observe(TIMEOUT)
+                .await?;
             assert_eq!(observed.role, role(index));
             if index != primary {
                 assert!(!observed.status.ready);
             }
             assert_eq!(observed.cells, 1);
-            assert_eq!(service.resource_usage().retained_manifest_cells, Some(1));
+            assert_eq!(
+                RaftCellsOperator::new(service)
+                    .resource_usage()
+                    .retained_manifest_cells,
+                Some(1)
+            );
         }
         Ok::<_, anyhow::Error>(())
     }
@@ -898,7 +920,7 @@ async fn check_leadership_transfer(fixture: &Fixture) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_survives_protocol_only_leadership_transfer() -> Result<()> {
-    use cellar::application::consensus::RaftReplicaRole;
+    use cellar::raft::hosting::RaftReplicaRole;
 
     let fixture = Fixture::start(Arc::new(get)).await?;
     let result = async {
@@ -1054,7 +1076,7 @@ async fn unpolled_query_deadline_interrupts_sql_and_joins_work() -> Result<()> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("query missing"))?;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !fixture.cluster.services[primary]
+        while !RaftCellsOperator::new(&fixture.cluster.services[primary])
             .resource_usage()
             .sql
             .is_some_and(|usage| usage.queued_or_running == 0)
@@ -1433,7 +1455,8 @@ async fn completed_unpolled_responses_keep_their_byte_budget() -> Result<()> {
         responses.push(query());
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let usage = fixture.cluster.services[primary].resource_usage();
+                let usage =
+                    RaftCellsOperator::new(&fixture.cluster.services[primary]).resource_usage();
                 if usage.sql.is_some_and(|sql| {
                     sql.queued_or_running == 0 && sql.retained_bytes == count * (PAYLOAD + 4096)
                 }) {
@@ -1455,7 +1478,7 @@ async fn completed_unpolled_responses_keep_their_byte_budget() -> Result<()> {
     drop(responses);
     fixture.join_reads(&[primary], TIMEOUT).await?;
     assert_eq!(
-        fixture.cluster.services[primary]
+        RaftCellsOperator::new(&fixture.cluster.services[primary])
             .resource_usage()
             .sql
             .context("SQL budget observation")?
@@ -1515,11 +1538,11 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), entered.recv())
         .await?
         .ok_or_else(|| anyhow::anyhow!("remote callback did not enter"))?;
-    let source_usage = fixture.cluster.services[source]
+    let source_usage = RaftCellsOperator::new(&fixture.cluster.services[source])
         .resource_usage()
         .transport
         .context("source transport observer")?;
-    let target_usage = fixture.cluster.services[target]
+    let target_usage = RaftCellsOperator::new(&fixture.cluster.services[target])
         .resource_usage()
         .transport
         .context("target transport observer")?;
@@ -1555,8 +1578,8 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
         match response {
             Err(error)
                 if matches!(
-                    error.as_ref(),
-                    CellDispatchError::Transport(TransportError::Overloaded)
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Overloaded))
                 ) =>
             {
                 overloaded += 1
@@ -1566,8 +1589,10 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
             // queue get its signed refusal before any callback runs.
             Err(error)
                 if matches!(
-                    error.as_ref(),
-                    CellDispatchError::Transport(TransportError::Query(CommandFailure::Overloaded))
+                    dispatch_fault(error.as_ref()),
+                    Some(DispatchFault::Transport(TransportError::Query(
+                        CommandFailure::Overloaded
+                    )))
                 ) => {}
             result => anyhow::bail!("unexpected queued response: {result:?}"),
         }
@@ -1606,7 +1631,7 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
         .cluster
         .services
         .iter()
-        .map(RaftCells::performance)
+        .map(|cells| RaftCellsOperator::new(cells).performance())
         .collect();
     assert!(performance
         .iter()

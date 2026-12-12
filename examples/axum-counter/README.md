@@ -4,8 +4,8 @@
 
 Both binaries register the [same handlers and builder](lib.rs). Named counters
 use Cellar SQLite state and its existing ownership and durability machinery.
-Run these commands from the repository root. On the development machine, set
-`CARGO_TARGET_DIR` to your checkout's mounted-workspace target first.
+Run these commands from the repository root, following the build rules in
+[AGENTS.md](../../AGENTS.md).
 
 With the default `openapi` feature, open `/docs` for Swagger UI and use **Try it
 out** to read or increment a named counter. `/api` redirects to the same UI.

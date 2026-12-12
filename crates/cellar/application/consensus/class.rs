@@ -4,12 +4,15 @@
 
 use super::{
     native_cell::{CellRpcActivation, CellRpcFactory, CellRpcMethod, NativeCellFactory},
-    CommandId, CommittedVersion, Durability, RouteEpoch,
+    CommandId, CommittedVersion, Durability,
 };
 use crate::application::HandlerFuture;
 use crate::raft::version::CellVersionObservation;
 use crate::storage::{CommandInputs, CommandTransaction, ImmutableQuery, QueryFrame};
-use cellar_logic::{cell_group::CellHistory, NamespaceMode};
+use cellar_logic::{
+    cell_group::{CellHistory, RouteEpoch},
+    NamespaceMode,
+};
 use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
 use std::{
@@ -383,6 +386,16 @@ impl QueryContext<'_> {
         self.frame.storage()
     }
 
+    /// Read the named facet database from the same committed image selected
+    /// for this query. An absent facet returns `None`.
+    pub fn read_facet_database<T>(
+        &self,
+        path: &[&str],
+        callback: impl FnOnce(&super::FacetDatabase) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        crate::storage::raft_facets::read(self.frame.database().connection(), path, callback)
+    }
+
     /// Read only bytes present in this query's pinned committed generation.
     pub fn blob(&self, reference: super::RaftBlobReference) -> anyhow::Result<Vec<u8>> {
         crate::raft::effects::get_blob(
@@ -400,6 +413,10 @@ impl QueryContext<'_> {
         read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> anyhow::Result<T> {
         self.frame.database().query_row(sql, params, read)
+    }
+
+    pub(super) fn connection(&self) -> &rusqlite::Connection {
+        self.frame.database().connection()
     }
 }
 
@@ -453,6 +470,10 @@ impl CommandAdmission {
         matches!(self, Self::Event | Self::BindingEvent)
     }
 
+    pub(crate) fn is_binding(self) -> bool {
+        matches!(self, Self::Binding | Self::BindingEvent)
+    }
+
     pub(crate) fn validate_client(
         self,
         client: super::ClientId,
@@ -461,8 +482,7 @@ impl CommandAdmission {
         if self.is_system() {
             return Ok(());
         }
-        let binding = matches!(self, Self::Binding | Self::BindingEvent);
-        if binding != client.bytes().starts_with(b"RCB1") {
+        if self.is_binding() != client.bytes().starts_with(b"RCB1") {
             return Err(super::CommandFailure::UnsupportedCapability);
         }
         Ok(())
@@ -478,6 +498,7 @@ pub(crate) enum QueryAdmission {
     QueueOperator(super::Durability),
     QueueMetrics(super::Durability),
     BindingPrepare(super::Durability),
+    Operator(super::Durability),
 }
 
 impl QueryAdmission {
@@ -487,7 +508,8 @@ impl QueryAdmission {
             Self::Event(minimum)
             | Self::QueueOperator(minimum)
             | Self::QueueMetrics(minimum)
-            | Self::BindingPrepare(minimum) => Some(minimum),
+            | Self::BindingPrepare(minimum)
+            | Self::Operator(minimum) => Some(minimum),
         }
     }
 }
@@ -530,11 +552,15 @@ pub struct RaftClass {
     outbox: Option<Arc<super::RaftOutbox>>,
     cell_factory: Option<Arc<CellRpcFactory>>,
     filesystem: Option<crate::application::filesystem::Policy>,
+    event_log: Option<crate::application::event_log::Policy>,
+    cell_storage: Option<crate::application::cell_storage::Capabilities>,
     providers: Arc<crate::application::container_bindings::ProviderDeclarations>,
     provider_supervision: Option<Arc<crate::application::container_supervision::Supervision>>,
     container_adapter: Option<Arc<crate::application::containers::backend::Binding>>,
     sandbox_catalog: bool,
     sandbox_execution: bool,
+    sse: bool,
+    facet_factories: Arc<crate::application::facets::FactoryMap>,
 }
 
 impl RaftClass {
@@ -565,7 +591,7 @@ impl RaftClass {
         Self::definition(
             crate::deploy::QUEUE_CLASS.into(),
             1,
-            Sha256::digest(b"cellar-raft-queue-service-1").into(),
+            Sha256::digest(b"cellar-raft-queue-service-clock-1").into(),
         )
     }
 
@@ -619,7 +645,8 @@ impl RaftClass {
         compiled: [u8; 32],
     ) -> Result<Self, RegistrationError> {
         let mut digest = Sha256::new();
-        digest.update(b"cellar-raft-workflow-quorum-journal-service-1");
+        // Older writers collapsed distinct UTF-16 names into one journal key.
+        digest.update(b"cellar-raft-workflow-quorum-exact-step-journal-service-1");
         digest.update(compiled);
         Self::definition(
             crate::deploy::workflow_class(script),
@@ -665,10 +692,14 @@ impl RaftClass {
             outbox: None,
             cell_factory: None,
             filesystem: None,
+            event_log: None,
+            cell_storage: None,
             providers: Arc::default(),
             container_adapter: None,
             sandbox_catalog: false,
             sandbox_execution: false,
+            sse: false,
+            facet_factories: Arc::default(),
             provider_supervision: None,
         };
         class.bind_command_manifest();
@@ -721,17 +752,67 @@ impl RaftClass {
         Ok(self)
     }
 
-    fn configure_filesystem(
+    /// Enable a transactional event log for this class. The policy and log
+    /// format participate in namespace compatibility.
+    pub fn event_log(
+        mut self,
+        policy: crate::application::event_log::Policy,
+    ) -> Result<Self, RegistrationError> {
+        policy
+            .validate()
+            .map_err(|_| RegistrationError::Invalid("event log policy"))?;
+        if self.event_log.is_some() {
+            return Err(RegistrationError::Invalid("duplicate event log capability"));
+        }
+        self.event_log = Some(policy);
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    /// Enable checked root-cell KV, SQL or workflow views. These declarations
+    /// participate in Raft class compatibility.
+    pub fn cell_storage(
+        mut self,
+        capabilities: crate::application::cell_storage::Capabilities,
+    ) -> Result<Self, RegistrationError> {
+        capabilities
+            .validate()
+            .map_err(|_| RegistrationError::Invalid("cell storage policy"))?;
+        if self.cell_storage.is_some() {
+            return Err(RegistrationError::Invalid(
+                "duplicate cell storage declaration",
+            ));
+        }
+        self.cell_storage = Some(capabilities);
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    fn has_local_storage_policy(&self) -> bool {
+        self.filesystem.is_some() || self.event_log.is_some() || self.cell_storage.is_some()
+    }
+
+    fn configure_local_storage(
         &self,
         storage: &crate::application::Storage,
         identity: &CellHistory,
         read_only: bool,
     ) {
-        *storage.resources().filesystem_policy.lock().unwrap() =
-            self.filesystem.map(|mut policy| {
-                policy.read_only |= read_only;
-                crate::application::filesystem::RaftPolicy::new(policy, identity)
-            });
+        if let Some(mut policy) = self.filesystem {
+            policy.read_only |= read_only;
+            *storage.resources().filesystem_policy.lock().unwrap() = Some(
+                crate::application::filesystem::RaftPolicy::new(policy, identity),
+            );
+        }
+        if let Some(policy) = self.event_log {
+            storage.resources().event_log_policy.get_or_init(|| policy);
+        }
+        if let Some(capabilities) = self.cell_storage {
+            storage
+                .resources()
+                .cell_storage
+                .get_or_init(|| capabilities);
+        }
     }
 
     /// Register schema initialization for shared-group enrollment. The digest
@@ -780,9 +861,11 @@ impl RaftClass {
                 .durable_callbacks
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if self.filesystem.is_some() {
+        if self.has_local_storage_policy() {
             let storage = transaction.storage()?;
-            self.configure_filesystem(&storage, cell, false);
+            self.configure_local_storage(&storage, cell, false);
+        }
+        if self.filesystem.is_some() {
             crate::storage::filesystem::initialize(
                 crate::storage::RAFT_STORAGE_SCOPE,
                 crate::application::limits::current().filesystem,
@@ -835,6 +918,22 @@ impl RaftClass {
         Arc::make_mut(&mut self.providers).insert(name, declaration);
         self.bind_command_manifest();
         Ok(self)
+    }
+
+    /// Admit the canonical identity supplied by a host-configured provider.
+    #[doc(hidden)]
+    pub fn provider_binding_identity(
+        self,
+        identity: crate::application::containers::BackendIdentity,
+    ) -> Result<Self, RegistrationError> {
+        let digest = hex::decode(&identity.configuration_digest)
+            .map_err(|_| RegistrationError::Invalid("provider binding digest"))?
+            .try_into()
+            .map_err(|_| RegistrationError::Invalid("provider binding digest"))?;
+        if identity.configuration_digest != hex::encode(digest) {
+            return Err(RegistrationError::Invalid("provider binding digest"));
+        }
+        self.provider_binding(identity.binding, identity.provider, digest)
     }
 
     /// Attach the ordinary Context.container API to a host-selected adapter.
@@ -1254,7 +1353,7 @@ impl RaftClass {
         self.system_commands.insert(
             super::native_work::OPERATION.into(),
             Command {
-                digest: Sha256::digest(b"cellar-native-work-alarm-failure-retry-1").into(),
+                digest: Sha256::digest(b"cellar-native-work-alarm-deadlines-1").into(),
                 handler: CommandHandler::NativeWork,
             },
         );
@@ -1342,6 +1441,49 @@ impl RaftClass {
             .is_some_and(|command| matches!(command.handler, CommandHandler::NativeWebSocket))
     }
 
+    /// Allow long-lived SSE responses to be owned by the ingress process.
+    /// Enable `cell_websockets` first to register the shared session leases.
+    pub fn cell_sse(mut self) -> Result<Self, RegistrationError> {
+        if !self.has_websockets() || self.sse {
+            return Err(RegistrationError::Invalid(
+                "SSE requires one declaration after cell_websockets",
+            ));
+        }
+        self.sse = true;
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    /// Admit a named facet factory under this parent's deployment schema.
+    /// Change the digest whenever the child database's contract changes.
+    pub fn facet_class(
+        mut self,
+        name: impl Into<String>,
+        digest: [u8; 32],
+        factory: impl Fn(
+                crate::application::Context,
+                &crate::application::CellIdentity,
+            ) -> anyhow::Result<Arc<dyn crate::application::Cell>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Self, RegistrationError> {
+        let name = name.into();
+        validate_name(&name)?;
+        if crate::deploy::is_reserved_class(&name) || digest == [0; 32] {
+            return Err(RegistrationError::Invalid("facet factory"));
+        }
+        if self.facet_factories.contains_key(&name) {
+            return Err(RegistrationError::Duplicate(name));
+        }
+        if self.facet_factories.len() == crate::storage::raft_facets::CHILDREN {
+            return Err(RegistrationError::Limit);
+        }
+        Arc::make_mut(&mut self.facet_factories).insert(name, (digest, Arc::new(factory)));
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
     pub(crate) fn binding_contract(&self, operation: &str) -> Option<OperationContract> {
         if (self.name == crate::deploy::SQL_CLASS
             && operation == crate::application::sql::operator::METHOD)
@@ -1390,10 +1532,26 @@ impl RaftClass {
             .flatten()
     }
 
-    pub(crate) fn kv_inline_read_contract(&self) -> Option<OperationContract> {
-        (self.name == crate::deploy::KV_CLASS)
-            .then(|| self.contract(crate::application::kv::read::OPERATION))
-            .flatten()
+    pub(crate) fn kv_inline_read_contract(&self, method: &str) -> Option<OperationContract> {
+        use crate::application::kv::read;
+        if self.name != crate::deploy::KV_CLASS {
+            return None;
+        }
+        self.contract(match method {
+            "__kvGet" => read::OPERATION,
+            "__kvList" => read::LIST_OPERATION,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_kv_inline_read_contract(&self, candidate: &OperationContract) -> bool {
+        use crate::application::kv::read;
+        self.name == crate::deploy::KV_CLASS
+            && matches!(
+                candidate.operation.as_str(),
+                read::OPERATION | read::LIST_OPERATION
+            )
+            && self.contract(&candidate.operation).as_ref() == Some(candidate)
     }
 
     pub(crate) fn workflow_operator_contract(&self) -> Option<OperationContract> {
@@ -1536,6 +1694,14 @@ impl RaftClass {
             .and_then(|factory| factory.queue_ownership(scope))
     }
 
+    pub(crate) fn queue_redrives_from(&self, queue: &str, dead_letter: &str) -> bool {
+        self.name == crate::deploy::QUEUE_CLASS
+            && self
+                .cell_factory
+                .as_ref()
+                .is_some_and(|factory| factory.queue_redrives_from(queue, dead_letter))
+    }
+
     pub(crate) fn allows_cell_binding(&self, scope: &str) -> bool {
         self.cell_factory
             .as_ref()
@@ -1562,11 +1728,15 @@ impl RaftClass {
             outbox: self.outbox.clone(),
             cell_factory: self.cell_factory.clone(),
             filesystem: self.filesystem,
+            event_log: self.event_log,
+            cell_storage: self.cell_storage,
             providers: self.providers.clone(),
             provider_supervision: self.provider_supervision.clone(),
             container_adapter: self.container_adapter.clone(),
             sandbox_catalog: self.sandbox_catalog,
             sandbox_execution: self.sandbox_execution,
+            sse: self.sse,
+            facet_factories: self.facet_factories.clone(),
         }
     }
 
@@ -1631,6 +1801,20 @@ impl RaftClass {
             }
             class.cell_factory =
                 Some(factory.configured(configuration, class.has_native_callbacks()));
+            if class.event_source_configuration().is_some()
+                && !crate::deploy::is_reserved_class(&class.name)
+            {
+                // Outbox administration enters the owning turn through the
+                // private event command; only host-minted admission selects it.
+                let contract = super::native_event_rpc::contract(&class.name);
+                class.system_commands.insert(
+                    contract.operation,
+                    Command {
+                        digest: contract.digest,
+                        handler: CommandHandler::NativeEventRpc,
+                    },
+                );
+            }
             if configuration.has_cell_bindings() && !crate::deploy::is_reserved_class(&class.name) {
                 class.queries.insert(
                     super::sql_ingress_identity::OPERATION.into(),
@@ -1694,7 +1878,9 @@ impl RaftClass {
                 "sandbox class cannot expose business RPC or queries",
             ));
         }
-        if self.uses_cell_factory() && self.cell_factory.is_none() {
+        if (self.uses_cell_factory() || !self.facet_factories.is_empty())
+            && self.cell_factory.is_none()
+        {
             return Err(RegistrationError::UnsupportedFactory(self.name.clone()));
         }
         Ok(())
@@ -1785,8 +1971,8 @@ impl RaftClass {
             CommandHandler::NativeWebSocket => CellRpcMethod::WebSocket,
             CommandHandler::Registered(_) => return Err(RegistrationError::KindMismatch.into()),
         };
-        if self.filesystem.is_some() {
-            self.configure_filesystem(&transaction.storage()?, target.cell, false);
+        if self.has_local_storage_policy() {
+            self.configure_local_storage(&transaction.storage()?, target.cell, false);
         }
         if !self.providers.is_empty() {
             let storage = transaction.storage()?;
@@ -1845,6 +2031,16 @@ impl RaftClass {
             }
         }
         let storage = transaction.storage()?;
+        if !self.facet_factories.is_empty() {
+            let admitted = storage
+                .resources()
+                .facet_factories
+                .get_or_init(|| self.facet_factories.clone());
+            anyhow::ensure!(
+                Arc::ptr_eq(admitted, &self.facet_factories),
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         storage
             .resources()
             .sandbox_catalog
@@ -1857,6 +2053,10 @@ impl RaftClass {
             .resources()
             .websockets
             .store(self.has_websockets(), std::sync::atomic::Ordering::Release);
+        storage
+            .resources()
+            .sse
+            .store(self.sse, std::sync::atomic::Ordering::Release);
         match &self.container_adapter {
             Some(binding) => {
                 let installed = storage
@@ -1986,6 +2186,18 @@ impl RaftClass {
                 super::CommandFailure::UnsupportedCapability
             );
         }
+        if id
+            .client
+            .bytes()
+            .starts_with(super::super::kv::EDIT_IDENTITY_PREFIX)
+        {
+            anyhow::ensure!(
+                self.name == crate::deploy::KV_CLASS
+                    && contract.operation == super::super::kv::OPERATOR
+                    && !nonce,
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         let ingress_class = matches!(
             self.name.as_str(),
             crate::deploy::SQL_CLASS
@@ -2100,13 +2312,6 @@ impl RaftClass {
     /// System operations are absent from public discovery and normal command
     /// validation. Only the node's owned business-feature adapters use them.
     pub(crate) fn system_contract(&self, operation: &str) -> Option<OperationContract> {
-        if operation == crate::raft::receipts::SETTLE_INVOCATION && self.uses_cell_factory() {
-            return Some(OperationContract {
-                operation: operation.into(),
-                kind: OperationKind::Command,
-                digest: Sha256::digest(operation.as_bytes()).into(),
-            });
-        }
         if self.has_binding_maintenance() {
             if operation == crate::raft::execution::binding_seal::OPERATION {
                 return Some(crate::raft::execution::binding_seal::contract());
@@ -2118,6 +2323,8 @@ impl RaftClass {
                 operation,
                 crate::storage::raft_binding_recovery::CLAIM
                     | crate::storage::raft_binding_recovery::SETTLE
+                    | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                    | crate::storage::raft_binding_recovery::SETTLE_ARMED
                     | crate::storage::raft_binding_recovery::CONFIRM
             ) {
                 let domain = if operation == crate::storage::raft_binding_recovery::CLAIM {
@@ -2161,6 +2368,14 @@ impl RaftClass {
             .map(|_| super::native_queue_query::contract())
     }
 
+    /// Present for every class that constructs cells; filesystem browsing
+    /// within it still requires a registered filesystem policy.
+    pub(crate) fn operator_query_contract(&self) -> Option<OperationContract> {
+        self.cell_factory
+            .as_ref()
+            .map(|_| super::native_operator_query::contract())
+    }
+
     pub(crate) fn queue_metrics_query_contract(&self) -> Option<OperationContract> {
         (self.name == crate::deploy::QUEUE_CLASS
             && self.binding_contract("__queueMetrics").is_some())
@@ -2190,6 +2405,12 @@ impl RaftClass {
                 Ok(())
             }
             QueryAdmission::QueueMetrics(_) => Err(RegistrationError::ContractMismatch),
+            QueryAdmission::Operator(_)
+                if self.operator_query_contract().as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            QueryAdmission::Operator(_) => Err(RegistrationError::ContractMismatch),
             QueryAdmission::BindingPrepare(_)
                 if self.has_binding_maintenance()
                     && *contract
@@ -2244,6 +2465,10 @@ impl RaftClass {
             .any(|name| name != super::native_container_outbound::OPERATION)
             || self.has_binding_maintenance()
             || self.uses_cell_factory()
+    }
+
+    pub(crate) fn has_invocation_expiry(&self) -> bool {
+        self.uses_cell_factory()
     }
 
     pub(crate) fn has_binding_maintenance(&self) -> bool {
@@ -2323,19 +2548,6 @@ impl RaftClass {
             digest: request.contract_digest,
         };
         self.validate_system_operation(&contract)?;
-        if contract.operation == crate::raft::receipts::SETTLE_INVOCATION {
-            let _guard = CallbackGuard::enter()?;
-            anyhow::ensure!(input.len() <= 256, super::CommandFailure::Overloaded);
-            let key = serde_json::from_slice(input)?;
-            let connection = transaction.framework()?;
-            let settled = crate::raft::receipts::settle_invocation(
-                &connection,
-                key,
-                request.durability,
-                transaction.inputs().now_unix_millis,
-            )?;
-            return Ok(vec![u8::from(settled)]);
-        }
         if contract.operation == crate::raft::execution::binding_seal::OPERATION {
             let _guard = CallbackGuard::enter()?;
             return crate::raft::execution::binding_seal::execute(
@@ -2364,6 +2576,8 @@ impl RaftClass {
             contract.operation.as_str(),
             crate::storage::raft_binding_recovery::CLAIM
                 | crate::storage::raft_binding_recovery::SETTLE
+                | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                | crate::storage::raft_binding_recovery::SETTLE_ARMED
                 | crate::storage::raft_binding_recovery::CONFIRM
         ) {
             let _guard = CallbackGuard::enter()?;
@@ -2381,7 +2595,10 @@ impl RaftClass {
                     &serde_json::from_slice(input)?,
                     request,
                 )?;
-                return Ok(vec![u8::from(claimed)]);
+                if claimed != crate::storage::raft_binding_recovery::ClaimOutcome::Gone {
+                    transaction.pin_binding_receipt(request.id)?;
+                }
+                return Ok(vec![claimed as u8]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
                 crate::storage::raft_binding_recovery::confirm(
@@ -2394,14 +2611,16 @@ impl RaftClass {
                 return Ok(vec![1]);
             }
             let settlement = serde_json::from_slice(input)?;
-            crate::storage::raft_binding_recovery::settle(
+            if crate::storage::raft_binding_recovery::settle(
                 &connection,
                 scope,
                 origin,
                 request.durability,
                 &settlement,
                 request,
-            )?;
+            )? {
+                transaction.pin_binding_receipt(request.id)?;
+            }
             return Ok(vec![1]);
         }
         self.invoke_registered_command(
@@ -2462,8 +2681,8 @@ impl RaftClass {
             return result;
         };
         let _guard = CallbackGuard::enter()?;
-        if self.filesystem.is_some() {
-            self.configure_filesystem(&transaction.storage()?, target.cell, false);
+        if self.has_local_storage_policy() {
+            self.configure_local_storage(&transaction.storage()?, target.cell, false);
         }
         callback(
             &CommandContext {
@@ -2535,8 +2754,8 @@ impl RaftClass {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = CallbackGuard::enter()?;
             QueryFrame::run(database, |frame| {
-                if self.filesystem.is_some() {
-                    self.configure_filesystem(&frame.storage(), identity, true);
+                if self.has_local_storage_policy() {
+                    self.configure_local_storage(&frame.storage(), identity, true);
                 }
                 let context = QueryContext {
                     identity,
@@ -2560,6 +2779,11 @@ impl RaftClass {
                     QueryAdmission::QueueMetrics(_) => {
                         super::native_queue_metrics::invoke(&context, input)
                     }
+                    QueryAdmission::Operator(_) => super::native_operator_query::invoke(
+                        &context,
+                        input,
+                        self.filesystem.is_some(),
+                    ),
                     QueryAdmission::BindingPrepare(_) => {
                         // This reader uses the selected SQL worker's current
                         // quorum grant rather than a registered application callback.
@@ -2583,11 +2807,20 @@ impl RaftClass {
         let mut hash = Sha256::new();
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
-        hash.update(b"raft-receipt-owner-target-reservation-1");
+        hash.update(b"raft-receipt-owner-reserved-due-index-1");
+        hash.update(b"raft-binding-recovery-receipt-pin-1");
+        hash.update(b"raft-system-owner-floor-reservation-1");
+        hash.update(b"raft-fixed-invocation-expiry-checkpoint-1");
+        hash.update(b"raft-fixed-target-reservation-checkpoint-1");
+        hash.update(b"raft-source-recovery-receipt-bank-1");
         if self.uses_cell_factory() {
-            hash.update(crate::raft::receipts::SETTLE_INVOCATION.as_bytes());
+            hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");
             hash.update(b"binding-recovery-receipts-1");
+            hash.update(b"binding-source-reserved-arm-storage-1");
+            hash.update(b"binding-source-compact-recovery-reference-1");
+            hash.update(b"binding-source-fixed-destination-key-1");
+            hash.update(b"binding-source-intent-rowid-1");
         }
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");
@@ -2625,9 +2858,35 @@ impl RaftClass {
             hash.update(policy.creation_mask.to_be_bytes());
             hash.update([u8::from(policy.read_only)]);
         }
+        if let Some(policy) = self.event_log {
+            hash.update(b"cell-event-log-1");
+            hash.update(policy.retained_records.to_be_bytes());
+            hash.update(policy.max_record_bytes.to_be_bytes());
+        }
+        if let Some(capabilities) = self.cell_storage {
+            hash.update(b"cell-storage-1");
+            hash.update([
+                u8::from(capabilities.kv),
+                u8::from(capabilities.sql),
+                u8::from(capabilities.workflow.is_some()),
+            ]);
+            if let Some(policy) = capabilities.workflow {
+                hash.update(policy.max_instances.to_be_bytes());
+                hash.update(policy.max_payload_bytes.to_be_bytes());
+            }
+        }
         if self.has_native_ingress() {
             hash.update(b"native-cell-ingress-1");
             hash.update(super::sql_ingress_identity::native_digest());
+        }
+        if !self.facet_factories.is_empty() {
+            hash.update(b"native-cell-facet-factories-1");
+            hash.update((self.facet_factories.len() as u16).to_be_bytes());
+            for (name, (digest, _)) in self.facet_factories.iter() {
+                hash.update((name.len() as u16).to_be_bytes());
+                hash.update(name.as_bytes());
+                hash.update(digest);
+            }
         }
         if let Some(initializer) = &self.initializer {
             hash.update(b"initializer-1");
@@ -2704,13 +2963,19 @@ impl RaftClass {
         if self.has_websockets() {
             hash.update(b"native-cell-shared-websocket-sessions-1");
         }
+        if self.sse {
+            hash.update(b"native-cell-shared-sse-sessions-1");
+        }
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");
             hash.update(crate::raft::execution::binding_seal::contract().digest);
+            hash.update(crate::raft::execution::binding_seal::prepare_query_contract().digest);
             hash.update(crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN);
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::SETTLE_ABORT.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::SETTLE_ARMED.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
-            hash.update(b"binding-settlement-confirmation-1");
+            hash.update(b"binding-dispatch-checkpoint-and-settlement-confirmation-1");
         }
         if !self.system_commands.is_empty() {
             hash.update(b"system-commands-1");

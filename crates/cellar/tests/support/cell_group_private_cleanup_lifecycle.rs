@@ -3,6 +3,10 @@
 //! Original waiter expiry and real cleanup failure keep their physical owner.
 
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupControllerError, RaftCellsOperator, RaftCloseError, RaftExtentUsage,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{Node, NodeOutcome, ShutdownMode};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io};
@@ -209,7 +213,7 @@ async fn media(
 }
 
 fn held(host: &RaftCells, rooted: bool) -> Result<Option<RaftExtentUsage>> {
-    let usage = host.resource_usage();
+    let usage = RaftCellsOperator::new(host).resource_usage();
     let sql = usage.sql.context("held SQL observer")?;
     ensure!(
         sql.active_cells == 1 && sql.retained_bytes > 0,
@@ -237,7 +241,7 @@ async fn close_all(nodes: Vec<Node>, hosts: &[RaftCells]) -> Vec<Closed> {
     let mut rows = Vec::new();
     for (node, (owner, host)) in nodes.into_iter().zip(hosts).enumerate() {
         let outcome = owner.shutdown(ShutdownMode::Preserve).await;
-        let report = host.close().await;
+        let report = RaftCellsOperator::new(host).close().await;
         eprintln!(
             "PRIVATE_CLEANUP_LIFECYCLE_CLOSE {}",
             json!({
@@ -268,7 +272,7 @@ fn validate_close(rows: &[Closed], hosts: &[RaftCells], cut: Cut) -> Result<()> 
             "unexpected joined node {} outcome: {outcome:?}",
             row.node
         );
-        let sql = hosts[row.node]
+        let sql = RaftCellsOperator::new(&hosts[row.node])
             .resource_usage()
             .sql
             .context("joined SQL observer unavailable")?;
@@ -314,8 +318,8 @@ fn validate_close(rows: &[Closed], hosts: &[RaftCells], cut: Cut) -> Result<()> 
                         matches!(error.as_ref(), ExecutionError::Storage(_))
                     }
                     Some(CellGroupControllerError::Command(error)) => matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Execution(ExecutionError::Storage(_))
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Execution(ExecutionError::Storage(_)))
                     ),
                     _ => false,
                 };
@@ -346,7 +350,7 @@ async fn run(
         let group = cluster.history;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         if leader != 0 {
-            cluster.hosts[leader].group(group)?.transfer_leader(MemberId::new(1)?).await?;
+            RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?.transfer_leader(MemberId::new(1)?).await?;
         }
         cellar::asyncrt::timeout(TIMEOUT, async {
             while managed_fixture::leader(&cluster.hosts, group).await? != 0 {
@@ -403,7 +407,7 @@ async fn run(
                     held(&cluster.hosts[0], rooted)?;
                     observations.lock().unwrap().held_after_deadline = true;
                 } else {
-                    let handle = cluster.hosts[0].group(group)?;
+                    let handle = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?;
                     let status = handle.replication_status(TIMEOUT).await?;
                     handle.transfer_leadership(LeadershipTransfer {
                         target: MemberId::new(2)?, expected_term: status.term,
@@ -419,11 +423,11 @@ async fn run(
                     cellar::asyncrt::timeout(TIMEOUT, finished.notified()).await.context("original cleanup error response")?;
                     ensure!(injected.load(Ordering::Acquire), "real I/O failure hook never returned its error");
                     cellar::asyncrt::timeout(TIMEOUT, async {
-                        while cluster.hosts[0].resource_usage().host.controller.quarantined_groups != 1 {
+                        while RaftCellsOperator::new(&cluster.hosts[0]).resource_usage().host.controller.quarantined_groups != 1 {
                             cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                         }
                     }).await.context("failed producer quarantine")?;
-                    let usage = cluster.hosts[0].resource_usage();
+                    let usage = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage();
                     ensure!(!usage.host.controller.closing && usage.host.controller.retained_commands >= 1, "failed producer metadata was discarded");
                     observations.lock().unwrap().quarantined = true;
                     if rooted {
@@ -467,9 +471,9 @@ async fn run(
         let error = result.err().context("faulted original request acknowledged success")?;
         ensure!(error.command == options.id && error.ambiguous, "lost or failed cleanup invented a definitive noncommit");
         if cut == Cut::WaiterDeadline {
-            ensure!(matches!(error.cause.as_ref(), CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)), "original timeout lost its typed deadline cause: {error:#}");
+            ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))), "original timeout lost its typed deadline cause: {error:#}");
         } else {
-            let CellDispatchError::Execution(ExecutionError::Storage(cause)) = error.cause.as_ref() else {
+            let Some(DispatchFault::Execution(ExecutionError::Storage(cause))) = dispatch_fault(error.cause.as_ref()) else {
                 anyhow::bail!("real cleanup error lost its typed storage cause: {error:#}");
             };
             if rooted {

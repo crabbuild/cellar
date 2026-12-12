@@ -30,9 +30,13 @@ cellar.workspace = true
 cellar-egress.workspace = true
 cellar-ltx.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["dir", "user"] }
+object_store.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "net", "io-util"] }
@@ -43,7 +47,6 @@ tar.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 async-trait.workspace = true
-object_store.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

@@ -72,3 +72,55 @@ fn queue_inspection_requires_its_private_class_admission() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn redrive_relationship_comes_from_the_exact_consumer_declaration() -> Result<()> {
+    use super::super::{native_services, AdmittedCellConfiguration, NativeCellConfiguration};
+    use crate::engine_api::queue_cell_scope;
+    use std::sync::Arc;
+
+    let mut consumer = NativeCellConfiguration::default().options("consumer");
+    for (queue, dead_letter_queue) in [
+        ("jobs", Some("dead")),
+        ("other-jobs", Some("other-dead")),
+        ("irrelevant", None),
+    ] {
+        consumer
+            .queue_consumers
+            .push(crate::protocol::QueueConsumerConfig {
+                queue: queue.into(),
+                max_batch_size: 1,
+                max_batch_timeout: 0,
+                max_retries: 1,
+                dead_letter_queue: dead_letter_queue.map(str::to_owned),
+                max_concurrency: None,
+                retry_delay: None,
+            });
+    }
+    let mut storage = NativeCellConfiguration::default().options("storage");
+    storage
+        .queue_bindings
+        .push(crate::engine_api::QueueBinding {
+            environment: "DLQ".into(),
+            queue: "dead".into(),
+            delivery_delay: 0,
+        });
+    let variant = |options| {
+        native_services::queue_service(
+            &AdmittedCellConfiguration::from_options(options)?,
+            Arc::new(|_, _| Box::pin(async { Ok(crate::application::Output::Done) })),
+        )
+    };
+    let consumer = variant(&consumer)?;
+    let storage = variant(&storage)?;
+    let jobs = queue_cell_scope("jobs");
+    let dead = queue_cell_scope("dead");
+    assert_eq!(storage.queue_ownership(&dead), Some(true));
+    assert!(!storage.allows_cell_binding(&jobs));
+    assert!(consumer.queue_redrives_from(&jobs, &dead));
+    assert!(!consumer.queue_redrives_from(&queue_cell_scope("other-jobs"), &dead));
+    assert!(!consumer.queue_redrives_from(&queue_cell_scope("irrelevant"), &dead));
+    assert!(!consumer.queue_redrives_from(&jobs, &queue_cell_scope("other-dead")));
+    assert!(!storage.queue_redrives_from(&jobs, &dead));
+    Ok(())
+}

@@ -138,6 +138,17 @@ Activation pins both generation and shared-cell factory
 bindings after proof. Superseded activation completions cannot reopen or cancel a
 newer source latch; an already pinned generation cannot adopt a recreated ID.
 
+The compiled definitions also contribute to the reserved broker and catalog
+initializer digests. Replacing a retired resource's ID changes that namespace
+contract at startup. Same-name recreation over a retained catalog still needs a
+compatible provisioning transition that keeps its retired-resource receipts and
+preserves the previous generation's pin. Within the catalog, compiled
+provisioning and explicit configuration share the live-name and history caps.
+An incarnation keeps its name through terminal cleanup. A configuration by
+exact ID continues to address its original catalog row, including after the
+name resolves to an active replacement. Name resolution adopts a replacement
+only after its catalog state becomes active.
+
 Embedded shared-event nodes return a control-capable handle with public ingress
 closed. After installing Raft and provisioning the declared stream/catalog groups,
 the owner calls `Node::activate_event_resources`. The daemon activates after its
@@ -147,12 +158,39 @@ scheduler, command/result and source image capacity; a SQL-only profile refuses
 instead of receiving larger limits. This candidate still requires its public RF3
 and RustFS qualification; these API paths are not family acceptance evidence.
 
+The first activation runs under the node's operation deadline. If it fails or
+the deadline elapses, `Node::activate_event_resources` returns that error and
+the generation's readiness latch records it. The node's run loop waits on that
+latch, so the error ends the loop. Ending the loop closes the node's registered
+Raft host, so the node stops voting in every group it hosts, not only the event
+groups. Public ingress never opens: the loop accepts public connections and
+external ingress only after activation succeeds. The embedded node then shuts
+down its execution domain, and a later call fails with `node is closing`.
+Dropping the call before it returns has the same effect; the latch then
+records `event resource activation cancelled`. The daemon runs the same
+activation inside its run loop, so the same failure closes its Raft host and
+the daemon exits with the error. A failed reload leaves the node on its current
+generation. Activating an already active generation again, or calling
+`RaftCells::activate_event_generation`, returns the error without ending a run
+loop; that generation's event bindings refuse with `Unavailable` until an
+activation succeeds. [Node run loop](../../../../crates/cellar/node/driver.rs),
+[activation](../../../../crates/cellar/node/event_resources.rs)
+
 Reuse existing stream, subscription and catalog state machines. Qualify
 publication/read, lease fetch, inbox/sync/ack, retry/extend, configuration,
 retirement and operators. Long polling releases the writer between proven roots.
 Test interruption, leader replacement, retention, clocks, movement/wake, archive
 outage and fenced fresh-incarnation recovery with original event/receipt IDs.
 External effects still require receiver idempotency or reconciliation.
+
+The expanded retention drill checks that coordinated retirement refuses while a
+required subscription is behind, then retires the whole resource with explicit
+data-loss acknowledgment. It carries cleanup through broker leadership transfer
+and replays the exact terminal receipt through a replacement catalog leader.
+The retired resource refuses its prior cursor, acknowledgment and a new
+configuration revision for its closed ID. The earlier
+subscription recreation checks still run in the same fixture. The expanded
+native and RustFS results are pending.
 
 The [remaining priorities](remaining-work.md#primitive-delivery-priority) retain
 all primitive and CG-13/15/16 gates. This source checkpoint accepts no complete

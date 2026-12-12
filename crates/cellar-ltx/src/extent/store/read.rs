@@ -43,7 +43,7 @@ impl RootView {
         reservation: ScratchReservation,
     ) -> Result<ExtentFile, StoreError> {
         let result = (|| {
-            let (verified, proof) = {
+            let (verified, owed, proof) = {
                 let state = self.inner.state()?;
                 let entry = state.objects.get(&id).ok_or(StoreError::Missing)?;
                 if entry.bytes != u64::from(id.length()) {
@@ -51,6 +51,10 @@ impl RootView {
                 }
                 (
                     entry.persistence == ObjectPersistence::Durable,
+                    matches!(
+                        entry.persistence,
+                        ObjectPersistence::Written | ObjectPersistence::FileSynced
+                    ) && state.owed.owes_object(&id),
                     entry.read_proof.clone(),
                 )
             };
@@ -60,22 +64,28 @@ impl RootView {
             )?;
             // Restart clears persistence observations. Re-establish both
             // barriers before deriving a read capability from reopened bytes.
-            if !verified {
+            // An owed object was verified by this process and keeps its owed
+            // syncs: every chunk read rechecks its block proof, and durability
+            // follows only from the barrier.
+            if !verified && !owed {
                 file.sync_all()?;
                 self.inner.filesystem.sync_all(&self.inner.directory)?;
             }
-            let reused = verified && proof.is_some();
+            let trusted = verified || owed;
+            let reused = trusted && proof.is_some();
             let file = ExtentFile::from_local(
                 file,
                 reservation,
                 self.clone(),
                 id,
-                if verified { proof } else { None },
+                if trusted { proof } else { None },
             )?;
             if !reused {
                 let mut state = self.inner.state()?;
                 let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
-                entry.persistence = ObjectPersistence::Durable;
+                if !owed {
+                    entry.persistence = ObjectPersistence::Durable;
+                }
                 // Only complete verification can restore admission. A read
                 // reusing block hashes must not override another verifier's
                 // failure while this descriptor was being opened.

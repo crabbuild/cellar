@@ -2,9 +2,10 @@
 
 //! Public Workflow journals and streams across managed voter replacement and wake.
 use super::*;
-use cellar::sdk::fleet_operations::{
+use cellar::fleet::management::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
+use cellar::raft::hosting::RaftCellsOperator;
 use managed_fixture::movement;
 
 const STREAM_BYTES: usize = 128 * 1024 + 17;
@@ -78,7 +79,7 @@ async fn local_version(
         observed.served_by == MemberId::new(u64::try_from(node)? + 1)?,
         "replacement read escaped its local voter"
     );
-    ensure!(observed.served_by_node == cluster.hosts[node].identity());
+    ensure!(observed.served_by_node == RaftCellsOperator::new(&cluster.hosts[node]).identity());
     Ok(observed.version)
 }
 
@@ -115,7 +116,7 @@ async fn replace(
                 break;
             }
             Ok(_) => (),
-            Err(cellar::sdk::consensus::verification::FleetCatalogError::Unconfirmed) => {
+            Err(cellar::raft::verification::FleetCatalogError::Unconfirmed) => {
                 let cut = catalog.read(TIMEOUT).await?;
                 let pending = catalog.pending_reservations(&cut, TIMEOUT).await?;
                 ensure!(
@@ -136,7 +137,7 @@ async fn replace(
             > 0,
         "replacement never fetched an S3 archive payload"
     );
-    let membership = cluster.hosts[source]
+    let membership = RaftCellsOperator::new(&cluster.hosts[source])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -162,7 +163,7 @@ async fn replace(
 
 async fn park_and_wake(cluster: &ManagedCluster) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
-    let membership = cluster.hosts[leader]
+    let membership = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -200,7 +201,7 @@ async fn park_and_wake(cluster: &ManagedCluster) -> Result<()> {
     for member in voters {
         let node = usize::try_from(member.checked_sub(1).context("zero Workflow voter")?)?;
         ensure!(
-            !cluster.hosts[node]
+            !RaftCellsOperator::new(&cluster.hosts[node])
                 .group(cluster.history)?
                 .status()
                 .await?
@@ -255,8 +256,12 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         None => catalog_fault::Store::default(),
     });
     let signals = Arc::new(contract::Signals::default());
-    let (application, configuration) =
-        application_with_sink(signals.clone(), false, false, WORKFLOW_DEFINITION, None)?;
+    let (application, configuration) = application_with_sink(
+        signals.clone(),
+        false,
+        WORKFLOW_DEFINITION,
+        Some(Default::default()),
+    )?;
     let class = cellar::deploy::workflow_class(contract::SCRIPT);
     let mut fixture = Fixture::with_application(extents, &class, application, store).await?;
     fixture.configuration = Some(configuration);
@@ -338,12 +343,18 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 // Local telemetry does not populate a managed router. Keep the
                 // old log copy while waiting for its physical dispatch to join.
                 cellar::asyncrt::timeout(TIMEOUT, async {
-                    while removed.resource_usage().host.controller.groups != 0 {
+                    while RaftCellsOperator::new(removed)
+                        .resource_usage()
+                        .host
+                        .controller
+                        .groups
+                        != 0
+                    {
                         cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                     }
                 })
                 .await?;
-                removed
+                RaftCellsOperator::new(removed)
                     .group(cluster.history)
                     .context("removed member still retains its log")?;
                 let found = removed
@@ -374,7 +385,12 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     "removed member served the fresh quorum read"
                 );
                 ensure!(
-                    removed.resource_usage().host.controller.groups == 0,
+                    RaftCellsOperator::new(removed)
+                        .resource_usage()
+                        .host
+                        .controller
+                        .groups
+                        == 0,
                     "name discovery reattached the removed replica"
                 );
                 eprintln!("Removed-voter name lookup RustFS={real} extents={extents}: PASS");
@@ -407,7 +423,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         for (node, host) in cluster.hosts.iter().enumerate() {
             eprintln!(
                 "Workflow lifecycle failure resources: {}",
-                json!({"node":node,"resources":host.resource_usage(),"performance":host.performance()})
+                json!({"node":node,"resources":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})
             );
         }
     }

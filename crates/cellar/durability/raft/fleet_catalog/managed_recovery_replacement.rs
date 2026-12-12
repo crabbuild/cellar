@@ -181,8 +181,7 @@ impl FleetCatalog {
             .expected_directory_digest()
             .ok_or(FleetCatalogError::Conflict)?;
         if mutation.operation().bytes() != operation
-            || record.fence
-                != super::managed_recovery_fence::managed_fence_digest(intent.digest(), barrier)
+            || record.fence != self.managed_recovery_fence_digest(intent, barrier).await?
         {
             return Err(FleetCatalogError::PayloadConflict);
         }

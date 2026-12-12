@@ -138,12 +138,13 @@ async fn qualify_cut(real: bool, cut: Cut) -> Result<()> {
                 staged.context("DeleteIntent did not finish within its original request deadline")?;
             }
             // Framework confirmation cannot turn a partly executed business
-            // callback into a successful original result.
+            // callback into a successful original result. Past its deadline the
+            // shared effect owner settles that callback as Interrupted instead.
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
             let cell = cluster.hosts[leader].cell(history.clone())?;
             if let Some(original) = original {
-                let receipt = cell.receipt(CellReceiptRequest { id: original, contract: cell.contract("Run")?, input: serde_json::to_vec("MaintainRetirement")?, durability: Durability::S3 }, TIMEOUT).await;
-                ensure!(matches!(receipt.as_ref().err().map(AsRef::as_ref), Some(CellDispatchError::Execution(ExecutionError::Uncertain))), "framework confirmation fabricated a business completion");
+                let request = CellReceiptRequest { id: original, contract: cell.contract("Run")?, input: serde_json::to_vec("MaintainRetirement")?, durability: Durability::S3 };
+                binding_recovery::interrupted_receipt(&cell, &request).await?;
             }
             route.factory_refused.store(false, Ordering::Release);
             let method = match cut { Cut::LostArchiveProof => "ReadRetirement", Cut::AutonomousDelete => "Read" };

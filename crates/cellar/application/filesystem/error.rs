@@ -79,6 +79,10 @@ impl Error {
         }
     }
 
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
     pub(crate) fn with_code(mut self, code: &'static str) -> Self {
         self.code = code;
         self

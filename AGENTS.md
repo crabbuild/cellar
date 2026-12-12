@@ -85,34 +85,35 @@ belong in the crate's `tests/` directory. `cargo check-layout` enforces the layo
 workflows define feature modes. Keep dependencies centralized in the workspace
 manifest and Cargo builds locked.
 
-Agents build concurrently in separate checkouts and share one compiler cache.
-The development machine's Cargo configuration supplies sccache, a per-checkout
-build directory on the workspace volume, non-incremental builds and a job limit
-per Cargo process; [shared local builds](docs/19-testing-qualification.md#shared-local-builds)
-describes that setup. Keep builds identical across checkouts:
+Local builds use [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo
+fork; `cargo -V` names it. Every checkout and worktree shares one build
+directory, `~/.cargo/targets/cellar-<hash>/`, and registry and Git dependencies
+build once in `~/.cargo/targets/shared-deps/`. Cargo collects both on its own.
+Keep builds off the Mac's internal disk: `~/.cargo/targets` links to
+`/Volumes/Workspace/CrabBuild/cargo-targets`, so `df -h ~/.cargo/targets/` must
+show `/Volumes/Workspace`; if it does not, or the volume is unmounted, stop and
+report. The one-time host setup is in
+[shared local builds](docs/19-testing-qualification.md#shared-local-builds).
 
-- Run Cargo from the checkout with its default target directory. Do not export
-  `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL` or other `CARGO_*` variables, or vary
-  `RUSTFLAGS` or the toolchain: sccache hashes them into its cache keys, so one
-  checkout-specific value can rebuild every dependency. Use `--target-dir` or
-  `--config` options instead. `CARGO_BUILD_JOBS` is safe to set.
-- Iterate with `cargo check` or `cargo clippy`, using CI's feature selections.
-  Build, test or run executables only when the change needs them. Keep the job
-  limit; lower it with `-j N` or run long builds under `nice`.
-- When iterating on `crates/cellar`, add `--config build.incremental=true` to
-  every Cargo command in that checkout. Without it each edit recompiles the
-  whole crate. Only workspace crates become incremental, so dependencies stay
-  shared; switching the option on and off rebuilds the workspace crates.
+- Run Cargo without directory overrides; the fork ignores `CARGO_TARGET_DIR`,
+  `--target-dir`, `build.target-dir` and `build.build-dir`. Binaries still
+  appear in the checkout's `./target`, the `target_directory` that
+  `cargo metadata` reports; check that scripts look for them there. Put scratch
+  and qualification checkouts under `$HOME/Workspace`, on the volume.
+- Keep build inputs identical so worktrees reuse each other's builds: the pinned
+  toolchain, `--locked`, CI's feature selections, and no `RUSTFLAGS` or
+  `CARGO_PROFILE_*` overrides beyond the CI settings a qualification runbook
+  names.
+- Iterate with `cargo check` or `cargo clippy`. Build, test or run executables
+  only when the change needs them. Keep the job limit; lower it with `-j N` or
+  run long builds under `nice`.
 - Run focused `--lib` and named `--test` targets with `cargo nextest run`, adding
   `--test-threads=1` where CI runs serially. Use `cargo test` for doctests and
   `harness = false` targets, which cannot answer nextest's test listing.
-- Do not start rust-analyzer or other background Cargo work in agent checkouts.
-- Run `cargo clean` in a checkout before removing it; this also deletes its
-  build directory. Never reuse or clean another checkout's artifacts.
-
-Qualification runbooks may export their own target directory or CI's
-`CARGO_PROFILE_*` settings; follow them as written, although their builds share
-less of the cache.
+- Do not start rust-analyzer, `cargo watch`, `bacon` or other background Cargo
+  work in agent checkouts.
+- Never run a bare `cargo clean`: it deletes the build directory that every
+  worktree shares. Use `cargo clean -p <crate>` only when a task requires it.
 
 ```sh
 cargo format --check

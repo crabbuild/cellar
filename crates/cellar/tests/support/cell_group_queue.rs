@@ -3,6 +3,11 @@
 //! Ordinary Queue producer, callback, settlement and autonomous restart on RF3.
 
 use super::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
+    RaftManagedFirstGroupRequest, RouteEpoch,
+};
 use cellar::sdk::queue::{self, Body, SendOptions};
 use futures_util::TryStreamExt;
 
@@ -378,7 +383,10 @@ async fn run(
         .run(async {
             let queue_group = queue_group(&cluster).await?;
             for host in &cluster.hosts {
-                let usage = host.resource_usage().host.controller;
+                let usage = RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .host
+                    .controller;
                 ensure!(
                     usage.ordinary.max_items == 2 && usage.callbacks.max_items == 2,
                     "callback admission must preserve the original ordinary quota"
@@ -432,7 +440,10 @@ async fn run(
                 for (index, host) in cluster.hosts.iter().enumerate() {
                     eprintln!(
                         "Queue host {index} controller: {:?}",
-                        host.resource_usage().host.controller
+                        RaftCellsOperator::new(host)
+                            .resource_usage()
+                            .host
+                            .controller
                     );
                 }
                 return Err(error);
@@ -615,11 +626,11 @@ async fn run(
             let before = managed_fixture::leader(&cluster.hosts, queue_group).await?;
             cellar::asyncrt::timeout(TIMEOUT, async {
                 loop {
-                    let status = cluster.hosts[before]
+                    let status = RaftCellsOperator::new(&cluster.hosts[before])
                         .group(queue_group)?
                         .replication_status(TIMEOUT)
                         .await?;
-                    match cluster.hosts[before]
+                    match RaftCellsOperator::new(&cluster.hosts[before])
                         .group(queue_group)?
                         .transfer_leadership(
                             LeadershipTransfer {
@@ -704,9 +715,9 @@ async fn run(
         for (index, host) in cluster.hosts.iter().enumerate() {
             eprintln!(
                 "Queue failure node={index} usage={:?}",
-                host.resource_usage()
+                RaftCellsOperator::new(host).resource_usage()
             );
-            for operation in host.performance().operations {
+            for operation in RaftCellsOperator::new(host).performance().operations {
                 if operation.started > operation.succeeded + operation.failed + operation.abandoned
                 {
                     eprintln!("Queue pending node={index} operation={operation:?}");
@@ -721,7 +732,7 @@ async fn run(
                 incarnation: IncarnationId::new([182; 16])?,
             };
             for history in [cluster.history, queue] {
-                if let Ok(group) = host.group(history) {
+                if let Ok(group) = RaftCellsOperator::new(host).group(history) {
                     eprintln!(
                         "Queue failure node={index} group={history:?} status={:?}",
                         group.replication_status(TIMEOUT).await
@@ -744,7 +755,7 @@ async fn run(
         }
     }
     for (index, host) in cluster.hosts.iter().enumerate() {
-        if let Err(e) = host.close().await {
+        if let Err(e) = RaftCellsOperator::new(host).close().await {
             eprintln!(
                 "QUEUE_ORDINARY_CLEANUP_ERROR {}",
                 json!({"stage":"host","index":index,"error":format!("{e:#?}")})
@@ -795,14 +806,19 @@ async fn install_group(
     let standby = fixture
         .catalog
         .observe_managed_standby(&adapter, declaration, DirectoryLimits::default(), TIMEOUT)
-        .await?;
+        .await
+        .context("observe the Queue namespace standby")?;
     let history = GroupHistory {
         cluster: declaration.namespace.cluster,
         namespace: declaration.namespace.namespace,
         group: GroupId::new([marker; 16])?,
         incarnation: IncarnationId::new([marker + 1; 16])?,
     };
-    let cut = fixture.catalog.read(TIMEOUT).await?;
+    let cut = fixture
+        .catalog
+        .read(TIMEOUT)
+        .await
+        .context("read Fleet state before reserving the Queue group")?;
     let reserved = fixture
         .catalog
         .reserve_managed_first_group(
@@ -834,8 +850,13 @@ async fn install_group(
             DirectoryLimits::default(),
             TIMEOUT,
         )
-        .await?;
-    let cut = fixture.catalog.read(TIMEOUT).await?;
+        .await
+        .context("reserve the Queue group in the Fleet catalog")?;
+    let cut = fixture
+        .catalog
+        .read(TIMEOUT)
+        .await
+        .context("read Fleet state before publishing the Queue group")?;
     let authorization = fixture
         .catalog
         .publish_managed_first_group(
@@ -843,7 +864,8 @@ async fn install_group(
             &managed_fixture::request(211 + (namespace as u8 * 2), cut.revision()),
             TIMEOUT,
         )
-        .await?;
+        .await
+        .context("publish the reserved Queue group")?;
     let mut database_fixture = fixture.clone();
     database_fixture.declaration = declaration.clone();
     let intent_root = cluster.roots[0]
@@ -858,13 +880,34 @@ async fn install_group(
         })?
         .await??;
     managed_fixture::archives::initialize(&database_fixture, &adapter, history, &intent_root)
-        .await?;
-    for host in &cluster.hosts {
-        host.activate_managed_initial_group(authorization.clone(), TIMEOUT)
-            .await?;
+        .await
+        .context("initialize the Queue group archive")?;
+    let activation = async {
+        for (index, host) in cluster.hosts.iter().enumerate() {
+            RaftCellsOperator::new(host)
+                .activate_managed_initial_group(authorization.clone(), TIMEOUT)
+                .await
+                .with_context(|| {
+                    format!("activate Queue group {history:?} on voter {}", index + 1)
+                })?;
+        }
+        grant_bindings(cluster)
+            .await
+            .context("grant Queue binding origins after group activation")?;
+        managed_fixture::leader(&cluster.hosts, history).await?;
+        Ok::<_, anyhow::Error>(())
     }
-    grant_bindings(cluster).await?;
-    managed_fixture::leader(&cluster.hosts, history).await?;
+    .await;
+    if activation.is_err() {
+        managed_fixture::diagnostics::record_parts(
+            &cluster.hosts,
+            &cluster.fixtures,
+            history,
+            "queue-group-activation",
+        )
+        .await;
+    }
+    activation?;
     Ok(history)
 }
 
@@ -882,13 +925,13 @@ async fn grant_bindings(cluster: &ManagedCluster) -> Result<()> {
             for declaration in
                 std::iter::once(&fixture.declaration).chain(&fixture.additional_namespaces)
             {
-                host.grant_query_origin(NamespaceQueryOrigin {
+                RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
                     peer: peer.clone(),
                 })?;
-                host.grant_command_origin(NamespaceCommandOrigin {
+                RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
@@ -957,7 +1000,12 @@ async fn restart(cluster: &mut ManagedCluster) -> Result<()> {
                     });
                 }
             }
-            Ok::<_, anyhow::Error>((node.start_raft_cells(config, services).await?, peer))
+            Ok::<_, anyhow::Error>((
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await?,
+                peer,
+            ))
         }
         .await;
         let (host, peer) = match started {
@@ -1095,9 +1143,9 @@ async fn cli(cluster: &ManagedCluster, backend: &rustfs::StoreConfig) -> Result<
 #[path = "cell_group_queue_qualification.rs"]
 mod qualification;
 pub use qualification::{
-    qualify_batch_proof, qualify_cold_metadata, qualify_extent_load, qualify_faults,
-    qualify_idle_successor, qualify_load, qualify_load_mode, qualify_long, qualify_metadata_reads,
-    qualify_metadata_s3, qualify_operator_read_boundaries, qualify_operator_reads,
-    qualify_owned_callback_scans, qualify_perf, qualify_receipt_expiry, qualify_sdk_metadata,
-    qualify_transfer_identity,
+    qualify_batch_proof, qualify_bounded_redrive, qualify_cold_metadata, qualify_extent_load,
+    qualify_faults, qualify_idle_successor, qualify_load, qualify_load_mode, qualify_long,
+    qualify_metadata_reads, qualify_metadata_s3, qualify_operator_read_boundaries,
+    qualify_operator_reads, qualify_owned_callback_scans, qualify_paused_purge, qualify_perf,
+    qualify_receipt_expiry, qualify_sdk_metadata, qualify_transfer_identity,
 };

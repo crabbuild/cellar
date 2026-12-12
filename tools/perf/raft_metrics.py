@@ -77,12 +77,13 @@ CHECKPOINT_OPERATIONS = SETTLEMENT_OPERATIONS + (
     'cell_checkpoint_proof',
 )
 APPLY_PHASE_OFFSET = CHECKPOINT_OPERATIONS.index('sql_archive_capture')
-OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
+APPLY_PHASE_OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
     'sql_image_prepare',
     'sql_image_inspect',
     'sql_manifest_prepare',
     'sql_manifest_recheck',
 ) + CHECKPOINT_OPERATIONS[APPLY_PHASE_OFFSET:]
+OPERATIONS = APPLY_PHASE_OPERATIONS + ('cell_root_settle', 'cell_root_settle_append_wait')
 SETTLEMENT_COUNTERS = (
     'engine_file_read_bytes',
     'engine_file_write_requested_bytes',
@@ -169,7 +170,7 @@ CHECKPOINT_COUNTERS = SETTLEMENT_COUNTERS + (
     'cell_binding_recovery_settlements',
     'cell_ingress_sequence_hints',
 )
-COUNTERS = CHECKPOINT_COUNTERS + (
+RETAINED_COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_apply_prepared_pairs',
     'cell_apply_prefetch_hits',
     'cell_apply_prefetch_evictions',
@@ -193,6 +194,11 @@ COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_name_discovery_admission_refusals',
     'cell_resource_history_discoveries',
 )
+WRITER_COUNTER_OFFSET = RETAINED_COUNTERS.index('cell_command_submission_rejections')
+COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
+    'sql_invocation_writer_parks',
+    'sql_invocation_writer_resumes',
+) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -253,8 +259,10 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (COMMAND_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS, BOUNDS),
-           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
-           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
+           (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
+           (APPLY_PHASE_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 
@@ -363,12 +371,16 @@ def delta(before_raw, after_raw):
 
 def samples(rows, node_count=3):
     require(type(node_count) is int and 3 <= node_count <= 5, 'unsupported sampled topology')
-    require(isinstance(rows, list) and len(rows) == node_count, 'missing node samples')
+    return node_samples(rows, range(1, node_count + 1))
+
+
+def node_samples(rows, nodes):
+    require(isinstance(rows, list) and len(rows) == len(nodes), 'missing node samples')
     result, sources = {}, set()
     for row in rows:
         require(set(row) == {'node', 'started_ns', 'finished_ns', 'sample'}, 'invalid sample envelope')
         node = row['node']
-        require(type(node) is int and 1 <= node <= node_count and node not in result, 'invalid or duplicate sampled node')
+        require(type(node) is int and node in nodes and node not in result, 'invalid or duplicate sampled node')
         require(type(row['started_ns']) is int and type(row['finished_ns']) is int
                 and 0 <= row['started_ns'] < row['finished_ns'], 'invalid request interval')
         require(isinstance(row['sample'], dict) and set(row['sample']) == {'resources', 'performance'}, 'invalid node sample')
@@ -381,6 +393,15 @@ def samples(rows, node_count=3):
     return result
 
 
+def window_delta(before, after):
+    require(before.keys() == after.keys(), 'sampled cohort changed within a phase')
+    require(max(row['finished_ns'] for row in before.values()) <= min(row['started_ns'] for row in after.values()),
+            'overlapping phase boundaries')
+    return [{'node': node, 'request_window_ns': [before[node]['started_ns'], after[node]['finished_ns']],
+             **delta(before[node]['sample']['performance'], after[node]['sample']['performance'])}
+            for node in sorted(before)]
+
+
 def phases(raw, warmup, node_count=3):
     expected = ['warmup', 'measurement'] if warmup else ['measurement']
     require(isinstance(raw, dict) and set(raw) == set(expected), 'missing or unexpected measurement phase')
@@ -388,15 +409,12 @@ def phases(raw, warmup, node_count=3):
     for phase in expected:
         require(set(raw[phase]) == {'before', 'after'}, 'missing phase boundary')
         before, after = samples(raw[phase]['before'], node_count), samples(raw[phase]['after'], node_count)
-        require(max(row['finished_ns'] for row in before.values()) <= min(row['started_ns'] for row in after.values()),
-                'overlapping phase boundaries')
         if previous is not None:
             require(max(row['finished_ns'] for row in previous.values()) <= min(row['started_ns'] for row in before.values()),
                     'overlapping phases')
             for node in before:
                 delta(previous[node]['sample']['performance'], before[node]['sample']['performance'])
-        result[phase] = [{'node': node, 'request_window_ns': [before[node]['started_ns'], after[node]['finished_ns']],
-                          **delta(before[node]['sample']['performance'], after[node]['sample']['performance'])} for node in range(1, node_count + 1)]
+        result[phase] = window_delta(before, after)
         previous = after
     return result
 

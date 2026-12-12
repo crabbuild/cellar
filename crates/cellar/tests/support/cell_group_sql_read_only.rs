@@ -3,6 +3,7 @@
 //! Ordinary read-only SQL preserves target history and source proof admission.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn verify(
     cluster: &ManagedCluster,
@@ -10,7 +11,7 @@ pub(super) async fn verify(
     source_history: &CellHistory,
 ) -> Result<()> {
     let target = managed_fixture::leader(&cluster.hosts, sql_group).await?;
-    let group = cluster.hosts[target].group(sql_group)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[target]).group(sql_group)?;
     let before = group.observe(TIMEOUT).await?;
     ensure!(before.status.ready);
     let expected = json!([["id", "v"], [1, "one"], [2, "two"], [3, "three"]]);
@@ -68,25 +69,36 @@ pub(super) async fn verify(
 }
 
 pub(super) async fn quorum_refused(cluster: &ManagedCluster) -> Result<()> {
+    let read = quorum_refused_for(cluster, "ReadOnly").await;
+    // Exercise the same rejected DELETE as the healthy test. A routing refusal
+    // must reach the HTTP error path even when the statement would also fail.
+    let forbidden = quorum_refused_for(cluster, "ReadOnlyReject").await;
+    read.and(forbidden)
+}
+
+async fn quorum_refused_for(cluster: &ManagedCluster, operation: &str) -> Result<()> {
     let response = reqwest::Client::builder()
         .no_proxy()
         .timeout(TIMEOUT + Duration::from_secs(1))
         .build()?
         .post(format!(
-            "http://{}/ReadOnly",
+            "http://{}/{operation}",
             cluster.nodes[0].info().public_address
         ))
         .body("null")
         .send()
-        .await?;
+        .await
+        .with_context(|| format!("read-only SQL {operation} response without a quorum"))?;
     let status = response.status();
-    let body = response.text().await?;
+    let body: serde_json::Value = response.json().await?;
     ensure!(
         status == 503
-            && ["DeadlineExceeded", "Unavailable", "NotReady", "Timeout"]
-                .iter()
-                .any(|reason| body.contains(reason)),
-        "read-only SQL returned without a quorum: {status} {body}"
+            && body["error"].as_str().is_some_and(|error| {
+                ["DeadlineExceeded", "Unavailable", "NotReady", "Timeout"]
+                    .iter()
+                    .any(|reason| error.contains(reason))
+            }),
+        "read-only SQL {operation} did not report quorum refusal: {status} {body}"
     );
     Ok(())
 }

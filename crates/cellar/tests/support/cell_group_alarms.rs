@@ -3,6 +3,7 @@
 //! Ordinary alarm APIs, generation visibility and autonomous RF3 restart.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::TryStreamExt;
 use std::sync::atomic::AtomicBool;
 
@@ -483,7 +484,10 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
             );
 
             observed.interrupt.store(true, Ordering::Release);
-            request(&cluster, "Arm", json!({"label":"interrupt","after":100})).await?;
+            let armed = request(&cluster, "Arm", json!({"label":"interrupt","after":100})).await?;
+            let scheduled = armed["alarm"]
+                .as_i64()
+                .context("installed alarm deadline")?;
             cellar::asyncrt::timeout(TIMEOUT, async {
                 loop {
                     let changed = observed.changed.notified();
@@ -524,6 +528,10 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
             .context("retained alarm did not resume autonomously")?;
             let completed = wait_calls(&cluster, &history, 3).await?;
             ensure!(completed["calls"][2]["label"] == "interrupt");
+            ensure!(
+                completed["calls"][2]["at"] == scheduled,
+                "recovered alarm reported its discovery lease as the delivery deadline"
+            );
             ensure!(observed
                 .entries
                 .lock()
@@ -554,7 +562,7 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
         .and_then(std::convert::identity);
     if work.is_err() {
         for (index, host) in cluster.hosts.iter().enumerate() {
-            if let Ok(group) = host.group(cluster.history) {
+            if let Ok(group) = RaftCellsOperator::new(host).group(cluster.history) {
                 eprintln!(
                     "alarm failure node={index} status={:?}",
                     group.replication_status(TIMEOUT).await
@@ -569,7 +577,7 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
         }
     }
     for host in &cluster.hosts {
-        if let Err(error) = host.close().await {
+        if let Err(error) = RaftCellsOperator::new(host).close().await {
             cleanup.push(error.to_string());
         }
     }

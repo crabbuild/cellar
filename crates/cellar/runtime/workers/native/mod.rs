@@ -34,6 +34,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 
 mod facets;
+pub(crate) use facets::identity_name as facet_identity_name;
 mod gate;
 #[cfg(test)]
 mod tests;
@@ -2217,14 +2218,30 @@ pub(crate) fn event_rpc(
     args: RpcData,
     authority: crate::application::event_stream::Authority,
 ) -> HandlerFuture<RpcData> {
+    let call_scope = crate::host_rpc::CallScope::in_context(context, None, None);
+    event_rpc_scoped(context, scope, name, method, args, authority, call_scope)
+}
+
+/// Shared-group bindings and Fleet RPC honor the scope. Event ingress keeps
+/// its own, and it has no source-node ordinary lane to wait for.
+pub(crate) fn event_rpc_scoped(
+    context: &Context,
+    scope: String,
+    name: Option<String>,
+    method: String,
+    args: RpcData,
+    authority: crate::application::event_stream::Authority,
+    call_scope: crate::host_rpc::CallScope,
+) -> HandlerFuture<RpcData> {
     if context.raft_storage.is_some() {
-        return crate::application::cell_bindings::event_rpc(
+        return crate::application::cell_bindings::event_rpc_scoped(
             context,
             scope,
             name,
             method,
             args,
             crate::application::consensus::native_event_rpc::Authority::Event(authority),
+            call_scope,
         );
     }
     if context.state.raft_event {
@@ -2252,7 +2269,7 @@ pub(crate) fn event_rpc(
         method,
         args,
         Some(authority.into()),
-        crate::host_rpc::CallScope::in_context(context, None, None),
+        call_scope,
     ))
 }
 

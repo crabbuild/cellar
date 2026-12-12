@@ -2,6 +2,7 @@
 
 //! Diagnostic only: capture existing proof phases without terminal I/O in calls.
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 use std::io::{self, Write};
 
 const MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;
@@ -15,7 +16,7 @@ pub(super) fn before(
         cluster
             .hosts
             .iter()
-            .map(|host| host.performance())
+            .map(|host| RaftCellsOperator::new(host).performance())
             .collect()
     })
 }
@@ -27,7 +28,7 @@ pub(super) fn after(
 ) {
     let Some(before) = before else { return };
     for (node, (host, before)) in cluster.hosts.iter().zip(before).enumerate() {
-        let after = host.performance();
+        let after = RaftCellsOperator::new(host).performance();
         let valid = before.available
             && after.available
             && !before.saturated

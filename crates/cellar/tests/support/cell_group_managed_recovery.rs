@@ -3,7 +3,18 @@
 //! The Node-owned failure service drives shared-group repair and terminal S3
 //! verification. Platform/occupancy assertions are fixtures, not Docker fences.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetFailureDetectionOptions,
+    FleetFailureRecoveryContext, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
+    FleetFailureRecoveryPlatform, FleetGroupArchiveVerifier, FleetIsolatedRepairContext,
+    FleetIsolatedRepairEvidence, FleetIsolatedRepairInputs, FleetIsolationAttestation,
+    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
+    FleetMovementServiceOptions, FleetMovementServiceStatus, FleetPendingMovement,
+    FleetResourceAttestation, FleetResourceBounds, FleetTopologyHistoryResources,
+    FleetTopologyNodeResources, FleetTopologyPolicy, NodeRaft, RaftCellsOperator,
+    RaftHostObservation,
+};
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use std::{
     future::Future,
     pin::Pin,
@@ -17,9 +28,9 @@ type CatalogResult<T> = std::result::Result<T, FleetCatalogError>;
 
 fn service_usage(
     host: &RaftCells,
-    limits: cellar::application::consensus::RaftBudgetUsage,
-) -> Result<cellar::application::consensus::CellGroupControlServiceUsage> {
-    let usage = host.resource_usage();
+    limits: cellar::raft::hosting::RaftBudgetUsage,
+) -> Result<cellar::raft::hosting::CellGroupControlServiceUsage> {
+    let usage = RaftCellsOperator::new(host).resource_usage();
     ensure!(
         usage.control.bytes <= limits.max_bytes
             && usage.control.items <= limits.max_items
@@ -67,7 +78,7 @@ impl FleetFailureRecoveryPlatform for Platform {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetIsolationAttestation>> + Send + 'a>> {
         Box::pin(async move {
-            if context.boot() != &self.boot || !self.stopped.is_closed() {
+            if context.boot() != &self.boot || !RaftCellsOperator::new(&self.stopped).is_closed() {
                 return Err(FleetCatalogError::Invalid(
                     "fixture isolation boot not joined",
                 ));
@@ -140,7 +151,7 @@ impl FleetIsolatedRepairEvidence for Inputs {
             let mut nodes = Vec::new();
             let mut bytes = 0;
             for host in &self.hosts {
-                let view = host
+                let view = RaftCellsOperator::new(host)
                     .observe_node(timeout)
                     .await
                     .map_err(|_| FleetCatalogError::Unconfirmed)?;
@@ -189,12 +200,15 @@ impl FleetMovementEvidence for Inputs {
             let host = self
                 .hosts
                 .iter()
-                .find(|host| host.identity().node == movement.plan.replacement.node)
+                .find(|host| {
+                    RaftCellsOperator::new(host).identity().node == movement.plan.replacement.node
+                })
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
             Ok(FleetMovementExecutionRequest {
                 reservation: movement.reservation,
                 attestation: occupancy(
-                    host.observe_node(timeout)
+                    RaftCellsOperator::new(host)
+                        .observe_node(timeout)
                         .await
                         .map_err(|_| FleetCatalogError::Unconfirmed)?,
                 )?,
@@ -317,7 +331,7 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
                     && receipt.durability == Durability::S3
             );
         }
-        let boot = cluster.hosts[obsolete]
+        let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
             .observe_node(TIMEOUT)
             .await?
             .fleet_boot
@@ -328,7 +342,9 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             node.shutdown(ShutdownMode::Preserve).await?,
             NodeOutcome::Stopped(_)
         ));
-        let closure = cluster.hosts[obsolete].close().await?;
+        let closure = RaftCellsOperator::new(&cluster.hosts[obsolete])
+            .close()
+            .await?;
         ensure!(
             closure.groups_total == 1
                 && closure.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -395,9 +411,11 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         let (config, services) = registered
             .config(&registered_node, LogOpenMode::Create, 42)
             .await?;
-        let inspection = registered_node.start_raft_cells(config, services).await?;
+        let inspection = NodeRaft::new(&registered_node)
+            .start_raft_cells(config, services)
+            .await?;
         let revision = f.catalog.read(TIMEOUT).await?.revision();
-        let limits = inspection.resource_usage().control;
+        let limits = RaftCellsOperator::new(&inspection).resource_usage().control;
         let baseline = service_usage(&inspection, limits)?;
         let refused = start(&f.catalog, &inspection, &inputs, &platform, &verifier).await;
         let refused = match refused {
@@ -423,7 +441,7 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             platform.contexts.lock().unwrap().is_empty(),
             "registered boot entered isolation"
         );
-        let limits = observer.resource_usage().control;
+        let limits = RaftCellsOperator::new(observer).resource_usage().control;
         let baseline = service_usage(observer, limits)?;
         service = Some(start(&f.catalog, observer, &inputs, &platform, &verifier).await?);
         tokio::time::timeout(TIMEOUT * 4, platform.entered.notified())
@@ -502,7 +520,12 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
                 .is_empty(),
             "completed repair retained the active debit"
         );
-        ensure!(cluster.hosts[3].resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(&cluster.hosts[3])
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         ensure!(isolation::disk_digest(&disk)? == retained);
         service.take().unwrap().shutdown().await;
         ensure!(service_usage(observer, limits)? == baseline);

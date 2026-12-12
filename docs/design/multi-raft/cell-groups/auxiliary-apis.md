@@ -17,6 +17,10 @@ Increment 3, the Worker Loader, is delivered in
 Increment 4, TCP sockets, is delivered in
 [#270](https://github.com/crabbuild/cellar/pull/270); see its
 [checkpoint](progress.md#cg-17-shared-group-tcp-sockets-auxiliary-increment-4).
+Server-sent events are delivered in [#321](https://github.com/crabbuild/cellar/pull/321)
+and, for JavaScript and Python, [#325](https://github.com/crabbuild/cellar/pull/325).
+Native facets are delivered in [#322](https://github.com/crabbuild/cellar/pull/322)
+and [#325](https://github.com/crabbuild/cellar/pull/325) under the [facets design](facets.md).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
@@ -54,9 +58,10 @@ path:
 | `Response::into_http` with a streamed body | Admitted. A fetch invocation drains the body into its receipt, within the result bound and the original deadline. | 2 |
 | `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. Loaded workers retire with their activation. | 3 |
 | `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. A provider-backed byte stream can sit behind the same `Socket` later. | 4 |
-| `Context::facets` | Facets own separate SQLite databases. Shared groups need a reviewed layout for child databases inside the replicated cell image, its archive and its recovery closure. Refused until that design is accepted. | Design |
+| `Context::facets` | Shared cells. Child databases live inside the replicated parent image and commit atomically with it ([layout](facets.md), [#322](https://github.com/crabbuild/cellar/pull/322), [#325](https://github.com/crabbuild/cellar/pull/325)). JavaScript and Python cells open fetch-only children through `ctx.facets` ([language facets](facets.md#javascript-and-python-cells)); Fleet language cells refuse them. Acceptance steps remain in [facets](facets.md#movement-recovery-and-acceptance). | Facets |
 | `Context::assets` | Delivered in [#220](https://github.com/crabbuild/cellar/pull/220) by the shared Assets owner. | — |
-| Server-sent events and other long-lived streams | Unsupported: no response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
+| `Context::open_sse` (server-sent events) | Native cells declare `RaftClass::cell_sse`; JavaScript `openSse` and Python SSE sessions use the same owner ([#321](https://github.com/crabbuild/cellar/pull/321), [#325](https://github.com/crabbuild/cellar/pull/325)). Sessions follow the shared WebSocket lease protocol, described [below](#streamed-responses). A stream survives a leader move while its ingress lives; the client reconnects after owner loss. | SSE |
+| Other long-lived response streams | Unsupported: no other response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
 
 An API whose increment has not landed keeps refusing with
 `UnsupportedCapability` before any effect.
@@ -152,10 +157,19 @@ collectors from [#211](https://github.com/crabbuild/cellar/pull/211) and
 collects, and here that caller is the invocation itself. A buffered response
 over the result bound already fails it. Private writes since the last proven
 checkpoint roll back, and no partial or substituted response is committed.
+Before the invocation stages any checkpoint, that rollback is complete: the
+failure is a known non-commit, and a calling cell receives it without a retry.
 
-Server-sent events and other long-lived streams remain unsupported on shared
-groups: they need a session owner that outlives the invocation, as WebSocket
-sessions have. Until that follow-up lands, such a stream fails at its deadline.
+Native shared cells with `RaftClass::cell_sse` enabled can open server-sent events
+with `Context::open_sse` on a GET that explicitly accepts `text/event-stream`.
+The cell commits the opening response's headers and session identity. The
+ingress node claims the session only after the opening receipt is proven. The
+session uses the same bounded delivery and lease protocol as shared WebSocket
+sessions, and later invocations resolve it using their current cell context.
+They release each message only after proving their own writes. A leader move
+preserves the stream while its ingress process remains live. The client starts
+a fresh stream after a disconnect or owner loss. The opening receipt carries
+no event backlog.
 
 ## Increment 3: Worker Loader
 

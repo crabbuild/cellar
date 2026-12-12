@@ -9,19 +9,47 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (capacity, main, matched_comparison, parse_manifest, read_json,
+from raft_run import (capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
-from raft_groups import Layout, group_members
-from raft_workload import Ledger, input_digest, model, run_load
+from raft_groups import Layout, group_members, profile_layout
+from raft_topology import verify_traffic
+from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest, model, run_load
 
 
 class Profiles(unittest.TestCase):
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
+
+    def test_only_at_least_reads_send_a_minimum_version(self):
+        for consistency in ('linearizable', 'stale', 'owner'):
+            self.assertEqual(reference_read_headers(consistency, 'prior-version'),
+                             {'x-read-consistency': consistency})
+        self.assertEqual(reference_read_headers('at-least', 'prior-version'),
+                         {'x-read-consistency': 'at-least', 'x-min-version': 'prior-version'})
+        with self.assertRaisesRegex(ValueError, 'requires a minimum version'):
+            reference_read_headers('at-least')
+
+    def test_linearizable_traffic_can_be_served_by_an_assigned_leader(self):
+        profile = self.profile()
+        profile['topology']['nodes'] = 4
+        layout = profile_layout(profile)
+        voters, group = layout.members(0, 4), layout.group(0)
+        response = {'cell': 'Workload:0', 'incarnation': bytes([4 + layout.generation] * 16).hex(),
+                    'group': group['group'], 'group_incarnation': group['incarnation'],
+                    'sequence': 1, 'index': 1, 'term': 1, 'version_token': 'token', 'served_by': voters[0]}
+        events = [{'event': 'complete', 'status': 200, 'cell': 0, 'operation': 'query', 'response': response}]
+        with self.assertRaisesRegex(ValueError, 'assigned follower'):
+            verify_traffic(events, profile)
+        profile['read_consistency'] = 'linearizable'
+        verify_traffic(events, profile)
+        response['served_by'] = next(node for node in range(1, 5) if node not in voters)
+        with self.assertRaisesRegex(ValueError, 'assigned voter'):
+            verify_traffic(events, profile)
 
     def test_q1_preserves_the_real_capacity_gap(self):
         catalog = read_json(Path(__file__).with_name('raft_profiles.json'))
@@ -265,6 +293,129 @@ class OfferedLoad(unittest.TestCase):
         initial, _ = model(None, {'kind': 'initialize'})
         return {0: {'state': initial, 'next_sequence': 2, 'version_token': 'seed', 'index': 3}}
 
+    def test_pending_records_share_the_next_durable_barrier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.jsonl'
+            ledger = BatchedLedger(path)
+            entered = [threading.Event(), threading.Event()]
+            release = [threading.Event(), threading.Event()]
+            sync_index = iter((0, 1))
+
+            def sync(_):
+                index = next(sync_index)
+                entered[index].set()
+                self.assertTrue(release[index].wait(3))
+
+            with patch('raft_workload.os.fsync', side_effect=sync) as fsync, \
+                 concurrent.futures.ThreadPoolExecutor(4) as executor:
+                first = executor.submit(ledger.append, {'id': 0})
+                try:
+                    self.assertTrue(entered[0].wait(3))
+                    writes = [executor.submit(ledger.append, {'id': i}) for i in range(1, 4)]
+                    with ledger.ready:
+                        self.assertTrue(ledger.ready.wait_for(lambda: ledger.order == 4, timeout=3))
+                    release[0].set()
+                    self.assertTrue(entered[1].wait(3))
+                    self.assertEqual(first.result(timeout=3), 1)
+                    self.assertTrue(all(not write.done() for write in writes))
+                finally:
+                    for barrier in release:
+                        barrier.set()
+                self.assertEqual(sorted(write.result(timeout=3) for write in writes), [2, 3, 4])
+                self.assertEqual(fsync.call_count, 2)
+            ledger.close()
+            records = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual([r['order'] for r in records], [1, 2, 3, 4])
+            self.assertEqual({r['id'] for r in records}, {0, 1, 2, 3})
+
+    def test_sync_failure_refuses_every_waiter_and_future_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = BatchedLedger(Path(directory) / 'ledger.jsonl')
+            entered, release = threading.Event(), threading.Event()
+
+            def fail_sync(_):
+                entered.set()
+                self.assertTrue(release.wait(3))
+                raise OSError('disk error')
+
+            with patch('raft_workload.os.fsync', side_effect=fail_sync) as fsync, \
+                 concurrent.futures.ThreadPoolExecutor(2) as executor:
+                first = executor.submit(ledger.append, {'id': 1})
+                try:
+                    self.assertTrue(entered.wait(3))
+                    second = executor.submit(ledger.append, {'id': 2})
+                    with ledger.ready:
+                        self.assertTrue(ledger.ready.wait_for(lambda: ledger.order == 2, timeout=3))
+                finally:
+                    release.set()
+                for write in (first, second):
+                    with self.assertRaises(OSError):
+                        write.result(timeout=3)
+                with self.assertRaisesRegex(OSError, 'unavailable'):
+                    ledger.append({'id': 3})
+                fsync.assert_called_once()
+            ledger.close()
+
+    def test_failed_invocation_sync_never_dispatches_a_mutation(self):
+        send = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = BatchedLedger(Path(directory) / 'ledger.jsonl')
+            try:
+                with patch('raft_workload.os.fsync', side_effect=OSError('disk error')):
+                    with self.assertRaisesRegex(OSError, 'disk error'):
+                        run_load(self.profile(), 'measurement', .01, self.state(), ledger, send, 'test')
+            finally:
+                ledger.close()
+        send.assert_not_called()
+
+    def test_wrong_history_fails_the_workload_and_is_recorded(self):
+        profile = self.profile()
+        profile['read_fraction'] = 1
+        state = self.state()
+        send = Mock(side_effect=WorkloadViolation('wrong cell history'))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.jsonl'
+            ledger = BatchedLedger(path)
+            try:
+                with self.assertRaisesRegex(ValueError, 'wrong cell history'):
+                    run_load(profile, 'measurement', .01, state, ledger, send, 'test')
+            finally:
+                ledger.close()
+            records = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual(records[-1]['violation'], 'wrong cell history')
+            self.assertTrue(state[0]['blocked'])
+
+    def test_goodput_counts_on_time_successes_and_retains_late_and_failed_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.jsonl'
+            ledger = Ledger(path)
+            for index, (operation, outcome, latency, status) in enumerate([
+                ('command', 'completed', 20, 200), ('command', 'completed', 5500, 200),
+                ('command', 'ambiguous', 5000, None), ('query', 'completed', 40, 200),
+                ('query', 'rejected', 15, 503), ('query', 'generator_rejected', None, None),
+            ]):
+                item = {'phase': 'transition', 'id': str(index), 'cell': index, 'operation': operation,
+                        'scheduled_seconds': index / 4}
+                if outcome == 'generator_rejected':
+                    ledger.append({**item, 'event': 'reject'})
+                    continue
+                ledger.append({**item, 'event': 'invoke', 'input': {}, 'input_sha256': input_digest({})})
+                ledger.append({**item, 'event': 'complete', 'outcome': outcome, 'status': status,
+                               'latency_ms': latency, 'timed_out': outcome == 'ambiguous'})
+            ledger.close()
+            result = summarize_ledger(path, 'transition', 2, deadline_ms=5000)
+            writes = result['by_operation']['command']
+            reads = result['by_operation']['query']
+            self.assertEqual((writes['goodput_per_second'], reads['goodput_per_second']), (.5, .5))
+            self.assertAlmostEqual(writes['deadline_miss_fraction'], 2 / 3)
+            self.assertAlmostEqual(reads['deadline_miss_fraction'], 2 / 3)
+            self.assertEqual(writes['counts']['timed_out'], 1)
+            self.assertEqual(reads['latency_to_terminal_ms']['p50'], 15)
+            self.assertEqual(result['latency_by_operation_ms']['command']['p99'], 5500)
+            movement = summarize_ledger(path, 'transition', 2, deadline_ms=5000, scheduled_window=(.75, 1.25))
+            self.assertEqual(movement['by_operation']['query']['goodput_per_second'], 2)
+            self.assertEqual(movement['counts']['offered'], 2)
+
     def test_slow_server_does_not_reduce_or_hide_offered_arrivals(self):
         state = self.state()
         observed = []
@@ -425,6 +576,7 @@ class HistoryOracle(unittest.TestCase):
             'wrong_group_history': lambda e: e[3]['response'].update(group_incarnation='other'),
             'wrong_logical_sequence': lambda e: e[3]['response'].update(sequence=4),
             'wrong_sequence': lambda e: e[2].update(command_id='client:3'),
+            'older_version_token': lambda e: e[3]['response'].update(version_token=e[1]['response']['version_token']),
             'old_read': lambda e: e[5]['response'].update(index=2),
             'weaker_durability': lambda e: e[3]['response'].update(durability='local'),
             'wrong_minimum': lambda e: e[4].update(min_version='v1'),
@@ -434,6 +586,25 @@ class HistoryOracle(unittest.TestCase):
             corrupt(events)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.check(events)
+
+
+    def test_interleaved_sibling_cannot_supply_its_version_token(self):
+        first = self.events()
+        sibling = self.events()
+        for row in sibling:
+            row['cell'] = 1
+            if 'id' in row:
+                row['id'] = 'sibling:' + row['id']
+            if 'min_version' in row:
+                row['min_version'] += '-sibling'
+            if 'response' in row:
+                row['response']['cell'] = 'Workload:1'
+                row['response']['version_token'] += '-sibling'
+        events = [row for pair in zip(first, sibling) for row in pair]
+        self.assertEqual(self.check(events)['cells'], 2)
+        sibling[5]['response']['version_token'] = first[5]['response']['version_token']
+        with self.assertRaisesRegex(ValueError, 'reused across logical cell versions'):
+            self.check(events)
 
 
 class IndependentReport(unittest.TestCase):
@@ -450,10 +621,13 @@ class IndependentReport(unittest.TestCase):
                 event['cell'] = cell
                 if 'id' in event:
                     event['id'] = str(cell) + ':' + event['id']
+                if 'min_version' in event:
+                    event['min_version'] = f"{cell}:{event['min_version']}"
                 if 'response' in event:
                     event['response'].update(group=layout.group(cell)['group'],
                                              group_incarnation=layout.group(cell)['incarnation'],
-                                             cell=f'Workload:{cell}')
+                                             cell=f'Workload:{cell}',
+                                             version_token=f"{cell}:{event['response']['version_token']}")
                 if event['event'] == 'complete':
                     event['latency_ms'] = 10.0
                     event['response']['served_by'] = members(cell, node_count, layout)[1]

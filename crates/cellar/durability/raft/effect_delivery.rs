@@ -8,6 +8,7 @@ use crate::application::consensus::{
     ClientId, CommandFailure, CommandId, Durability, OperationContract, OperationKind,
     RaftCellHandle,
 };
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cellar_logic::cell_group::CellHistory;
@@ -681,7 +682,10 @@ fn native_command_failure(error: &crate::raft::cell_groups::CellCommandError) ->
     use crate::raft::{
         cell_groups::CellDispatchError, completion::RuntimeError, execution::ExecutionError,
     };
-    if let CellDispatchError::Execution(ExecutionError::Refused(failure)) = error.cause.as_ref() {
+    if let CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+        ExecutionError::Refused(failure),
+    ))) = error.cause.as_ref()
+    {
         return failure.clone();
     }
     if error.ambiguous {
@@ -690,10 +694,12 @@ fn native_command_failure(error: &crate::raft::cell_groups::CellCommandError) ->
         };
     }
     match error.cause.as_ref() {
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        ))) => CommandFailure::NotLeader { leader: None },
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,
         CellDispatchError::Version(crate::raft::version::VersionError::WrongHistory) => {
             CommandFailure::WrongIncarnation

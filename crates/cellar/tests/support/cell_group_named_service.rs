@@ -2,6 +2,11 @@
 
 //! Managed group activation, grants and retained restart for named services.
 use super::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
+    LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
+    RaftManagedFirstGroupRequest, RaftPerformanceSnapshot, RouteEpoch,
+};
 
 pub async fn activate(cluster: &ManagedCluster, archive_name: &str) -> Result<GroupHistory> {
     activate_at(cluster, archive_name, 0).await
@@ -100,7 +105,8 @@ pub async fn activate_at(
     managed_fixture::archives::initialize(&database_fixture, &adapter, history, &intent_root)
         .await?;
     for host in &cluster.hosts {
-        host.activate_managed_initial_group(authorization.clone(), TIMEOUT)
+        RaftCellsOperator::new(host)
+            .activate_managed_initial_group(authorization.clone(), TIMEOUT)
             .await?;
     }
     grant(cluster).await?;
@@ -122,13 +128,13 @@ pub async fn grant(cluster: &ManagedCluster) -> Result<()> {
             for declaration in
                 std::iter::once(&fixture.declaration).chain(&fixture.additional_namespaces)
             {
-                host.grant_query_origin(NamespaceQueryOrigin {
+                RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
                     peer: peer.clone(),
                 })?;
-                host.grant_command_origin(NamespaceCommandOrigin {
+                RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                     cluster: declaration.namespace.cluster,
                     namespace: declaration.namespace.namespace,
                     revision: 1,
@@ -166,10 +172,29 @@ pub async fn restart_after_close(
 pub async fn restart_with_probe(
     cluster: &mut ManagedCluster,
     probe: impl for<'a> FnOnce(
-        &'a ManagedCluster,
+        &'a mut ManagedCluster,
         u8,
     ) -> futures_util::future::BoxFuture<'a, Result<()>>,
 ) -> Result<()> {
+    restart_closing(cluster, probe).await.map(drop)
+}
+
+/// Restart the retained voters and return each closed process's final
+/// performance counters. Work the old processes completed before they joined
+/// their close is visible only there: no restarted process inherits them.
+pub async fn restart_reporting(
+    cluster: &mut ManagedCluster,
+) -> Result<Vec<RaftPerformanceSnapshot>> {
+    restart_closing(cluster, |_, _| Box::pin(std::future::ready(Ok(())))).await
+}
+
+async fn restart_closing(
+    cluster: &mut ManagedCluster,
+    probe: impl for<'a> FnOnce(
+        &'a mut ManagedCluster,
+        u8,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>>,
+) -> Result<Vec<RaftPerformanceSnapshot>> {
     let generation = cluster
         .peers
         .first()
@@ -187,6 +212,10 @@ pub async fn restart_with_probe(
     )
     .await
     .context("close retained service voters before restart")?;
+    let closed = old_hosts
+        .iter()
+        .map(|cells| RaftCellsOperator::new(cells).performance())
+        .collect();
     probe(cluster, generation).await?;
     cluster.peers.clear();
     for (index, fixture) in cluster.fixtures.iter().enumerate() {
@@ -208,7 +237,8 @@ pub async fn restart_with_probe(
             managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
             Ok::<_, anyhow::Error>((
-                node.start_raft_cells(config, services)
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
                     .await
                     .with_context(|| format!("start retained service Raft voter {index}"))?,
                 peer,
@@ -229,5 +259,5 @@ pub async fn restart_with_probe(
     grant(cluster)
         .await
         .context("grant retained service peers after restart")?;
-    Ok(())
+    Ok(closed)
 }

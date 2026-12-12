@@ -80,39 +80,12 @@ async fn checked(
             "state sample body must be empty object",
         )));
     }
-    let authority = match kind {
-        SampleKind::Events => crate::runtime::rpc_authority::StateAuthority::mint(scope.clone())?,
-        SampleKind::Filesystem => {
-            crate::runtime::rpc_authority::StateAuthority::filesystem(scope.clone())?
-        }
+    let value = if matches!(kind, SampleKind::Events) && super::raft_route::hosted(app, &scope)? {
+        use crate::application::consensus::native_operator_query::OperatorQuery;
+        super::raft_route::operator_query(app, scope.clone(), OperatorQuery::EventState).await?
+    } else {
+        owner_sample(app, &scope, kind).await?
     };
-    let method = authority.method();
-    let (reply, receiver) = oneshot::channel();
-    let call = RpcCallReq {
-        reservation: None,
-        parent_cancellation: None,
-        signal: None,
-        deadline_ms: None,
-        authority: Some(crate::runtime::RpcAuthority::State(authority)),
-        request_id: Some(crate::engine_api::next_request_id()),
-        cancel: None,
-        scope: scope.clone(),
-        name: None,
-        method: method.into(),
-        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
-            serde_json::json!({}),
-        )?)?,
-        reply,
-    };
-    let (_, result) =
-        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
-    let data = result??;
-    let size = data.payload_bytes();
-    anyhow::ensure!(
-        size <= 64 << 10,
-        "encoded state sample reply exceeds bounds"
-    );
-    let value = crate::application::decode_rpc_result(&data)?.to_json()?;
     let sample = value
         .get("result")
         .ok_or_else(|| anyhow::anyhow!("owner observation unavailable"))?
@@ -135,4 +108,44 @@ async fn checked(
         "state sample reply exceeds bounds"
     );
     Ok(peer_response(response(StatusCode::OK, bytes)))
+}
+
+async fn owner_sample(
+    app: &AppHandle,
+    scope: &str,
+    kind: SampleKind,
+) -> anyhow::Result<serde_json::Value> {
+    let authority = match kind {
+        SampleKind::Events => crate::runtime::rpc_authority::StateAuthority::mint(scope.into())?,
+        SampleKind::Filesystem => {
+            crate::runtime::rpc_authority::StateAuthority::filesystem(scope.into())?
+        }
+    };
+    let method = authority.method();
+    let (reply, receiver) = oneshot::channel();
+    let call = RpcCallReq {
+        reservation: None,
+        parent_cancellation: None,
+        signal: None,
+        deadline_ms: None,
+        authority: Some(crate::runtime::RpcAuthority::State(authority)),
+        request_id: Some(crate::engine_api::next_request_id()),
+        cancel: None,
+        scope: scope.into(),
+        name: None,
+        method: method.into(),
+        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
+            serde_json::json!({}),
+        )?)?,
+        reply,
+    };
+    let (_, result) =
+        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
+    let data = result??;
+    let size = data.payload_bytes();
+    anyhow::ensure!(
+        size <= 64 << 10,
+        "encoded state sample reply exceeds bounds"
+    );
+    crate::application::decode_rpc_result(&data)?.to_json()
 }

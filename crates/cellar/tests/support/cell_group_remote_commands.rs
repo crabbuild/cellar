@@ -4,7 +4,8 @@
 use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
-use cellar::application::consensus::NamespaceCommandOrigin;
+use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -74,7 +75,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
             fixture.transports[0].install_cell_command_gateway(
                 dispatch.clone(),
                 controllers[1].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                     options.clone()
                 )?,
             ),
@@ -83,7 +84,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?;
         let router = Router::start(&fixture).await?;
         router
@@ -154,7 +155,7 @@ pub(crate) async fn remote_commands() -> Result<()> {
         let follower_gateway = fixture.transports[1].install_cell_command_gateway(
             dispatch.clone(),
             controllers[1].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&a, 1).await?,
             )?,
         )?;
@@ -168,10 +169,10 @@ pub(crate) async fn remote_commands() -> Result<()> {
             .context("missing route refuses before transmission")?;
         assert!(!not_sent.ambiguous);
         assert!(matches!(
-            not_sent.cause.as_ref(),
-            CellDispatchError::Transport(TransportError::CommandNotSent(
+            dispatch_fault(not_sent.cause.as_ref()),
+            Some(DispatchFault::Transport(TransportError::CommandNotSent(
                 CommandFailure::Unavailable
-            ))
+            )))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         router
@@ -197,10 +198,10 @@ pub(crate) async fn remote_commands() -> Result<()> {
             .context("follower refuses")?;
         assert!(
             matches!(
-                refusal.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Refused(
+                dispatch_fault(refusal.cause.as_ref()),
+                Some(DispatchFault::Execution(ExecutionError::Refused(
                     CommandFailure::NotLeader { .. }
-                ))
+                )))
             ),
             "{refusal:?}"
         );
@@ -229,10 +230,10 @@ pub(crate) async fn remote_commands() -> Result<()> {
             .context("local non-submission cannot clear earlier uncertainty")?;
         assert!(not_sent.ambiguous);
         assert!(matches!(
-            not_sent.cause.as_ref(),
-            CellDispatchError::Transport(TransportError::CommandNotSent(
+            dispatch_fault(not_sent.cause.as_ref()),
+            Some(DispatchFault::Transport(TransportError::CommandNotSent(
                 CommandFailure::Unavailable
-            ))
+            )))
         ));
         assert_eq!(
             follower.attempt().unwrap().deadline_ms(),
@@ -291,8 +292,10 @@ pub(crate) async fn remote_commands() -> Result<()> {
             .context("conflicting receipt")?;
         assert!(error.ambiguous);
         assert!(matches!(
-            *error.cause,
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::CommandConflict))
+            dispatch_fault(&error.cause),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::CommandConflict
+            )))
         ));
         drop(conflict);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -411,7 +414,7 @@ pub(crate) async fn remote_command_lifecycle(revoke: bool) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&a).await?,
             )?,
         )?;
@@ -566,7 +569,7 @@ async fn receipt_reconciliation(case: ReceiptCase) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             inbound.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 options.clone(),
             )?,
         )?;

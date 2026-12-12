@@ -8,7 +8,7 @@ mod configuration;
 pub mod store;
 
 use anyhow::{bail, ensure, Result};
-use cellar::application::consensus::verification::*;
+use cellar::raft::verification::*;
 use cellar::sdk::{Application, ExecutionDomain, Output, RaftClass, RegistrationError, Registry};
 use cellar_logic::consensus::*;
 use cellar_logic::NamespaceMode;

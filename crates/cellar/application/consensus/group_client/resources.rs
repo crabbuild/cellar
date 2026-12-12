@@ -3,7 +3,7 @@
 //! Shared-group observations use the actual shared admissions. Missing physical
 //! observers remain unavailable, including after their owners have exited.
 use super::*;
-use crate::application::consensus::{RaftExtentUsage, RaftImageUsage, RaftTransportResources};
+use crate::raft::hosting::{RaftExtentUsage, RaftImageUsage, RaftTransportResources};
 use cellar_ltx::{generation::GenerationAccounting, internal::NodeExtentObserver};
 use std::fmt::Write;
 
@@ -71,7 +71,7 @@ impl CollectionObserver {
 pub struct CellGroupResourceUsage {
     pub host: CellGroupHostUsage,
     pub runtime: CellGroupRuntimeUsage,
-    pub control: crate::application::consensus::RaftBudgetUsage,
+    pub control: crate::raft::hosting::RaftBudgetUsage,
     pub control_services: CellGroupControlServiceUsage,
     pub sql: Option<CellSqlUsage>,
     pub serving_images: CellGroupImageUsage,
@@ -141,7 +141,7 @@ impl Resources {
         CellGroupResourceUsage {
             host: core.host.usage(),
             runtime: core.runtime.usage(),
-            control: crate::application::consensus::RaftBudgetUsage::capture(&core.services.memory),
+            control: crate::raft::hosting::RaftBudgetUsage::capture(&core.services.memory),
             control_services: core.services.usage(),
             sql: self.sql.usage().ok(),
             serving_images: self.serving.capture(),
@@ -231,6 +231,10 @@ impl CellGroupResourceUsage {
         for (lane, usage) in [
             ("ordinary", c.ordinary),
             ("archive_settlement", c.archive_settlement),
+            ("binding_proof", c.binding_proofs),
+            ("forwarded_binding_proof", c.forwarded_binding_proofs),
+            ("source_read", c.source_reads),
+            ("forwarded_source_read", c.forwarded_source_reads),
             ("callback", c.callbacks),
         ] {
             let labels = format!("{{lane=\"{lane}\"}}");

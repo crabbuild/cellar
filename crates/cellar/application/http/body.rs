@@ -5,6 +5,7 @@
 use super::buffer::{buffer, collect};
 use crate::application::{consensus, Context};
 use crate::engine_api::{HttpChunkStream, HttpResponse, RequestBody};
+use crate::raft::hosting;
 use anyhow::{anyhow, Result};
 
 pub(super) async fn read(
@@ -31,7 +32,7 @@ pub(super) async fn read(
                 websocket: None,
                 write_position: None,
                 observed_position: None,
-            }, Some(limit))) => result.map_err(|_| consensus::RuntimeError::DeadlineExceeded)?,
+            }, Some(limit))) => result.map_err(|_| hosting::RuntimeError::DeadlineExceeded)?,
         }
     });
     let _lifetime = lifetime;
@@ -56,6 +57,15 @@ pub(in crate::application) async fn materialize(
     let remaining = crate::storage::capture_raft_dispatch()?
         .ok_or(consensus::CommandFailure::UnsupportedCapability)?
         .remaining_timeout()?;
+    materialize_stream(context, id, limit, remaining).await
+}
+
+pub(in crate::application) async fn materialize_stream(
+    context: &Context,
+    id: u64,
+    limit: usize,
+    remaining: std::time::Duration,
+) -> Result<RequestBody> {
     let stream = context
         .io
         .transfer_body_stream(id)
@@ -64,7 +74,7 @@ pub(in crate::application) async fn materialize(
         .map_err(anyhow::Error::msg)?;
     let bytes = crate::asyncrt::timeout(remaining, collect(stream, Vec::new(), limit))
         .await
-        .map_err(|_| consensus::RuntimeError::DeadlineExceeded)??;
+        .map_err(|_| hosting::RuntimeError::DeadlineExceeded)??;
     context.check_binding_turn()?;
     Ok(RequestBody::Bytes(bytes.into()))
 }
@@ -83,5 +93,5 @@ pub(crate) async fn drain_receipt(response: HttpResponse, limit: usize) -> Resul
         .remaining_timeout()?;
     crate::asyncrt::timeout(remaining, buffer(response, Some(limit)))
         .await
-        .map_err(|_| consensus::RuntimeError::DeadlineExceeded)?
+        .map_err(|_| hosting::RuntimeError::DeadlineExceeded)?
 }

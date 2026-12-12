@@ -2,6 +2,7 @@
 
 //! Original creation records survive delayed archival and later cell mutations.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 impl Harness {
     async fn enroll(
@@ -112,7 +113,7 @@ pub(crate) async fn enrollment_output_during_apply(
             }
         }
         let unblock = Unblock(release);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             let _ = held.recv_timeout(Duration::from_secs(8));
         }));
@@ -138,8 +139,8 @@ pub(crate) async fn enrollment_output_during_apply(
             anyhow::ensure!(
                 error.ambiguous
                     && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                     ),
                 "{error:?}"
             );
@@ -234,8 +235,8 @@ pub(crate) async fn s3_enrollment(rooted: bool, store: Arc<dyn ObjectStore>) -> 
             .context("foreign enrollment runtime")?;
         assert!(!error.ambiguous);
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Invalid(_))
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::Invalid(_)))
         ));
         assert_eq!(h.initializations.load(Ordering::SeqCst), 0);
         h.remote.outage.store(true, Ordering::Release);
@@ -363,8 +364,10 @@ pub(crate) async fn s3_enrollment(rooted: bool, store: Arc<dyn ObjectStore>) -> 
             .err()
             .context("conflicting creation")?;
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::CommandConflict))
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::CommandConflict
+            )))
         ));
         assert_eq!(h.initializations.load(Ordering::SeqCst), 1);
         assert!(h.controllers[0].group_failure(h.route.history)?.is_none());
@@ -402,8 +405,8 @@ pub(crate) async fn s3_enrollment_deadline(
             .context("S3 enrollment deadline")?;
         assert!(error.ambiguous);
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
     }
     controller::wait_for(async || {

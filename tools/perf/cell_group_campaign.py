@@ -63,7 +63,8 @@ def committed_manifest(source_revision):
 
 def config(path):
     value = read_json(path)
-    require(isinstance(value, dict) and FIELDS <= set(value) <= FIELDS | {'fault_schedule', 'historical_controls', 'observe_log_reclamation'},
+    optional = {'fault_schedule', 'historical_controls', 'observe_log_reclamation', 'disaster_replacement'}
+    require(isinstance(value, dict) and FIELDS <= set(value) <= FIELDS | optional,
             'missing or unknown private configuration fields')
     require(type(value['format']) is int and value['format'] == 1, 'unsupported configuration format')
     require(str(uuid.UUID(value['run_id'])) == value['run_id'], 'run_id must be a canonical UUID')
@@ -86,6 +87,9 @@ def config(path):
     validate_storage(value['storage'], value['context'])
     network_pool(value['network_cidr'])
     Engine(value['context'], value['engine_id'])  # Validate without invoking Docker.
+    if 'disaster_replacement' in value:
+        from cell_group_disaster_managed_docker import replacement_engine
+        replacement_engine(value)
     return value
 
 
@@ -165,6 +169,7 @@ def preflight(settings, identifier, engine=None):
     if identifier in LIFECYCLE:
         import cell_group_disaster
         return cell_group_disaster.preflight(settings, profile, engine)
+    require('disaster_replacement' not in settings, 'replacement Engine is only used by rustfs_disaster')
     planned = cohorts(settings, profile)  # Refuse unsupported capability before any external call.
     schedule = settings.get('fault_schedule', {'scenario': 'healthy', 'config': None})
     require(isinstance(schedule, dict) and set(schedule) == {'scenario', 'config'}, 'invalid fault schedule')
@@ -194,13 +199,14 @@ def preflight(settings, identifier, engine=None):
             'disks': disks, 'historical_controls': controls, 'fault_schedule': schedule, 'fault_engine': fault_engine, 'fault_capability': capability}
 
 
-def engine_info(engine, nodes, cidr, labels=('io.cellar.mr14.run',)):
+def engine_info(engine, nodes, cidr, labels=('io.cellar.mr14.run',), *, minimum=None):
     """Bind a dedicated engine, then refuse missing Linux limits, capacity, idleness or a free pool."""
     engine.bind()
     info = read_json_text(engine.invoke('info', '--format',
         '{"os":{{json .OSType}},"cpus":{{.NCPU}},"memory":{{.MemTotal}},'
         '"memory_limit":{{json .MemoryLimit}},"cpu_quota":{{json .CPUCfsQuota}}}'))
-    minimum = vm_requirements(nodes)
+    if minimum is None:
+        minimum = vm_requirements(nodes)
     require(info['os'] == 'linux' and info['memory_limit'] is True and info['cpu_quota'] is True,
             'CPU and memory limits must be enforced by Linux')
     require(info['cpus'] >= minimum['cpus'] and info['memory'] >= minimum['memory_bytes'],

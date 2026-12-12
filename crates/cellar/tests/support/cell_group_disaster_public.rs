@@ -3,14 +3,15 @@
 //! Public Node startup owns recovered activation and its shutdown lifetime.
 //! These are real files and quorum RPCs; fencing is a contract fixture.
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupNodeArchiveOptions, DisasterFenceAuthority, NodeRaft, NodeRaftConfig,
+    NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
+    RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
+};
 use cellar::sdk::{
-    consensus::{
-        CellGroupNodeArchiveOptions, CommandOptions, QueryConsistency, QueryOptions, RaftCells,
-        RaftCellsConfig, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
-        RaftNamespaceConfig, RaftPeerNode, RaftTls,
-    },
+    consensus::{CommandOptions, QueryConsistency, QueryOptions, RaftCells},
     Application, Cell, CellIdentity, Context as AppContext, HandlerFuture, Invocation, Node,
-    NodeRaftConfig, NodeRaftListeners, Output, ShutdownMode,
+    Output, ShutdownMode,
 };
 
 #[path = "cell_group_disaster_public_node.rs"]
@@ -99,14 +100,14 @@ async fn start(
         LogOpenMode::Resume,
     );
     log.max_groups = 2;
-    let mut host = cellar::sdk::consensus::RaftHostOptions {
+    let mut host = cellar::raft::hosting::RaftHostOptions {
         max_groups: 2,
         max_input_bytes: 1024,
         ..Default::default()
     };
     host.execution.envelope.max_payload_bytes = 1024 * 1024;
     host.archive.limits.envelope = host.execution.envelope;
-    host.node_profile = Some(cellar::sdk::consensus::RaftNodeProfile {
+    host.node_profile = Some(cellar::raft::hosting::RaftNodeProfile {
         pool: "recovery-fixture".into(),
         region: "local".into(),
         zone: format!("voter-{ordinal}"),
@@ -127,45 +128,46 @@ async fn start(
         uploads: Default::default(),
         tails: Default::default(),
     });
-    node.start_raft_cells(
-        RaftCellsConfig {
-            infrastructure: NodeRaftConfig {
-                log,
-                consensus: RaftRuntimeOptions {
-                    max_groups: 2,
-                    tick_interval_ms: Some(10),
-                    election_seed: Some([17 + ordinal as u8; 32]),
-                    ..Default::default()
+    NodeRaft::new(node)
+        .start_raft_cells(
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: 2,
+                        tick_interval_ms: Some(10),
+                        election_seed: Some([17 + ordinal as u8; 32]),
+                        ..Default::default()
+                    },
+                    transport: Default::default(),
                 },
-                transport: Default::default(),
+                catalog: CatalogOptions::default(),
+                namespaces: vec![RaftNamespaceConfig {
+                    namespace: s.cluster.directory.namespace_config().clone(),
+                    class: "RecoveryCounter".into(),
+                    initialize: None,
+                }],
+                groups: vec![RaftGroupAssignment {
+                    history: s.request.replacement().route().history,
+                    placement: RaftGroupPlacement::Replica,
+                }],
+                peers,
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared,
             },
-            catalog: CatalogOptions::default(),
-            namespaces: vec![RaftNamespaceConfig {
-                namespace: s.cluster.directory.namespace_config().clone(),
-                class: "RecoveryCounter".into(),
-                initialize: None,
-            }],
-            groups: vec![RaftGroupAssignment {
-                history: s.request.replacement().route().history,
-                placement: RaftGroupPlacement::Replica,
-            }],
-            peers,
-            query_origins: vec![],
-            command_origins: vec![],
-            host,
-            shared,
-        },
-        RaftCellsServices {
-            recovery: authority
-                .map(|a| a as Arc<dyn DisasterFenceAuthority<CellGroupDisasterFenceRequest>>),
-            listeners: endpoints,
-            tls: tls()?,
-            store: s.remote.clone(),
-            application: app,
-            versions: keys()?,
-        },
-    )
-    .await
+            RaftCellsServices {
+                recovery: authority
+                    .map(|a| a as Arc<dyn DisasterFenceAuthority<CellGroupDisasterFenceRequest>>),
+                listeners: endpoints,
+                tls: tls()?,
+                store: s.remote.clone(),
+                application: app,
+                versions: keys()?,
+            },
+        )
+        .await
 }
 
 async fn stopped(nodes: Vec<Node>, hosts: Vec<RaftCells>) -> Result<()> {
@@ -173,7 +175,7 @@ async fn stopped(nodes: Vec<Node>, hosts: Vec<RaftCells>) -> Result<()> {
         node.shutdown(ShutdownMode::Preserve).await?;
     }
     for host in hosts {
-        let report = host.close().await?;
+        let report = RaftCellsOperator::new(&host).close().await?;
         assert_eq!(
             report.mutation_outcomes,
             cellar::sdk::consensus::MutationOutcomes::NoUnresolvedLocalProducers
@@ -186,7 +188,7 @@ async fn leader(s: &Scenario, hosts: &[RaftCells]) -> Result<usize> {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             for (ordinal, host) in hosts.iter().enumerate() {
-                let observed = host
+                let observed = RaftCellsOperator::new(host)
                     .group(s.request.replacement().route().history)?
                     .observe(Duration::from_secs(5))
                     .await?;
@@ -236,7 +238,10 @@ async fn pending_shutdown(
     gate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), closing).await??;
     assert_eq!(
-        host.close().await?.mutation_outcomes,
+        RaftCellsOperator::new(&host)
+            .close()
+            .await?
+            .mutation_outcomes,
         cellar::sdk::consensus::MutationOutcomes::NoUnresolvedLocalProducers
     );
     assert!(
@@ -478,13 +483,13 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
                 .domain
                 .run(s.cluster.directory.cancel_transition(plan))
                 .await?,
-            Err(cellar::application::consensus::CatalogError::Conflict(_))
+            Err(cellar::raft::hosting::CatalogError::Conflict(_))
         ));
         assert!(s.alternate.transition().is_none());
         assert!(matches!(
             s.fence(&s.cluster.directory, &s.alternate).await,
             Err(CellGroupRecoveryError::Catalog(
-                cellar::application::consensus::CatalogError::Fenced
+                cellar::raft::hosting::CatalogError::Fenced
             ))
         ));
     }
@@ -695,7 +700,7 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
         })
         .await??;
         for host in &hosts {
-            let group = host
+            let group = RaftCellsOperator::new(host)
                 .group(s.request.replacement().route().history)?
                 .observe(Duration::from_secs(5))
                 .await?;
@@ -703,7 +708,11 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
             assert_eq!(group.cells, 3);
             assert!(group.archive_required);
             assert_eq!(
-                host.observe_node(Duration::from_secs(5)).await?.node.groups,
+                RaftCellsOperator::new(host)
+                    .observe_node(Duration::from_secs(5))
+                    .await?
+                    .node
+                    .groups,
                 1
             );
         }

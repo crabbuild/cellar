@@ -4,9 +4,11 @@
 """Run each focused project's documented Rust behavior with private fresh state."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import tempfile
+from urllib.parse import urlsplit
 
 from smoke import Host, eventually, private_project, request
 
@@ -42,6 +44,95 @@ def exercise(name, origin, with_cron):
         result = eventually(lambda: call("/alarms/demo"), lambda v: v["status"] == "fired")
         assert result["alarm"] is None
         persisted.append(("/alarms/demo", {}, result))
+    elif name == "repository":
+        def command(repo, command_id, command_type, status=200, **fields):
+            return call(f"/repos/{repo}/commands", method="POST", status=status, data={
+                "id": command_id, "command": {"type": command_type, **fields},
+            })
+
+        empty = {"items": [], "next_after": None}
+        assert call("/repos/alpha/items") == empty
+        assert command("alpha", "issue", "create_issue", title="Fix pagination") == {"number": 1}
+        assert command("alpha", "issue", "create_issue", title="Fix pagination") == {"number": 1}
+        command("alpha", "issue", "create_issue", status=409, title="Changed input")
+        assert command("alpha", "pr", "open_pull_request", title="Add cursor", head="pagination", base="main") == {"number": 2}
+        assert command("alpha", "board", "create_project", title="Release") == {"number": 1}
+        command("alpha", "missing", "set_project_card", status=404, project=1, item=3, column="todo")
+        todo = command("alpha", "add", "set_project_card", project=1, item=2, column="todo")
+        assert todo == {"project": 1, "item": 2, "column": "todo"}
+        assert command("alpha", "move", "set_project_card", project=1, item=2, column="doing")["column"] == "doing"
+        assert command("alpha", "add", "set_project_card", project=1, item=2, column="todo") == todo
+        cards_path = "/repos/alpha/projects/1/cards"
+        cards = {"items": [{"number": 2, "kind": "pull_request", "title": "Add cursor", "column": "doing"}], "next_after": None}
+        assert call(cards_path) == cards
+        alpha = call("/repos/alpha/items")
+        assert [row["kind"] for row in alpha["items"]] == ["issue", "pull_request"]
+        assert call("/repos/alpha/items?after=1") == {"items": alpha["items"][1:], "next_after": None}
+        assert call("/repos/beta/items") == empty
+        assert command("beta", "issue", "create_issue", title="Separate state") == {"number": 1}
+        assert call("/repos/beta/projects") == empty
+        call("/repos/beta/projects/1/cards", status=404)
+        assert command("beta", "board", "create_project", title="Beta board") == {"number": 1}
+        command("beta", "add", "set_project_card", status=404, project=1, item=2, column="todo")
+        assert call("/repos/beta/projects/1/cards") == empty
+
+        activity_path = "/repos/alpha/activity"
+        alpha_activity = call(activity_path)
+        assert [(event["sequence"], event["command_id"], event["kind"]) for event in alpha_activity["events"]] == [
+            (1, "issue", "issue_created"), (2, "pr", "pull_request_opened"),
+            (3, "board", "project_created"), (4, "add", "project_card_set"), (5, "move", "project_card_set"),
+        ]
+        assert alpha_activity["next_after"] == 5 and not alpha_activity["has_more"]
+        assert [event["command_id"] for event in call("/repos/beta/activity")["events"]] == ["issue", "board"]
+
+        command("rollback", "issue", "create_issue", status=404, title="Needs a board", project=1)
+        assert call("/repos/rollback/items") == empty
+        assert call("/repos/rollback/activity")["events"] == []
+        command("rollback", "board", "create_project", title="Available now")
+        assert command("rollback", "issue", "create_issue", title="Needs a board", project=1) == {"number": 1}
+        assert call("/repos/rollback/projects/1/cards")["items"][0]["column"] == "todo"
+        assert [event["command_id"] for event in call("/repos/rollback/activity")["events"]] == ["board", "issue"]
+
+        lost_command = {"id": "lost", "command": {"type": "create_issue", "title": "Discarded response"}}
+        connection = HTTPConnection(urlsplit(origin).netloc, timeout=20)
+        try:
+            connection.request("POST", "/repos/lost/commands", json.dumps(lost_command),
+                               {"Content-Type": "application/json"})
+            committed = eventually(lambda: call("/repos/lost/activity"), lambda value: bool(value["events"]))
+        finally:
+            # The client never reads the POST response. Observe commit separately before replay.
+            connection.close()
+        assert call("/repos/lost/commands", method="POST", data=lost_command) == {"number": 1}
+        assert call("/repos/lost/activity") == committed
+
+        assert command("retention", "expired", "create_issue", title="First") == {"number": 1}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(lambda i: command("retention", f"item-{i}", "create_issue", title="Next"), range(129)))
+        assert sorted(receipt["number"] for receipt in receipts) == list(range(2, 131))
+        retention_path = "/repos/retention/activity"
+        expired = {"error": "cursor_expired", "first_available": 3}
+        assert call(retention_path + "?after=1", status=410) == expired
+        first = call(retention_path)
+        assert first == call(retention_path + "?after=2")
+        second = call(retention_path + f"?after={first['next_after']}")
+        last = call(retention_path + f"?after={second['next_after']}")
+        assert first["has_more"] and second["has_more"] and not last["has_more"]
+        assert [event["sequence"] for page in (first, second, last) for event in page["events"]] == list(range(3, 131))
+        tail = {"events": [], "next_after": 130, "has_more": False}
+        assert command("retention", "expired", "create_issue", title="First") == {"number": 1}
+        assert call(retention_path + "?after=130") == tail
+
+        persisted.extend([
+            ("/repos/alpha/commands", {"method": "POST", "data": {
+                "id": "add", "command": {"type": "set_project_card", "project": 1, "item": 2, "column": "todo"},
+            }}, todo),
+            ("/repos/alpha/items", {}, alpha),
+            (cards_path, {}, cards),
+            ("/repos/beta/items", {}, call("/repos/beta/items")),
+            (activity_path, {}, alpha_activity),
+            (retention_path + "?after=1", {"status": 410}, expired),
+            (retention_path + "?after=130", {}, tail),
+        ])
     elif name == "filesystem":
         empty = {"entries": 0, "text": "", "file": None}
         assert call("/notebooks/alpha") == empty

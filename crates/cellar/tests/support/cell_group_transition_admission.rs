@@ -2,6 +2,7 @@
 
 //! Force the real observer to refresh trust while its original admission is live.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) struct HeldInspection {
     stores: Vec<Arc<fault::Store>>,
@@ -29,8 +30,12 @@ pub(super) async fn hold_observer_behind_cut(
     ensure!(fixtures.len() == hosts.len() && hosts.len() == 6);
     let before = fixture.catalog.read(TIMEOUT).await?;
     for host in hosts {
-        let local = host
-            .inspect_peer_node(host.identity().node, before.revision(), TIMEOUT)
+        let local = RaftCellsOperator::new(host)
+            .inspect_peer_node(
+                RaftCellsOperator::new(host).identity().node,
+                before.revision(),
+                TIMEOUT,
+            )
             .await?;
         ensure!(local
             .view
@@ -51,13 +56,13 @@ pub(super) async fn hold_observer_behind_cut(
         .iter()
         .all(|store| !store.fleet_read_hang.load(Ordering::Acquire)
             && !store.hold_next_fleet_read.load(Ordering::Acquire)));
-    let initial = observer.resource_usage().control;
+    let initial = RaftCellsOperator::new(observer).resource_usage().control;
     ensure!(initial.max_bytes == 16 * 1024 * 1024 && initial.max_items == 16);
     let held = HeldInspection {
         stores,
-        _response: Box::new(observer.observe_node(TIMEOUT)),
+        _response: Box::new(RaftCellsOperator::new(observer).observe_node(TIMEOUT)),
     };
-    let charged = observer.resource_usage().control;
+    let charged = RaftCellsOperator::new(observer).resource_usage().control;
     ensure!(charged.bytes == initial.bytes + 1024 * 1024 && charged.items == initial.items + 1);
     for store in &held.stores {
         store.fleet_read_hang.store(true, Ordering::Release);
@@ -102,7 +107,9 @@ pub(super) async fn hold_observer_behind_cut(
         )
         .await?
         .snapshot;
-    let local = observer.observe_node(TIMEOUT).await?;
+    let local = RaftCellsOperator::new(observer)
+        .observe_node(TIMEOUT)
+        .await?;
     ensure!(local
         .fleet_trust_revision
         .is_some_and(|revision| revision < cut.revision()));

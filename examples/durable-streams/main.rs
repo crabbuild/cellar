@@ -237,7 +237,7 @@ fn main() -> Result<()> {
         };
         let bootstrap = ExecutionDomain::new(host.handle().clone());
         let key = bootstrap
-            .run(cellar::peer_auth::load_or_create(&bucket))
+            .run(cellar::sdk::PeerAuth::load_or_create(&bucket))
             .await??;
         bootstrap.shutdown().await;
         let owner_control = fixture

@@ -93,7 +93,7 @@ impl CellQueryInvocation {
         }
         self.session
             .validate_attempt(attempt)
-            .map_err(CellDispatchError::Routing)
+            .map_err(CellDispatchError::routing)
     }
 
     pub(crate) fn deadline_ms(&self) -> u64 {
@@ -129,6 +129,6 @@ impl CellQueryInvocation {
             .min(attempt.deadline_ms());
         attempt
             .limit_query_deadline(deadline)
-            .map_err(CellDispatchError::Routing)
+            .map_err(CellDispatchError::routing)
     }
 }

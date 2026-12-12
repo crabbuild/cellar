@@ -10,6 +10,7 @@ use crate::raft::fleet_catalog::{
     FleetFinalizationAdmission, FleetRemovalAdmission, FleetRemovalAttempt, FleetRemovalRequest,
     FleetSnapshot,
 };
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::consensus::ProcessGeneration;
 pub use records::*;
 use verification::{Advance, Key, Session, Verification};
@@ -235,7 +236,7 @@ impl RaftFleetControl {
         }
         self.check_lifecycle_cut(&root, &request)?;
         let observer = self.lifecycle_observer()?;
-        if observer
+        if RaftCellsOperator::new(observer)
             .observe_node(turn.remaining()?)
             .await
             .map_err(|_| FleetCatalogError::Unconfirmed)?
@@ -416,8 +417,7 @@ impl RaftFleetControl {
             Err(error) => return Err(error.into()),
         }
         self.check_lifecycle_cut(&root, &request.operation)?;
-        let accepted = self
-            .lifecycle_observer()?
+        let accepted = RaftCellsOperator::new(self.lifecycle_observer()?)
             .request_peer_fleet_stop(dispatch, root.revision(), turn.remaining()?)
             .await?;
         if accepted.request() != identity.id {
@@ -650,6 +650,17 @@ impl RaftFleetControl {
     }
 
     pub async fn evacuation_status(
+        &self,
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetEvacuationStatus> {
+        self.observe(timeout, |timeout| {
+            self.evacuation_status_once(operation, timeout)
+        })
+        .await
+    }
+
+    async fn evacuation_status_once(
         &self,
         operation: &str,
         timeout: Duration,

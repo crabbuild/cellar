@@ -88,16 +88,29 @@ struct Fault {
     path: Option<Path>,
     kind: &'static str,
     subjects: Vec<String>,
-    clock: Option<evidence::ClockCut>,
+    evidence: Option<evidence::EventEvidence>,
 }
 
 impl Faults {
+    /// Write the physical events and those of `path` into one cell, in order.
+    pub(super) fn write(&self, cell: &mut evidence::Evidence, path: Path) -> Result<()> {
+        for event in self
+            .events
+            .iter()
+            .filter(|event| event.path.is_none_or(|other| other == path))
+        {
+            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
+            cell.event_with_evidence(event.kind, &subjects, event.evidence.clone())?;
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, path: Path, kind: &'static str, subject: &str) {
         self.events.push(Fault {
             path: Some(path),
             kind,
             subjects: vec![subject.to_owned()],
-            clock: None,
+            evidence: None,
         });
     }
 
@@ -106,7 +119,7 @@ impl Faults {
             path: None,
             kind,
             subjects: subjects.iter().map(|slot| slot.process.clone()).collect(),
-            clock: None,
+            evidence: None,
         });
     }
 
@@ -120,7 +133,37 @@ impl Faults {
             path: None,
             kind,
             subjects: vec![slot.process.clone()],
-            clock: Some(cut),
+            evidence: Some(evidence::EventEvidence::Clock { clock: cut }),
+        });
+    }
+
+    /// The successor deployment every original voter activated, attached to
+    /// every cell because the runner restarted all three.
+    pub(super) fn redeploy(&mut self, cut: evidence::RedeployCut) {
+        self.events.push(Fault {
+            path: None,
+            kind: "successor-selected",
+            subjects: cut
+                .voters
+                .iter()
+                .map(|voter| voter.process.clone())
+                .collect(),
+            evidence: Some(evidence::EventEvidence::Redeploy { redeploy: cut }),
+        });
+    }
+
+    pub(super) fn kv_ttl(
+        &mut self,
+        path: Path,
+        kind: &'static str,
+        key: &str,
+        kv_ttl: evidence::KvTtlReadback,
+    ) {
+        self.events.push(Fault {
+            path: Some(path),
+            kind,
+            subjects: vec![key.to_owned()],
+            evidence: Some(evidence::EventEvidence::KvTtl { kv_ttl }),
         });
     }
 }
@@ -264,7 +307,7 @@ pub struct ObservedGroup {
     pub cells: u64,
     pub(super) namespace: String,
     pub(super) leader_slot: usize,
-    term: u64,
+    pub(super) term: u64,
     pub(super) membership_revision: u64,
     pub(super) members: BTreeMap<usize, u64>,
     caught_up: bool,
@@ -275,26 +318,34 @@ impl Deployment {
         let cells = self.configuration.occupancy;
         ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
         for cell in 0..cells {
-            let mut enrolled = false;
-            for attempt in 0..30 {
-                let slot = &self.slots[attempt % 3];
-                let response = self
-                    .client
-                    .post(format!("{}/enroll/p{cell}", slot.command))
-                    .bearer_auth(&self.token)
-                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
-                    .header("x-command-timeout-ms", timeout.as_millis().to_string())
-                    .send()
-                    .await?;
-                if response.status() == 200 {
-                    enrolled = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            ensure!(enrolled, "probe cell p{cell} did not enroll");
+            self.enroll_probe(&format!("p{cell}"), 0x30 + cell as u8, timeout)
+                .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn enroll_probe(
+        &self,
+        name: &str,
+        creation: u8,
+        timeout: Duration,
+    ) -> Result<()> {
+        for attempt in 0..30 {
+            let slot = &self.slots[attempt % 3];
+            let response = self
+                .client
+                .post(format!("{}/enroll/{name}", slot.command))
+                .bearer_auth(&self.token)
+                .header("x-creation-id", hex::encode([creation; 16]))
+                .header("x-command-timeout-ms", timeout.as_millis().to_string())
+                .send()
+                .await?;
+            if response.status() == 200 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        anyhow::bail!("probe cell {name} did not enroll");
     }
 
     pub(super) async fn open(
@@ -303,11 +354,7 @@ impl Deployment {
         use_operator: bool,
     ) -> Result<Self> {
         let plan = execution.plan();
-        let secrets =
-            std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
-        let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?
-            .trim()
-            .to_owned();
+        let token = evidence::read_runner_token()?.trim().to_owned();
         let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
@@ -449,41 +496,53 @@ impl Deployment {
             let Some(group) = groups.iter().find(|group| group.leader_slot != target) else {
                 return Ok((target, groups));
             };
-            let target_member = *group
-                .members
-                .get(&target)
-                .context("target member is missing")?;
-            let base = &self.slots[group.leader_slot].command;
-            let response = self
-                .client
-                .post(format!("{base}/transfer/{}", group.namespace))
-                .bearer_auth(&self.token)
-                .timeout(remaining.min(Duration::from_secs(6)))
-                .json(&json!({
-                    "member": target_member,
-                    "term": group.term,
-                    "revision": group.membership_revision,
-                }))
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            let reply: Value = response.json().await?;
-            match status {
-                202 => ensure!(
-                    reply["member"] == target_member,
-                    "handoff accepted another voter"
-                ),
-                409 | 503 => ensure!(
-                    reply["failure"].is_string(),
-                    "unexpected handoff reply: {reply}"
-                ),
-                _ => anyhow::bail!(
-                    "leadership handoff on {} returned {status}: {reply}",
-                    group.history
-                ),
-            }
+            self.handoff(group, target, remaining).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Ask `group`'s leader to hand leadership to the voter at `target`. A
+    /// refused or accepted handoff proves no election; callers observe again.
+    pub(super) async fn handoff(
+        &self,
+        group: &ObservedGroup,
+        target: usize,
+        remaining: Duration,
+    ) -> Result<()> {
+        let target_member = *group
+            .members
+            .get(&target)
+            .context("target member is missing")?;
+        let base = &self.slots[group.leader_slot].command;
+        let response = self
+            .client
+            .post(format!("{base}/transfer/{}", group.namespace))
+            .bearer_auth(&self.token)
+            .timeout(remaining.min(Duration::from_secs(6)))
+            .json(&json!({
+                "member": target_member,
+                "term": group.term,
+                "revision": group.membership_revision,
+            }))
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await?;
+        match status {
+            202 => ensure!(
+                reply["member"] == target_member,
+                "handoff accepted another voter"
+            ),
+            409 | 503 => ensure!(
+                reply["failure"].is_string(),
+                "unexpected handoff reply: {reply}"
+            ),
+            _ => anyhow::bail!(
+                "leadership handoff on {} returned {status}: {reply}",
+                group.history
+            ),
+        }
+        Ok(())
     }
 
     /// Both survivors must agree, then catch the follower up to their leader's
@@ -699,8 +758,16 @@ fn settled(
 }
 
 /// Run one case over its family drivers.
-pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
-    let Some(mut execution) = evidence::Execution::from_env(case)? else {
+pub async fn run_case(case: &str, drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
+    run_execution(case, drivers, evidence::Execution::from_env(case)?).await
+}
+
+pub(super) async fn run_execution(
+    case: &str,
+    mut drivers: Vec<Box<dyn FamilyDriver>>,
+    execution: Option<evidence::Execution>,
+) -> Result<()> {
+    let Some(mut execution) = execution else {
         // Not evidence: no marker is printed.
         for driver in &drivers {
             check_coverage(driver.as_ref())?;
@@ -740,8 +807,11 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         check_coverage(driver.as_ref())?;
     }
     let leader = scenario == "leader";
+    // The Queue drivers read leases and dead letters, and the catalog driver
+    // reads EventStream catalogs, through the signed operator.
     let use_operator = entries.contains("kv-operator-revisions")
-        || (matches!(scenario.as_str(), "clock" | "retry") && entries.contains("queue"));
+        || entries.contains("queue")
+        || entries.contains("event-catalog");
     let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
@@ -750,6 +820,11 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     // Occupancy is verified by observation before any scenario step.
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
+    } else if entries.contains("outbox-inbox")
+        || entries.contains("event-stream")
+        || entries.contains("event-catalog")
+    {
+        &["probe", "events", "catalog"]
     } else if entries.contains("sql-binding") {
         &["probe", "sql"]
     } else {
@@ -764,7 +839,14 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         .await?;
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
     let replacements = if leader {
-        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?
+        primitive_leader::run(
+            execution.plan(),
+            &deployment,
+            namespaces,
+            &mut drivers,
+            &mut faults,
+        )
+        .await?
     } else if scenario == "clock" {
         for driver in &mut drivers {
             driver
@@ -803,14 +885,7 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             cell.replacement(replacement)?;
         }
         let path = Path::parse(&cell.configuration().path)?;
-        for event in faults
-            .events
-            .iter()
-            .filter(|event| event.path.is_none_or(|other| other == path))
-        {
-            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
-            cell.event_with_clock(event.kind, &subjects, event.clock)?;
-        }
+        faults.write(cell, path)?;
         let entry = cell.context().entry.clone();
         let driver = drivers
             .iter_mut()

@@ -4,7 +4,7 @@ import json
 import sys
 import time
 from urllib.parse import urlsplit, parse_qsl
-from cellar import Conflict, Overloaded, Response, SDKError
+from cellar import Conflict, Overloaded, Request, Response, SDKError
 from counter_pb2 import (
     Count, GetCountRequest, GetCountResponse, IncrementRequest,
     IncrementResponse, OperationConflict, OutOfRange,
@@ -135,10 +135,44 @@ class Counter:
 __cellar_rpc__ = {"Counter": CounterRegistration}
 
 
+async def counter_reply(counter, path, query):
+    if path.endswith("/read"):
+        reply = await counter.get_count(GetCountRequest())
+        return Response.json({"value": str(reply.count.value)})
+    reply = await counter.increment(IncrementRequest(
+        delta=int(query["delta"]) if "delta" in query else None,
+        operation_id=query.get("id", ""),
+    ))
+    result = reply.WhichOneof("result")
+    if result == "count":
+        return Response.json({"value": str(reply.count.value)})
+    return Response.json({"error": result})
+
+
+class RpcCaller:
+    async def fetch(self, request, ctx):
+        url = urlsplit(request.url)
+        assert ctx.identity.name == "source", "the dependent RPC ran on another source cell"
+        assert url.path in ("/rpc/read", "/rpc/increment")
+        try:
+            counter = CounterClient.bind(ctx, "COUNTERS", "alice")
+            return await counter_reply(counter, url.path, dict(parse_qsl(url.query)))
+        except SDKError as error:
+            return Response.json({"code": error.code, "outcome": error.outcome})
+
+
 async def fetch(request, ctx):
     global saved_client, saved_budget
     url = urlsplit(request.url)
     query = dict(parse_qsl(url.query))
+    if url.path in ("/rpc/dependent/read", "/rpc/dependent/increment"):
+        path = url.path.removeprefix("/rpc/dependent")
+        forwarded = Request(url._replace(netloc="rpc-caller", path="/rpc" + path).geturl(),
+                            method=request.method)
+        try:
+            return await ctx.namespace("CALLERS").get_by_name("source").fetch(forwarded)
+        except SDKError as error:
+            return Response.json({"code": error.code, "outcome": error.outcome})
     if url.path.endswith("/constructors"):
         return Response.json({"constructed": constructed})
     target = "RUST" if query.get("target") == "rust" else "COUNTERS"
@@ -167,16 +201,6 @@ async def fetch(request, ctx):
         if url.path.endswith("/expired"):
             await saved_client.get_count(GetCountRequest())
             raise AssertionError("retained RPC client remained usable")
-        if url.path.endswith("/read"):
-            reply = await counter.get_count(GetCountRequest())
-            return Response.json({"value": str(reply.count.value)})
-        reply = await counter.increment(IncrementRequest(
-            delta=int(query["delta"]) if "delta" in query else None,
-            operation_id=query.get("id", ""),
-        ))
-        result = reply.WhichOneof("result")
-        if result == "count":
-            return Response.json({"value": str(reply.count.value)})
-        return Response.json({"error": result})
+        return await counter_reply(counter, url.path, query)
     except SDKError as error:
         return Response.json({"code": error.code, "outcome": error.outcome})

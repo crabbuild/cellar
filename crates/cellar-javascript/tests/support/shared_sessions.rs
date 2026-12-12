@@ -171,6 +171,43 @@ async fn get(cluster: &Cluster, member: u64, path: &str) -> Result<Value> {
     serde_json::from_str(&body).with_context(|| format!("{path}: {body}"))
 }
 
+pub async fn event_stream(cluster: &Cluster) -> Result<()> {
+    let leader = cluster.leader().await?;
+    let ingress = (leader + 1) % cluster.urls.len();
+    let successor = (leader + 2) % cluster.urls.len();
+    let mut response = http()?
+        .get(format!("{}/rooms/sse-room/sse-open", cluster.urls[ingress]))
+        .header("accept", "text/event-stream")
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(response.headers()["content-type"] == "text/event-stream");
+    ensure!(!response.headers().contains_key("content-length"));
+    let mut body = Vec::new();
+    while !body.ends_with(b"\n\n") {
+        body.extend_from_slice(&response.chunk().await?.context("SSE closed at opening")?);
+    }
+    ensure!(body == b"data: welcome\n\n");
+    cluster.transfer(successor).await?;
+    let sent = http()?
+        .get(format!(
+            "{}/rooms/sse-room/sse-send",
+            cluster.urls[successor]
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<bool>()
+        .await?;
+    ensure!(sent);
+    body.clear();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+    }
+    ensure!(body == b"data: after\ndata: move\n\n");
+    Ok(())
+}
+
 /// A callback's effects commit with its command. Poll the room's durable
 /// state until `ready` holds.
 async fn until(

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellGroupRuntime, CellReconciliationAuthority};
+use crate::raft::execution::ReservedBinding;
 use cellar_logic::cell_group::CellVersion;
 use std::future::Future;
 
@@ -19,6 +20,7 @@ pub(crate) struct RpcCommitContext {
     /// Captured by command admission and retained with every continuation.
     pub admission: CommandAdmission,
     pub bindings: Option<Arc<dyn crate::application::cell_bindings::Host>>,
+    pub reserved_binding: Option<ReservedBinding>,
 }
 
 enum AuthorityPhase {

@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     Extension, Json,
 };
-use cellar::management::{EventStreamAction, OutboxAction};
+use cellar::fleet::management::{EventStreamAction, OutboxAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -489,7 +489,7 @@ pub(crate) async fn inventory_page(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
     Path(fleet): Path<String>,
-    Query(page): Query<cellar::management::PageRequest>,
+    Query(page): Query<cellar::fleet::management::PageRequest>,
 ) -> Result<Json<Value>, ApiError> {
     principal.require(&fleet, Permission::DataRead)?;
     let client = &console

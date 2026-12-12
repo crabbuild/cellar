@@ -3,6 +3,7 @@
 //! Observe a filesystem checkpoint across a held archive proof and lost output.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::filesystem::OpenOptions;
 
 pub(super) const METHOD: &str = "HoldAfterSync";
@@ -84,13 +85,13 @@ impl Receipt {
                 return Ok(());
             }
             ensure!(
-                matches!(
-                    error.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Uncertain)
-                ) || matches!(
-                    error.refusal(),
-                    Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
-                ),
+                error.is_uncertain()
+                    || matches!(
+                        error.refusal(),
+                        Some(
+                            CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. }
+                        )
+                    ),
                 "unexpected filesystem receipt failure: {error}"
             );
             ensure!(
@@ -155,7 +156,8 @@ impl Receipt {
             )
             .await?;
         ensure!(
-            result.served_by_node.node == follower.identity().node && result.result == BYTES,
+            result.served_by_node.node == RaftCellsOperator::new(follower).identity().node
+                && result.result == BYTES,
             "independent voter lost the interrupted file or business checkpoint"
         );
         Ok(())
@@ -170,7 +172,7 @@ pub(super) async fn lose_response(
 ) -> Result<Receipt> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let cell = cluster.hosts[leader].cell(history.clone())?;
-    let group = cluster.hosts[leader].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
     let before = group.status().await?.applied.index;
     let options = CommandOptions {
         durability: Durability::S3,
@@ -188,7 +190,7 @@ pub(super) async fn lose_response(
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::select! {
+    cellar::asyncrt::select! {
         result = &mut pending => anyhow::bail!("filesystem invocation returned with its archive proof held: {result:?}"),
         result = cellar::asyncrt::timeout(TIMEOUT, applied) => {
             result.context("filesystem checkpoint did not apply during the held archive write")??;
@@ -199,7 +201,7 @@ pub(super) async fn lose_response(
         "file fsync returned before its S3 archive proof"
     );
     drop(hold);
-    tokio::select! {
+    cellar::asyncrt::select! {
         result = &mut pending => anyhow::bail!("filesystem invocation ended before the proved fsync returned: {result:?}"),
         _ = signals.synced.notified() => {}
     }

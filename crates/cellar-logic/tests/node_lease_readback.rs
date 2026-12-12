@@ -41,7 +41,7 @@ fn renew(effects: &[Effect]) -> Timer {
         .expect("renewal timer")
 }
 
-fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, NodeLeaseRecord) {
+fn held_lease() -> (State, Timer, NodeLeaseRecord) {
     let mut state = State::new(
         "owner",
         Config {
@@ -93,6 +93,7 @@ fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, 
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_000,
             now_mono_ms: 10_000,
             result: Ok(LeaseCasOutcome::Applied {
                 etag: prior.etag.clone(),
@@ -102,6 +103,11 @@ fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, 
     );
     let timer = renew(&effects);
     on_event(&mut state, Event::LocalCellsRead { result: Ok(vec![]) });
+    (state, timer, prior)
+}
+
+fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, NodeLeaseRecord) {
+    let (mut state, timer, prior) = held_lease();
     let effects = on_event(
         &mut state,
         Event::TimerFired {
@@ -117,6 +123,7 @@ fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, 
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_667,
             now_mono_ms: 10_667,
             result: Err(Failure::Ambiguous),
             stamped_log_state: None,
@@ -149,6 +156,7 @@ fn after_lost_write_and_rejected_retry(stamp: Option<LogState>) -> (State, u64, 
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_701,
             now_mono_ms: 10_701,
             result: Ok(LeaseCasOutcome::Rejected),
             stamped_log_state: stamp,
@@ -307,6 +315,7 @@ fn multiple_ambiguous_attempts_keep_both_ordinary_stamps_and_the_earliest_bound(
                 &mut state,
                 Event::NodeLeaseCasCompleted {
                     op,
+                    now_ms: 10_751,
                     now_mono_ms: 10_751,
                     result: Err(Failure::Ambiguous),
                     stamped_log_state: stamp,
@@ -325,6 +334,7 @@ fn multiple_ambiguous_attempts_keep_both_ordinary_stamps_and_the_earliest_bound(
                 &mut state,
                 Event::NodeLeaseCasCompleted {
                     op,
+                    now_ms: 10_801,
                     now_mono_ms: 10_801,
                     result: Ok(LeaseCasOutcome::Rejected),
                     stamped_log_state: Some(LogState::Open),
@@ -365,6 +375,7 @@ fn changed_etag_invalidates_unresolved_old_guards() {
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_751,
             now_mono_ms: 10_751,
             result: Ok(LeaseCasOutcome::Rejected),
             stamped_log_state: Some(LogState::Open),
@@ -408,6 +419,7 @@ fn matching_current_body_cannot_replace_an_older_candidates_sample() {
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_801,
             now_mono_ms: 10_801,
             result: Ok(LeaseCasOutcome::Rejected),
             stamped_log_state: None,
@@ -453,6 +465,7 @@ fn applied_result_cannot_cross_a_wall_deadline_already_observed_elsewhere() {
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 10_752,
             now_mono_ms: 10_752,
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "late-applied".into(),
@@ -461,4 +474,129 @@ fn applied_result_cannot_cross_a_wall_deadline_already_observed_elsewhere() {
         },
     );
     assert_fenced(&state, &effects, HaltReason::NodeLeaseExpired);
+}
+
+#[test]
+fn rewind_skips_an_already_expired_lease_candidate() {
+    let (mut state, timer, prior) = held_lease();
+    let effects = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: timer.clone(),
+            now_ms: 8_900,
+            now_mono_ms: 10_333,
+        },
+    );
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::CasNodeLease { .. })));
+    assert!(state.node_authoritative());
+    let retry_at = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ScheduleTimer {
+                timer: retry,
+                at_mono_ms,
+            } if *retry == timer => Some(*at_mono_ms),
+            _ => None,
+        })
+        .expect("retry the same held lease");
+    assert!(retry_at > 10_333 && retry_at < 11_000);
+
+    let effects = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer,
+            now_ms: retry_at,
+            now_mono_ms: retry_at,
+        },
+    );
+    let (_, candidate) = write(&effects);
+    assert_eq!(candidate.expires_ms, retry_at + 1000);
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::CasNodeLease { guard: cellar_logic::CasGuard::Match(etag), .. }
+        if etag == &prior.etag)));
+    state.validate().unwrap();
+}
+
+#[test]
+fn rewind_cannot_move_the_original_monotonic_fence() {
+    let (mut state, timer, _) = held_lease();
+    let Timer::NodeLeaseRenew { generation } = timer else {
+        panic!("expected renewal timer");
+    };
+    let effects = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer,
+            now_ms: 8_900,
+            now_mono_ms: 10_333,
+        },
+    );
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::CasNodeLease { .. })));
+    let effects = on_event(
+        &mut state,
+        Event::TimerFired {
+            timer: Timer::NodeLeaseFence { generation },
+            now_ms: 9_400,
+            now_mono_ms: 11_000,
+        },
+    );
+    assert_fenced(&state, &effects, HaltReason::NodeLeaseExpired);
+}
+
+#[test]
+fn lease_nudge_observes_either_original_deadline() {
+    for (now_ms, now_mono_ms) in [(11_000, 10_333), (8_900, 11_000)] {
+        let (mut state, _, _) = held_lease();
+        let effects = on_event(
+            &mut state,
+            Event::NudgeNodeLease {
+                now_ms,
+                now_mono_ms,
+            },
+        );
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::CasNodeLease { .. })));
+        assert_fenced(&state, &effects, HaltReason::NodeLeaseExpired);
+    }
+}
+
+#[test]
+fn renewal_completion_observes_the_original_wall_deadline() {
+    for result in [
+        Ok(LeaseCasOutcome::Applied {
+            etag: "completed".into(),
+        }),
+        Ok(LeaseCasOutcome::Rejected),
+        Err(Failure::Ambiguous),
+    ] {
+        let (mut state, timer, prior) = held_lease();
+        let effects = on_event(
+            &mut state,
+            Event::TimerFired {
+                timer,
+                now_ms: 10_333,
+                now_mono_ms: 10_333,
+            },
+        );
+        let (op, candidate) = write(&effects);
+        assert!(candidate.expires_ms > prior.expires_ms);
+        let effects = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op,
+                now_ms: prior.expires_ms,
+                // The wall step crossed the deadline while monotonic time
+                // was still safely inside both lease windows.
+                now_mono_ms: 10_334,
+                result,
+                stamped_log_state: None,
+            },
+        );
+        assert_fenced(&state, &effects, HaltReason::NodeLeaseExpired);
+    }
 }

@@ -5,6 +5,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import socket
@@ -29,14 +30,18 @@ def queue_observations(per_queue_in_flight=1):
 
 
 class SqlCampaignTests(unittest.TestCase):
-    def campaign(self, fault=None, suite="ordinary-sql-bindings", keep_going=False):
+    def campaign(self, fault=None, suite="ordinary-sql-bindings", keep_going=False, stock_target=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             target, cases, _, _ = cell_groups.SUITES[suite]
-            executable = root / f"target/debug/deps/{target}-abcdef"
+            # A Cargo fork keeps test executables in its build directory, apart
+            # from the binaries that CARGO_BIN_EXE_* names in the target directory.
+            executable = root / f"build/debug/build/cellar-main/0123456789abcdef/out/{target}-abcdef"
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"test executable fixture")
-            cli = executable.parent.parent / "cellar"
+            binaries = root / ("stock-target" if stock_target else "target")
+            cli = binaries / "debug/cellar"
+            cli.parent.mkdir(parents=True)
             cli.write_bytes(b"SQL CLI fixture")
             output = root / "evidence"
             executed = []
@@ -46,14 +51,22 @@ class SqlCampaignTests(unittest.TestCase):
                 if argv[0] == "git":
                     return subprocess.CompletedProcess(argv, 0, "")
                 self.assertEqual(argv[0], "cargo")
+                if "metadata" in argv:
+                    if stock_target:
+                        # Stock Cargo reports the target directory the runner exports.
+                        self.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(binaries))
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({"target_directory": str(binaries)}))
                 self.assertEqual(argv[argv.index("--test") + 1], target)
                 package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar-main", None))
+                if suite in ("binding-settlement", "binding-settlement-output-loss"):
+                    features = "qualification-sql-reply-loss"
                 self.assertEqual(argv[argv.index("-p") + 1], package)
                 self.assertEqual(argv[argv.index("--features") + 1] if features else None,
                                  features)
                 selection = argv[argv.index("--") + 1]
                 env = kwargs["env"]
-                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
                     self.assertEqual(env["CARGO_PROFILE_TEST_OPT_LEVEL"], "1")
                     self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"], "true")
                     self.assertEqual(env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"], "true")
@@ -68,7 +81,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
-                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets", cell_groups.KV_PAYLOAD_SUITE):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
@@ -99,6 +112,13 @@ class SqlCampaignTests(unittest.TestCase):
                         "real_rustfs=true callbacks=6 cells=2 PASSED\n"
                         for mode in ("false", "true") for minimum in ("Quorum", "S3")
                     ) + body
+                if suite == cell_groups.KV_PAYLOAD_SUITE and fault != "zero":
+                    profiles = [
+                        f"KV {profile} RustFS=true extents={extents} Axum=false: PASS\n"
+                        for profile in cell_groups.KV_PAYLOAD_PROFILES[selection]
+                        for extents in ("false", "true")
+                    ]
+                    body = "".join(profiles[:-1] if fault == "profile" else profiles) + body
                 return subprocess.CompletedProcess(argv, 0, prefix + body)
 
             def git(argv, **kwargs):
@@ -110,8 +130,9 @@ class SqlCampaignTests(unittest.TestCase):
             credentials = {"RUSTFS_ACCESS_KEY": "access-fixture",
                            "RUSTFS_SECRET_KEY": "secret-fixture"}
             argv = ["cell_groups.py", "--suite", suite,
-                    "--backend", str(root / "backend"), "--output", str(output),
-                    "--target-directory", str(root / "target")]
+                    "--backend", str(root / "backend"), "--output", str(output)]
+            if stock_target:
+                argv.extend(["--target-directory", str(binaries)])
             if keep_going:
                 argv.append("--keep-going")
             report = io.StringIO()
@@ -131,13 +152,21 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
-            if suite in ("native-docker", "queue-primitives"):
+            self.assertEqual(record["target_directory"], str(binaries))
+            self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
+                             str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))
+            if suite in ("native-docker", "binding-capacity", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
                 self.assertEqual(len(set(observed_prefixes)), len(executed))
                 self.assertEqual([entry["store_prefix"] for entry in record["commands"]],
                                  [record["prefix"], *expected])
+            if suite == cell_groups.KV_PAYLOAD_SUITE:
+                if fault == "profile":
+                    self.assertEqual([entry["case"] for entry in record["evidence_failures"]], list(cases))
+                elif not fault:
+                    self.assertEqual([len(record["kv_payload_profiles"][case]) for case in cases], [2, 4])
             if fault:
                 self.assertEqual(record["status"], "FAILED")
                 self.assertEqual(len(executed), len(cases) if keep_going else 1)
@@ -150,7 +179,21 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(summary["image_modes_per_case"],
                                  None if suite == "native-docker" else
                                  0 if suite == "immutable-payloads" else
-                                 1 if suite in ("binding-settlement-diagnostic", "managed-shutdown-retirement") else 2)
+                                 1 if suite in (
+                                     "binding-capacity", "binding-settlement-diagnostic",
+                                     "managed-shutdown-retirement", "python-dependent-typed-rpc",
+                                     "javascript-dependent-typed-rpc", "javascript-dependent-typed-rpc-s3",
+                                     "python-named-service-cancellation",
+                                     "javascript-named-service-cancellation",
+                                     "python-cron-leader", "python-alarm-leader",
+                                     "javascript-queue-s3", "python-queue-s3",
+                                     "python-axum-websockets",
+                                     "javascript-axum-websockets",
+                                     "python-filesystem-leader",
+                                     "javascript-filesystem-leader",
+                                     "python-guest-deadline",
+                                     "javascript-guest-deadline",
+                                 ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
                     self.assertEqual(record["planned_configurations"], {
@@ -179,6 +222,9 @@ class SqlCampaignTests(unittest.TestCase):
 
     def test_sql_uses_the_frozen_cli_for_every_case(self):
         self.campaign()
+
+    def test_stock_cargo_target_directory_supplies_the_cli(self):
+        self.campaign(stock_target=True)
 
     def test_sql_refuses_a_changed_frozen_cli(self):
         self.campaign("tamper")
@@ -343,18 +389,30 @@ class WorkflowCampaignTests(unittest.TestCase):
 class WorkflowLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
+    def test_binding_capacity_selects_receipt_client_and_image_cases_at_both_minima(self):
+        self.assertEqual(cell_groups.SUITES["binding-capacity"][1], (
+            "rustfs_quorum_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_s3_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_quorum_settles_binding_at_full_image",
+            "rustfs_s3_settles_binding_at_full_image",
+            "rustfs_quorum_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_target_settles_full_image_binding_after_leader_stop",
+            "rustfs_extent_s3_target_settles_full_image_binding_after_leader_stop",
+        ))
+
     def test_lifecycle_captures_native_and_axum_cases(self):
-        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery"):
+        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery", "binding-capacity"):
             with self.subTest(suite=suite):
                 self.campaign(suite=suite)
 
     def test_lifecycle_refuses_zero_selection(self):
-        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery"):
+        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery", "binding-capacity"):
             with self.subTest(suite=suite):
                 self.campaign("zero", suite)
 
     def test_lifecycle_preserves_each_failed_case(self):
-        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery"):
+        for suite in ("workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "binding-settlement", "binding-settlement-diagnostic", "binding-settlement-output-loss", "binding-ack-recovery", "binding-capacity"):
             with self.subTest(suite=suite):
                 self.campaign("zero", suite, keep_going=True)
 
@@ -424,6 +482,17 @@ class ProviderJournalCampaignTests(unittest.TestCase):
 class PayloadLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
+    def test_public_kv_payload_cases_use_independent_prefixes(self):
+        _, cases, _, _ = cell_groups.SUITES[cell_groups.KV_PAYLOAD_SUITE]
+        self.assertEqual(cases, (
+            "rustfs_kv_payload_reads_resume_after_outage_and_retained_restart",
+            "rustfs_kv_payload_survives_collection_and_replay_from_an_older_cut",
+        ))
+        self.campaign(suite=cell_groups.KV_PAYLOAD_SUITE)
+
+    def test_public_kv_payload_requires_all_profiles_even_after_exact_case_success(self):
+        self.campaign("profile", suite=cell_groups.KV_PAYLOAD_SUITE, keep_going=True)
+
     def test_payload_and_filesystem_campaigns_capture_exact_cases(self):
         for suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):
             with self.subTest(suite=suite):
@@ -487,6 +556,17 @@ class JavaScriptWebSocketCampaignTests(unittest.TestCase):
         ))
         self.campaign(suite="javascript-websockets")
 
+    def test_runs_both_engines_through_axum_at_materialized_quorum(self):
+        suite = "javascript-axum-websockets"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_websockets")
+        self.assertEqual(cases, (
+            "rustfs_javascript_axum_websocket_sessions_survive_leader_moves",
+            "rustfs_node_axum_websocket_sessions_survive_leader_moves",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
     def test_refuses_zero_selection(self):
         self.campaign("zero", "javascript-websockets")
 
@@ -507,6 +587,14 @@ class PythonWebSocketCampaignTests(unittest.TestCase):
     def test_refuses_zero_selection(self):
         self.campaign("zero", "python-websockets")
 
+    def test_selects_only_the_axum_materialized_quorum_case(self):
+        suite = "python-axum-websockets"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_websockets")
+        self.assertEqual(cases, ("rustfs_python_axum_websocket_sessions_survive_leader_moves",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
 
 class LanguageBindingCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
@@ -523,6 +611,122 @@ class LanguageBindingCampaignTests(unittest.TestCase):
                 features = "embed,node" if language == "javascript" else "embed"
                 self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
                 self.campaign(suite=suite)
+
+    def test_dependent_rpc_profile_selects_the_hosted_cpython_adapter(self):
+        suite = "python-dependent-typed-rpc"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_queue_s3_suites_select_the_exact_hosted_cases(self):
+        for language, engines, features in (
+            ("javascript", ("javascript", "node"), "embed,node"),
+            ("python", ("python",), "embed"),
+        ):
+            with self.subTest(language=language):
+                suite = f"{language}-queue-s3"
+                target, cases, _, _ = cell_groups.SUITES[suite]
+                self.assertEqual(target, "shared_bindings")
+                self.assertEqual(cases, tuple(
+                    f"rustfs_{engine}_shared_queue_isolated_extents_s3" for engine in engines))
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.campaign(suite=suite)
+
+    def test_alarm_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-alarm-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_alarm")
+        self.assertEqual(cases, ("rustfs_python_shared_alarm_fires_after_its_leader_stops",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_cron_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-cron-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_cron")
+        self.assertEqual(cases, ("rustfs_python_shared_cron_declines_retry_after_leader_stop",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_named_service_cancellation_selects_the_hosted_cpython_adapter(self):
+        suite = "python-named-service-cancellation"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_named_service")
+        self.assertEqual(cases, ("rustfs_python_shared_named_service_cancels_after_checkpoint",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_filesystem_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-filesystem-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_filesystem")
+        self.assertEqual(cases, ("rustfs_python_shared_filesystem_recovers_after_leader_stop",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_filesystem_leader_selects_axum_v8_and_node(self):
+        suite = "javascript-filesystem-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_filesystem")
+        self.assertEqual(cases, (
+            "rustfs_javascript_axum_shared_filesystem_recovers_after_leader_stop",
+            "rustfs_node_axum_shared_filesystem_recovers_after_leader_stop",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
+    def test_guest_deadline_selects_the_packaged_cpython_adapter(self):
+        suite = "python-guest-deadline"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "primitive_guest_storage")
+        self.assertEqual(cases, ("rustfs_python_packaged_storage_retires_expired_context",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_guest_deadline_selects_packaged_v8_and_node(self):
+        suite = "javascript-guest-deadline"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "primitive_guest_storage")
+        self.assertEqual(cases, (
+            "rustfs_v8_bundled_storage_retires_expired_context",
+            "rustfs_node_packaged_storage_retires_expired_context",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
+    def test_named_service_cancellation_selects_native_v8_and_axum_node(self):
+        suite = "javascript-named-service-cancellation"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_named_service")
+        self.assertEqual(cases, (
+            "rustfs_javascript_shared_named_service_cancels_after_checkpoint",
+            "rustfs_node_axum_shared_named_service_cancels_after_checkpoint",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
+    def test_dependent_rpc_profiles_select_native_v8_and_axum_node(self):
+        suite = "javascript-dependent-typed-rpc"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, (
+            "rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt",
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
+    def test_dependent_rpc_s3_profile_selects_axum_node_only(self):
+        suite = "javascript-dependent-typed-rpc-s3"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, (
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "node"))
+        self.campaign(suite=suite)
 
 
 class SharedTcpSocketsCampaignTests(unittest.TestCase):

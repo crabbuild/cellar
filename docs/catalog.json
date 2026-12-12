@@ -926,6 +926,28 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/lazy-apply-durability.md",
+      "title": "Raft log as the apply write-ahead log",
+      "summary": "Apply committed cell-group entries without per-entry syncs, persist durable roots lazily and rebuild applied state from the Raft log after a crash.",
+      "roles": [
+        "builder",
+        "platform"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/production-qualification.md",
+      "title": "Production qualification plan",
+      "summary": "Phase the correctness, resilience, performance and operational work that qualifies cell groups for a team's production use.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/three-node-primitive-admission-2026-11-14.md",
       "title": "Three-node primitive refusal diagnosis",
       "summary": "SQL group admission observations and distinct SQL/KV/Queue deadlines under unchanged constrained resources.",
@@ -1086,7 +1108,7 @@
     {
       "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
       "title": "SDK export classification",
-      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the options for those still unclassified.",
+      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the owner decisions that moved the others out of `cellar::sdk`.",
       "roles": [
         "builder",
         "platform",
@@ -1710,6 +1732,18 @@
       "path": "design/per-cell-filesystem-implementation.md",
       "title": "Per-cell filesystem primitive implementation and qualification plan",
       "summary": "Sequence filesystem delivery packages, acceptance oracles, cross-language coverage, and release evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/per-cell-primitives.md",
+      "title": "Per-cell event log and job queue",
+      "summary": "Define class-scoped storage, durable queue scheduling, and the evidence needed before SDK extraction.",
       "roles": [
         "builder",
         "platform",

@@ -2,7 +2,14 @@
 
 //! An automatically admitted movement keeps its debt through fenced recovery.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
+use cellar::raft::hosting::{
+    FleetAutomaticRecoveryOptions, FleetAutomaticTopologyOptions, FleetAutomaticTopologyWait,
+    FleetBootBinding, FleetCatalog, FleetCatalogError, FleetFailureRecoveryContext,
+    FleetFailureRecoveryOptions, FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform,
+    FleetIsolationAttestation, FleetPendingMovement, FleetPendingReservation, FleetTopologyPhase,
+    NodeRaft, RaftCellsOperator,
+};
+use cellar::raft::verification::cell_groups::RangeDirectory;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -72,7 +79,9 @@ impl FleetFailureRecoveryPlatform for Platform {
             {
                 let failed = self.failed.lock().unwrap();
                 let failed = failed.as_ref().ok_or(FleetCatalogError::Unconfirmed)?;
-                if context.boot() != &failed.boot || !failed.host.is_closed() {
+                if context.boot() != &failed.boot
+                    || !RaftCellsOperator::new(&failed.host).is_closed()
+                {
                     return Err(FleetCatalogError::Invalid("fixture boot is not joined"));
                 }
             }
@@ -202,7 +211,7 @@ async fn qualify(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
 async fn stop(cluster: &ManagedCluster, nodes: &mut [Option<Node>], index: usize) -> Result<()> {
     let node = nodes[index].take().context("running voter")?;
     let stopped = node.shutdown(ShutdownMode::Preserve).await;
-    let joined = cluster.hosts[index].close().await;
+    let joined = RaftCellsOperator::new(&cluster.hosts[index]).close().await;
     ensure!(matches!(stopped?, NodeOutcome::Stopped(_)));
     ensure!(joined?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
     Ok(())
@@ -231,7 +240,9 @@ async fn start_controller(
     managed_fixture::archives::configure(&mut config);
     config.host.automatic_topology = Some(topology.clone());
     cluster.peers[index] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.hosts[index] = host.clone();
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, nonce).await?;
     movement::discover_survivors(cluster, stopped).await?;
@@ -292,7 +303,11 @@ async fn exercise(
     let verifier =
         managed_fixture::verifier::open(&cluster.fixtures[0], replay, rooted, Default::default())
             .await?;
-    let profile = cluster.hosts[3].observe_node(TIMEOUT).await?.node.profile;
+    let profile = RaftCellsOperator::new(&cluster.hosts[3])
+        .observe_node(TIMEOUT)
+        .await?
+        .node
+        .profile;
     let mut topology = configuration(profile.bytes_per_group);
     topology.recovery = Some(FleetAutomaticRecoveryOptions {
         platform: platform.clone(),
@@ -354,7 +369,7 @@ async fn exercise(
                     let source = (3..6)
                         .find(|index| *index != obsolete)
                         .context("surviving source")?;
-                    let proof = cluster.hosts[source]
+                    let proof = RaftCellsOperator::new(&cluster.hosts[source])
                         .group(movement.group)?
                         .quorum_membership(TIMEOUT)
                         .await?;
@@ -395,7 +410,9 @@ async fn exercise(
     // learner. Move controller ownership before failing it if the planner chose
     // that source as obsolete; the generated operation is still the same one.
     if obsolete == controller {
-        host.suspend_automatic_topology().await;
+        RaftCellsOperator::new(&host)
+            .suspend_automatic_topology()
+            .await;
         controller = 4;
         start_controller(cluster, nodes, controller, &topology, None, 184).await?;
     }
@@ -426,8 +443,10 @@ async fn exercise(
     );
     if drive.is_err() || requests.is_err() {
         for owner in &cluster.hosts {
-            if !owner.is_closed() {
-                owner.suspend_automatic_topology().await;
+            if !RaftCellsOperator::new(owner).is_closed() {
+                RaftCellsOperator::new(owner)
+                    .suspend_automatic_topology()
+                    .await;
             }
         }
         eprintln!(
@@ -436,10 +455,10 @@ async fn exercise(
         );
         for history in &histories {
             for (index, owner) in cluster.hosts.iter().enumerate() {
-                if owner.is_closed() {
+                if RaftCellsOperator::new(owner).is_closed() {
                     continue;
                 }
-                let group = match owner.group(*history) {
+                let group = match RaftCellsOperator::new(owner).group(*history) {
                     Ok(group) => group,
                     Err(error) => {
                         eprintln!("handoff diagnosis: node={index}, ingress={}, group={history:?}, handle={error}", index == ingress);
@@ -484,7 +503,9 @@ async fn exercise(
         .await
         .context("audit foreground handoff results")?;
     let host = cluster.hosts[controller].clone();
-    host.suspend_automatic_topology().await;
+    RaftCellsOperator::new(&host)
+        .suspend_automatic_topology()
+        .await;
     ensure!(platform.active.load(Ordering::Acquire) == 0);
     let cut = observer.read(TIMEOUT).await?;
     let operation = observer
@@ -505,8 +526,12 @@ async fn exercise(
         // SDK reads/writes above must still work there; physical membership is
         // independently observed on an actual remaining replica.
         let mut observed = None;
-        for owner in cluster.hosts.iter().filter(|host| !host.is_closed()) {
-            let Ok(group) = owner.group(history) else {
+        for owner in cluster
+            .hosts
+            .iter()
+            .filter(|host| !RaftCellsOperator::new(host).is_closed())
+        {
+            let Ok(group) = RaftCellsOperator::new(owner).group(history) else {
                 continue;
             };
             if let Ok(proof) = group.quorum_membership(TIMEOUT).await {
@@ -569,13 +594,13 @@ async fn authorize_ingress(
         }
         managed_fixture::inspect_current(destination, cluster.peers[ingress].node, revision)
             .await?;
-        destination.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(destination).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision,
             peer: cluster.peers[ingress].clone(),
         })?;
-        destination.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(destination).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision,
@@ -600,7 +625,7 @@ async fn drive_failure(
     load: &traffic::Traffic,
 ) -> Result<()> {
     load.wait_phase(0).await?;
-    let boot = cluster.hosts[obsolete]
+    let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -626,7 +651,9 @@ async fn drive_failure(
             == FleetTopologyPhase::Cancelling
     );
     load.wait_phase(1).await?;
-    cluster.hosts[controller].suspend_automatic_topology().await;
+    RaftCellsOperator::new(&cluster.hosts[controller])
+        .suspend_automatic_topology()
+        .await;
     ensure!(
         platform.active.load(Ordering::Acquire) == 0,
         "suspend did not join platform callback"
@@ -640,7 +667,7 @@ async fn drive_failure(
         .context("durable isolation context")?;
     ensure!(context.boot() == &boot);
     let calls = platform.contexts.lock().unwrap().len();
-    let old_controller_boot = cluster.hosts[controller]
+    let old_controller_boot = RaftCellsOperator::new(&cluster.hosts[controller])
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -650,7 +677,8 @@ async fn drive_failure(
         .context("surviving ingress")?;
     let host = start_controller(cluster, nodes, controller, topology, Some(obsolete), 188).await?;
     ensure!(
-        host.observe_node(TIMEOUT)
+        RaftCellsOperator::new(&host)
+            .observe_node(TIMEOUT)
             .await?
             .fleet_boot
             .context("restarted controller boot")?
@@ -683,7 +711,7 @@ async fn drive_failure(
     platform.hold.store(false, Ordering::Release);
     tokio::time::timeout(TIMEOUT * 16, async {
         loop {
-            let status = host
+            let status = RaftCellsOperator::new(&host)
                 .automatic_topology_status()
                 .context("managed recovery owner")?;
             if status.failure_recovery.as_ref().is_some_and(|recovery| {
@@ -697,7 +725,9 @@ async fn drive_failure(
                 // Removing a failed node can select another ordinary balance.
                 // Let the configured owner settle that work too, then join its
                 // idle state before checking the complete resource book.
-                host.suspend_automatic_topology().await;
+                RaftCellsOperator::new(&host)
+                    .suspend_automatic_topology()
+                    .await;
                 let cut = observer.read(TIMEOUT).await?;
                 let receipt = observer
                     .isolated_removal_receipt(&cut, context.operation(), TIMEOUT)
@@ -719,7 +749,7 @@ async fn drive_failure(
     .with_context(|| {
         format!(
             "finish original movement and managed repair: {:?}",
-            host.automatic_topology_status()
+            RaftCellsOperator::new(&host).automatic_topology_status()
         )
     })??;
     ensure!(

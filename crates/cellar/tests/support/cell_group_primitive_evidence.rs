@@ -34,6 +34,7 @@ pub const PLAN_ENV: &str = "CELLAR_PRIMITIVE_PLAN";
 pub const REPORT_ENV: &str = "CELLAR_PRIMITIVE_REPORT";
 /// Private directory of the execution's credentials, outside the report root.
 pub const SECRETS_ENV: &str = "CELLAR_PRIMITIVE_SECRETS";
+
 /// Prefix of the provenance line the independent verifier reads.
 pub const MARKER: &str = "cellar_primitive_evidence";
 
@@ -41,6 +42,13 @@ const OBSERVATIONS: &str = "observations.json";
 const LEDGER: &str = "ledger.json";
 const ROLES: [&str; 4] = ["application", "cli", "test", "voter"];
 const PROOFS: [&str; 6] = ["none", "quorum", "s3", "fleet", "bucket", "provider"];
+
+/// Read the private token written by the runner outside Cellar node storage.
+pub(super) fn read_runner_token() -> Result<String> {
+    let secrets = std::env::var_os(SECRETS_ENV).context("missing primitive secrets directory")?;
+    std::fs::read_to_string(Path::new(&secrets).join("token"))
+        .context("read primitive runner token")
+}
 
 /// Where the voters ran. Only constrained Docker voters are evidence; the
 /// development platform checks a driver's flow and artifact shape.
@@ -360,13 +368,200 @@ pub(super) struct ClockCut {
     pub mono_after_ms: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct KvTtlReadback {
+    pub voter: String,
+    pub wall_before_ms: i64,
+    pub wall_after_ms: i64,
+    pub mono_before_ms: u64,
+    pub mono_after_ms: u64,
+    pub old_expiry_floor_ms: i64,
+    pub new_expiry_floor_ms: Option<i64>,
+    pub committed_expiry: Option<KvTtlExpiry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct KvTtlExpiry {
+    pub history: String,
+    pub prior_index: u64,
+    pub observed_wall_ms: i64,
+    pub observed_mono_ms: u64,
+    pub witness: cellar::raft::verification::cell_groups::KvExpiryWitness,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestArchiveCut {
+    pub slot: usize,
+    pub stage: String,
+    pub cell: String,
+    pub group: String,
+    pub incarnation: String,
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub cut_sha256: String,
+    pub image: String,
+    pub cells: u32,
+    pub count: i64,
+    pub writes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestArchiveEvidence {
+    pub observer: String,
+    pub operation: &'static str,
+    pub cut: GuestArchiveCut,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildArchiveWitness {
+    pub covered_index: u64,
+    pub covered_term: u64,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub archive_index: u64,
+    pub archive_term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub result_sha256: [u8; 32],
+    pub token_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildRestore {
+    pub slot: usize,
+    pub history: String,
+    pub cell: String,
+    pub cell_incarnation: String,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub image: String,
+    pub cells: u32,
+    pub client: String,
+    pub sequence: u64,
+    pub result_sha256: String,
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestChildS3Evidence {
+    pub observer: String,
+    pub origin_token_sha256: [u8; 32],
+    pub drop: GuestChildArchiveWitness,
+    pub receipt: GuestChildArchiveWitness,
+    pub restored: GuestChildRestore,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestBindingChildEvidence {
+    pub client: String,
+    pub sequence: u64,
+    pub source: String,
+    pub target: String,
+    pub plan_sha256: String,
+    pub result_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3: Option<Box<GuestChildS3Evidence>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestNamedChildEvidence {
+    #[serde(flatten)]
+    pub child: GuestBindingChildEvidence,
+    pub observer: String,
+    pub source_term: u64,
+    pub target_term: u64,
+}
+
+/// The guest's original Queue send receipt, read by `observer` without a new
+/// command. Reconciliation adds the guest's delivery records beside both
+/// brokers' pinned peeks.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestQueueEvidence {
+    pub observer: String,
+    pub receipt: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<serde_json::Value>,
+}
+
+/// The runner's redeploy of the three original voters: the selection it
+/// wrote and the wall times at which it stopped the first voter, started the
+/// first voter and saw all three serve.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RedeployTiming {
+    pub selection: String,
+    pub stopped_ns: u64,
+    pub started_ns: u64,
+    pub ready_ns: u64,
+}
+
+/// One voter's own view after a redeploy: the resource its activated binding
+/// resolved, that resource's catalog state and the class schema digests the
+/// voter admitted.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct RedeployedVoter {
+    pub process: String,
+    pub resource: String,
+    pub state: String,
+    pub schemas: serde_json::Value,
+}
+
+/// A redeploy that selected the declared successor of a retired resource.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct RedeployCut {
+    #[serde(flatten)]
+    pub timing: RedeployTiming,
+    pub retired: String,
+    pub selected: String,
+    /// The class schemas every voter admitted before the restart.
+    pub admitted: serde_json::Value,
+    pub voters: Vec<RedeployedVoter>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum EventEvidence {
+    Clock {
+        clock: ClockCut,
+    },
+    KvTtl {
+        kv_ttl: KvTtlReadback,
+    },
+    GuestArchive {
+        guest_archive: GuestArchiveEvidence,
+    },
+    GuestSqlChild {
+        guest_sql_child: GuestBindingChildEvidence,
+    },
+    GuestNamedChild {
+        guest_named_child: GuestNamedChildEvidence,
+    },
+    GuestQueue {
+        guest_queue: GuestQueueEvidence,
+    },
+    Redeploy {
+        redeploy: RedeployCut,
+    },
+}
+
 #[derive(Debug, Serialize)]
 struct Event {
     sequence: u64,
     kind: String,
     subjects: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    clock: Option<ClockCut>,
+    #[serde(flatten)]
+    evidence: Option<EventEvidence>,
 }
 
 #[derive(Serialize)]
@@ -634,14 +829,14 @@ impl Evidence {
 
     /// Append one fault the run actually caused or observed, in order.
     pub fn event(&mut self, kind: &str, subjects: &[&str]) -> Result<()> {
-        self.event_with_clock(kind, subjects, None)
+        self.event_with_evidence(kind, subjects, None)
     }
 
-    pub(super) fn event_with_clock(
+    pub(super) fn event_with_evidence(
         &mut self,
         kind: &str,
         subjects: &[&str],
-        clock: Option<ClockCut>,
+        evidence: Option<EventEvidence>,
     ) -> Result<()> {
         ensure!(!subjects.is_empty(), "fault event without subjects");
         self.events.push(Event {
@@ -651,7 +846,7 @@ impl Evidence {
                 .iter()
                 .map(|subject| (*subject).to_owned())
                 .collect(),
-            clock,
+            evidence,
         });
         Ok(())
     }
@@ -741,7 +936,7 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

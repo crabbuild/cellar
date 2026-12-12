@@ -14,33 +14,6 @@ use crate::raft::{
 use cellar_logic::consensus::{CommandFailure, NodeId};
 
 impl RaftCells {
-    /// Fresh complete-group membership/publication from an exact enrolled boot.
-    /// Followers use safe ReadIndex forwarding and their own durable apply;
-    /// this grants no leader, seed, mutation, archive or physical-release right.
-    pub fn observe_peer_fleet_membership(
-        &self,
-        node: NodeId,
-        authorization: FleetGroupAuthorization,
-        minimum_revision: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<RaftPeerFleetMembershipObservation, InspectionError>> + Send + 'static
-    {
-        self.observe_peer_fleet_mode(node, authorization, minimum_revision, timeout, false)
-    }
-
-    /// Read the actual leader's bounded partition counters and geometry through
-    /// the existing rooted group inspection channel. This is advisory telemetry.
-    pub fn observe_peer_fleet_partition(
-        &self,
-        node: NodeId,
-        authorization: FleetGroupAuthorization,
-        minimum_revision: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<RaftPeerFleetMembershipObservation, InspectionError>> + Send + 'static
-    {
-        self.observe_peer_fleet_mode(node, authorization, minimum_revision, timeout, true)
-    }
-
     fn observe_peer_fleet_mode(
         &self,
         node: NodeId,
@@ -250,7 +223,7 @@ impl RaftCells {
                 .filter(|n| *n > 0)
                 .map(Duration::from_millis)
                 .ok_or(CommandFailure::Unavailable)?;
-            let partition = self
+            let partition = RaftCellsOperator::new(self)
                 .group(scope)
                 .map_err(|_| CommandFailure::Unavailable)?
                 .observe_partition(remaining)
@@ -312,6 +285,37 @@ impl RaftCells {
             &authorization,
         )?;
         Ok(local)
+    }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Fresh complete-group membership/publication from an exact enrolled boot.
+    /// Followers use safe ReadIndex forwarding and their own durable apply;
+    /// this grants no leader, seed, mutation, archive or physical-release right.
+    pub fn observe_peer_fleet_membership(
+        &self,
+        node: NodeId,
+        authorization: FleetGroupAuthorization,
+        minimum_revision: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<RaftPeerFleetMembershipObservation, InspectionError>> + Send + 'static
+    {
+        self.cells
+            .observe_peer_fleet_mode(node, authorization, minimum_revision, timeout, false)
+    }
+
+    /// Read the actual leader's bounded partition counters and geometry through
+    /// the existing rooted group inspection channel. This is advisory telemetry.
+    pub fn observe_peer_fleet_partition(
+        &self,
+        node: NodeId,
+        authorization: FleetGroupAuthorization,
+        minimum_revision: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<RaftPeerFleetMembershipObservation, InspectionError>> + Send + 'static
+    {
+        self.cells
+            .observe_peer_fleet_mode(node, authorization, minimum_revision, timeout, true)
     }
 }
 

@@ -1093,6 +1093,15 @@ const RETIRED_MARK_TTL_MS: u64 = 5 * 60 * 1000;
 /// node keeps the rows of an epoch another owner retired.
 const RETIRED_MARK_ABSENT_TTL_MS: u64 = 30 * 1000;
 
+/// How long a coverage question reuses a read that found no permanent
+/// retirement record (`cell-retirement/records/<root>.json`) for a cell's
+/// root. Coverage only lets GC drop rows sooner, so a stale absence keeps
+/// rows, which costs space, never data. Admission barriers (restore,
+/// activation, recovery upload, erasure) never use this cache and always
+/// read the record. A settled idle node asked the store on every GC pass for
+/// every row's cell; nearly every answer was a 404.
+const RETIREMENT_ABSENT_TTL_MS: u64 = 5 * 60 * 1000;
+
 /// Restores of an unowned snapshot before a missing object is an error. Each
 /// retry lists the epochs again, so it fails only when the bucket keeps losing
 /// an object that every fresh chain still needs.
@@ -1335,6 +1344,11 @@ pub struct LtxRepl {
     /// found none; a mark only rises, so a stale one only under-reports and
     /// keeps a row.
     retired_marks: Mutex<BTreeMap<String, (Option<u64>, u64)>>,
+    /// Coverage's view of each root's permanent retirement record: `None`
+    /// once a record was observed, which never changes because records are
+    /// immutable and never deleted, or the monotonic time of the last read
+    /// that found none, reused for [`RETIREMENT_ABSENT_TTL_MS`].
+    retirement_reads: Mutex<BTreeMap<String, Option<u64>>>,
     /// How old the newest object of a superseded epoch must be before epoch
     /// GC deletes the epoch, or `None` when epoch GC is off
     /// (`CELLAR_LTX_RETENTION_SECS`, unset or `0`). Deletion is off by default:
@@ -1472,8 +1486,7 @@ impl LtxRepl {
                     node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref());
                 config.path = prefix;
                 config.timestamp_metadata_key = metadata;
-                let store = config
-                    .build_s3()
+                let store = cellar_ltx::client::object_store::build_s3(&config)
                     .map_err(|error| anyhow!("build shared object store: {error}"))?;
                 ReplicaStorage::s3(store, config)?
             }
@@ -1633,6 +1646,7 @@ impl LtxRepl {
             ),
             covered_by_cell: Mutex::new(CoverageCache::new(options.coverage_cache_entries)),
             retired_marks: Mutex::new(BTreeMap::new()),
+            retirement_reads: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: options.epoch_gc_grace.map(duration_ms),
             truncate_pages: Some(options.truncate_pages),
             options,
@@ -1839,11 +1853,23 @@ impl LtxRepl {
     /// local wake restores from the file its own rows were shipped from. A
     /// recovery upload that lands after the seal can only repeat rows the
     /// base already holds.
+    ///
+    /// A root with a permanent retirement record (erasure) is covered through
+    /// every txid too. That record follows the mark's rule: it is read only
+    /// for a row the per-cell answer leaves uncovered on a stream this node
+    /// does not hold, an absence is reused for [`RETIREMENT_ABSENT_TTL_MS`],
+    /// and a record, once seen here or by an admission barrier, is kept for
+    /// good because records are immutable. Before this rule every bundle-GC
+    /// row asked the store, so a settled idle node issued a steady stream of
+    /// 404 GETs. A held root whose record is not yet cached answers its
+    /// watermark, which is lower and keeps rows; erasure joins the cell's
+    /// writers before it deletes anything.
     pub async fn covered_txid(&self, cell: &str, epoch: u64, needed: u64) -> u64 {
-        if matches!(
-            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell).await,
-            Ok(Some(_))
-        ) {
+        // A permanently retired root covers every row. Only a remembered
+        // record answers here; the store is asked below, and only for a row
+        // the per-cell answer leaves uncovered, under the same rule as the
+        // retired mark.
+        if self.retirement_cached(cell) == Some(true) {
             return u64::MAX;
         }
         let key = (cell.to_string(), epoch);
@@ -1890,7 +1916,9 @@ impl LtxRepl {
         if covered >= needed {
             return covered;
         }
-        if cellar_logic::epoch_gc::retired(epoch, self.retired_mark(cell).await) {
+        if self.retirement_observed(cell).await
+            || cellar_logic::epoch_gc::retired(epoch, self.retired_mark(cell).await)
+        {
             return u64::MAX;
         }
         covered
@@ -1901,16 +1929,67 @@ impl LtxRepl {
     /// this process, and a maximum past an incomplete recovery hole cannot
     /// retire the only remaining bundle. A failed listing preserves the data.
     pub(crate) async fn observed_covered_txid(&self, cell: &str, epoch: u64) -> u64 {
-        if matches!(
-            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell).await,
-            Ok(Some(_))
-        ) {
+        if self.retirement_observed(cell).await {
             return u64::MAX;
         }
         if cellar_logic::epoch_gc::retired(epoch, self.retired_mark(cell).await) {
             return u64::MAX;
         }
         self.contiguous_covered_txid(cell, epoch).await.unwrap_or(0)
+    }
+
+    /// Whether coverage may treat the cell's root as permanently retired,
+    /// from the cache alone: `Some(true)` for an observed record, `Some(false)`
+    /// for an absence read within [`RETIREMENT_ABSENT_TTL_MS`], else `None`.
+    fn retirement_cached(&self, cell: &str) -> Option<bool> {
+        let root = cell.split('/').next().unwrap_or(cell);
+        match self.retirement_reads.lock().unwrap().get(root)? {
+            None => Some(true),
+            Some(read_at) => (asyncrt::mono_ms().saturating_sub(*read_at)
+                < RETIREMENT_ABSENT_TTL_MS)
+                .then_some(false),
+        }
+    }
+
+    /// Remember one barrier read. A record is permanent; an absence or a
+    /// failed read is reused for [`RETIREMENT_ABSENT_TTL_MS`], so a store
+    /// outage does not cost a GET on every coverage question either.
+    fn remember_retirement(&self, cell: &str, retired: bool) {
+        let root = cell.split('/').next().unwrap_or(cell);
+        let mut reads = self.retirement_reads.lock().unwrap();
+        if retired {
+            reads.insert(root.to_string(), None);
+        } else if let Some(read_at) = reads.entry(root.to_string()).or_insert(Some(0)) {
+            *read_at = asyncrt::mono_ms();
+        }
+    }
+
+    /// The fresh admission-barrier read. Every caller that admits or erases
+    /// state uses it; a record it finds also settles later coverage.
+    async fn read_retirement(
+        &self,
+        cell: &str,
+    ) -> anyhow::Result<Option<crate::cell_runtime::retirement::Record>> {
+        let record =
+            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell).await?;
+        if record.is_some() {
+            self.remember_retirement(cell, true);
+        }
+        Ok(record)
+    }
+
+    /// Coverage's retirement answer: the cache, or one read of the record.
+    /// A failed read answers not retired, which keeps rows.
+    async fn retirement_observed(&self, cell: &str) -> bool {
+        if let Some(retired) = self.retirement_cached(cell) {
+            return retired;
+        }
+        let retired = matches!(
+            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell).await,
+            Ok(Some(_))
+        );
+        self.remember_retirement(cell, retired);
+        retired
     }
 
     /// Remember that the bucket holds this cell epoch through `txid`.
@@ -2202,10 +2281,7 @@ impl LtxRepl {
         bytes: &[u8],
         extensions: object_store::Extensions,
     ) -> anyhow::Result<()> {
-        if crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell)
-            .await?
-            .is_some()
-        {
+        if self.read_retirement(cell).await?.is_some() {
             // A terminal identity authorizes discarding its historical rows.
             self.note_covered(cell, epoch, max_txid);
             return Ok(());
@@ -2384,9 +2460,7 @@ impl LtxRepl {
             );
         }
         anyhow::ensure!(
-            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell)
-                .await?
-                .is_none(),
+            self.read_retirement(cell).await?.is_none(),
             "cell has been permanently retired"
         );
         let dst = self.db_path(cell, epoch);
@@ -3619,9 +3693,7 @@ impl LtxRepl {
     pub(crate) async fn erase_retired_batch(&self, cell: &str) -> anyhow::Result<bool> {
         use futures_util::{StreamExt as _, TryStreamExt as _};
         anyhow::ensure!(
-            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell)
-                .await?
-                .is_some(),
+            self.read_retirement(cell).await?.is_some(),
             "erasure barrier missing"
         );
         self.ensure_erasure_idle(cell)?;
@@ -4038,9 +4110,7 @@ impl LtxRepl {
     /// chain caches its listings.
     pub async fn restore_snapshot(&self, cell: &str) -> anyhow::Result<Option<RestoredSnapshot>> {
         anyhow::ensure!(
-            crate::cell_runtime::retirement::read(self.store.as_ref(), &self.prefix, cell)
-                .await?
-                .is_none(),
+            self.read_retirement(cell).await?.is_none(),
             "cell has been permanently retired"
         );
         let mut attempts_left = RESTORE_SNAPSHOT_ATTEMPTS;
@@ -5619,7 +5689,7 @@ fn reset_submitted(cells: &Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>) {
     }
 }
 
-/// Node-level object-store config (no per-cell prefix). `build_store` on this
+/// Node-level object-store config (no per-cell prefix). `build_store` with this
 /// yields the one shared client; per-cell clients set only `path`.
 fn node_config(
     bucket: &str,
@@ -5659,7 +5729,7 @@ fn node_config(
         path: String::new(),
         region: region.to_string(),
         // A custom endpoint (Blob/MinIO) uses path-style addressing, matching
-        // `ObjectStoreConfig::from_url`'s default for non-AWS hosts.
+        // `config_from_url`'s default for non-AWS hosts.
         force_path_style: !endpoint.is_empty(),
         endpoint,
         access_key_id,

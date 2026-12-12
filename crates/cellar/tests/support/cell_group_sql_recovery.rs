@@ -3,6 +3,7 @@
 //! A durable SQL child survives a parent whose completion was never published.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Default)]
 struct Stage {
@@ -237,7 +238,7 @@ async fn run(
             let sql_leader = managed_fixture::leader(&cluster.hosts, sql_group).await?;
             let target = (leader + 1) % 3;
             if sql_leader != target {
-                let handle = cluster.hosts[sql_leader].group(sql_group)?;
+                let handle = RaftCellsOperator::new(&cluster.hosts[sql_leader]).group(sql_group)?;
                 let status = handle.replication_status(TIMEOUT).await?;
                 handle
                     .transfer_leadership(
@@ -317,9 +318,13 @@ async fn run(
                 .checked_sub(hints_before)
                 .context("SQL hints regressed")?;
             ensure!(hints <= 1);
+            // Enrollment, the binding intent and the armed target reservation
+            // proven before dispatch. A hinted target opens its reservation in
+            // the intent checkpoint; an enrolled one proves it separately.
             ensure!(
-                observed.version.sequence.get() == if hints == 1 { 2 } else { 3 },
-                "parent published an extra completion/resolution checkpoint before interruption"
+                observed.version.sequence.get() == if hints == 1 { 3 } else { 4 },
+                "parent published an extra completion/resolution checkpoint before interruption: sequence={} applied_hints={hints}",
+                observed.version.sequence.get()
             );
             let history = source.history().clone();
             eprintln!(
@@ -408,7 +413,7 @@ async fn run(
                 for (node, host) in cluster.hosts.iter().enumerate() {
                     eprintln!(
                         "SQL recovery performance node={node}: {}",
-                        serde_json::to_string(&host.performance())?
+                        serde_json::to_string(&RaftCellsOperator::new(host).performance())?
                     );
                 }
             }

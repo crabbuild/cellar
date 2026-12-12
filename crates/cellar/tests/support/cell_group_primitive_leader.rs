@@ -2,6 +2,8 @@
 
 //! Case 14's managed RF3 fault schedule. The runner owns the processes and
 //! the group and family APIs independently report the effects of each fault.
+#![allow(clippy::disallowed_methods)] // Runner polling is outside the voters' execution domains.
+
 use super::{
     evidence::{MembershipCut, Plan, Platform, Replacement},
     primitive_driver::{phase, Deployment, FamilyDriver, Faults, Phase},
@@ -121,13 +123,32 @@ pub(super) async fn select_leader(
     .await
 }
 
+pub(super) async fn place_forwarded_bookmark_target(deployment: &Deployment) -> Result<Group> {
+    select_leader(deployment, RECOVERED, "sql", SURVIVOR).await
+}
+
+pub(super) async fn check_forwarded_bookmark_target(
+    deployment: &Deployment,
+    before: &Group,
+) -> Result<()> {
+    let after = view(deployment, SURVIVOR, "sql").await?;
+    ensure!(
+        after.history() == before.history()
+            && after.term == before.term
+            && after.leader == Some(after.member)
+            && after.ready,
+        "the SQL leader changed during forwarded bookmark recovery: {after:?}"
+    );
+    Ok(())
+}
+
 fn identity() -> Result<String> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|error| anyhow::anyhow!("movement identity: {error}"))?;
     Ok(hex::encode(id))
 }
 
-async fn membership(
+pub(super) async fn membership(
     deployment: &Deployment,
     slot: usize,
     group: &Group,
@@ -261,9 +282,12 @@ async fn replace(
     Ok((original, replaced))
 }
 
+/// Run the schedule over exactly the deployment's `namespaces`, each one
+/// group whose leader moves to the voter that the schedule kills.
 pub(super) async fn run(
     plan: &Plan,
     deployment: &Deployment,
+    namespaces: &[&str],
     drivers: &mut [Box<dyn FamilyDriver>],
     faults: &mut Faults,
 ) -> Result<Vec<Replacement>> {
@@ -278,7 +302,17 @@ pub(super) async fn run(
         let namespace = group["namespace"].as_str().context("group namespace")?;
         leaders.push(select_leader(deployment, INITIAL, namespace, REMOVED).await?);
     }
-    ensure!(leaders.len() == 2);
+    let mut observed: Vec<_> = leaders
+        .iter()
+        .map(|leader| leader.namespace.as_str())
+        .collect();
+    let mut expected = namespaces.to_vec();
+    observed.sort_unstable();
+    expected.sort_unstable();
+    ensure!(
+        observed == expected,
+        "the leader schedule expected groups {expected:?}, observed {observed:?}"
+    );
     phase(
         drivers,
         Phase::LoseReplies {
@@ -391,6 +425,20 @@ pub(super) async fn run(
             joined,
             retained,
         });
+    }
+    // The replacement is also a stateless request origin. Membership
+    // alone cannot authorize it to forward to the remaining voters.
+    for slot in [SURVIVOR, FOLLOWER] {
+        let (status, reply) = deployment
+            .post(
+                &format!("{}/fixture/standby-origin", deployment.slots[slot].command),
+                &Value::Null,
+            )
+            .await?;
+        ensure!(
+            status == 200 && reply["granted"] == true,
+            "voter {slot} did not grant the restarted standby origin: {status} {reply}"
+        );
     }
     faults.physical("retained-restart", &[&deployment.slots[JOINED]]);
     phase(

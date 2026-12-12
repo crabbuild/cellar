@@ -2,6 +2,9 @@
 
 //! Authenticated bad advice remains guidance and cannot admit a producer.
 use super::*;
+use cellar::raft::hosting::{
+    FleetBootBinding, LeadershipTransfer, NamespaceCommandOrigin, RaftCellsOperator, RaftPeerNode,
+};
 use serde_json::json;
 use sha2::Digest as _;
 use std::sync::Mutex;
@@ -524,7 +527,7 @@ async fn submit(
 }
 
 fn counter(host: &RaftCells, name: &str) -> Result<u64> {
-    let sample = host.performance();
+    let sample = RaftCellsOperator::new(host).performance();
     ensure!(sample.available && !sample.saturated);
     sample
         .counters
@@ -678,7 +681,7 @@ async fn exercise(
     let catalog = &cluster.managed.fixtures[0].catalog;
     let cut = catalog.read(TIMEOUT).await?;
     let authorization = catalog.authorize_group(&cut, &group, TIMEOUT).await?;
-    let membership = cluster.managed.hosts[INGRESS]
+    let membership = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
         .observe_peer_fleet_membership(
             cluster.managed.peers[issuer].node,
             authorization,
@@ -686,12 +689,12 @@ async fn exercise(
             TIMEOUT,
         )
         .await?;
-    let prior = cluster.managed.hosts[issuer]
+    let prior = RaftCellsOperator::new(&cluster.managed.hosts[issuer])
         .group(group)?
         .replication_status(TIMEOUT)
         .await?;
     let leader = (issuer + 1) % INGRESS;
-    cluster.managed.hosts[issuer]
+    RaftCellsOperator::new(&cluster.managed.hosts[issuer])
         .group(group)?
         .transfer_leadership(
             LeadershipTransfer {
@@ -711,14 +714,14 @@ async fn exercise(
         }
     })
     .await??;
-    let stable = cluster.managed.hosts[leader]
+    let stable = RaftCellsOperator::new(&cluster.managed.hosts[leader])
         .group(group)?
         .observe(TIMEOUT)
         .await?;
     let address = cluster.managed.peers[issuer].query_address;
     let old_boot = if matches!(scenario, Scenario::SupersededBoot(_)) {
         Some(
-            cluster.managed.hosts[issuer]
+            RaftCellsOperator::new(&cluster.managed.hosts[issuer])
                 .observe_node(TIMEOUT)
                 .await?
                 .fleet_boot
@@ -791,7 +794,7 @@ async fn exercise(
                 seed(&cell, &server, ordinal).await?;
                 let revision = 2 + u64::try_from(ordinal)? * 2;
                 for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {
-                    if index != issuer { host.revoke_command_origin(group.cluster, group.namespace, origin.node, revision)?; }
+                    if index != issuer { RaftCellsOperator::new(host).revoke_command_origin(group.cluster, group.namespace, origin.node, revision)?; }
                 }
                 let command = options(u64::try_from(ordinal)? + 2)?;
                 let before = sample(cluster)?;
@@ -830,7 +833,7 @@ async fn exercise(
                 }
                 for (index, host) in cluster.managed.hosts[..INGRESS].iter().enumerate() {
                     if index != issuer {
-                        host.grant_command_origin(NamespaceCommandOrigin { cluster: group.cluster, namespace: group.namespace, revision: revision + 1, peer: origin.clone() })?;
+                        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin { cluster: group.cluster, namespace: group.namespace, revision: revision + 1, peer: origin.clone() })?;
                     }
                 }
                 {
@@ -842,7 +845,7 @@ async fn exercise(
                 let replay = cell.command(&cell.contract("Increment")?, 1_i64.to_be_bytes().to_vec(), command.clone()).await?;
                 ensure!(replay.id == command.id && replay.durability == Durability::S3 && replay.result == expected.to_be_bytes());
                 ensure!(callbacks.load(Ordering::Acquire) == entered + 1);
-                let current = cluster.managed.hosts[leader].group(group)?.observe(TIMEOUT).await?;
+                let current = RaftCellsOperator::new(&cluster.managed.hosts[leader]).group(group)?.observe(TIMEOUT).await?;
                 ensure!(current.status.term == stable.status.term && current.status.leader == stable.status.leader && current.membership_revision == stable.membership_revision);
                 cellar::note!("WIRE_ADVICE_EVIDENCE {}", json!({
                     "schema": 1, "case": "wire_advice_preserves_admission", "extents": rooted, "ingress": format!("{caller:?}"), "fault": format!("{fault:?}"),

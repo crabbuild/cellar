@@ -3,6 +3,7 @@
 //! Response lifetimes through real TLS, Raft Engine, SQLite and physical apply.
 use super::apply_faults::physical;
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -23,6 +24,7 @@ pub(crate) use capacity::{
     queue_refusal as capacity_queue_refusal, shutdown as capacity_wait_shutdown,
     terminal_refusals as capacity_terminal_refusals,
 };
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 pub(crate) use deadline_refusal::run as sealed_deadline_refusal;
 
 async fn wait_for(mut predicate: impl AsyncFnMut() -> Result<bool>) -> Result<()> {
@@ -113,8 +115,8 @@ pub(crate) async fn command_admission_starts_before_poll() -> Result<()> {
             .context("unpolled construction exhausts admission")?;
         assert!(!refused.ambiguous);
         assert!(matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::Overloaded))
         ));
         tokio::time::sleep(Duration::from_millis(60)).await;
         let expired = pending
@@ -123,11 +125,11 @@ pub(crate) async fn command_admission_starts_before_poll() -> Result<()> {
             .context("construction keeps original deadline")?;
         assert!(!expired.ambiguous);
         assert!(matches!(
-            expired.cause.as_ref(),
-            CellDispatchError::Routing(CellRoutingError {
+            dispatch_fault(expired.cause.as_ref()),
+            Some(DispatchFault::Routing(CellRoutingError {
                 reason: CellRoutingFailure::Deadline,
                 ..
-            })
+            }))
         ));
         assert_eq!(dispatcher.usage().1, 0);
         let cancelled = dispatcher.command(cell, request, limits, None);
@@ -145,7 +147,7 @@ pub(crate) async fn command_admission_starts_before_poll() -> Result<()> {
     Ok(())
 }
 
-// phase=0 holds callback execution; phase=1 holds the committed manifest sync.
+// phase=0 holds callback execution; phase=1 holds the committed manifest write.
 // mode=0 disconnects, mode=1 expires the response, mode=2 cancels node close.
 pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
     for rooted in [false, true] {
@@ -209,7 +211,7 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
             },
         )?;
         if phase == 1 {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered
                     .lock()
                     .unwrap()
@@ -279,8 +281,8 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
             .err()
             .context("option admission")?;
         assert!(matches!(
-            refused.error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Invalid(_))
+            dispatch_fault(refused.error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::Invalid(_)))
         ));
         drop(refused);
         assert_eq!(dispatcher.usage().1, 0);
@@ -348,8 +350,8 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
             .context("bounded admission")?;
         assert!(!rejected.error.ambiguous);
         assert!(matches!(
-            rejected.error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
+            dispatch_fault(rejected.error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::Overloaded))
         ));
         assert!(rejected.invocation.attempt().is_none());
         assert_eq!(dispatcher.usage().1, 2);
@@ -359,8 +361,8 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
             let error = call.response().await.err().context("response deadline")?;
             assert!(error.ambiguous);
             assert!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
             ));
         } else {
             drop(call);
@@ -493,8 +495,8 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
                 .err()
                 .context("unpolled result admission")?;
             assert!(matches!(
-                refused.error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                dispatch_fault(refused.error.cause.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
             ));
             drop(refused);
             assert_eq!(
@@ -545,7 +547,7 @@ pub(crate) async fn owned_command_failure(lost_reply: bool) -> Result<()> {
                     if lost_reply {
                         // Application panics are contained by the transaction.
                         // Lose the worker reply during subsequent physical capture.
-                        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(|| {
+                        *faults.before_file_create.lock().unwrap() = Some(Box::new(|| {
                             panic!("injected lost SQL stage reply during image capture");
                         }));
                     } else {
@@ -598,10 +600,10 @@ pub(crate) async fn owned_command_failure(lost_reply: bool) -> Result<()> {
         if lost_reply {
             assert!(
                 matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         CommandFailure::Unavailable
-                    ))
+                    )))
                 ),
                 "lost SQL reply returned {error:?}"
             );
@@ -616,8 +618,8 @@ pub(crate) async fn owned_command_failure(lost_reply: bool) -> Result<()> {
             fixture.appliers.remove(&(0, route.history));
         } else {
             assert!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Storage(_))
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Execution(ExecutionError::Storage(_)))
             ));
             wait_for(async || {
                 Ok(controllers[0].usage().retained_commands == 0 && dispatcher.usage().1 == 0)

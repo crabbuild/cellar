@@ -164,8 +164,8 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         Some(&CommandFailure::WrongIncarnation)
     );
     assert!(receipts::client(database.framework(), original.id.client)?.is_none());
-    let rolled_back: anyhow::Result<()> = database.transaction(inputs, |tx| {
-        assert_eq!(
+    let vacant = database
+        .transaction(inputs, |tx| {
             execute(
                 &class,
                 &history,
@@ -173,26 +173,53 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
                 Durability::S3,
                 tx,
                 &input,
-                limits
+                limits,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        vacant.downcast_ref::<ExecutionError>(),
+        Some(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(receipts::client(database.framework(), original.id.client)?.is_none());
+
+    database.transaction(before_expiry, |tx| {
+        assert_eq!(
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &reservation_input,
+                limits,
             )?,
-            [0]
+            [1]
         );
-        anyhow::bail!("outer maintenance failed")
+        Ok(())
+    })?;
+    let seal_reserved = |tx: &CommandTransaction<'_>| -> anyhow::Result<()> {
+        let connection = tx.framework()?;
+        assert!(receipts::settle_binding_reservation(
+            &connection,
+            &original,
+            [29; 32],
+            receipts::BindingReservationDecision::Armed,
+            &limits,
+            inputs.now_unix_millis,
+        )?);
+        Ok(())
+    };
+    let rolled_back: anyhow::Result<()> = database.transaction(inputs, |tx| {
+        seal_reserved(tx)?;
+        anyhow::bail!("outer settlement failed")
     });
     assert!(rolled_back.is_err());
-    assert!(receipts::client(database.framework(), original.id.client)?.is_none());
-    let result = database.transaction(inputs, |tx| {
-        execute(
-            &class,
-            &history,
-            maintenance,
-            Durability::S3,
-            tx,
-            &input,
-            limits,
-        )
-    })?;
-    assert_eq!(result, [0]);
+    assert_eq!(
+        receipts::client(database.framework(), original.id.client)?,
+        Some((0, 0))
+    );
+    database.transaction(inputs, seal_reserved)?;
     assert!(matches!(
         receipts::lookup_identity(database.framework(), &original, &limits),
         Err(ExecutionError::Uncertain)

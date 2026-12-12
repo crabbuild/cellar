@@ -267,7 +267,7 @@ async fn filesystem_inspection_is_authenticated_owner_routed_and_read_only() -> 
         call(&http, &entrance, reqwest::Method::GET, "/forge").await? == "forged request refused"
     );
     ensure!(signals.application_rpc.load(Ordering::SeqCst) == 0);
-    let fleet = cellar::management::FleetClient::new(bucket, false);
+    let fleet = cellar::fleet::management::FleetClient::new(bucket, false);
     let observed = management.run(fleet.filesystem(&scope)).await??;
     ensure!(observed.epoch == held.epoch && observed.live_handles == 3);
     signals.release.notify_one();

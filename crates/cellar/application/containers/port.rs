@@ -35,8 +35,9 @@ impl Port {
         context: &Context,
         url: &str,
         headers: http::Headers,
+        tags: Vec<String>,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
-        self.websocket(context, url, headers, false)
+        self.websocket(context, url, headers, Some(tags))
     }
 
     pub(super) fn connect_websocket(
@@ -45,7 +46,7 @@ impl Port {
         url: &str,
         headers: http::Headers,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
-        self.websocket(context, url, headers, true)
+        self.websocket(context, url, headers, None)
     }
 
     fn websocket(
@@ -53,12 +54,12 @@ impl Port {
         context: &Context,
         url: &str,
         headers: http::Headers,
-        polled: bool,
+        leased_tags: Option<Vec<String>>,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
         let prepared = (|| -> Result<_> {
             self.container.check(context)?;
-            if !polled {
-                websocket_shared::check_dial(context)?;
+            if let Some(tags) = &leased_tags {
+                websocket_shared::check_port_dial(context, tags)?;
             }
             let mut url = url::Url::parse(url)?;
             ensure!(
@@ -71,10 +72,10 @@ impl Port {
             let headers = headers.entries().collect();
             let port = self.port;
             let url = url.into();
-            Ok(if polled {
-                ContainerRequest::ConnectPortWebSocket { port, url, headers }
-            } else {
+            Ok(if leased_tags.is_some() {
                 ContainerRequest::UpgradePort { port, url, headers }
+            } else {
+                ContainerRequest::ConnectPortWebSocket { port, url, headers }
             })
         })();
         let call = match prepared {
@@ -84,29 +85,36 @@ impl Port {
         let context = context.clone();
         let url = url.to_owned();
         Box::pin(async move {
-            match call.await? {
-                ContainerReply::PortUpgrade {
-                    protocol,
-                    headers,
-                    relay,
-                } if !polled => {
-                    websocket_shared::stage_port_dial(&context, protocol, headers, relay)
-                }
-                ContainerReply::PolledPortUpgrade {
-                    protocol,
-                    headers,
-                    stream,
-                } if polled => {
+            match (call.await?, leased_tags) {
+                (
+                    ContainerReply::PortUpgrade {
+                        protocol,
+                        headers,
+                        relay,
+                    },
+                    Some(tags),
+                ) => websocket_shared::stage_port_dial(&context, protocol, headers, relay, tags),
+                (
+                    ContainerReply::PolledPortUpgrade {
+                        protocol,
+                        headers,
+                        stream,
+                    },
+                    None,
+                ) => {
                     let socket = websocket::WebSocket::dialed_port(
                         &context, protocol, headers, url, stream,
                     )?;
                     Ok(websocket::UpgradeResponse::Upgraded(socket))
                 }
-                ContainerReply::Response {
-                    status,
-                    headers,
-                    body,
-                } => Ok(websocket::UpgradeResponse::Declined(HttpResponse {
+                (
+                    ContainerReply::Response {
+                        status,
+                        headers,
+                        body,
+                    },
+                    _,
+                ) => Ok(websocket::UpgradeResponse::Declined(HttpResponse {
                     status,
                     headers,
                     body,

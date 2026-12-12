@@ -125,6 +125,12 @@ impl Manager {
         if index.saturating_sub(previous) < config.policy.interval_entries {
             return Ok(false);
         }
+        // A capture compacts only a durable cut. A lazy applied base becomes
+        // durable within the owner's bounded lag, so a later apply retries.
+        if group.group_manifest().map_err(RuntimeError::from)?.as_ref() != Some(work.base.marker())
+        {
+            return Ok(false);
+        }
         let pool = config.pool.clone();
         let root = work.base.clone();
         let task = shared

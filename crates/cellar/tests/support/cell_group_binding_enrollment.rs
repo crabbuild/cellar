@@ -2,6 +2,8 @@
 
 //! Existing named targets remain discoverable while mutation admission is full.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 const SCRIPT: &str = "binding-admission-service";
 
@@ -140,7 +142,7 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
             let target_node = (source_node + 1) % cluster.hosts.len();
             let leader = managed_fixture::leader(&cluster.hosts, child_group).await?;
             if leader != target_node {
-                cluster.hosts[leader]
+                RaftCellsOperator::new(&cluster.hosts[leader])
                     .group(child_group)?
                     .transfer_leader(MemberId::new(target_node as u64 + 1)?)
                     .await?;
@@ -236,17 +238,23 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
                     ensure!(
                         !refused.ambiguous
                             && matches!(
-                                refused.cause.as_ref(),
-                                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                                dispatch_fault(refused.cause.as_ref()),
+                                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                             )
                     );
-                    let before = cluster.hosts[source_node].resource_usage().control.items;
+                    let before = RaftCellsOperator::new(&cluster.hosts[source_node])
+                        .resource_usage()
+                        .control
+                        .items;
                     *store.binding_namespace_reads.lock().unwrap() = Some(gate.clone());
                     control.proceed.notify_one();
                     let discovered = cellar::asyncrt::timeout(Duration::from_secs(2), async {
                         loop {
                             if gate.entered.load(Ordering::Acquire) > 0
-                                && cluster.hosts[source_node].resource_usage().control.items
+                                && RaftCellsOperator::new(&cluster.hosts[source_node])
+                                    .resource_usage()
+                                    .control
+                                    .items
                                     > before
                             {
                                 return;

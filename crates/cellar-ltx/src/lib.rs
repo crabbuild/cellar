@@ -50,9 +50,9 @@ pub mod internal {
         file::{ExtentDownload, ExtentFile},
         image::{open_extent_image, CacheLimits, CacheUsage, ExtentImage, ExtentSource},
         store::{
-            ExtentRootReference, ImageRootUpdate, NodeExtentLimits, NodeExtentObserver,
-            NodeExtentStore, NodeExtentUsage, NodeWorkspace, PreparedImageRoot, RootApplyWork,
-            RootView, SealedImageRoot, SealedRoot, StoreError, WorkspaceBounds,
+            ExtentBarrier, ExtentRootReference, ImageRootUpdate, NodeExtentLimits,
+            NodeExtentObserver, NodeExtentStore, NodeExtentUsage, NodeWorkspace, PreparedImageRoot,
+            RootApplyWork, RootView, SealedImageRoot, SealedRoot, StoreError, WorkspaceBounds,
         },
         tree::{
             ExtentId, ExtentManifest, Geometry, ImageBinding, ImageRoot, RootError, EXTENT_BYTES,
@@ -131,7 +131,7 @@ pub use client::object_store::ObjectStoreConfig;
 pub use client::object_store::TimestampMetadataKey;
 
 /// The underlying `object_store` crate, re-exported so a host can name the
-/// shared `Arc<dyn ObjectStore>` that [`ObjectStoreConfig::build_store`] returns
+/// shared `Arc<dyn ObjectStore>` that [`client::object_store::build_store`] returns
 /// and hand it to [`ObjectStoreClient::with_store`].
 pub use object_store;
 

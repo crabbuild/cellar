@@ -633,7 +633,7 @@ async fn dashboard_crons_compare_revisions_and_load_without_republishing_artifac
         let bucket = Bucket::open_dev(&directory.path().join("bucket.sqlite"))?;
         let paths = BTreeMap::from([(artifact.sha256.clone(), executable)]);
         Package { primary: config.manifest(vec![artifact.clone()])?, cohosted: vec![] }.publish(&bucket, &paths).await?;
-        let client = cellar::management::FleetClient::new(bucket.clone(), false);
+        let client = cellar::fleet::management::FleetClient::new(bucket.clone(), false);
         let initial = client.cron_configuration("scheduler").await?;
         assert!(initial.primary);
         assert!(initial.revision.is_none());

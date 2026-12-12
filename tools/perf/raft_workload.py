@@ -35,6 +35,86 @@ class Ledger:
         self.stream.close()
 
 
+class BatchedLedger(Ledger):
+    """Share a sync among concurrent callers while keeping append durable."""
+
+    MAX_BATCH = 32
+
+    def __init__(self, path):
+        super().__init__(path)
+        try:
+            parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        except BaseException:
+            super().close()
+            raise
+        self.ready = threading.Condition(self.lock)
+        self.pending = []
+        self.synced = 0
+        self.flushing = False
+        self.closed = False
+        self.failure = None
+
+    def append(self, record):
+        with self.ready:
+            if self.closed or self.failure is not None:
+                raise OSError('operation ledger unavailable') from self.failure
+            order = self.order + 1
+            self.pending.append(json.dumps({**record, 'order': order}, sort_keys=True) + '\n')
+            self.order = order
+            self.ready.notify_all()
+            while self.synced < order:
+                if self.failure is not None:
+                    raise OSError('operation ledger sync failed') from self.failure
+                if self.flushing:
+                    self.ready.wait()
+                else:
+                    self._flush()
+            return order
+
+    def _flush(self):
+        # Called with the condition held. Records accepted during I/O belong
+        # to a later sync, so acknowledgement uses the detached batch size.
+        self.flushing = True
+        try:
+            batch = self.pending[:self.MAX_BATCH]
+            del self.pending[:len(batch)]
+            self.ready.release()
+            try:
+                self.stream.write(''.join(batch))
+                self.stream.flush()
+                os.fsync(self.stream.fileno())
+            finally:
+                self.ready.acquire()
+        except BaseException as error:
+            self.failure = error
+            raise
+        else:
+            self.synced += len(batch)
+        finally:
+            self.flushing = False
+            self.ready.notify_all()
+
+    def close(self):
+        with self.ready:
+            self.closed = True
+            try:
+                while self.failure is None and self.synced < self.order:
+                    if self.flushing:
+                        self.ready.wait()
+                    else:
+                        self._flush()
+            finally:
+                self.stream.close()
+
+
+class WorkloadViolation(ValueError):
+    """A successful response contradicted the expected operation history."""
+
+
 def input_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -71,7 +151,8 @@ def raft_position(response):
     return {"version_token": response["version_token"], "index": response["index"]}
 
 
-def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time.monotonic, sleep=time.sleep, position=raft_position, on_start=None):
+def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time.monotonic,
+             sleep=time.sleep, position=raft_position, on_start=None, enforce_scheduled_deadline=False):
     """send(cell, command|query, body, headers) -> (HTTP status, decoded body).
 
     Invocation records reach disk before send. The bounded executor has no
@@ -102,8 +183,16 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
         # service time distinct; neither can hide generator scheduling delays.
         sent = clock()
         timed_out = False
+        violation = None
+        dispatch_timing = {}
         try:
+            if enforce_scheduled_deadline:
+                deadline = began + item['scheduled_seconds'] + profile['timing']['request_timeout_ms'] / 1000
+                headers = {**headers, 'deadline_monotonic_seconds': deadline, 'dispatch_timing_ms': dispatch_timing}
             code, response = send(cell, item['operation'], body, headers)
+        except WorkloadViolation as error:
+            violation = str(error)
+            code, response = None, {'response_error': violation}
         except Exception as error:
             timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
             code, response = None, {'transport_error': type(error).__name__}
@@ -111,7 +200,6 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
         outcome = 'completed' if code == 200 else 'rejected'
         if code is None or (isinstance(response, dict) and response.get('ambiguous')):
             outcome = 'ambiguous' if item['operation'] == 'command' else 'failed'
-        violation = None
         with lock:
             if code == 200:
                 if item['operation'] == 'command':
@@ -135,7 +223,8 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
                        'sent_seconds': sent - began, 'complete_seconds': completed - began, 'wire_ms': (completed - sent) * 1000,
                        'dispatch_delay_ms': (started - began - item['scheduled_seconds']) * 1000,
                        'invocation_sync_ms': (sent - started) * 1000,
-                       'latency_ms': (completed - began - item['scheduled_seconds']) * 1000})
+                       'latency_ms': (completed - began - item['scheduled_seconds']) * 1000,
+                       **({'dispatch_timing_ms': dispatch_timing} if dispatch_timing else {})})
         with lock:
             busy.remove(cell)
         if violation:
@@ -204,6 +293,20 @@ def reconcile(path, *, resolutions=()):
     recovered = 0
     order = 0
     commands = queries = 0
+    token_scopes = {}
+
+    def check_token(reply):
+        token = reply['version_token']
+        if not isinstance(token, str) or not token:
+            raise ValueError('successful response lacks its logical version token')
+        # Tokens are opaque to this workload verifier. Retain bounded-size
+        # fingerprints, so replay cannot borrow a token already observed on
+        # another cell or a different version of the same cell.
+        fingerprint = hashlib.sha256(token.encode()).digest()
+        scope = reply['cell'], reply['incarnation'], reply['sequence']
+        if token_scopes.setdefault(fingerprint, scope) != scope:
+            raise ValueError('version token reused across logical cell versions')
+
     with open(path) as stream:
         for event in itertools.chain((json.loads(line) for line in stream), resolutions):
             order += 1
@@ -222,6 +325,7 @@ def reconcile(path, *, resolutions=()):
                 if (event['status'] != 200 or reply['state'] != expected or reply['changed'] != changed
                         or reply['cell'] != f'Workload:{cell}' or reply['sequence'] != 2):
                     raise ValueError('seed result mismatch')
+                check_token(reply)
                 states[cell] = {'state': expected, 'index': reply['index'], 'next_sequence': 2,
                                 'client': invocation['command_id'].split(':')[0], 'group': reply['group'],
                                 'incarnation': reply['incarnation'], 'group_incarnation': reply['group_incarnation'],
@@ -267,6 +371,7 @@ def reconcile(path, *, resolutions=()):
                 reply = event['response']
                 if any(reply[key] != current[key] for key in ('cell', 'group', 'group_incarnation', 'incarnation')):
                     raise ValueError('wrong history scope')
+                check_token(reply)
                 if event['operation'] == 'command':
                     expected, changed = model(current['state'], invocation['input'])
                     if (invocation['command_id'] != f"{current['client']}:{current['next_sequence']}" or

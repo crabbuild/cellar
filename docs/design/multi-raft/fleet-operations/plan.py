@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -125,10 +126,15 @@ def validate(manifest, baseline, root=ROOT):
     require(re.fullmatch(r"[0-9a-f]{40}", baseline["revision"]) is not None, "Invalid baseline SHA")
     source_paths = set()
     for source in baseline["files"]:
-        require(source["path"] not in source_paths, "Duplicate source anchor")
-        source_paths.add(source["path"])
-        require(within(root, source["path"]).is_file(), f"Missing source: {source['path']}")
+        path = source["path"]
+        require(path not in source_paths, "Duplicate source anchor")
+        within(root, path)
+        source_paths.add(path)
         require(re.fullmatch(r"[0-9a-f]{64}", source["sha256"]) is not None, "Invalid source hash")
+        blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{baseline['revision']}:{path}"],
+                              check=False, capture_output=True)
+        require(blob.returncode == 0, f"Missing source at baseline revision: {path}")
+        require(hashlib.sha256(blob.stdout).hexdigest() == source["sha256"], f"Invalid baseline source hash: {path}")
     tasks = {task["id"]: task for task in manifest["tasks"]}
     order = ordered(manifest["tasks"])
     require(set(tasks) == {f"FO-{n:02d}" for n in range(1, 11)}, "Incomplete task inventory")
@@ -180,8 +186,11 @@ def validate(manifest, baseline, root=ROOT):
 
 
 def preflight(baseline, root=ROOT):
-    drift = [source["path"] for source in baseline["files"]
-             if sha256(within(root, source["path"])) != source["sha256"]]
+    drift = []
+    for source in baseline["files"]:
+        path = within(root, source["path"])
+        if not path.is_file() or sha256(path) != source["sha256"]:
+            drift.append(source["path"])
     require(not drift, "Review source drift before implementation:\n" + "\n".join(drift))
 
 
@@ -225,14 +234,15 @@ def main():
     try:
         manifest = read_json(PACKAGE / "tasks.json")
         baseline = read_json(PACKAGE / "baseline.json")
+        if args.command == "preflight":
+            preflight(baseline)
+            print(f"Source anchors match {baseline['revision']}; runtime completion is tracked separately.")
+            return 0
         stats = validate(manifest, baseline)
         stats["document_links"] = check_links()
         tasks = {task["id"]: task for task in manifest["tasks"]}
         if args.command == "validate":
             print(json.dumps({"plan_validation": "passed", **stats}, indent=2))
-        elif args.command == "preflight":
-            preflight(baseline)
-            print(f"Source anchors match {baseline['revision']}; runtime completion is tracked separately.")
         elif args.command == "ready":
             for tid in ordered(manifest["tasks"]):
                 task = tasks[tid]

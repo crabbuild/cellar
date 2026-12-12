@@ -2,6 +2,12 @@
 
 //! Managed voter lifecycle and exact typed permit operations for the native suite.
 use super::*;
+use cellar::raft::hosting::{
+    CellGroupQuorumMembership, FleetCatalog, FleetGroupAuthorization, FleetMembershipPermit,
+    FleetMembershipStatus, FleetMovementCompletionRequest, FleetMovementExecutionRequest,
+    FleetPermitAuthorization, LearnerActivation, NodeRaft, RaftCellsOperator, RaftGroupHandle,
+    RepairPlan,
+};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 
@@ -123,7 +129,7 @@ impl Fixture {
     }
 
     pub(super) fn group(&self, index: usize) -> Result<RaftGroupHandle> {
-        Ok(self.cluster.hosts[index].group(self.cluster.history)?)
+        Ok(RaftCellsOperator::new(&self.cluster.hosts[index]).group(self.cluster.history)?)
     }
 
     pub(super) fn counts(&self) -> Vec<usize> {
@@ -476,7 +482,7 @@ impl Fixture {
         from_s3: bool,
     ) -> Result<FleetMembershipStatus> {
         self.discover().await?;
-        Ok(self.cluster.hosts[SPARE]
+        Ok(RaftCellsOperator::new(&self.cluster.hosts[SPARE])
             .activate_managed_learner_group(
                 reserved.group.clone(),
                 reserved.permit.clone(),
@@ -493,7 +499,9 @@ impl Fixture {
             node.shutdown(ShutdownMode::Preserve).await?,
             NodeOutcome::Stopped(_)
         ));
-        let report = self.cluster.hosts[index].close().await?;
+        let report = RaftCellsOperator::new(&self.cluster.hosts[index])
+            .close()
+            .await?;
         ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
         Ok(())
     }
@@ -515,7 +523,9 @@ impl Fixture {
                 .config(&node, LogOpenMode::Resume, generation)
                 .await?;
             archives::configure(&mut config);
-            node.start_raft_cells(config, services).await
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await
         }
         .await;
         match started {

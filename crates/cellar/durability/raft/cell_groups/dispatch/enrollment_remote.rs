@@ -27,7 +27,7 @@ impl CellEnrollmentInvocation {
             .session
             .begin()
             .await
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())
@@ -40,7 +40,7 @@ impl CellEnrollmentInvocation {
             .session
             .retry(&previous)
             .await
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         self.attempt = Some(next);
         self.dispatched = false;
         Ok(())
@@ -53,7 +53,7 @@ impl CellEnrollmentInvocation {
             .session
             .redirect(&previous, hint)
             .await
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         self.attempt = Some(next);
         self.dispatched = false;
         Ok(())
@@ -76,7 +76,7 @@ impl CellEnrollmentInvocation {
         let attempt = self.current()?.clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         if self.dispatched || self.origin.is_some() || self.remote_route.is_some() {
             return Err(self.error(CellDispatchError::Invalid(
                 "consumed or local enrollment attempt",
@@ -96,7 +96,7 @@ impl CellEnrollmentInvocation {
             .checked_sub(now)
             .filter(|n| *n > 0)
             .ok_or_else(|| {
-                self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+                self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))
             })?;
         let call = CellEnrollmentCall {
             request: CellEnrollmentRequest {
@@ -111,7 +111,7 @@ impl CellEnrollmentInvocation {
         };
         self.session
             .mark_submitted(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         self.dispatched = true;
         let previously_ambiguous = self.ambiguous;
         self.ambiguous = true;
@@ -131,9 +131,9 @@ impl CellEnrollmentInvocation {
         let response = result.map_err(|error| {
             self.error(match error {
                 TransportError::Command(failure) => {
-                    CellDispatchError::Execution(ExecutionError::Refused(failure))
+                    CellDispatchError::execution(ExecutionError::Refused(failure))
                 }
-                other => CellDispatchError::Transport(other),
+                other => CellDispatchError::transport(other),
             })
         })?;
         let response = match response {
@@ -151,7 +151,7 @@ impl CellEnrollmentInvocation {
         };
         self.session
             .validate_attempt(&attempt)
-            .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
+            .map_err(|e| self.error(CellDispatchError::routing(e)))?;
         Ok(response)
     }
 }
@@ -174,7 +174,7 @@ mod tests {
                     CellEnrollmentError {
                         creation,
                         ambiguous: reported,
-                        cause: Box::new(CellDispatchError::Runtime(RuntimeError::NotReady)),
+                        cause: Box::new(CellDispatchError::runtime(RuntimeError::NotReady)),
                     },
                     previous,
                 );
@@ -182,7 +182,9 @@ mod tests {
                 assert_eq!(error.ambiguous, previous || reported);
                 assert!(matches!(
                     error.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotReady)
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                        RuntimeError::NotReady
+                    )))
                 ));
             }
         }

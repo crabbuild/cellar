@@ -10,6 +10,7 @@ use crate::application::{
     HandlerFuture,
 };
 use crate::engine_api::RpcData;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::completion::RuntimeError;
 use cellar_logic::consensus::{IncarnationId, ProposalId};
 use rand::RngCore as _;
@@ -105,7 +106,9 @@ impl RaftCells {
             name,
             request,
         } = admitted;
-        let upgrade = if super::super::native_fetch::is_upgrade(&request) {
+        let upgrade = if super::super::native_fetch::is_upgrade(&request)
+            || super::super::native_fetch::accepts_sse(&request)
+        {
             let mut nonce = [0; 16];
             crate::asyncrt::rng("shared-websocket-upgrade").fill_bytes(&mut nonce);
             match crate::asyncrt::services()
@@ -319,6 +322,67 @@ impl RaftCells {
         self.submit_sql(admitted, call_scope, deadline, Origin::KvOperator)
     }
 
+    pub(crate) async fn lookup_kv_edit(
+        &self,
+        name: Option<&str>,
+        identity: &crate::application::kv::PutIdentity,
+        args: &RpcData,
+        deadline: u64,
+    ) -> anyhow::Result<Option<RpcData>> {
+        use crate::application::kv::raft_wire::remaining;
+        let route = self
+            .handle
+            .core
+            .host
+            .kv_operator_route(identity.target.cell.as_str(), &self.handle.core.log)?;
+        anyhow::ensure!(
+            identity.target.cluster == route.cluster
+                && identity.target.namespace == route.namespace
+                && identity.target.cell == route.cell,
+            super::super::CommandFailure::WrongIncarnation
+        );
+        let input = native_rpc::encode_request(name, args, route.max_input_bytes)?;
+        let cell = self.cell(identity.target.clone())?;
+        let response = cell
+            .receipt_direct(
+                CellReceiptRequest {
+                    id: identity.command,
+                    contract: route.contract,
+                    input,
+                    durability: route.durability,
+                },
+                remaining(deadline)?,
+            )
+            .await?;
+        anyhow::ensure!(
+            response.observation().version.history == identity.target
+                && response.command() == identity.command
+                && response.durability() >= route.durability,
+            super::super::CommandFailure::CorruptState
+        );
+        if let Some(receipt) = response.receipt() {
+            anyhow::ensure!(
+                receipt.retry_until_ms() == identity.retry_until_ms,
+                super::super::CommandFailure::CorruptState
+            );
+            if let Some(interrupted) = receipt.interruption() {
+                return Err(interrupted.into());
+            }
+            remaining(deadline)?;
+            return Ok(Some(native_rpc::decode_response(receipt.result())?));
+        }
+        let wall = u64::try_from(crate::asyncrt::wall_ms())?;
+        anyhow::ensure!(
+            identity.retry_until_ms > wall,
+            super::super::CommandFailure::CommandExpired
+        );
+        anyhow::ensure!(
+            identity.retry_until_ms - wall <= route.max_retry_window_ms,
+            RuntimeError::Invalid("KV edit retry horizon exceeds the receipt window".into())
+        );
+        Ok(None)
+    }
+
     pub(crate) fn workflow_operator(
         &self,
         admitted: crate::outbound_rpc::Admitted,
@@ -381,6 +445,8 @@ impl RaftCells {
             upgrade,
         } = submission;
         let fetch = matches!(payload, Input::Fetch(_));
+        let accepts_sse = matches!(&payload, Input::Fetch(request)
+            if super::super::native_fetch::accepts_sse(request));
         let websocket = matches!(payload, Input::WebSocket(_));
         let identified = call_scope.kv_put_identity.as_ref();
         // Only a reserved upgrade needs these to bind its claimed transport.
@@ -470,9 +536,15 @@ impl RaftCells {
                 }
             };
             if let Some(identity) = identified {
+                use crate::application::kv;
+                let client = identity.command.client.bytes();
                 anyhow::ensure!(
-                    matches!(&origin, Origin::Binding)
-                        && method == crate::application::kv::PUT_IDENTIFIED
+                    ((matches!(&origin, Origin::Binding)
+                        && method == kv::PUT_IDENTIFIED
+                        && client.starts_with(kv::PUT_IDENTITY_PREFIX))
+                        || (matches!(&origin, Origin::KvOperator)
+                            && method == kv::OPERATOR
+                            && client.starts_with(kv::EDIT_IDENTITY_PREFIX)))
                         && scope
                             .split_once(':')
                             .is_some_and(|(class, _)| class == crate::deploy::KV_CLASS),
@@ -485,10 +557,14 @@ impl RaftCells {
                     super::super::CommandFailure::WrongIncarnation
                 );
             }
-            let inline_read = if method == "__kvGet"
+            let inline_read = if (method == "__kvGet"
+                || (method == "__kvList" && matches!(&payload, Input::Rpc(RpcData::Structured(_)))))
                 && matches!(&origin, Origin::Binding | Origin::Native { .. })
             {
-                self.handle.core.host.kv_inline_read_route(&route)?
+                self.handle
+                    .core
+                    .host
+                    .kv_inline_read_route(&route, &method)?
             } else {
                 None
             };
@@ -962,6 +1038,7 @@ impl RaftCells {
                             options,
                             Some(reservation.clone()),
                             admission,
+                            None,
                         )
                         .await;
                     tracing::debug!(target: "cellar::raft::sql_ingress", %method,
@@ -1030,7 +1107,7 @@ impl RaftCells {
                                 return Err(Arc::new(CellCommandError {
                                     command: id,
                                     ambiguous: false,
-                                    cause: Box::new(CellDispatchError::Execution(
+                                    cause: Box::new(CellDispatchError::execution(
                                         crate::raft::execution::ExecutionError::Refused(
                                             super::super::CommandFailure::CommandConflict,
                                         ),
@@ -1049,6 +1126,11 @@ impl RaftCells {
                         Err(error) if retry_command(&error) => {
                             if error.ambiguous {
                                 uncertain.store(true, Ordering::Release);
+                            }
+                            // The admitted attempt already returned. The
+                            // sealed ingress cannot start another attempt.
+                            if owner.handle.admission.is_draining() {
+                                return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
                             }
                             let retry_at = owner.handle.domain.mono_ms()?.saturating_add(
                                 owner.handle.core.controller.limits().retry_interval_ms,
@@ -1085,28 +1167,50 @@ impl RaftCells {
                 if fetch {
                     let mut response =
                         super::super::native_fetch::decode_response(&receipt.result)?;
-                    if let Some(crate::engine_api::HttpResponseWebSocket::Shared(shared)) =
-                        &mut response.websocket
+                    if let Some(crate::engine_api::HttpResponseWebSocket::Shared(mut shared)) =
+                        response.websocket.take()
                     {
-                        // The leader released this upgrade's open to this
-                        // process after its proof; only then is it claimable.
+                        // The leader released the opening capability behind
+                        // its proof. The receipt selects which transport can
+                        // consume this request's one reservation.
+                        anyhow::ensure!(
+                            accepts_sse == (response.status == 200),
+                            super::super::CommandFailure::CorruptState
+                        );
                         let key = crate::ws_shared::SessionKey {
                             cell: crate::raft::cell_groups::cell_image_history_digest(&history),
                             id: shared.session,
                         };
                         let reservation = upgrade.lock().unwrap().take();
-                        match (reservation.and_then(|r| r.claim(key)), &transport) {
-                            (Some(claimed), Some((scope, name, configuration))) => {
-                                shared.transport = Some(crate::ws_shared::Transport {
+                        match reservation.and_then(|r| r.claim(key)) {
+                            Some(claimed) if accepts_sse => {
+                                response.stream = Some(crate::application::http::sse::body(
                                     claimed,
-                                    scope: scope.clone(),
-                                    name: name.clone(),
-                                    configuration: *configuration,
-                                });
+                                    owner.handle.domain.clone(),
+                                ));
+                            }
+                            Some(claimed) => {
+                                if let Some((scope, name, configuration)) = &transport {
+                                    shared.transport = Some(crate::ws_shared::Transport {
+                                        claimed,
+                                        scope: scope.clone(),
+                                        name: name.clone(),
+                                        configuration: *configuration,
+                                    });
+                                    response.websocket = Some(
+                                        crate::engine_api::HttpResponseWebSocket::Shared(shared),
+                                    );
+                                } else {
+                                    response =
+                                        super::super::native_fetch::session_unavailable(false);
+                                }
                             }
                             // An open that was never released leaves a row
                             // that the cell's lease reports lost.
-                            _ => response = super::super::native_websocket::upgrade_unavailable(),
+                            _ => {
+                                response =
+                                    super::super::native_fetch::session_unavailable(accepts_sse)
+                            }
                         }
                     }
                     remaining()?;
@@ -1244,7 +1348,9 @@ pub(super) async fn ready_name_scoped(
             Err(error)
                 if matches!(
                     error.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotReady)
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                        RuntimeError::NotReady
+                    )))
                 ) =>
             {
                 if !noted {
@@ -1305,17 +1411,24 @@ pub(crate) fn retry_command(error: &CellCommandError) -> bool {
     let refusal = error.cause.refusal();
     if matches!(
         error.cause.as_ref(),
-        CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
+            crate::raft::transport::TransportError::CommandOriginRefused
+        )))
     ) || matches!(
         refusal,
-        Some(super::super::CommandFailure::ApplicationOverloaded)
+        Some(
+            super::super::CommandFailure::ApplicationOverloaded
+                | super::super::CommandFailure::InvocationRetired
+        )
     ) {
         return false;
     }
     error.ambiguous
         || matches!(
             error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::NotLeader)
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::NotLeader
+            )))
         )
         || matches!(
             refusal,
@@ -1330,12 +1443,12 @@ pub(super) fn retry_unsubmitted_enrollment(error: &CellEnrollmentError) -> bool 
     !error.ambiguous
         && matches!(
             error.cause.as_ref(),
-            CellDispatchError::Runtime(
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                 RuntimeError::Overloaded
                     | RuntimeError::NotReady
                     | RuntimeError::NotFound
                     | RuntimeError::NotLeader
-            )
+            )))
         )
 }
 
@@ -1363,7 +1476,7 @@ mod tests {
             let mut error = CellEnrollmentError {
                 creation: ProposalId::new([1; 16])?,
                 ambiguous: false,
-                cause: Box::new(CellDispatchError::Runtime(reason)),
+                cause: Box::new(CellDispatchError::runtime(reason)),
             };
             assert_eq!(retry_unsubmitted_enrollment(&error), retry);
             error.ambiguous = true;
@@ -1372,7 +1485,7 @@ mod tests {
         let error = CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: false,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     super::super::super::CommandFailure::Overloaded,
                 ),
@@ -1394,25 +1507,25 @@ mod tests {
             })
         };
         let refused = |failure| {
-            CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(failure))
+            CellDispatchError::execution(crate::raft::execution::ExecutionError::Refused(failure))
         };
         for (cause, retry) in [
-            (CellDispatchError::Runtime(RuntimeError::NotLeader), true),
-            (CellDispatchError::Runtime(RuntimeError::NotReady), true),
+            (CellDispatchError::runtime(RuntimeError::NotLeader), true),
+            (CellDispatchError::runtime(RuntimeError::NotReady), true),
             (refused(CommandFailure::Unavailable), true),
             (refused(CommandFailure::NotLeader { leader: None }), true),
             (
-                CellDispatchError::Transport(
+                CellDispatchError::transport(
                     crate::raft::transport::TransportError::CommandOriginRefused,
                 ),
                 false,
             ),
-            (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
+            (CellDispatchError::runtime(RuntimeError::Overloaded), false),
             (refused(CommandFailure::Overloaded), false),
             (refused(CommandFailure::ApplicationOverloaded), false),
             (refused(CommandFailure::UnsupportedCapability), false),
             (
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+                CellDispatchError::runtime(RuntimeError::DeadlineExceeded),
                 false,
             ),
         ] {
@@ -1421,14 +1534,16 @@ mod tests {
         assert!(
             retry_command(&error(
                 true,
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                CellDispatchError::runtime(RuntimeError::DeadlineExceeded)
             )?),
             "an unknown outcome is resolved by its own identity"
         );
-        assert!(!retry_command(&error(
-            true,
-            refused(CommandFailure::ApplicationOverloaded)
-        )?));
+        for terminal in [
+            CommandFailure::ApplicationOverloaded,
+            CommandFailure::InvocationRetired,
+        ] {
+            assert!(!retry_command(&error(true, refused(terminal))?));
+        }
         Ok(())
     }
 
@@ -1440,7 +1555,7 @@ mod tests {
         let error = |command, interrupted, ambiguous| CellCommandError {
             command,
             ambiguous,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(CommandFailure::Interrupted {
                     command: interrupted,
                     checkpoints: 1,
@@ -1460,7 +1575,7 @@ mod tests {
         let original = Arc::new(CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            cause: Box::new(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         });
         let history = CellHistory {
             cluster: cellar_logic::consensus::ClusterId::new([2; 16])?,
@@ -1498,11 +1613,11 @@ mod tests {
         let original = Arc::new(CellCommandError {
             command: CommandId::new(sql_ingress_identity::client(), 2)?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            cause: Box::new(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         });
         let contextual = dispatch_failure(original.clone(), 2, 987);
         assert!(contextual.to_string().contains("987ms remaining"));
-        assert!(contextual.to_string().contains("DeadlineExceeded"));
+        assert!(contextual.to_string().contains("deadline exceeded"));
         assert!(Arc::ptr_eq(
             contextual.downcast_ref::<Arc<CellCommandError>>().unwrap(),
             &original
@@ -1517,7 +1632,7 @@ mod tests {
         let original = Arc::new(CellEnrollmentError {
             creation: ProposalId::new([1; 16])?,
             ambiguous: true,
-            cause: Box::new(CellDispatchError::Execution(
+            cause: Box::new(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     super::super::super::CommandFailure::CommandConflict,
                 ),
@@ -1530,7 +1645,7 @@ mod tests {
             RuntimeError::DeadlineExceeded,
             RuntimeError::Closed,
         ] {
-            let resolution = Arc::new(CellDispatchError::Runtime(reason));
+            let resolution = Arc::new(CellDispatchError::runtime(reason));
             let error = EnrollmentReconciliationError::context(
                 original.clone().into(),
                 anyhow::Error::from(resolution.clone()).context("fresh quorum name lookup"),

@@ -25,10 +25,23 @@ CREATE TABLE IF NOT EXISTS attachments(
  key TEXT PRIMARY KEY, order_id TEXT NOT NULL, reference_json TEXT NOT NULL);
 ";
 
+/// Identifies the entity schema to shared-group voters. A schema change must
+/// change this digest so mixed binaries refuse to vote together.
+pub fn schema_digest(class: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"fleetcare/entity/v1\0")
+        .chain_update(class.as_bytes())
+        .chain_update([0])
+        .chain_update(SCHEMA.as_bytes())
+        .finalize()
+        .into()
+}
+
 pub fn initialize(storage: &Storage, class: &str) -> Result<()> {
     if storage.get_json("schema_version")?.is_none() {
         storage.transaction_sync(|tx| {
-            tx.sql(SCHEMA, &[])?;
+            tx.storage().sql(SCHEMA, &[])?;
             tx.put_json(
                 "state",
                 &json!({
@@ -92,6 +105,8 @@ pub struct EntityKey<'a> {
     pub tenant: usize,
     pub entity: usize,
     pub scope: &'a str,
+    /// Accepted commands emit here, in their command transaction.
+    pub events: Option<&'a cellar::sdk::event_stream::Stream<crate::events::WorkOrderEvent>>,
 }
 
 pub fn apply(
@@ -106,6 +121,7 @@ pub fn apply(
         tenant,
         entity,
         scope,
+        events,
     } = key;
     let digest = command.digest(scope)?;
     storage.transaction_sync(|tx| {
@@ -153,7 +169,7 @@ pub fn apply(
             accepted,
             result,
         };
-        tx.sql(
+        tx.storage().sql(
             "INSERT INTO command_receipts VALUES(?1,?2,?3,?4,?5,?6)",
             &[
                 json!(receipt.command_id),
@@ -166,7 +182,7 @@ pub fn apply(
         )?;
         if accepted {
             let snapshot = json!({"state": current, "result": receipt.result});
-            tx.sql(
+            tx.storage().sql(
                 "INSERT INTO changes VALUES(?1,?2,?3)",
                 &[
                     json!(next),
@@ -174,6 +190,21 @@ pub fn apply(
                     json!(serde_json::to_string(&snapshot)?),
                 ],
             )?;
+            if let Some(stream) = events {
+                tx.emit(
+                    stream,
+                    crate::events::WorkOrderEvent {
+                        key: receipt.result["order_id"]
+                            .as_str()
+                            .unwrap_or(&command.command_id)
+                            .into(),
+                        tenant,
+                        book: entity,
+                        action: command.action.clone(),
+                        version: next,
+                    },
+                )?;
+            }
             if config.asynchronous {
                 let effect = Effect {
                     effect_id: format!("{scope}-{}", command.command_id),
@@ -262,6 +293,34 @@ fn mutate(
                 "healthy"
             });
             Ok(json!({"seq": seq, "health": current["health"]}))
+        }
+        // Files commit with the stock state; a class without a filesystem
+        // policy rejects the command.
+        ("Inventory", "write_report") => {
+            let name = text(payload, "name")?;
+            let fs = tx.fs()?;
+            for directory in ["/reports", "/ledger"] {
+                if fs.stat(directory).is_err() {
+                    fs.mkdir(directory, 0o755)?;
+                }
+            }
+            let report = json!({
+                "tenant": tenant, "inventory": entity, "name": name, "written_ms": now,
+                "on_hand": current["on_hand"], "reserved": current["reserved"],
+                "consumed": current["consumed"], "replenished": current["replenished"],
+                "notes": payload["notes"],
+            });
+            let path = format!("/reports/{name}.json");
+            fs.write_file(&path, &serde_json::to_vec_pretty(&report)?)?;
+            let ledger = "/ledger/reports.log";
+            let mut log = if fs.stat(ledger).is_ok() {
+                fs.read_file(ledger)?
+            } else {
+                Vec::new()
+            };
+            log.extend_from_slice(format!("{now} {path} {}\n", command.command_id).as_bytes());
+            fs.write_file(ledger, &log)?;
+            Ok(json!({"path": path, "bytes": report.to_string().len()}))
         }
         ("Device", "maintenance") => {
             current["health"] = json!(if payload["enabled"].as_bool().unwrap_or(false) {
@@ -460,11 +519,11 @@ pub fn process_deadlines(
             current["health"] = json!("offline");
         }
         if class == "Inventory" {
-            let (_, rows, _) = tx.sql("SELECT coalesce(sum(qty),0) FROM reservations WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
+            let (_, rows, _) = tx.storage().sql("SELECT coalesce(sum(qty),0) FROM reservations WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
             let expired = rows[0][0].as_u64().context("invalid expiry sum")?;
             if expired > 0 {
                 current["reserved"] = json!(number(&current, "reserved")?.checked_sub(expired).context("expiry balance failed")?);
-                tx.sql("UPDATE reservations SET state='expired' WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
+                tx.storage().sql("UPDATE reservations SET state='expired' WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
             }
         }
         if current != original {
@@ -473,7 +532,7 @@ pub fn process_deadlines(
             tx.put_json("state", &current)?;
             let id = format!("alarm-v{version}");
             let snapshot = json!({"state": current, "result": {"deadline_ms": now}});
-            tx.sql("INSERT INTO changes VALUES(?1,?2,?3)",
+            tx.storage().sql("INSERT INTO changes VALUES(?1,?2,?3)",
                 &[json!(version), json!(id), json!(serde_json::to_string(&snapshot)?)])?;
             if config.asynchronous {
                 insert_outbox(tx, &Effect { effect_id: format!("{scope}-{id}"), tenant,

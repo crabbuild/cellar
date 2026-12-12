@@ -4,6 +4,7 @@
 use super::admission::Retention;
 use super::calls::Delivery;
 use super::*;
+use crate::raft::cell_groups::dispatch::QueryLane;
 use crate::raft::cell_groups::{
     CellDispatchError, CellQueryInvocation, CellQueryResponse, CellSqlOptions,
 };
@@ -39,17 +40,32 @@ impl CellGroupController {
     ) -> Result<CellQueryCall, CellDispatchError> {
         let shared = &self.handle.0;
         let (identity, deadline, bytes) = invocation.controller_admission(&shared.domain)?;
-        let mut registration = shared.registration().map_err(CellDispatchError::Runtime)?;
+        let mut registration = shared.registration().map_err(CellDispatchError::runtime)?;
         if shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         let bytes = bytes
-            .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let permit = shared
-            .commands
-            .acquire(bytes)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::runtime)?)
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
+        let lane = invocation.lane();
+        let budget = match lane {
+            QueryLane::Ordinary => &shared.commands,
+            QueryLane::BindingProof => &shared.binding_proofs,
+            QueryLane::ForwardedBindingProof => &shared.forwarded_binding_proofs,
+            QueryLane::SourceRead => &shared.source_reads,
+            QueryLane::ForwardedSourceRead => &shared.forwarded_source_reads,
+        };
+        let permit = budget.acquire(bytes).ok_or_else(|| {
+            tracing::debug!(
+                target: "cellar::raft::dispatch_admission",
+                lane = lane.label(),
+                bytes,
+                usage = ?budget.usage(),
+                limits = ?budget.capacity(),
+                "query refused by the controller budget"
+            );
+            CellDispatchError::runtime(RuntimeError::Overloaded)
+        })?;
         let (reply, receiver) = oneshot::channel();
         shared
             .requests
@@ -65,7 +81,7 @@ impl CellGroupController {
                 }),
             })))
             .map_err(|error| {
-                CellDispatchError::Runtime(match error {
+                CellDispatchError::runtime(match error {
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
                     tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
                 })
@@ -76,7 +92,7 @@ impl CellGroupController {
                 identity,
                 deadline,
                 domain: shared.domain.clone(),
-                failure: |_, reason| CellDispatchError::Runtime(reason),
+                failure: |_, reason| CellDispatchError::runtime(reason),
             },
         })
     }

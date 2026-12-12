@@ -535,7 +535,8 @@ class Profiles(unittest.TestCase):
             for identifier in ('split_merge', 'hibernate_wake', 'rustfs_disaster', 'independent_domain_loss', 'soak_24h'):
                 save(root / 'profiles.json', {'format': 1, 'profiles': [self.frozen(identifier)]})
                 engine = Mock()
-                with self.subTest(identifier=identifier), self.assertRaisesRegex(ValueError, 'unfinished'):
+                refusal = 'explicit replacement engine' if identifier == 'rustfs_disaster' else 'unfinished'
+                with self.subTest(identifier=identifier), self.assertRaisesRegex(ValueError, refusal):
                     campaign.preflight(settings, identifier, engine)
                 self.assertEqual(engine.mock_calls, [])
             profile = self.frozen()

@@ -12,10 +12,12 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import DEFAULT_FAMILIES, Engine, FAMILIES, GIB, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import DEFAULT_FAMILIES, Engine, FAMILIES, GIB, Limits, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import case_data_mounts, summarize_write_metrics
 from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
-                            Client, Refused, alarm_batch, latency_summary, retain_pending, value_for, window,
-                            workflow_batch)
+                            Client, ConvergenceError, Refused, Unconfirmed, alarm_batch, await_convergence,
+                            convergence_round, history_violations, history_window, latency_summary, phases,
+                            resolution, retain_pending, value_for, window, workflow_batch)
 
 
 def rows(family='sql'):
@@ -62,7 +64,24 @@ def rows(family='sql'):
                            'matching_unconfirmed_identities': [],
                            'matching_refused_identities': []} for item in acknowledged])
         result.append(row)
+    if family in ('sql', 'kv'):
+        result.append(history_row(family))
     return result
+
+
+def history_row(family='sql', prefix='fixture.history'):
+    """A qualified C1 history: write the register, then read it back."""
+    operations = [{'op': 'write', 'worker': 0, 'entity': 0, 'key': prefix + '.0', 'identity': prefix + '.0.1',
+                   'outcome': 'ok', 'start_ns': 0, 'end_ns': 10},
+                  {'op': 'read', 'worker': 0, 'entity': 0, 'key': prefix + '.0', 'start_ns': 20, 'end_ns': 30,
+                   'observed_sha256': hashlib.sha256(value_for(prefix + '.0.1').encode()).hexdigest()}]
+    samples = [1000, 4000]
+    return {'repeat': 0, 'family': family, 'concurrency': 1, 'phase': 'history', 'prefix': prefix,
+            'requested_seconds': 3, 'elapsed_seconds': 3, 'verified': True, 'errors': [], 'attempts': 2,
+            'successful_requests': 2, 'success_latency_us': samples, 'success_latency': latency_summary(samples),
+            'requests_per_second': 2 / 3, 'refusals': 0, 'refusal_latency_us': [], 'refusal_latency': latency_summary([]),
+            'refused_writes': [], 'operations': operations, 'convergence': None, 'ambiguity_resolution': [],
+            'history_violations': [], 'history_violation_count': 0, 'history_verified': True}
 
 
 def layout(family='sql', entities=None, cells=None, cells_per_group=None):
@@ -84,6 +103,40 @@ def topology(family='sql', leaders=(1,2,3), shape=None):
 
 
 class ComparisonEvidenceTests(unittest.TestCase):
+    def test_data_mounts_require_distinct_block_devices(self):
+        mounts = [f'/disks/{slot}/run' for slot in range(4)]
+        engine = Engine('test', {})
+        def mountinfo(*args):
+            source = args[args.index('--mount') + 1]
+            slot = mounts.index(source.split('source=')[1].split(',')[0])
+            return ('1 0 0:1 / / rw - overlay overlay rw\n'
+                    f'2 1 7:{slot} /run /data rw - ext4 /dev/loop{slot} rw')
+        with patch.object(engine, 'call', side_effect=mountinfo):
+            _, devices = case_data_mounts(SimpleNamespace(image='test', data_mounts=mounts),
+                                          engine, 'test', 'test')
+        self.assertEqual(devices['rustfs']['device'], '7:3')
+        shared = mountinfo('--mount', 'type=bind,source=/disks/0/run,destination=/data')
+        with (patch.object(engine, 'call', return_value=shared),
+              self.assertRaisesRegex(ValueError, 'distinct block devices')):
+            case_data_mounts(SimpleNamespace(image='test', data_mounts=mounts), engine, 'test', 'test')
+
+    def test_write_metrics_use_each_voters_delta_and_window_acknowledgements(self):
+        from test_raft_metrics import completed, rows as samples
+        before, after = samples(1), samples(2)
+        for node, (start, end) in enumerate(zip(before, after)):
+            start['retained_entries'] = [10, 11]
+            end['retained_entries'] = [12 + node, 13]
+            completed(end['sample']['performance'], 51)
+        write = rows('kv')[1]
+        write['write_metrics'] = {'before': before, 'after': after}
+        summary = summarize_write_metrics(write, 2)
+        self.assertEqual(summary['acknowledgement_p99_ms'], 4)
+        self.assertEqual(summary['voters'][3]['retained_entries_after'], [14, 13])
+        self.assertEqual(summary['voters'][3]['engine_file_syncs_per_ack'], 0.5)
+        self.assertEqual(summary['voters'][3]['settlement']['count'], 0)
+        with self.assertRaisesRegex(ValueError, 'retained group entries'):
+            summarize_write_metrics(write, 1)
+
     def test_population_derives_rf3_groups_from_explicit_width(self):
         self.assertEqual(layout('sql'), {'entities':24,'cells':24,'cells_per_group':8,'groups':3,'group_cells':[8,8,8]})
         self.assertEqual(layout('queue')['cells'], 48)
@@ -283,6 +336,22 @@ class ComparisonEvidenceTests(unittest.TestCase):
                     source.replace(str(2*GIB),str(3*GIB)),source.replace('memory.swap.max\n0','memory.swap.max\n1')]:
             with self.assertRaises(ValueError):
                 parse_cgroup(bad)
+        larger = source.replace('100000 100000', '200000 100000').replace(str(2*GIB), str(4*GIB))
+        self.assertEqual(parse_cgroup(larger, 2, 4*GIB)['memory.peak'], '2048')
+        for bad in [source, larger.replace('200000 100000', '100000 100000'), larger.replace(str(4*GIB), str(2*GIB))]:
+            with self.assertRaises(ValueError):
+                parse_cgroup(bad, 2, 4*GIB)
+
+    def test_node_limits_assign_disjoint_cpu_sets(self):
+        self.assertEqual([Limits().cpuset(slot) for slot in range(5)], ['0', '1', '2', '3', '4'])
+        self.assertEqual(Limits().arguments(0)[:8], ['--cpus', '1', '--cpuset-cpus', '0', '--memory', '2g', '--memory-swap', '2g'])
+        limits = Limits(2, 4)
+        self.assertEqual([limits.cpuset(slot) for slot in range(5)], ['0,1', '2,3', '4,5', '6', '7'])
+        self.assertEqual(limits.arguments(2)[:8], ['--cpus', '2', '--cpuset-cpus', '4,5', '--memory', '4g', '--memory-swap', '4g'])
+        self.assertEqual(limits.arguments(3)[:8], ['--cpus', '1', '--cpuset-cpus', '6', '--memory', '2g', '--memory-swap', '2g'])
+        for cpus, memory in [(0, 2), (3, 2), (1, 1), (1, 5)]:
+            with self.subTest(cpus=cpus, memory=memory), self.assertRaises(ValueError):
+                Limits(cpus, memory)
 
     def test_wrong_container_owner_image_or_limits_refuse(self):
         state={'id':'exact','owner':'mine','cpus':10**9,'memory':2*GIB,'swap':2*GIB,'cpuset':'1','image':'sha256:one'}
@@ -295,11 +364,36 @@ class ComparisonEvidenceTests(unittest.TestCase):
             with self.subTest(field=field),self.assertRaises(ValueError):
                 engine.owned('exact','mine',1,'sha256:one')
             state[field]=old
+        larger=Engine('unused',{},Limits(2,4))
+        node={'id':'exact','owner':'mine','cpus':2*10**9,'memory':4*GIB,'swap':4*GIB,'cpuset':'2,3','image':'sha256:one'}
+        larger.inspect=lambda _: node
+        larger.owned('exact','mine',1,'sha256:one')
+        with self.assertRaises(ValueError):
+            engine.inspect=lambda _: node
+            engine.owned('exact','mine',1,'sha256:one')
 
     def test_healthy_followers_are_enrolled_but_only_leaders_are_ready(self):
         for family in ['sql','kv','queue']:
             self.assertEqual(serving_leaders(topology(family),family, layout(family)),[1,2,3])
             self.assertEqual(serving_leaders(topology(family,(1,1,2)),family, layout(family)),[1,1,2])
+
+    def test_archive_interval_must_match_on_every_voter(self):
+        family = 'workflow'
+        shape = layout(family)
+        states = topology(family)
+        for state in states:
+            state['profile']['archiveBackgroundIntervalMs'] = 30_000
+        self.assertEqual(serving_leaders(states, family, shape, 30_000), [1, 2, 3])
+
+        for wrong_interval in (2_000, None, '30000'):
+            with self.subTest(wrong_interval=wrong_interval):
+                differing = copy.deepcopy(states)
+                differing[1]['profile']['archiveBackgroundIntervalMs'] = wrong_interval
+                with self.assertRaisesRegex(ValueError, 'requested archive background interval'):
+                    serving_leaders(differing, family, shape, 30_000)
+
+        with self.assertRaisesRegex(ValueError, 'requested archive background interval'):
+            serving_leaders(states, family, shape, 2_000)
 
     def test_sampler_accepts_only_successful_owned_load_exit_race(self):
         initial={'id':'load','owner':'mine','cpus':10**9,'memory':2*GIB,'swap':2*GIB,
@@ -337,9 +431,11 @@ class ComparisonEvidenceTests(unittest.TestCase):
             self.assertEqual(json.loads((folder/'windows.json').read_text()),observed)
             self.assertEqual(record['status'],'FAILED')
             self.assertEqual(record['error'],'load exited during sampling')
-            self.assertEqual(len(record['windows']),3)
+            self.assertEqual(len(record['windows']),4)
             self.assertNotIn('attempt_latency_us',record['windows'][0])
             self.assertNotIn('refusal_latency_us',record['windows'][0])
+            # A history's raw operations stay in the window index, not the run record.
+            self.assertNotIn('operations',record['windows'][3])
             self.assertEqual(record_load_evidence(folder,record),observed)
             (folder/'windows.json').write_text('[]\n')
             with self.assertRaisesRegex(ValueError,'differs from retained load log'):
@@ -513,14 +609,21 @@ class ComparisonEvidenceTests(unittest.TestCase):
                                 if body['key'] == 'readseed':
                                     clock[0] += 1 / (32 * concurrency)
                                     return value_for('readseed')
-                                return database[body['entity'], body['key']]
+                                # A history reads registers that may not be written yet.
+                                return database.get((body['entity'], body['key']))
                     observed = []
                     with patch('primitive_load.Client', VerifiedClient), patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]):
-                        for phase in ['warmup', 'write', 'read']:
-                            row = window(['a', 'b', 'c'], 'secret', family, 24, 'healthy.' + phase, phase, concurrency, 1)
+                        for phase in phases(family):
+                            if phase == 'history':
+                                row = history_window(['a', 'b', 'c'], 'secret', family, 24, 'healthy.history', concurrency, 1)
+                            else:
+                                row = window(['a', 'b', 'c'], 'secret', family, 24, 'healthy.' + phase, phase, concurrency, 1)
                             row.update(family=family, repeat=0)
                             observed.append(row)
                     validate_rows(observed, family, SimpleNamespace(repetitions=1, concurrency=[concurrency], warmup=1, seconds=1), 24)
+                    history = observed[-1]
+                    self.assertTrue(history['history_verified'])
+                    self.assertEqual({operation['op'] for operation in history['operations']}, {'read', 'write'})
                     for row in observed[:2]:
                         self.assertTrue(row['readback_probe_complete'])
                         self.assertEqual(sum(p['acknowledged'] for p in row['producer_workers']), row['successful_requests'])
@@ -689,8 +792,11 @@ def refusal_windows(family, refuse, commit_refused=False, read_refused=False):
     with (patch('primitive_load.Client', Store),
           patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]),
           patch('primitive_load.time.sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds))):
-        for phase in ['warmup', 'enqueue'] if family == 'queue' else ['warmup', 'write', 'read']:
-            row = window(['a', 'b', 'c'], 'secret', family, 24, 'refusal.' + phase, phase, 1, 1)
+        for phase in phases(family):
+            if phase == 'history':
+                row = history_window(['a', 'b', 'c'], 'secret', family, 24, 'refusal.' + phase, 1, 1)
+            else:
+                row = window(['a', 'b', 'c'], 'secret', family, 24, 'refusal.' + phase, phase, 1, 1)
             row.update(family=family, repeat=0)
             observed.append(row)
     return observed, calls
@@ -1292,6 +1398,243 @@ class AlarmBatchTests(unittest.TestCase):
 
 
 
+def digest(identity):
+    return hashlib.sha256(value_for(identity).encode()).hexdigest()
+
+
+def write_op(identity, start, end, outcome='ok', worker=0, key='r'):
+    return {'op': 'write', 'worker': worker, 'entity': 0, 'key': key, 'identity': identity,
+            'outcome': outcome, 'start_ns': start, 'end_ns': end}
+
+
+def read_op(observed, start, end, worker=1, key='r'):
+    return {'op': 'read', 'worker': worker, 'entity': 0, 'key': key,
+            'observed_sha256': None if observed is None else digest(observed), 'start_ns': start, 'end_ns': end}
+
+
+class HistoryCheckerTests(unittest.TestCase):
+    """Single-writer register histories: unique values, one client clock."""
+
+    def kinds(self, operations, resolutions=None):
+        return [violation['kind'] for violation in history_violations(operations, resolutions or {})]
+
+    def test_reads_overlapping_a_write_may_observe_either_value(self):
+        writes = [write_op('w1', 0, 10), write_op('w2', 20, 30)]
+        for observed in ['w1', 'w2']:
+            with self.subTest(observed=observed):
+                self.assertEqual(self.kinds(writes + [read_op(observed, 15, 25)]), [])
+        self.assertEqual(self.kinds(writes + [read_op(None, 0, 5), read_op('w2', 31, 40)]), [])
+
+    def test_stale_future_and_foreign_reads_are_violations(self):
+        writes = [write_op('w1', 0, 10), write_op('w2', 20, 30)]
+        self.assertEqual(self.kinds(writes + [read_op('w1', 31, 40)]), ['stale read'])
+        self.assertEqual(self.kinds(writes + [read_op(None, 11, 12)]), ['stale read'])
+        self.assertEqual(self.kinds(writes + [read_op('w2', 12, 15)]), ['future read'])
+        self.assertEqual(self.kinds(writes + [read_op('other', 12, 15)]), ['value never written'])
+
+    def test_new_old_inversion_between_reads_is_a_violation(self):
+        writes = [write_op('w1', 0, 10), write_op('w2', 20, 30)]
+        # Both reads overlap w2, but the later one returns the older value.
+        self.assertEqual(self.kinds(writes + [read_op('w2', 21, 22), read_op('w1', 23, 29, worker=2)]),
+                         ['new-old inversion'])
+        self.assertEqual(self.kinds(writes + [read_op('w1', 21, 24), read_op('w2', 23, 29, worker=2)]), [])
+
+    def test_unconfirmed_and_refused_writes_follow_their_resolution(self):
+        writes = [write_op('w1', 0, 10), write_op('w2', 20, None, outcome='unconfirmed')]
+        late = read_op('w2', 100, 110)
+        self.assertEqual(self.kinds(writes + [late], {'w2': 'committed'}), [])
+        self.assertEqual(self.kinds(writes + [late], {'w2': 'not_committed'}), ['value never written'])
+        self.assertEqual(self.kinds(writes + [read_op('w1', 100, 110)], {'w2': 'not_committed'}), [])
+        self.assertEqual(self.kinds(writes + [read_op('w1', 100, 110)]), ['unresolved write'])
+        refused = [write_op('w1', 0, 10), write_op('w2', 20, 30, outcome='refused')]
+        self.assertEqual(self.kinds(refused + [read_op('w2', 40, 50)]), ['value never written'])
+
+    def test_a_register_has_one_writer_and_sequential_writes(self):
+        self.assertEqual(self.kinds([write_op('w1', 0, 10), write_op('w2', 20, 30, worker=1)]), ['multiple writers'])
+        self.assertEqual(self.kinds([write_op('w1', 0, 10), write_op('w2', 5, 30)]), ['overlapping writes'])
+
+    def test_quiesced_reads_resolve_an_unconfirmed_write(self):
+        self.assertEqual(resolution('new', 'old', 'new'), 'committed')
+        self.assertEqual(resolution('new', 'old', 'old'), 'not_committed')
+        self.assertEqual(resolution('new', None, None), 'not_committed')
+        self.assertEqual(resolution('new', 'old', 'other'), 'unresolved')
+
+
+def replica(node, applied=7, root='aa', leader=1, persisted=None):
+    return {'term': 3, 'leader': leader, 'role': 'Leader' if node == leader else 'Voter', 'membership_revision': 1,
+            'applied': {'index': applied, 'term': 3}, 'committed': applied,
+            'persisted': applied if persisted is None else persisted,
+            'manifest_position': {'index': applied, 'term': 3}, 'manifest_root': root, 'cells': 8}
+
+
+def voters(overrides=None):
+    return [{'node': node, 'groups': [replica(node, **(overrides or {}).get(node, {}))]} for node in (1, 2, 3)]
+
+
+class ConvergenceTests(unittest.TestCase):
+    def test_quiesced_equal_manifests_converge(self):
+        self.assertEqual(convergence_round(voters()), (True, []))
+
+    def test_lagging_or_uncommitted_voters_are_not_yet_settled(self):
+        self.assertEqual(convergence_round(voters({2: {'applied': 6}})), (False, []))
+        self.assertEqual(convergence_round(voters({1: {'persisted': 8}})), (False, []))
+        self.assertEqual(convergence_round(voters({3: {'leader': 2}})), (False, []))
+
+    def test_equal_positions_with_different_roots_diverge(self):
+        settled, divergent = convergence_round(voters({3: {'root': 'bb'}}))
+        self.assertTrue(settled)
+        self.assertEqual([item['group'] for item in divergent], [0])
+
+    def test_incomplete_inventory_refuses(self):
+        observations = voters()
+        observations[2]['groups'] = []
+        with self.assertRaisesRegex(ValueError, 'group inventory'):
+            convergence_round(observations)
+        with self.assertRaisesRegex(ValueError, 'three voter'):
+            convergence_round(voters()[:2])
+
+    def poll(self, rounds):
+        replies = [json.dumps(observation).encode() for round_ in rounds for observation in round_]
+        class Response:
+            status = 200
+            def __init__(self, body): self.body = body
+            def read(self, _): return self.body
+        class Connection:
+            def __init__(self, *_, **__): pass
+            def request(self, *_, **__): pass
+            def getresponse(self): return Response(replies.pop(0))
+            def close(self): pass
+        with patch('primitive_load.http.client.HTTPConnection', Connection), patch('primitive_load.time.sleep'):
+            return await_convergence(['a', 'b', 'c'], 'token')
+
+    def test_polling_waits_for_quiescence_then_fails_on_divergence(self):
+        evidence = self.poll([voters({2: {'applied': 6}}), voters()])
+        self.assertEqual((evidence['rounds'], evidence['settled'], evidence['divergent']), (2, True, []))
+        with self.assertRaisesRegex(ConvergenceError, 'replica divergence') as caught:
+            self.poll([voters({1: {'root': 'bb'}})])
+        self.assertEqual(caught.exception.evidence['divergent'][0]['group'], 0)
+
+    def test_raft_rows_require_recorded_convergence(self):
+        args = SimpleNamespace(repetitions=1, concurrency=[1], warmup=3, seconds=3)
+        observed = rows()
+        with self.assertRaisesRegex(ValueError, 'did not converge'):
+            validate_rows(observed, 'sql', args, 24, raft=True)
+        for row in observed:
+            if row['phase'] != 'read':
+                row['convergence'] = {'settled': True, 'divergent': [], 'observations': voters()}
+        validate_rows(observed, 'sql', args, 24, raft=True)
+        observed[1]['convergence']['observations'] = voters({2: {'root': 'bb'}})
+        with self.assertRaisesRegex(ValueError, 'did not converge'):
+            validate_rows(observed, 'sql', args, 24, raft=True)
+
+
+class AmbiguityResolutionTests(unittest.TestCase):
+    """An unconfirmed write is resolved after quiescence, never retried."""
+
+    def write_window(self, fate):
+        clock, database, writes = [100.0], {}, []
+        class Store:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body):
+                if operation == 'read':
+                    return database.get((body['entity'], body['key']))
+                writes.append(copy.deepcopy(body))
+                clock[0] += .3
+                if len(writes) == 3:
+                    if fate == 'committed':
+                        database[body['entity'], body['key']] = body['value']
+                    elif fate == 'foreign':
+                        database[body['entity'], body['key']] = 'x' * 256
+                    raise Unconfirmed('HTTP 503: deadline', {'client': 'ab' * 16, 'sequence': 9, 'target': None})
+                database[body['entity'], body['key']] = body['value']
+                return True
+        settled = {'settled': True, 'divergent': [], 'observations': voters()}
+        with (patch('primitive_load.Client', Store), patch('primitive_load.await_convergence', return_value=settled),
+              patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]), patch('primitive_load.time.sleep')):
+            row = window(['a', 'b', 'c'], 'secret', 'kv', 2, 'ambiguous', 'write', 1, 1, admin=['x', 'y', 'z'])
+        return row, writes
+
+    def test_each_unconfirmed_write_resolves_by_its_identity(self):
+        for fate, expected in [('committed', 'committed'), ('lost', 'not_committed'), ('foreign', 'unresolved')]:
+            with self.subTest(fate=fate):
+                row, writes = self.write_window(fate)
+                self.assertEqual(len(writes), 3)
+                self.assertFalse(row['verified'])
+                self.assertEqual(row['unconfirmed_writes'][0]['command'], {'client': 'ab' * 16, 'sequence': 9, 'target': None})
+                [resolved] = row['ambiguity_resolution']
+                self.assertEqual((resolved['identity'], resolved['resolution']), ('ambiguous.0.3', expected))
+                self.assertEqual(resolved['command']['sequence'], 9)
+                self.assertEqual(row['resolved_history_verified'], expected != 'unresolved')
+                self.assertEqual(len(row['resolved_history_mismatches']), expected == 'unresolved')
+
+    def test_unconfirmed_history_write_is_checked_against_its_resolution(self):
+        clock, database, writes = [100.0], {}, []
+        class Store:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body):
+                if operation == 'read':
+                    return database.get((body['entity'], body['key']))
+                writes.append(copy.deepcopy(body))
+                clock[0] += .3
+                database[body['entity'], body['key']] = body['value']
+                if len(writes) == 2:
+                    raise Unconfirmed('HTTP 503: deadline', {'client': 'cd' * 16, 'sequence': 2, 'target': None})
+                return True
+        settled = {'settled': True, 'divergent': [], 'observations': voters()}
+        with (patch('primitive_load.Client', Store), patch('primitive_load.await_convergence', return_value=settled),
+              patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]), patch('primitive_load.time.sleep')):
+            row = history_window(['a', 'b', 'c'], 'secret', 'sql', 4, 'hist', 1, 1, admin=['x', 'y', 'z'])
+        self.assertEqual([(item['identity'], item['resolution'], item['command']['sequence'])
+                          for item in row['ambiguity_resolution']], [('hist.0.2', 'committed', 2)])
+        # The committed write is linearizable; the request failure still disqualifies the window.
+        self.assertTrue(row['history_verified'])
+        self.assertFalse(row['verified'])
+        self.assertIn('request failures retained', row['verification_error'])
+
+    def test_failed_reply_keeps_the_ambiguous_command_identity(self):
+        class Response:
+            status = 503
+            def read(self, _): return b'{"outcome":"unknown","command":{"client":"ef","sequence":4,"target":null},"error":"lost"}'
+        class Connection:
+            def __init__(self, *_, **__): pass
+            def request(self, *_): pass
+            def getresponse(self): return Response()
+            def close(self): pass
+        with patch('primitive_load.http.client.HTTPConnection', Connection):
+            with self.assertRaises(Unconfirmed) as caught:
+                Client(['a'], 'token').request(0, 'write', {})
+        self.assertEqual(caught.exception.command, {'client': 'ef', 'sequence': 4, 'target': None})
+
+
+class HistoryRowValidationTests(unittest.TestCase):
+    args = SimpleNamespace(repetitions=1, concurrency=[1], warmup=3, seconds=3)
+
+    def test_controller_rechecks_the_raw_history(self):
+        validate_rows(rows('kv'), 'kv', self.args, 24)
+        for mutation in ['stale', 'foreign-register', 'identity', 'unverified', 'accounting']:
+            value = rows('kv')
+            history = value[-1]
+            if mutation == 'stale':
+                history['operations'].append(write_op('fixture.history.0.2', 40, 50, key='fixture.history.0'))
+                history['operations'][-1]['entity'] = 0
+                history['operations'].append(read_op('fixture.history.0.1', 60, 70, worker=0, key='fixture.history.0'))
+                history.update(successful_requests=4, attempts=4, success_latency_us=[1, 2, 3, 4],
+                               success_latency=latency_summary([1, 2, 3, 4]), requests_per_second=4 / 3)
+            elif mutation == 'foreign-register':
+                history['operations'][1]['key'] = 'fixture.history.7'
+            elif mutation == 'identity':
+                history['operations'][0]['identity'] = 'fixture.history.0.5'
+            elif mutation == 'unverified':
+                history['history_verified'] = False
+            else:
+                history['attempts'] = 3
+            reason = 'not linearizable' if mutation == 'stale' else ''
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, reason):
+                validate_rows(value, 'kv', self.args, 24)
+
+
 class ContinueAfterFailureTests(unittest.TestCase):
     """A diagnostic run measures every window after a failure; the load still fails."""
     def matrix(self, continue_after_failure):
@@ -1301,14 +1644,15 @@ class ContinueAfterFailureTests(unittest.TestCase):
             def __init__(self, *_): pass
             def close(self): pass
             def request(self, node, operation, body): return {'family': 'cell', 'entities': 4}
-        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
+        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds, admin=None, metrics=False):
             calls.append((concurrency, phase))
             return {'phase': phase, 'concurrency': concurrency, 'verified': (concurrency, phase) != (16, 'write')}
         def alarms(hosts, token, entities, prefix, concurrency):
             calls.append((concurrency, 'alarm'))
             return {'phase': 'alarm', 'concurrency': concurrency, 'verified': True}
         args = SimpleNamespace(family='cell', entities=4, seconds=1, warmup=1, repetitions=1, hosts=['a', 'b', 'c'],
-                               concurrency=[16, 4], case='diagnostic', continue_after_failure=continue_after_failure)
+                               admin_hosts=None, concurrency=[16, 4], case='diagnostic',
+                               continue_after_failure=continue_after_failure, raft_write_metrics=False)
         with (patch('primitive_load.Client', Ready), patch('primitive_load.window', window),
               patch('primitive_load.alarm_batch', alarms), patch('primitive_load.parallel'),
               patch('primitive_load.Path') as config, patch('builtins.print')):

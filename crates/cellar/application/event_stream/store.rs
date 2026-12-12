@@ -3,7 +3,7 @@
 use super::{
     authority::{Action, Authority},
     config::{Definition, Grant, Retention, Start},
-    error::{error, ErrorCode},
+    error::{error, DeliveryError, ErrorCode},
     Envelope,
 };
 use crate::application::storage::{SqlRow, SqlValue};
@@ -510,20 +510,37 @@ pub(crate) fn sweep(
     now: i64,
     incoming_rows: i64,
     incoming_bytes: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let row = db
         .system_sql("SELECT * FROM __sys_stream WHERE singleton=1", &[])?
         .remove(0);
     let total_rows = number(&row, "rows")?;
     let total_bytes = number(&row, "bytes")?;
+    let earliest = number(&row, "earliest_offset")?;
+    let next = number(&row, "next_offset")?;
     let frontier = retention_frontier(db, definition, now)?;
     let limits = crate::application::limits::current().events;
-    let candidates=db.system_sql("SELECT offset,size,append_ms FROM __sys_stream_events WHERE offset<=? ORDER BY offset LIMIT ?",
-        &[frontier.into(),i64::try_from(limits.sweep_rows)?.into()])?;
+    let count = (frontier.min(next - 1) - (earliest - 1))
+        .max(0)
+        .min(i64::try_from(limits.sweep_rows)?);
+    if count == 0 {
+        return Ok(false);
+    }
+    let candidates = db.system_sql(
+        "SELECT size,append_ms FROM __sys_stream_events WHERE offset BETWEEN ? AND ? ORDER BY offset",
+        &[earliest.into(), (earliest + (count - 1)).into()],
+    )?;
+    // The primary key makes this bounded interval contiguous only when all
+    // its rows exist. Never let pruning conceal a gap in the retained image.
+    if candidates.len() != usize::try_from(count)? {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "stream retention interval is not contiguous",
+        ));
+    }
     let cutoff = now.saturating_sub(definition.max_age_ms);
     let mut rows = 0i64;
     let mut bytes = 0i64;
-    let mut last = None;
     for candidate in candidates {
         let pressure = total_rows - rows > definition.max_records.saturating_sub(incoming_rows)
             || total_bytes - bytes > definition.max_bytes.saturating_sub(incoming_bytes);
@@ -538,25 +555,50 @@ pub(crate) fn sweep(
         bytes = bytes
             .checked_add(size)
             .ok_or_else(|| anyhow::anyhow!("stream sweep byte overflow"))?;
-        last = Some(number(&candidate, "offset")?);
     }
-    if let Some(last) = last {
+    if rows > 0 {
+        let new_earliest = earliest + rows;
+        advance_pruned_producers(db, earliest, new_earliest)?;
         db.system_sql(
-            "DELETE FROM __sys_stream_events WHERE offset<=?",
-            &[last.into()],
+            "DELETE FROM __sys_stream_events WHERE offset>=? AND offset<?",
+            &[earliest.into(), new_earliest.into()],
         )?;
         db.system_sql(
             "UPDATE __sys_stream SET rows=rows-?,bytes=bytes-?,earliest_offset=? WHERE singleton=1",
-            &[
-                rows.into(),
-                bytes.into(),
-                last.checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("stream floor overflow"))?
-                    .into(),
-            ],
+            &[rows.into(), bytes.into(), new_earliest.into()],
         )?;
         db.system_sql("UPDATE __sys_stream_subscriptions SET state='expired' WHERE state NOT IN ('deleted','expired') AND checkpoint+1<? AND required=0",
-            &[(last+1).into()])?;
+            &[new_earliest.into()])?;
+    }
+    Ok(rows > 0)
+}
+
+// The caller's sweep transaction owns the producer watermarks, event deletion,
+// and stream counters. Each lane must give up exactly its next sequence prefix.
+fn advance_pruned_producers(db: &Storage, first: i64, end: i64) -> Result<()> {
+    let bounds = [first.into(), end.into()];
+    let lanes = db.system_sql(
+        "SELECT count(DISTINCT lane) AS lanes FROM __sys_stream_events WHERE offset>=? AND offset<?",
+        &bounds,
+    )?;
+    let advanced = db.system_sql(
+        "UPDATE __sys_stream_producers AS producer SET pruned_through=removed.last_sequence
+         FROM (
+             SELECT lane,min(sequence) AS first_sequence,max(sequence) AS last_sequence,
+                    count(*) AS records
+             FROM __sys_stream_events WHERE offset>=? AND offset<? GROUP BY lane
+         ) AS removed
+         WHERE producer.lane=removed.lane AND producer.pruned_through=removed.first_sequence-1
+           AND removed.last_sequence-producer.pruned_through=removed.records
+           AND removed.last_sequence<=producer.accepted_through
+         RETURNING lane",
+        &bounds,
+    )?;
+    if advanced.len() != usize::try_from(number(&lanes[0], "lanes")?)? {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "stream retention interval conflicts with an accepted producer prefix",
+        ));
     }
     Ok(())
 }
@@ -702,8 +744,33 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
             "event cannot fit stream capacity",
         ));
     }
-    let now = clock(&db)?;
-    let (reply, skipped, ages) = db.tx(|tx| {
+    let (reply, skipped, ages) = append_records(&db, &definition, &caller, lane, &decoded, limits)?;
+    metrics.increment(
+        crate::event_metrics::Counter::DeduplicatedRecords,
+        skipped as u64,
+    );
+    metrics.increment(
+        crate::event_metrics::Counter::AppendedRecords,
+        ages.len() as u64,
+    );
+    for age in ages {
+        metrics.observe(crate::event_metrics::Histogram::SourceToAppend, age);
+    }
+    Ok(reply)
+}
+
+fn append_records(
+    db: &Storage,
+    definition: &Definition,
+    caller: &Authority,
+    lane: &str,
+    decoded: &[(Envelope, Vec<u8>)],
+    limits: cellar_logic::event_stream::Limits,
+) -> Result<(Value, usize, Vec<u64>)> {
+    let now = clock(db)?;
+    // Capacity refusal is an application reply. A bounded sweep that made
+    // progress must survive it, while SQL and authority errors roll back.
+    let result = db.tx(|tx| {
         let producers=tx.system_sql("SELECT * FROM __sys_stream_producers WHERE lane=?",&[lane.into()])?;
         let high=producers.first().map(|producer|number(producer,"accepted_through")).transpose()?.unwrap_or(0);
         let sequences=decoded.iter().map(|(event,_)|event.sequence).collect::<Vec<_>>();
@@ -721,22 +788,55 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
             let count=tx.system_sql("SELECT count(*) AS n FROM __sys_stream_producers",&[])?;
             if number(&count[0],"n")?>=i64::try_from(limits.max_producer_lanes)? { return Err(error(ErrorCode::ProducerLimit,"stream producer metadata is full")); }
         }
-        for (envelope,raw) in decoded.iter().take(plan.skip) {
-            let prior=tx.system_sql("SELECT envelope FROM __sys_stream_events WHERE lane=? AND sequence=?",&[lane.into(),envelope.sequence.into()])?;
-            if prior.first().is_some_and(|row|row.get("envelope")!=Some(&SqlValue::Blob(raw.clone()))) {
-                return Err(error(ErrorCode::ConfigConflict,"retained event identity has different bytes"));
+        let pruned = producers.first()
+            .map(|producer| number(producer, "pruned_through"))
+            .transpose()?
+            .unwrap_or(0);
+        for (envelope, raw) in decoded.iter().take(plan.skip) {
+            if envelope.sequence <= pruned {
+                continue;
+            }
+            let prior = tx.system_sql(
+                "SELECT envelope FROM __sys_stream_events WHERE lane=? AND sequence=?",
+                &[lane.into(), envelope.sequence.into()],
+            )?;
+            let Some(SqlValue::Blob(bytes)) = prior.first().and_then(|row| row.get("envelope")) else {
+                return Err(error(
+                    ErrorCode::UnsupportedProtocol,
+                    "accepted event bytes are missing from the retained producer prefix",
+                ));
+            };
+            if bytes != raw {
+                return Err(error(ErrorCode::ConfigConflict, "retained event identity has different bytes"));
             }
         }
         let count=i64::try_from(decoded.len()-plan.skip)?;
         let size=decoded.iter().skip(plan.skip).try_fold(0i64,|total,(_,raw)|total.checked_add(raw.len() as i64).ok_or_else(||anyhow::anyhow!("append byte overflow")))?;
         if count>0 {
-            sweep(tx,&definition,now,count,size)?;
-            let (_,current)=load(tx)?;
-            if number(&current,"rows")?>definition.max_records.saturating_sub(count)
-                || number(&current,"bytes")?>definition.max_bytes.saturating_sub(size) || count>definition.max_records || size>definition.max_bytes {
-                let mut failure=super::DeliveryError::new(ErrorCode::StreamFull,"stream capacity is protected or exhausted");
-                failure.data=json!({"batch_bytes":definition.max_bytes.to_string(),"batch_records":definition.max_records.to_string()});
-                return Err(failure.into());
+            let stream_full = || {
+                let mut failure = DeliveryError::new(
+                    ErrorCode::StreamFull,
+                    "stream capacity is protected or exhausted",
+                );
+                failure.data = json!({
+                    "batch_bytes": definition.max_bytes.to_string(),
+                    "batch_records": definition.max_records.to_string(),
+                });
+                failure
+            };
+            if count > definition.max_records || size > definition.max_bytes {
+                return Ok(Err(stream_full()));
+            }
+
+            let reclaimed = sweep(tx, definition, now, count, size)?;
+            let (_, current) = load(tx)?;
+            if number(&current, "rows")? > definition.max_records - count
+                || number(&current, "bytes")? > definition.max_bytes - size
+            {
+                if reclaimed {
+                    schedule(tx, definition)?;
+                }
+                return Ok(Err(stream_full()));
             }
             let mut offset=number(&current,"next_offset")?;
             let mut byte_position=number(&current,"byte_position")?;
@@ -753,24 +853,13 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
         tx.system_sql("INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through) VALUES(?,?,?,?,?,?)
             ON CONFLICT(lane) DO UPDATE SET accepted_through=excluded.accepted_through",
             &[lane.into(),decoded[0].0.source.clone().into(),decoded[0].0.source_incarnation.clone().into(),caller.principal.clone().into(),caller.grant.clone().into(),plan.accepted_through.into()])?;
-        schedule(tx,&definition)?;
+        schedule(tx,definition)?;
         let ages = decoded.iter().skip(plan.skip).map(|(event,_)| now.saturating_sub(event.created_at_ms).max(0) as u64).collect::<Vec<_>>();
-        Ok((json!({"protocol":1,"resource":definition.resource.id,"lane":lane,"accepted_through":plan.accepted_through.to_string(),
+        Ok(Ok((json!({"protocol":1,"resource":definition.resource.id,"lane":lane,"accepted_through":plan.accepted_through.to_string(),
             "batch_bytes":definition.max_bytes.min(limits.batch_bytes() as i64).to_string(),
-            "batch_records":definition.max_records.min(limits.batch_records() as i64).to_string()}), plan.skip, ages))
+            "batch_records":definition.max_records.min(limits.batch_records() as i64).to_string()}), plan.skip, ages)))
     })?;
-    metrics.increment(
-        crate::event_metrics::Counter::DeduplicatedRecords,
-        skipped as u64,
-    );
-    metrics.increment(
-        crate::event_metrics::Counter::AppendedRecords,
-        ages.len() as u64,
-    );
-    for age in ages {
-        metrics.observe(crate::event_metrics::Histogram::SourceToAppend, age);
-    }
-    Ok(reply)
+    result.map_err(Into::into)
 }
 
 pub(crate) fn read(context: &Context, body: &Value) -> Result<Value> {
@@ -810,8 +899,8 @@ pub(crate) fn read_selected(
     }
     // A selected query has no asynchronous command dispatch capability. Its
     // owner supplies the response bound; only the command wrapper captures one.
-    let (count, budget) = budgets_for_result(body, result_limit)?;
-    let records = records(db, requested, next - 1, count, budget)?;
+    let budget = budgets_for_result(body, result_limit)?;
+    let records = records(db, requested, next - 1, budget)?;
     let cursor = records
         .last()
         .map(|row| {
@@ -826,7 +915,14 @@ pub(crate) fn read_selected(
     )
 }
 
-pub(crate) fn budgets(body: &Value) -> Result<(usize, usize)> {
+#[derive(Clone, Copy)]
+pub(super) struct RecordBudget {
+    count: usize,
+    payload_bytes: usize,
+    wire_bytes: usize,
+}
+
+pub(super) fn budgets(body: &Value) -> Result<RecordBudget> {
     budgets_for_result(body, command_result_limit()?)
 }
 
@@ -837,7 +933,7 @@ fn command_result_limit() -> Result<usize> {
         .map(|limit| limit.unwrap_or(usize::MAX))
 }
 
-fn budgets_for_result(body: &Value, result_limit: usize) -> Result<(usize, usize)> {
+fn budgets_for_result(body: &Value, result_limit: usize) -> Result<RecordBudget> {
     let limits = crate::application::limits::current().events;
     let count = match body.get("max_records") {
         Some(value) => value
@@ -846,38 +942,60 @@ fn budgets_for_result(body: &Value, result_limit: usize) -> Result<(usize, usize
         None => 100,
     }
     .min(limits.batch_records() as u64) as usize;
-    let mut budget = match body.get("max_bytes") {
+    let payload_bytes = match body.get("max_bytes") {
         Some(value) => value
             .as_u64()
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "invalid byte budget"))?,
         None => limits.batch_bytes() as u64,
     }
     .min(limits.batch_bytes() as u64) as usize;
-    // Base64, structured-value framing, cursors and lease receipts must fit
-    // the selected reader/command's retained reply and the caller's budget.
-    budget = budget.min(result_limit.saturating_sub(4096) / 4 * 3);
-    if count == 0 || budget == 0 {
+    // Preserve the existing payload ceiling. Separately bound the wire:
+    // 3 KiB covers the RPC and array framing, a 2 KiB encoded receipt,
+    // and the bounded subscription identity and timestamps.
+    let payload_bytes = payload_bytes.min(result_limit.saturating_sub(4096) / 4 * 3);
+    let wire_bytes = result_limit.saturating_sub(3072);
+    if count == 0 || payload_bytes == 0 || wire_bytes == 0 {
         return Err(error(
             ErrorCode::InvalidRequest,
             "batch budgets must be positive",
         ));
     }
-    Ok((count, budget))
+    Ok(RecordBudget {
+        count,
+        payload_bytes,
+        wire_bytes,
+    })
 }
+
+// The clone object and keys "offset" and "envelope", a 19-digit offset, and
+// string length prefixes, including a five-byte envelope length varint.
+const RECORD_FRAMING_BYTES: usize = 48;
 
 /// Inspect bounded metadata before copying payloads. Never materialize
 /// max_records * max_event_bytes when the caller requested a small byte budget.
-pub(crate) fn records(
+pub(super) fn records(
     db: &Storage,
     first: i64,
     last: i64,
-    count: usize,
-    budget: usize,
+    mut budget: RecordBudget,
 ) -> Result<Vec<Value>> {
+    let interval = last.saturating_sub(first).saturating_add(1).max(0);
+    let count = interval.min(i64::try_from(budget.count)?);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let selected_last = first
+        .checked_add(count - 1)
+        .ok_or_else(|| error(ErrorCode::InvalidCursor, "cursor overflow"))?;
     let rows = db.system_sql_read("SELECT offset,size FROM __sys_stream_events WHERE offset>=? AND offset<=? ORDER BY offset LIMIT ?",
-        &[first.into(),last.into(),i64::try_from(count)?.into()])?;
+        &[first.into(),selected_last.into(),count.into()])?;
+    if rows.len() != usize::try_from(count)? {
+        return Err(error(
+            ErrorCode::InvalidCursor,
+            "stream interval is not contiguous",
+        ));
+    }
     let mut records = Vec::new();
-    let mut size = 0usize;
     let mut expected = first;
     for row in rows {
         let offset = number(&row, "offset")?;
@@ -887,8 +1005,16 @@ pub(crate) fn records(
                 "stream interval is not contiguous",
             ));
         }
-        let encoded_size = usize::try_from(number(&row, "size")?)?;
-        if encoded_size > budget.saturating_sub(size) {
+        let payload_bytes = usize::try_from(number(&row, "size")?)?;
+        let wire_bytes = base64::encoded_len(payload_bytes, true)
+            .and_then(|size| size.checked_add(RECORD_FRAMING_BYTES))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::BatchTooSmall,
+                    "event wire size exceeds batch budget",
+                )
+            })?;
+        if payload_bytes > budget.payload_bytes || wire_bytes > budget.wire_bytes {
             if records.is_empty() {
                 return Err(error(
                     ErrorCode::BatchTooSmall,
@@ -905,10 +1031,11 @@ pub(crate) fn records(
         else {
             return Err(anyhow::anyhow!("invalid stored event bytes"));
         };
-        if bytes.len() != encoded_size {
+        if bytes.len() != payload_bytes {
             return Err(anyhow::anyhow!("stored event size conflicts"));
         }
-        size += encoded_size;
+        budget.payload_bytes -= payload_bytes;
+        budget.wire_bytes -= wire_bytes;
         records.push(json!({"offset":offset.to_string(),"envelope":base64::engine::general_purpose::STANDARD.encode(bytes)}));
         expected = offset
             .checked_add(1)

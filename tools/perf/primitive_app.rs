@@ -747,9 +747,11 @@ async fn handle(
         Ok(value) => (200, serde_json::to_vec(&value)?),
         Err(error) => (
             503,
-            serde_json::to_vec(
-                &json!({"outcome": outcome(&error), "error": format!("{error:#}")}),
-            )?,
+            serde_json::to_vec(&json!({
+                "outcome": outcome(&error),
+                "command": ambiguous_command(&error),
+                "error": format!("{error:#}"),
+            }))?,
         ),
     };
     Ok(Output::Http(cellar::engine_api::HttpResponse {
@@ -778,6 +780,22 @@ fn outcome(error: &anyhow::Error) -> &'static str {
     } else {
         "unknown"
     }
+}
+
+/// The first ambiguous binding call's command identity and target, which the
+/// load ledger keeps beside the unconfirmed write it may have committed.
+fn ambiguous_command(error: &anyhow::Error) -> Value {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<CellBindingCallError>())
+        .find(|call| call.ambiguous)
+        .map_or(Value::Null, |call| {
+            json!({
+                "client": hex::encode(call.command.client.bytes()),
+                "sequence": call.command.sequence(),
+                "target": call.target.as_ref().map(|target| format!("{target:?}")),
+            })
+        })
 }
 
 pub fn application(raft: bool) -> Result<Arc<dyn Application>> {

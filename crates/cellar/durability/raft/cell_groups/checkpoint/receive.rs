@@ -641,6 +641,18 @@ impl<T: Target> State<T> {
     fn finish_cell(&mut self, pin: CellImagePin) -> Result<()> {
         let pending = self.cell.take().ok_or(invalid("missing receive cell"))?;
         pin.check(&pending.leaf, self.target.route().schema_digest)?;
+        let images = self
+            .target
+            .storage()
+            .lock()
+            .map_err(|_| invalid("receiver image owner"))?
+            .images
+            .clone();
+        images.verify_facet_images(&pin).map_err(|error| {
+            CellGroupCheckpointError::Manifest(super::super::ManifestError::Io(
+                std::io::Error::other(error),
+            ))
+        })?;
         let key = cell_routing_key(
             self.target.route().history.namespace,
             &pending.leaf.version.history.cell,

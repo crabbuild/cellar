@@ -6,9 +6,11 @@ use crate::managed_fixture::{
     admit_capacity, close_group_nodes, counter_class, inspect_current, leader, peer_fixture,
     seed_cells, ArchiveSetup, FirstGroupSetup, ManagedCluster, SeededCells,
 };
-use cellar::application::consensus::verification::cell_groups::{
-    CellGroupArchivePool, RangeDirectory,
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
+    NodeRaft, RaftCellsOperator, RouteEpoch,
 };
+use cellar::raft::verification::cell_groups::{CellGroupArchivePool, RangeDirectory};
 
 #[path = "cell_group_managed_first_group_operator.rs"]
 mod first_group_operator;
@@ -43,7 +45,9 @@ async fn managed_cold_inventory_bootstrap() -> Result<()> {
     let root = tempfile::tempdir()?;
     let node = start_node(root.path(), f.application.clone(), &f.spec.label).await?;
     let (config, services) = f.config(&node, LogOpenMode::Create, 24).await?;
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     let cut = f.catalog.read(TIMEOUT).await?;
     let inventory = f
         .catalog
@@ -133,7 +137,7 @@ async fn managed_namespace_provisioning_replays_lost_confirmation() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_fleet_connection_requires_each_namespace_minimum() -> Result<()> {
     use cellar::bucket::{Bucket, StorageBackend};
-    use cellar::sdk::fleet_operations::{RaftFleetConnection, RaftFleetControl};
+    use cellar::fleet::management::{RaftFleetConnection, RaftFleetControl};
     use serde_json::json;
     let application: Arc<dyn Application> = Arc::new(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,
@@ -349,7 +353,11 @@ async fn cold_group(rooted: bool) -> Result<()> {
         let (config, services) = fixture
             .config(&node, LogOpenMode::Resume, 34 + i as u8)
             .await?;
-        hosts.push(node.start_raft_cells(config, services).await?);
+        hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         nodes.push(node);
     }
     let index = leader(&hosts, history).await?;
@@ -411,8 +419,16 @@ async fn cold_group(rooted: bool) -> Result<()> {
     }
     for host in &hosts {
         ensure!(
-            host.observe_node(TIMEOUT).await?.node.groups == 1
-                && host.resource_usage().retained_manifest_cells == Some(2)
+            RaftCellsOperator::new(host)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 1
+                && RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .retained_manifest_cells
+                    == Some(2)
         );
     }
     let next_birth = || -> Result<CellGroupBirthSpec> {

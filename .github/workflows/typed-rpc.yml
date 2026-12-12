@@ -21,9 +21,12 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A new commit cancels its pull request's older run. Main pushes share the
+# ref's group: a started run always completes and a newer merge supersedes
+# one still pending. Each dispatch has its own group and is never cancelled.
 concurrency:
-  group: cellar-rpc-lifecycle-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lifecycle:
     name: ${{ matrix.campaign == 'focused' && format('Typed RPC ({0})', matrix.python) || format('Typed RPC full ({0})', matrix.python) }}
@@ -111,6 +114,14 @@ jobs:
           sudo sysctl -w vm.dirty_background_bytes=4194304 vm.dirty_bytes=16777216 \
             vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=50
           sync -f "$CARGO_TARGET_DIR"
+      - name: Start the disk flush probe
+        run: |
+          # FULL-sync lease commits on the root disk have stalled past the
+          # one-second lease. The hosted runner has no separate /mnt disk, so
+          # the probe prints the root disk's flush latency for the live window.
+          python3 tools/perf/flush_probe.py "$RUNNER_TEMP" \
+            < /dev/null > "$RUNNER_TEMP/flush-probe.log" 2>&1 &
+          echo "FLUSH_PROBE_PID=$!" >> "$GITHUB_ENV"
       - name: Live portable Protobuf profile
         if: matrix.campaign == 'focused'
         run: |
@@ -158,6 +169,14 @@ jobs:
           python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" .cellar/rpc/all.json
           python3 tools/rpc/check_provenance.py .cellar/rpc/all.json
           python3 tools/rpc/check_provider_limits.py .cellar/rpc/all.json
+      - name: Report disk flush latency
+        if: always()
+        run: |
+          if [ -n "${FLUSH_PROBE_PID:-}" ]; then
+            kill -TERM "$FLUSH_PROBE_PID" 2>/dev/null || echo "::warning::flush probe exited early"
+            while kill -0 "$FLUSH_PROBE_PID" 2>/dev/null; do sleep 0.2; done
+            cat "$RUNNER_TEMP/flush-probe.log"
+          fi
       - name: Restore runner writeback policy
         if: always()
         run: |

@@ -258,6 +258,15 @@ impl SourceAuthority {
     pub(crate) fn operator(&self) -> &str {
         &self.operator
     }
+
+    pub(crate) fn validate_target(&self, scope: &str, method: &str) -> Result<()> {
+        self.validate()?;
+        anyhow::ensure!(
+            self.scope == scope && method == super::source_control::METHOD,
+            "source operator authority does not match its RPC target"
+        );
+        Ok(())
+    }
 }
 
 impl RpcAuthority {
@@ -287,13 +296,7 @@ impl RpcAuthority {
                 event_stream::validate_target(scope, authority)?;
                 authority.validate_operator_target(scope, method)
             }
-            Self::Source(authority) => {
-                anyhow::ensure!(
-                    authority.scope == scope && method == super::source_control::METHOD,
-                    "source operator authority does not match its RPC target"
-                );
-                Ok(())
-            }
+            Self::Source(authority) => authority.validate_target(scope, method),
             Self::Catalog(authority) => authority.validate_target(scope, method),
             Self::Name(authority) => authority.validate_target(scope, method),
         }

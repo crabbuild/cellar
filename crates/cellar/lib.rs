@@ -3,6 +3,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified for Cellar.
 
+// Controller and SQL worker handles share deeply nested Send/Sync ownership.
+#![recursion_limit = "256"]
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 
 //! Effect adapters for the clean-sheet core.
@@ -176,7 +178,7 @@ pub(crate) mod native_worker;
 #[path = "storage/object/multipart.rs"]
 mod object_multipart;
 #[path = "durability/raft/mod.rs"]
-mod raft;
+pub mod raft;
 #[path = "cli/supervise/mod.rs"]
 #[cfg(unix)]
 mod supervise;
@@ -484,9 +486,6 @@ pub fn worker_compat(metadata: &serde_json::Value) -> engine_api::Compat {
         ),
     }
 }
-
-#[path = "fleet/management/mod.rs"]
-pub mod management;
 
 #[path = "deployment/cron.rs"]
 mod deployment_cron;

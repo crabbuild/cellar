@@ -131,8 +131,13 @@ def verify_traffic(events, profile):
         if event['event'] == 'seed_complete' or event['operation'] == 'command':
             require(event['response']['durability'] == profile['durability'], 'acknowledged durability differs from profile')
         else:
-            require(event['response']['served_by'] == members(event['cell'], profile['topology']['nodes'], profile_layout(profile))[1],
-                    'measured query did not execute on the assigned follower')
+            assigned = members(event['cell'], profile['topology']['nodes'], profile_layout(profile))
+            served = event['response']['served_by']
+            if profile['read_consistency'] == 'linearizable':
+                require(type(served) is int and served in assigned,
+                        'linearizable query did not execute on an assigned voter')
+            else:
+                require(served == assigned[1], 'measured query did not execute on the assigned follower')
 
 
 def verify_reply(reply, cell, layout):

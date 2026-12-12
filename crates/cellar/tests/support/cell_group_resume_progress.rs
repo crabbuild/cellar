@@ -3,6 +3,7 @@
 //! A blocked writer reacquisition must not hide another cell's ready work.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::future::BoxFuture;
 use std::sync::{atomic::AtomicBool, Condvar};
 
@@ -172,7 +173,13 @@ pub async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
             };
             let parked = entered(call(&cells[0], "Park", 100)?, &gates[0]).await?;
             cellar::asyncrt::timeout(TIMEOUT, async {
-                while host.resource_usage().sql.context("SQL usage")?.active_cells != 0 {
+                while RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .sql
+                    .context("SQL usage")?
+                    .active_cells
+                    != 0
+                {
                     cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                 }
                 Ok::<_, anyhow::Error>(())
@@ -204,7 +211,7 @@ pub async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
                         ),
                         async {
                             cellar::asyncrt::timeout(TIMEOUT, async {
-                                while host
+                                while RaftCellsOperator::new(host)
                                     .resource_usage()
                                     .sql
                                     .context("SQL usage")?

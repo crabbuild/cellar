@@ -124,7 +124,7 @@ pub(super) async fn run(
     step: &Step,
     data: &std::path::Path,
 ) -> Result<()> {
-    let app = service::application()?;
+    let app = service::application(false)?;
     let schema = app.class.schema_digest();
     let directory = config.directory(schema).await?;
     let mode = if step.retained {
@@ -326,9 +326,9 @@ fn route(
     generation: usize,
     hosted: &Hosted,
     schema: [u8; 32],
-) -> Result<cellar::application::consensus::verification::GroupRoute<GroupHistory>> {
+) -> Result<cellar::raft::verification::GroupRoute<GroupHistory>> {
     let index = index_of(config, &hosted.history).context("unplanned hosted group")?;
-    Ok(cellar::application::consensus::verification::GroupRoute {
+    Ok(cellar::raft::verification::GroupRoute {
         scope: hosted.history,
         schema_digest: schema,
         revision: 1,

@@ -24,7 +24,6 @@ PROFILE_MANIFEST = (PACKAGE_PATH / "profiles.json").as_posix()
 RELEASE_VALIDATION_FILES = [(PACKAGE_PATH / name).as_posix()
                             for name in ("baseline.json", "plan.py", "profiles.json")]
 HOST_MANIFEST = "crates/cellar/Cargo.toml"
-HOST_PACKAGE = "cellar-main"
 STATUSES = {"TODO", "IN_PROGRESS", "BLOCKED", "DONE"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -184,17 +183,23 @@ def cargo(toolchain, *args):
     return ["cargo", f"+{toolchain}", *args]
 
 
-def case_command(task, toolchain, package):
-    return cargo(toolchain, "test", "-p", package, "--test", task["test_target"], "--locked", "--")
+def read_host_package(content):
+    name = tomllib.loads(content.decode())["package"]["name"]
+    require(nonempty(name), "Missing host Cargo package at evidence source")
+    return name
 
 
-def task_commands(task, toolchain, package):
-    test = case_command(task, toolchain, package)
-    commands = [cargo(toolchain, "check", "-p", package, "-p", "cellar-logic", "--all-targets", "--locked"),
+def test_command(task, toolchain, host_package):
+    return cargo(toolchain, "test", "-p", host_package, "--test", task["test_target"], "--locked", "--")
+
+
+def task_commands(task, toolchain, host_package):
+    test = test_command(task, toolchain, host_package)
+    commands = [cargo(toolchain, "check", "-p", host_package, "-p", "cellar-logic", "--all-targets", "--locked"),
                 test + ["--list"]]
     commands.extend(test + [case["name"], "--exact", "--test-threads=1"] for case in task["test_cases"])
     commands.extend([cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
-                     cargo(toolchain, "clippy", "-p", package, "-p", "cellar-logic", "--all-targets",
+                     cargo(toolchain, "clippy", "-p", host_package, "-p", "cellar-logic", "--all-targets",
                            "--locked", "--", "-D", "warnings")])
     if task["id"] == "CG-01":
         commands.append(cargo(toolchain, "test", "-p", "cellar-logic", "--lib", "--locked"))
@@ -221,11 +226,11 @@ def release_commands(toolchain, package):
             ["python3", "-m", "unittest", "discover", "-s", "tools/perf", "-p", "test_*.py"]]
 
 
-def commands_for(task, manifest, package=HOST_PACKAGE):
+def commands_for(task, manifest, host_package):
     tasks = manifest["tasks"] if task["id"] == "CG-16" else [task]
-    commands = [command for item in tasks for command in task_commands(item, manifest["toolchain"], package)]
+    commands = [command for item in tasks for command in task_commands(item, manifest["toolchain"], host_package)]
     if task["id"] == "CG-16":
-        commands.extend(release_commands(manifest["toolchain"], package))
+        commands.extend(release_commands(manifest["toolchain"], host_package))
     return [list(command) for command in dict.fromkeys(tuple(command) for command in commands)]
 
 
@@ -350,6 +355,67 @@ def metric(value, name):
     return value
 
 
+def check_managed_docker_witness(root, topology_path, topology, profile):
+    scenario_names = ("managed-reclaimed", "managed-unpublished", "managed-published")
+    expected = {f"cohort-{ordinal:03}/scenario-{name}"
+                for ordinal in range(profile["repetitions"] * len(profile["image_modes"]))
+                for name in scenario_names}
+    deployments = topology.get("managed_deployments")
+    require(isinstance(deployments, list), "Missing managed Docker deployments")
+    slots = {(generation, slot) for generation in (0, 1) for slot in range(profile["nodes"])}
+    for deployment in deployments:
+        directory = deployment.get("directory") if isinstance(deployment, dict) else None
+        require(isinstance(directory, str) and directory in expected, "Unknown/duplicate managed Docker deployment")
+        expected.remove(directory)
+        base = topology_path.parent / "managed-topology" / directory
+        files = {}
+        observations = deployment.get("observations")
+        require(isinstance(observations, list), "Missing managed Docker observations")
+        for item in observations:
+            path = artifact(root, item)
+            require(path.parent == base and item["path"] == path.relative_to(root.resolve()).as_posix()
+                    and path.name not in files, "Misplaced/duplicate managed Docker observation")
+            files[path.name] = item["sha256"]
+        require("managed-docker.json" in files, "Missing managed Docker placement")
+        require("managed-launcher.json" in files, "Missing managed launcher journal")
+        placement = read_json(base / "managed-docker.json")
+        require(isinstance(placement, dict) and placement.get("format") == 1
+                and isinstance(placement.get("voters"), dict), "Invalid managed Docker placement")
+        journal = read_json(base / "managed-launcher.json")
+        require(isinstance(journal, dict) and type(journal.get("format")) is int and journal["format"] == 1
+                and journal.get("run_id") == placement.get("owner") and journal.get("revoked") == [0]
+                and type(journal["revoked"][0]) is int
+                and isinstance(journal.get("nodes"), list), "Invalid managed launcher journal")
+        launched = {}
+        for node in journal["nodes"]:
+            require(isinstance(node, dict) and isinstance(node.get("container_id"), str)
+                    and SHA256.fullmatch(node["container_id"]) and node["container_id"] not in launched,
+                    "Invalid durable launch inventory")
+            launched[node["container_id"]] = node
+        require(set(launched) == set(placement["voters"]), "Durable launch inventory differs from placement")
+        missing_slots, capacities = slots.copy(), set()
+        for container, voter in placement["voters"].items():
+            require(SHA256.fullmatch(container) and isinstance(voter, dict), "Invalid managed Docker voter")
+            generation, slot = voter.get("generation"), voter.get("slot")
+            require(type(generation) is int and type(slot) is int and (generation, slot) in missing_slots,
+                    "Invalid/duplicate managed Docker voter slot")
+            missing_slots.remove((generation, slot))
+            require(type(launched[container].get("generation")) is int
+                    and all(launched[container].get(key) == voter.get(key) for key in ("generation", "name", "volume")),
+                    "Durable launch row differs from placement")
+            references = voter.get("capacity")
+            require(isinstance(references, list) and len(references) >= 1 + generation,
+                    "Missing managed Docker boot capacities")
+            for name in references:
+                require(isinstance(name, str) and re.fullmatch(r"capacity-[0-9a-f]{64}\.json", name)
+                        and name not in capacities and files.get(name) == name[9:-5],
+                        "Missing/duplicate managed Docker boot capacity")
+                capacities.add(name)
+        require(not missing_slots and set(files) == capacities | {"managed-docker.json", "managed-launcher.json"},
+                "Incomplete managed Docker placement inventory")
+    require(not expected, "Incomplete managed Docker deployment matrix")
+
+
 def check_profile(report, profile, profile_digest, revision, root, executable):
     require(report.get("format") == 1 and report.get("profile_id") == profile["id"], "Wrong profile identity")
     require(report.get("source_revision") == revision, "Profile source differs from release source")
@@ -367,7 +433,9 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
     artifacts = report.get("artifacts", {})
     for role in ("ledger", "measurements", "topology", "fault_schedule", "verification"):
         require(role in artifacts, f"Missing profile artifact: {role}")
-        artifact(root, artifacts[role])
+        path = artifact(root, artifacts[role])
+        if role == "topology" and profile["id"] == "rustfs_disaster":
+            check_managed_docker_witness(root, path, read_json(path), profile)
     measured = read_json(artifact(root, artifacts["measurements"]))
     require(measured.get("metrics") == metrics, "Summary differs from retained measurements")
     expected = {("replacement", o, mode, rep) for o in profile["occupancies"]
@@ -511,14 +579,12 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
         require(key not in outputs, "Duplicate command evidence")
         path = artifact(root, {"path": run.get("output"), "sha256": run.get("sha256")})
         outputs[key] = path
-    # The library is still imported as `cellar`, but Cargo package naming
-    # changed during development. A retained command belongs to its source.
-    package = tomllib.loads(git_bytes(root, revision, HOST_MANIFEST).decode())["package"]["name"]
-    require(nonempty(package), "Missing host Cargo package at evidence source")
-    expected = commands_for(task, manifest, package)
+    # Historical evidence uses the package selector from its source revision.
+    host_package = read_host_package(git_bytes(root, revision, HOST_MANIFEST))
+    expected = commands_for(task, manifest, host_package)
     require(all(tuple(command) in outputs for command in expected), "Missing required command evidence")
     for item in cohort:
-        prefix = case_command(item, manifest["toolchain"], package)
+        prefix = test_command(item, manifest["toolchain"], host_package)
         inventory = outputs[tuple(prefix + ["--list"])].read_text()
         for case in item["test_cases"]:
             name = case["name"]
@@ -527,7 +593,7 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
             require(re.search(rf"^test {re.escape(name)} \.\.\. ok$", output, re.M), f"Case did not pass: {name}")
             require("test result: ok. 1 passed; 0 failed; 0 ignored;" in output, f"Not exactly one passing case: {name}")
     if tid == "CG-16":
-        check_release_regressions(outputs, manifest["toolchain"], package)
+        check_release_regressions(outputs, manifest["toolchain"], host_package)
     required_profiles = {p["id"] for p in profiles["profiles"] if p["required"]} if tid in {"CG-15", "CG-16"} else set()
     if tid == "CG-13":
         required_profiles.add("rustfs_disaster")
@@ -624,6 +690,7 @@ def index_text(manifest):
 
 
 def brief(task, manifest, baseline, root):
+    host_package = read_host_package((root / HOST_MANIFEST).read_bytes())
     lines = [f'# {task["id"]}: {task["title"]}', "", f'Planned at `{manifest["planned_at"]}`; reviewed source `{baseline["source_revision"]}`.',
              f'Status {task["status"]}; priority {task["priority"]}; effort {task["effort"]}; risk {task["risk"]}.',
              f'Dependencies: {", ".join(task["depends_on"]) or "none"}.', "",
@@ -651,7 +718,7 @@ def brief(task, manifest, baseline, root):
     lines.extend(["", "## Steps and verification", ""])
     target = root / f'crates/cellar/tests/{task["test_target"]}.rs'
     lines.append("Test target: " + ("present; inspect its real assertions." if target.is_file() else "PLANNED OUTPUT, currently absent. Create it; absence is not a pass."))
-    prefix = cargo(manifest["toolchain"], "test", "-p", "cellar", "--test", task["test_target"], "--locked", "--")
+    prefix = test_command(task, manifest["toolchain"], host_package)
     for n, step in enumerate(task["steps"], 1):
         lines.extend(["", f'### Step {n}', "", step["action"], "", "After implementation, verify these exact cases (each must select and pass one test):", "", "```sh"])
         lines.extend(shlex.join(prefix + [name, "--exact", "--test-threads=1"]) for name in step["tests"])
@@ -660,7 +727,7 @@ def brief(task, manifest, baseline, root):
     for case in task["test_cases"]:
         lines.append(f'- `{case["name"]}` ({", ".join(case["invariants"])}): {case["oracle"]}')
     lines.extend(["", "## Complete command/evidence gate", "", "First check inventory contains every named case; no zero-test success is accepted.", "", "```sh"])
-    lines.extend(shlex.join(command) for command in commands_for(task, manifest))
+    lines.extend(shlex.join(command) for command in commands_for(task, manifest, host_package))
     lines.extend(["```", "", "Every command must exit 0 with retained hashed output at the exact source revision.",
                   "Record environment, limitations, executable/source hashes and required deployment profiles",
                   "using qualification.md. Set DONE only after evidence validation and dependency completion.",

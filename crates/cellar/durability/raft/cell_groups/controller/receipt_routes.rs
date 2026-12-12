@@ -19,30 +19,30 @@ pub(super) async fn execute(
     loop {
         let attempt = invocation
             .attempt()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         let ordinal = usize::from(attempt.ordinal());
         let local = shared
             .groups
             .contains(&attempt.route().history)
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         let result = if local {
             let sql = shared
                 .sql
                 .upgrade()
-                .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?;
             invocation
                 .execute(&shared.runtime, &sql, options.clone())
                 .await
         } else if !routed {
             // Received RPCs always execute locally; they never become routers.
-            Err(CellDispatchError::Runtime(RuntimeError::NotFound))
+            Err(CellDispatchError::runtime(RuntimeError::NotFound))
         } else if let Some(transport) = transport {
             match invocation.remote_member(&shared.runtime, transport).await {
                 Ok(Some(member)) => invocation
                     .execute_remote(transport, member)
                     .await
                     .map(CellReceiptResponse::remote),
-                Ok(None) => Err(CellDispatchError::Runtime(RuntimeError::NotFound)),
+                Ok(None) => Err(CellDispatchError::runtime(RuntimeError::NotFound)),
                 Err(MutationSelectionError::Retry(_))
                     if ordinal < invocation.maximum_attempts() =>
                 {
@@ -60,7 +60,7 @@ pub(super) async fn execute(
                 Err(error) => return Err(error.into_dispatch()),
             }
         } else {
-            Err(CellDispatchError::Runtime(RuntimeError::NotFound))
+            Err(CellDispatchError::runtime(RuntimeError::NotFound))
         };
         match result {
             Ok(response) => return Ok(response),

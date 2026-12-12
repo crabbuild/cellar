@@ -734,6 +734,11 @@ async fn run() -> Result<()> {
     assert_eq!(expired_snapshot["messages"][0]["lease"]["active"], false);
     assert!(expired_snapshot["messages"][0]["lease"]["expiresAt"].is_number());
     assert_eq!(expired_snapshot["messages"][0]["deliveryAttempts"], 1);
+    // Reopening retained the old batch identity. Expiry alone must reject its
+    // reply, before the alarm has reclaimed any of its members.
+    assert_eq!(settle(&runtime, Q, stale.clone()).await?.status, 409);
+    let after_late_reply = operator(&runtime, Q, json!({"op":"peek","console":true})).await?;
+    assert_eq!(after_late_reply["messages"], expired_snapshot["messages"]);
     operator(&runtime, Q, json!({"op":"resume"})).await?;
     fire(&runtime, Q, 6).await?;
     assert!(batches.try_recv().is_err());

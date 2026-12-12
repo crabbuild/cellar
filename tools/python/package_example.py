@@ -3,12 +3,25 @@
 
 """Build a compiled Python example with a verified, offline-restorable environment."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def target_directory(env):
+    """Return the directory where Cargo places this checkout's binaries.
+
+    Stock Cargo reports `CARGO_TARGET_DIR` when it is set; a Cargo fork with a
+    fixed build layout ignores that variable and reports the checkout's `target`.
+    """
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        cwd=ROOT, env=env, text=True)
+    return Path(json.loads(metadata)["target_directory"])
 
 
 def package(example, binary):
@@ -26,12 +39,10 @@ def package(example, binary):
     output = args.output.resolve()
     if output.exists() or output.is_relative_to(prefix):
         parser.error("--output must be a new path outside --prefix")
-    if not os.environ.get("CARGO_TARGET_DIR") or not Path(os.environ["CARGO_TARGET_DIR"]).is_absolute():
-        parser.error("set CARGO_TARGET_DIR to an absolute writable directory unique to this checkout")
-    target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
-    prefix.mkdir()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     env.pop("CELLAR_PYTHON_INVENTORY", None)
+    target = target_directory(env)
+    prefix.mkdir()
 
     def run(*command):
         command = [str(part) for part in command]

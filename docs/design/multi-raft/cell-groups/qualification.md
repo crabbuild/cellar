@@ -55,11 +55,20 @@ failure while open gaps reproduce. Without `--strict`, success means the
 regression suite matched expectations, **including the known failures**.
 Both modes fail on unexpected TLC results. `CHECK` requires complete exploration.
 `OPEN GAP` checks a stronger obligation with the current rules and no injected
-fault. `MUTATION` removes a guard to test an oracle. `WITNESS` negates a desired
-state to obtain a trace reaching it. When closing a gap, move its property to
-the current-policy configuration and remove its expected failure from `GAPS`.
+fault. `HISTORICAL` replays a failure with the previous policy. `MUTATION`
+removes a guard to test an oracle. `WITNESS` negates a desired state to obtain a
+trace reaching it. When closing a gap, move its property to the current-policy
+configuration and remove its expected failure from `GAPS`.
 
 ### Audit results
+
+On 2026-12-06, TLC 2.19 under Java 21 checked thirteen configurations at
+`5491807` and explored 175,941 distinct states, again excluding
+counterexample searches. Strict mode passed with no open gaps. The two
+former gaps now hold on their current-policy configurations, and their
+previous policies remain historical controls. TLC detected 43 weakened rules,
+reached 24 requested states and reproduced four historical counterexamples.
+The [closed gaps](#closed-progress-gaps) record what the models now assume.
 
 On 2026-12-02, TLC 2.19 explored 163,459 distinct states summed across ten
 separate configurations of the design at `f10a22fbf`. All configured baseline
@@ -72,22 +81,43 @@ The counts below exclude counterexample searches.
 | [Durability](../../../../tools/multi-raft/tla/CellGroupDurability.tla), I02–04, I06 | 133,773 | Two independent RF3 logs, two sibling cells and one outside cell. Out-of-order image sync and remote object upload, crash before publication, contiguous root and persisted majority. The S3 oracle independently reconstructs membership in the selected prefix and checks every dependency. It catches a missing sibling and a borrowed index from the other group. |
 | [Transfer](../../../../tools/multi-raft/tla/CellGroupTransfer.tla), I03, I07, I09 | Split 288, merge 368 | Two range slices, stale source addresses, independent seals, one route switch, child activation and preserved receipts. Reclamation now waits for each child's own archive through activation as well as transfer coverage and released reader pins. |
 | [Recovery](../../../../tools/multi-raft/tla/CellGroupRecovery.tla), I06, I11 | Current 376, frozen registry 254 | One resolved publication side, one possible late child tail, three old lineages and launch revocation. Distinct admission, versioned storage request, last verification and directory publication. Both policies preserve S3 effects under the fencing premise. An unarchived Quorum tail can be lost. |
-| [Archive collection](../../../../tools/multi-raft/tla/ArchiveCollection.tla), I07 | Current 81, cursor 388 | Five ordered keys, two scans and one deletion per call. Holds, pending parent, upload completion or abort and generation watermark interleave with mark, list and delayed delete. |
+| [Archive collection](../../../../tools/multi-raft/tla/ArchiveCollection.tla), I07 | Continued inventory 982, cursor 388, first page 81 | Five ordered keys and two-key listing turns. The implemented collector marks once, lists the whole inventory across turns, caps candidates and deletes after the listing ends. Up to two cancellations discard the listing. Holds, pending parent, upload completion or abort and generation watermark interleave with every step. |
 | [Strong reads](../../../../tools/multi-raft/tla/ReadAuthority.tla), I03, I05, I08, I10 | 27,852 | One delayed read across a term change, joint configuration, source seal or park/wake. Check the pinned prefix, exact target minimum and intersection with every old and incoming majority during joint consensus. A sibling update cannot satisfy the minimum. |
-| [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Current 37, proposed owner 42 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
+| [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Receipt owner 42, previous policy 37 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
+
+### Binding reservation under saturation
+
+The [binding reservation model](../../../../tools/multi-raft/tla/BindingReservation.tla)
+starts with one durable prepare. It checks that the source advances its
+sequence only after the reservation, that a pre-arm abort waits for the
+target turn, and that an armed child commits once or is sealed using its
+reserved footprint. The model explores all combinations of saturation of
+receipt slots, client slots and physical bytes. Each resource is measured
+in units of the charged reservation footprint.
+
+Separate witnesses lose the reservation reply and the committed business
+reply. Both change each owner after the loss and settle at full capacity.
+The business witness retries on the successor and preserves one effect.
+Three other witnesses isolate the resource limits, and an abort witness
+leaves the tentative sequence free after both owner changes. Six deliberate
+mutations exercise the safety oracles. The liveness property assumes an
+expired source, eventually available owners and fair execution of durable
+cleanup. TLC abstracts proof issuance and byte accounting. Runtime
+qualification still needs to establish the exact receipt and state on
+the original histories at Quorum and S3.
 
 ### Recovery progress when the archive advances
 
-**P0 · Locked recovery.** `CellGroupRecovery-LateArchiveProgress` pins the child
-seed, locks recovery and admits a newer archive head before the last check.
-All old writers can be fenced while the original request remains locked
-indefinitely. The source retains the fence receipt before checking the exact
-hold again. Exact retry cannot choose a new cut. Dropping stale-cut checks
+The historical `CellGroupRecovery-LateArchiveProgress` pinned the child
+seed, locked recovery and admitted a newer archive head before the last check.
+All old writers could be fenced while the original request remained locked
+indefinitely. The source retained the fence receipt before checking the exact
+hold again. Exact retry could not choose a new cut. Dropping stale-cut checks
 loses an acknowledged child effect in the separate `IgnoreLateArchive` mutation.
 [Protocol](protocols.md#zero-quorum-recovery-and-transition-closure) ·
 [Fence confirmation](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_fence.rs)
 
-**P0 · Publication race.** The previous model made the head check and directory
+The earlier model made the head check and directory
 publication atomic. `CellGroupRecovery-LateArchiveCAS` completes a registry
 update between those steps. The model invalidates an earlier write version
 when taking the hold and permits a pending publication to send against the
@@ -100,40 +130,61 @@ operations. [Registry retry](../../../../crates/cellar/durability/raft/cell_grou
 [Final checks](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_quorum.rs) ·
 [Directory CAS](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/managed_publication.rs)
 
-The candidate `FrozenRecovery` serializes a durable freeze with publication
-in the archive registry **before** taking the recovery hold. Publication
-retries must respect that freeze. TLC checks freshness and eventual serving
-from the freeze, including a pending upload and an already advanced head.
-Freezing only new senders fails. This candidate needs a protocol for acquiring
-multiple freezes, abandoning or resuming partial acquisition and binding it
-to a durable operator request. Existing stale requests would still need a
-separately authorized successor with reverified cuts and fence evidence.
+`ManagedFrozenRecovery` models the implemented order. The directory first
+selects the operation. Each registry then freezes and retains its current
+head in one CAS. TLC checks freshness, preservation of acknowledged S3 effects,
+permanent fencing and eventual serving from the selected directory lock. The
+search reaches both a freeze that includes a newly acknowledged effect and a
+freeze that prevents a pending write from landing. The `FreezeOnlySender`
+mutation still fails freshness. This model abstracts one selected registry.
 
-Reproduce both schedules in the [native disaster harness](../../../../crates/cellar/tests/native_cell_groups_disaster.rs).
-Pause a registry update before fence confirmation and again after the last
-hold check. Record registry versions, directory selection, externally issued
-successes and the restored receipt ledger. Retry after controller restart and
-verify permanent launch refusal and eventual recovery.
+The [native disaster harness](../../../../crates/cellar/tests/native_cell_groups_disaster.rs)
+issues a new S3 acknowledgement after intent staging, loses confirmation of
+the directory lock and frozen cut record, and reopens the original operation
+on a fresh controller. It checks the recovered receipt, fresh identity and
+refusal of old tokens. `rustfs_stable_disaster_preserves_late_archive_write`
+passed using Docker-hosted RustFS with materialized and extent images at both
+Quorum and S3 namespace minima. The Raft voters ran in one host process. A
+separate cold operator process reverified the cut and the signed fence. The
+original request deadlines applied throughout the run. The accompanying
+transition regression passed for unpublished parents and published children
+in both image modes on the same backend.
 
-### Other progress failures
+### Closed progress gaps
 
-**P0 · Unfinished parent.** `InvocationSettlement-UnfinishedParent` can remain
-unfinished after continuation loss, deadline and child settlement. Development
-runs already observed ambiguous resends. The proposed receipt owner passes
-conditional progress and uniqueness when the final transaction and interruption
-both check the durable row in apply order. Test leader loss with an outstanding
-final proposal, then retry the original ID and verify checkpoints survive and
-the handler never replays. [Approved design and implementation status](unfinished-invocations.md)
+Both former open gaps close against the implemented rules. Strict mode
+fails again if either property stops holding on its current configuration.
 
-**P1 · Collection starvation.** `ArchiveCollection-StarvedCollection` repeatedly
-lists a protected prefix while later unreachable objects remain. The
+**Unfinished parent.** `InvocationSettlement` now enables the receipt owner.
+Under fairness, an invocation whose continuation is lost after its deadline
+reaches exactly one terminal outcome. The settle command interrupts only an
+*Unfinished* row at its exact step after the pinned due time, and only once
+every child intent has settled in phase 3. It compares and swaps the original
+identity. Later checkpoint and completion writes require the *Unfinished*
+step, so a final proposal that applies after interruption changes nothing
+([settlement](../../../../crates/cellar/durability/raft/receipts.rs),
+[dispatch](../../../../crates/cellar/durability/raft/cell_groups/controller/binding_settlement.rs)).
+The model takes the leader's frame exclusion as the boundary of a live
+continuation. A continuation on a deposed leader is lost, and its in-flight
+final proposal can still race. `PreOwnerSettlement-UnfinishedParent` keeps the
+earlier policy's counterexample. The physical leader-loss, deadline, park and
+retained-restart runs in the [owner design](unfinished-invocations.md#qualification)
+remain required.
+
+**Collection starvation.** The current `ArchiveCollection` configuration
+models the continued inventory from #312. One verified mark fixes the
+protected set and generation watermark. The
 [collector](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs)
-starts each call at the same prefix and defaults to 4,096 scans. A stable
-listing suffices. The candidate cursor wraps and re-marks on each pass,
-preserving live dependencies and eventually deleting permanently unreachable
-keys. Test with more protected keys than the scan limit, a lost DELETE reply
-and a collector restart. Real listing order, cursor persistence and unbounded
-concurrent creation need separate qualification.
+then lists the whole inventory in bounded turns and caps its candidates. It
+issues `DELETE` only after the listing ends, so a protected prefix cannot hide
+later garbage. Safety holds while holds drop and uploads start, complete or
+abort during a multi-turn listing. Every permanently unreachable key is
+eventually deleted if cancellations are finite and the owner keeps starting
+collections. Ad hoc runs at caps of one to three deletions, with up to three
+cancellations, also passed. `RestartCollection-StarvedCollection` keeps the
+first-page counterexample. Production has no owner that drives collection
+yet. The owning restart and real RustFS listing order, a lost `DELETE` reply
+and concurrent creation at the scan limit still need qualification.
 
 ### Bounds and use in design review
 
@@ -364,6 +415,48 @@ cannot pass a reduction gate. Resource peaks use actual OS/engine observations,
 not configured limits or synthetic host metrics. A recovered follower is not proof
 that every replica or every cell recovered. Selected-cut Quorum suffix loss is
 reported separately from missing S3-protected history.
+
+### Native transition history and process cuts
+
+The `native_cell_groups_faults` target supplies scoped CG-15 checks.
+`managed_split_history_rejects_cross_cell_loss_materialized` and
+`managed_split_history_rejects_cross_cell_loss_extents` replay public SDK
+receipts and local strong reads for two cells across all nine managed split
+phases. They check both possible group owners at each stable cut. Once a
+writer is active, it verifies the original receipt and exact replay, reads the
+retained bytes from that writer and requires a typed refusal for the other
+cell's minimum version token. The live trace's negative controls remove a
+phase, substitute a logical version, lose an acknowledged value, introduce a
+second writer and simulate duplicate execution.
+
+`group_install_and_membership_survive_process_crash` kills an owned subprocess
+at the six seed-install cuts and both joint-membership cuts in each image mode.
+It reopens the child's retained Raft Engine and image state and checks the
+selected closure.
+
+`registered_writes_survive_process_crash` kills the whole three-voter process
+during a registered creation and during a registered command, both through the
+shared controller, in each image mode. For each write, one cut holds its
+callback before any proposal, one holds the leader's manifest publication after
+the write commits, and one follows the original acknowledgement. Every voter
+reopens from its retained disks under a new process generation. Each selects
+either the root before the write or a complete root after it, and the replicas
+agree on whether the creation exists. Same-identity retries return the
+committed creation record and command outcome. A separate synced ledger counts
+callback executions across both processes; only a write killed inside its own
+callback runs that callback again.
+
+These cuts exposed a restart gap. A follower killed while writing a replayed
+image or extent root left an incomplete file under the name that replay creates
+again, and the restarted follower quarantined the group. Once host startup
+retires such a never-adopted name, both image stores now delete it behind the
+reclamation barrier and create it again. Importing an extent replaces a file
+shorter than its identity. The restart helper retires reopened inventory as host
+startup does.
+
+The broader CG-15 cases still require the transition publication, seal,
+activation, park and wake process cuts, combined public primitive histories and
+the physical campaign profiles.
 
 ## Required fault schedule
 
@@ -833,11 +926,12 @@ protocol, add old format readers or waive pending obligations after undeploy.
 ### Machine-readable inventory and acceptance evidence
 
 CG17-01 owns the following outputs. The starter catalog, report schema,
-independent gate and compiled export audit are present. The catalog's `partial`
-status and its `unclassified` export list block acceptance until every compiled
-export is classified and real evidence producers are delivered.
+independent gate and compiled export audit are present, and every compiled
+export is classified. The catalog's `partial` status blocks acceptance until
+every CG-17 case has required cells and real evidence producers are delivered.
 [SDK export classification](sdk-export-classification.md) records how exports
-were assigned to entries, and the options for those still unclassified:
+were assigned to entries, and the owner decisions that moved the others out of
+`cellar::sdk`:
 
 - `primitive-inventory.json`: fully qualified public operations, built-in resource
   classes, symbols/examples, feature conditions, owners and schemas, persistent
@@ -881,7 +975,10 @@ inapplicable because infrastructure is unavailable or a feature implementation i
 missing. Feature-off regressions are separate required observations.
 
 `plan.py check_evidence` invokes the independent verifier for CG-17 and CG-15/16
-combined-source reruns. A `primitive_coverage` artifact in task evidence binds
+combined-source reruns. A reviewed catalog must give a required cell to every
+CG-17 case except the verifier's own, `primitives_complete_coverage_evidence`
+and `primitives_coverage_manifest_and_rejection`, so no case is accepted on its
+named test alone. A `primitive_coverage` artifact in task evidence binds
 the report to the contracts at its source revision. CG-15/16 additionally record
 `primitive_test_executable_sha256`, separate from their campaign executable.
 The [runner contract](../../../../tools/multi-raft/README.md#primitive-compatibility-evidence)

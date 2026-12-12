@@ -3,14 +3,12 @@
 //! Reconcile the fleet's park reservation with physical voter evidence.
 
 use super::*;
-use crate::{
-    application::consensus::RaftGroupHandle,
-    raft::{
-        cell_groups::CellGroupControllerError,
-        completion::RuntimeError,
-        fleet_catalog::{ManagedParkOperation, ManagedParkPhase, ManagedParkSettlement},
-        transport::TransportError,
-    },
+use crate::raft::hosting::{RaftCellsOperator, RaftGroupHandle};
+use crate::raft::{
+    cell_groups::CellGroupControllerError,
+    completion::RuntimeError,
+    fleet_catalog::{ManagedParkOperation, ManagedParkPhase, ManagedParkSettlement},
+    transport::TransportError,
 };
 use cellar_logic::cell_group::GroupHistory;
 use serde::{Deserialize, Serialize};
@@ -166,6 +164,18 @@ impl RaftFleetControl {
         request: &RaftFleetParkRequest,
         timeout: Duration,
     ) -> Result<Option<RaftFleetParkStatus>> {
+        self.observe(timeout, |timeout| {
+            self.park_group_status_once(principal, request, timeout)
+        })
+        .await
+    }
+
+    async fn park_group_status_once(
+        &self,
+        principal: &str,
+        request: &RaftFleetParkRequest,
+        timeout: Duration,
+    ) -> Result<Option<RaftFleetParkStatus>> {
         let turn = Turn::new(&self.domain, timeout)?;
         let selection = self.park_selection(principal, request)?;
         self.observe_park(&selection, &turn)
@@ -259,11 +269,13 @@ impl RaftFleetControl {
     }
 
     fn park_voter(&self, history: GroupHistory) -> Result<RaftGroupHandle> {
-        self.node_observer
-            .as_ref()
-            .ok_or_else(RaftFleetFailure::unsupported)?
-            .group(history)
-            .map_err(|error| park_failure(error.into()))
+        RaftCellsOperator::new(
+            self.node_observer
+                .as_ref()
+                .ok_or_else(RaftFleetFailure::unsupported)?,
+        )
+        .group(history)
+        .map_err(|error| park_failure(error.into()))
     }
 }
 

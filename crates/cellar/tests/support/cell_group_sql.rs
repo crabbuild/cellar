@@ -92,60 +92,75 @@ impl RuntimeCluster {
     }
 
     async fn cell_options_at(&self, cell: &CellHistory, node: usize) -> Result<CellSqlOptions> {
-        let options = PrivateOptions {
-            directory: self
-                .cluster
+        sql_options(
+            &self.cluster.domain,
+            self.cluster
                 ._root
                 .path()
                 .join(format!("private-{node}-{}", cell.cell.as_str())),
-            host: cellar_ltx::LtxHost::new(
-                || 10,
-                |_| Ok(Duration::ZERO),
-                |path| async move { std::fs::read(path) },
-                |job| async move {
-                    job();
-                    Ok(())
-                },
-            )
-            .with_filesystem(Arc::new(DirectFileSystem)),
-            sqlite_vfs: None,
-            images: self.cluster.voters[node].images.clone(),
-            query_services: cellar_ltx::generation::ReadServices {
-                now_unix_millis: Arc::new(|| 10),
-                fill_random: Arc::new(|bytes| bytes.fill(17)),
-            },
-            application_digest: self.cluster.birth.route().schema_digest,
-            limits: ExecutionLimits::default(),
-        };
-        let extents = self.cluster.voters[node].extents.clone();
-        self.cluster
-            .domain
-            .blocking(move || -> Result<_> {
-                if let Some(store) = extents {
-                    let rooted = CellSqlRootOptions {
-                        host: options.host,
-                        sqlite_vfs: None,
-                        images: store,
-                        query_services: options.query_services,
-                        application_digest: options.application_digest,
-                        limits: options.limits,
-                        cache_directory: options.directory.with_extension("cache"),
-                        cache_pool: ScratchPool::new(ScratchLimits {
-                            max_bytes: 2 * EXTENT_BYTES,
-                            max_files: 2,
-                        })?,
-                        cache: CacheLimits {
-                            max_cached_bytes: EXTENT_BYTES,
-                            max_cached_extents: 1,
-                        },
-                    };
-                    Ok(CellSqlOptions::Extents(rooted))
-                } else {
-                    Ok(CellSqlOptions::Materialized(options))
-                }
-            })?
-            .await?
+            self.cluster.voters[node].images.clone(),
+            self.cluster.voters[node].extents.clone(),
+            self.cluster.birth.route().schema_digest,
+        )
+        .await
     }
+}
+
+/// Fixture SQL options for one node's private execution directory.
+async fn sql_options(
+    domain: &ExecutionDomain,
+    directory: std::path::PathBuf,
+    images: GenerationStore,
+    extents: Option<NodeExtentStore>,
+    application_digest: [u8; 32],
+) -> Result<CellSqlOptions> {
+    let options = PrivateOptions {
+        directory,
+        host: cellar_ltx::LtxHost::new(
+            || 10,
+            |_| Ok(Duration::ZERO),
+            |path| async move { std::fs::read(path) },
+            |job| async move {
+                job();
+                Ok(())
+            },
+        )
+        .with_filesystem(Arc::new(DirectFileSystem)),
+        sqlite_vfs: None,
+        images,
+        query_services: cellar_ltx::generation::ReadServices {
+            now_unix_millis: Arc::new(|| 10),
+            fill_random: Arc::new(|bytes| bytes.fill(17)),
+        },
+        application_digest,
+        limits: ExecutionLimits::default(),
+    };
+    domain
+        .blocking(move || -> Result<_> {
+            if let Some(store) = extents {
+                let rooted = CellSqlRootOptions {
+                    host: options.host,
+                    sqlite_vfs: None,
+                    images: store,
+                    query_services: options.query_services,
+                    application_digest: options.application_digest,
+                    limits: options.limits,
+                    cache_directory: options.directory.with_extension("cache"),
+                    cache_pool: ScratchPool::new(ScratchLimits {
+                        max_bytes: 2 * EXTENT_BYTES,
+                        max_files: 2,
+                    })?,
+                    cache: CacheLimits {
+                        max_cached_bytes: EXTENT_BYTES,
+                        max_cached_extents: 1,
+                    },
+                };
+                Ok(CellSqlOptions::Extents(rooted))
+            } else {
+                Ok(CellSqlOptions::Materialized(options))
+            }
+        })?
+        .await?
 }
 
 async fn enrolled_sql_cells(
@@ -324,6 +339,7 @@ pub(super) async fn cell_receipts(rooted: bool) -> Result<()> {
             Ok(())
         })?
         .await??;
+    fixture.persist_roots(route.history).await?;
     for (cell, expected, value) in [
         (&a, b"a-result".as_slice(), 1),
         (&b, b"b-result".as_slice(), 7),
@@ -603,6 +619,7 @@ pub(crate) use pipeline::unrelated_mutation as pipeline_unrelated_mutation;
 
 #[path = "cell_group_commit_publication.rs"]
 mod commit_publication;
+pub(crate) use commit_publication::append_during_settlement;
 pub(crate) use commit_publication::follower as follower_commit_metadata_publication;
 pub(crate) use commit_publication::foreign_ticket as foreign_commit_ticket;
 pub(crate) use commit_publication::run as commit_metadata_publication;
@@ -617,7 +634,10 @@ pub(crate) use prepared_apply::{
 #[path = "cell_group_sql_apply_faults.rs"]
 mod apply_faults;
 pub(crate) use apply_faults::physical::{FaultFileSystem, Faults};
-pub(crate) use apply_faults::{cancellation as apply_cancellation, failure as apply_failure};
+pub(crate) use apply_faults::{
+    cancellation as apply_cancellation, deferred_failure as deferred_apply_failure,
+    failure as apply_failure,
+};
 
 #[path = "cell_group_sql_apply_recovery.rs"]
 mod apply_recovery;
@@ -838,9 +858,19 @@ pub(crate) use seed_crash::{seed_crash, seed_process_fixture};
 
 #[path = "cell_group_crash_fixture.rs"]
 mod crash_fixture;
+#[path = "cell_group_settlement_crash.rs"]
+mod settlement_crash;
+pub(crate) use settlement_crash::{
+    child as root_settlement_crash_child, run as root_settlement_crash,
+};
 #[path = "cell_group_membership_crash.rs"]
 mod membership_crash;
 pub(crate) use membership_crash::{membership_crash, membership_process_fixture};
+#[path = "cell_group_enrollment_crash.rs"]
+mod enrollment_crash;
+#[path = "cell_group_retained_cluster.rs"]
+mod retained_cluster;
+pub(crate) use enrollment_crash::{enrollment_crash, enrollment_process_fixture};
 
 #[path = "cell_group_node_reclaim.rs"]
 mod node_reclaim;

@@ -9,6 +9,7 @@
 //! `cell_group_docker_ports.rs`.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -205,6 +206,7 @@ impl DockerProfile {
         );
         let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
         let policy = DockerOptions {
+            custody: None,
             directory: root.join("backend"),
             socket,
             image,
@@ -523,7 +525,7 @@ async fn call(
 
 pub(super) async fn transfer_leadership(cluster: &ManagedCluster) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
-    let group = cluster.hosts[leader].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;
     let next = (leader + 1) % cluster.hosts.len();
     group

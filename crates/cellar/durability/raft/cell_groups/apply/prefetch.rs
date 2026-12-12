@@ -37,6 +37,11 @@ impl CellGroupApplier {
         })
     }
 
+    /// The successor decodes its image only after the first update has dropped
+    /// its decode workspace, within the same task and under the first entry's
+    /// still-held reservation. The extra reservation therefore covers only the
+    /// successor's input, its prepared root and the shared page batch, which
+    /// remain retained until the successor applies.
     fn prefetch_reservation_bytes(
         &self,
         work: &CellGroupApply,
@@ -44,7 +49,6 @@ impl CellGroupApplier {
         let Some(next) = work.ticket.prefetch.as_ref().and_then(|slot| slot.get()) else {
             return Ok(None);
         };
-        let owner = self.preparation_storage()?;
         let bytes = work
             .base
             .reserved_bytes()
@@ -54,7 +58,6 @@ impl CellGroupApplier {
                     .checked_mul(2)
                     .and_then(|input| n.checked_add(input))
             })
-            .and_then(|n| n.checked_add(owner.images.memory_bound()))
             .and_then(|n| n.checked_add(super::super::page_store::DIRECTORY_BATCH_BYTES * 2))
             .and_then(|n| n.checked_add(65536))
             .ok_or(ExecutionError::Invalid("prefetch reservation overflow"))?;
@@ -88,13 +91,16 @@ impl CellGroupApplier {
                 && cached.prepared.marker().position() == work.ticket.position()
                 && Arc::ptr_eq(&cached.prepared.engine_owner, &self.group.owner)
             {
-                let owner = self.preparation_storage()?;
+                let mut owner = self.preparation_storage()?;
                 if Arc::ptr_eq(&owner.pages.owner, &cached.prepared.page_owner) {
-                    owner.recheck_prefetch(work, &cached.prepared, observations)?;
+                    owner.live(|owner| {
+                        owner.recheck_prefetch(work, &cached.prepared, observations)
+                    })?;
+                    let first = owner.owing(cached.prepared)?;
                     drop(owner);
                     self.check(work)?;
                     return Ok(ApplyPreparation {
-                        first: cached.prepared,
+                        first,
                         next: None,
                         reused: true,
                     });
@@ -104,9 +110,11 @@ impl CellGroupApplier {
         // Image I/O often outlives the next commit. Sample the live hint only
         // after this first image and its effect summary are completely ready.
         // No successor body or pin can be obtained before the reserve callback.
-        let first = self
-            .preparation_storage()?
-            .prepare_first_cell(work, observations)?;
+        let first = self.preparation_storage()?.prepare_first_with_collection(
+            &self.group,
+            work,
+            observations,
+        )?;
         let Some(first) = first else {
             return Ok(ApplyPreparation {
                 first: self.prepare_single(work, performance)?,
@@ -129,7 +137,9 @@ impl CellGroupApplier {
         };
         let mut owner = self.preparation_storage()?;
         let following = match next.as_ref() {
-            Some(next) => owner.prepare_successor(work, &first, next, observations)?,
+            Some(next) => {
+                owner.live(|owner| owner.prepare_successor(work, &first, next, observations))?
+            }
             None => None,
         };
         let (first, next) = if let Some(second) = following {
@@ -137,16 +147,18 @@ impl CellGroupApplier {
             let reservation = reservation.ok_or(ExecutionError::Invalid(
                 "prepared successor admission missing",
             ))?;
-            let Storage { tree, pages, .. } = &mut *owner;
-            let [first, prepared] = observations.measure(Operation::SqlManifestPrepare, || {
-                tree.prepare_pair(pages, &work.base, [first, second])
-                    .map_err(storage)
+            let [first, prepared] = owner.live(|owner| {
+                let Storage { tree, pages, .. } = owner;
+                observations.measure(Operation::SqlManifestPrepare, || {
+                    tree.prepare_pair(pages, &work.base, [first, second])
+                        .map_err(storage)
+                })
             })?;
             (
-                first,
+                owner.owing(first)?,
                 Some(PrefetchedApply {
                     entry: next.entry,
-                    prepared,
+                    prepared: owner.owing(prepared)?,
                     reservation,
                 }),
             )
@@ -154,10 +166,9 @@ impl CellGroupApplier {
             if reservation.is_some() {
                 performance.increment(Counter::CellApplyPrefetchSkipped, 1);
             }
-            (
-                owner.finish_cell_update(&work.base, first, observations)?,
-                None,
-            )
+            let first =
+                owner.live(|owner| owner.finish_cell_update(&work.base, first, observations))?;
+            (owner.owing(first)?, None)
         };
         drop(owner);
         self.check(work)?;
@@ -208,6 +219,18 @@ impl CellGroupApplier {
 }
 
 impl Storage {
+    fn prepare_first_with_collection(
+        &mut self,
+        group: &GroupLog<GroupHistory>,
+        work: &CellGroupApply,
+        observations: ApplyObservations<'_>,
+    ) -> Result<Option<PreparedCellUpdate>, ExecutionError> {
+        if self.collect_pages {
+            self.pages.reclaim_live(group).map_err(storage)?;
+        }
+        self.live(|owner| owner.prepare_first_cell(work, observations))
+    }
+
     fn prepare_first_cell(
         &self,
         work: &CellGroupApply,
@@ -320,13 +343,17 @@ impl Storage {
         // The exact committed input produced this summary. Recheck the actual
         // immutable bytes and identity, so cached pins cannot hide corruption.
         observations.measure(Operation::SqlImagePrepare, || {
-            self.images.recheck_prefetched_pin(&pin)
+            self.images.recheck_prefetched_pin(&pin, self.deferred)
         })
     }
 }
 
 impl CellGroupApplyImages {
-    fn recheck_prefetched_pin(&self, pin: &CellImagePin) -> Result<(), ExecutionError> {
+    fn recheck_prefetched_pin(
+        &self,
+        pin: &CellImagePin,
+        deferred: bool,
+    ) -> Result<(), ExecutionError> {
         match (self, pin) {
             (_, CellImagePin::Empty) => Ok(()),
             (Self::Materialized { images, .. }, CellImagePin::Materialized(pin))
@@ -337,12 +364,14 @@ impl CellGroupApplyImages {
             (Self::Extents { images, .. }, CellImagePin::Extents(pin))
                 if images.owns_image(pin) =>
             {
-                images
-                    .seal_image_root(
-                        pin.manifest().clone(),
-                        &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize],
-                    )
-                    .map_err(storage)?;
+                let manifest = pin.manifest().clone();
+                let buffer = &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize];
+                if deferred {
+                    images.recheck_image_root(manifest, buffer)
+                } else {
+                    images.seal_image_root(manifest, buffer)
+                }
+                .map_err(storage)?;
                 Ok(())
             }
             _ => Err(ExecutionError::Invalid("prefetch image owner")),

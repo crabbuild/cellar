@@ -2,6 +2,7 @@
 
 """Synthetic report fixtures exercise refusal, never qualify the runtime."""
 
+import base64
 import copy
 import itertools
 import json
@@ -14,14 +15,49 @@ import unittest.mock
 
 import primitive_coverage as coverage
 
+# CG-17 cases that no required cell names yet. A reviewed catalog refuses them,
+# so the reviewed fixture qualifies the plan without them. Remove a case here
+# when the inventory and requirements give it cells.
+UNSPECIFIED_CASES = frozenset({
+    "primitives_async_callbacks_commit_and_retry",
+    "primitives_async_nested_transactions_and_output_gates",
+    "primitives_blob_filesystem_recovery_closure",
+    "primitives_capability_inventory_and_deployment_bounds",
+    "primitives_due_work_recovery_without_requests",
+    "primitives_external_execution_fence_and_reconciliation",
+    "primitives_receipt_retention_pruning_and_recreation",
+    "primitives_schema_definition_and_deployment_changes",
+})
 
-def docker_event(kind, action, subject, **attributes):
+
+def successor_cut(voters):
+    schemas = {name: coverage.sha(name.encode()) for name in ("probe", "events", "catalog")}
+    return {"selection": "successor", "stopped_ns": 1, "started_ns": 2, "ready_ns": 3,
+            "retired": f"{1:032x}", "selected": f"{0x11:032x}", "admitted": schemas,
+            "voters": [{"process": voter, "resource": f"{0x11:032x}", "state": "active", "schemas": dict(schemas)}
+                       for voter in voters]}
+
+
+def successor_record():
+    symbol = coverage.STREAM_SUCCESSOR
+    observed = {"outcome": "observed", "result_sha256": "a" * 64, "state_sha256": "b" * 64, "error_code": None}
+    return {"symbol": symbol, "identity": f"successor-admin/{symbol}", "expected": observed,
+            "observed": dict(observed), "proof": "none", "duplicate_commits": 0}
+
+
+def docker_event(kind, action, subject, *, time_ns=1, **attributes):
     if kind == "network":
         actor = {"ID": "f" * 64, "Attributes": {"container": subject, **attributes}}
     else:
         actor = {"ID": subject, "Attributes": attributes}
     return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
-                       "time": 1, "timeNano": 1})
+                       "time": 1, "timeNano": time_ns})
+
+
+def clock_journal_event(event, time_ns):
+    return docker_event("runner-clock", "offset", event["subjects"][0], time_ns=time_ns,
+                        before=str(event["clock"]["offset_before_ms"]),
+                        after=str(event["clock"]["offset_after_ms"]))
 
 
 def replacement_cuts(group, removed, joining):
@@ -75,13 +111,27 @@ def kv_readback_rows():
     return records
 
 
-def kv_clock_fixture(path, voters):
+def kv_clock_fixture(path, voters, history="kv/group/initial"):
     original, successor, follower = voters
     key = f"case30/clock/{path}"
 
-    def clock(voter, before, after):
+    def clock(voter, before, after, elapsed=0):
+        cut = {name: sample + elapsed if name.startswith(("wall_", "mono_")) else sample
+               for name, sample in clock_cut(before, after).items()}
         return {"kind": "clock-forward" if after > before else "clock-backward",
-                "subjects": [voter], "clock": clock_cut(before, after)}
+                "subjects": [voter], "clock": cut}
+
+    def readback(kind, wall, mono, new_expiry=None):
+        committed = {"history": history, "prior_index": 87,
+                     "observed_wall_ms": 25_180, "observed_mono_ms": 980,
+                     "witness": {"index": 88, "term": 4, "cutoff_ms": 24_500,
+                                 "rows": ["absent", {"expires_at": 24_050}, "absent"]}}
+        return {"kind": kind, "subjects": [key], "kv_ttl": {
+            "voter": successor, "wall_before_ms": wall, "wall_after_ms": wall + 20,
+            "mono_before_ms": mono, "mono_after_ms": mono + 20,
+            "old_expiry_floor_ms": 24_000, "new_expiry_floor_ms": new_expiry,
+            "committed_expiry": committed if kind == "kv-ttl-absent" else None,
+        }}
 
     events = [
         clock(original, 0, 120),
@@ -92,22 +142,701 @@ def kv_clock_fixture(path, voters):
         clock(successor, -120, 200),
         {"kind": "timer-recovered", "subjects": [successor]},
         *(clock(voter, offset, -2000) for voter, offset in zip(voters, (120, 200, 0))),
-        {"kind": "kv-ttl-absent", "subjects": [key]},
+        readback("kv-ttl-absent", 23_200, 1200),
         {"kind": "kv-ttl-rearmed", "subjects": [key]},
-        *(clock(voter, -2000, 250) for voter in voters),
-        {"kind": "kv-ttl-survived", "subjects": [key]},
+        *(clock(voter, -2000, 250, elapsed=5000) for voter in voters),
+        readback("kv-ttl-survived", 30_450, 6200, 120_000),
     ]
     for index, event in enumerate(events, 1):
         event["sequence"] = index
     symbol = "cellar::sdk::kv::Namespace::get"
     records = []
-    for prefix, result, state in (("", b"null", b"null"),
-                                  ("rearmed/", b'{"text":"rearmed"}', b"expired and rearmed state")):
+    original = r'{"title":"durable"}'
+
+    def stored(value, expiry):
+        item = {"expiration": expiry, "metadata": {"path": path, "value": value}, "name": key}
+        listing = {"cache_status": None, "cursor": None, "keys": [item], "list_complete": True}
+        result = {"text": value}
+        return tuple(json.dumps(document, separators=(",", ":")).encode()
+                     for document in (result, {"list": listing, "value": result}))
+
+    for prefix, (result, state) in (("original/", stored(original, 24)), ("", (b"null", b"null")),
+                                   ("rearmed/", stored("rearmed", 120))):
         outcome = {"outcome": "observed", "result_sha256": coverage.sha(result),
                    "state_sha256": coverage.sha(state), "error_code": None}
         records.append({"symbol": symbol, "identity": f"{prefix}{key}/{symbol}",
                         "expected": outcome, "observed": outcome, "proof": "none", "duplicate_commits": 0})
     return events, records
+
+
+GUEST_PRIMARY = f"probe/{'5' * 32}/{'4' * 32}"
+GUEST_PEER = f"sql/{'6' * 32}/{'7' * 32}"
+
+
+def guest_archive_cut(stage, voters, slot, count, writes, config):
+    return {"observer": voters[slot], "operation": "cells/one/" + ("original" if stage == "original" else "next"),
+            "cut": {"slot": slot, "stage": stage, "cell": f"StorageProbe:{'a' * 64}",
+                    "group": "5" * 32, "incarnation": "4" * 32, "index": writes * 4 + 2, "term": 2,
+                    "membership_revision": 1, "cut_sha256": f"{writes:064x}", "image": config["image"],
+                    "cells": config["occupancy"], "count": count, "writes": writes}}
+
+
+def guest_result(count, writes):
+    return coverage.sha(f'{{"count":{count},"writes":{writes}}}'.encode())
+
+
+def guest_sql_child_witness(voters):
+    return {"client": "52434231" + "a" * 24, "sequence": 1, "source": voters[0], "target": voters[1],
+            "plan_sha256": "c" * 64, "result_sha256": "a" * 64}
+
+
+def guest_s3_child_witness(proof, voters, config, *, named):
+    sequence = proof["sequence"]
+    cell = coverage.guest_child_cell(named)
+    incarnation = "3" * 32
+    history = list(coverage.guest_child_history_digest(cell, incarnation))
+    result = list(bytes.fromhex(proof["result_sha256"]))
+    dropped = {"covered_index": 4 * sequence, "covered_term": 3, "cell_sequence": sequence + 1,
+               "cell_proposal": [sequence] * 16, "archive_index": 4 * sequence + 1, "archive_term": 3,
+               "membership_revision": 1, "manifest_sha256": [sequence + 2] * 32, "result_sha256": result,
+               "token_sha256": [sequence + 3] * 32, "request_sha256": [sequence + 4] * 32,
+               "target_history_sha256": history}
+    receipt = {**dropped, "token_sha256": [sequence + 5] * 32}
+    restored = {"slot": 2, "history": GUEST_PEER, "cell": cell, "cell_incarnation": incarnation,
+                "cell_sequence": dropped["cell_sequence"], "cell_proposal": dropped["cell_proposal"],
+                "index": dropped["archive_index"], "term": dropped["archive_term"], "membership_revision": 1,
+                "manifest_sha256": dropped["manifest_sha256"], "image": config["image"], "cells": config["occupancy"],
+                "client": proof["client"], "sequence": sequence, "result_sha256": proof["result_sha256"],
+                "request_sha256": dropped["request_sha256"], "target_history_sha256": history}
+    return {"observer": voters[2], "drop": dropped, "receipt": receipt, "restored": restored,
+            "origin_token_sha256": receipt["token_sha256"]}
+
+
+def guest_named_child_rows(entry, voters, config=None):
+    events, records = [], []
+    for sequence, symbol in enumerate(coverage.GUEST_NAMED_SYMBOLS[entry], 1):
+        proof = {**guest_sql_child_witness(voters), "sequence": sequence,
+                 "observer": voters[2], "source_term": 2, "target_term": 3,
+                 "plan_sha256": f"{sequence:064x}", "result_sha256": f"{sequence + 2:064x}"}
+        minimum = config["minimum"] if config is not None else "quorum"
+        if minimum == "s3":
+            proof["s3"] = guest_s3_child_witness(proof, voters, config, named=True)
+        identity = f"named-child/{proof['client']}/{sequence}"
+        for kind in ("commit-reply-lost", "same-id-reconciled"):
+            events.append({"sequence": len(events) + 1, "kind": kind, "subjects": [identity, symbol],
+                           "guest_named_child": dict(proof)})
+        outcome = {"outcome": "committed", "result_sha256": proof["result_sha256"],
+                   "state_sha256": guest_result(9, 3), "error_code": None}
+        records.append({"symbol": symbol, "identity": identity, "proof": minimum, "duplicate_commits": 0,
+                        "expected": dict(outcome), "observed": dict(outcome)})
+    return events, records
+
+
+def guest_queue_settlement(source):
+    """The guest's batches for `source` and the dead letters of its exhausted publishes."""
+    _, plan = coverage.GUEST_QUEUES[source]
+    messages, batches = {}, []
+    for steps in plan:
+        batches.append([])
+        for ident, attempts, decision in steps:
+            message, timestamp = messages.setdefault(ident, (f"{source}/{ident}", 1000 + len(messages)))
+            batches[-1].append({"message": message, "id": ident, "attempts": attempts,
+                                "timestamp_ms": timestamp, "decision": decision})
+    final = {ident: decision for ident, _, decision in itertools.chain(*plan)}
+    letters = []
+    for ident, (message, _) in messages.items():
+        body = coverage.compact_json({"id": ident, "settle": "retry"})
+        if final[ident].startswith("retry"):
+            letters.append({"id": message, "bodyBase64": base64.b64encode(body).decode(), "contentType": "json",
+                            "size": len(body), "attempts": 0, "state": "visible", "transferTarget": None,
+                            "deadLetterSource": source, "enqueuedAt": 2000,
+                            "provenance": {"sourceQueue": source, "transferId": f"transfer/{ident}",
+                                           "kind": None, "targetQueue": None}})
+    return batches, letters
+
+
+def guest_queue_rows(language, voters, config):
+    """Both reply-loss events and the ledger of one guest Queue retry cell."""
+    receipt = {"client": "52434231" + "a" * 24, "sequence": 1, "source_incarnation": "1" * 32,
+               "target_incarnation": "2" * 32, "minimum": config["minimum"], "result_sha256": "e" * 64,
+               "reply": {"backlogCount": 1, "backlogBytes": 32, "oldestMessageTimestamp": 1000}}
+    deliveries, queues = {}, {}
+    for number, (source, (dead, _)) in enumerate(coverage.GUEST_QUEUES.items()):
+        queues[source] = queues[dead] = None
+        if number < config["occupancy"]:
+            deliveries[source], queues[dead] = guest_queue_settlement(source)
+            queues[source] = []
+    identity = f"queue-send/{receipt['client']}/1"
+    events = [{"sequence": 1, "kind": "commit-reply-lost", "subjects": [identity],
+               "guest_queue": {"observer": voters[1], "receipt": receipt}},
+              {"sequence": 2, "kind": "same-id-reconciled", "subjects": [identity],
+               "guest_queue": {"observer": voters[2], "receipt": copy.deepcopy(receipt),
+                               "settlement": {"deliveries": deliveries, "queues": queues}}}]
+    published = [{"id": ident, "settle": settle} for ident, settle in coverage.GUEST_QUEUE_PUBLISHED]
+    settled = list(itertools.chain(*deliveries["primitive-guest-q0"]))
+    records = []
+    for symbol, decisions in coverage.GUEST_QUEUE_SYMBOLS[language].items():
+        selected = [delivery for delivery in settled if delivery["decision"] in decisions]
+        if decisions:
+            identity_symbol, proof = f"queue-settlement/primitive-guest-q0/{symbol}", "none"
+            outcome = {"outcome": "observed", "result_sha256": coverage.sha(coverage.compact_json(selected)),
+                       "state_sha256": coverage.sha(coverage.compact_json(queues)), "error_code": None}
+        else:
+            identity_symbol, proof = f"{identity}/{symbol}", config["minimum"]
+            outcome = {"outcome": "committed", "result_sha256": receipt["result_sha256"],
+                       "state_sha256": coverage.sha(coverage.compact_json(published)), "error_code": None}
+        records.append({"symbol": symbol, "identity": identity_symbol, "proof": proof, "duplicate_commits": 0,
+                        "expected": outcome, "observed": dict(outcome)})
+    return events, records
+
+
+class GuestSqlChildRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = "javascript-sql-binding"
+        self.config = {"backend": "cell-group-raft", "feature": "javascript", "image": "materialized",
+                       "namespace": "unmanaged", "minimum": "quorum", "occupancy": 1, "path": "sdk", "provider": "none"}
+        self.revision = "a" * 40
+        self.case = "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+        voters = [f"{index:064x}" for index in range(1, 4)]
+        proof = guest_sql_child_witness(voters)
+        identity = f"named-child/{proof['client']}/{proof['sequence']}"
+        self.binaries = {role: {"artifact": {"sha256": "b" * 64}} for role in coverage.ROLES}
+        faults = ("commit-reply-lost", "same-id-reconciled")
+        self.faults = set(faults)
+        self.observation = {
+            "format": 1, "platform": "docker", "source_revision": self.revision, "case": self.case,
+            "configuration": self.config,
+            "binaries": {role: binary["artifact"]["sha256"] for role, binary in self.binaries.items()},
+            "groups": [{"history": history, "cells": 1, "voters": voters} for history in (GUEST_PRIMARY, GUEST_PEER)],
+            "processes": [{"id": process, "disk": f"disk-{process}", "cgroup": f"cgroup-{process}",
+                           "cpu_millis": 1000, "memory_bytes": 1024**3, "voter_sha256": "b" * 64}
+                          for process in voters],
+            "events": [{"sequence": seq, "kind": kind, "subjects": [identity], "guest_sql_child": dict(proof)}
+                       for seq, kind in enumerate(faults, 1)],
+        }
+        symbol = coverage.GUEST_SQL_SYMBOLS[self.entry]
+        outcome = {"outcome": "committed", "result_sha256": proof["result_sha256"],
+                   "state_sha256": "d" * 64, "error_code": None}
+        self.ledger = {"records": [{"symbol": symbol, "identity": f"{identity}/{symbol}", "proof": "quorum",
+                                    "expected": dict(outcome), "observed": dict(outcome), "duplicate_commits": 0}]}
+
+    def check(self, observation, *, config=None, entry=None, ledger=None):
+        config = self.config if config is None else config
+        entry = self.entry if entry is None else entry
+        ledger = self.ledger if ledger is None else ledger
+        coverage.check_observations(observation, config, self.binaries, self.revision, self.case, self.faults,
+                                    guest_sql_child=coverage.guest_sql_child_retry_profile(entry, "retry", config))
+        coverage.check_sql_kv_reply_recovery(ledger, observation, {"id": entry}, "retry", config)
+
+    def test_verifies_both_groups_in_each_quorum_profile(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), (1, 2))
+        for feature, namespace, image, occupancy in profiles:
+            entry = f"{feature}-sql-binding"
+            with self.subTest(feature=feature, namespace=namespace, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "namespace": namespace,
+                          "image": image, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_sql_child_retry_profile(entry, "retry", config))
+                observation = copy.deepcopy(self.observation)
+                observation["configuration"] = config
+                for group in observation["groups"]:
+                    group["cells"] = occupancy
+                symbol = coverage.GUEST_SQL_SYMBOLS[entry]
+                identity, = observation["events"][0]["subjects"]
+                row = {**self.ledger["records"][0], "symbol": symbol, "identity": f"{identity}/{symbol}"}
+                ledger = {"records": [row]}
+                self.check(observation, config=config, entry=entry, ledger=ledger)
+                for group in observation["groups"]:
+                    group["cells"] = 3 - occupancy
+                    with self.assertRaisesRegex(coverage.CoverageError, "RF3 group/occupancy proof"):
+                        self.check(observation, config=config, entry=entry, ledger=ledger)
+                    group["cells"] = occupancy
+
+    def test_refuses_profiles_outside_durable_sdk_retry(self):
+        for change in ({"image": "invalid"}, {"namespace": "ordinary"}, {"minimum": "none"},
+                       {"path": "native"}, {"feature": "python"}, {"occupancy": True}, {"occupancy": 3}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "retry", {**self.config, **change}))
+        self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "leader", self.config))
+
+    def test_requires_the_exact_typed_child_witness_in_both_events(self):
+        self.check(self.observation)
+        for index in range(2):
+            with self.subTest(index=index):
+                observation = copy.deepcopy(self.observation)
+                del observation["events"][index]["guest_sql_child"]
+                with self.assertRaisesRegex(coverage.CoverageError, "Invalid fault event fields"):
+                    self.check(observation)
+
+    def test_refuses_the_wrong_origin_plan_or_durable_receipt(self):
+        source = self.observation["events"][0]["guest_sql_child"]["source"]
+        for field, value in (("target", source), ("source", "e" * 64), ("sequence", True), ("sequence", 2),
+                             ("client", "9" * 32), ("plan_sha256", "f" * 64), ("result_sha256", "e" * 64)):
+            with self.subTest(field=field, value=value):
+                observation = copy.deepcopy(self.observation)
+                observation["events"][1]["guest_sql_child"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, "Invalid guest SQL|do not match"):
+                    self.check(observation)
+
+    def test_refuses_ledger_not_witnessing_the_same_named_child_result(self):
+        row, = self.ledger["records"]
+        row["observed"]["result_sha256"] = "e" * 64
+        with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
+            self.check(self.observation)
+        row["observed"]["result_sha256"] = row["expected"]["result_sha256"]
+        row["proof"] = "none"
+        with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
+            self.check(self.observation)
+
+    def s3_report(self):
+        config = {**self.config, "minimum": "s3"}
+        observation = copy.deepcopy(self.observation)
+        observation["configuration"] = config
+        voters = [process["id"] for process in observation["processes"]]
+        for event in observation["events"]:
+            proof = event["guest_sql_child"]
+            proof["s3"] = guest_s3_child_witness(proof, voters, config, named=False)
+        ledger = {"records": [{**self.ledger["records"][0], "proof": "s3"}]}
+        return config, observation, ledger
+
+    def test_s3_recovers_exact_sql_receipt_from_the_same_or_a_later_cut(self):
+        config, observation, ledger = self.s3_report()
+        self.check(observation, config=config, ledger=ledger)
+        for event in observation["events"]:
+            s3 = event["guest_sql_child"]["s3"]
+            s3["receipt"].update(archive_index=6, manifest_sha256=[10] * 32)
+            s3["restored"].update(index=7, manifest_sha256=[11] * 32)
+        self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_rejects_invalid_child_archive_metadata_in_both_events(self):
+        changes = (
+            ("restored", "slot", 0), ("restored", "history", GUEST_PRIMARY),
+            ("restored", "cell", "__SQLDatabase:" + "9" * 64),
+            ("restored", "cell_incarnation", "4" * 32),
+            ("restored", "cells", 2), ("restored", "sequence", True),
+            ("restored", "result_sha256", "b" * 64),
+            ("restored", "request_sha256", [10] * 32), ("restored", "index", 4),
+            ("restored", "manifest_sha256", [10] * 32),
+            ("restored", "cell_proposal", [10] * 16), ("restored", "term", 4),
+            ("receipt", "covered_index", 6), ("receipt", "request_sha256", [10] * 32),
+            ("drop", "cell_sequence", True), ("drop", "membership_revision", 2**64),
+        )
+        for stage, field, value in changes:
+            with self.subTest(stage=stage, field=field, value=value):
+                config, observation, ledger = self.s3_report()
+                for event in observation["events"]:
+                    event["guest_sql_child"]["s3"][stage][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, "Guest S3|Invalid guest S3"):
+                    self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_rejects_a_receipt_token_not_authenticated_by_the_origin(self):
+        config, observation, ledger = self.s3_report()
+        for event in observation["events"]:
+            event["guest_sql_child"]["s3"]["origin_token_sha256"] = [11] * 32
+        with self.assertRaisesRegex(coverage.CoverageError, "origin did not authenticate"):
+            self.check(observation, config=config, ledger=ledger)
+
+    def test_s3_only_evidence_is_required_and_rejected_at_quorum(self):
+        config, observation, ledger = self.s3_report()
+        observation["configuration"] = self.config
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid guest SQL child reply witness fields"):
+            self.check(observation)
+        observation["configuration"] = config
+        del observation["events"][1]["guest_sql_child"]["s3"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid guest SQL child reply witness fields"):
+            self.check(observation, config=config, ledger=ledger)
+
+    def test_refuses_an_extra_ledger_row(self):
+        row, = self.ledger["records"]
+        self.ledger["records"].append({**row, "identity": "another-operation"})
+        with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
+            self.check(self.observation)
+
+
+class GuestNamedChildRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = "javascript-named-cell-bindings"
+        baseline = GuestSqlChildRetryTests()
+        baseline.setUp()
+        self.binaries, self.revision, self.config = baseline.binaries, baseline.revision, baseline.config
+        self.case = "primitives_http_rpc_and_cross_cell_effects"
+        self.observation = {**baseline.observation, "case": self.case}
+        self.processes = [process["id"] for process in self.observation["processes"]]
+        self.events, self.records = guest_named_child_rows(self.entry, self.processes)
+        self.observation["events"] = self.events
+
+    def check(self, observation, records):
+        coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case,
+                                    {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True)
+        coverage.check_guest_named_child_retry({"records": records}, observation,
+                                               {"id": self.entry}, "retry", self.config)
+
+    def test_s3_named_fetch_requires_matching_archive_evidence_for_each_child(self):
+        self.config = {**self.config, "minimum": "s3"}
+        observation = copy.deepcopy(self.observation)
+        observation["configuration"] = self.config
+        observation["events"], records = guest_named_child_rows(self.entry, self.processes, self.config)
+        self.check(observation, records)
+        observation["events"][1]["guest_named_child"]["s3"] = copy.deepcopy(
+            observation["events"][3]["guest_named_child"]["s3"])
+        with self.assertRaisesRegex(coverage.CoverageError, "Original guest named child"):
+            self.check(observation, records)
+
+    def test_verifies_the_quorum_profiles_for_both_features(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), (1, 2))
+        for feature, namespace, image, occupancy in profiles:
+            entry = f"{feature}-named-cell-bindings"
+            with self.subTest(feature=feature, namespace=namespace, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "namespace": namespace,
+                          "image": image, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_named_child_retry_profile(entry, "retry", config))
+                observation = copy.deepcopy(self.observation)
+                observation["configuration"] = config
+                for group in observation["groups"]:
+                    group["cells"] = occupancy
+                observation["events"], records = guest_named_child_rows(entry, self.processes)
+                coverage.check_observations(
+                    observation, config, self.binaries, self.revision, self.case,
+                    {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True,
+                )
+                coverage.check_guest_named_child_retry({"records": records}, observation,
+                                                       {"id": entry}, "retry", config)
+                observation["groups"][1]["cells"] = 3 - occupancy
+                with self.assertRaisesRegex(coverage.CoverageError, "RF3 group/occupancy proof"):
+                    coverage.check_observations(
+                        observation, config, self.binaries, self.revision, self.case,
+                        {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True,
+                    )
+
+    def test_keeps_other_named_profiles_outside_the_child_verifier(self):
+        profile = {**self.config, "image": "extents", "occupancy": 2}
+        for change in ({"namespace": "ordinary"}, {"minimum": "none"}, {"path": "native"},
+                       {"feature": "python"}, {"occupancy": True}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "retry", {**profile, **change}))
+        self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "leader", profile))
+
+    def test_requires_both_independently_observed_receipts(self):
+        self.check(self.observation, self.records)
+        for change in ("missing", "reordered", "wrong-symbol", "wrong-hash", "wrong-observer", "wrong-term",
+                       "wrong-sequence", "reused-plan", "split-lane"):
+            with self.subTest(change=change):
+                observation = copy.deepcopy(self.observation)
+                events = observation["events"]
+                if change == "missing":
+                    del events[3]["guest_named_child"]
+                elif change == "reordered":
+                    events[1], events[2] = events[2], events[1]
+                    for index, event in enumerate(events, 1):
+                        event["sequence"] = index
+                elif change == "wrong-symbol":
+                    for event in events[2:]:
+                        event["subjects"][1] = events[0]["subjects"][1]
+                elif change == "wrong-hash":
+                    events[3]["guest_named_child"]["result_sha256"] = "d" * 64
+                elif change == "wrong-observer":
+                    events[3]["guest_named_child"]["observer"] = self.processes[1]
+                elif change == "wrong-term":
+                    events[3]["guest_named_child"]["source_term"] = True
+                elif change == "wrong-sequence":
+                    events[3]["guest_named_child"]["sequence"] = 1
+                elif change == "reused-plan":
+                    for event in events[2:]:
+                        event["guest_named_child"]["plan_sha256"] = events[0]["guest_named_child"]["plan_sha256"]
+                else:
+                    for event in events[2:]:
+                        client = "52434231" + "b" * 24
+                        event["guest_named_child"]["client"] = client
+                        event["subjects"][0] = f"named-child/{client}/2"
+                records = copy.deepcopy(self.records)
+                if change == "split-lane":
+                    records[1]["identity"] = events[2]["subjects"][0]
+                with self.assertRaisesRegex(coverage.CoverageError, "named|fault event"):
+                    self.check(observation, records)
+
+    def test_requires_a_single_durable_effect_and_final_state_per_symbol(self):
+        for field, value in (("state_sha256", "e" * 64), ("result_sha256", "d" * 64), ("outcome", "observed")):
+            with self.subTest(field=field):
+                records = copy.deepcopy(self.records)
+                records[1]["expected"][field] = records[1]["observed"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, "durable result and final peer state"):
+                    self.check(self.observation, records)
+        records = copy.deepcopy(self.records)
+        records[0]["duplicate_commits"] = 1
+        with self.assertRaisesRegex(coverage.CoverageError, "durable result and final peer state"):
+            self.check(self.observation, records)
+
+
+class GuestQueueRetryTests(unittest.TestCase):
+    LOST = ("events", 0, "guest_queue")
+    RECONCILED = ("events", 1, "guest_queue")
+    SETTLED = ("events", 1, "guest_queue", "settlement")
+    REMOVE = object()
+
+    def setUp(self):
+        baseline = GuestSqlChildRetryTests()
+        baseline.setUp()
+        self.binaries, self.revision = baseline.binaries, baseline.revision
+        self.config = {**baseline.config, "feature": "python", "occupancy": 2}
+        self.case = "primitives_queue_leases_ack_retry_and_dead_letter"
+        self.entry = {"id": "python-queue", "language": "python", "native_entry": "queue",
+                      "symbols": list(coverage.GUEST_QUEUE_SYMBOLS["python"])}
+        self.voters = [process["id"] for process in baseline.observation["processes"]]
+        self.baseline = baseline.observation
+        self.valid = self.report(self.config)
+
+    def report(self, config):
+        observation = copy.deepcopy(self.baseline)
+        observation.update(case=self.case, configuration=config, groups=[
+            {"history": f"{name}/{index:032x}/{index:032x}", "cells": config["occupancy"], "voters": self.voters}
+            for index, name in enumerate(("probe", "queue", "dlq"), 1)])
+        observation["events"], records = guest_queue_rows(self.entry["language"], self.voters, config)
+        return {"observation": observation, "records": records}
+
+    def check(self, report, config=None):
+        config = self.config if config is None else config
+        observation = report["observation"]
+        coverage.check_observations(observation, config, self.binaries, self.revision, self.case,
+                                    {"commit-reply-lost", "same-id-reconciled"},
+                                    guest_queue=coverage.guest_queue_retry_profile(self.entry, "retry", config))
+        coverage.check_queue_groups(observation, self.entry, "retry", config)
+        coverage.check_guest_queue_retry({"records": report["records"]}, observation, self.entry, "retry", config)
+
+    def refuse(self, changes, pattern, config=None):
+        """Apply each (path, value) to a copy of the report; the copy must be refused with `pattern`."""
+        for path, value in changes:
+            report = copy.deepcopy(self.valid)
+            *parents, last = ("observation",) + path if path[0] == "events" else path
+            target = report
+            for key in parents:
+                target = target[key]
+            if value is self.REMOVE:
+                del target[last]
+            else:
+                target[last] = value
+            with self.subTest(path=path, value=value), self.assertRaisesRegex(coverage.CoverageError, pattern):
+                self.check(report, config)
+
+    def test_verifies_each_language_and_durable_retry_profile(self):
+        profiles = itertools.product(("javascript", "python"), ("managed", "unmanaged"),
+                                     ("materialized", "extents"), ("quorum", "s3"), (1, 2))
+        for language, namespace, image, minimum, occupancy in profiles:
+            with self.subTest(language=language, namespace=namespace, image=image, minimum=minimum,
+                              occupancy=occupancy):
+                self.entry = {"id": f"{language}-queue", "language": language, "native_entry": "queue",
+                              "symbols": list(coverage.GUEST_QUEUE_SYMBOLS[language])}
+                config = {**self.config, "feature": language, "namespace": namespace, "image": image,
+                          "minimum": minimum, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_queue_retry_profile(self.entry, "retry", config))
+                self.check(self.report(config), config)
+
+    def test_keeps_other_profiles_and_the_native_entry_outside_the_guest_verifier(self):
+        for change in ({"path": "native"}, {"provider": "rustfs"}, {"feature": "javascript"},
+                       {"namespace": "ordinary"}, {"minimum": "none"}, {"occupancy": True}, {"occupancy": 3}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_queue_retry_profile(self.entry, "retry", {**self.config, **change}))
+        self.assertFalse(coverage.guest_queue_retry_profile(self.entry, "leader", self.config))
+        native = {"id": "queue", "symbols": []}
+        self.assertFalse(coverage.guest_queue_retry_profile(native, "retry", {**self.config, "feature": "native"}))
+
+    def test_refuses_a_missing_or_altered_send_receipt(self):
+        lost, reconciled = self.LOST, self.RECONCILED
+        receipt = lost + ("receipt",)
+        self.refuse([(lost, self.REMOVE)], "Invalid fault event fields")
+        self.refuse([(lost + ("settlement",), {})], "reply witness fields")
+        self.refuse([(reconciled + ("settlement",), self.REMOVE)], "reconciliation fields")
+        self.refuse([(receipt + ("reply", "metrics"), 1)], "send reply fields")
+        self.refuse([(receipt + ("client",), "9" * 32), (receipt + ("sequence",), True), (receipt + ("sequence",), 2),
+                     (receipt + ("minimum",), "s3"), (receipt + ("result_sha256",), "0" * 64),
+                     (receipt + ("source_incarnation",), "1" * 31), (receipt + ("reply", "backlogCount"), 2),
+                     (receipt + ("reply", "backlogCount"), True), (receipt + ("reply", "backlogBytes"), 31),
+                     (receipt + ("reply", "oldestMessageTimestamp"), 0)], "Invalid guest Queue send receipt")
+        self.refuse([(reconciled + ("receipt", "result_sha256"), "f" * 64), (reconciled + ("observer",), self.voters[1]),
+                     (reconciled + ("observer",), "f" * 64)], "Two voters must read")
+        other = f"queue-send/52434231{'b' * 24}/1"
+        report = copy.deepcopy(self.valid)
+        for event in report["observation"]["events"]:
+            event["subjects"] = [other]
+        with self.assertRaisesRegex(coverage.CoverageError, "must name the original send"):
+            self.check(report)
+
+    def test_refuses_deliveries_outside_the_settlement_plan(self):
+        source = self.SETTLED + ("deliveries", "primitive-guest-q0")
+        batches = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["deliveries"][
+            "primitive-guest-q0"]
+        dead = batches[0][1]["message"]
+        self.refuse([(source + (3,), self.REMOVE), (source + (2, 1), self.REMOVE)], "batches differ")
+        # The filler follows the committed retry, so the retried message leads their batch.
+        self.refuse([(source + (1, 0, "attempts"), 3), (source + (0, 1, "decision"), "ack"),
+                     (source + (1, 0, "message"), "other"), (source + (1, 0, "timestamp_ms"), 1),
+                     (source + (1,), batches[1][::-1])],
+                    "delivery differs from its plan or changed its message identity")
+        self.refuse([(source + (0, 0, "message"), dead)], "reuse a message ID")
+        self.refuse([(source + (0, 0, "lease"), 1)], "Invalid guest Queue delivery fields")
+        self.refuse([(self.SETTLED + ("deliveries", "primitive-guest-q1"), self.REMOVE)], "deliveries fields")
+
+    def test_refuses_dead_letters_without_their_original_identity_payload_or_provenance(self):
+        letters = self.SETTLED + ("queues", "primitive-dlq0")
+        self.refuse([(self.SETTLED + ("queues", "primitive-guest-q0"), [{}])], "kept a settled message")
+        letter = self.valid["observation"]["events"][1]["guest_queue"]["settlement"]["queues"]["primitive-dlq0"][0]
+        self.refuse([(letters, []), (letters, [letter, {**letter, "id": "other"}])], "dead-lettered other messages")
+        self.refuse([(letters + (0, "id"), "other"), (letters + (0, "bodyBase64"), "e30="),
+                     (letters + (0, "size"), 31), (letters + (0, "attempts"), False),
+                     (letters + (0, "transferTarget"), "primitive-dlq1"), (letters + (0, "deadLetterSource"), self.REMOVE),
+                     (letters + (0, "provenance", "sourceQueue"), "primitive-guest-q1"),
+                     (letters + (0, "provenance", "transferId"), ""),
+                     (self.SETTLED + ("queues", "primitive-dlq1", 1, "provenance", "transferId"), "transfer/neighbor-a")],
+                    "lost its original identity, payload or provenance")
+        self.refuse([(self.SETTLED + ("queues", "primitive-dlq2"), [])], "broker peeks fields")
+        single = {**self.config, "occupancy": 1}
+        report = self.report(single)
+        report["observation"]["events"][1]["guest_queue"]["settlement"]["queues"]["primitive-guest-q1"] = []
+        with self.assertRaisesRegex(coverage.CoverageError, "created the neighbor queues"):
+            self.check(report, single)
+
+    def test_refuses_settlement_records_without_the_filler_acknowledgement(self):
+        for language in ("javascript", "python"):
+            self.entry = {"id": f"{language}-queue", "language": language, "native_entry": "queue",
+                          "symbols": list(coverage.GUEST_QUEUE_SYMBOLS[language])}
+            config = {**self.config, "feature": language}
+            report = self.report(config)
+            settled = list(itertools.chain(*report["observation"]["events"][1]["guest_queue"]["settlement"][
+                "deliveries"]["primitive-guest-q0"]))
+            for index, row in enumerate(report["records"]):
+                decisions = coverage.GUEST_QUEUE_SYMBOLS[language][row["symbol"]]
+                if "ack" not in decisions:
+                    continue
+                selected = [delivery for delivery in settled
+                            if delivery["decision"] in decisions and delivery["id"] != "filler"]
+                changed = copy.deepcopy(report)
+                for outcome in ("expected", "observed"):
+                    changed["records"][index][outcome]["result_sha256"] = coverage.sha(coverage.compact_json(selected))
+                with self.subTest(symbol=row["symbol"]), self.assertRaisesRegex(coverage.CoverageError, "does not bind"):
+                    self.check(changed, config)
+
+    def test_refuses_ledger_records_unbound_to_the_receipt_or_settlement(self):
+        self.refuse([(("records", 0, "observed", "result_sha256"), "f" * 64), (("records", 0, "proof"), "none"),
+                     (("records", 1, "expected", "state_sha256"), "f" * 64), (("records", 1, "proof"), "quorum"),
+                     (("records", 4, "identity"), "queue-settlement/primitive-guest-q1/cellar.Batch.ack_all")],
+                    "does not bind")
+        self.refuse([(("records", 4), self.REMOVE)], "record each public symbol once")
+
+    def test_shares_the_native_queue_group_and_voter_checks(self):
+        groups = ("observation", "groups")
+        self.refuse([(groups + (2,), self.REMOVE)], "separate probe, source and dead-letter histories")
+        report = copy.deepcopy(self.valid)
+        extra = dict(report["observation"]["processes"][0], id="f" * 64, disk="disk-extra", cgroup="cgroup-extra")
+        report["observation"]["processes"].append(extra)
+        report["observation"]["groups"][1]["voters"] = [*self.voters[:2], extra["id"]]
+        with self.assertRaisesRegex(coverage.CoverageError, "every group on the same three voters"):
+            self.check(report)
+
+
+class GuestArchiveRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = coverage.PYTHON_STORAGE_ENTRY
+        self.config = {"backend": "cell-group-raft", "feature": "python", "image": "materialized",
+                       "namespace": "unmanaged", "minimum": "s3", "occupancy": 1, "path": "sdk", "provider": "none"}
+        self.revision = "a" * 40
+        self.case = "primitives_storage_sql_kv_atomicity"
+        voters = [f"{index:064x}" for index in range(1, 4)]
+        self.binaries = {role: {"artifact": {"sha256": "b" * 64}} for role in coverage.ROLES}
+        self.faults = {"commit-reply-lost", "same-id-reconciled"}
+        self.observation = {
+            "format": 1, "platform": "docker", "source_revision": self.revision, "case": self.case,
+            "configuration": self.config,
+            "binaries": {role: binary["artifact"]["sha256"] for role, binary in self.binaries.items()},
+            "groups": [{"history": history, "cells": 1, "voters": voters} for history in (GUEST_PRIMARY, GUEST_PEER)],
+            "processes": [{"id": process, "disk": f"disk-{process}", "cgroup": f"cgroup-{process}",
+                           "cpu_millis": 1000, "memory_bytes": 1024**3, "voter_sha256": "b" * 64}
+                          for process in voters],
+            "events": [{"sequence": seq, "kind": kind, "subjects": ["cells/one/original"],
+                        "guest_archive": guest_archive_cut(stage, voters, slot, count, writes, self.config)}
+                       for seq, kind, stage, slot, count, writes in (
+                           (1, "commit-reply-lost", "original", 2, 2, 1),
+                           (2, "same-id-reconciled", "later", 1, 6, 2))],
+        }
+        self.ledger = {"records": []}
+        for name, operation, count, writes in (("apply", "original", 2, 1), ("sync", "original", 2, 1),
+                                               ("put_json", "original", 2, 1), ("delete", "next", 6, 2)):
+            symbol = f"cellar.Storage.{name}"
+            self.ledger["records"].append({"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
+                                           "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}})
+
+    def check(self, observation):
+        archive = coverage.guest_archive_retry_profile(self.entry, "retry", self.config)
+        coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case, self.faults,
+                                    guest_archive=archive)
+        coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": self.entry},
+                                            "retry", self.config)
+
+    def test_managed_s3_requires_both_exact_cuts(self):
+        self.config.update(namespace="managed", image="extents", occupancy=2)
+        for group in self.observation["groups"]:
+            group["cells"] = 2
+        for event in self.observation["events"]:
+            event["guest_archive"]["cut"].update(image="extents", cells=2)
+        self.check(self.observation)
+
+        for event in self.observation["events"]:
+            with self.subTest(event=event["kind"]):
+                cut = event.pop("guest_archive")
+                with self.assertRaisesRegex(coverage.CoverageError, "Invalid fault event fields"):
+                    self.check(self.observation)
+                event["guest_archive"] = cut
+
+    def test_archive_cuts_bind_both_public_write_results(self):
+        self.check(self.observation)
+        self.ledger["records"][-1]["observed"]["result_sha256"] = guest_result(2, 1)
+        with self.assertRaisesRegex(coverage.CoverageError, "matching public delete result"):
+            self.check(self.observation)
+
+    def test_javascript_requires_apply_and_sync_from_both_cuts(self):
+        self.entry = coverage.NODE_STORAGE_ENTRY
+        self.config["feature"] = "javascript"
+        self.ledger["records"] = [
+            {"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
+             "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}}
+            for operation, count, writes in (("original", 2, 1), ("next", 6, 2))
+            for symbol in ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+        ]
+        self.check(self.observation)
+        for row in self.ledger["records"][2:]:
+            with self.subTest(symbol=row["symbol"]):
+                outcome = row["observed"]
+                rightful_digest = outcome["result_sha256"]
+                outcome["result_sha256"] = guest_result(2, 1)
+                with self.assertRaisesRegex(coverage.CoverageError, "matching public (apply|sync) result"):
+                    self.check(self.observation)
+                outcome["result_sha256"] = rightful_digest
+        self.ledger["records"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "matching public sync result"):
+            self.check(self.observation)
+
+    def test_refuses_duplicate_wrong_and_mislabeled_cuts(self):
+        original = self.observation["events"][0]["guest_archive"]
+        for field, value, error in (
+                ("cut_sha256", original["cut"]["cut_sha256"], "distinct and ordered"),
+                ("index", original["cut"]["index"], "distinct and ordered"),
+                ("cell", f"StorageProbe:{'b' * 64}", "same named cell"),
+                ("group", "6" * 32, "selected physical history"),
+                ("image", "extents", "wrong stage, deployment or logical state"),
+                ("stage", "original", "wrong stage, deployment or logical state")):
+            with self.subTest(field=field):
+                observation = copy.deepcopy(self.observation)
+                observation["events"][1]["guest_archive"]["cut"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, error):
+                    self.check(observation)
+        observation = copy.deepcopy(self.observation)
+        later = observation["events"][1]["guest_archive"]
+        later["cut"]["slot"] = original["cut"]["slot"]
+        later["observer"] = original["observer"]
+        with self.assertRaisesRegex(coverage.CoverageError, "independently observed voters"):
+            self.check(observation)
+        del observation["events"][1]["guest_archive"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid fault event fields"):
+            self.check(observation)
 
 
 class CoverageTests(unittest.TestCase):
@@ -118,8 +847,11 @@ class CoverageTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.revision = "a" * 40
         package = coverage.ROOT / coverage.PACKAGE
-        tasks = json.loads((package / "tasks.json").read_bytes())["tasks"]
-        cls.cases = {case["name"] for task in tasks if task["id"] == "CG-17" for case in task["test_cases"]}
+        tasks = json.loads((package / "tasks.json").read_bytes())
+        task = next(task for task in tasks["tasks"] if task["id"] == "CG-17")
+        task["test_cases"] = [case for case in task["test_cases"] if case["name"] not in UNSPECIFIED_CASES]
+        cls.tasks = cls.encode(tasks)
+        cls.cases = {case["name"] for case in task["test_cases"]}
         cls.contracts = {name: (package / name).read_bytes() for name in coverage.CONTRACTS}
         # Only this synthetic fixture uses a reviewed catalogue. The checked-in
         # partial inventory must refuse even this otherwise complete report.
@@ -131,14 +863,30 @@ class CoverageTests(unittest.TestCase):
         cls.guest_files = {name: source.encode() for name, source in coverage.NODE_STORAGE_FILES.items()}
         cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.guest_files[name])}
                           for name, source in coverage.NODE_STORAGE_FILES.items())
+        descriptor = {"handlers": {}, "distributions": []}
+        cls.python_files = {"app.py": b"# simulated application\n", "schema.sql": b"-- simulated schema\n",
+                            "python_descriptor.json": cls.encode(descriptor)}
+        cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.python_files[name])}
+                          for name, source in coverage.PYTHON_STORAGE_INPUTS.items())
+        cls.python_files["python-inventory.json"] = cls.encode({
+            "format": 1, "version": "3.14.5", "target": "aarch64-unknown-linux-gnu",
+            "soabi": "cpython-314-aarch64-linux-gnu", "home": "/usr/local",
+            "executable": "/usr/local/bin/python3.14", "module_paths": [],
+            "source": {"filename": "app.py", "sha256": coverage.sha(cls.python_files["app.py"]),
+                       "descriptor": descriptor["handlers"], "distributions": descriptor["distributions"]},
+            "files": {"python-runtime": "a" * 64}, "prerequisites": {"native-host": "b" * 64},
+        })
+        packages = {
+            "javascript-application": coverage.pack_node_storage(cls.guest_files),
+            "python-application": coverage.pack_storage(cls.python_files, coverage.PYTHON_STORAGE_FILES, "CPython"),
+        }
         cls.expected = dict(coverage.cells(cls.inventory))
         cls.binaries = {}
         for feature in coverage.FEATURES:
             cls.binaries[feature] = {}
             for role in ("application", "voter", "cli", "test"):
                 ident = f"{feature}-{role}"
-                data = (coverage.pack_node_storage(cls.guest_files) if ident == "javascript-application"
-                        else f"synthetic {feature} {role}".encode())
+                data = packages.get(ident, f"synthetic {feature} {role}".encode())
                 cls.binaries[feature][role] = {
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
                     "artifact": cls.put(f"bin/{ident}", data),
@@ -150,6 +898,10 @@ class CoverageTests(unittest.TestCase):
             binaries = cls.binaries[config["feature"]]
             process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
             range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
+            guest_archive = coverage.guest_archive_retry_profile(entry["id"], scenario, config)
+            guest_sql = coverage.guest_sql_child_retry_profile(entry["id"], scenario, config)
+            guest_named = coverage.guest_named_child_retry_profile(entry["id"], scenario, config)
+            guest_queue = coverage.guest_queue_retry_profile(entry, scenario, config)
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
@@ -172,12 +924,26 @@ class CoverageTests(unittest.TestCase):
                     if event["kind"] in coverage.CLOCK_DIRECTIONS:
                         event["subjects"] = process_ids[:1]
                         event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
-            queue = entry["id"] == "queue" and raft
+            if guest_archive or guest_sql or guest_named:
+                observations["processes"] = observations["processes"][:3]
+                for group, history in zip(observations["groups"], (GUEST_PRIMARY, GUEST_PEER), strict=True):
+                    group["history"] = history
+                    group["voters"] = process_ids[:3]
+            if guest_queue:
+                observations["processes"] = observations["processes"][:3]
+            queue = entry.get("native_entry", entry["id"]) == "queue" and raft
             if queue and scenario in {"retry", "clock"}:
                 observations["groups"] = [
                     {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
                      "cells": config["occupancy"]}
                     for index, name in enumerate(("probe", "queue", "dlq"))
+                ]
+            event_retry = entry["id"] in coverage.EVENT_REPLAYS and scenario == "retry" and raft
+            if event_retry:
+                observations["groups"] = [
+                    {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
+                     "cells": config["occupancy"]}
+                    for index, name in enumerate(("probe", "events", "catalog"))
                 ]
             if "voter-replaced" in faults:
                 for group in observations["groups"]:
@@ -192,6 +958,77 @@ class CoverageTests(unittest.TestCase):
                 records.append({"symbol": symbol, "identity": f"original-{index}-{number}",
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
+            sql_child = guest_sql_child_witness(process_ids) if guest_sql else None
+            if sql_child is not None and config["minimum"] == "s3":
+                sql_child["s3"] = guest_s3_child_witness(sql_child, process_ids, config, named=False)
+            replay = ((coverage.GUEST_SQL_SYMBOLS[entry["id"]], "committed") if guest_sql
+                      else (coverage.EVENT_REPLAYS[entry["id"]], "committed") if event_retry
+                      else coverage.sql_kv_reply_record(entry["id"], config["path"]))
+            if replay and scenario in ("retry", "leader"):
+                symbol, kind = replay
+                if sql_child:
+                    command = f"named-child/{sql_child['client']}/{sql_child['sequence']}"
+                else:
+                    command = "cells/one/original" if guest_archive else f"lost-write-{index}"
+                recorded = {"outcome": kind, "result_sha256": guest_result(2, 1) if guest_archive else "a" * 64,
+                            "state_sha256": "b" * 64, "error_code": None}
+                records.append({"symbol": symbol, "identity": f"{command}/{symbol}",
+                                "expected": recorded, "observed": recorded,
+                                "proof": config["minimum"] if kind == "committed" else "none",
+                                "duplicate_commits": 0})
+                if (entry["id"], scenario) == (coverage.NODE_STORAGE_ENTRY, "retry"):
+                    sync = "@cellar/sdk::Context.storage.sync"
+                    records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
+                    if guest_archive:
+                        later = {**recorded, "result_sha256": guest_result(6, 2)}
+                        for write_symbol in (symbol, sync):
+                            records.append({**records[-1], "symbol": write_symbol,
+                                            "identity": f"cells/one/next/{write_symbol}",
+                                            "expected": later, "observed": later})
+                if (entry["id"], scenario) == (coverage.PYTHON_STORAGE_ENTRY, "retry"):
+                    later = "cells/one/next" if guest_archive else f"next-{index}"
+                    for op, name in ((command, "sync"), (command, "put_json"), (later, "delete")):
+                        extra = f"cellar.Storage.{name}"
+                        row = {**records[-1], "symbol": extra, "identity": f"{op}/{extra}"}
+                        if guest_archive and name == "delete":
+                            outcome = {**row["observed"], "result_sha256": guest_result(6, 2)}
+                            row.update(expected=outcome, observed=outcome)
+                        records.append(row)
+                ordered = [event for event in observations["events"]
+                           if event["kind"] not in ("commit-reply-lost", "same-id-reconciled")]
+                ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})
+                ordered.append({"kind": "same-id-reconciled", "subjects": [command]})
+                if guest_archive:
+                    ordered[0]["guest_archive"] = guest_archive_cut("original", process_ids, 2, 2, 1, config)
+                    ordered[-1]["guest_archive"] = guest_archive_cut("later", process_ids, 1, 6, 2, config)
+                if sql_child:
+                    ordered[0]["guest_sql_child"] = sql_child
+                    ordered[-1]["guest_sql_child"] = sql_child
+                    records = records[-1:]
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                observations["events"] = ordered
+            if event_retry and entry["id"] == "event-stream":
+                events = observations["events"]
+                events.append({"sequence": len(events) + 1, "kind": "successor-selected",
+                               "subjects": process_ids[:3], "redeploy": successor_cut(process_ids[:3])})
+                records.append(successor_record())
+            if event_retry and entry["id"] == "outbox-inbox" and config["path"] == "sdk":
+                append = f"52434231{'d' * 24}:4"
+                ordered = observations["events"]
+                ordered.insert(0, {"kind": "stream-append-reply-lost", "subjects": [append]})
+                ordered.append({"kind": "stream-append-receipt-replayed", "subjects": [append]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                symbol = "cellar::sdk::Storage::emit"
+                recorded = {"outcome": "committed", "result_sha256": "a" * 64, "state_sha256": "a" * 64,
+                            "error_code": None}
+                records.append({"symbol": symbol, "identity": f"{append}/{symbol}", "expected": recorded,
+                                "observed": recorded, "proof": config["minimum"], "duplicate_commits": 0})
+            if guest_named:
+                observations["events"], records = guest_named_child_rows(entry["id"], process_ids[:3], config)
+            if guest_queue:
+                observations["events"], records = guest_queue_rows(entry["language"], process_ids[:3], config)
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
                 clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]
@@ -237,7 +1074,7 @@ class CoverageTests(unittest.TestCase):
                     event["sequence"] = sequence
             if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
                 parent = f"held-sql-parent-{index}"
-                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 1,
+                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 2,
                                "result_sha256": coverage.sha(b""), "state_sha256": coverage.sha(b"1")}
                 records.append({"symbol": "cellar::sdk::sql::PreparedStatement::run", "identity": parent,
                                 "expected": interrupted, "observed": interrupted,
@@ -248,17 +1085,32 @@ class CoverageTests(unittest.TestCase):
                 ordered.insert(kill + 2, {"kind": "parent-interrupted", "subjects": [parent]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
-            if (entry["id"], scenario, config["path"]) == ("kv-operator-revisions", "leader", "admin"):
+            if (entry["id"], config["path"]) == ("kv-operator-revisions", "admin") and scenario in ("retry", "leader"):
                 revision = f"cg1:{'a' * 64}:2"
+                size = coverage.KV_OPERATOR_VALUE_BYTES
+                cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
+                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}"
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
-                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                records = [row for row in records if row["symbol"] != "cellar::sdk::kv::EditIdentity"]
+                records.append({"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
                                 "expected": outcome, "observed": outcome,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
-                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
-                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [revision]})
-                ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
+                if scenario == "retry":
+                    ordered[:] = [
+                        {"kind": "commit-reply-lost", "subjects": [identity]},
+                        {"kind": "kv-edit-reply-lost", "subjects": [cut]},
+                        {"kind": "kv-edit-receipt-replayed", "subjects": [cut]},
+                        {"kind": "kv-edit-conflict-refused", "subjects": [identity]},
+                        {"kind": "kv-revision-recovered", "subjects": [cut]},
+                        {"kind": "same-id-reconciled", "subjects": [identity]},
+                    ]
+                else:
+                    kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                    ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [cut]})
+                    ordered.append({"kind": "kv-edit-receipt-replayed", "subjects": [cut]})
+                    ordered.append({"kind": "kv-revision-recovered", "subjects": [cut]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
             if (entry["id"], scenario) == ("kv-binding", "leader"):
@@ -267,9 +1119,10 @@ class CoverageTests(unittest.TestCase):
                 events.append({"sequence": len(events) + 1, "kind": "kv-retained-readback",
                                "subjects": [process_ids[3]]})
             if (entry["id"], scenario, config["backend"]) == ("kv-binding", "clock", "cell-group-raft"):
-                clock_events, clock_rows = kv_clock_fixture(config["path"], process_ids[:3])
                 observations["groups"][1]["history"] = "kv/range-b/initial"
                 observations["groups"][1]["voters"] = process_ids[:3]
+                clock_events, clock_rows = kv_clock_fixture(
+                    config["path"], process_ids[:3], observations["groups"][1]["history"])
                 observations["events"] = clock_events
                 records.extend(clock_rows)
             ledger = {**header, "records": records,
@@ -279,12 +1132,16 @@ class CoverageTests(unittest.TestCase):
             test = binaries["test"]["artifact"]["path"]
             events = [docker_event("container", "create", process_ids[0],
                                    **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
+            clock_confirmation = None
             for event in observations["events"]:
                 kind = event["kind"]
+                if (entry["id"], scenario) == ("kv-binding", "clock"):
+                    if kind in {"timer-recovered", "kv-ttl-rearmed"}:
+                        clock_confirmation = event["sequence"]
+                    elif kind in coverage.KV_TTL_READBACKS:
+                        clock_confirmation = None
                 if kind in coverage.CLOCK_DIRECTIONS:
-                    events.append(docker_event("runner-clock", "offset", event["subjects"][0],
-                                               before=str(event["clock"]["offset_before_ms"]),
-                                               after=str(event["clock"]["offset_after_ms"])))
+                    events.append(clock_journal_event(event, clock_confirmation or event["sequence"]))
                 elif kind in coverage.RUSTFS_RULES:
                     events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
                                                **{coverage.ROLE_LABEL: "rustfs"}))
@@ -424,6 +1281,43 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "preceding lost reply for the same identity"):
             self.verify(report)
 
+    def test_sql_kv_fault_events_cannot_borrow_an_unrelated_operation(self):
+        for entry, path in (("sql-binding", "sdk"), ("sql-binding", "native"), ("sql-binding", "axum"),
+                            ("kv-binding", "sdk"), ("kv-binding", "native"), ("kv-binding", "axum"),
+                            ("kv-stateless-identity", "native"), ("kv-stateless-identity", "axum")):
+            with self.subTest(entry=entry, path=path):
+                report = self.report()
+                run = self.edit_run(report, lambda row: row["cell"].startswith(f"{entry}/retry/")
+                                    and row["configuration"]["path"] == path)
+
+                def borrow_identity(value):
+                    for event in value["events"]:
+                        if event["kind"] in ("commit-reply-lost", "same-id-reconciled"):
+                            event["subjects"] = ["another-command"]
+
+                self.mutate_artifact(run, "observations", borrow_identity)
+                with self.assertRaisesRegex(coverage.CoverageError, "replay identity lacks"):
+                    self.verify(report)
+
+    def test_sql_kv_leader_reply_must_reconcile_after_the_retained_restart(self):
+        for entry in ("sql-binding", "kv-binding"):
+            with self.subTest(entry=entry):
+                report = self.report()
+                run = self.edit_run(report, lambda row: row["cell"].startswith(f"{entry}/leader/")
+                                    and row["configuration"]["path"] == "axum")
+
+                def recover_too_early(value):
+                    events = value["events"]
+                    early = next(event for event in events if event["kind"] == "same-id-reconciled")
+                    events.remove(early)
+                    events.insert(1, early)
+                    for sequence, event in enumerate(events, 1):
+                        event["sequence"] = sequence
+
+                self.mutate_artifact(run, "observations", recover_too_early)
+                with self.assertRaisesRegex(coverage.CoverageError, "scheduled faults"):
+                    self.verify(report)
+
     def test_report_and_binary_provenance_are_checked(self):
         report = self.report()
         report["source_inputs_sha256"] = "0" * 64
@@ -454,6 +1348,16 @@ class CoverageTests(unittest.TestCase):
         canonical = coverage.pack_node_storage(self.guest_files)
         application["artifact"] = self.put("bin/noncanonical-application.tar", canonical + b"extra")
         with self.assertRaisesRegex(coverage.CoverageError, "Noncanonical Node storage package archive"):
+            self.verify(report)
+
+    def test_python_storage_report_checks_package_bytes_against_source(self):
+        report = self.report()
+        self.edit_run(report, lambda run: run["cell"].startswith(coverage.PYTHON_STORAGE_ENTRY + "/"))
+        application = next(binary for binary in report["binaries"] if binary["id"] == "python-application")
+        altered = coverage.pack_storage({**self.python_files, "app.py": b"different program"},
+                                        coverage.PYTHON_STORAGE_FILES, "CPython")
+        application["artifact"] = self.put("bin/altered-python-application.tar", altered)
+        with self.assertRaisesRegex(coverage.CoverageError, "CPython storage package differs from committed source"):
             self.verify(report)
 
     def test_skipped_failed_and_zero_selected_tests_refuse(self):
@@ -592,6 +1496,24 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_reviewed_catalog_needs_cells_for_every_case_but_the_verifiers(self):
+        moved = json.loads(self.contracts["primitive-inventory.json"])
+        next(entry for entry in moved["entries"] if entry["id"] == "workflow").update(
+            case="primitives_event_stream_outbox_inbox_replay")
+        planned = self.cases | UNSPECIFIED_CASES
+        for name, inventory, cases in (("entry moved off its only case", moved, self.cases),
+                                       ("planned case without cells", self.inventory, planned)):
+            contracts = dict(self.contracts)
+            contracts["primitive-inventory.json"] = self.encode(inventory)
+            with self.subTest(name), self.assertRaisesRegex(coverage.CoverageError, "without required cells"):
+                coverage.load_contracts(contracts, cases)
+        # The fixture plans the verifier's own cases without cells, and a
+        # partial catalog may still lack the rest.
+        self.assertLessEqual(coverage.VALIDATOR_CASES, self.cases)
+        contracts = dict(self.contracts)
+        contracts["primitive-inventory.json"] = self.encode(dict(self.inventory, status="partial"))
+        coverage.load_contracts(contracts, planned)
+
     def test_component_owner_catalog_remains_bounded(self):
         for count in (64, 65):
             contracts = dict(self.contracts)
@@ -610,8 +1532,7 @@ class CoverageTests(unittest.TestCase):
         root = self.root / "source"
         package = root / coverage.PACKAGE
         package.mkdir(parents=True)
-        source_package = coverage.ROOT / coverage.PACKAGE
-        (package / "tasks.json").write_bytes((source_package / "tasks.json").read_bytes())
+        (package / "tasks.json").write_bytes(self.tasks)
         inventory = copy.deepcopy(self.inventory)
         for path in inventory["sdk_roots"]:
             self.put(f"source/{path}", b"pub use existing::Api;\n")
@@ -712,7 +1633,8 @@ class ExportAuditTests(unittest.TestCase):
         "codecs": ["cellar::sdk::primitives", "cellar::sdk::primitives::web", "cellar::sdk::web",
                    "cellar::sdk::web::Request", "cellar::sdk::web::Request::new", "cellar::sdk::web::Request::url"],
         "container": ["cellar_container::ControllerProvider", "cellar_container::ControllerProvider::new",
-                      "cellar_container::controller", "cellar_container::controller::Reply"],
+                      "cellar_container::controller", "cellar_container::controller::Reply",
+                      "cellar_container::Rules", "cellar_container::Rules::new"],
     }
 
     def setUp(self):
@@ -741,11 +1663,16 @@ class ExportAuditTests(unittest.TestCase):
         self.container.use(self.container.root, "controller::Reply", "Reply", reply, visibility="crate")
         self.provider = provider
         self.logic, self.ltx = Rustdoc("cellar_logic"), Rustdoc("cellar_ltx")
+        self.egress = Rustdoc("cellar_egress")
+        rules = self.egress.struct(self.egress.root, "Rules", methods=("new",))
+        self.container.use(self.container.root, "cellar_egress::Rules", "Rules",
+                           self.container.foreign(self.egress, rules))
         self.inventory = {"entries": [{"id": key, "symbols": list(symbols)} for key, symbols in self.SYMBOLS.items()],
                           "unclassified": []}
 
     def docs(self):
-        return {doc.crate: doc.json() for doc in (self.cellar, self.container, self.native, self.logic, self.ltx)}
+        return {doc.crate: doc.json()
+                for doc in (self.cellar, self.container, self.native, self.logic, self.ltx, self.egress)}
 
     def audit(self, inventory=None, modes=None):
         docs = self.docs()
@@ -891,10 +1818,10 @@ class ExportAuditTests(unittest.TestCase):
         macos = Rustdoc("cellar_ltx", "aarch64-apple-darwin").json()
         with self.assertRaisesRegex(coverage.CoverageError, "Mixed rustdoc targets"):
             coverage.audit_exports(self.inventory, lambda mode: {**data, "cellar_ltx": macos})
-        egress = Rustdoc("cellar_egress")
-        self.cellar.use(self.sdk, "cellar_egress::Helper", "Helper",
-                        self.cellar.foreign(egress, egress.function(egress.root, "Helper")))
-        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_egress"):
+        other = Rustdoc("cellar_other")
+        self.cellar.use(self.sdk, "cellar_other::Helper", "Helper",
+                        self.cellar.foreign(other, other.function(other.root, "Helper")))
+        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_other"):
             self.audit()
 
     def test_generation_exposes_unstable_options_only_to_rustdoc(self):
@@ -1088,6 +2015,98 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
             coverage.check_queue_groups(observations, entry, "retry", config)
 
+    def test_event_retry_needs_its_own_stream_groups_and_one_replayed_command(self):
+        for entry_id, symbol in coverage.EVENT_REPLAYS.items():
+            records = [{"symbol": symbol, "identity": f"c:1/{symbol}", "observed": {"outcome": "committed"}}]
+            observation = {"groups": [{"history": name} for name in ("probe/a/1", "events/b/1", "catalog/c/1")],
+                           "events": [{"kind": kind, "subjects": ["c:1"]}
+                                      for kind in ("commit-reply-lost", "same-id-reconciled")]}
+            entry, config = {"id": entry_id}, {"backend": "cell-group-raft"}
+
+            def check():
+                coverage.check_event_retry({"records": records}, observation, entry, "retry", config)
+
+            check()
+            for change, expected in (
+                    (lambda: observation["groups"][2].update(history="catalog/b/2"), "stream and catalog histories"),
+                    (lambda: observation["events"].reverse(), "precede the replay"),
+                    (lambda: observation["events"][1].update(subjects=["d:1"]), "one original command"),
+                    (lambda: records[0].update(identity=f"d:1/{symbol}"), "original committed command")):
+                saved = copy.deepcopy((observation, records))
+                change()
+                with self.subTest(entry_id, expected=expected), \
+                        self.assertRaisesRegex(coverage.CoverageError, expected):
+                    check()
+                observation, records = saved
+
+    def test_stream_successor_needs_every_voter_on_the_successor_under_its_admitted_schemas(self):
+        voters = ["p1", "p2", "p3"]
+        observation = {"groups": [{"history": "events/b/1", "voters": list(voters)}],
+                       "events": [{"kind": kind, "subjects": ["c:1"]}
+                                  for kind in ("commit-reply-lost", "same-id-reconciled")]
+                       + [{"kind": "successor-selected", "subjects": list(voters), "redeploy": successor_cut(voters)}]}
+        records = [successor_record()]
+        entry, config = {"id": "event-stream"}, {"backend": "cell-group-raft"}
+
+        def check():
+            coverage.check_stream_successor({"records": records}, observation, entry, "retry", config)
+
+        def cut():
+            return observation["events"][2]["redeploy"]
+
+        check()
+        coverage.check_stream_successor({"records": []}, observation, {"id": "outbox-inbox"}, "retry", config)
+        for change, expected in (
+                (lambda: observation["events"].pop(), "one successor redeploy after the replay"),
+                (lambda: observation["events"].insert(1, observation["events"].pop()),
+                 "one successor redeploy after the replay"),
+                (lambda: cut().update(selection="initial"), "Invalid successor redeploy cut"),
+                (lambda: cut().update(started_ns=1), "Invalid successor redeploy cut"),
+                (lambda: cut().update(selected=cut()["retired"]), "Invalid successor redeploy cut"),
+                (lambda: cut().update(extra=1), "Invalid successor redeploy fields"),
+                (lambda: cut()["admitted"].pop("catalog"), "class schemas admitted before it"),
+                (lambda: cut()["voters"][1]["schemas"].update(events="0" * 64), "under its admitted schemas"),
+                (lambda: cut()["voters"][2].update(state="updating"), "under its admitted schemas"),
+                (lambda: cut()["voters"][0].update(resource=cut()["retired"]), "under its admitted schemas"),
+                (lambda: cut()["voters"].pop(), "restart every stream voter"),
+                (lambda: observation["events"][2].update(subjects=["p1", "p2", "p4"]), "restart every stream voter"),
+                (lambda: observation["groups"][0].update(voters=["p1", "p2", "p4"]), "restart every stream voter"),
+                (lambda: records[0].update(identity="admin/" + coverage.STREAM_SUCCESSOR),
+                 "lacks the successor's observation")):
+            saved = copy.deepcopy((observation, records))
+            change()
+            with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
+                check()
+            observation, records = saved
+
+    def test_stream_append_reply_loss_replays_one_original_receipt_on_the_sdk_cell(self):
+        symbol = "cellar::sdk::Storage::emit"
+        append = f"52434231{'d' * 24}:4"
+        records = [{"symbol": symbol, "identity": f"{append}/{symbol}", "observed": {"outcome": "committed"}}]
+        observation = {"events": [{"kind": kind, "subjects": [append]}
+                                  for kind in ("stream-append-reply-lost", "stream-append-receipt-replayed")]}
+        entry, config = {"id": "outbox-inbox"}, {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check():
+            coverage.check_stream_append_reply_loss({"records": records}, observation, entry, "retry", config)
+
+        check()
+        for change, expected in (
+                (lambda: observation["events"].reverse(), "precede the replay"),
+                (lambda: observation["events"].pop(), "precede the replay"),
+                (lambda: observation["events"][1].update(subjects=[f"52434231{'e' * 24}:4"]), "precede the replay"),
+                (lambda: [event.update(subjects=["c:4"]) for event in observation["events"]], "binding command"),
+                (lambda: records[0]["observed"].update(outcome="observed"), "committed note"),
+                (lambda: config.update(path="native"), "Only the sdk outbox cell")):
+            saved = copy.deepcopy((observation, records, config))
+            change()
+            with self.subTest(expected), self.assertRaisesRegex(coverage.CoverageError, expected):
+                check()
+            observation, records, config = saved
+        observation["events"].clear()
+        config["path"] = "axum"
+        check()
+
     def test_queue_owner_loss_requires_both_original_members_and_the_original_restart(self):
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
             ("queue-crash-lease", "m1"), ("queue-crash-lease", "m2"),
@@ -1158,23 +2177,78 @@ class RunCheckTests(unittest.TestCase):
 
     def test_kv_operator_replacement_requires_its_original_revision(self):
         revision = f"cg1:{'a' * 64}:2"
-        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+        size = coverage.KV_OPERATOR_VALUE_BYTES
+        payload = f"{size}/{coverage.sha(b'v' * size)}"
+        cut = f"{revision}/{payload}"
+        record = {"symbol": "cellar::sdk::kv::EditIdentity",
+                  "identity": f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}",
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
-            ("kv-edit-reply-lost", [revision]), ("leader-killed", ["old"]),
-            ("retained-restart", ["joined"]), ("kv-revision-recovered", [revision]))]
+            ("kv-edit-reply-lost", [cut]), ("leader-killed", ["old"]),
+            ("retained-restart", ["joined"]), ("kv-edit-receipt-replayed", [cut]),
+            ("kv-revision-recovered", [cut]))]
 
         def check():
-            coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
-                                                   {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
+            coverage.check_kv_operator_recovery({"records": [record]}, {"events": events},
+                                                {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
 
         check()
-        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3"]
+        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
         with self.assertRaisesRegex(coverage.CoverageError, "original qualified revision"):
             check()
-        events[-1]["subjects"] = [revision]
+        events[-1]["subjects"] = [f"{revision}/{size}/{'0' * 64}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "expected external value bytes"):
+            check()
+        events[0]["subjects"] = events[-1]["subjects"]
+        with self.assertRaisesRegex(coverage.CoverageError, "expected external value bytes"):
+            check()
+        events[0]["subjects"] = [cut]
+        events[-1]["subjects"] = [cut]
+        events[-2]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "original receipt"):
+            check()
+        events[-2]["subjects"] = [cut]
+        signed = record["identity"]
+        record["identity"] = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
+            check()
+        record["identity"] = signed
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
+
+    def test_kv_operator_retry_requires_same_signed_edit_and_conflict(self):
+        history = "a" * 64
+        revision = f"cg1:{history}:2"
+        identity = f"kv-edit/{history}/{'b' * 24}/1/{revision}"
+        size = coverage.KV_OPERATOR_VALUE_BYTES
+        cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
+        record = {"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
+                  "expected": {"outcome": "committed"}}
+        events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
+            ("commit-reply-lost", identity), ("kv-edit-reply-lost", cut),
+            ("kv-edit-receipt-replayed", cut), ("kv-edit-conflict-refused", identity),
+            ("kv-revision-recovered", cut), ("same-id-reconciled", identity))]
+
+        def check():
+            coverage.check_kv_operator_recovery({"records": [record]}, {"events": events},
+                                                {"id": "kv-operator-revisions"}, "retry", {"path": "admin"})
+
+        check()
+        events[3]["subjects"] = [f"kv-edit/{history}/{'c' * 24}/1/{revision}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "refuse changed input"):
+            check()
+        events[3]["subjects"] = [identity]
+        swapped = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
+        for index in (0, 3, 5):
+            events[index]["subjects"] = [swapped]
+        record["identity"] = swapped
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
+            check()
+        for index in (0, 3, 5):
+            events[index]["subjects"] = [identity]
+        record["identity"] = revision
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
 
     def test_kv_readback_requires_original_reads_and_the_restarted_voter(self):
@@ -1218,12 +2292,127 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "changed the original key"):
             check()
         events[-1]["subjects"] = ["case30/clock/native"]
-        records[1]["observed"]["result_sha256"] = coverage.sha(b"null")
-        with self.assertRaisesRegex(coverage.CoverageError, "newer value"):
+        absent = next(event["kv_ttl"] for event in events if event["kind"] == "kv-ttl-absent")
+        survived = events[-1]["kv_ttl"]
+        for sample, changes, message in (
+            (survived, {"voter": "follower"}, "sample the successor"),
+            (survived, {"wall_after_ms": 54_000}, "measured clock change"),
+            (absent, {"wall_after_ms": 24_000, "mono_after_ms": 2000}, "precede the original expiry"),
+            (survived, {"old_expiry_floor_ms": 25_000}, "retain its deadline"),
+            (survived, {"new_expiry_floor_ms": 30_000}, "before the new expiry"),
+        ):
+            with self.subTest(changes=changes):
+                original = sample.copy()
+                sample.update(changes)
+                with self.assertRaisesRegex(coverage.CoverageError, message):
+                    check()
+                sample.update(original)
+        # An otherwise valid time window cannot substitute an expiry that
+        # differs from the one on the ordinary public list read.
+        survived["new_expiry_floor_ms"] += 1000
+        with self.assertRaisesRegex(coverage.CoverageError, "rearmed value, metadata or reported expiry"):
+            check()
+        survived["new_expiry_floor_ms"] -= 1000
+        records[-1]["observed"]["result_sha256"] = coverage.sha(b"null")
+        with self.assertRaisesRegex(coverage.CoverageError, "rearmed value"):
+            check()
+
+    def test_kv_ttl_requires_the_same_joint_offset_and_a_continuous_voter_clock(self):
+        voters = ["original", "successor", "follower"]
+        events, records = kv_clock_fixture("native", voters)
+        observation = {"events": events, "groups": [{"history": "kv/group/initial", "voters": voters}]}
+
+        def check():
+            coverage.check_kv_clock_recovery(
+                {"records": records}, observation, {"id": "kv-binding"}, "clock",
+                {"backend": "cell-group-raft", "path": "native"})
+
+        check()
+        follower = events[-2]["clock"]
+        follower["offset_after_ms"] += 1
+        follower["wall_after_ms"] += 1
+        with self.assertRaisesRegex(coverage.CoverageError, "one common offset"):
+            check()
+        follower["offset_after_ms"] -= 1
+        follower["wall_after_ms"] -= 1
+        follower["offset_before_ms"] -= 1
+        follower["wall_before_ms"] -= 1
+        with self.assertRaisesRegex(coverage.CoverageError, "prior offset"):
+            check()
+
+    def test_kv_clock_witness_must_cover_every_key_before_the_rewind(self):
+        voters = ["original", "successor", "follower"]
+        events, records = kv_clock_fixture("native", voters)
+        groups = [{"history": "kv/group/initial", "voters": voters}]
+        readback = next(event["kv_ttl"] for event in events if event["kind"] == "kv-ttl-absent")
+        original = copy.deepcopy(readback["committed_expiry"])
+
+        def check():
+            coverage.check_kv_clock_recovery(
+                {"records": records}, {"events": events, "groups": groups},
+                {"id": "kv-binding"}, "clock", {"backend": "cell-group-raft", "path": "native"})
+
+        check()
+        for field, value, message in (
+            ("index", 87, "advance the group"),
+            ("cutoff_ms", None, "survived its committed cutoff"),
+            ("rows", ["absent", "absent", "permanent"], "survived its committed cutoff"),
+            ("rows", ["absent", {"expires_at": 23_900}, "absent"], "original key deadline"),
+            ("rows", ["absent", "absent"], "cover every public path"),
+        ):
+            with self.subTest(field=field, value=value):
+                readback["committed_expiry"] = copy.deepcopy(original)
+                readback["committed_expiry"]["witness"][field] = value
+                with self.assertRaisesRegex(coverage.CoverageError, message):
+                    check()
+        readback["committed_expiry"] = {**original, "observed_mono_ms": 1200}
+        with self.assertRaisesRegex(coverage.CoverageError, "precede the bounded rewind"):
+            check()
+        readback["committed_expiry"] = {**original, "history": "kv/group/other"}
+        with self.assertRaisesRegex(coverage.CoverageError, "original group history"):
+            check()
+
+    def test_kv_ttl_journal_requires_one_confirmation_per_coordinated_cut(self):
+        voters = ["original", "successor", "follower"]
+        events, _ = kv_clock_fixture("native", voters)
+        observation = {"events": events, "processes": [{"id": voter} for voter in voters]}
+        journal = []
+        batch = None
+        for event in events:
+            kind = event["kind"]
+            if kind in {"timer-recovered", "kv-ttl-rearmed"}:
+                batch = event["sequence"]
+            elif kind in coverage.KV_TTL_READBACKS:
+                batch = None
+            if kind in coverage.CLOCK_DIRECTIONS:
+                journal.append(clock_journal_event(event, batch or event["sequence"]))
+            elif kind in {"process-suspended", "process-resumed"}:
+                action = "pause" if kind == "process-suspended" else "unpause"
+                journal.append(docker_event("container", action, event["subjects"][0]))
+
+        def check():
+            coverage.check_journal(coverage.read_journal("\n".join(journal).encode()), observation)
+
+        check()
+        saved = journal[-1]
+        call = json.loads(saved)
+        call["timeNano"] += 1
+        journal[-1] = json.dumps(call)
+        with self.assertRaisesRegex(coverage.CoverageError, "one coordinated confirmation"):
+            check()
+        journal[-1] = saved
+        original = journal[-3:]
+        first_confirmation = json.loads(journal[-4])["timeNano"]
+        journal[-3:] = [json.dumps({**json.loads(line), "timeNano": first_confirmation}) for line in original]
+        with self.assertRaisesRegex(coverage.CoverageError, "after its preceding cut"):
+            check()
+        journal[-3:] = original
+        journal.append(clock_journal_event(events[-2], 99))
+        with self.assertRaisesRegex(coverage.CoverageError, "unobserved clock offset"):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
-        outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}
+        outcome = {"outcome": "interrupted", "checkpoints": 2, "state_sha256": coverage.sha(b"1")}
         records = [{"identity": "original-parent", "expected": outcome,
                     "symbol": "cellar::sdk::sql::PreparedStatement::run"}]
         events = [{"kind": "dependent-commit-observed", "subjects": ["original-parent"]},
@@ -1243,6 +2432,10 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
             check()
         events[0], events[1] = events[1], events[0]
+        outcome["checkpoints"] = 3
+        with self.assertRaisesRegex(coverage.CoverageError, "combined prepare/open and arm checkpoints"):
+            check()
+        outcome["checkpoints"] = 2
         outcome["state_sha256"] = coverage.sha(b"2")
         with self.assertRaisesRegex(coverage.CoverageError, "one dependent SQL commit"):
             check()
@@ -1286,6 +2479,36 @@ class RunCheckTests(unittest.TestCase):
             json.loads(line)["Action"] == "die" and json.loads(line)["Actor"]["ID"] == joining)]
         with self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
             self.check()
+
+    def test_retained_restart_can_follow_the_same_voters_verified_kill(self):
+        old, other = [process["id"] for process in self.observations["processes"][:2]]
+        killed = {"kind": "leader-killed", "subjects": [old]}
+        restarted = {"kind": "retained-restart", "subjects": [old]}
+        suspended = {"kind": "process-suspended", "subjects": [other]}
+        journal = [
+            self.event("container", "start", old),
+            self.event("container", "kill", old, signal="9"),
+            self.event("container", "die", old, exitCode="137"),
+        ]
+        start = self.event("container", "start", old)
+        pause = self.event("container", "pause", other)
+
+        def check(events, tail):
+            observation = {**self.observations, "events": events}
+            coverage.check_journal(coverage.read_journal("\n".join(journal + tail).encode()), observation)
+
+        check([killed, restarted], [start])
+        check([killed, suspended, restarted], [pause, start])
+        refused = (
+            ("no later start", [killed, restarted], []),
+            ("another voter started", [killed, restarted], [self.event("container", "start", other)]),
+            ("start reused", [killed, restarted, restarted], [start]),
+            ("start out of order", [killed, suspended, restarted], [start, pause]),
+            ("container destroyed", [killed, restarted], [self.event("container", "destroy", old), start]),
+        )
+        for description, events, tail in refused:
+            with self.subTest(description), self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
+                check(events, tail)
 
     def test_suspension_needs_the_same_voter_in_both_observations_and_docker_events(self):
         first, second = [process["id"] for process in self.observations["processes"][:2]]

@@ -3,6 +3,11 @@
 //! Resource-backed whole-group replacement through the public managed APIs.
 use super::*;
 use crate::managed_fixture::movement::*;
+use cellar::raft::hosting::{
+    CellGroupControllerError, CellGroupStartupError, LearnerActivation, NodeRaft,
+    RaftCellsOperator, RuntimeError,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::AtomicUsize;
 
 #[path = "cell_group_managed_discovery.rs"]
@@ -117,9 +122,11 @@ async fn replacement_with_store(
                     && config.shared.controller.checkpoints.is_none()
             );
             cluster.peers[index] = config.peers[0].clone();
-            cluster
-                .hosts
-                .push(node.start_raft_cells(config, services).await?);
+            cluster.hosts.push(
+                NodeRaft::new(&node)
+                    .start_raft_cells(config, services)
+                    .await?,
+            );
             cluster.nodes.push(node);
         }
         for (index, fixture) in cluster.fixtures.iter().enumerate() {
@@ -137,7 +144,7 @@ async fn replacement_with_store(
         let (seed, obsolete) = replace_with_source(&cluster, from_s3)
             .await
             .context("replacement lifecycle: selected movement and source verification")?;
-        let joined_boot = cluster.hosts[3]
+        let joined_boot = RaftCellsOperator::new(&cluster.hosts[3])
             .observe_node(TIMEOUT)
             .await?
             .fleet_boot
@@ -190,9 +197,11 @@ async fn replacement_with_store(
             .config(&node, LogOpenMode::Resume, 44 + i as u8)
             .await?;
         archives::configure(&mut config);
-        cluster
-            .hosts
-            .push(node.start_raft_cells(config, services).await?);
+        cluster.hosts.push(
+            NodeRaft::new(&node)
+                .start_raft_cells(config, services)
+                .await?,
+        );
         cluster.nodes.push(node);
         members.push(i as u64 + 1);
         if i == 3 {
@@ -242,7 +251,8 @@ async fn replacement_with_store(
                 .await?;
             ensure!(
                 value.served_by == MemberId::new(4)?
-                    && value.served_by_node == cluster.hosts[target].identity()
+                    && value.served_by_node
+                        == RaftCellsOperator::new(&cluster.hosts[target]).identity()
                     && value.result == [10_i64, 14][i].to_be_bytes()
             );
         }
@@ -251,13 +261,13 @@ async fn replacement_with_store(
         } else {
             index
         };
-        let source_node = cluster.hosts[source]
+        let source_node = RaftCellsOperator::new(&cluster.hosts[source])
             .observe_node(TIMEOUT)
             .await?
             .node
             .identity
             .node;
-        let result = cluster.hosts[target]
+        let result = RaftCellsOperator::new(&cluster.hosts[target])
             .activate_managed_learner_group(
                 group,
                 old_permit,
@@ -281,8 +291,20 @@ async fn replacement_with_store(
         );
         ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
         for host in &cluster.hosts {
-            ensure!(host.observe_node(TIMEOUT).await?.node.groups == 1);
-            ensure!(host.resource_usage().retained_manifest_cells == Some(2));
+            ensure!(
+                RaftCellsOperator::new(host)
+                    .observe_node(TIMEOUT)
+                    .await?
+                    .node
+                    .groups
+                    == 1
+            );
+            ensure!(
+                RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .retained_manifest_cells
+                    == Some(2)
+            );
         }
         Ok(())
     }
@@ -298,7 +320,7 @@ async fn verify_cold_joined_voter(
     seed: &SeededCells,
     prior: &FleetBootBinding,
 ) -> Result<()> {
-    let boot = host
+    let boot = RaftCellsOperator::new(host)
         .observe_node(TIMEOUT)
         .await?
         .fleet_boot
@@ -310,7 +332,7 @@ async fn verify_cold_joined_voter(
             && boot.process != prior.process
             && boot.epoch > prior.epoch
     );
-    let group = host.group(history)?;
+    let group = RaftCellsOperator::new(host).group(history)?;
     let before = group.observe(TIMEOUT).await?;
     let member = MemberId::new(4)?;
     ensure!(before.cells == 2 && before.replica.member == member && !before.status.ready);
@@ -331,7 +353,7 @@ async fn verify_cold_joined_voter(
             .await?;
         ensure!(
             stored.served_by == member
-                && stored.served_by_node == host.identity()
+                && stored.served_by_node == RaftCellsOperator::new(host).identity()
                 && stored.result == [9_i64, 13][index].to_be_bytes()
                 && stored
                     .version
@@ -355,12 +377,12 @@ async fn verify_cold_joined_voter(
         ensure!(
             refusal.refusal() == Some(&CommandFailure::VersionUnavailable)
                 || matches!(
-                    refusal.as_ref(),
-                    CellDispatchError::Runtime(
+                    dispatch_fault(refusal.as_ref()),
+                    Some(DispatchFault::Runtime(
                         RuntimeError::NotReady
                             | RuntimeError::NotLeader
                             | RuntimeError::DeadlineExceeded
-                    )
+                    ))
                 ),
             "unexpected cold-start read failure: {refusal:?}"
         );

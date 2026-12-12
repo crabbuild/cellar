@@ -3,6 +3,8 @@
 //! An admitted callback keeps its exact checkpoint while S3 output slots are held.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 #[derive(Clone, Copy, Debug)]
 pub enum End {
@@ -51,21 +53,27 @@ fn options(sequence: u64) -> Result<CommandOptions> {
 }
 
 fn expired(error: &CellDispatchError) -> bool {
-    match error {
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => true,
-        CellDispatchError::Execution(ExecutionError::Storage(error)) => error
+    match dispatch_fault(error) {
+        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded)) => true,
+        Some(DispatchFault::Execution(ExecutionError::Storage(error))) => error
             .downcast_ref::<CellDispatchError>()
             .is_some_and(expired),
         _ => false,
     }
 }
 
-async fn retired(host: &RaftCells) -> Result<()> {
+/// Wait until no SQL cell holds a writer. With `proofs`, exactly that many S3
+/// outputs must remain, and with none, every ordinary admission has drained.
+async fn retired(host: &RaftCells, proofs: Option<usize>) -> Result<()> {
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
-            let usage = host.resource_usage();
+            let usage = RaftCellsOperator::new(host).resource_usage();
+            let controller = &usage.host.controller;
             if usage.sql.as_ref().is_some_and(|sql| sql.active_cells == 0)
-                && usage.host.controller.archive_settlement.items == 1
+                && proofs.is_none_or(|proofs| {
+                    controller.archive_settlement.items == proofs
+                        && (proofs > 0 || controller.ordinary.items == 0)
+                })
             {
                 break;
             }
@@ -74,7 +82,7 @@ async fn retired(host: &RaftCells) -> Result<()> {
     })
     .await
     .with_context(|| {
-        let usage = host.resource_usage();
+        let usage = RaftCellsOperator::new(host).resource_usage();
         format!(
             "checkpoint retained admission after its waiter ended: SQL active={:?}, queued={:?}; archive={:?}; ordinary={:?}; retained_s3={}",
             usage.sql.as_ref().map(|sql| sql.active_cells),
@@ -174,12 +182,14 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
         let first = holder.receipt(request_for(1)?, TIMEOUT).await?;
         let second = holder.receipt(request_for(2)?, TIMEOUT).await?;
         ensure!(first.receipt().is_some() && second.receipt().is_some());
-        let usage = host.resource_usage().host.controller;
+        let usage = RaftCellsOperator::new(host).resource_usage().host.controller;
         ensure!(usage.archive_settlement.items == 2 && usage.archive_settlement.max_items == 2);
         eprintln!("checkpoint admission: extents={rooted} end={end:?} held_proofs=2");
         let request = options(1)?;
         let checkpoint = source.contract("Checkpoint")?;
         let mut pending = Box::pin(source.command(&checkpoint, b"{}".to_vec(), request.clone()));
+        // Issuing the command fixed its original deadline.
+        let deadline = cellar::asyncrt::mono_ms() + u64::try_from(request.timeout.as_millis())?;
         let observed = async {
             cellar::asyncrt::timeout(TIMEOUT, entered.notified()).await?;
             loop {
@@ -196,7 +206,7 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
             result = cellar::asyncrt::timeout(TIMEOUT, observed) => { result??; }
         }
         ensure!(calls.load(Ordering::Acquire) == 1 && continued.load(Ordering::Acquire) == 0);
-        ensure!(host.resource_usage().host.controller.archive_settlement.items == 2);
+        ensure!(RaftCellsOperator::new(host).resource_usage().host.controller.archive_settlement.items == 2);
         eprintln!("checkpoint admission: partial root committed, callback_calls=1 continued=0");
         ensure!(
             cellar::asyncrt::timeout(Duration::from_millis(50), pending.as_mut()).await.is_err(),
@@ -223,17 +233,22 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 ensure!(expired(error.cause.as_ref()), "checkpoint lost its typed original deadline: {error}");
                 ensure!(continued.load(Ordering::Acquire) == 0);
                 drop(first);
-                retired(host).await?;
-                ensure!(continued.load(Ordering::Acquire) == 0, "expired checkpoint resumed after healing");
+                retired(host, None).await?;
             }
             End::Cancel => {
                 drop(pending);
                 drop(first);
-                retired(host).await?;
+                // Dropping the response cancels nothing the controller
+                // admitted. The callback may take the released slot, but the
+                // held lease keeps its checkpoint unproven until the original
+                // deadline ends it.
+                let remaining = deadline.saturating_sub(cellar::asyncrt::mono_ms());
+                cellar::asyncrt::sleep(Duration::from_millis(remaining)).await;
+                retired(host, None).await?;
                 ensure!(continued.load(Ordering::Acquire) == 0, "cancelled callback resumed");
             }
             End::Close => {
-                let (closed, refused) = tokio::join!(host.close(), async {
+                let (closed, refused) = tokio::join!(RaftCellsOperator::new(host).close(), async {
                     let result = pending.await;
                     ensure!(result.is_err(), "closing owner produced S3 output");
                     ensure!(continued.load(Ordering::Acquire) == 0, "closed callback resumed");
@@ -248,7 +263,36 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 return Ok(());
             }
         }
+        // Past the original deadline, the effect owner settles the invocation
+        // in its receipt slot. The S3 proof of that settlement needs a new
+        // cut, which the shared verification lease holds back until its last
+        // consumer releases.
         drop(second);
+        let original = CellReceiptRequest {
+            id: request.id,
+            contract: checkpoint.clone(),
+            input: b"{}".to_vec(),
+            durability: Durability::S3,
+        };
+        let settled = binding_recovery::interrupted_receipt(&source, &original).await?;
+        ensure!(
+            settled == CommandFailure::Interrupted { command: request.id, checkpoints: 1 },
+            "expired checkpoint settled without its one committed root: {settled:?}"
+        );
+        let replay = source
+            .command(&checkpoint, b"{}".to_vec(), request)
+            .await
+            .err()
+            .context("expired checkpoint replayed as a completed invocation")?;
+        ensure!(
+            !replay.ambiguous && replay.cause.refusal() == Some(&settled),
+            "resend lost the settled interruption: {replay}"
+        );
+        ensure!(
+            calls.load(Ordering::Acquire) == 1 && continued.load(Ordering::Acquire) == 0,
+            "expired checkpoint resumed after healing"
+        );
+        retired(host, Some(0)).await?;
         Ok::<_, anyhow::Error>(())
     }).await.map_err(anyhow::Error::from).and_then(std::convert::identity);
     let joined =

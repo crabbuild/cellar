@@ -2,12 +2,17 @@
 
 //! Group-bound configuration entries and deterministic, authority-free replay.
 //! Raft progress changes only after the complete configuration/root write syncs.
-use super::GroupManifest;
+use super::{CellGroupQuorumMembership, GroupManifest};
 use crate::raft::{
-    member_state::{GroupMembership, JoiningMember},
+    completion::RuntimeError,
+    member_state::{GroupMembership, JoiningMember, RepairPlan, RepairStep},
     storage::LogError,
+    transport::{RaftTransport, UnmanagedRepairTransport, UnmanagedStandby},
 };
-use cellar_logic::{cell_group::GroupRoute, consensus::LogIndex};
+use cellar_logic::{
+    cell_group::GroupRoute,
+    consensus::{LogIndex, Term},
+};
 use protobuf::Message as _;
 use raft::{
     prelude::{ConfChangeV2, ConfState, Entry, EntryType},
@@ -15,6 +20,7 @@ use raft::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub(crate) const MAX_CHANGE_BYTES: usize = 40 * 1024;
 const MAX_CONTEXT_BYTES: usize = 36 * 1024;
@@ -44,6 +50,73 @@ fn binding(route: &GroupRoute) -> Result<[u8; 32], LogError> {
 #[derive(Clone, Debug)]
 pub struct CellGroupMembershipChange {
     pub(super) change: ConfChangeV2,
+    pub(super) unmanaged: Option<Box<UnmanagedRepairAppend>>,
+}
+
+/// Process-local admission data. Only the canonical membership change is
+/// replicated, so followers replay against the applied configuration alone.
+#[derive(Clone)]
+pub(super) struct UnmanagedRepairAppend {
+    term: Term,
+    revision: LogIndex,
+    deadline: u64,
+    // The transport routes lead back to this runtime. Keep only the
+    // synchronous registry-lock capability in the queued proposal.
+    transport: Arc<dyn UnmanagedRepairTransport>,
+    standby: Option<UnmanagedStandby>,
+}
+
+impl std::fmt::Debug for UnmanagedRepairAppend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnmanagedRepairAppend")
+            .field("term", &self.term)
+            .field("revision", &self.revision)
+            .field("deadline", &self.deadline)
+            .field("standby", &self.standby)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnmanagedRepairAppend {
+    fn for_observation(
+        observed: &CellGroupQuorumMembership,
+        transport: RaftTransport,
+        standby: Option<UnmanagedStandby>,
+        deadline: u64,
+    ) -> Result<Self, LogError> {
+        if !observed.root().is_active() || observed.membership().fleet_status().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            term: observed.barrier().term,
+            revision: observed.membership().revision(),
+            deadline,
+            transport: Arc::new(transport),
+            standby,
+        })
+    }
+
+    pub(super) fn append(
+        &self,
+        term: Term,
+        revision: LogIndex,
+        domain: &crate::asyncrt::DomainToken,
+        append: impl FnOnce() -> raft::Result<()>,
+    ) -> Result<raft::Result<()>, RuntimeError> {
+        if term != self.term || revision != self.revision {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        // The synchronous append owns this guard through the deadline check.
+        // The append must not call back into transport while it holds the lock.
+        let _routing = self
+            .transport
+            .lock_unmanaged_repair(self.standby.as_ref())?;
+        let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+        if now >= self.deadline {
+            return Err(RuntimeError::DeadlineExceeded);
+        }
+        Ok(append())
+    }
 }
 
 impl CellGroupMembershipChange {
@@ -55,7 +128,10 @@ impl CellGroupMembershipChange {
         };
         change.context = serde_json::to_vec(&intent).map_err(|_| invalid())?.into();
         validate(&change, route)?;
-        Ok(Self { change })
+        Ok(Self {
+            change,
+            unmanaged: None,
+        })
     }
 
     pub fn new(
@@ -143,6 +219,71 @@ impl CellGroupMembershipChange {
         let mut change = ConfChangeV2::default();
         membership.bind_managed_repair_step(&mut change, conf, id, step, authorization.permit())?;
         Self::wrap(route, change)
+    }
+
+    pub(crate) fn unmanaged_repair_start(
+        observed: &CellGroupQuorumMembership,
+        plan: &RepairPlan,
+        transport: RaftTransport,
+        standby: UnmanagedStandby,
+        deadline: u64,
+    ) -> Result<Self, LogError> {
+        if standby.history != observed.replica().scope
+            || standby.learner.is_some()
+            || standby.identity.node != plan.replacement.node
+            || standby.identity.disk != plan.replacement.disk
+        {
+            return Err(invalid());
+        }
+        let mut change = ConfChangeV2::default();
+        observed
+            .membership()
+            .bind_repair_start(&mut change, observed.configuration(), plan)?;
+        let mut change = Self::wrap(observed.root().route(), change)?;
+        change.unmanaged = Some(Box::new(UnmanagedRepairAppend::for_observation(
+            observed,
+            transport,
+            Some(standby),
+            deadline,
+        )?));
+        Ok(change)
+    }
+
+    pub(crate) fn unmanaged_repair_step(
+        observed: &CellGroupQuorumMembership,
+        plan: &RepairPlan,
+        started_at: LogIndex,
+        step: RepairStep,
+        transport: RaftTransport,
+        standby: Option<UnmanagedStandby>,
+        deadline: u64,
+    ) -> Result<Self, LogError> {
+        let repair = observed.membership().repair_status()?.ok_or_else(invalid)?;
+        if repair.plan != *plan
+            || repair.started_at != started_at
+            || observed.membership().revision() != repair.changed_at
+            || (step == RepairStep::PromoteAndRemove) != standby.is_some()
+            || standby.as_ref().is_some_and(|standby| {
+                standby.history != observed.replica().scope
+                    || standby.learner != Some(plan.replacement.member)
+                    || standby.identity.node != plan.replacement.node
+                    || standby.identity.disk != plan.replacement.disk
+            })
+        {
+            return Err(invalid());
+        }
+        let mut change = ConfChangeV2::default();
+        observed.membership().bind_repair_step(
+            &mut change,
+            observed.configuration(),
+            plan.id,
+            step,
+        )?;
+        let mut change = Self::wrap(observed.root().route(), change)?;
+        change.unmanaged = Some(Box::new(UnmanagedRepairAppend::for_observation(
+            observed, transport, standby, deadline,
+        )?));
+        Ok(change)
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -256,6 +397,7 @@ pub(crate) fn decode(entry: &Entry, route: &GroupRoute) -> Result<ConfChangeV2, 
 pub(crate) struct Transition {
     pub conf: ConfState,
     pub membership: GroupMembership,
+    pub unmanaged_repair: bool,
 }
 
 impl super::ManifestTree {
@@ -305,7 +447,7 @@ pub(crate) fn transition(
     if change.context.is_empty() && (before.voters_outgoing.is_empty() || !before.auto_leave) {
         return Err(invalid());
     }
-    membership.admit_group(&change, before, &route.history)?;
+    let unmanaged_repair = membership.admit_group(&change, before, &route.history)?;
     let mut tracker = ProgressTracker::new(1);
     restore_configuration(&mut tracker, 1, before).map_err(|_| invalid())?;
     let mut changer = Changer::new(&tracker);
@@ -320,5 +462,9 @@ pub(crate) fn transition(
     tracker.apply_conf(conf, progress, 1);
     let conf = tracker.conf().to_conf_state();
     let membership = membership.applied(&change, before, &conf, LogIndex::new(entry.index))?;
-    Ok(Transition { conf, membership })
+    Ok(Transition {
+        conf,
+        membership,
+        unmanaged_repair,
+    })
 }

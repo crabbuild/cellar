@@ -167,6 +167,26 @@ impl Host for BindingHost {
         Ok(route)
     }
 
+    fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+    ) -> anyhow::Result<Route> {
+        let owner = self.owner()?;
+        owner
+            .handle
+            .core
+            .host
+            .queue_redrive_route(source, configuration, scope, &owner.handle.core.log)
+            .map_err(|error| match error.refusal() {
+                Some(super::super::CommandFailure::UnsupportedCapability) => {
+                    super::super::CommandFailure::UnsupportedCapability.into()
+                }
+                _ => error.into(),
+            })
+    }
+
     fn read_route(
         &self,
         source: &CellHistory,
@@ -190,6 +210,22 @@ impl Host for BindingHost {
             method,
             &owner.handle.core.log,
         )?)
+    }
+
+    fn kv_read_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+        method: &str,
+    ) -> anyhow::Result<Option<Route>> {
+        let route = self.route(source, configuration, scope, method)?;
+        Ok(self
+            .owner()?
+            .handle
+            .core
+            .host
+            .kv_inline_read_route(&route, method)?)
     }
 
     fn query(&self, route: Route, input: Vec<u8>, timeout: Duration) -> HandlerFuture<RpcData> {
@@ -254,7 +290,7 @@ impl Host for BindingHost {
         })
     }
 
-    fn prove_prepare(
+    fn prove_binding_source(
         &self,
         source: binding_seal::PrepareSource,
         timeout: Duration,
@@ -282,6 +318,7 @@ impl Host for BindingHost {
                     },
                     CellQueryRouting::Automatic,
                     super::super::QueryAdmission::BindingPrepare(minimum),
+                    false,
                 )?
                 .response()
                 .await?;
@@ -415,6 +452,7 @@ impl Host for BindingHost {
         input: Vec<u8>,
         options: CommandOptions,
         admission: super::super::CommandAdmission,
+        arm: binding_seal::PrepareSource,
     ) -> HandlerFuture<CommandReceipt> {
         let prepared = require_framework_dispatch()
             .and_then(|()| self.owner())
@@ -425,9 +463,14 @@ impl Host for BindingHost {
                     CommandAdmission::Event => CommandAdmission::BindingEvent,
                     _ => anyhow::bail!(super::super::CommandFailure::UnsupportedCapability),
                 };
-                Ok(owner
-                    .cell(history)?
-                    .command_direct_admitted(&contract, input, options, admission))
+                Ok(owner.cell(history)?.command_retaining_admitted(
+                    &contract,
+                    input,
+                    options,
+                    None,
+                    admission,
+                    Some(arm),
+                ))
             });
         Box::pin(async move { prepared?.await.map_err(anyhow::Error::from) })
     }

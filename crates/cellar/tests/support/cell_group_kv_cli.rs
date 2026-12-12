@@ -3,6 +3,7 @@
 //! The actual frozen CLI reaches the same managed KV namespace as the SDK.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 pub(super) async fn run(cluster: &ManagedCluster, backend: &rustfs::StoreConfig) -> Result<()> {
     configure(cluster).await?;
@@ -100,7 +101,7 @@ async fn command(
         cluster
             .hosts
             .iter()
-            .map(|host| host.performance())
+            .map(|host| RaftCellsOperator::new(host).performance())
             .collect::<Vec<_>>()
     });
     let payload_before = profile.then(|| {
@@ -141,7 +142,7 @@ async fn command(
         .replace(&backend.secret, "[redacted]");
     if let Some(before) = before {
         for (node, (before, host)) in before.iter().zip(&cluster.hosts).enumerate() {
-            let after = host.performance();
+            let after = RaftCellsOperator::new(host).performance();
             let operations = before
                 .operations
                 .iter()

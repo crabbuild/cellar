@@ -88,10 +88,11 @@ binary. Follow [packaging and deployment](https://github.com/crabbuild/cellar/bl
 when promoting an application to a fleet.
 
 Compiled applications can opt into one node-owned Raft cell host through
-`Host::raft_cells`. Preparation supplies explicit Raft resources and policies;
-the daemon resolves the active compiled application and binds SDK handles before
-public ingress. Run with an absolute persistent `--data-dir`, retain claimed
-disks, and restart the process for deployment changes. See the
+`cellar::raft::hosting::HostRaft::raft_cells`. Preparation supplies explicit Raft
+resources and policies; the daemon resolves the active compiled application and
+binds SDK handles before public ingress. Run with an absolute persistent
+`--data-dir`, retain claimed disks, and restart the process for deployment
+changes. See the
 [production Raft startup contract](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/operations-design.md#production-cli-startup)
 for startup failure, cancellation, resume and qualification boundaries.
 

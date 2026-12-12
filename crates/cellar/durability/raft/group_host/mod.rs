@@ -25,7 +25,8 @@ mod startup_tests;
 pub(crate) mod test_support;
 
 use super::cell_groups::*;
-use crate::application::consensus::{RaftCells, RaftClass, VersionKeys};
+use crate::application::consensus::{RaftCells, RaftClass};
+use crate::raft::hosting::{RaftCellsOperator, VersionKeys};
 use cellar_logic::cell_group::GroupHistory;
 use std::{path::PathBuf, sync::Arc};
 
@@ -160,7 +161,7 @@ impl Startup {
                 // A late admission/grant failure can follow entered control
                 // work. Join that owner before tearing down its dependencies.
                 if let Some(public) = public {
-                    let _ = public.close().await;
+                    let _ = RaftCellsOperator::new(&public).close().await;
                 }
                 if let Some(controller) = controller {
                     let _ = controller.close().await;
@@ -587,10 +588,7 @@ pub(crate) async fn start(
                     .or_else(|| {
                         (namespace.class.has_binding_maintenance()
                             || namespace.class.has_native_callbacks()
-                            || namespace
-                                .class
-                                .system_contract(crate::raft::receipts::SETTLE_INVOCATION)
-                                .is_some())
+                            || namespace.class.has_invocation_expiry())
                         .then(crate::raft::effects::RaftEffectOptions::default)
                     })
                     .ok_or_else(|| anyhow::anyhow!("effects require a scheduler"))?;
@@ -693,11 +691,15 @@ pub(crate) async fn start(
         }
         if let Some(config) = automatic_topology {
             service.configure_automatic_topology(config)?;
-            Box::pin(service.resume_automatic_topology()).await?;
+            Box::pin(RaftCellsOperator::new(&service).resume_automatic_topology()).await?;
         }
         if let (Some(control), Some(config)) = (automatic, &options.automatic_partitions) {
             service.configure_automatic_partitions(control, config.clone())?;
-            Box::pin(service.resume_automatic_partitions(config.service.turn_timeout)).await?;
+            Box::pin(
+                RaftCellsOperator::new(&service)
+                    .resume_automatic_partitions(config.service.turn_timeout),
+            )
+            .await?;
         }
         service.start_cron_bootstrap()?;
         startup.public.take();

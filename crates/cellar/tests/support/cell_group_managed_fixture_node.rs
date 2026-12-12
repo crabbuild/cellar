@@ -3,6 +3,16 @@
 //! Managed namespace capability and actual node startup fixture.
 
 use super::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupCheckpointPolicy, CellGroupControllerLimits,
+    CellGroupHostLimits, CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits,
+    CellSqlLimits, DirectoryLimits, FleetCatalog, FleetMovementServiceOptions, FleetNodeSpec,
+    FleetRequestIdentity, LogOpenMode, ManifestLimits, NodeRaftConfig, RaftCellsConfig,
+    RaftCellsServices, RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig,
+    RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
+};
 use object_store::list::*;
 
 pub struct NoListing;
@@ -51,12 +61,16 @@ pub struct Fixture {
     pub wall_clocks: std::collections::BTreeMap<NodeId, Arc<cellar::asyncrt::WallClock>>,
     /// Optional wall source installed before the node's execution domain starts.
     pub wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
+    /// An explicit node lease TTL for clock-step drills, in place of 1 s.
+    pub node_lease_ttl_ms: Option<u64>,
     pub effects: Option<RaftEffectOptions>,
     pub cell_limits: cellar::application::limits::CellLimits,
     pub sql_workers: usize,
     pub ordinary_admission: Option<(usize, usize)>,
+    pub max_dispatch_invocations: Option<usize>,
     pub max_pending_transactions: usize,
     pub max_client_identities: usize,
+    pub max_retained_receipts: Option<usize>,
     pub max_input_bytes: usize,
     /// An explicit, shorter source-observation lifetime for expiry drills.
     pub stale_source_timeout_ms: Option<u64>,
@@ -67,6 +81,8 @@ pub struct Fixture {
     pub payloads: Option<CellGroupPayloadLimits>,
     pub blob_bucket: Option<Bucket>,
     pub image_bytes: u64,
+    pub max_cell_image_bytes: Option<u64>,
+    pub max_capture_pages: Option<u64>,
     /// Logical admission only; physical attestations and engine/image limits stay unchanged.
     pub logical_byte_capacity: Option<u64>,
     /// Declared fixture labels only; these do not prove independent hosts.
@@ -105,10 +121,32 @@ impl Fixture {
         class: RaftClass,
         store: Arc<fault::Store>,
     ) -> Result<Self> {
+        Box::pin(Self::with_store_policy(
+            rooted,
+            class,
+            Durability::Quorum,
+            store,
+        ))
+        .await
+    }
+
+    pub async fn with_store_policy(
+        rooted: bool,
+        class: RaftClass,
+        minimum: Durability,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
         let name = class.name().to_owned();
         let application: Arc<dyn Application> =
             Arc::new(Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(class)?);
-        Box::pin(Self::with_application(rooted, &name, application, store)).await
+        let class = application.resolve_raft_class(&name)?;
+        Box::pin(Self::with_definition_policies(
+            rooted,
+            vec![(class, minimum)],
+            application,
+            store,
+        ))
+        .await
     }
 
     pub async fn with_application(
@@ -243,12 +281,15 @@ impl Fixture {
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clocks: Default::default(),
             wall_clock: None,
+            node_lease_ttl_ms: None,
             effects: None,
             cell_limits: Default::default(),
             sql_workers: 2,
             ordinary_admission: None,
+            max_dispatch_invocations: None,
             max_pending_transactions: 32,
             max_client_identities: 1024,
+            max_retained_receipts: None,
             max_input_bytes: 1024,
             stale_source_timeout_ms: None,
             small_segments: false,
@@ -257,6 +298,8 @@ impl Fixture {
             payloads: None,
             blob_bucket: None,
             image_bytes: 256 * 1024 * 1024,
+            max_cell_image_bytes: None,
+            max_capture_pages: None,
             logical_byte_capacity: None,
             placement_domains: None,
             spec,
@@ -285,6 +328,7 @@ impl Fixture {
                     .get(&self.spec.node)
                     .cloned()
                     .or_else(|| self.wall_clock.clone()),
+                node_lease_ttl_ms: self.node_lease_ttl_ms,
             },
         ))
         .await
@@ -370,9 +414,16 @@ impl Fixture {
         // restore the oversized image profile to qualify its capacity refusal.
         host.images.max_bytes = self.image_bytes;
         // Snapshot/current/private/apply/incoming ownership admits eight copies.
-        host.execution.max_image_bytes = self.image_bytes / 8;
+        host.execution.max_image_bytes = self.max_cell_image_bytes.unwrap_or(self.image_bytes / 8);
+        if let Some(pages) = self.max_capture_pages {
+            host.execution.envelope.max_pages = pages;
+            host.archive.limits.envelope = host.execution.envelope;
+        }
         host.execution.max_pending_transactions = self.max_pending_transactions;
         host.execution.max_client_identities = self.max_client_identities;
+        if let Some(limit) = self.max_retained_receipts {
+            host.execution.max_retained_receipts = limit;
+        }
         let (region, zone) = self
             .placement_domains
             .as_ref()
@@ -427,11 +478,17 @@ impl Fixture {
             log.purge_interval_ms = Some(500);
         }
         let mut shared = limits();
+        if self.max_capture_pages.is_some() {
+            shared.entries.envelope = host.execution.envelope;
+        }
         shared.payloads = self.payloads;
         shared.controller.max_groups = groups;
         if let Some((items, bytes)) = self.ordinary_admission {
             shared.controller.max_commands = items;
             shared.controller.max_command_bytes = bytes;
+        }
+        if let Some(items) = self.max_dispatch_invocations {
+            shared.dispatch.max_invocations = items;
         }
         shared.namespaces.max_namespaces = 1 + self.additional_namespaces.len();
         if let Some(bytes) = self.directory_cache_bytes {
@@ -605,6 +662,7 @@ struct Frontend {
     )>,
     blob_bucket: Option<Bucket>,
     wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
+    node_lease_ttl_ms: Option<u64>,
 }
 
 async fn start_configured_node(
@@ -626,6 +684,7 @@ async fn start_configured_node(
         cohosted,
         blob_bucket,
         wall_clock,
+        node_lease_ttl_ms,
     } = frontend;
     let classes = vec![];
     let shutdown = ShutdownPolicy::default();
@@ -656,7 +715,7 @@ async fn start_configured_node(
                 idle_evict_ms: None,
                 pressure: Default::default(),
             },
-            lease_ttl_ms: 1000,
+            lease_ttl_ms: node_lease_ttl_ms.unwrap_or(1000),
             placement_weight: 1,
             generation: probe_signer.public_key_hex(),
             resume_generation: None,

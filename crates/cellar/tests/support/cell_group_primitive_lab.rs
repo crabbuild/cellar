@@ -15,6 +15,9 @@ use tokio::fs;
 const CONTROL_ENV: &str = "CELLAR_PRIMITIVE_CONTROL";
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(180);
+/// A redeploy stops all three voters before it starts any, then waits for
+/// each to serve, so it outlasts a single voter's action.
+const REDEPLOY_TIMEOUT: Duration = Duration::from_secs(480);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Action {
@@ -25,7 +28,12 @@ pub(super) enum Action {
     Connect,
     Pause,
     Resume,
+    WaitLeaseExpired,
     ClockOffset(i64),
+    VoterClockOffset(i64),
+    /// Stop the three voters, select their declared successor deployment and
+    /// start them together.
+    RedeploySuccessor,
 }
 
 impl Action {
@@ -38,7 +46,22 @@ impl Action {
             Self::Connect => ("connect", None),
             Self::Pause => ("pause", None),
             Self::Resume => ("resume", None),
+            Self::WaitLeaseExpired => ("wait-lease-expired", None),
             Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
+            Self::VoterClockOffset(offset) => ("clock-offset-voters", Some(offset)),
+            Self::RedeploySuccessor => ("redeploy", None),
+        }
+    }
+
+    /// The deployment a redeploy selects, from the runner's closed set.
+    fn selection(self) -> Option<&'static str> {
+        matches!(self, Self::RedeploySuccessor).then_some("successor")
+    }
+
+    fn timeout(self) -> Duration {
+        match self {
+            Self::RedeploySuccessor => REDEPLOY_TIMEOUT,
+            _ => ACTION_TIMEOUT,
         }
     }
 }
@@ -51,6 +74,8 @@ struct Request<'a> {
     process: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     offset_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +94,7 @@ pub(super) struct ActionResult {
     pub offset_ms: Option<i64>,
     pub capacity: Option<serde_json::Value>,
     pub admin: Option<String>,
+    pub redeploy: Option<evidence::RedeployTiming>,
 }
 
 pub(super) struct Lab {
@@ -127,10 +153,11 @@ impl Lab {
             slot,
             process,
             offset_ms,
+            selection: action.selection(),
         })?;
         fs::write(&temporary, data).await?;
         fs::rename(temporary, request).await?;
-        let result = tokio::time::timeout(ACTION_TIMEOUT, async {
+        let result = tokio::time::timeout(action.timeout(), async {
             loop {
                 match fs::read(&response).await {
                     Ok(reply) => return Ok(reply),
@@ -291,12 +318,28 @@ async fn check_running_lab() -> Result<()> {
 }
 
 #[test]
+fn redeploy_names_its_selection_on_the_runner_mailbox() {
+    assert_eq!(
+        (
+            Action::RedeploySuccessor.fields(),
+            Action::RedeploySuccessor.selection(),
+            Action::Stop.selection(),
+        ),
+        (("redeploy", None), Some("successor"), None)
+    );
+}
+
+#[test]
 fn suspension_actions_use_the_runner_mailbox_protocol() {
     assert_eq!(Action::Pause.fields(), ("pause", None));
     assert_eq!(Action::Resume.fields(), ("resume", None));
     assert_eq!(
         Action::ClockOffset(-2_501).fields(),
         ("clock-offset", Some(-2_501))
+    );
+    assert_eq!(
+        Action::VoterClockOffset(-5_300).fields(),
+        ("clock-offset-voters", Some(-5_300))
     );
 }
 
@@ -305,7 +348,7 @@ pub(super) struct ClockSample {
     slot: usize,
     node: String,
     pub(super) wall_ms: i64,
-    monotonic_ms: u64,
+    pub(super) monotonic_ms: u64,
 }
 
 pub(super) async fn observe_clock(deployment: &Deployment, slot: &Slot) -> Result<ClockSample> {
@@ -330,6 +373,46 @@ pub(super) async fn shift_clock(
     lab.action(Action::ClockOffset(new_ms), slot.index as u64)
         .await?;
     let after = observe_clock(deployment, slot).await?;
+    faults.clock(slot, clock_cut(slot, old_ms, new_ms, before, after)?);
+    Ok(())
+}
+
+pub(super) async fn shift_voter_clocks(
+    deployment: &Deployment,
+    lab: &mut Lab,
+    faults: &mut Faults,
+    mut voters: [(&Slot, i64); 3],
+    new_ms: i64,
+) -> Result<()> {
+    voters.sort_unstable_by_key(|(voter, _)| voter.index);
+    ensure!(
+        voters.map(|(voter, _)| voter.index) == [0, 1, 2],
+        "clock action must name the three original voters"
+    );
+    let sample = || {
+        futures_util::future::try_join_all(
+            voters
+                .iter()
+                .map(|(slot, _)| observe_clock(deployment, slot)),
+        )
+    };
+    let before = sample().await?;
+    lab.action(Action::VoterClockOffset(new_ms), voters[0].0.index as u64)
+        .await?;
+    let after = sample().await?;
+    for (((slot, old_ms), before), after) in voters.into_iter().zip(before).zip(after) {
+        faults.clock(slot, clock_cut(slot, old_ms, new_ms, before, after)?);
+    }
+    Ok(())
+}
+
+fn clock_cut(
+    slot: &Slot,
+    old_ms: i64,
+    new_ms: i64,
+    before: ClockSample,
+    after: ClockSample,
+) -> Result<ClockCut> {
     ensure!(
         before.node == after.node,
         "clock adjustment changed the voter"
@@ -345,16 +428,12 @@ pub(super) async fn shift_clock(
         slot.index,
         new_ms - old_ms
     );
-    faults.clock(
-        slot,
-        ClockCut {
-            offset_before_ms: old_ms,
-            offset_after_ms: new_ms,
-            wall_before_ms: before.wall_ms,
-            wall_after_ms: after.wall_ms,
-            mono_before_ms: before.monotonic_ms,
-            mono_after_ms: after.monotonic_ms,
-        },
-    );
-    Ok(())
+    Ok(ClockCut {
+        offset_before_ms: old_ms,
+        offset_after_ms: new_ms,
+        wall_before_ms: before.wall_ms,
+        wall_after_ms: after.wall_ms,
+        mono_before_ms: before.monotonic_ms,
+        mono_after_ms: after.monotonic_ms,
+    })
 }

@@ -13,8 +13,9 @@ mod submission;
 pub(crate) use cell::{
     authority_failure, CellCheckpointGrant, CellCheckpointPrepared, CellCheckpointRetired,
     CellCheckpointRetirement, CellPrivateCleanup, CellPrivatePreparation, CellPrivatePrepared,
-    CellPrivateRetirement, CellRpcDispatch, CellRpcEnvironment, CellRpcStart, CellRpcTurn,
-    CellStageCapture,
+    CellPrivateRetirement, CellReceiptSettlement, CellRpcDispatch, CellRpcEnvironment,
+    CellRpcStart, CellRpcTurn, CellStageCapture, ReceiptSettlement, ReceiptSettlementCapture,
+    ReceiptSettlementReconciliation, ReceiptSettlementWork, ReservedBinding,
 };
 pub(crate) use prepared_image::CellPreparedImage;
 pub use submission::{CellPreparedCommand, CellProposalRejection, CellSubmissionOutcome};
@@ -29,9 +30,10 @@ mod images;
 pub use cell::{CellCommittedReceipt, CellPrivateExecutor, CellReconciliation, CellStageOutcome};
 mod rooted_working;
 use crate::application::consensus::{
-    command_request_digest, CommandAdmission, CommittedVersion, EnvelopeLimits, OperationContract,
-    OperationKind, ProtocolError, RaftClass, RegistrationError,
+    command_request_digest, CommandAdmission, CommittedVersion, OperationContract, OperationKind,
+    RaftClass, RegistrationError,
 };
+use crate::raft::hosting::{EnvelopeLimits, ProtocolError};
 use crate::storage::{CommandInputs, CommandTransaction};
 use cellar_logic::consensus::Durability;
 use cellar_logic::consensus::{
@@ -383,7 +385,7 @@ impl StoredReceipt {
         }
     }
 
-    pub(in crate::raft) fn interruption(&self) -> Option<CommandFailure> {
+    pub(crate) fn interruption(&self) -> Option<CommandFailure> {
         match self.rpc {
             RpcReceiptState::Interrupted { step } => Some(CommandFailure::Interrupted {
                 command: self.id,
@@ -863,6 +865,7 @@ impl PrivateExecutor {
             self.options.limits,
             &attempt,
             maintenance,
+            None,
             command,
         )?;
         let prepared = self.freeze(
@@ -1160,7 +1163,7 @@ pub(super) fn storage(error: impl Into<anyhow::Error>) -> ExecutionError {
     }
 }
 
-fn private_failure(error: anyhow::Error) -> ExecutionError {
+pub(super) fn private_failure(error: anyhow::Error) -> ExecutionError {
     // This is still private execution: no proposal or output proof exists.
     // Preserve rebuild_required even for SQLITE_FULL. SQLite may have rolled
     // back automatically, and an error does not prove the connection reusable.

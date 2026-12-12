@@ -117,10 +117,49 @@ pub(crate) struct Candidate {
 
 type Inventory = BoxStream<'static, object_store::Result<object_store::ObjectMeta>>;
 
+/// The wait after a pending scan that found requests, and the first wait
+/// after one that found none.
+const PENDING_RESCAN_MS: u64 = 1_000;
+/// The longest wait between pending scans that keep finding nothing. Every
+/// scan is a LIST, which object stores bill at the write rate, so an idle
+/// fleet that rescanned each second paid for a listing per node per second.
+/// A local request wakes the scan at once; only another node's request that
+/// its writer could not finish waits up to this long.
+const PENDING_IDLE_RESCAN_MS: u64 = 30_000;
+/// The audit rescans every retirement record at this period while any exist.
+const AUDIT_RESCAN_MS: u64 = 30_000;
+/// The longest wait between audits that keep finding no record at all. A
+/// record appears only through `begin`, which wakes this node's audit, and
+/// a node whose audit finds a record keeps the short period, so only another
+/// node's new record waits for this cap here, well inside the qualified
+/// 300-second audit bound.
+const AUDIT_IDLE_RESCAN_MS: u64 = 120_000;
+
 #[derive(Default)]
 struct Scan {
     stream: Option<Inventory>,
     resume_at_ms: u64,
+    /// Whether the current listing has yielded an entry.
+    found: bool,
+    /// The wait applied after the last exhausted listing.
+    idle_ms: u64,
+}
+
+impl Scan {
+    /// The wait before the next listing, once this one is exhausted.
+    fn exhausted_wait(&mut self, audit: bool) -> u64 {
+        let (base, cap) = if audit {
+            (AUDIT_RESCAN_MS, AUDIT_IDLE_RESCAN_MS)
+        } else {
+            (PENDING_RESCAN_MS, PENDING_IDLE_RESCAN_MS)
+        };
+        self.idle_ms = if self.found {
+            base
+        } else {
+            self.idle_ms.saturating_mul(2).clamp(base, cap)
+        };
+        self.idle_ms
+    }
 }
 
 /// Fleet barriers share the caller's replica store. Local nodes retain a
@@ -130,6 +169,10 @@ pub(crate) struct Store {
     prefix: String,
     local: PathBuf,
     scans: [tokio::sync::Mutex<Scan>; 2],
+    /// A local request published while a scan was busy, per scan: the next
+    /// discovery resets its backoff, so a racing exhaustion cannot park the
+    /// request behind the idle wait.
+    wake: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl Store {
@@ -146,6 +189,7 @@ impl Store {
             prefix,
             local: data.join("cell-retirement.sqlite"),
             scans: Default::default(),
+            wake: Default::default(),
         }
     }
 
@@ -228,9 +272,16 @@ impl Store {
         // published leaves the full validated request available to finish it.
         self.immutable(&self.pending_key(scope), record).await?;
         // An active provider listing must not delay durable publication. Only
-        // an idle scan needs waking; a racing exhaustion waits at most 1 s.
-        if let Ok(mut scan) = self.scans[0].try_lock() {
-            scan.resume_at_ms = 0;
+        // an idle scan needs waking; a busy one rescans on its next discovery.
+        // The audit is woken too, so a fleet with a record keeps auditing at
+        // its short period from the first record on.
+        for (scan, wake) in self.scans.iter().zip(&self.wake) {
+            if let Ok(mut scan) = scan.try_lock() {
+                scan.resume_at_ms = 0;
+                scan.idle_ms = 0;
+            } else {
+                wake.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         self.immutable(&key(&self.prefix, scope), record).await
     }
@@ -247,10 +298,15 @@ impl Store {
         let directory = if audit { "records" } else { "pending" };
         let prefix = format!("{}cell-retirement/{directory}/", self.prefix);
         let mut scan = self.scans[usize::from(audit)].lock().await;
+        if self.wake[usize::from(audit)].swap(false, std::sync::atomic::Ordering::AcqRel) {
+            scan.resume_at_ms = 0;
+            scan.idle_ms = 0;
+        }
         if now_ms < scan.resume_at_ms {
             return Ok(Vec::new());
         }
         if scan.stream.is_none() {
+            scan.found = false;
             scan.stream = Some(
                 self.backend()
                     .await?
@@ -263,9 +319,10 @@ impl Store {
                 Ok(Some(entry)) => entry,
                 Ok(None) => {
                     scan.stream = None;
-                    // Idle fleets avoid continuous full audits. Fresh local
-                    // publication wakes pending discovery immediately.
-                    scan.resume_at_ms = now_ms.saturating_add(if audit { 30_000 } else { 1_000 });
+                    // Idle fleets back off empty pending scans and audits.
+                    // Fresh local publication wakes both immediately.
+                    let wait = scan.exhausted_wait(audit);
+                    scan.resume_at_ms = now_ms.saturating_add(wait);
                     break;
                 }
                 Err(error) => {
@@ -286,6 +343,7 @@ impl Store {
                 tracing::warn!(key = %entry.location, "invalid sandbox erasure discovery key");
                 continue;
             };
+            scan.found = true;
             selected.push(Candidate {
                 scope: scope.into(),
                 location: entry.location,

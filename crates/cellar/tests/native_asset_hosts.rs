@@ -9,9 +9,10 @@ mod fixture;
 
 use anyhow::{ensure, Result};
 use cellar::sdk::{
-    AssetCache, AssetCacheOptions, DirectFileSystem, ExecutionDomain, FileSystem, HostDirEntry,
-    HostFile, HostFileIo, HostMetadata, HostServices,
+    AssetCache, AssetCacheOptions, ExecutionDomain, FileSystem, HostDirEntry, HostFile, HostFileIo,
+    HostMetadata, HostServices,
 };
+use cellar_ltx::DirectFileSystem;
 use http_body_util::BodyExt as _;
 use std::{
     io,

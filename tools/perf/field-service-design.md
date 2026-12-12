@@ -700,8 +700,7 @@ tools/perf/field_analyze.py merged histograms, full audits and report generation
 5. **Fleet slice:** 100-cell smoke, then the exact 10,000-cell ownership census,
    core capacity curves, full application, soak and fault/reload audits.
 
-Use locked Cargo builds and a private checkout-specific target directory on
-the mounted workspace volume. Run formatting, native dependency and docs
+Use locked Cargo builds that follow the repository's build rules. Run formatting, native dependency and docs
 checks, relevant native integration tests, and existing Python harness proof
 guards. For Rust/runtime changes complete the repository's appropriate
 workspace check/test/clippy gates. Do not claim external conformance harnesses

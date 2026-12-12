@@ -2,8 +2,13 @@
 
 //! Root and attach both directories for authenticated inspection tests.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::RangeDirectory;
 use cellar::bucket::Bucket;
+use cellar::raft::hosting::{
+    fleet_capacity_profile_digest, Catalog, FleetCapacityAction, FleetCapacityAttestation,
+    FleetCapacityRequest, FleetCatalog, FleetNodeSpec, FleetRequestIdentity, RaftCellsOperator,
+    RaftManagedFirstGroupRequest, RaftNamespaceRegistration,
+};
+use cellar::raft::verification::cell_groups::RangeDirectory;
 
 pub(super) struct Managed {
     _root: tempfile::TempDir,
@@ -109,7 +114,9 @@ impl Managed {
             .run(async {
                 for index in 0..cluster.services.len() {
                     let service = cluster.service(index)?;
-                    let observed = service.observe_node(TIMEOUT).await?;
+                    let observed = RaftCellsOperator::new(service)
+                        .observe_node(TIMEOUT)
+                        .await?;
                     ensure!(observed.node.groups == 0);
                     let attestation = FleetCapacityAttestation {
                         boot: observed
@@ -190,8 +197,7 @@ impl Managed {
                     let cut = self.fleet.read(TIMEOUT).await?;
                     for voter in 0..VOTERS {
                         cluster.inspect(voter, voter, cut.revision()).await?;
-                        cluster
-                            .service(voter)?
+                        RaftCellsOperator::new(cluster.service(voter)?)
                             .activate_managed_initial_group(group.clone(), TIMEOUT)
                             .await?;
                     }

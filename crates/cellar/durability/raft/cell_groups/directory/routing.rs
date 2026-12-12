@@ -13,6 +13,7 @@ pub enum CellRouteOperation {
     Command(CommandId),
     Receipt(CommandId),
     BindingRetirement(CommandId),
+    /// An exact mutation of the existing binding reservation lifecycle.
     BindingReservation(CommandId),
     Enrollment(ProposalId),
     Query(ProposalId),

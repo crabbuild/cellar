@@ -6,6 +6,7 @@ use crate::application::consensus::group_client::{
     ControlServiceCompletion, ControlServiceKind, ControlServiceLease,
 };
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft::hosting::RaftCellsOperator;
 
 pub(crate) struct RestartServiceWork {
     driver: FleetRestartOperatorDriver,
@@ -41,7 +42,9 @@ impl RestartServiceWork {
             return Err(FleetCatalogError::Invalid("restart service fleet"));
         }
         let handle = &self.driver.observer.handle;
-        if self.driver.observer.is_closed() || handle.admission.is_draining() || *self.stop.borrow()
+        if RaftCellsOperator::new(&self.driver.observer).is_closed()
+            || handle.admission.is_draining()
+            || *self.stop.borrow()
         {
             return Err(FleetCatalogError::Closed);
         }
@@ -86,7 +89,9 @@ impl RestartServiceWork {
     async fn poll(&mut self) {
         loop {
             let handle = &self.driver.observer.handle;
-            if self.driver.observer.is_closed() || handle.admission.is_draining() {
+            if RaftCellsOperator::new(&self.driver.observer).is_closed()
+                || handle.admission.is_draining()
+            {
                 return;
             }
             self.status

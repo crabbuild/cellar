@@ -8,6 +8,18 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
+    CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
+    CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
+    CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits, CellRange,
+    CellSqlLimits, DirectoryLimits, InitialMember, LogOpenMode, ManifestLimits,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, NodeRaftConfig, NodeRaftListeners,
+    RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
+    RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization, RaftNamespaceProvisioning,
+    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, RouteEpoch, TransportOptions,
+    VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -331,6 +343,20 @@ pub async fn start_with_bindings(
     binding_classes: &[&str],
     configure: impl Fn(&mut cellar::fleet::LoadedDeployment),
 ) -> Result<Cluster> {
+    start_configured(application, deployment, binding_classes, |prepared| {
+        configure(&mut prepared.graph.primary);
+        Ok(())
+    })
+    .await
+}
+
+/// Start the shared cluster with additional cohosted applications.
+pub async fn start_configured(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    binding_classes: &[&str],
+    configure: impl Fn(&mut super::native::Prepared) -> Result<()>,
+) -> Result<Cluster> {
     let classes: Vec<_> = std::iter::once(deployment.class)
         .chain(binding_classes.iter().copied())
         .collect();
@@ -352,7 +378,7 @@ pub async fn start_with_bindings(
         // Shared commands answer after their durability proof.
         prepared.config.runtime.handler_budget = TIMEOUT;
         prepared.graph.primary.options.vars = deployment.vars.clone();
-        configure(&mut prepared.graph.primary);
+        configure(&mut prepared)?;
         urls.push(prepared.url.clone());
         let (node, server) = match deployment.ingress {
             Ingress::Native => (
@@ -500,7 +526,7 @@ pub async fn start_with_bindings(
             )?,
         };
         cells.push(
-            nodes[index]
+            NodeRaft::new(&nodes[index])
                 .start_raft_cells(config, services)
                 .await
                 .with_context(|| format!("start shared group on {}", label(index)))?,
@@ -522,7 +548,10 @@ impl Cluster {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
             for (index, cells) in self.cells.iter().enumerate() {
-                let status = cells.group(history()?)?.status().await?;
+                let status = RaftCellsOperator::new(cells)
+                    .group(history()?)?
+                    .status()
+                    .await?;
                 if status.ready && status.leader == Some(self.members[index]) {
                     return Ok(index);
                 }
@@ -553,7 +582,7 @@ impl Cluster {
                 return Ok(());
             }
             // Admission is not election; observe the group afterwards.
-            let _ = self.cells[from]
+            let _ = RaftCellsOperator::new(&self.cells[from])
                 .group(history()?)?
                 .transfer_leader(MemberId::new(self.members[target])?)
                 .await;
@@ -588,7 +617,7 @@ impl Cluster {
             matches!(outcome, NodeOutcome::Stopped(_)),
             "voter shutdown: {outcome:?}"
         );
-        closed(cells.close().await?)?;
+        closed(RaftCellsOperator::new(&cells).close().await?)?;
         join(server).await
     }
 
@@ -603,7 +632,7 @@ impl Cluster {
             }
         }
         for cells in self.cells {
-            let result = match cells.close().await {
+            let result = match RaftCellsOperator::new(&cells).close().await {
                 Ok(report) => closed(report),
                 Err(error) => Err(error.into()),
             };

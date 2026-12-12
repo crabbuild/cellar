@@ -14,23 +14,6 @@ use crate::raft::{
 use cellar_logic::consensus::{CommandFailure, NodeId};
 
 impl RaftCells {
-    /// A point-in-time local physical cut. No quorum, capacity activation,
-    /// physical absence or release permission follows from retaining it.
-    pub fn observe_node(
-        &self,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<RaftHostObservation, CommandFailure>> + Send + 'static {
-        let admitted = self.metadata_admission(timeout, RESPONSE_BYTES);
-        let owner = self.internal_observer();
-        async move {
-            let (deadline, _bytes) = admitted?;
-            owner.metadata_live(deadline)?;
-            let (view, _) = owner.capture_physical_node()?;
-            owner.metadata_live(deadline)?;
-            Ok(view)
-        }
-    }
-
     pub(crate) fn observe_physical_node(
         &self,
         timeout: Duration,
@@ -45,30 +28,6 @@ impl RaftCells {
             owner.metadata_live(deadline)?;
             Ok(observed)
         }
-    }
-
-    /// Inspect the exact enrolled process over the authenticated control lane.
-    /// A local target uses the same installed-trust checks without loopback I/O.
-    pub fn inspect_peer_node(
-        &self,
-        node: NodeId,
-        minimum_revision: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<RaftPeerNodeObservation, InspectionError>> + Send + 'static
-    {
-        self.inspect_peer_node_mode(node, minimum_revision, timeout, false)
-    }
-
-    /// Include every durable engine slot, even if unattached or quarantined.
-    /// An omitted inventory is never interpreted as an empty physical node.
-    pub fn inspect_peer_physical_inventory(
-        &self,
-        node: NodeId,
-        minimum_revision: u64,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<RaftPeerNodeObservation, InspectionError>> + Send + 'static
-    {
-        self.inspect_peer_node_mode(node, minimum_revision, timeout, true)
     }
 
     fn inspect_peer_node_mode(
@@ -239,7 +198,7 @@ impl RaftCells {
     }
 
     fn metadata_deadline(&self, timeout: Duration) -> Result<u64, CommandFailure> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(CommandFailure::Unavailable);
         }
         if timeout.as_millis() == 0 || timeout > Duration::from_secs(60) {
@@ -300,7 +259,7 @@ impl RaftCells {
     }
 
     pub(super) fn metadata_live(&self, deadline: u64) -> Result<(), CommandFailure> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(CommandFailure::Unavailable);
         }
         if !self.handle.domain.mono_ms().is_ok_and(|now| now < deadline) {
@@ -442,6 +401,51 @@ impl RaftCells {
     }
 }
 
+impl RaftCellsOperator<'_> {
+    /// A point-in-time local physical cut. No quorum, capacity activation,
+    /// physical absence or release permission follows from retaining it.
+    pub fn observe_node(
+        &self,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<RaftHostObservation, CommandFailure>> + Send + 'static {
+        let admitted = self.cells.metadata_admission(timeout, RESPONSE_BYTES);
+        let owner = self.cells.internal_observer();
+        async move {
+            let (deadline, _bytes) = admitted?;
+            owner.metadata_live(deadline)?;
+            let (view, _) = owner.capture_physical_node()?;
+            owner.metadata_live(deadline)?;
+            Ok(view)
+        }
+    }
+
+    /// Inspect the exact enrolled process over the authenticated control lane.
+    /// A local target uses the same installed-trust checks without loopback I/O.
+    pub fn inspect_peer_node(
+        &self,
+        node: NodeId,
+        minimum_revision: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<RaftPeerNodeObservation, InspectionError>> + Send + 'static
+    {
+        self.cells
+            .inspect_peer_node_mode(node, minimum_revision, timeout, false)
+    }
+
+    /// Include every durable engine slot, even if unattached or quarantined.
+    /// An omitted inventory is never interpreted as an empty physical node.
+    pub fn inspect_peer_physical_inventory(
+        &self,
+        node: NodeId,
+        minimum_revision: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<RaftPeerNodeObservation, InspectionError>> + Send + 'static
+    {
+        self.cells
+            .inspect_peer_node_mode(node, minimum_revision, timeout, true)
+    }
+}
+
 pub(super) fn startup_bounds(
     controller: &CellGroupController,
     runtime: &CellGroupRuntime,
@@ -452,7 +456,14 @@ pub(super) fn startup_bounds(
     let r = runtime.limits();
     let l = log.limits();
     let bytes = [
+        // Ordinary, S3 settlement and native callback banks.
         c.max_command_bytes,
+        c.max_command_bytes,
+        c.max_command_bytes,
+        // Local and forwarded binding proof banks.
+        c.max_command_bytes,
+        c.max_command_bytes,
+        // Local and forwarded source read banks.
         c.max_command_bytes,
         c.max_command_bytes,
         options.max_control_bytes,

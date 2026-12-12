@@ -153,6 +153,7 @@ enum Command {
     Quarantine,
     QuiesceRetired(Box<super::controller::RetiredSource>),
     Campaign,
+    PersistRoot,
     TransferLeader(u64),
     TransferLeadership(crate::raft::completion::LeadershipTransfer),
     TransferLeadershipBefore(crate::raft::completion::LeadershipTransfer, u64),
@@ -208,6 +209,10 @@ enum Command {
     PendingTransferQuorum,
     Observe,
     ObservePartition,
+    ListCells {
+        start: u32,
+        limit: u16,
+    },
     LeadershipBatch(Option<GroupHistory>),
     ReplicationStatus,
     Tick,
@@ -235,6 +240,7 @@ enum Response {
     PendingTransferQuorum(Box<TransferChildQuorum>),
     Observation(Box<CellGroupObservation>),
     PartitionObservation(Box<CellGroupPartitionObservation>),
+    CellPage(Box<super::CellGroupCellPage>),
     LeadershipBatch(LeadershipBatch),
     ReplicationStatus(crate::raft::completion::ReplicationStatus<GroupHistory>),
     Read(Box<CellReadAuthority>),
@@ -380,8 +386,14 @@ impl CellGroupRuntime {
                     return;
                 }
                 let result = worker.run(requests, &closing, &stop).await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "cell group consensus worker failed");
+                }
                 closing.store(true, Ordering::Release);
                 let fence = worker.finish().await;
+                if let Err(error) = &fence {
+                    tracing::error!(%error, "cell group consensus shutdown fence failed");
+                }
                 let result = result.and(fence);
                 drop(worker);
                 if result.is_ok() {
@@ -1040,6 +1052,14 @@ impl CellGroupRuntime {
             .map(|_| ())
     }
 
+    /// Flushes the group's lazily applied root and waits until the root
+    /// applied at the request is durable.
+    pub async fn persist_root(&self, history: GroupHistory) -> Result<(), RuntimeError> {
+        self.call(Some(history), Command::PersistRoot, 4096)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn campaign(&self, history: GroupHistory) -> Result<(), RuntimeError> {
         self.call(Some(history), Command::Campaign, 4096)
             .await
@@ -1449,6 +1469,24 @@ impl CellGroupRuntime {
         }
     }
 
+    /// The reply is charged at its largest page: `limit` maximal cell keys.
+    pub(crate) async fn list_cells(
+        &self,
+        history: GroupHistory,
+        start: u32,
+        limit: u16,
+    ) -> Result<super::CellGroupCellPage, RuntimeError> {
+        let charge =
+            4096 + usize::from(limit) * (cellar_logic::cell_group::MAX_CELL_ID_BYTES + 128);
+        match self
+            .call(Some(history), Command::ListCells { start, limit }, charge)
+            .await?
+        {
+            Response::CellPage(page) => Ok(*page),
+            _ => Err(RuntimeError::Protocol("cell page reply".into())),
+        }
+    }
+
     /// The deadline is absolute in this runtime's execution domain. The owner
     /// checks it after its serialized queue, before admitting the handoff.
     pub async fn transfer_leadership_before(
@@ -1524,6 +1562,10 @@ impl CellGroupRuntime {
     pub async fn close(&self) -> Result<(), RuntimeError> {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.stop.notify_one();
+        self.wait_closed().await
+    }
+
+    pub(super) async fn wait_closed(&self) -> Result<(), RuntimeError> {
         self.inner.terminal.wait().await
     }
 }

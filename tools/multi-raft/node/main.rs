@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 mod cg13;
 mod config;
+mod facet_case;
 mod managed_bootstrap;
 mod managed_operator;
 mod managed_recovery;
@@ -16,10 +17,9 @@ mod recovery;
 mod service;
 
 use anyhow::{ensure, Context, Result};
-use cellar::application::consensus::{
-    verification::{cell_groups::*, *},
-    *,
-};
+use cellar::application::consensus::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     generation::{GenerationStore, ReadServices},

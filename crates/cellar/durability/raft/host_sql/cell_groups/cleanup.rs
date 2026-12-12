@@ -5,7 +5,7 @@
 use super::super::cleanup_task::CleanupTask;
 use super::*;
 use crate::raft::cell_groups::CellActivationFence;
-use crate::raft::execution::CellPrivateRetirement;
+use crate::raft::execution::{CellPrivateRetirement, ReceiptSettlementReconciliation};
 use cellar_logic::cell_group::CellVersion;
 use std::task::{Context, Poll, Waker};
 
@@ -13,10 +13,15 @@ enum Settlement {
     Finished {
         receipt: Box<CellCommittedReceipt>,
         fence: Box<CellActivationFence>,
+        started: Box<CellActivationFence>,
+        maintenance: bool,
     },
+    Binding(ReceiptSettlementReconciliation),
     Reconciled {
         resolution: CellReconciliation,
         expected: Option<CellVersion>,
+        started: Box<CellActivationFence>,
+        maintenance: bool,
     },
 }
 
@@ -24,6 +29,7 @@ impl Settlement {
     fn action(&self) -> &'static str {
         match self {
             Self::Finished { .. } => "finish",
+            Self::Binding(..) => "finish-binding",
             Self::Reconciled { .. } => "reconcile",
         }
     }
@@ -37,11 +43,19 @@ impl Settlement {
         at: u64,
     ) -> SqlReply {
         match self {
-            Self::Finished { receipt, fence } => {
+            Self::Finished {
+                receipt,
+                fence,
+                started,
+                maintenance,
+            } => {
                 if let Some(mut activation) = activation {
                     activation.fence = *fence;
                     activation.committed(&receipt.receipt);
                     cache.put(cell, activation, at)?;
+                } else {
+                    let committed = maintenance.then_some(&receipt.version);
+                    cache.settle_maintenance(&cell, &started, committed)?;
                 }
                 Ok(CellSqlOutcome::Receipt(Box::new(CellSqlReceipt {
                     receipt: *receipt,
@@ -50,10 +64,39 @@ impl Settlement {
                     },
                 })))
             }
+            Self::Binding(resolution) => {
+                if let Some(activation) = activation {
+                    activation.close()?;
+                    return Err(ExecutionError::Invalid(
+                        "binding settlement opened an activation",
+                    ));
+                }
+                Ok(match resolution {
+                    ReceiptSettlementReconciliation::Observed(proof) => CellSqlOutcome::Queried(
+                        CellSqlQueryResult::receipt_settlement(*proof, prepared._bytes),
+                    ),
+                    ReceiptSettlementReconciliation::Excluded => {
+                        CellSqlOutcome::Reconciled(CellSqlReconciliation::NotCommitted)
+                    }
+                })
+            }
             Self::Reconciled {
                 resolution,
                 expected,
+                started,
+                maintenance,
             } => {
+                if activation.is_none() {
+                    let committed = match &resolution {
+                        CellReconciliation::Committed(receipt)
+                            if maintenance && expected.as_ref() == Some(&receipt.version) =>
+                        {
+                            Some(&receipt.version)
+                        }
+                        _ => None,
+                    };
+                    cache.settle_maintenance(&cell, &started, committed)?;
+                }
                 if let Some(mut activation) = activation {
                     // A later image/term cannot show this native instance still
                     // matches. Cache admission rechecks its current live fence.
@@ -218,18 +261,49 @@ impl Cells {
         let (settlement, retirement) = match action {
             Action::Finish(authority) => {
                 let fence = Box::new(authority.activation_fence());
-                let (receipt, retirement) =
-                    pending.producer.command()?.finish_for_cleanup(*authority)?;
+                let executor = pending.producer.command()?;
+                let started = Box::new(executor.rpc_activation_fence());
+                let maintenance = executor.pending_binding_maintenance();
+                let (receipt, retirement) = executor.finish_for_cleanup(*authority)?;
                 (
                     Settlement::Finished {
                         receipt: Box::new(receipt),
                         fence,
+                        started,
+                        maintenance,
                     },
                     retirement,
                 )
             }
+            Action::FinishReceiptSettlement(authority) => {
+                let (proof, retirement) = pending
+                    .producer
+                    .command()?
+                    .finish_receipt_settlement(*authority)?;
+                (
+                    Settlement::Binding(ReceiptSettlementReconciliation::Observed(Box::new(proof))),
+                    retirement,
+                )
+            }
+            Action::ReconcileReceiptSettlement(proposal, authority) => {
+                let (resolution, retirement) = match pending
+                    .producer
+                    .command()?
+                    .reconcile_receipt_settlement(proposal, *authority)
+                {
+                    Ok(Some(resolution)) => resolution,
+                    Ok(None) => return Ok(Prepared::Pending),
+                    Err(ExecutionError::Uncertain) if pending.prepared.proposal() == proposal => {
+                        return Ok(Prepared::Retained)
+                    }
+                    Err(error) => return Err(error),
+                };
+                (Settlement::Binding(resolution), retirement)
+            }
             Action::Reconcile(proposal, authority) => {
                 let expected = pending.producer.command()?.prepared_final_version();
+                let started = Box::new(pending.producer.command()?.rpc_activation_fence());
+                let maintenance = pending.producer.command()?.pending_binding_maintenance();
                 let (resolution, retirement) = match pending
                     .producer
                     .command()?
@@ -246,6 +320,8 @@ impl Cells {
                     Settlement::Reconciled {
                         resolution,
                         expected,
+                        started,
+                        maintenance,
                     },
                     retirement,
                 )

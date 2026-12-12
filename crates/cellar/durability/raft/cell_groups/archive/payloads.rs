@@ -8,6 +8,10 @@ use futures_util::TryStreamExt;
 use object_store::{PutMode, UpdateVersion};
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Duration};
 
+#[cfg(test)]
+#[path = "payloads_tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Namespace {
@@ -401,6 +405,48 @@ impl CellGroupArchiveRegistry {
         Ok(())
     }
 
+    /// Open a continued inventory for one namespace already indexed by this
+    /// registry. The exact registry mark stays fixed across scan turns.
+    pub async fn begin_payload_collection(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        cluster: cellar_logic::consensus::ClusterId,
+        namespace: cellar_logic::consensus::NamespaceId,
+        limits: super::super::CellGroupPayloadCollectionLimits,
+    ) -> Result<Option<Box<super::super::CellGroupPayloadCollectionScan>>> {
+        domain
+            .run(async {
+                let _admission = self.archive.admit()?;
+                let Some((index, _)) = self.payload_namespaces().await? else {
+                    return Ok(None);
+                };
+                if !index.namespaces.contains(&Namespace {
+                    cluster: cluster.bytes(),
+                    namespace: namespace.bytes(),
+                }) {
+                    return Ok(None);
+                }
+                let protection = self.protection().await?;
+                let mark = super::super::payload::PayloadArchiveCollectionMark {
+                    scope: self.id(),
+                    revision: protection.revision,
+                    pending: protection.pending_generations.into_iter().collect(),
+                    protected: protection
+                        .roots
+                        .iter()
+                        .map(|root| (root.object.generation, root.object.digest))
+                        .collect(),
+                };
+                self.archive
+                    .payload_namespace(cluster, namespace)?
+                    .begin_marked_collection(limits, Some(mark))
+                    .map(Some)
+                    .map_err(CellGroupArchiveError::Payload)
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+
     /// Retire only this registry's unselected payload roots. The mark includes
     /// retained recovery cuts and pending parents; newer and pending generations
     /// cannot be swept by an older observation. Other registries' pins survive.
@@ -431,6 +477,7 @@ impl CellGroupArchiveRegistry {
                             .collect();
                         let pending = protection.pending_generations.into_iter().collect();
                         let mut report = super::super::CellGroupPayloadCollectionReport::default();
+                        let mut remaining_retirements = limits.max_delete_objects;
                         for namespace in index.namespaces {
                             let max_scan_objects = limits
                                 .max_scan_objects
@@ -439,11 +486,7 @@ impl CellGroupArchiveRegistry {
                                 .ok_or(CellGroupArchiveError::Limit)?;
                             let remaining = super::super::CellGroupPayloadCollectionLimits {
                                 max_scan_objects,
-                                max_delete_objects: limits
-                                    .max_delete_objects
-                                    .checked_sub(report.deleted_objects)
-                                    .ok_or(CellGroupArchiveError::Limit)?
-                                    .min(max_scan_objects),
+                                max_delete_objects: remaining_retirements.min(max_scan_objects),
                             };
                             let cluster =
                                 cellar_logic::consensus::ClusterId::new(namespace.cluster)
@@ -468,10 +511,11 @@ impl CellGroupArchiveRegistry {
                                 )
                                 .await
                                 .map_err(CellGroupArchiveError::Payload)?;
-                            let pass = store
-                                .collect(remaining, timeout)
+                            let (pass, processed) = store
+                                .collect_counting_retirements(remaining, timeout)
                                 .await
                                 .map_err(CellGroupArchiveError::Payload)?;
+                            remaining_retirements -= processed;
                             report.scanned_objects += pass.scanned_objects;
                             report.protected_objects += pass.protected_objects;
                             report.deleted_objects += pass.deleted_objects;

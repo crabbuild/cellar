@@ -317,17 +317,25 @@ pub(super) async fn exercise(
             &["cellar::sdk::queue::Producer::send"],
             &format!("clock-delay/{}", expected.id),
             OutcomeKind::Observed,
-            &json!(1),
-            &json!(1),
+            (&json!(1), &json!(1)),
             "none",
         )?;
     }
     faults.push(Path::Sdk, "queue-lease-recovered", identity);
     let expected = json!({"attempts":2,"generation":2,"stale_refused":true});
-    driver.record(Path::Sdk, &["cellar::sdk::queue::Event::ack_all"],
-        &format!("clock-lease/{identity}"), OutcomeKind::Observed, &expected,
-        &json!({"attempts":renewed["deliveryAttempts"],"generation":renewed["lease"]["generation"],"stale_refused":true}),
-        "none")?;
+    let observed = json!({
+        "attempts": renewed["deliveryAttempts"],
+        "generation": renewed["lease"]["generation"],
+        "stale_refused": true,
+    });
+    driver.record(
+        Path::Sdk,
+        &["cellar::sdk::queue::Event::ack_all"],
+        &format!("clock-lease/{identity}"),
+        OutcomeKind::Observed,
+        (&expected, &observed),
+        "none",
+    )?;
     faults.physical("timer-recovered", &[successor]);
     Ok(())
 }

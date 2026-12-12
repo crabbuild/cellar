@@ -5,7 +5,7 @@ use super::*;
 use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
-    CellRoutingLimits,
+    CellRoutingLimits, DispatchFailure, DispatchFault,
 };
 use crate::raft::query_identity::QueryRoute;
 use crate::raft::query_wire::{
@@ -386,6 +386,9 @@ impl State {
                         crate::application::consensus::QueryAdmission::BindingPrepare(_) => {
                             route.for_binding_prepare()?
                         }
+                        crate::application::consensus::QueryAdmission::Operator(_) => {
+                            route.for_operator_query()?
+                        }
                     };
                     let body = self
                         .exchange_query(connection, &RaftPeerNode::from(&request.peer), route, body)
@@ -446,7 +449,7 @@ impl State {
 
 pub(super) enum IncomingCall {
     Shared(CellQueryCall),
-    Command(wire::command::CellCommandCall, CommandAdmission),
+    Command(Box<wire::command::CellCommandCall>, CommandAdmission),
     Binding(wire::binding::TargetCall),
     CommandProbe(crate::raft::query_wire::command::CellCommandProbe),
     Enrollment(crate::raft::query_wire::enrollment::CellEnrollmentCall),
@@ -474,6 +477,20 @@ impl IncomingCall {
                 crate::raft::execution::binding_seal::TargetRead::Reservation,
             )?));
         }
+        if route.is_binding_abort() {
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Abort,
+            )?));
+        }
+        if route.is_binding_retire_reservation() {
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::RetireReservation,
+            )?));
+        }
         if route.is_name() {
             return Ok(Self::Name(
                 crate::raft::query_wire::name::CellNameCall::decode(bytes, limit)?,
@@ -496,7 +513,9 @@ impl IncomingCall {
         }
         if let Some(admission) = route.command_admission() {
             return Ok(Self::Command(
-                wire::command::CellCommandCall::decode_admitted(bytes, limit, admission)?,
+                Box::new(wire::command::CellCommandCall::decode_admitted(
+                    bytes, limit, admission,
+                )?),
                 admission,
             ));
         }
@@ -515,6 +534,9 @@ impl IncomingCall {
             return Ok(Self::Shared(CellQueryCall::decode_binding_prepare(
                 bytes, limit,
             )?));
+        }
+        if route.is_operator_query() {
+            return Ok(Self::Shared(CellQueryCall::decode_operator(bytes, limit)?));
         }
         Ok(Self::Shared(CellQueryCall::decode(bytes, limit)?))
     }
@@ -547,7 +569,7 @@ impl IncomingCall {
                 Self::Name(call) => state.execute_cell_name(route, call, deadline).await,
                 Self::Command(call, admission) => {
                     state
-                        .execute_cell_command(route, call, deadline, admission)
+                        .execute_cell_command(route, *call, deadline, admission)
                         .await
                 }
                 Self::CommandProbe(call) => {
@@ -611,18 +633,14 @@ impl Gateway {
     ) -> Result<crate::raft::cell_groups::CellQueryCall, Arc<CellDispatchError>> {
         let options = self.storage.for_cell(&cell);
         let queued = (|| {
-            let mut query = self.dispatcher.query_routed_admitted(
+            let query = self.dispatcher.forwarded_query(
                 cell,
                 call.request,
                 CellRoutingLimits {
                     timeout: Duration::from_millis(call.timeout_ms),
                     max_attempts: 1,
                 },
-                None,
-                crate::raft::cell_groups::CellQueryRouting::Local,
-                call.admission,
-            )?;
-            query.bind_remote_route(
+                (call.admission, call.source_proven),
                 crate::raft::cell_groups::RemoteMutationRoute {
                     group,
                     schema,
@@ -640,11 +658,15 @@ impl Gateway {
 fn query_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::{execution::ExecutionError, version::VersionError};
     match error {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded | RuntimeError::NotReady) => {
-            CommandFailure::VersionUnavailable
-        }
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::DeadlineExceeded | RuntimeError::NotReady,
+        ))) => CommandFailure::VersionUnavailable,
         CellDispatchError::Version(VersionError::WrongHistory) => CommandFailure::WrongIncarnation,
         CellDispatchError::Version(_) => CommandFailure::VersionUnavailable,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,

@@ -14,8 +14,9 @@ use futures_util::StreamExt;
 
 mod body;
 mod buffer;
+pub mod sse;
 pub(crate) use body::drain_receipt;
-pub(in crate::application) use body::materialize;
+pub(in crate::application) use body::{materialize, materialize_stream};
 pub(in crate::application) use buffer::buffer;
 
 #[derive(Clone, Copy, Default)]
@@ -313,8 +314,7 @@ impl Response {
     /// Convert into the transport response. On a shared group a fetch
     /// invocation drains a streamed body into its receipt, within the result
     /// bound and the original deadline, so no byte leaves before the receipt.
-    /// Long-lived streams such as SSE need a session owner that shared groups
-    /// do not have yet.
+    /// To open a long-lived stream on a shared cell, use [`Context::open_sse`].
     pub fn into_http(mut self, context: &Context) -> Result<HttpResponse> {
         self.check_body_turn(context)?;
         if let Some(headers) = self.header_list.as_ref() {

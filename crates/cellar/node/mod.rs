@@ -66,12 +66,14 @@ mod event_metrics;
 mod event_reply;
 mod event_resources;
 mod event_wait;
+mod filesystem_operator;
 mod ingress;
 mod kv_operator;
 mod maintenance;
 pub(crate) mod operations;
 mod queue_operator;
 mod raft_metrics;
+mod raft_route;
 mod raft_startup;
 mod rpc_deadline;
 #[cfg(test)]
@@ -82,6 +84,7 @@ mod sql_operator;
 mod state_sampling;
 mod stream_operator;
 mod wake_discovery;
+mod websocket_operator;
 mod workflow_operator;
 #[cfg(not(cellar_internal_tests))]
 pub use embedded::*;
@@ -91,15 +94,15 @@ mod native;
 mod native_namespace;
 mod native_raft;
 use native::Backend;
-pub use native::{CompiledApplications, NativeDaemon};
+pub use native::{CompiledApplications, HostRaft, NativeDaemon};
 pub use native_raft::{NativeRaftCells, NativeRaftNode};
 
 /// Explicit configuration for the node's shared Raft infrastructure. Cell
 /// registration and namespace routing remain separate application contracts.
 pub struct NodeRaftConfig {
-    pub log: crate::application::consensus::ReplicaLogOptions,
-    pub consensus: crate::application::consensus::RaftRuntimeOptions,
-    pub transport: crate::application::consensus::TransportOptions,
+    pub log: crate::raft::hosting::ReplicaLogOptions,
+    pub consensus: crate::raft::hosting::RaftRuntimeOptions,
+    pub transport: crate::raft::hosting::TransportOptions,
 }
 
 /// Caller-bound peer endpoints with independent control, data and query capacity.
@@ -3626,8 +3629,14 @@ async fn handle_internal(
         _ if path.starts_with("/filesystem-state/") && app.runtime.is_some() => {
             state_sampling::handle(&app, request, state_sampling::SampleKind::Filesystem).await
         }
+        _ if path.starts_with("/filesystem/") && app.runtime.is_some() => {
+            filesystem_operator::handle(&app, request).await
+        }
         _ if path.starts_with("/outbox/") && app.runtime.is_some() => {
             source_operator::handle(&app, request).await
+        }
+        _ if path.starts_with("/websockets/") && app.runtime.is_some() => {
+            websocket_operator::handle(&app, request).await
         }
         _ if path.starts_with("/streams/") && app.runtime.is_some() => {
             stream_operator::handle(&app, request).await
@@ -4689,6 +4698,18 @@ async fn async_main(
                 .map(std::path::PathBuf::from)
         })
         .unwrap_or_else(|| std::env::temp_dir().join(format!("cellar-{}", std::process::id())));
+    // Stores under the data root sync only up to it, so sync the canonical root
+    // and every ancestor once, before any store opens. `data_dir` keeps its
+    // configured spelling: container resource names hash its bytes, and a
+    // spelling that is not canonical walks to `/` exactly as before.
+    #[cfg(not(cellar_internal_tests))]
+    {
+        std::fs::create_dir_all(&data_dir)
+            .with_context(|| format!("create data directory {}", data_dir.display()))?;
+        let root = data_dir.canonicalize()?;
+        crate::asyncrt::acquire_process_root(&root)
+            .with_context(|| format!("make data directory durable: {}", root.display()))?;
+    }
     let asset_cache = crate::assets::AssetCache::new(crate::assets::AssetCacheOptions::from_env(
         data_dir.join("asset-cache"),
     )?)?;
@@ -4721,7 +4742,7 @@ async fn async_main(
                 // exists. Managed mode already waited above.
                 fleet::wait_for_deployment_pointer(&client).await?;
             }
-            let peer_key = peer_auth::load_or_create(&client).await?;
+            let peer_key = PeerAuth::load_or_create(&client).await?;
             let watches_pointer = local_graph.is_none()
                 && !(backend.is_native() && crate::env_vars::flag("CELLAR_NATIVE_DEV", false)?);
             let graph = match local_graph.take() {
@@ -4949,7 +4970,7 @@ async fn async_main(
                 let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
                 crate::wake_format::ensure_ready(&client).await?;
                 let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
-                let peer_key = peer_auth::load_or_create(&client).await?;
+                let peer_key = PeerAuth::load_or_create(&client).await?;
                 let wake = Arc::new(crate::wake::WakeFlusher::new());
                 crate::wake_entry::set_arm_gate(ArmGate {
                     bucket: client.clone(),
@@ -5039,7 +5060,7 @@ async fn async_main(
                 let client = node_bucket(&settings, managed_storage.as_ref(), false)?;
                 crate::wake_format::ensure_ready(&client).await?;
                 let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
-                let peer_key = peer_auth::load_or_create(&client).await?;
+                let peer_key = PeerAuth::load_or_create(&client).await?;
                 (
                     Some(Ownership::Bucket(Arc::new(
                         BucketOwnership::new(
@@ -5709,7 +5730,7 @@ async fn async_main(
         })
         .transpose()?;
     #[cfg(not(cellar_internal_tests))]
-    let fleet_lifecycle = crate::asyncrt::services().raft_lifecycle();
+    let host_services = crate::asyncrt::services();
     let outcome = driver::run(
         driver::PreparedDriver {
             app,
@@ -5756,16 +5777,17 @@ async fn async_main(
         // Joining a host thread belongs to the CLI boundary, after its domain
         // has dropped the tracked core root. Keep the directory lock until then.
         let core_join = tokio::task::spawn_blocking(move || core_thread.join()).await;
-        let outcome = match core_join {
+        let mut outcome = match core_join {
             Ok(Ok(())) => outcome,
             _ => Err(anyhow::anyhow!("core host thread failed while joining")),
         };
+        host_services.report_node_lease(&mut outcome);
         if let Some(operations) = stop_operations {
             operations
                 .joined(&outcome, tokio::runtime::Handle::current())
                 .await;
         }
-        match fleet_lifecycle.take_stop_reporter() {
+        match host_services.raft_lifecycle().take_stop_reporter() {
             Ok(Some(reporter)) => {
                 reporter
                     .joined(&outcome, tokio::runtime::Handle::current())

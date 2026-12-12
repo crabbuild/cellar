@@ -5,7 +5,8 @@ use super::query_origins::Router;
 use super::remote_queries::{dispatcher, keys, wait_for};
 use super::*;
 use anyhow::ensure;
-use cellar::application::consensus::NamespaceCommandOrigin;
+use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -69,7 +70,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;
@@ -94,8 +95,10 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         // distinct from both read denial and an opaque disconnect.
         assert!(
             matches!(
-                denied.cause.as_ref(),
-                CellDispatchError::Transport(TransportError::CommandOriginRefused)
+                dispatch_fault(denied.cause.as_ref()),
+                Some(DispatchFault::Transport(
+                    TransportError::CommandOriginRefused
+                ))
             ),
             "{denied:?}"
         );
@@ -115,7 +118,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
         let follower_gateway = fixture.transports[1].install_cell_command_gateway(
             dispatch.clone(),
             controllers[1].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options_at(&cell, 1).await?,
             )?,
         )?;
@@ -125,13 +128,7 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
             .await
             .err()
             .context("follower refuses")?;
-        assert!(
-            matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::NotLeader)
-            ),
-            "{error:?}"
-        );
+        assert!(error.cause.is_not_leader(), "{error:?}");
         assert!(
             !error.ambiguous,
             "follower never entered initialization: {error:?}"
@@ -209,10 +206,10 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
             assert!(error.ambiguous);
             assert!(
                 matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         CommandFailure::CommandConflict
-                    ))
+                    )))
                 ),
                 "{error:?}"
             );
@@ -276,8 +273,11 @@ pub(crate) async fn remote_enrollment_writer_contention() -> Result<()> {
             let dispatch = dispatcher(&fixture, class, keys(190)?)?;
             let cell = history(&route, "contended-enrollment")?;
             let gateway = fixture.transports[0].install_cell_command_gateway(
-                dispatch.clone(), controllers[0].clone(),
-                cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(fixture.cell_options(&cell).await?)?,
+                dispatch.clone(),
+                controllers[0].clone(),
+                cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
+                    fixture.cell_options(&cell).await?,
+                )?,
             )?;
             let router = Router::start(&fixture).await?;
             router
@@ -441,7 +441,7 @@ pub(crate) async fn remote_enrollment_lifecycle(mode: u8) -> Result<()> {
         let gateway = fixture.transports[0].install_cell_command_gateway(
             dispatch.clone(),
             controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(
                 fixture.cell_options(&cell).await?,
             )?,
         )?;
@@ -451,7 +451,7 @@ pub(crate) async fn remote_enrollment_lifecycle(mode: u8) -> Result<()> {
             .install_cell_query_group(fixture.tcp_route(route.history)?)?;
         grant(&fixture, &router, 0, 1)?;
         if mode == 2 {
-            *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                 let _ = entered
                     .lock()
                     .unwrap()

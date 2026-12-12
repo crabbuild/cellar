@@ -12,6 +12,7 @@ mod preparation;
 mod protocol;
 pub mod remote;
 mod session;
+pub mod volume;
 use crate::{
     Environment, Fencing, Limits, Operation, PreparedProviderCall, Provider, ProviderFuture,
     ProviderSession,
@@ -24,7 +25,7 @@ pub use native::NativeContainerAdapter;
 pub use outbound::OutboundMailbox;
 pub use protocol::{Reply, Request};
 pub use session::SessionFailure;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const OPERATIONS: &[Operation] = &[
     Operation::Start,
@@ -39,6 +40,34 @@ const OPERATIONS: &[Operation] = &[
     Operation::WriteFile,
     Operation::StatFile,
     Operation::ListFiles,
+];
+
+const SESSION_OPERATIONS: &[Operation] = &[
+    Operation::Exec,
+    Operation::ReadStdout,
+    Operation::ReadStderr,
+    Operation::WriteStdin,
+    Operation::CloseStdin,
+    Operation::WaitExec,
+    Operation::KillExec,
+    Operation::ExecInfo,
+    Operation::ResizeExec,
+    Operation::WaitPort,
+    Operation::Fetch,
+    Operation::FetchStream,
+    Operation::Connect,
+    Operation::ReadSocket,
+    Operation::WriteSocket,
+    Operation::CloseWrite,
+    Operation::CloseSocket,
+    Operation::ConnectWebSocket,
+    Operation::ReceiveWebSocket,
+    Operation::SendText,
+    Operation::SendBinary,
+    Operation::CloseWebSocket,
+    Operation::ReadResponse,
+    Operation::CancelResponse,
+    Operation::Release,
 ];
 
 /// Host-selected Linux container bridge using the durable controller protocol.
@@ -357,11 +386,50 @@ impl Provider for ControllerProvider {
     }
 
     fn operations(&self) -> &[Operation] {
-        if self.identity.provider == docker::PROVIDER {
-            docker::OPERATIONS
+        if self.supports_sessions() {
+            static AVAILABLE: OnceLock<Vec<Operation>> = OnceLock::new();
+            AVAILABLE.get_or_init(|| {
+                let mut available = docker::OPERATIONS.to_vec();
+                available.extend_from_slice(SESSION_OPERATIONS);
+                available
+            })
         } else {
             OPERATIONS
         }
+    }
+
+    fn shared_binding(&self) -> Option<BackendIdentity> {
+        self.supports_sessions().then(|| self.identity())
+    }
+
+    fn exec_pty(&self) -> bool {
+        self.supports_sessions()
+    }
+
+    fn max_body_bytes(&self) -> usize {
+        let limits = self.controller.limits();
+        // Reserve the controller frame and base64 expansion before advertising
+        // a bound on raw chunks to the guest.
+        limits
+            .max_payload_bytes
+            .min(limits.max_result_bytes)
+            .saturating_sub(256)
+            / 4
+            * 3
+    }
+
+    fn session_adapter(
+        &self,
+        operation: Operation,
+        limits: &Limits,
+    ) -> Result<Option<Arc<dyn ContainerAdapter>>> {
+        if self.supports_sessions() && SESSION_OPERATIONS.contains(&operation) {
+            return Ok(Some(Arc::new(NativeContainerAdapter::new(
+                Arc::new(self.clone()),
+                limits.clone(),
+            )?)));
+        }
+        Ok(None)
     }
 
     fn open(&self) -> Box<dyn ProviderSession> {

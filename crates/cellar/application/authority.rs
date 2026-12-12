@@ -39,6 +39,13 @@ impl Context {
             "adapter invocation has retired"
         );
         crate::storage::require_raft_dispatch_storage(authority)?;
+        if authority.facet {
+            // A facet child runs inside its parent's command poll and never
+            // holds a dispatch permit of its own. Admit it only while it is
+            // the polled child of that invocation, under the parent's current
+            // fence and original deadline.
+            return crate::storage::raft_facet_turn::available(authority);
+        }
         // Dispatch retains the original domain, deadline and activation fence
         // across checkpoints and parked-I/O polls.
         crate::storage::capture_raft_dispatch()?

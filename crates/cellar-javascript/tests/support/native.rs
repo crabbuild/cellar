@@ -9,6 +9,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 pub(super) mod fixture;
 
 pub(super) const SCRIPT: &str = "javascript-test";
+pub(super) const OPERATION_DEADLINE_MS: u64 = 5_000;
 
 #[allow(dead_code)] // Shared tests select either the default or mixed-class host.
 pub async fn start(path: &Path, application: Arc<dyn Application>) -> Result<(Node, String)> {
@@ -129,7 +130,7 @@ pub async fn prepare_named(
             ownership_on_evict: OwnershipOnEvict::Sticky,
             require_node_lease: true,
             peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
-            operation_deadline_ms: Some(5_000),
+            operation_deadline_ms: Some(OPERATION_DEADLINE_MS),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,
             alarm_resident_ms: 100,

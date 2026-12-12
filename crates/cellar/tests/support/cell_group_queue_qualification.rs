@@ -2,6 +2,7 @@
 
 //! Cross-deployment ownership, callback lifetimes and bounded public load.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 
@@ -16,11 +17,17 @@ pub use operator_read::qualify as qualify_operator_read_boundaries;
 mod idle_hint;
 pub use idle_hint::qualify as qualify_idle_successor;
 
+#[path = "cell_group_queue_paused_purge.rs"]
+mod paused_purge;
+pub use paused_purge::qualify as qualify_paused_purge;
+
 const FAST: &str = "quorum-fast";
 
 #[path = "cell_group_queue_transfers.rs"]
 mod transfers;
-pub use transfers::{qualify as qualify_transfer_identity, qualify_receipt_expiry};
+pub use transfers::{
+    qualify as qualify_transfer_identity, qualify_bounded_redrive, qualify_receipt_expiry,
+};
 
 /// Timed healthy traffic, separate from the unchanged fault/load qualification.
 pub async fn qualify_perf() -> Result<()> {
@@ -79,7 +86,7 @@ pub async fn qualify_perf() -> Result<()> {
                 result.report["enqueueMessagesPerSecond"] = json!(expected.len() as f64 / result.report["elapsedSeconds"].as_f64().context("measured elapsed seconds")?);
                 result.report["enqueueAndDrainSeconds"] = json!(drained);
                 result.report["verifiedMessagesPerSecondIncludingDrain"] = if verification.is_ok() {json!(expected.len() as f64 / drained)}else{json!(null)};
-                let resources = json!(s.cluster.hosts.iter().map(|host|json!({"usage":host.resource_usage(),"performance":host.performance()})).collect::<Vec<_>>());
+                let resources = json!(s.cluster.hosts.iter().map(|host|json!({"usage":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})).collect::<Vec<_>>());
                 emit("queue",&settings,repeat,phase,&result,&verification,resources);
                 if verification.is_err() { failed = true; break; }
             }
@@ -473,7 +480,8 @@ impl Scenario {
         } = applications(signals.clone(), minimums)?;
         let mut fixture =
             Fixture::with_definition_policies(rooted, definitions, application, store.clone())
-                .await?;
+                .await
+                .context("provision the Queue fixture catalog and namespace declarations")?;
         fixture.configuration = Some(options);
         fixture.cohosted = cohosted;
         fixture.effects = Some(RaftEffectOptions {
@@ -486,6 +494,9 @@ impl Scenario {
         }
         fixture.image_bytes = 128 * 1024 * 1024;
         fixture.max_input_bytes = 16 * 1024;
+        // Three namespaces share the 16 MiB host bank with the private
+        // binding proof and target routing reservations.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.cell_limits.queue.retention_ms = retention_ms;
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();
@@ -498,7 +509,8 @@ impl Scenario {
             None,
             FirstGroupSetup::Normal,
         ))
-        .await;
+        .await
+        .context("start the managed Queue fleet and its first group");
         let cluster = match started {
             Ok(c) => c,
             Err(mut error) => {
@@ -518,8 +530,12 @@ impl Scenario {
         };
         let initialized = domain
             .run(async {
-                let queue = install_group(&cluster, 0, 181).await?;
-                let dead = install_group(&cluster, 1, 185).await?;
+                let queue = install_group(&cluster, 0, 181)
+                    .await
+                    .context("install the source Queue group")?;
+                let dead = install_group(&cluster, 1, 185)
+                    .await
+                    .context("install the dead-letter Queue group")?;
                 ready(&cluster, &[cluster.history, queue, dead]).await?;
                 if !warm {
                     return Ok((queue, dead));
@@ -561,7 +577,7 @@ impl Scenario {
                     }
                 }
                 for host in cluster.hosts {
-                    if let Err(error) = host.close().await {
+                    if let Err(error) = RaftCellsOperator::new(&host).close().await {
                         errors.push(error.to_string());
                     }
                 }
@@ -602,7 +618,7 @@ impl Scenario {
             }
         }
         for (index, host) in self.cluster.hosts.into_iter().enumerate() {
-            if let Err(e) = host.close().await {
+            if let Err(e) = RaftCellsOperator::new(&host).close().await {
                 eprintln!(
                     "QUEUE_CLEANUP_ERROR {}",
                     json!({"stage":"host","index":index,"error":format!("{e:#?}")})
@@ -723,9 +739,13 @@ async fn ready(cluster: &ManagedCluster, groups: &[GroupHistory]) -> Result<()> 
             let mut caught_up = true;
             for group in groups {
                 let leader = managed_fixture::leader(&cluster.hosts, *group).await?;
-                let term = cluster.hosts[leader].group(*group)?.status().await?.term;
+                let term = RaftCellsOperator::new(&cluster.hosts[leader])
+                    .group(*group)?
+                    .status()
+                    .await?
+                    .term;
                 for host in &cluster.hosts {
-                    let status = host.group(*group)?.status().await?;
+                    let status = RaftCellsOperator::new(host).group(*group)?.status().await?;
                     caught_up &= status.leader == Some(leader as u64 + 1)
                         && status.applied.term == term
                         && status.applied.index == status.committed;
@@ -748,7 +768,7 @@ async fn archive_ready(cluster: &ManagedCluster, groups: &[GroupHistory]) -> Res
     let mut cuts = Vec::new();
     for group in groups {
         let leader = managed_fixture::leader(&cluster.hosts, *group).await?;
-        let handle = cluster.hosts[leader].group(*group)?;
+        let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(*group)?;
         let cut = handle.status().await?.applied.index;
         cuts.push((handle, cut));
     }
@@ -779,10 +799,10 @@ async fn snapshot(cluster: &ManagedCluster, groups: &[GroupHistory]) {
     for (node, host) in cluster.hosts.iter().enumerate() {
         eprintln!(
             "QUEUE_FAILURE {}",
-            json!({"node":node,"resources":host.resource_usage(),"performance":host.performance()})
+            json!({"node":node,"resources":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})
         );
         for group in groups {
-            if let Ok(handle) = host.group(*group) {
+            if let Ok(handle) = RaftCellsOperator::new(host).group(*group) {
                 let status = cellar::asyncrt::timeout(TIMEOUT, handle.status()).await;
                 eprintln!("QUEUE_FAILURE node={node} history={group:?} status={status:?}");
                 if let Ok(Some(archive)) = handle.archive_status() {
@@ -800,7 +820,7 @@ async fn move_leader(cluster: &ManagedCluster, group: GroupHistory, target: usiz
             if current == target {
                 return Ok::<_, anyhow::Error>(());
             }
-            let handle = cluster.hosts[current].group(group)?;
+            let handle = RaftCellsOperator::new(&cluster.hosts[current]).group(group)?;
             let status = handle.replication_status(TIMEOUT).await?;
             match handle
                 .transfer_leadership(
@@ -962,7 +982,7 @@ pub async fn qualify_faults(real: bool, external: bool) -> Result<()> {
                         && managed_fixture::leader(&s.cluster.hosts, s.queue).await? == source,
                     "DLQ fault requires stable, different source and destination leaders"
                 );
-                let before = s.cluster.hosts[destination]
+                let before = RaftCellsOperator::new(&s.cluster.hosts[destination])
                     .group(s.dead)?
                     .status()
                     .await?
@@ -979,7 +999,10 @@ pub async fn qualify_faults(real: bool, external: bool) -> Result<()> {
                     .await?;
                 cellar::asyncrt::timeout(TIMEOUT, async {
                     loop {
-                        let status = s.cluster.hosts[destination].group(s.dead)?.status().await?;
+                        let status = RaftCellsOperator::new(&s.cluster.hosts[destination])
+                            .group(s.dead)?
+                            .status()
+                            .await?;
                         if status.applied.index > before
                             && store.denied_group_archive_writes.load(Ordering::Acquire) > denied
                         {
@@ -999,7 +1022,9 @@ pub async fn qualify_faults(real: bool, external: bool) -> Result<()> {
                     .context("original message")?
                     .2
                     .clone();
-                let closed = s.cluster.hosts[source].close().await;
+                let closed = RaftCellsOperator::new(&s.cluster.hosts[source])
+                    .close()
+                    .await;
                 store
                     .deny_group_archive_writes
                     .store(false, Ordering::Release);
@@ -1130,7 +1155,7 @@ pub async fn qualify_batch_proof(real: bool) -> Result<()> {
                     admin(&s.cluster, QUEUE, json!({"op":"pause"})).await?;
                     send(&s.cluster, QUEUE, &["batch-proof".into()]).await?;
                     let leader = managed_fixture::leader(&s.cluster.hosts, s.queue).await?;
-                    let group = s.cluster.hosts[leader].group(s.queue)?;
+                    let group = RaftCellsOperator::new(&s.cluster.hosts[leader]).group(s.queue)?;
                     let before = group.status().await?;
                     let release = ReleaseBatch(s.signals.clone());
                     let store = s.cluster.fixtures[0].store.clone();
@@ -1205,7 +1230,7 @@ pub async fn qualify_batch_proof(real: bool) -> Result<()> {
                     if minimum == Durability::S3 {
                         let mut published = false;
                         for host in &s.cluster.hosts {
-                            published |= host
+                            published |= RaftCellsOperator::new(host)
                                 .group(s.queue)?
                                 .archive_status()?
                                 .and_then(|status| status.published)
@@ -1321,7 +1346,7 @@ pub async fn qualify_operator_reads() -> Result<()> {
             .run(async {
                 ready(&s.cluster, &[s.dead]).await?;
                 let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
-                let handle = s.cluster.hosts[leader].group(s.dead)?;
+                let handle = RaftCellsOperator::new(&s.cluster.hosts[leader]).group(s.dead)?;
                 let before = handle.status().await?;
                 let info = admin(&s.cluster, DEAD, json!({"op":"info"})).await?;
                 ensure!(
@@ -1411,14 +1436,14 @@ async fn owned_callback_scan_mode(rooted: bool) -> Result<()> {
             ready(&s.cluster, &[s.queue]).await?;
             let leader = managed_fixture::leader(&s.cluster.hosts, s.queue).await?;
             let host = &s.cluster.hosts[leader];
-            let before = host.group(s.queue)?.status().await?;
-            ensure!(host.resource_usage().host.controller.callbacks.items == 1);
+            let before = RaftCellsOperator::new(host).group(s.queue)?.status().await?;
+            ensure!(RaftCellsOperator::new(host).resource_usage().host.controller.callbacks.items == 1);
             let deliveries = s.signals.deliveries.lock().unwrap().clone();
             ensure!(
                 deliveries.len() == 1 && deliveries[0].0 == "batch-proof" && deliveries[0].1 == 1
             );
             let queries = || -> Result<u64> {
-                host.performance()
+                RaftCellsOperator::new(host).performance()
                     .operations
                     .iter()
                     .find(|sample| sample.name == "sql_query")
@@ -1426,27 +1451,27 @@ async fn owned_callback_scan_mode(rooted: bool) -> Result<()> {
                     .context("SQL query observations")
             };
             let query_before = queries()?;
-            let turns = host.resource_usage().host.controller.effect_turns;
+            let turns = RaftCellsOperator::new(host).resource_usage().host.controller.effect_turns;
             cellar::asyncrt::timeout(TIMEOUT, async {
-                while host.resource_usage().host.controller.effect_turns < turns + 3 {
+                while RaftCellsOperator::new(host).resource_usage().host.controller.effect_turns < turns + 3 {
                     cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .context("three completed discovery turns behind held consumer")?;
             ensure!(
-                host.resource_usage().host.controller.callbacks.items == 1
+                RaftCellsOperator::new(host).resource_usage().host.controller.callbacks.items == 1
                     && !s.signals.completed.lock().unwrap().contains("batch-proof")
                     && *s.signals.deliveries.lock().unwrap() == deliveries,
                 "consumer did not remain held throughout discovery"
             );
-            let after = host.group(s.queue)?.status().await?;
+            let after = RaftCellsOperator::new(host).group(s.queue)?.status().await?;
             ensure!(before.term == after.term && before.leader == after.leader);
             let query_after = queries()?;
             eprintln!(
                 "QUEUE_OWNED_SCAN {}",
                 json!({"extents":rooted,"queriesBefore":query_before,"queriesAfter":query_after,
-                    "completedDiscoveryTurns":host.resource_usage().host.controller.effect_turns-turns})
+                    "completedDiscoveryTurns":RaftCellsOperator::new(host).resource_usage().host.controller.effect_turns-turns})
             );
             ensure!(
                 query_after == query_before,

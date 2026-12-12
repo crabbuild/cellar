@@ -255,18 +255,27 @@ pub(crate) async fn index(
 }
 
 pub(crate) fn cell_objects(index_path: &Path, index: &serde_json::Value, cell: &str) -> Vec<Path> {
+    chunk_objects(index_path, index, |c| {
+        c["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["part"]["cell"] == cell)
+    })
+}
+
+/// Name the objects of the index's chunks that `keep` selects, in upload order.
+pub(crate) fn chunk_objects(
+    index_path: &Path,
+    index: &serde_json::Value,
+    keep: impl Fn(&serde_json::Value) -> bool,
+) -> Vec<Path> {
     let (prefix, _) = generation_prefix(index_path).unwrap();
     index["chunks"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| {
-            c["parts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|part| part["part"]["cell"] == cell)
-        })
+        .filter(|chunk| keep(chunk))
         .map(|chunk| {
             let digest: Vec<u8> =
                 serde_json::from_value(chunk["object"]["digest"].clone()).unwrap();

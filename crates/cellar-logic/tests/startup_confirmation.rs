@@ -70,6 +70,7 @@ fn started() -> State {
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 0,
             now_mono_ms: 0,
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease".into(),

@@ -2,6 +2,8 @@
 
 //! Disposable SQL state is never a committed base or receipt authority.
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn idle_cache_reopens_exact_base() -> Result<()> {
@@ -436,12 +438,14 @@ pub(crate) async fn cleanup_failure_retains_outcome() -> Result<()> {
         .context("cleanup failure cannot acknowledge success")?;
     assert!(error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Execution(ExecutionError::Storage(_))
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Execution(ExecutionError::Storage(_)))
     ));
-    assert!(error
+    // A dispatch failure's text names only its condition; the injected
+    // cleanup failure is in its source chain.
+    assert!(anyhow::Chain::new(&error).any(|cause| cause
         .to_string()
-        .contains("injected private scratch cleanup failure"));
+        .contains("injected private scratch cleanup failure")));
     controller::wait_for(async || Ok(controllers[0].usage().quarantined_groups == 1)).await?;
     assert_eq!(controllers[0].usage().groups, 0);
     assert_eq!(controllers[0].usage().retained_commands, 1);

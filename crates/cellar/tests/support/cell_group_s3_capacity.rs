@@ -2,6 +2,7 @@
 
 //! Returned physical credit wakes the original request without another arrival.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 pub(crate) async fn quiet_archive_preserves_background_cadence(rooted: bool) -> Result<()> {
     let mut h = Harness::configured_resources(
@@ -116,8 +117,8 @@ pub(crate) async fn s3_background_capacity_cadence(
                 .context("occupied S3 deadline")?;
             anyhow::ensure!(error.ambiguous);
             anyhow::ensure!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                dispatch_fault(error.cause.as_ref()),
+                Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
             ));
             h.controllers[0]
                 .archive_status(h.route.history)?

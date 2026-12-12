@@ -24,8 +24,8 @@ cell's entry. The producer has the following components.
   and covers every cell in its plan. Those cells share the case and the
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
-  occupancy across all of that entry's public paths. The plan has 3,200
-  executions for 6,560 listed cells, including 1,184 guest executions.
+  occupancy across all of that entry's public paths. The plan has 3,276
+  executions for 6,636 listed cells, including 1,184 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -80,7 +80,17 @@ command printed a marker for each of them.
 In native feature modes, the application compiles into its own daemon, so the
 application and voter roles name one executable. Python and JavaScript modes
 separate them: there, the application is the package that the native voter
-loads.
+loads. Assembly pairs each passing context with the staged roles for its
+feature and rechecks the executable and package digests. For cell storage,
+the verifier checks the Node source package, V8 bundle and build inputs, or
+CPython source and runtime inventory against the report's verified inputs.
+The packaged single-group storage probes remain diagnostics.
+
+The guest images copy the native CLI and test executable from the shared
+build stage. Each runtime builds its own voter and package. Build stages
+hold the shared target cache through source timestamp updates, Cargo and
+artifact copying. The native stage streams build output and records the
+test executable path for packaging.
 
 The representative application is a new example, `examples/primitive-coverage/`.
 It is an ordinary native daemon that uses the normal SDK registration, and it
@@ -310,6 +320,14 @@ ingress. It can confirm the boot before the group has quorum. A successful
 first standby start returns the capacity attestation and operator endpoint
 for the membership step.
 
+Both platforms also handle `redeploy` on slot 0 of an `events` deployment.
+It stops the three original voters with SIGTERM and requires each to exit 0,
+selects the declared successor in each voter's deployment configuration, then
+starts all three and waits for each to serve. No voter starts until all have
+stopped, so the members never run mixed deployments. The reply carries the
+stop, start and ready times. Docker checks each container's identity and
+labels before it acts.
+
 A suspension leaves the voter container and its disk in place. Resume can
 thaw a process that then exits because its lease expired. A lost pause reply
 keeps cleanup responsible for checking the owned container and thawing it
@@ -362,11 +380,12 @@ needs to be paired with this physical run.
 | `process-suspended`, `process-resumed` | `pause` then `resume` the owned voter while the test clock and deadline continue | The same process ID | `pause` then `unpause` |
 | `voter-replaced` | Replace a member with the standby through the public membership API | Removed voter, then joining process | `start` of the joining process |
 | `voter-replaced` | Replace a member with the standby through the public membership API | The removed voter and the standby | `start` of the observed container labelled `io.cellar.primitive.slot-role=standby` |
-| `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
+| `retained-restart` | `start` the same container on its retained disk | Process ID | `die` followed by `start`. An earlier verified leader kill on that container supplies the exit for its first subsequent start. |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
 | `voter-disk-erased` | `erase` each fenced slot's disk | Every source process ID | The runner finds each disk absent |
 | `joined-close` | `stop` with SIGTERM, then check the joined shutdown | Process IDs | `die` with exit code 0 |
+| `successor-selected` | `redeploy` the three original voters onto the declared successor. Each must bind the active successor under the class schemas it admitted before the restart. | The three process IDs | `die` with exit code 0, then `start`, of each |
 
 The remaining faults are application-level observations: movement, archive debt,
 reclamation, restoration, tokens and cancellation. Each scenario slice defines
@@ -435,7 +454,218 @@ Without a plan, a case function checks that each of its drivers covers every
 symbol of the entries that driver serves, then returns. CI therefore fails when
 a new export joins an entry without driver coverage. That pass emits no marker,
 so it is not evidence. A plan that names an entry with no driver in its case is
-refused.
+refused. A case with no delivered driver is ignored with its blocker and fails
+when run; the [case driver map](#case-driver-map) lists them.
+
+## Case driver map
+
+This map records each formal case's entry point, planned cells, delivered
+drivers and blockers at main `f4da0ed7d` plus the guest Queue retry driver
+and case 5's outbox, inbox and EventStream drivers. The counts come from
+`primitive_runner.py plan` over the partial inventory. A cell is
+driver-backed when the runner can deploy a driver for its execution. It
+still needs a passing source-pinned Docker and RustFS run.
+
+Every case is a named test in `native_cell_groups_primitives`. A case with
+no delivered driver is ignored with its blocker and fails when run. `plan.py`
+therefore refuses it, and CI shows it as not passing. A case with a delivered
+driver checks its drivers' coverage without a plan. Under a plan it runs
+them, and refuses entries without a driver. The gaps come from the
+[current audit](remaining-work.md#current-main-audit-at-f73830937), the
+[priorities](remaining-work.md#priorities-after-276) and the
+[handoff](handoff.md#remaining-work-in-the-users-order).
+
+| Case | Cells (executions) | Driver-backed | Delivered drivers | Open drivers and gaps |
+| --- | --- | --- | --- | --- |
+| 1 `capability_inventory_and_deployment_bounds` | 0 | 0 | None. Ignored. | No required cells ([specification](#cells-for-cases-without-cells)). Deployment-bounds driver. |
+| 2 `storage_sql_kv_atomicity` | 80 (48) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` retry over its 47 symbols on SDK, native HTTP and Axum. |
+| 3 `async_callbacks_commit_and_retry` | 0 | 0 | None. Ignored. | No required cells. Callback driver. |
+| 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry), whose 32 cells passed on Docker at `28875f213` ([evidence](progress.md#guest-queue-retry-cells-of-case-4)). | Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
+| 5 `event_stream_outbox_inbox_replay` | 112 (48) | 112 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. On the sdk cell the stream leader also commits one append and drops its reply once; the source reconciles it through the retained receipt, and the stream holds the note once. The outbox cells need a `QUALIFICATION_SQL_REPLY_LOSS=1` image. Native EventStream retry: each path pages, leases, delays and acknowledges, resets past a lease so the old generation's receipt is refused, and loses and replays one acknowledgment. Recovery holds retention behind a required reader, expires and resets the slower readers once it drains, seals and retires the resource, and redeploys every voter onto its declared successor. The admin-only `event-catalog` entry sends the signed catalog list and retirement-proof requests of `FleetClient::event_resources` and `FleetClient::event_retirement_proof` to a voter's peer listener and decodes the replies into the SDK's catalog types. It pages the first resource's catalog before and after the SDK path retires it and reads the terminal proof. A namespace the SDK refuses is refused at the node too. | The inbox receipt's lost destination reply, source settlement after restart or transfer, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
+| 6 `workflow_steps_waits_retries_and_cancel` | 48 (16) | 0 | None. Ignored. | Workflow driver. |
+| 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
+| 8 `blob_filesystem_recovery_closure` | 0 | 0 | None. Ignored. | No required cells. Payload closure driver. |
+| 9 `http_rpc_and_cross_cell_effects` | 160 (96) | 32 | Node, V8 and CPython named-cell retry | Native HTTP/RPC and named-binding drivers, and guest HTTP/RPC drivers. |
+| 10 `websocket_reconnect_and_stale_owner` | 80 (48) | 0 | None. Ignored. | Native and guest WebSocket drivers. |
+| 11 `container_restart_and_fencing` | 48 (16) | 0 | None. Ignored. | Container provider driver. Volume recovery fencing is designed but unimplemented. |
+| 12 `stateless_bindings_and_ephemeral_resources` | 64 (32) | 0 | None. Ignored. | Acceptance driver for auxiliary APIs and codecs. `primitive_case12_retry_probe` is diagnostic. |
+| 13 `public_sdk_native_axum_cli_admin` | 80 (16) | 0 | None. Ignored. | Public ingress driver across the SDK, native HTTP, Axum, CLI and admin paths. |
+| 14 `leader_loss_quorum_refusal_and_restart` | 1,200 (608) | 112 | Managed SQL, KV, KV operator, identified KV and Queue. Node, V8 and CPython managed storage. | Unmanaged replacement for every entry, and leader phases for the other 31 entries. |
+| 15 `split_merge_placement_and_wakeup` | 1,040 (448) | 0 | None. Ignored. | Movement fault driver: split, merge, placement, park, wake and controller restart. |
+| 16 `archive_outage_reclaim_and_recovery` | 768 (336) | 0 | None. Ignored. | Archive outage fault driver. |
+| 17 `zero_quorum_fresh_incarnation` | 768 (336) | 0 | None. Ignored. | Zero-quorum disaster driver. CG-13's `rustfs_disaster` profile has no run. |
+| 18 `cancellation_capacity_and_joined_shutdown` | 1,200 (608) | 0 | None. Ignored. | Shutdown fault driver. |
+| 19 `feature_modes_and_cutover` | 210 (210) | 0 | None. Ignored. | Drivers for the RF3 `native-no-default` and `mixed` cells, and slot plans for the Fleet and bucket cells, which the runner refuses today. |
+| 20 `complete_coverage_evidence` | 0 | 0 | None. Ignored. | The validator's own case. It needs every required cell to pass on one source. |
+| 21 `activation_storage_backend_bridge` | 48 (16) | 0 | None. Ignored. | `raft-sql-effects` driver. |
+| 22 `async_nested_transactions_and_output_gates` | 0 | 0 | None. Ignored. | No required cells. Nested transaction driver. |
+| 23 `external_execution_fence_and_reconciliation` | 0 | 0 | None. Ignored. | No required cells. External fence driver. |
+| 24 `due_work_recovery_without_requests` | 0 | 0 | None. Ignored. | No required cells. Due-work driver. |
+| 25 `payload_reference_publication_and_gc` | 48 (16) | 0 | None. Ignored. | Blob payload driver. |
+| 26 `sql_sessions_kv_ttl_and_revision_conditions` | 208 (128) | 176 | Native SQL, KV, KV operator and identified KV retry. Node, V8 and CPython SQL retry. | JavaScript and Python KV binding drivers. |
+| 27 `filesystem_descriptors_transactions_and_gc` | 80 (48) | 0 | None. Ignored. | Native and guest filesystem drivers. |
+| 28 `receipt_retention_pruning_and_recreation` | 0 | 0 | None. Ignored. | No required cells. Receipt horizon driver. |
+| 29 `schema_definition_and_deployment_changes` | 0 | 0 | None. Ignored. | No required cells. Schema change driver. |
+| 30 `clock_discontinuities_and_timer_generations` | 192 (64) | 96 | KV and Queue clock drivers, on Docker only | Alarm, cron and Workflow clock drivers. The extent-S3 KV clock deadline stays open. |
+| 31 `coverage_manifest_and_rejection` | 0 | 0 | The catalog check, rejection suite and `plan.py` refusals | The reviewed inventory and a passing catalog and export audit. |
+| 32 `fleet_bucket_regression_and_no_fallback` | 42 (42) | 0 | None. Ignored. | Fleet and bucket slot plans. |
+
+Each case name omits its `primitives_` prefix. Of the 6,636 planned cells,
+640 are driver-backed. The next drivers reuse the delivered ones. The guest
+KV retry driver completes case 26 once the KV receipt witness lands. The
+native storage retry driver completes case 2. Leader phases for the
+remaining stateful entries extend case 14.
+
+Without a plan, cases 14, 26, 30 and 31 pass at `f4da0ed7d`. #329 moved
+the six `KvExpiry*` witness symbols from `kv-binding` to `unclassified`, so
+the native KV binding driver's coverage check no longer refuses `kv-binding`
+plans. It also re-pinned the SDK roots that case 31's catalog check reads.
+Case 14's 24 Queue cells have passing Docker runs in the
+[Queue managed leader matrix](#queue-managed-leader-matrix).
+
+### Cells for cases without cells
+
+Cases 1, 3, 8, 22, 23, 24, 28 and 29 have no required cells. Each needs a
+case-level scenario that names the case, its ordered fault kinds and its
+entries, as `clock` does today. Every scenario below keeps the full RF3
+axes: both image modes, both namespace kinds, both minima, occupancies one
+and two, and every public path of each listed entry. A listed native entry
+also covers its JavaScript and Python entries on their SDK path. Ledger
+rows keep the current contract: symbol, original identity, expected and
+observed outcome, durability proof and duplicate commits counted from
+independent state. Each fault kind is an observed event whose subjects
+the verifier binds, as it does for the leader and Queue crash events.
+
+**Case 1, `bounds`.** Cells come from every entry.
+
+- Faults: `bounds-refused`, `fallback-absent`, `bounds-admitted` and
+  `provenance-refused`. The CLI or admin path first deploys the
+  representative application with an insufficient explicit budget, such as
+  the 1 KiB SQL envelope against a 60 KiB signed inbox envelope. That
+  deployment must refuse before activation. No group, cell or provider
+  resource may exist, and no Fleet or bucket backend may serve it. The same
+  application then deploys with a valid bounded profile and serves every
+  path. Requests that carry caller-supplied internal provenance fields
+  must refuse.
+- Checks: the refusal names the deployment revision and the violated bound:
+  envelope, result or receipt, image, staging or scheduler. No group history
+  for that revision precedes the admission. The admitted rows carry the
+  minimum's proof. The refused rows carry the typed deployment error.
+
+**Case 3, `callback`.** Cells come from every replicated entry that a cell
+or callback calls. This excludes the admin-only `kv-operator-revisions`.
+
+- Faults: `callback-held`, `await-unlocked`, `callback-reentered`,
+  `callback-cancelled`, `commit-reply-lost`, `leader-killed` and
+  `same-id-reconciled`. A callback holds after its first private write
+  while it awaits external I/O. A concurrent request to the same cell must
+  complete during the await. The callback reenters its cell, the client
+  cancels another invocation, and the leader is replaced while a callback
+  is held.
+- Checks: each transaction's row uses its invocation identity and
+  transaction ordinal. Success is never observed before that transaction's
+  commit cut. A cancelled transaction is absent or committed once in
+  independent state. A retry under the original identity returns the
+  original outcome without replaying a committed mutation.
+
+**Case 8, `closure`.** Cells come from `blob`, `filesystem` and the guest
+filesystem entries.
+
+- Faults: `payload-acknowledged`, `log-reclaimed`, `payload-missing`,
+  `admission-refused`, `voter-disk-erased`, `fresh-incarnation` and
+  `closure-restored`. The workload acknowledges conditional, ranged,
+  checksummed writes with metadata at the requested durability. The lab
+  reclaims logs and older cuts, then removes or corrupts the payload behind
+  a reference that is not yet admitted. That reference must refuse
+  admission. Fresh voters then restore from the closure alone.
+- Checks: the ledger's payload rows must hash the restored bytes and
+  metadata. Condition, range and checksum rows keep exact results. A
+  payload commit carries an S3 or provider proof, never Quorum metadata
+  alone. Restoration follows the reclamation.
+
+**Case 22, `nested`.** Cells come from `cell-storage`, `sql-binding`,
+`raft-sql-effects` and `filesystem`, with their guest entries.
+
+- Faults: `transaction-held`, `leader-killed`, `continuation-released`,
+  `stale-settlement-refused`, `output-gated`, `submitted-ambiguous`,
+  `rejection-proven` and `same-id-reconciled`. The workload runs
+  synchronous and asynchronous transactions, nested children,
+  read-your-writes, rollback, panic, reentrancy and dropped futures. It
+  holds one callback after its first private write, replaces the leader
+  and then releases the old continuation.
+- Checks: rows keep the invocation, transaction and command identities.
+  Their outcomes distinguish local return, Quorum commit, output release
+  and sync. Independent state shows each atomic transaction whole or
+  absent. An uncertain row may resolve only to its own proven outcome, and
+  a later rejection cannot remove it. The stale settlement refuses.
+
+**Case 23, `fence`.** Cells come from `workflow`, `container` and the
+native and guest `http-rpc` entries, with their providers.
+
+- Faults: `intent-committed`, `callback-held`, `leader-killed`, `split`,
+  `merge`, `stale-result-refused`, `generation-fenced`,
+  `provider-unavailable-refused`, `commit-reply-lost` and
+  `same-id-reconciled`. The workload commits the external intent before
+  dispatch. It holds the callback past its timeout across leadership
+  replacement and movement. It also tests provider lookup and idempotency
+  retention.
+- Checks: one external identity survives every retry, timeout, leader
+  change, movement and recovery. The provider's own execution ledger shows
+  that it rejected the superseded generation and that the work remained
+  owned. No superseded result write commits. An arbitrary HTTP target may
+  keep an unresolved row only under its documented at-least-once or unknown
+  contract. An adapter that needs fencing refuses when fencing is
+  unavailable.
+
+**Case 24, `due-work`.** Cells come from `alarms-cron`, `outbox-inbox`,
+`event-stream`, `filesystem`, `container`, `queue` and `workflow`, with
+their guest entries.
+
+- Faults: `work-due`, `leader-killed`, `parked`, `woken`, `work-resumed`,
+  `generation-isolated` and `undeployed`. Each work reason persists an
+  obligation with its generation. Leaders are then killed or parked and
+  woken with no client traffic. Completing one installation must leave
+  every other reason and generation pending. Undeploying the code keeps
+  recovery-only obligations and refuses fresh business work.
+- Checks: no client request events fall between `work-due` and
+  `work-resumed`. Each reason and generation completes exactly once in
+  independent state. Each voter's timer, task and connection counts stay
+  independent of the idle cell count at both occupancies. Fresh work after
+  the undeploy carries the typed refusal.
+
+**Case 28, `horizon`.** Cells come from `sql-binding`,
+`kv-stateless-identity`, `named-cell-bindings`, `outbox-inbox`, `queue`,
+`event-stream` and `workflow`, with their guest entries.
+
+- Faults: `receipt-retained`, `receipt-pruned`, `retention-expired`,
+  `stale-refused`, `purged`, `recreated`, `cell-moved`, `archive-restored`
+  and `partial-transfer-settled`. The schedule drives command, inbox,
+  Queue transfer, stream acknowledgement and Workflow receipt horizons.
+  It includes explicit pruning, retention expiry, purge, deletion and
+  recreation, movement and recovery from an archived cut.
+- Checks: a retry before expiry returns the exact original outcome. After
+  expiry, each API returns its documented stale, unknown or ended
+  deduplication result. High-water marks reject old identities after
+  recreation. Partial batch and DLQ transfers settle once per original
+  identity. Collection leaves outstanding deliveries and other families'
+  tables unchanged in independent state.
+
+**Case 29, `redeploy`.** Cells come from every replicated entry with a
+framework schema: `cell-storage`, `sql-binding`, `queue`, `event-stream`,
+`outbox-inbox`, `workflow`, `alarms-cron`, `filesystem`, `blob`,
+`container`, `named-cell-bindings` and `raft-sql-effects`, with their guest
+entries.
+
+- Faults: `obligations-pending`, `schema-changed`, `change-refused`,
+  `mixed-refused`, `stale-executor-refused`, `undeployed`, `redeployed`
+  and `obligations-resumed`. Pending Queue messages, Workflow steps, streams
+  and cleanup work cross the supported change path. An unsupported or
+  incompatible change must refuse before activation.
+- Checks: each pending obligation keeps its identity and completes once
+  after the change and after the redeploy. The refused change records the
+  existing contract. Voting members never hold mixed incompatible contract
+  digests. Stale executors and client contracts carry typed refusals. The
+  namespace's existing Fleet data and backend stay unchanged.
 
 ## Public paths
 
@@ -494,8 +724,14 @@ and `leader` refuse unresolved operations.
 
 - the source revision and source input digest;
 - the contract digests;
-- one executable manifest per role and feature;
+- executable manifests for each image's roles and feature;
 - one run per cell, with its command, output, Docker journal, observations and ledger.
+
+Docker executions stage their binaries and guest packages by feature and
+immutable image ID. Assembly selects the manifests from the recorded test
+path and checks all four hashes against the cell context. This allows the
+outbox reply-loss image and the ordinary voter image to contribute to the
+same source-pinned report.
 
 The report's status is `acceptance` only when the inventory is reviewed and every
 cell has a passing run; otherwise it is `failed` or `diagnostic`.
@@ -505,6 +741,17 @@ cell has a passing run; otherwise it is `failed` or `diagnostic`.
 shards built from the same binaries and source.
 
 ## Capacity
+
+The dependent receipt probes accept managed native RF3 SQL leader profiles
+at occupancy two, with either image form and durability minimum. On Docker,
+select `--probe binding-capacity-forwarded-source` or
+`--probe binding-capacity-forwarded-target` and one execution such as
+`--only sql-binding-leader-mes2`. Use `--probe binding-capacity` for the
+same-group control. Each probe retains the five-second command and kill
+budget and the 60-second reconciliation budget. The test checks the
+original parent and child receipts, the full 128 KiB target, the configured
+minimum and image form, the exact SIGKILL, and the clean exit of both
+survivors. The runner records these probes as diagnostics.
 
 A lane runs one execution at a time, and needs:
 
@@ -561,6 +808,15 @@ Symbols map to operations like these:
 In each execution, the `retry` faults hit one write per path. The relay drops the
 write's reply after commit. The retry with the same identity returns the original
 result, and the state shows one effect.
+
+For SQL binding, KV binding and identified stateless KV, the runner matches
+each lost reply and replay to the same operation in that path's ledger.
+SQL and SDK KV record the recovered write with its required durability.
+The Native HTTP and Axum KV binding cells also read the original value,
+metadata and expiry through their public adapter on an independent voter.
+Their ledger links that readback to the signed put identity. For a
+`leader` execution, the loss precedes the kill and the replay follows the
+replacement's retained restart.
 
 This slice qualifies only those 48 cells, on the Docker platform. Other
 scenarios, entries and feature modes stay open.
@@ -679,6 +935,15 @@ resumed writer's confirmed dependency. Compare the final command result with
 archive publication to identify a remaining proof wait. Keep the original
 stateless request deadline and durable pin protocol.
 
+For a canonical SDK SQL or KV request that fails after retained restart, add
+`cellar::primitive::sdk_binding=debug` to `--voter-log`. Find the request's
+command ID in the originating voter's `dispatch` event and correlate its
+operation and body digest across the voter logs. Trace one request at a time
+when identical bodies are possible. `callback_entered` places
+the request at the probe binding. `callback_finished` records whether the
+binding returned successfully. A successful callback followed by a failed
+`dispatch_finished` places the remaining wait after the binding returned.
+
 The local managed extent/Quorum SQL retry run reached the case without voter
 restarts. The independent state read caught that the lost SDK HTTP 200 had
 recorded a typed SQL refusal. The voter now returns HTTP 422 with the original
@@ -764,6 +1029,15 @@ attempt manifest has SHA-256
 `3c6123f0b454419e8bbf3650231108819732590aa467a8b234440519823db9e8`.
 The remaining constrained retry profiles and the combined source are open.
 
+At `28848bdfc`, the signed KV operator retry passed on Docker with
+RustFS for managed extent/S3 and materialized/Quorum at occupancy one.
+An independent voter observed the committed revision after the lost reply.
+Replaying the signed edit returned the same receipt, and changing the input
+under that identity refused. The verifier checked four records across two
+groups and six fault observations in each profile. The scoped report is
+diagnostic and has SHA-256
+`d9dae1f1f951df9565da4cdc9701684f909f2e5bd0d4c7bebf61c931fcaf1d07`.
+
 The leader driver keeps the original text, bytes and external stream across
 replacement and retained restart. It continues the original list cursor
 through the restarted voter on each public path, checks metadata and expiry
@@ -773,11 +1047,166 @@ read and cursor results, including the external stream's length and digest.
 The expanded physical leader run is pending.
 
 The clock driver rewinds all voters after autonomous expiry and reads the
-original key before its captured deadline to prove the row was removed. It
+original key before its captured deadline to check that the value stays
+absent. The committed expiry cutoff can hide expired rows during bounded
+cleanup. The driver
 then writes a new value at the same key and advances all clocks beyond the
-old deadline while the newer value's TTL is still live. The verifier checks
-the original key, both sets of voter clock readings and the two readbacks.
-This expanded clock run still needs constrained Docker and RustFS results.
+old deadline while the newer value's TTL is still live. Each readback
+records the successor's wall and monotonic clocks immediately before and
+after the public request. The verifier ties those samples to the measured
+clock changes and reconstructs the original and rearmed value, metadata and
+list expiry hashes. Each cut must install the same offset on all three voters
+with one confirmation in the runner journal. The verifier checks continuity
+from each voter's previous offset and refuses unobserved offsets in the journal.
+It rejects an absent read after the original expiry, a
+rearmed read before the old expiry or after the new one, and a deadline that
+differs from the public list result. At `3fbadecee`, the coordinated clock
+run passed SDK, native and Axum on Docker and RustFS in managed materialized
+Quorum with one occupied cell per group. Managed extent S3 reached the
+rearm after the rewind and its absent readbacks, then a native readback
+returned an ambiguous deadline refusal before the second clock step. The
+partial report cites the three passing materialized cells. The wider clock
+matrix remains due.
+
+The retained extent S3 logs show a nearby immutable KV read finishing in
+39 ms and the failing request carrying a command sequence. They lack a
+method identifier for the failed request. The driver now identifies get and
+list failures separately. A bounded stateless list can use the same
+linearizable read path as get. It uses the current leader's list limits and
+clock, the retained expiry cutoff, and the same prefix and cursor rules as
+the command. It requires archive coverage at S3. The command path still
+serves cold schema and pages that exceed the read result reservation. The
+two focused hosted RF3 tests passed at `b8f0e90a9` with the development
+store. Pagination preserved prefix, cursor and metadata without advancing
+the Raft group. Get and list refused independently during missing archive
+coverage and lost quorum. The extent S3 clock rerun remains due.
+
+The traced extent S3 repeat at `a3f603f2b` stopped at the earlier absent
+readbacks. The coordinated rewind left 570 ms before the first original
+expiry. The public readbacks returned absence in 793 ms, and the final
+sample was 223 ms beyond that expiry. The original rewind bound refused the
+evidence before rearm. A repeat at `b8f0e90a9` is queued with the bounded list
+change and the same clock bounds.
+
+The positive TTL drill runs the three setup writes, absent readbacks and
+rearm writes concurrently within their respective phases. The original
+owner's post-commit clock and the public list's rounded expiration both bound
+the wait for idle expiry. The successor samples its wall and monotonic clocks
+before and after the entire batch of concurrent absent readbacks. The rewind
+targets 2,500 ms before the earliest recorded original deadline and caps the
+step at 5,500 ms. If the capped step would leave no time before that deadline,
+the test refuses before changing those clocks. The runner keeps the production
+node lease configuration and the original request and enrollment deadlines.
+The readback still has to finish before the captured expiry. The separate
+Docker diagnostic `--probe kv-lease-expiry` uses one KV clock deployment.
+It suspends the KV leader past the unmodified ten-second node lease and
+rewinds its wall clock by thirty seconds before resuming it. A public SDK
+mutation in flight at resume must receive no acknowledgement. The runner
+requires the joined `node_lease_expired` report and the original container's
+pause, resume and exit events. The surviving quorum must keep its logical
+history and serve the original value through SDK, Native HTTP and Axum.
+A second voter checks the original metadata and TTL. The diagnostic emits
+no acceptance marker. At `647a36fae` the probe stopped during setup with zero
+cells in the KV group. It had enrolled the probe group before asking both
+groups to report the target occupancy. At `58b430632` it uses the ordinary
+KV preparation to enroll both groups before selecting the owner. The corrected
+run reached suspension and resume at `58b430632`. The original container
+reported a joined `NodeLeaseExpired` shutdown. Its in-flight request returned
+HTTP 504 with an ambiguous `Runtime(Closed)`, and the probe stopped before
+the surviving-quorum readbacks. The probe now accepts that reply, whose
+failure the example names `Closed`, as unknown and still requires the
+independent shutdown and surviving-quorum checks before reporting a pass.
+
+Both extent/S3 clock attempts at `647a36fae` reached the coordinated rewind.
+The first failed when the Native HTTP read reached SQLite and exhausted its
+original deadline waiting for archive proof. The traced repeat returned the
+original value on the Axum path after rewind. These runs used the aggregate
+applied index, which can advance before the expiry cutoff covers all three
+original writes. Main now checks a committed image for the original keys
+before rewind. The constrained extent/S3 run still needs to verify the
+witness and public archive-backed readbacks within the original bounds.
+Both attempts verified zero cells. The attempt manifests have SHA-256 digests
+`2e3d334eaeeea0fce98cf405214b1512280ae69fb4487d02a9d4a9af72cfa2ca`
+and `d211b6165c0c06457a7a9936435354b0b1ae6b3bb542cfc44fac55315afd3cc1`.
+
+The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
+completed the three voter clock rewinds to -31,807 ms. The SDK readback
+timed out, all three voters reported `NodeLeaseExpired`, and the report
+contains no cell results. The runner interposes process-wide `CLOCK_REALTIME`,
+which the node lease and primitive timers both sample. In a focused decision
+core reproduction, a renewal kept the original authority during the write,
+then fenced on CAS completion because the candidate expiry computed from the
+rewound wall clock was below the previously observed wall time. The physical
+logs did not record which renewal path each voter took. A renewal sampled
+before the remembered wall time now keeps the current lease when the proposed
+record would already be expired. A retry can publish only while the original
+lease is still live. Lease nudges and storage replies carry both clock samples,
+so an applied reply after either original deadline also loses authority.
+The storage adapter checks the original wall deadline before sending the CAS
+and records its wall and monotonic completion samples for fault correlation.
+The original forward and backward clock checks still need a constrained run
+with the renewal trace and the journal's confirmed host offset timestamps.
+The case still needs the ordinary TTL readbacks within their original
+deadlines and a physical refusal after ownership expires.
+
+The Docker attempt at `18d379fe3` preceded the bounded rewind. The managed
+extent/S3 clock profile changed all three voter offsets to -34,800 ms.
+All three voters logged `NodeLeaseExpired`, and the SDK returned an
+unambiguous 503 before the runner recorded TTL readback evidence. At that
+source the ingress used the startup message for a closed service. The voter
+now distinguishes those states. The clock driver also labels the original
+TTL write, receipt replay, rewound readback, rearm and advanced readback.
+
+Two leader attempts from the same source reached the replacement's retained
+restart. The managed materialized/Quorum SDK read returned an ambiguous
+`Unavailable`. The managed extent/S3 SDK cleanup delete returned an
+ambiguous `DeadlineExceeded`. Both preserved the submitted operation
+identity, and neither produced complete cell evidence. The frozen attempt
+manifest has SHA-256
+`b716d18cc17fa47b6dde877129369caf8cf1fef9b1c22a03f01b020bf854125b`.
+
+## Queue managed leader matrix
+
+At source `2e0876c78`, the native Queue driver passed all eight managed
+`leader` executions of case 14 on independent Docker voters with RustFS.
+They cover materialized and extent images, Quorum and S3 minima, and
+occupancies one and two. `check-run --journal` accepted all 24 SDK, native
+HTTP and Axum cells, each with three RF3 groups. Each SDK cell has 32
+records and 12 fault events, and each native HTTP and Axum cell has 30
+records and 8. All four voters exited zero in every execution.
+
+Each execution moves every group leader to the voter that the schedule
+kills. Through that leader it loses one DLQ transfer reply on each public
+path. It then holds the crash batch's first delivery there after the
+callback has made both decisions, and a SIGKILL removes the leader. The
+successor must redeliver the same members only after the original lease,
+under the next generation, and refuse the retired settlement. With one voter
+left, the survivor must refuse a DLQ transfer and a strong backlog read with
+`503` and an unresolved outcome. After catch-up, the standby replaces the
+killed voter and restarts on its retained disk. It must serve the settled
+batch and the seven dead letters without the refused transfer. Each lost
+transfer then replays under its original ID without a duplicate.
+
+| Execution | Image | Minimum | Occupancy | Seconds |
+| --- | --- | --- | --- | --- |
+| `queue-leader-mmq1` | materialized | Quorum | 1 | 392.3 |
+| `queue-leader-mmq2` | materialized | Quorum | 2 | 376.5 |
+| `queue-leader-mms1` | materialized | S3 | 1 | 383.1 |
+| `queue-leader-mms2` | materialized | S3 | 2 | 384.3 |
+| `queue-leader-meq1` | extents | Quorum | 1 | 390.7 |
+| `queue-leader-meq2` | extents | Quorum | 2 | 382.9 |
+| `queue-leader-mes1` | extents | S3 | 1 | 400.2 |
+| `queue-leader-mes2` | extents | S3 | 2 | 387.3 |
+
+The first image build, at `354ed96fa`, failed before any execution. The
+structural entry-point test compiled `tasks.json` in, and the image copies
+only the inventory from `docs`. `2e0876c78` reads the task list from the
+checkout instead, and #330 merged with that change.
+
+The assembled report has diagnostic status and cites 24 of the 6,560
+inventory cells. The attempt manifest has SHA-256
+`ef0f55f6914780f6b704fecbe9b923eb105ad5a11685d9d4153972f096eaa2a4`, and the
+report `7b725938664b56201702587f383ac4b5969b5861e8c63e8996f9b1ee8cbf8a86`.
 
 ## Decisions for review
 
@@ -822,10 +1251,18 @@ This expanded clock run still needs constrained Docker and RustFS results.
    enrolled KV cell with the same counter. It loses a successful conditional
    edit reply and checks the exact revision, value, metadata and absolute
    expiry before the kill and after the replacement's retained restart.
-   Repeating the old condition must conflict, and a fresh condition must
-   advance the revision once. This lane needs a constrained result.
-   The admin `retry` lane still needs a caller-owned identity for original
-   receipt replay. The verifier rejects
+   The leader driver uses the opt-in signed edit identity for the large value.
+   The original request must return the retained receipt, and changed input
+   under that identity must conflict. The old condition on the ordinary edit
+   route must also conflict, and a fresh condition must advance the revision
+   once. The admin `retry` driver drops the signed edit's successful reply
+   through one voter, reads the committed value through a second and replays
+   through the third. It checks the original external bytes and TTL, refuses
+   changed input under the same identity, and verifies that the original edit
+   advanced the revision once. The verifier binds the signed history, client
+   and sequence to the reconciled revision and checks the ordered fault
+   observations and matching ledger. The remaining constrained leader and
+   retry profiles need runs. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.
@@ -835,15 +1272,18 @@ This expanded clock run still needs constrained Docker and RustFS results.
    caller-retained request. A RustFS development drill confirmed that the
    joining voter held both groups and could replay the original KV receipt
    after a retained restart. The managed SQL and KV `leader` driver uses the
-   exact case 14 command. It aligns both leaders on the slot to kill, loses
-   each public path's successful reply, verifies the original effects and
-   observes read and write refusal with one voter. The Docker path disconnects
-   the second voter, and the development path kills it. Both paths wait for
-   catch-up before admitting the standby through the public fleet APIs. The
+   exact case 14 command. It aligns every group leader on the slot to kill,
+   loses each public path's successful reply, verifies the original effects and
+   observes read and write refusal with one voter. Both platforms kill the
+   second voter, restart it on its retained disk and wait for catch-up before
+   admitting the standby through the public fleet APIs. The
    joined voter proves both memberships before and after its retained restart.
    The original SQL writes and KV puts reconcile through that voter, and SQL
    resumes the original session bookmark. Constrained Docker runs, unmanaged
    replacement, and the remaining `leader` entries still need qualification.
+   The identified KV entry also selects the managed leader driver for
+   Native HTTP and Axum, sharing the same standby, membership proofs and
+   retained restart. Its first constrained run still needs evidence.
 5. **Remaining scenarios and families**, as their CG-17 packages land.
    The Queue voter provisions the SDK probe, source broker and dead-letter
    broker as separate RF3 namespaces. The broker schemas bind the consumer
@@ -853,5 +1293,12 @@ This expanded clock run still needs constrained Docker and RustFS results.
    partial settlement, batch retries, retired callback handles and normal
    delivery to the DLQ. It loses a test client's successful transfer reply
    and uses the original transfer ID to reconcile against the independent
-   destination. Constrained runs, lost replies during broker-owned transfer,
-   physical lease failover and the full receipt-retention schedule remain open.
+   destination. Its owner-loss step holds a partially settled batch on the
+   killed leader and checks redelivery under the next lease generation. The
+   case 14 driver runs the same Queue workload under the managed leader
+   schedule across the probe, source and dead-letter groups. It loses each
+   path's transfer reply at the leader and holds the batch there across the
+   kill. A minority must refuse a transfer and a backlog read. The joined
+   voter must serve the settlement, and the lost transfers reconcile through
+   it. Constrained runs, lost replies during broker-owned transfer and the
+   full receipt-retention schedule remain open.

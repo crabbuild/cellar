@@ -41,6 +41,7 @@ async fn fixture_with_outbound(
     eprintln!("retained Docker receipt concurrency: {}", root.display());
     let resource = outbound.as_ref().map(|_| "a".repeat(64));
     let options = DockerOptions {
+        custody: None,
         directory: root.join("backend"),
         socket: root.join("unopened-engine.sock"),
         binding: "DOCKER".into(),
@@ -66,11 +67,7 @@ async fn fixture_with_outbound(
     };
     let mut hash = Sha256::new();
     hash.update(b"cellar-provider-execution-resource-1");
-    hash.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    hash.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     hash.update((identity.binding.len() as u16).to_be_bytes());
     hash.update(identity.binding.as_bytes());
     let key: [u8; 32] = hash.finalize().into();
@@ -85,7 +82,7 @@ async fn fixture_with_outbound(
         .blocking(move || Journal::create(policy, fs, "receipt-fixture-engine".into()))?
         .await??;
     let backend = Arc::new(DockerBackend {
-        engine: Engine::new(&options),
+        engine: Engine::new(&options).unwrap(),
         identity,
         domain,
         journal,
@@ -337,11 +334,7 @@ async fn other_binding(f: &Fixture) -> Result<ExecutionClaim> {
     let identity = f.backend.identity();
     let mut hash = Sha256::new();
     hash.update(b"cellar-provider-execution-resource-1");
-    hash.update(
-        cellar::application::consensus::verification::cell_groups::cell_image_history_digest(
-            &history,
-        ),
-    );
+    hash.update(cellar::raft::verification::cell_groups::cell_image_history_digest(&history));
     hash.update((identity.binding.len() as u16).to_be_bytes());
     hash.update(identity.binding.as_bytes());
     let key: [u8; 32] = hash.finalize().into();
@@ -495,7 +488,8 @@ async fn queued_revocation_cannot_reactivate_after_shutdown_closes_admission() -
         let exclusive = f.backend.admission.exclusive().await;
         let before = f.backend.admission.attempts();
         let backend = f.backend.clone();
-        let queued = domain.spawn(async move { backend.revoke_to(successor).await })?;
+        let queued = domain
+            .spawn(async move { backend.revoke_to(successor, FencePurpose::Activate).await })?;
         domain
             .run(async {
                 cellar::asyncrt::timeout(Duration::from_secs(5), async {

@@ -3,6 +3,7 @@
 //! Reconstruct exact admitted work; cached descriptors never mint a lease.
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
 use cellar_logic::consensus::MemberId;
 
@@ -188,7 +189,7 @@ impl FleetCatalog {
                     Err(FleetCatalogError::Conflict) => continue,
                     Err(error) => return Err(error),
                 };
-                let sample = match observer
+                let sample = match RaftCellsOperator::new(observer)
                     .observe_peer_fleet_membership(
                         node,
                         authorization.clone(),

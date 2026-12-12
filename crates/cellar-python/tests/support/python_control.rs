@@ -2,6 +2,7 @@
 
 //! Observations/barriers on the caller-owned test supervisor, outside SDK turns.
 use super::*;
+use pyo3::types::PyAnyMethods;
 
 pub(super) fn call(name: &str) -> Result<Value> {
     // Fixture controls only inspect flags or release barriers. They never move

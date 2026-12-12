@@ -2,7 +2,7 @@
 
 //! Physical packing, held readers and uncertain copy/deletion boundaries.
 use super::*;
-use cellar::application::consensus::verification::{GroupLog, LogOpenMode, ReplicaLog};
+use cellar::raft::verification::{GroupLog, LogOpenMode, ReplicaLog};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering,
@@ -333,7 +333,7 @@ async fn compaction_uncertain_cuts_retain_credit_and_recover_held_roots() -> Res
 }
 
 #[test]
-fn startup_rejects_malformed_pack_framing_and_legacy_files() -> Result<()> {
+fn startup_discards_malformed_pack_framing_and_rejects_legacy_files() -> Result<()> {
     let (name, original) = manifest_pages::encode(&[vec![1; 9], vec![2; 11]])?;
     for cut in [
         "header",
@@ -367,12 +367,28 @@ fn startup_rejects_malformed_pack_framing_and_legacy_files() -> Result<()> {
             "legacy" => (),
             _ => unreachable!(),
         }
-        std::fs::write(temp.path().join(name), bytes)?;
-        assert!(
-            ManifestPageStore::open(temp.path(), Arc::new(DirectFileSystem), 64, 1024 * 1024, 16)
-                .is_err(),
+        let path = temp.path().join(name);
+        std::fs::write(&path, &bytes)?;
+        let opened =
+            ManifestPageStore::open(temp.path(), Arc::new(DirectFileSystem), 64, 1024 * 1024, 16);
+        if cut == "legacy" {
+            assert!(opened.is_err(), "cut {cut}");
+            continue;
+        }
+        // A malformed container is charged but never indexed; collection
+        // unlinks it and refunds exactly its physical allocation.
+        let mut pages = opened?;
+        let usage = pages.usage();
+        assert_eq!(
+            (usage.pages, usage.files, usage.bytes),
+            (0, 1, bytes.len() as u64),
             "cut {cut}"
         );
+        pages.reconcile_retained(&[])?;
+        let report = pages.reclaim(16)?;
+        assert_eq!((report.files, report.bytes), (1, bytes.len() as u64));
+        assert_eq!(pages.usage(), Default::default(), "cut {cut}");
+        assert!(!path.exists(), "cut {cut}");
     }
     Ok(())
 }

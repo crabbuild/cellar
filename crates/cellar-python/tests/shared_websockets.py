@@ -31,6 +31,20 @@ async def refused(attempt):
 class Room:
     async def fetch(self, request, ctx):
         path = request.path
+        if path.endswith("/sse-open"):
+            session, response = await ctx.open_sse(["room"])
+            await store(ctx, sse=session.id)
+            await session.send("welcome")
+            return response
+        if path.endswith("/sse-send"):
+            id = await load(ctx, "sse", None)
+            sessions = await ctx.sse_sessions("room")
+            if len(sessions) != 1 or sessions[0].id != id:
+                raise RuntimeError("wrong SSE owner")
+            session = ctx.sse_session(id)
+            await session.send("after\nmove")
+            await session.close()
+            return Response.json(True)
         if path.endswith("/state"):
             return Response.json({
                 "messages": await load(ctx, "messages", 0),

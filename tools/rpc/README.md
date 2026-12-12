@@ -300,8 +300,9 @@ or process RSS; both qualification flags remain false.
 ## Verify the loaded Python mode
 
 Build the qualifier with the intended CPython 3.14 interpreter and its pinned
-Protobuf environment. Use a checkout-specific Cargo target as described in
-[AGENTS.md](../../AGENTS.md); keep GIL and free-threaded artifacts separate.
+Protobuf environment, following the build rules in [AGENTS.md](../../AGENTS.md).
+GIL and free-threaded builds replace the same binary, so finish one mode's
+checks before building the other.
 
 ```sh
 export PYO3_PYTHON=/path/to/python3.14t

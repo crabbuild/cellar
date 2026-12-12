@@ -18,7 +18,7 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 const KIND: u8 = 222;
-const LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,7 +327,7 @@ impl FleetCatalog {
                 .open_group_archive(domain, archives, &birth)
                 .await
                 .map_err(super::managed_transitions::transfer_archive_error)?;
-            registry.require_selected_hold(domain, hold).await?;
+            registry.require_retained_hold(domain, hold).await?;
         }
         Ok(())
     }
@@ -338,7 +338,6 @@ impl FleetCatalog {
         operation: ProposalId,
         principal: &str,
         expected: [u8; 32],
-        archives: &CellGroupArchivePool,
         timeout: Duration,
     ) -> Result<FleetTransitionRecoveryBarrier> {
         self.run(
@@ -375,8 +374,6 @@ impl FleetCatalog {
                     {
                         return Err(FleetCatalogError::Conflict);
                     }
-                    self.require_recovery_intent_holds(directory, archives, &intent)
-                        .await?;
                     if self.inner.current().await?.token != snapshot.token {
                         return Err(FleetCatalogError::Conflict);
                     }

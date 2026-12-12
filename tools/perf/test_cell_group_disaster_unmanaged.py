@@ -93,11 +93,11 @@ class Identities(unittest.TestCase):
         self.assertEqual(unmanaged.source_history(2), '32' * 16 + ':' + '42' * 16)
         self.assertEqual(unmanaged.restored_history(0), '60' * 16 + ':' + '68' * 16)
 
-    def test_every_unmanaged_driver_is_registered(self):
+    def test_every_disaster_driver_is_registered(self):
         with patch.dict(disaster.DRIVERS, clear=True):
             disaster.register_drivers()
-            self.assertEqual({spec['name'] for spec in disaster.SCENARIOS if spec['namespace'] == 'unmanaged'},
-                             set(disaster.DRIVERS))
+            self.assertEqual({spec['name'] for spec in disaster.SCENARIOS}, set(disaster.DRIVERS))
+            self.assertEqual({run.platform for run in disaster.DRIVERS.values()}, {disaster.PLATFORM})
 
 
 if __name__ == '__main__':

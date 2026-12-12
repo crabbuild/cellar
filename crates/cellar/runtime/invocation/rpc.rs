@@ -18,12 +18,30 @@ pub(crate) struct CallScope {
     pub(crate) ingress_cursor:
         Option<std::sync::Arc<crate::application::consensus::ingress_cursor::Cursor>>,
     pub(crate) kv_put_identity: Option<crate::application::kv::PutIdentity>,
+    /// A shared-group binding child refused by its source node's full ordinary
+    /// lane returns that known refusal instead of retrying within its deadline.
+    /// Only a caller whose durable obligation still owns the same work sets
+    /// this: its own call chain can hold every slot on that node.
+    pub(crate) refuse_unadmitted: bool,
+    /// The read that this command call follows already charged the one
+    /// subrequest: a KV read entering its command after the fallback marker.
+    pub(crate) charged: bool,
     reply_limit: Option<usize>,
 }
 
 impl CallScope {
     pub(crate) fn with_deadline(mut self, deadline_ms: u64) -> Self {
         self.deadline_ms = Some(deadline_ms);
+        self
+    }
+
+    pub(crate) fn refusing_unadmitted(mut self) -> Self {
+        self.refuse_unadmitted = true;
+        self
+    }
+
+    pub(crate) fn already_charged(mut self) -> Self {
+        self.charged = true;
         self
     }
 
@@ -42,6 +60,8 @@ impl CallScope {
             signal,
             ingress_cursor: None,
             kv_put_identity: None,
+            refuse_unadmitted: false,
+            charged: false,
             reply_limit: None,
         }
     }

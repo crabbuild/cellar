@@ -48,6 +48,33 @@ impl PutIdentity {
     }
 }
 
+/// Identifies a signed conditional edit within one KV cell history.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditIdentity {
+    pub history: [u8; 32],
+    pub client: [u8; 12],
+    pub sequence: u64,
+    pub retry_until_ms: u64,
+}
+
+impl EditIdentity {
+    pub(crate) fn bind(&self, target: CellHistory) -> Result<PutIdentity> {
+        ensure!(
+            crate::raft::cell_groups::cell_image_history_digest(&target) == self.history,
+            crate::application::consensus::CommandFailure::WrongIncarnation
+        );
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(super::EDIT_IDENTITY_PREFIX);
+        bytes[4..].copy_from_slice(&self.client);
+        Ok(PutIdentity {
+            target,
+            command: CommandId::new(ClientId::new(bytes)?, self.sequence)?,
+            retry_until_ms: self.retry_until_ms,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum ReadType {
     #[default]

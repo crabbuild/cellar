@@ -20,6 +20,10 @@ use std::time::Duration;
 #[path = "cell_group_primitive_kv_clock.rs"]
 mod clock;
 
+pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
+    clock::probe_lease_expiry(case).await
+}
+
 const ENTRY: &str = "kv-binding";
 const TTL: u64 = 600;
 const TEXT: &str = r#"{"title":"durable"}"#;
@@ -32,6 +36,8 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         "put-text",
         &[
             "cellar::sdk::Context::kv",
+            // The deployment resolves the binding's Raft class by its reserved name.
+            "cellar::sdk::KV_CLASS",
             "cellar::sdk::kv",
             "cellar::sdk::kv::Namespace",
             "cellar::sdk::kv::Namespace::put_text",
@@ -41,7 +47,14 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("put-bytes", &["cellar::sdk::kv::Namespace::put_bytes"]),
-    ("put-stream", &["cellar::sdk::kv::Namespace::put_stream"]),
+    (
+        "put-stream",
+        &[
+            "cellar::sdk::kv::Namespace::put_stream",
+            // `put_stream` takes the source as an `HttpChunkStream`.
+            "cellar::sdk::HttpChunkStream",
+        ],
+    ),
     (
         "get",
         &[
@@ -643,7 +656,14 @@ impl FamilyDriver for KvBinding {
                         .context("missing ordinary KV SDK baseline")?
                         .push(recover_sdk_reply(deployment, pending, joined, faults).await?);
                     for pending in std::mem::take(&mut self.pending_http) {
-                        pending.recover_reply(deployment, joined, faults).await?;
+                        self.records
+                            .get_mut(&pending.path)
+                            .context("missing ordinary KV HTTP baseline")?
+                            .extend(
+                                pending
+                                    .recover_reply(deployment, joined, faults, true)
+                                    .await?,
+                            );
                     }
                     if let Some(slot) = joined {
                         ensure!(

@@ -4,7 +4,7 @@
 
 use super::{
     native_configuration::AdmittedCellConfiguration, CellHistory, CommandFailure,
-    CommandTransaction, RouteEpoch,
+    CommandTransaction,
 };
 use crate::application::{
     Cell, CellIdentity, Context, EventState, Factory as ApplicationFactory, HandlerFuture,
@@ -13,6 +13,7 @@ use crate::application::{
 use crate::engine_api::RpcData;
 use crate::worker_config::{EgressPolicy, WorkerConfig};
 use anyhow::Result;
+use cellar_logic::cell_group::RouteEpoch;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -116,6 +117,7 @@ pub(super) struct CellRpcFactory {
     event_scopes: std::collections::BTreeSet<String>,
     queue_owners: std::collections::BTreeSet<String>,
     queue_dead_letters: std::collections::BTreeSet<String>,
+    queue_dead_letter_targets: std::collections::BTreeMap<String, String>,
     event_source: Option<Arc<crate::application::storage::EventSourceConfiguration>>,
     configure: Arc<ConfigureCellFactory>,
 }
@@ -182,6 +184,12 @@ impl CellRpcFactory {
         } else {
             None
         }
+    }
+
+    pub(super) fn queue_redrives_from(&self, queue: &str, dead_letter: &str) -> bool {
+        self.queue_dead_letter_targets
+            .get(queue)
+            .is_some_and(|target| target == dead_letter)
     }
 
     pub(super) fn accepts(&self, activation: &CellRpcActivation) -> bool {
@@ -362,6 +370,9 @@ impl LiveCell for NativeActivation {
         if let Some(loader) = self.resources.loader.get() {
             loader.retire();
         }
+        if let Some(facets) = self.resources.shared_facets.get() {
+            facets.retire();
+        }
         let instance = self
             .instance
             .lock()
@@ -484,12 +495,19 @@ impl NativeCellFactory {
                 .map(|b| crate::engine_api::queue_cell_scope(&b.queue))
                 .collect()
         };
-        let queue_dead_letters = options
+        let queue_dead_letter_targets: std::collections::BTreeMap<_, _> = options
             .queue_consumers
             .iter()
-            .filter_map(|b| b.dead_letter_queue.as_deref())
-            .map(crate::engine_api::queue_cell_scope)
+            .filter_map(|consumer| {
+                consumer.dead_letter_queue.as_deref().map(|dead_letter| {
+                    (
+                        crate::engine_api::queue_cell_scope(&consumer.queue),
+                        crate::engine_api::queue_cell_scope(dead_letter),
+                    )
+                })
+            })
             .collect();
+        let queue_dead_letters = queue_dead_letter_targets.values().cloned().collect();
         let sql_scopes = options
             .sql_bindings
             .iter()
@@ -544,6 +562,7 @@ impl NativeCellFactory {
             queue_scopes,
             queue_owners,
             queue_dead_letters,
+            queue_dead_letter_targets,
             event_source,
             configure: Arc::new(move |config, callbacks| {
                 Self::bind_configuration(
@@ -590,15 +609,22 @@ impl NativeCellFactory {
         } else {
             None
         };
-        let websockets = transaction
-            .storage()?
+        let storage = transaction.storage()?;
+        let websockets = storage
             .resources()
             .websockets
+            .load(std::sync::atomic::Ordering::Acquire);
+        let sse = storage
+            .resources()
+            .sse
             .load(std::sync::atomic::Ordering::Acquire);
         // An ingress upgrade names the process that will hold its transport,
         // so any leader can accept it.
         let upgrade = match &fetch {
-            Some((_, request, _)) if websockets && super::native_fetch::is_upgrade(request) => {
+            Some((_, request, _))
+                if (websockets && super::native_fetch::is_upgrade(request))
+                    || (sse && super::native_fetch::accepts_sse(request)) =>
+            {
                 super::native_fetch::ingress_nonce(input)
                     .zip(super::native_fetch::upgrade_descriptor(input))
                     .map(
@@ -606,6 +632,7 @@ impl NativeCellFactory {
                             nonce,
                             owner: descriptor.owner,
                             token: descriptor.token,
+                            sse: super::native_fetch::accepts_sse(request),
                         },
                     )
             }
@@ -625,8 +652,10 @@ impl NativeCellFactory {
             );
             anyhow::ensure!(input.len() <= 1024, CommandFailure::Overloaded);
             let work: super::native_work::Work = serde_json::from_slice(input)?;
+            let facet = work.facet_generation();
             anyhow::ensure!(
                 work.reason == "alarm"
+                    || (facet.is_some() && storage.resources().facet_factories.get().is_some())
                     || work.reason == "filesystem"
                     || work.reason == "outbox"
                     || (work.reason == "stream-maintenance"
@@ -644,6 +673,12 @@ impl NativeCellFactory {
                         && websockets),
                 CommandFailure::UnsupportedCapability
             );
+            if facet.is_some() {
+                anyhow::ensure!(
+                    transaction.rpc_minimum()? >= work.minimum(),
+                    CommandFailure::UnsupportedCapability
+                );
+            }
             if work.reason == "sandbox-cleanup" {
                 let admitted = crate::storage::raft_invocation_minimum()?;
                 crate::storage::sandbox_shared::check_work_minimum(
@@ -660,6 +695,9 @@ impl NativeCellFactory {
             }
             if work.reason == "alarm" {
                 transaction.begin_native_alarm(work.generation)?;
+            }
+            if let Some(facet) = facet {
+                transaction.begin_facet_alarm(facet, work.generation)?;
             }
             let leased_until = transaction
                 .inputs()
@@ -687,6 +725,17 @@ impl NativeCellFactory {
             }
             CellRpcMethod::Event => {
                 let request = super::native_event_rpc::decode(cell.cell.as_str(), input)?;
+                let reserved = crate::deploy::is_reserved_class(&self.class);
+                anyhow::ensure!(
+                    match &request.authority {
+                        super::native_event_rpc::Authority::Event(_)
+                        | super::native_event_rpc::Authority::Name(_)
+                        | super::native_event_rpc::Authority::Catalog(_) => reserved,
+                        super::native_event_rpc::Authority::Source(_) => !reserved,
+                        super::native_event_rpc::Authority::Sandbox(_) => true,
+                    },
+                    CommandFailure::UnsupportedCapability
+                );
                 (
                     request.method,
                     request.rpc.args,
@@ -967,9 +1016,7 @@ impl NativeCellFactory {
             })));
         }
         let mut context = self.context(identity, authority)?;
-        if let Some(authority) = event_authority {
-            authority.install(&mut context);
-        }
+        let source = event_authority.and_then(|authority| authority.install(&mut context));
         let fetch_limit = fetch.as_ref().map(|(_, _, limit)| *limit);
         let event = websocket_event.as_ref().map(|request| {
             (
@@ -982,7 +1029,11 @@ impl NativeCellFactory {
         let invocation = match (&work, fetch, websocket_event) {
             (None, Some((_, request, _)), _) => Invocation::Fetch(request),
             (Some((work, _)), _, _) => Invocation::Alarm {
-                scheduled_ms: i64::try_from(work.due)?,
+                scheduled_ms: i64::try_from(if self.class == cellar_logic::cron::RESERVED_CLASS {
+                    work.installed_ms
+                } else {
+                    work.scheduled_ms
+                })?,
             },
             (None, None, Some(request)) => match request.event {
                 super::native_websocket::Event::Open { protocol } => Invocation::WebSocketOpen {
@@ -1074,6 +1125,33 @@ impl NativeCellFactory {
                 }
             }
             if let Some((work, leased_until)) = work {
+                if let Some(generation) = work.facet_generation() {
+                    storage.sync().await?;
+                    let scheduled = i64::try_from(work.scheduled_ms)?;
+                    use futures_util::FutureExt as _;
+                    let delivered = std::panic::AssertUnwindSafe(
+                        crate::application::facets::deliver_shared_alarm(
+                            context, generation, scheduled,
+                        ),
+                    )
+                    .catch_unwind()
+                    .await
+                    .map_err(crate::native_worker::panic_error)
+                    .and_then(std::convert::identity);
+                    if let Err(cause) = delivered {
+                        return Err(super::native_work::Failure {
+                            work,
+                            leased_until,
+                            at_ms: crate::asyncrt::wall_ms(),
+                            cause,
+                        }
+                        .into());
+                    }
+                    crate::storage::raft_native_work(|db| {
+                        super::native_work::complete(db, &work, leased_until)
+                    })?;
+                    return Ok(vec![1]);
+                }
                 // The sealed KV constructor supplies this synchronous hook.
                 // It acquires the actual namespace protocol without waiting,
                 // performs only SQL expiry, and cannot enter provider I/O.
@@ -1100,6 +1178,7 @@ impl NativeCellFactory {
                     };
                     // Probing twice is harmless and a lost row closes once, so
                     // the lease needs no claim proof before its exchanges.
+                    let probe_started_ms = crate::asyncrt::wall_ms();
                     if let Some(id) = crate::application::websocket_shared::lease(sessions).await? {
                         // One lost session per command receives its callback.
                         let close = Invocation::WebSocketClose {
@@ -1128,7 +1207,7 @@ impl NativeCellFactory {
                         crate::application::websocket_shared::remove(sessions, id)?;
                         crate::application::websocket_shared::release(sessions).await?;
                     }
-                    crate::application::websocket_shared::rearm_lease()?;
+                    crate::application::websocket_shared::rearm_lease(probe_started_ms)?;
                     crate::storage::raft_native_work(|db| {
                         super::native_work::complete(db, &work, leased_until)
                     })?;
@@ -1234,7 +1313,12 @@ impl NativeCellFactory {
                 })?;
                 return Ok(vec![1]);
             }
-            let future = instance.invoke(context, invocation)?;
+            let future: HandlerFuture<Output> = match source {
+                Some(authority) => Box::pin(crate::runtime::source_control::invoke(
+                    context, invocation, authority,
+                )),
+                None => instance.invoke(context, invocation)?,
+            };
             let output = if workflow {
                 crate::application::workflow::join_turn(future, state, storage.clone()).await?
             } else {

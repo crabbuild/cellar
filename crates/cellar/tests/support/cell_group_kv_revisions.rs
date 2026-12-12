@@ -3,6 +3,7 @@
 //! Conditional edits cannot borrow another logical cell's revision, including
 //! when both valid histories deliberately share an incarnation and counter.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicI64;
 
 const OTHER: &str = "shared/other-cache";
@@ -16,7 +17,19 @@ type Clocks = [Arc<AtomicI64>; 3];
 // freezing its clock across renewals, elections or calls.
 const CLOCK_PERIOD_MS: i64 = 10;
 
+// Case 30's backward step after a committed expiry: a read window of 2.5 s
+// within the measured 5.5 s lease budget, which assumes case 30's production
+// 10 s node lease. A voter stepped back by its lease TTL or more cannot renew,
+// so under the fixture's 1 s lease every voter fences within 1 s of the step.
+const REWIND_WINDOW_MS: i64 = 2_500;
+const MAX_REWIND_MS: i64 = 5_500;
+const NODE_LEASE_TTL_MS: u64 = 10_000;
+
+// The lagging voter trails the others within the 500 ms issuer-lead allowance.
+const LAG_MS: i64 = 300;
+
 fn controlled_clocks(fixture: &mut Fixture) -> Result<Clocks> {
+    fixture.node_lease_ttl_ms = Some(NODE_LEASE_TTL_MS);
     let overrides: Clocks = std::array::from_fn(|_| Arc::new(AtomicI64::new(0)));
     let wall = cellar::asyncrt::wall_ms();
     // This is the test observer's monotonic clock. Calling wall_ms in the
@@ -58,6 +71,28 @@ pub(super) async fn read(
         anyhow::bail!("absent revision test value");
     };
     Ok(json!(value))
+}
+
+/// Whether get and list each still return the clock drill's key.
+pub(super) async fn clock_read(
+    context: &Context,
+    namespace: &cellar::sdk::kv::Namespace,
+) -> Result<serde_json::Value> {
+    let get = namespace
+        .get(context, CLOCK_KEY, ReadType::Text)
+        .await?
+        .is_some();
+    let page = namespace
+        .list(
+            context,
+            ListOptions {
+                prefix: CLOCK_KEY.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let list = page.keys.iter().any(|key| key.name == CLOCK_KEY);
+    Ok(json!({"get": get, "list": list}))
 }
 
 async fn assert_public_bytes(
@@ -125,11 +160,71 @@ async fn foreign_refuses(
     Ok(())
 }
 
+async fn transfer(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    from: usize,
+    to: usize,
+) -> Result<()> {
+    let old = RaftCellsOperator::new(&cluster.hosts[from]).group(group)?;
+    let status = old.replication_status(TIMEOUT).await?;
+    old.transfer_leadership(
+        LeadershipTransfer {
+            target: MemberId::new(to as u64 + 1)?,
+            expected_term: status.term,
+            expected_revision: status.membership_revision,
+        },
+        TIMEOUT,
+    )
+    .await?;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        while managed_fixture::leader(&cluster.hosts, group).await? != to {
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+async fn public_clock_read(cluster: &ManagedCluster, ingress: usize) -> Result<serde_json::Value> {
+    let (status, body) = public(cluster, ingress, "ClockRead").await?;
+    ensure!(status == 200, "stateless KV clock read: {status}: {body}");
+    Ok(serde_json::from_str(&body)?)
+}
+
+async fn stateful_clock_read(
+    cluster: &ManagedCluster,
+    source: &mut StatefulSource,
+) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(
+        &source.call(cluster, "ClockRead").await?,
+    )?)
+}
+
+/// Get and list on both source paths agree that the clock key is `visible`.
+async fn expect_clock_reads(
+    cluster: &ManagedCluster,
+    ingress: usize,
+    source: &mut StatefulSource,
+    visible: bool,
+    failure: &str,
+) -> Result<()> {
+    let expected = json!({"get": visible, "list": visible});
+    let stateless = public_clock_read(cluster, ingress).await?;
+    let stateful = stateful_clock_read(cluster, source).await?;
+    ensure!(
+        stateless == expected && stateful == expected,
+        "{failure}: stateless={stateless} stateful={stateful}"
+    );
+    Ok(())
+}
+
 async fn exercise_clock(
     cluster: &ManagedCluster,
     group: GroupHistory,
     leader: usize,
     clocks: &Clocks,
+    source: &mut StatefulSource,
 ) -> Result<()> {
     let caller = (leader + 1) % clocks.len();
     // Keep the remote write within the signed version's 500 ms issuer-lead allowance.
@@ -153,31 +248,24 @@ async fn exercise_clock(
         "KV TTL did not use the receiving voter's UTC sample: {retained}"
     );
 
-    let old = cluster.hosts[leader].group(group)?;
-    let status = old.replication_status(TIMEOUT).await?;
-    old.transfer_leadership(
-        LeadershipTransfer {
-            target: MemberId::new(caller as u64 + 1)?,
-            expected_term: status.term,
-            expected_revision: status.membership_revision,
-        },
-        TIMEOUT,
-    )
-    .await?;
-    cellar::asyncrt::timeout(TIMEOUT, async {
-        while managed_fixture::leader(&cluster.hosts, group).await? != caller {
-            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    transfer(cluster, group, leader, caller).await?;
     ensure!(
         read().await? == retained,
         "the successor with an earlier wall clock changed the value or its TTL/revision"
     );
+    // Both source paths see the value before expiry; the stateful call also
+    // warms its target locator before any measured read.
+    expect_clock_reads(
+        cluster,
+        leader,
+        source,
+        true,
+        "a source path missed the retained KV value before expiry",
+    )
+    .await?;
     let info = || request(cluster, NAMESPACE, json!({"op":"info"}));
     ensure!(info().await?["stored"] == 1);
-    let successor = cluster.hosts[caller].group(group)?;
+    let successor = RaftCellsOperator::new(&cluster.hosts[caller]).group(group)?;
     let before = successor.observe(TIMEOUT).await?.status.applied.index.get();
     // Keep the jump inside the node's lease window. The system wall clock
     // is still before expiry when the successor's clock crosses it.
@@ -201,6 +289,15 @@ async fn exercise_clock(
     })
     .await
     .context("KV did not publish expiry work after advancing the leader clock")??;
+    // The leader, its clock past expiry, observes absence on both source paths.
+    expect_clock_reads(
+        cluster,
+        leader,
+        source,
+        false,
+        "the leader past expiry returned the KV value",
+    )
+    .await?;
     clocks[caller].store(-100, Ordering::Release);
     ensure!(
         info().await?["stored"] == 0,
@@ -209,6 +306,45 @@ async fn exercise_clock(
     ensure!(
         read().await?["found"] == false,
         "the backward wall-clock jump resurrected an expired value"
+    );
+
+    // As case 30 does after its committed witness, rewind every voter behind
+    // the expiry. The old leader observes absence, then a former follower
+    // lagging the others takes leadership and serves both source paths.
+    let lagging = (caller + 1) % clocks.len();
+    let step = (cellar::asyncrt::wall_ms() - expires + REWIND_WINDOW_MS).clamp(0, MAX_REWIND_MS);
+    for (index, clock) in clocks.iter().enumerate() {
+        let lag = if index == lagging { LAG_MS } else { 0 };
+        clock.store(-step - lag, Ordering::Release);
+    }
+    expect_clock_reads(
+        cluster,
+        leader,
+        source,
+        false,
+        "the rewound old leader returned the expired KV value",
+    )
+    .await?;
+    transfer(cluster, group, caller, lagging).await?;
+    let stateless = public_clock_read(cluster, caller).await?;
+    // The stateless read proved the new term; the source read must add nothing.
+    let successor = RaftCellsOperator::new(&cluster.hosts[lagging]).group(group)?;
+    let committed = successor.status().await?.committed;
+    let stateful = stateful_clock_read(cluster, source).await?;
+    let journaled = successor.status().await?.committed != committed;
+    let wall = cellar::asyncrt::wall_ms();
+    let absent = json!({"get": false, "list": false});
+    ensure!(
+        stateless == absent && stateful == absent,
+        "the lagging leader resurrected the expired KV value: stateless={stateless} stateful={stateful}"
+    );
+    ensure!(
+        !journaled,
+        "the stateful read under the lagging leader entered its command"
+    );
+    ensure!(
+        wall - step < expires,
+        "the lagging leader's reads missed the rewind window: wall={wall} step={step} expiry={expires}"
     );
     Ok(())
 }
@@ -288,12 +424,7 @@ async fn run(
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.max_client_identities = 4;
-    fixture.payloads = Some(CellGroupPayloadLimits {
-        max_operations: 2,
-        max_retained_bytes: 600 * 1024 * 1024,
-        max_payload_bytes: 64 * 1024 * 1024 + 4096,
-        io_timeout: Duration::from_secs(10),
-    });
+    fixture.payloads = Some(PAYLOAD_LIMITS);
     let clocks = clock_drill
         .then(|| controlled_clocks(&mut fixture))
         .transpose()?;
@@ -342,7 +473,8 @@ async fn run(
                 ensure!(enrolled.durability() >= minimum);
             }
             if let Some(clocks) = clocks {
-                let result = exercise_clock(&cluster, group, leader, &clocks).await;
+                let mut source = StatefulSource::enroll(&cluster, "clock-source", 0x64).await?;
+                let result = exercise_clock(&cluster, group, leader, &clocks, &mut source).await;
                 for clock in &clocks {
                     clock.store(0, Ordering::Release);
                 }
@@ -399,12 +531,12 @@ async fn run(
                 .context("public KV after valid and stale conditions")?;
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
-            let current = cluster.hosts[leader]
+            let current = RaftCellsOperator::new(&cluster.hosts[leader])
                 .group(group)?
                 .replication_status(TIMEOUT)
                 .await?;
             let next = (leader + 1) % 3;
-            cluster.hosts[leader]
+            RaftCellsOperator::new(&cluster.hosts[leader])
                 .group(group)?
                 .transfer_leadership(
                     LeadershipTransfer {

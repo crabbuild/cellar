@@ -3,7 +3,8 @@
 //! Creation payloads use a distinct authenticated RPC purpose and exact receipt.
 use super::*;
 use crate::raft::cell_groups::{
-    CellDispatchError, CellEnrollmentError, CellEnrollmentRequest, EnrollmentRecord,
+    CellDispatchError, CellEnrollmentError, CellEnrollmentRequest, DispatchFailure, DispatchFault,
+    EnrollmentRecord,
 };
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::ExecutionError;
@@ -175,13 +176,27 @@ pub(in crate::raft) fn decode_result(
 // non-entry assertion from being consumed for another enrollment proposal.
 fn encode_cause(cause: &CellDispatchError, body: &mut Vec<u8>) {
     let runtime = match cause {
-        CellDispatchError::Runtime(RuntimeError::NotReady) => Some(1),
-        CellDispatchError::Runtime(RuntimeError::NotFound) => Some(2),
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => Some(3),
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => Some(4),
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => Some(5),
-        CellDispatchError::Runtime(RuntimeError::Closed) => Some(6),
-        CellDispatchError::Runtime(RuntimeError::StaleCompletion) => Some(7),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotReady,
+        ))) => Some(1),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotFound,
+        ))) => Some(2),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        ))) => Some(3),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => Some(4),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::DeadlineExceeded,
+        ))) => Some(5),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Closed,
+        ))) => Some(6),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::StaleCompletion,
+        ))) => Some(7),
         _ => None,
     };
     if let Some(code) = runtime {
@@ -189,7 +204,9 @@ fn encode_cause(cause: &CellDispatchError, body: &mut Vec<u8>) {
         return;
     }
     let failure = match cause {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,
         _ => CommandFailure::Unavailable,
     };
@@ -206,7 +223,7 @@ fn encode_cause(cause: &CellDispatchError, body: &mut Vec<u8>) {
 
 fn decode_cause(body: &mut Reader<'_>) -> Result<CellDispatchError, TransportError> {
     match body.byte()? {
-        0 => Ok(CellDispatchError::Runtime(match body.byte()? {
+        0 => Ok(CellDispatchError::runtime(match body.byte()? {
             1 => RuntimeError::NotReady,
             2 => RuntimeError::NotFound,
             3 => RuntimeError::NotLeader,
@@ -231,7 +248,7 @@ fn decode_cause(body: &mut Reader<'_>) -> Result<CellDispatchError, TransportErr
                 }
                 status => decode_failure(status)?,
             };
-            Ok(CellDispatchError::Execution(ExecutionError::Refused(
+            Ok(CellDispatchError::execution(ExecutionError::Refused(
                 failure,
             )))
         }

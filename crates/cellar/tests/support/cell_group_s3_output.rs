@@ -120,7 +120,7 @@ async fn run(
             before_local.succeeded
         );
 
-        // The first producer has retired. Hold a later cell's real manifest sync,
+        // The first producer has retired. Hold a later cell's real manifest write,
         // without enlarging the one-item SQL admission or changing the old image.
         // A same-cell successor still refuses output while its publication is held.
         // The progress case changes only this selection to an independent cell.
@@ -161,11 +161,11 @@ async fn run(
             }
         }
         let unblock = Unblock(release);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             blocked
                 .recv_timeout(Duration::from_secs(5))
-                .expect("release real manifest sync");
+                .expect("release real manifest write");
         }));
         let accepted = accepted_sql(&h.fixture.runtimes[0], &private).await?;
         tokio::time::timeout(Duration::from_secs(5), started).await??;

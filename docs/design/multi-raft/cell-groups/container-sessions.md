@@ -57,11 +57,12 @@ Each session opens with one controller mutation of kind `Execute`. Opening calls
 are `exec`, `Port::connect`, `connect_websocket` and `upgrade_websocket`. The
 mutation uses the invocation's next automatic operation ID from
 `ExecutionGrant::next_operation`. That 16-byte ID hashes the resource key, the
-source client and sequence, and an invocation-wide ordinal. The operation keeps
-the invocation's original deadline. Its completed receipt names the session,
-which the provider derives from the resource key and the operation ID. A
-same-ID retry or receipt lookup returns that session. It never starts a second
-process or connection.
+source client and sequence, and an invocation-wide ordinal. A new operation
+expires at the earlier of the original invocation deadline and the controller's
+configured operation limit measured from allocation. Its completed receipt
+keeps the original operation and names the session, which the provider derives
+from the resource key and operation ID. A same-ID retry or receipt lookup
+returns that session. It never starts a second process or connection.
 
 Session calls are not controller receipts. Today the controller and the Docker
 backend keep every operation receipt without reclamation. The controller holds
@@ -277,15 +278,12 @@ On a shared-group `Container`, after the handle's ownership check:
 - No Fleet engine, native activation or local network is consulted.
 - `exec_output` remains the bounded command path.
 
-Named provider sessions, which the language facades use, refuse in the same way,
-including `exec` and port calls: they have no session-call path. `ControllerProvider` does not
-advertise these operations, so `Session::execute` refuses them with `Validation`
-before authority or effects.
-
-These are missing adapters, not documented unsupported methods. The `container`
-entry of [`primitive-inventory.json`](primitive-inventory.json) lists them with
-an empty `refusals` map. The acceptance validator therefore cannot accept a
-refusal as their final behavior, and CG-17 stays open.
+Named Docker bindings use the same native session path. Shared classes pin the
+provider name and configuration digest for each slot. A selected binding
+exposes invocation-owned process, TCP, and WebSocket operations. Port HTTP
+returns a bounded, receipt-backed response. Every follow-up uses the slot and
+opening invocation that issued the handle. Other providers advertise only the
+operations they implement.
 
 ## Increments
 

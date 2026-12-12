@@ -68,7 +68,7 @@ fn error(command: CommandId, ambiguous: bool, reason: RuntimeError) -> CellComma
     CellCommandError {
         command,
         ambiguous,
-        cause: Box::new(CellDispatchError::Runtime(reason)),
+        cause: Box::new(CellDispatchError::runtime(reason)),
     }
 }
 

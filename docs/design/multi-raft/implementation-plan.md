@@ -732,7 +732,7 @@ Dependencies: MR-11, MR-12. Phase: v1. Status: IN_PROGRESS.
 - This does not close the finding, enlarge the frozen parent results or complete this milestone.
 
 - Production Raft CLI startup now shares the embedded startup implementation.
-- `Host::raft_cells` binds the active compiled application before public ingress, requires an explicit persistent `--data-dir`, pins the initial deployment and joins failed/cancelled startup.
+- `HostRaft::raft_cells` binds the active compiled application before public ingress, requires an explicit persistent `--data-dir`, pins the initial deployment and joins failed/cancelled startup.
 - The process qualification includes retained state, two groups and three separate TLS-connected daemons; see the [CLI contract](operations-design.md#production-cli-startup) and [frozen qualification](evidence/MR-13-cli-startup-progress.json): 984 standard cases, 15 doctests, the custom process runner, a focused Python watchdog and workspace Clippy at `0fa09f1`.
 - This is a partial component and does not complete operating qualification.
 

@@ -4,6 +4,7 @@
 use super::*;
 use crate::raft::fleet_catalog::deadline::Deadline;
 use crate::raft::host::RaftPeerFleetMembershipObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::FleetPermitPhase;
 use std::collections::BTreeSet;
 
@@ -37,7 +38,7 @@ impl FleetCatalog {
                     self.host_from(cut, *node).await
                 })
                 .await?;
-            let sample = match observer
+            let sample = match RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(
                     *node,
                     authorization.clone(),

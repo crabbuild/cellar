@@ -31,6 +31,7 @@ class PlanTests(unittest.TestCase):
         self.revision = "a" * 40
         self.executable = "b" * 64
         self.profile_digest = "c" * 64
+        self.host_package = plan.read_host_package((plan.ROOT / plan.HOST_MANIFEST).read_bytes())
 
     def contract(self):
         return plan.validate_contract(self.manifest, self.baseline, self.profiles, plan.ROOT)
@@ -46,7 +47,7 @@ class PlanTests(unittest.TestCase):
                                         "-c", "user.name=Plan Validator Test", "-c", "user.email=plan-test@example.invalid",
                                         *args], cwd=self.root, text=True, stderr=subprocess.DEVNULL).strip()
 
-    def evidence(self, task=None, package=plan.HOST_PACKAGE):
+    def evidence(self, task=None):
         task = task or self.manifest["tasks"][0]
         cohort = self.manifest["tasks"] if task["id"] == "CG-16" else [task]
         paths = {self.baseline["anchors"][a]["path"] for item in cohort for a in item["anchors"]}
@@ -56,7 +57,7 @@ class PlanTests(unittest.TestCase):
                   "limitations": "Not runtime evidence", "source_inputs": [], "commands": [], "profiles": []}
         for path in sorted(paths):
             record["source_inputs"].append({"path": path, "sha256": hashlib.sha256(path.encode()).hexdigest()})
-        for index, command in enumerate(plan.commands_for(task, self.manifest, package)):
+        for index, command in enumerate(plan.commands_for(task, self.manifest, self.host_package)):
             output = "Command exited successfully.\n"
             if command[-1] == "--list":
                 target = command[command.index("--test") + 1]
@@ -71,15 +72,14 @@ class PlanTests(unittest.TestCase):
             record["commands"].append({"argv": command, "exit_code": 0, "output": item["path"], "sha256": item["sha256"]})
         return record
 
-    @staticmethod
-    def source_bytes(root, revision, path, package=plan.HOST_PACKAGE):
+    def source_bytes(self, root, revision, path):
         if path == plan.HOST_MANIFEST:
-            return f'[package]\nname = "{package}"\n'.encode()
+            self.assertEqual(revision, self.revision)
+            return f'[package]\nname = "{self.host_package}"\n'.encode()
         return path.encode()
 
-    def verify_evidence(self, record, changed=b"", package=plan.HOST_PACKAGE):
-        with patch.object(plan, "git_bytes", side_effect=lambda root, revision, path:
-                          self.source_bytes(root, revision, path, package)), \
+    def verify_evidence(self, record, changed=b""):
+        with patch.object(plan, "git_bytes", side_effect=self.source_bytes), \
                 patch.object(plan.subprocess, "check_output", return_value=changed):
             return plan.check_evidence(self.manifest["tasks"][0], record, self.manifest, self.baseline,
                                        self.profiles, self.profile_digest, self.root)
@@ -100,8 +100,13 @@ class PlanTests(unittest.TestCase):
                             capacity = f"capacity-{hashlib.sha256(body.encode()).hexdigest()}.json"
                             observations.append(self.put(f"{prefix}/{capacity}", body))
                             references.append(capacity)
-                        voters[container] = {"generation": generation, "slot": slot, "capacity": references}
-                placement = {"format": 1, "voters": voters, "validator_fixture_only": True}
+                        voters[container] = {"generation": generation, "slot": slot, "capacity": references,
+                                             "name": f"node-{generation}-{slot}", "volume": f"disk-{generation}-{slot}"}
+                placement = {"format": 1, "owner": directory, "voters": voters, "validator_fixture_only": True}
+                journal = {"format": 1, "run_id": directory, "revoked": [0], "nodes": [
+                    {"container_id": container, **{key: row[key] for key in ("generation", "name", "volume")}}
+                    for container, row in voters.items()]}
+                observations.append(self.put(f"{prefix}/managed-launcher.json", journal))
                 observations.append(self.put(f"{prefix}/managed-docker.json", placement))
                 deployments.append({"directory": directory, "observations": observations})
         return deployments
@@ -331,11 +336,14 @@ class PlanTests(unittest.TestCase):
     def test_evidence_accepts_complete_exact_test_records(self):
         self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
-    def test_exact_release_case_uses_host_package_at_evidence_source(self):
-        historical = self.evidence(package="cellar")
-        self.assertEqual(self.verify_evidence(historical, package="cellar")["source_revision"], self.revision)
+    def test_evidence_package_selector_is_bound_to_revision(self):
+        self.host_package = "cellar"
+        before_rename = self.evidence()
+        self.assertEqual(self.verify_evidence(before_rename)["source_revision"], self.revision)
+        self.host_package = "cellar-main"
         with self.assertRaisesRegex(plan.PlanError, "Missing required command evidence"):
-            self.verify_evidence(historical)
+            self.verify_evidence(before_rename)
+        self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
     def test_missing_command_evidence_refuses(self):
         record = self.evidence()
@@ -385,7 +393,7 @@ class PlanTests(unittest.TestCase):
             self.verify_evidence(self.evidence(), b"crates/unrecorded.rs\0")
 
     def test_release_commands_repeat_every_exact_case(self):
-        commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest)
+        commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest, self.host_package)
         selected = {x[x.index("--exact") - 1] for x in commands if "--exact" in x}
         expected = {c["name"] for task in self.manifest["tasks"] for c in task["test_cases"]}
         self.assertEqual(selected, expected)
@@ -505,8 +513,10 @@ class PlanTests(unittest.TestCase):
             self.verify_profile(profile, report)
 
     def test_brief_labels_unimplemented_target_and_exact_commands(self):
+        self.put(plan.HOST_MANIFEST, '[package]\nname = "cellar-main"\n')
         text = plan.brief(self.manifest["tasks"][0], self.manifest, self.baseline, self.root)
         self.assertIn("PLANNED OUTPUT, currently absent", text)
+        self.assertIn("-p cellar-main --test native_cell_groups_contracts", text)
         self.assertIn("--exact --test-threads=1", text)
         self.assertIn("A plan-only result is not DONE", text)
 
