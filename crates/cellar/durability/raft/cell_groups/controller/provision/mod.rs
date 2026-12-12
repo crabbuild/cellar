@@ -102,7 +102,7 @@ async fn recover_pending_owner(
 ) -> Result<prepare::Prepared, CellGroupControllerError> {
     log.domain()
         .blocking(move || {
-            let current = applier.recover_selected()?;
+            let current = applier.recover_selected_live()?;
             Ok(prepare::Prepared { applier, current })
         })
         .map_err(|_| CellGroupControllerError::Closed)?

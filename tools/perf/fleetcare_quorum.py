@@ -24,6 +24,7 @@ import urllib.request
 from fleetcare import ROOT
 from fleetcare_console import Lab, available_port, private_file
 from fleetcare_populate import populate
+from fleetcare_reclamation import run_reclamation
 from run import create_bucket
 
 NETWORK, SUBNET = "fleetcare-quorum", "172.31.77.0/24"
@@ -34,9 +35,9 @@ CONSOLE = 4174
 PUBLIC, INTERNAL, OPERATIONS = 8080, 8081, 8082
 CONTROL, DATA, QUERY = 7101, 7102, 7103
 NODES = (1, 2, 3)
-RETAINED = ("profile", "backend", "node_cpus", "node_memory_gib", "node_disk_gib")
+RETAINED = ("profile", "backend", "node_cpus", "node_memory_gib", "node_disk_gib", "manifest_pages")
 DEFAULTS = {"profile": "smoke", "backend": "docker-desktop", "node_cpus": 2, "node_memory_gib": 4,
-            "node_disk_gib": 20}
+            "node_disk_gib": 20, "manifest_pages": 262_144}
 
 
 def node_ip(node):
@@ -82,6 +83,7 @@ class Quorum(Lab):
         requested = {key: getattr(self.args, key) for key in RETAINED}
         if self.state_path.exists():
             state = self.state()
+            state.setdefault("manifest_pages", DEFAULTS["manifest_pages"])
             changed = [key for key in RETAINED if requested[key] is not None and requested[key] != state[key]]
             if changed or (self.args.port is not None and state["port"] != self.args.port):
                 raise RuntimeError("Use the existing lab's --port and " + ", ".join(
@@ -112,7 +114,8 @@ class Quorum(Lab):
                       "tls": {"ca": "/opt/cellar/tls/ca.der", "certificate": "/opt/cellar/tls/server.der",
                               "key": "/opt/cellar/tls/key.der"},
                       "store": {"endpoint": f"http://{STORE_IP}:9000", "bucket": BUCKET, "prefix": PREFIX},
-                      "operations": f"0.0.0.0:{OPERATIONS}", "voters": voters}
+                      "operations": f"0.0.0.0:{OPERATIONS}", "voters": voters,
+                      "manifest_pages": state["manifest_pages"]}
             if slot == 0:
                 config["console"] = {"listen": f"0.0.0.0:{CONSOLE}", "state": "/data/console",
                                      "assets": "/opt/cellar/console",
@@ -381,11 +384,17 @@ class Quorum(Lab):
                 self.docker("stop", "--time", "150" if "node" in container else "30", container)
         print("Lab stopped; run up --no-build to resume retained data")
 
+    def reclaim_test(self, run):
+        report = self.directory / f"reclamation-{run}.json"
+        run_reclamation(self, self.state(), run, NODES, name,
+                        lambda value: private_file(report, json.dumps(value, indent=2) + "\n"))
+        print(f"Report saved to {report}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["up", "status", "stop", "audit", "populate"])
-    parser.add_argument("--run", default="r1", help="populate label; a new label adds another batch (default r1)")
+    parser.add_argument("action", choices=["up", "status", "stop", "audit", "populate", "reclaim-test"])
+    parser.add_argument("--run", default="r1", help="populate or reclamation label (default r1)")
     parser.add_argument("--samples", type=int, default=12, choices=range(1, 101), metavar="1..100",
                         help="telemetry samples per device for populate (default 12)")
     parser.add_argument("--orders", type=int, default=6, choices=range(1, 51), metavar="1..50",
@@ -399,6 +408,8 @@ def main():
     parser.add_argument("--node-memory-gib", type=int, choices=[2, 4], help="memory per voter (default 4)")
     parser.add_argument("--node-disk-gib", type=int, choices=range(4, 65), metavar="4..64",
                         help="private ext4 disk per voter (default 20)")
+    parser.add_argument("--manifest-pages", type=int, metavar="512..262144",
+                        help="per-group page limit for a new lab (default 262144)")
     parser.add_argument("--image-mirror", help="registry host mirroring Docker Hub images")
     parser.add_argument("--prebuilt-console", action="store_true",
                         help="package the existing packages/console/dist instead of running npm in Docker")
@@ -407,6 +418,8 @@ def main():
     args = parser.parse_args()
     if args.port is not None and not 1024 <= args.port <= 65525:
         parser.error("port must be in 1024..65525 (reserves the next ten ports)")
+    if args.manifest_pages is not None and not 512 <= args.manifest_pages <= 262_144:
+        parser.error("manifest pages must be in 512..262144")
     if not (args.run.isascii() and args.run.isalnum() and len(args.run) <= 12):
         parser.error("run label must be 1–12 ASCII letters or digits")
     state_path = ROOT / ".cellar/fleetcare-quorum/lab.json"
@@ -428,6 +441,8 @@ def main():
             lab.stop()
         elif args.action == "populate":
             lab.populate(args.run, args.samples, args.orders)
+        elif args.action == "reclaim-test":
+            lab.reclaim_test(args.run)
         else:
             lab.client(lab.state(), "audit")
             print(f"Audit saved to {lab.directory / 'audit.json'}")

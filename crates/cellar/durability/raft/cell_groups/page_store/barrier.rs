@@ -51,14 +51,6 @@ impl PackBarriers {
         self.owed.lock().map_err(|_| ManifestError::Quarantined)
     }
 
-    pub(super) fn owes(&self, pack: &Arc<Pack>) -> Result<bool, ManifestError> {
-        Ok(self
-            .owed()?
-            .packs
-            .iter()
-            .any(|(owed, _)| Arc::ptr_eq(owed, pack)))
-    }
-
     pub(super) fn register(
         &self,
         packs: Vec<(Arc<Pack>, Option<HostFile>)>,
@@ -67,6 +59,9 @@ impl PackBarriers {
             return Ok(());
         }
         let mut owed = self.owed()?;
+        for (pack, _) in &packs {
+            pack.owed.store(true, Ordering::Release);
+        }
         owed.packs.extend(packs);
         owed.generation += 1;
         Ok(())
@@ -119,6 +114,7 @@ impl PackBarriers {
         }
         for (pack, _) in &packs {
             pack.persisted.store(true, Ordering::Release);
+            pack.owed.store(false, Ordering::Release);
         }
         self.settled.fetch_max(through, Ordering::AcqRel);
         Ok(())
