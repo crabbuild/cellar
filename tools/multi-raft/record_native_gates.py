@@ -34,7 +34,7 @@ def clean_revision():
 
 def selection(manifest, requested):
     tasks = {task["id"]: task for task in manifest["tasks"]}
-    selected = set(requested) or NATIVE
+    selected = set(requested or NATIVE)
     plan.require(selected <= NATIVE, "External and release gates need their own deployment evidence")
     return [tasks[key] for key in plan.ordered(manifest["tasks"]) if key in selected]
 

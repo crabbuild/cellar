@@ -18,7 +18,8 @@ class NativeRecords(unittest.TestCase):
         cls.tasks = gates.selection(cls.manifest, ["CG-01"])
 
     def test_native_scope_in_dependency_order(self):
-        tasks = gates.selection(self.manifest, [])
+        tasks = gates.selection(self.manifest, None)
+        self.assertEqual(tasks, gates.selection(self.manifest, []))
         self.assertEqual(sum(len(task["test_cases"]) for task in tasks), 147)
         prior = set()
         for task in tasks:
