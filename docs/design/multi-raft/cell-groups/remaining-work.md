@@ -26,6 +26,11 @@ and failures. Use the [task graph](tasks.json) for dependencies and the
 | [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
 | [Parent package](../README.md#delivery-status) | Review source drift before reusing the MR baseline. Finish MR-13 resource and lifecycle bounds, MR-14 batching and throughput, then MR-15 failure histories. Measure [large-cell recovery](../010-large-cell-recovery-time.md), MR-16 capacity tiers and MR-17 federation separately. Earlier single-cell results do not establish any shared-group capacity. |
 
+The nine [profiles](profiles.json) require 142 measured cohorts including
+historical controls. At their minimum durations, serial measurement alone
+takes 70 hours. That includes two 24-hour soaks, one per image mode. Allow
+extra time for provisioning, failures and the separate primitive campaign.
+
 At `ad55cf497`, all 85 parent source hashes differ. Of 120 fleet files,
 90 differ and 15 have moved or disappeared. Review the changed contracts and
 follow the moved owners before updating either baseline. The 24 cell-group

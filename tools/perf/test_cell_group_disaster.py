@@ -721,6 +721,38 @@ class Report(unittest.TestCase):
             disaster.export(run, self.root / '.cellar/evidence/rustfs-disaster', self.root)
         self.assertFalse((self.root / '.cellar/evidence/rustfs-disaster').exists())
 
+    def test_exported_index_requires_all_physical_scenario_ledgers(self):
+        item = disaster.export(self.base, self.root / 'evidence', self.root)
+        report = read_json(self.root / item['path'])
+        index = report['artifacts']['ledger']
+        path = self.root / index['path']
+        original = read_json(path)
+        ledgers = original['ledgers']
+        self.assertEqual(len(ledgers), 36)
+
+        def check():
+            self.plan.check_profile(report, self.profile, campaign.digest(CATALOG), REVISION, self.root, EXECUTABLE)
+
+        check()
+        for row in (ledgers[0], ledgers[-1]):
+            witness = self.root / row['path']
+            data = witness.read_bytes()
+            witness.unlink()
+            with self.assertRaisesRegex(self.plan.PlanError, 'Missing/empty artifact'):
+                check()
+            witness.write_bytes(data + b' ')
+            with self.assertRaisesRegex(self.plan.PlanError, 'Artifact hash mismatch'):
+                check()
+            witness.write_bytes(data)
+        for mutation, reason in ((ledgers[:-1], 'Incomplete disaster ledger matrix'),
+                                 (ledgers + ledgers[:1], 'duplicate disaster ledger'),
+                                 ([{**ledgers[1], 'scenario': ledgers[0]['scenario']}, *ledgers[1:]],
+                                  'ledger path differs')):
+            campaign.save(path, {**original, 'ledgers': mutation})
+            index['sha256'] = campaign.digest(path)
+            with self.assertRaisesRegex(self.plan.PlanError, reason):
+                check()
+
     def test_plan_checker_refuses_missing_modified_or_incomplete_managed_evidence(self):
         item = disaster.export(self.base, self.root / 'evidence', self.root)
         report = read_json(self.root / item['path'])

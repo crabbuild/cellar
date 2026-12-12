@@ -408,6 +408,28 @@ def metric(value, name):
     return value
 
 
+def check_disaster_ledgers(root, index_path, profile):
+    """Retain every scenario's bytes, not only a digest of the ledger index."""
+    index = read_json(index_path)
+    require(isinstance(index, dict) and type(index.get("format")) is int and index["format"] == 1
+            and nonempty(index.get("run_id")) and isinstance(index.get("ledgers"), list),
+            "Invalid disaster ledger index")
+    expected = {(ordinal, f"{namespace}-{cut}")
+                for ordinal in range(profile["repetitions"] * len(profile["image_modes"]))
+                for namespace in ("managed", "unmanaged")
+                for cut in ("reclaimed", "unpublished", "published")}
+    for item in index["ledgers"]:
+        require(isinstance(item, dict) and type(item.get("cohort")) is int and nonempty(item.get("scenario")),
+                "Invalid disaster ledger identity")
+        key = item["cohort"], item["scenario"]
+        require(key in expected, "Unknown or duplicate disaster ledger")
+        expected.remove(key)
+        name = f"cohort-{key[0]:03}-{key[1]}.jsonl"
+        require(artifact(root, item) == index_path.parent / "ledgers" / name,
+                "Disaster ledger path differs from its cohort and scenario")
+    require(not expected, "Incomplete disaster ledger matrix")
+
+
 def check_managed_docker_witness(root, topology_path, topology, profile):
     scenario_names = ("managed-reclaimed", "managed-unpublished", "managed-published")
     expected = {f"cohort-{ordinal:03}/scenario-{name}"
@@ -487,6 +509,8 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
     for role in ("ledger", "measurements", "topology", "fault_schedule", "verification"):
         require(role in artifacts, f"Missing profile artifact: {role}")
         path = artifact(root, artifacts[role])
+        if role == "ledger" and profile["id"] == "rustfs_disaster":
+            check_disaster_ledgers(root, path, profile)
         if role == "topology" and profile["id"] == "rustfs_disaster":
             check_managed_docker_witness(root, path, read_json(path), profile)
     measured = read_json(artifact(root, artifacts["measurements"]))
@@ -498,6 +522,8 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
                         for rep in range(1, profile["repetitions"] + 1))
     rows = {}
     for row in measured.get("cohorts", []):
+        require(isinstance(row, dict) and type(row.get("occupancy")) is int and type(row.get("repetition")) is int
+                and nonempty(row.get("variant")) and nonempty(row.get("image_mode")), "Invalid cohort identity")
         key = (row.get("variant"), row.get("occupancy"), row.get("image_mode"), row.get("repetition"))
         require(key in expected and key not in rows, "Unknown/duplicate measured cohort")
         source = revision if key[0] == "replacement" else profile["historical_revision"]
@@ -546,6 +572,9 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
         topology_summary.update(physical_hosts=hosts, failure_domains=domains)
     verified = read_json(artifact(root, artifacts["verification"]))
     require(verified.get("source_revision") == revision and verified.get("complete") is True, "History verification incomplete")
+    for role in ("topology", "fault_schedule"):
+        require(verified.get(f"{role}_sha256") == artifacts[role]["sha256"],
+                f"History verification used another {role}")
     require(verified.get("ledger_sha256") == artifacts["ledger"]["sha256"], "History verification used another ledger")
     require(verified.get("measurements_sha256") == artifacts["measurements"]["sha256"], "History verification used another measurement set")
     return {

@@ -836,6 +836,7 @@ def export(run, evidence, repository=campaign.ROOT):
     verification = put('verification.json', {
         'format': 1, 'source_revision': settings['source_revision'], 'complete': True, 'qualified': True,
         'ledger_sha256': ledger['sha256'], 'measurements_sha256': measurements['sha256'],
+        'topology_sha256': topology['sha256'], 'fault_schedule_sha256': schedule['sha256'],
         'verifier_sha256': campaign.digest(Path(__file__)), 'run_receipt_sha256': campaign.digest(run / 'receipt.json'),
         'scenarios': [{'cohort': row['ordinal'], 'scenario': name, 'metrics': values}
                       for row in result['cohorts'] for name, values in row['scenarios'].items()]})

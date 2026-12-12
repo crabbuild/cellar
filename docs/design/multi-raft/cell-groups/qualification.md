@@ -1157,9 +1157,11 @@ infrastructure truth from a self-reported number.
 The topology artifact is JSON with `kind` and `nodes`, each containing `id`,
 `physical_host` and `failure_domain`. Independent-domain runs require a different
 physical host for each node and at least three failure domains. The verification
-artifact records `source_revision`, `complete: true`, `ledger_sha256` and
-`measurements_sha256`, binding its full history oracle to the actual retained
-artifacts. Retain the detailed checks and physical isolation observations there,
+artifact records `source_revision`, `complete: true`, `ledger_sha256`,
+`measurements_sha256`, `topology_sha256` and `fault_schedule_sha256`. The
+history check binds all four artifacts to the same run. The RustFS disaster
+ledger index must retain each of the 36 hashed JSONL files under its own
+cohort and scenario. A missing, changed or substituted file fails the gate. Retain the detailed checks and physical isolation observations there,
 not just these mandatory header fields. The fault schedule records requested and
 observed events, timing, exact owned resource IDs and phase boundaries for every
 cohort. Infrastructure evidence must still be reviewed before advertising a tier.

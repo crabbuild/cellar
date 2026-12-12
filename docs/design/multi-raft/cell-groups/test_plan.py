@@ -120,6 +120,16 @@ class PlanTests(unittest.TestCase):
         for name in profile["ratios"]:
             metrics[name] = min(1.0, profile["checks"][name].get("max", 1.0))
         ledger = self.put(f".cellar/profiles/{pid}/ledger.jsonl", '{"validator_fixture_only": true}\n')
+        if pid == "rustfs_disaster":
+            ledgers = []
+            for ordinal in range(profile["repetitions"] * len(profile["image_modes"])):
+                for namespace in ("managed", "unmanaged"):
+                    for cut in ("reclaimed", "unpublished", "published"):
+                        key = {"cohort": ordinal, "scenario": f"{namespace}-{cut}"}
+                        name = f"cohort-{ordinal:03}-{namespace}-{cut}.jsonl"
+                        ledgers.append({**key, **self.put(f".cellar/profiles/{pid}/ledgers/{name}", key)})
+            ledger = self.put(f".cellar/profiles/{pid}/ledger.json",
+                              {"format": 1, "run_id": "fixture", "ledgers": ledgers})
         rows = []
         for variant, occupancies in [("replacement", profile["occupancies"]), ("historical", [1] if profile["historical_control"] else [])]:
             for occupancy in occupancies:
@@ -143,14 +153,16 @@ class PlanTests(unittest.TestCase):
             for n in range(profile["nodes"])]}
         if pid == "rustfs_disaster":
             topology["managed_deployments"] = self.managed_disaster_fixture(profile)
+        topology_item = self.put(f".cellar/profiles/{pid}/topology.json", topology)
+        faults = self.put(f".cellar/profiles/{pid}/faults.json", {"fixture": True})
         verification = {"source_revision": self.revision, "complete": True, "ledger_sha256": ledger["sha256"],
+                        "topology_sha256": topology_item["sha256"], "fault_schedule_sha256": faults["sha256"],
                         "measurements_sha256": measurements["sha256"]}
         report = {"format": 1, "profile_id": pid, "source_revision": self.revision,
                   "profiles_sha256": self.profile_digest, "executable_sha256": self.executable,
                   "environment": "Synthetic validator fixture only", "topology": profile["topology"],
                   "metrics": metrics, "artifacts": {"ledger": ledger, "measurements": measurements,
-                      "topology": self.put(f".cellar/profiles/{pid}/topology.json", topology),
-                      "fault_schedule": self.put(f".cellar/profiles/{pid}/faults.json", {"fixture": True}),
+                      "topology": topology_item, "fault_schedule": faults,
                       "verification": self.put(f".cellar/profiles/{pid}/verification.json", verification)}}
         return profile, report
 
@@ -561,6 +573,21 @@ class PlanTests(unittest.TestCase):
             report[field] = value
             with self.assertRaises(plan.PlanError):
                 self.verify_profile(profile, report)
+
+    def test_rehashed_topology_or_faults_cannot_reuse_verification(self):
+        for role in ("topology", "fault_schedule"):
+            profile, report = self.profile_fixture()
+            self.edit_artifact(report, role, lambda item: item.update(other_run=True))
+            with self.subTest(role), self.assertRaisesRegex(plan.PlanError, "History verification used another"):
+                self.verify_profile(profile, report)
+
+    def test_boolean_and_float_cannot_alias_integer_cohort_keys(self):
+        for field in ("repetition", "occupancy"):
+            for value in (True, 1.0):
+                profile, report = self.profile_fixture()
+                self.edit_artifact(report, "measurements", lambda obj: obj["cohorts"][0].update({field: value}))
+                with self.subTest(field, value=value), self.assertRaisesRegex(plan.PlanError, "Invalid cohort identity"):
+                    self.verify_profile(profile, report)
 
     def test_missing_or_duplicate_cohort_refuses(self):
         for mutate in (lambda x: x["cohorts"].pop(), lambda x: x["cohorts"].append(copy.deepcopy(x["cohorts"][0]))):
