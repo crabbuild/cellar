@@ -29,7 +29,7 @@ pub(super) fn register(class: RaftClass) -> Result<RaftClass> {
             storage.tx(|tx| {
                 tx.delete_all()?;
                 ensure!(tx.get_json("value")?.is_none());
-                ensure!(tx.sql("SELECT * FROM counter", &[]).is_err());
+                ensure!(tx.storage().sql("SELECT * FROM counter", &[]).is_err());
                 tx.put_json("rolled-erase", &json!(true))?;
                 tx.rollback()
             })?;

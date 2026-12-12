@@ -41,7 +41,7 @@ pub fn schema_digest(class: &str) -> [u8; 32] {
 pub fn initialize(storage: &Storage, class: &str) -> Result<()> {
     if storage.get_json("schema_version")?.is_none() {
         storage.transaction_sync(|tx| {
-            tx.sql(SCHEMA, &[])?;
+            tx.storage().sql(SCHEMA, &[])?;
             tx.put_json(
                 "state",
                 &json!({
@@ -169,7 +169,7 @@ pub fn apply(
             accepted,
             result,
         };
-        tx.sql(
+        tx.storage().sql(
             "INSERT INTO command_receipts VALUES(?1,?2,?3,?4,?5,?6)",
             &[
                 json!(receipt.command_id),
@@ -182,7 +182,7 @@ pub fn apply(
         )?;
         if accepted {
             let snapshot = json!({"state": current, "result": receipt.result});
-            tx.sql(
+            tx.storage().sql(
                 "INSERT INTO changes VALUES(?1,?2,?3)",
                 &[
                     json!(next),
@@ -519,11 +519,11 @@ pub fn process_deadlines(
             current["health"] = json!("offline");
         }
         if class == "Inventory" {
-            let (_, rows, _) = tx.sql("SELECT coalesce(sum(qty),0) FROM reservations WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
+            let (_, rows, _) = tx.storage().sql("SELECT coalesce(sum(qty),0) FROM reservations WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
             let expired = rows[0][0].as_u64().context("invalid expiry sum")?;
             if expired > 0 {
                 current["reserved"] = json!(number(&current, "reserved")?.checked_sub(expired).context("expiry balance failed")?);
-                tx.sql("UPDATE reservations SET state='expired' WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
+                tx.storage().sql("UPDATE reservations SET state='expired' WHERE state='held' AND expires_ms<=?1", &[json!(now)])?;
             }
         }
         if current != original {
@@ -532,7 +532,7 @@ pub fn process_deadlines(
             tx.put_json("state", &current)?;
             let id = format!("alarm-v{version}");
             let snapshot = json!({"state": current, "result": {"deadline_ms": now}});
-            tx.sql("INSERT INTO changes VALUES(?1,?2,?3)",
+            tx.storage().sql("INSERT INTO changes VALUES(?1,?2,?3)",
                 &[json!(version), json!(id), json!(serde_json::to_string(&snapshot)?)])?;
             if config.asynchronous {
                 insert_outbox(tx, &Effect { effect_id: format!("{scope}-{id}"), tenant,

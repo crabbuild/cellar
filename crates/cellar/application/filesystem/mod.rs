@@ -16,7 +16,6 @@ pub use types::*;
 
 use crate::application::Storage;
 use crate::storage::filesystem as backend;
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct RaftPolicy {
@@ -97,19 +96,13 @@ impl Storage {
             error.outcome = Outcome::NotApplied;
             error
         })?;
-        if crate::storage::facet_opening(scope).is_some() {
+        if self.is_raft_facet() || crate::storage::facet_opening(scope).is_some() {
             return Err(Error::new(
                 Errno::EOPNOTSUPP,
                 "facets do not support the filesystem primitive",
             ));
         }
-        let current = self.resources().transaction.lock().unwrap();
-        let matches = match (&self.1, &*current) {
-            (None, None) => true,
-            (Some(owned), Some(current)) => Arc::ptr_eq(owned, current),
-            _ => false,
-        };
-        if !matches {
+        if !self.is_exact_transaction() {
             return Err(Error::affinity());
         }
         Ok(scope)

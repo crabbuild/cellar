@@ -26,15 +26,16 @@ impl Cell for Outbox {
                         let id = support::name(value["id"].as_str().unwrap_or_default())?;
                         let encoded = serde_json::to_string(&value)?;
                         storage.transaction_sync(|tx| {
-                            let (_, rows, _) =
-                                tx.sql("SELECT payload FROM orders WHERE id=?", &[json!(id)])?;
+                            let (_, rows, _) = tx
+                                .storage()
+                                .sql("SELECT payload FROM orders WHERE id=?", &[json!(id)])?;
                             if let Some(row) = rows.first() {
                                 if row.first().and_then(|v| v.as_str()) != Some(&encoded) {
                                     return Err(support::reject(409, "order id already used"));
                                 }
                             } else {
                                 // Business record and pending publication are the same atomic row.
-                                tx.sql(
+                                tx.storage().sql(
                                     "INSERT INTO orders(id,payload) VALUES (?,?)",
                                     &[json!(id), json!(encoded)],
                                 )?;
@@ -89,8 +90,9 @@ impl Cell for Outbox {
                         storage.sql("UPDATE orders SET sent=1 WHERE id=?", &[json!(id)])?;
                     }
                     storage.transaction_sync(|tx| {
-                        let (_, rows, _) =
-                            tx.sql("SELECT 1 FROM orders WHERE sent=0 LIMIT 1", &[])?;
+                        let (_, rows, _) = tx
+                            .storage()
+                            .sql("SELECT 1 FROM orders WHERE sent=0 LIMIT 1", &[])?;
                         if rows.is_empty() {
                             tx.delete_alarm()?;
                         }

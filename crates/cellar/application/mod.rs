@@ -17,6 +17,8 @@ pub mod assets;
 pub mod blob;
 pub mod cache;
 pub(crate) mod cell_bindings;
+pub mod cell_storage;
+pub mod cell_workflow;
 pub mod cells;
 pub(crate) mod concurrency;
 pub(crate) mod concurrency_shared;
@@ -28,6 +30,7 @@ mod container_execution_wire;
 pub(crate) mod container_supervision;
 pub mod containers;
 pub mod cron;
+pub mod event_log;
 pub mod event_stream;
 pub mod events;
 pub mod facets;
@@ -54,7 +57,7 @@ pub mod workflow;
 pub use storage::AlarmDiagnostics;
 pub use storage::{
     ListOptions, OutboxBlocked, OutboxLane, OutboxObservation, OutboxOptions, OutboxPage,
-    OutboxRevision, Storage,
+    OutboxRevision, Storage, TransactionStorage,
 };
 
 /// An owned application callback; the host supplies its execution and lifetime.
@@ -216,6 +219,16 @@ pub trait Application: Send + Sync + 'static {
         None
     }
 
+    /// Explicit compiled capability for a root cell's event log.
+    fn event_log_policy(&self, _class: &str) -> Option<event_log::Policy> {
+        None
+    }
+
+    /// Explicit capabilities for the root cell's scoped KV, SQL and workflows.
+    fn cell_storage_capabilities(&self, _class: &str) -> Option<cell_storage::Capabilities> {
+        None
+    }
+
     /// Startup-owned typed method inventory. The host validates registered RPC
     /// input before constructing a business cell. This hook must perform no I/O.
     fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
@@ -296,6 +309,8 @@ pub struct Registry {
     entrypoints: HashMap<String, Handler>,
     cells: HashMap<String, Factory>,
     filesystems: HashMap<String, filesystem::Policy>,
+    event_logs: HashMap<String, event_log::Policy>,
+    cell_storage: HashMap<String, cell_storage::Capabilities>,
     raft_classes: HashMap<String, Arc<consensus::RaftClass>>,
     raft_streams: Vec<event_stream::Definition>,
     raft_stream_successors: BTreeMap<String, event_stream::Successor>,
@@ -322,6 +337,8 @@ impl Registry {
             entrypoints: HashMap::new(),
             cells: HashMap::new(),
             filesystems: HashMap::new(),
+            event_logs: HashMap::new(),
+            cell_storage: HashMap::new(),
             raft_classes: HashMap::new(),
             raft_streams: Vec::new(),
             raft_stream_successors: BTreeMap::new(),
@@ -515,6 +532,46 @@ impl Registry {
             "duplicate filesystem capability"
         );
         self.filesystems.insert(class, policy);
+        Ok(self)
+    }
+
+    /// Enable a per-cell event log on an already registered native cell class.
+    pub fn event_log(
+        mut self,
+        class: impl Into<String>,
+        policy: event_log::Policy,
+    ) -> Result<Self> {
+        policy.validate()?;
+        let class = class.into();
+        anyhow::ensure!(
+            self.cells.contains_key(&class),
+            "event log class must be registered first"
+        );
+        anyhow::ensure!(
+            !self.event_logs.contains_key(&class),
+            "duplicate event log capability"
+        );
+        self.event_logs.insert(class, policy);
+        Ok(self)
+    }
+
+    /// Enable scoped database capabilities on an already registered native class.
+    pub fn cell_storage(
+        mut self,
+        class: impl Into<String>,
+        capabilities: cell_storage::Capabilities,
+    ) -> Result<Self> {
+        capabilities.validate()?;
+        let class = class.into();
+        anyhow::ensure!(
+            self.cells.contains_key(&class),
+            "cell storage class must be registered first"
+        );
+        anyhow::ensure!(
+            !self.cell_storage.contains_key(&class),
+            "duplicate cell storage declaration"
+        );
+        self.cell_storage.insert(class, capabilities);
         Ok(self)
     }
 
@@ -963,6 +1020,14 @@ impl Application for Registry {
 
     fn filesystem_policy(&self, class: &str) -> Option<filesystem::Policy> {
         self.filesystems.get(class).copied()
+    }
+
+    fn event_log_policy(&self, class: &str) -> Option<event_log::Policy> {
+        self.event_logs.get(class).copied()
+    }
+
+    fn cell_storage_capabilities(&self, class: &str) -> Option<cell_storage::Capabilities> {
+        self.cell_storage.get(class).copied()
     }
 
     fn create_cell(&self, context: Context, identity: &CellIdentity) -> Result<Arc<dyn Cell>> {

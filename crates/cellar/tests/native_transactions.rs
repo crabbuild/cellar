@@ -170,7 +170,8 @@ impl Cell for Store {
                             .transaction(&context, move |transaction| async move {
                                 write(&transaction, key, 9)?;
                                 transaction.set_alarm(9_999_999_999_999)?;
-                                *signals.escaped.lock().unwrap() = Some(transaction.clone());
+                                *signals.escaped.lock().unwrap() =
+                                    Some(transaction.storage().clone());
                                 pause(&signals).await;
                                 assert!(!panic, "transaction polling panic");
                                 Err(anyhow!("transaction callback failed"))
@@ -366,7 +367,8 @@ impl Cell for Store {
                             signals.child_started.notified().await;
                             // Reserve and abandon a middle slot via the public
                             // depth limit while the first owns its savepoint.
-                            cancelled_slot(nested_context.clone(), outer.clone(), 62).await?;
+                            cancelled_slot(nested_context.clone(), outer.storage().clone(), 62)
+                                .await?;
                             let last_signals = signals.clone();
                             let last =
                                 outer.transaction(&nested_context, move |child| async move {

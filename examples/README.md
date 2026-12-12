@@ -43,7 +43,7 @@ The catalog borrows application patterns from the
 These are new Rust implementations. The pinned revision and every project's
 source, route and prerequisites are in [catalog.json](catalog.json).
 Every recipe has a README with purpose, code flow, prerequisites, end-to-end
-commands, expected output, interpretation and cleanup. The catalog contains 35
+commands, expected output, interpretation and cleanup. The catalog contains 36
 entries, including the original standalone embedding and stream hosts.
 Each entry demonstrates its named feature with runnable code. The catalog does
 not claim Workers SDK compatibility or production fleet certification.
@@ -102,6 +102,7 @@ isolation is not a deployment tenancy policy.
 | static-assets | [static-assets](static-assets/README.md) | Packaged website and explicit asset binding |
 | counter | [counter](counter/README.md) | Durable named counter and atomic increments |
 | filesystem | [filesystem](filesystem/README.md) | Per-cell file appends composed atomically with business state and replayable receipts |
+| repository | [repository](repository/README.md) | One cell per repository, with issues, pull requests and local project boards |
 | vectordb | [vectordb](vectordb/README.md) | Per-cell sqlite-vec index and nearest-color query |
 | SQL | [sql](sql/README.md) | Native SQL binding, parameterized inserts and guestbook |
 | Blob | [blob](blob/README.md) | Native Blob binding, writes, streamed reads and deletion |
