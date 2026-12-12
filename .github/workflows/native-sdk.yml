@@ -3,9 +3,6 @@
 name: Cellar SDK
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       mode:
@@ -60,13 +57,6 @@ on:
 permissions:
   contents: read
 
-# A new commit cancels its pull request's older run. Main pushes share the
-# ref's group: a started run always completes and a newer merge supersedes
-# one still pending. Each dispatch has its own group and is never cancelled.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   RUST_VERSION: 1.98.1
   # Process tests publish executable artifacts; DWARF makes those fixtures huge.
@@ -76,7 +66,7 @@ env:
 
 jobs:
   filesystem_release:
-    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -149,13 +139,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   python_fleet:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'python-fleet'
+    if: inputs.mode == 'python-fleet'
     uses: ./.github/workflows/python-fleet.yml
     with:
       revision: ${{ inputs.replay_sha }}
       measure: ${{ inputs.fleet_measure }}
   check:
-    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification'
     name: Python ABI and SDK (${{ matrix.python }})
     runs-on: ubuntu-22.04
     # ABI and package qualification keep the original ceiling. The Rust SDK
@@ -379,7 +369,7 @@ jobs:
           retention-days: 7
 
   rust_sdk:
-    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification'
     name: Rust SDK and examples (${{ matrix.python }})
     runs-on: ubuntu-22.04
     # These steps ran after Python qualification in one job, which outgrew the
@@ -474,7 +464,7 @@ jobs:
             --embedded target/debug/cellar-example-embedded --with-containers
 
   native_shards:
-    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification'
     name: Native test shards
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -496,7 +486,7 @@ jobs:
 
   native_tests:
     needs: native_shards
-    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification'
     name: Native framework tests (${{ matrix.python }}, shard ${{ matrix.shard }})
     runs-on: ubuntu-22.04
     env:
@@ -576,7 +566,7 @@ jobs:
 
 
   qualification:
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification') }}
+    if: ${{ !cancelled() && inputs.mode == 'qualification' }}
     needs: [check, rust_sdk, native_shards, native_tests]
     # Preserve the existing required contexts across the campaign split. A
     # failed, cancelled or skipped job or shard must fail the original gate.
@@ -603,7 +593,7 @@ jobs:
           test "$NATIVE_RESULT" = success
 
   python_load:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'python-load'
+    if: inputs.mode == 'python-load'
     name: Optimized Python load (${{ matrix.python }})
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -814,7 +804,7 @@ jobs:
 
   native_replay:
     name: Native event replay (${{ inputs.mode }}, diagnostic only)
-    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'consumer-replay' || inputs.mode == 'clock-replay' || inputs.mode == 'reliability-replay')
+    if: inputs.mode == 'consumer-replay' || inputs.mode == 'clock-replay' || inputs.mode == 'reliability-replay'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:

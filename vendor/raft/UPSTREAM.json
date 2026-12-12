@@ -9,12 +9,13 @@
     "path_in_vcs": ""
   },
   "registry_checksum": "f12688b23a649902762d4c11d854d73c49c9b93138f2de16403ef9f571ad5bae",
-  "patch_scope": "Direct raft-proto adapter path and an explicit host-seeded election RNG constructor. Election, voting, log and membership algorithms are retained; default upstream constructors preserve their RNG behavior.",
+  "patch_scope": "Direct raft-proto adapter path and an explicit host-seeded election RNG constructor. Election, voting, log and membership algorithms are retained; default upstream constructors preserve their RNG behavior. Incoming-voter eligibility and passive election-lease aging support host membership transitions.",
   "patched_files": [
     "Cargo.toml",
+    "src/quorum/joint.rs",
     "src/raft.rs",
     "src/raw_node.rs"
   ],
   "cellar_package": "cellar-raft",
-  "cellar_version": "0.1.1"
+  "cellar_version": "0.2.0"
 }

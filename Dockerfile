@@ -15,17 +15,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
 COPY examples ./examples
-COPY tools/perf ./tools/perf
-COPY tools/xtask ./tools/xtask
+COPY tools ./tools
 RUN --mount=type=cache,id=cellar-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cellar-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=cellar-target-${TARGETARCH},target=/src/target,sharing=locked \
     mkdir -p /out && \
-    cargo build -p cellar-main --bin cellar --profile "${CELLAR_PROFILE}" --locked -p cellar-main && \
+    cargo build -p cellar-main --bin cellar --profile "${CELLAR_PROFILE}" --locked && \
     install -m 755 "target/${CELLAR_PROFILE}/cellar" /out/cellar
 
-# The final image depends on this stage, so a break in the framework's tests or
-# lints stops the build.
+# Run the full containerized checks explicitly with --target test.
 FROM build AS test
 ARG TARGETARCH
 RUN rustup component add clippy
@@ -49,5 +47,5 @@ LABEL org.opencontainers.image.title="cellar" \
       org.opencontainers.image.revision="${CELLAR_COMMIT}" \
       org.opencontainers.image.version="${CELLAR_VERSION}"
 COPY LICENSE NOTICE /usr/share/doc/cellar/
-COPY --from=test /out/cellar /usr/local/bin/cellar
+COPY --from=build /out/cellar /usr/local/bin/cellar
 ENTRYPOINT ["/usr/local/bin/cellar"]

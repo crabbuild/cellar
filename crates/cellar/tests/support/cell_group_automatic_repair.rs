@@ -199,6 +199,12 @@ async fn wait(
     })?
 }
 
+fn retry_horizon() -> Result<u64> {
+    u64::try_from(cellar::asyncrt::wall_ms())?
+        .checked_add(60_000)
+        .context("new command retry horizon")
+}
+
 fn disk_digest(root: &Path) -> Result<[u8; 32]> {
     fn walk(root: &Path, here: &Path, hash: &mut Sha256) -> Result<()> {
         let mut paths = std::fs::read_dir(here)?
@@ -395,11 +401,12 @@ async fn exercise(
     .await?;
     let minority = cluster.hosts[2].cell(seed.cells[0].clone())?;
     let command = CommandId::new(ClientId::new([242; 16])?, 1)?;
+    let minority_retry = retry_horizon()?;
     let refused = minority
         .command(
             &minority.contract("Add")?,
             0i64.to_be_bytes().to_vec(),
-            CommandOptions::new(command, seed.retry),
+            CommandOptions::new(command, minority_retry),
         )
         .await;
     ensure!(
@@ -488,7 +495,7 @@ async fn exercise(
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let recovered = tokio::time::timeout_at(deadline, async {
         loop {
-            let mut options = CommandOptions::new(command, seed.retry);
+            let mut options = CommandOptions::new(command, minority_retry);
             options.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
             match minority
                 .command(
@@ -663,11 +670,16 @@ async fn exercise(
             )
             .await?;
         ensure!(read.result == seed.receipts[i].result);
+        // A new command starts its own retry window after the repair. Receipt
+        // replays above still carry the deadline of the original submission.
         let fresh = cell
             .command(
                 &cell.contract("Add")?,
                 1i64.to_be_bytes().to_vec(),
-                CommandOptions::new(CommandId::new(ClientId::new([245; 16])?, 1)?, seed.retry),
+                CommandOptions::new(
+                    CommandId::new(ClientId::new([245; 16])?, 1)?,
+                    retry_horizon()?,
+                ),
             )
             .await?;
         ensure!(

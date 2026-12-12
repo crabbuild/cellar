@@ -17,6 +17,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -253,15 +254,15 @@ class Timings:
                 "tests": self.tests}
 
 
-def execute(argv, timings=None, capture=False):
+def execute(argv, timings=None, capture=False, env=None):
     """Run one command, echoing it first; return its exit code and captured stdout."""
     print("+", shlex.join(argv), flush=True)
     if capture:
-        result = subprocess.run(argv, stdout=subprocess.PIPE, text=True)
+        result = subprocess.run(argv, stdout=subprocess.PIPE, text=True, env=env)
         return result.returncode, result.stdout
     if timings is None:
-        return subprocess.run(argv).returncode, None
-    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return subprocess.run(argv, env=env).returncode, None
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 
     def relay():
         for chunk in iter(lambda: process.stdout.read1(65536), b""):
@@ -290,8 +291,16 @@ def run(number, metadata, durations):
     # Build the shard's targets together so Cargo compiles them in parallel.
     code, _ = execute([*CAMPAIGN, *shards[index], *split, "--locked", "--no-run"])
     require(code == 0, "The shard's targets failed to build")
+    env = None
+    if "--test=native_raft_daemon" in shards[index]:
+        # Cargo builds the CLI for cellar-main's daemon test. The same test
+        # in cellar-recovery-tests needs that path passed to its child processes.
+        name = "cellar.exe" if os.name == "nt" else "cellar"
+        cli = Path(metadata["target_directory"]) / "debug" / name
+        require(cli.is_file(), f"The shard's operator CLI is missing: {cli}")
+        env = dict(os.environ, CELLAR_RAFT_OPERATOR_CLI=str(cli))
     timings = Timings()
-    failed = execute([*CAMPAIGN, *shards[index], *SERIAL], timings)[0] != 0
+    failed = execute([*CAMPAIGN, *shards[index], *SERIAL], timings, env=env)[0] != 0
     if index == 0:
         failed |= execute(PERF, timings)[0] != 0
     for selector in split:

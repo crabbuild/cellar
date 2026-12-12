@@ -5,11 +5,9 @@ name: Release
 
 # One release pipeline, two phases.
 #
-# A push to the candidate ref builds every native target, attests
-# provenance, uploads everything to a DRAFT GitHub release, and
-# smoke-builds the container image. Publishing the draft is a separate,
-# human-approved step after the candidate binaries pass verification; a
-# failed candidate is deleted and main never moves.
+# A push to the candidate ref builds every native target, smoke-runs the
+# container, and uploads an attested bundle for the release maintainer.
+# The maintainer drafts and publishes the release after qualification.
 #
 # Publishing the release (release: published) triggers the container
 # phase: architecture images are built from the tagged commit, pushed to
@@ -60,7 +58,7 @@ jobs:
           rustup default "$RUST_VERSION"
           cargo build -p cellar-main --bin cellar --release --locked
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
-          target/release/cellar --version | grep -F "$version"
+          test "$(target/release/cellar --version)" = "cellar $version"
 
       - name: Package
         run: |
@@ -77,8 +75,7 @@ jobs:
           path: out/cellar-${{ matrix.target }}.gz
           if-no-files-found: error
 
-  # The Dockerfile must build and its test stage pass before anything can
-  # be published; nothing is pushed at candidate time.
+  # Build and run the image that will be published from the release tag.
   container-check:
     name: Container smoke build
     if: github.event_name != 'release'
@@ -113,17 +110,21 @@ jobs:
             --build-arg "CELLAR_COMMIT=$GITHUB_SHA" \
             --build-arg "CELLAR_VERSION=$version" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-amd64" \
+            --tag cellar-candidate \
+            --load \
             .
+          test "$(docker run --rm cellar-candidate --version)" = "cellar $version"
 
-  draft-release:
-    name: Attest and draft the release
+  candidate-assets:
+    name: Attest and package release candidate
     if: github.event_name != 'release'
     needs:
       - build-cellar
+      - container-check
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -134,14 +135,16 @@ jobs:
           path: assets
           merge-multiple: true
 
-      # Assets are minimal: the binaries plus LICENSE and NOTICE, which
-      # the third-party licenses require to travel with them. Integrity is
-      # the attestation plus GitHub's own immutable per-asset digests;
-      # gzip's CRC catches corruption in transit.
-      - name: Check assets
+      - name: Assemble and check candidate bundle
         run: |
           set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
+          tag="v$version"
+          cp ".github/releases/$tag.md" assets/release-notes.md
+          test -s assets/release-notes.md
           cp LICENSE NOTICE assets/
+          printf '%s\n' "$tag" > assets/tag.txt
+          printf '%s\n' "$GITHUB_SHA" > assets/source.txt
           cd assets
           for target in \
             x86_64-unknown-linux-gnu \
@@ -158,41 +161,11 @@ jobs:
         with:
           subject-path: assets/*.gz
 
-      - name: Create or refresh the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
-          tag="v$version"
-          existing=$(gh release view "$tag" --json isDraft \
-            --jq .isDraft 2>/dev/null || echo "absent")
-          if [ "$existing" = "false" ]; then
-            echo "release $tag is already published; bump the version" >&2
-            exit 1
-          fi
-          if [ "$existing" = "true" ]; then
-            gh release delete "$tag" --yes
-          fi
-          # The release body is the release commit's message: subject
-          # dropped (it is the title), trailers stripped, hard wraps
-          # unfolded so paragraphs and bullets render without awkward
-          # line breaks.
-          git log -1 --format=%b "$GITHUB_SHA" |
-            sed '/^[A-Za-z-]*-by:/d' |
-            awk '
-              /^$/  { if (buf != "") print buf; buf = ""; print; next }
-              /^- / { if (buf != "") print buf; buf = $0; next }
-                    { sub(/^[ \t]+/, "")
-                      buf = (buf == "" ? $0 : buf " " $0) }
-              END   { if (buf != "") print buf }
-            ' | cat -s > /tmp/notes.md
-          gh release create "$tag" \
-            --draft \
-            --target "$GITHUB_SHA" \
-            --title "$tag" \
-            --notes-file /tmp/notes.md \
-            assets/*
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-candidate
+          path: assets/
+          if-no-files-found: error
 
   build-container:
     # Static name so a skipped run shows "Build container" instead of the
@@ -244,7 +217,7 @@ jobs:
           printf '%s' "$GHCR_TOKEN" |
             docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: Test, build, and push architecture image
+      - name: Build and push architecture image
         run: |
           set -euo pipefail
           tag="$IMAGE:$TAG_SHA-${{ matrix.suffix }}"

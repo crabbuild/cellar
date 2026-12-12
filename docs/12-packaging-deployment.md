@@ -93,6 +93,41 @@ teams own the orchestrator, image construction, secrets, mounts and grace period
 The generic Docker image contains the CLI; application images must copy their
 compiled executable into a compatible runtime and use it as their entrypoint.
 
+## Framework release artifacts
+
+Dispatch [Release](../.github/workflows/release.yml) on the reviewed candidate
+ref, or push that commit to `candidate`. Store the release notes in
+`.github/releases/v<version>.md`. The workflow verifies the CLI version on each
+release target and runs the Linux AMD64 image before uploading the attested
+`release-candidate` bundle.
+The default Docker target builds the runtime image. Use `docker build --target
+test .` to run the containerized tests and Clippy explicitly.
+
+Run the [qualification campaigns](19-testing-qualification.md#repository-checks)
+against the same candidate and review the evidence. Use the successful Release
+run ID to download the bundle and draft the release with an authenticated
+maintainer account. A candidate that changes workflows relative to the default
+branch requires a token that can modify workflows.
+
+```sh
+gh run download RUN_ID --name release-candidate --dir release-candidate
+cd release-candidate
+tag=$(cat tag.txt)
+gh release create "$tag" --draft --target "$(cat source.txt)" --title "$tag" \
+  --notes-file release-notes.md LICENSE NOTICE cellar-*.gz
+```
+
+Publishing the draft starts the AMD64 and ARM64 GHCR builds from the release tag.
+
+Publish Rust crates in dependency order. For 0.2.0, the first group is
+`cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
+and `cellar-raft-engine`. Then publish `cellar-main`, followed by `cellar-axum`,
+`cellar-admin`, and `cellar-container`. Publish `cellar-guest` before
+`cellar-javascript` and `cellar-python`.
+Run `cargo publish --dry-run --locked` for each crate after its dependencies
+are visible in the registry. The Raft forks use their own manifests under
+`vendor/`. `cellar-raft-proto` stays at its existing `0.1.1` release.
+
 ## Compatibility and rollback
 
 Compiled versions, manifests, persisted protocol, cell identities, LTX, schema

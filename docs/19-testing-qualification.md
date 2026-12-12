@@ -34,7 +34,16 @@ Run independent test cases serially, as CI does. Node fixtures own several
 concurrent runtimes and short leases; unrelated fixtures competing for the
 runner can expire those leases. Concurrency inside each fixture stays enabled.
 
-SDK CI runs three campaigns as parallel jobs in both Python threading modes:
+The [PR workflow](../.github/workflows/ci.yml) runs one Linux job for formatting,
+module layout, documentation, native dependency policy, native test assignments,
+CLI and host Clippy, and the decision-core and native-values unit tests. Console
+changes also run the Chromium suite. A new commit cancels the previous run for
+that PR. Closing the PR, including by merging it, cancels remaining work and
+skips all jobs. Ordinary pushes do not start CI. Dispatch `ci.yml` to run the
+same native checks and the console suite on a branch without a PR.
+
+The [SDK qualification workflow](../.github/workflows/native-sdk.yml) runs
+on demand. It runs three campaigns as parallel jobs in both Python threading modes:
 Python ABI and package qualification, the Rust SDK checks and examples, and the
 serial native campaign in shards. Each job retains the original commands,
 assertions and job ceiling; individual request and test deadlines stay unchanged.
@@ -51,16 +60,13 @@ durations for rebalancing. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
 `CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true`. Use these same settings when
 reproducing its bounded native campaign locally.
 
-Workflows run for pull requests and for pushes to `main`. Pushing any other
-branch starts no run, so each pull request commit is tested once. To test a
-branch without a pull request, dispatch the workflow with `gh workflow run`. A
-new commit cancels its pull request's older run. Runs on `main` share one
-group per workflow: the run holding the group always completes, even while its
-jobs wait for runners, and a newer merge replaces a run still waiting behind
-it. Each dispatched run has its own group, so back-to-back diagnostic
-dispatches are never cancelled. Aggregate gate jobs run on `!cancelled()`, not
-`always()`, so a cancelled run releases its group at once. The release
-workflow keeps its own `candidate` branch trigger.
+Dispatch full qualification and the relevant specialist campaigns against the
+release candidate. The native SDK workflow also offers diagnostic modes for
+event replay, Python load and S3 recovery. JavaScript and Node, Python examples,
+typed RPC, container egress and cell-group disaster checks each have a manual
+workflow. Use `gh workflow run native-sdk.yml --ref <ref> -f mode=qualification`
+for the full native and Python qualification. Record the tested SHA and results
+in the [release checklist](templates/release-checklist.md).
 
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh

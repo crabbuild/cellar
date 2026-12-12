@@ -8,7 +8,7 @@ It implements Cellar's native `Application` and `Cell` contracts through two
 optional backends: embedded V8 and a supervised Node.js process.
 
 TypeScript is checked and compiled before execution. Applications use
-[`@cellar/sdk`](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-sdk/README.md) for typed contexts and HTTP
+[`@cellar/sdk`](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-sdk/README.md) for typed contexts and HTTP
 helpers; Rust registers their handlers and supplies deployment bindings.
 
 ```text
@@ -33,11 +33,11 @@ helpers; Rust registers their handlers and supplies deployment bindings.
                   ownership, routing, SQLite, durability
 ```
 
-Start with the [TypeScript counter](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/javascript/README.md) for an
-embedded executable, the [Node example](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/node/README.md) for npm
-runtime compatibility, or the [durable Pi agent](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/pi-agent/README.md)
+Start with the [TypeScript counter](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/javascript/README.md) for an
+embedded executable, the [Node example](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/node/README.md) for npm
+runtime compatibility, or the [durable Pi agent](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/pi-agent/README.md)
 for checkpointed model and tool steps.
-The [Vercel AI SDK agent](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/vercel-agent/README.md) demonstrates
+The [Vercel AI SDK agent](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/vercel-agent/README.md) demonstrates
 `ToolLoopAgent`, durable model middleware, atomic tools, six process interruption
 boundaries, and concurrent task recovery through the same Node bridge.
 It also includes a React/shadcn streaming chat workspace, six function tools,
@@ -66,7 +66,7 @@ configuration skips third-party declaration checking while strictly checking
 application code against ES2023 without DOM or Node globals.
 
 Both backends expose buffered HTTP, streaming HTTP/SSE, and host-owned WebSocket
-upgrades/events. See [streaming and WebSockets](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/27-streaming-and-websockets.md)
+upgrades/events. See [streaming and WebSockets](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/27-streaming-and-websockets.md)
 for producers, forwarding, hibernation and cancellation. Cellar workflows and JavaScript-authored
 Raft commands are outside this adapter's current contract. The Node example
 qualifies React server rendering; browser DOM execution and arbitrary framework
@@ -75,8 +75,8 @@ integrations are separate concerns.
 Named, typed unary RPC is implemented and under cross-language qualification.
 Protobuf generates `CounterClient` methods, handler interfaces and explicit
 registrations; RPC-only cells do not need a dummy `fetch`. The
-[runnable RPC fixtures](https://github.com/crabbuild/cellar/blob/v0.1.1/tools/rpc/README.md) exercise Rust/V8/Node pairs and
-receipt recovery. See the [implementation ledger](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/named-typed-rpc/implementation-status.md)
+[runnable RPC fixtures](https://github.com/crabbuild/cellar/blob/v0.2.0/tools/rpc/README.md) exercise Rust/V8/Node pairs and
+receipt recovery. See the [implementation ledger](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/named-typed-rpc/implementation-status.md)
 for remaining fleet, schema validation, packaging and performance gates.
 
 Embedded V8 installs `TextEncoder` and `TextDecoder` before bundle evaluation,
@@ -94,14 +94,14 @@ All effects run through the original native Rust invocation and its durability
 and ownership gates. Reacquire facades in each event; do not retain them on the
 cell object for reuse by later invocations.
 
-See the [cross-language container guide](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/09-integrations.md#apis-in-each-language)
+See the [cross-language container guide](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/09-integrations.md#apis-in-each-language)
 for deployment declarations, examples, byte limits, runtime prerequisites and
 the comparison with celld. This API does not implement the Cloudflare Sandbox
 SDK. The application engine and the container's own runtime remain separate.
 
 ## Optional Cloudflare runtime work
 
-The experimental [Cloudflare runtime package](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-cloudflare/README.md)
+The experimental [Cloudflare runtime package](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-cloudflare/README.md)
 now provides activation-owned DO storage, native sync/async transaction and
 critical-section callbacks, constructor admission and event-owned
 namespace/method RPC above the native operation boundary. Native CellRpc calls
@@ -118,7 +118,7 @@ using a stopped-provider view. They do not qualify the unchanged upstream HTTP/
 RPC applications, container startup/monitor/hooks, the Sandbox image or a cloud
 provider. Real-node fixtures verify native input admission and failure/reset;
 full versioned lifetime/deadline profiles and remaining runtime APIs stay
-in the [delivery ledger](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/sandbox-provider-progress.md).
+in the [delivery ledger](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/sandbox-provider-progress.md).
 
 ## Write an application
 
@@ -195,7 +195,7 @@ export async function fetch(req: Request, ctx: Context) {
 
 A concurrent update can invalidate the snapshot. The checked batch then raises
 `Conflict / not_committed` without applying that batch; this example leaves the
-error to the host and does not retry. See the [SDK counter example](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-sdk/README.md#a-complete-durable-counter)
+error to the host and does not retry. See the [SDK counter example](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-sdk/README.md#a-complete-durable-counter)
 for validation and an explicit conflict response.
 
 ```text
@@ -234,7 +234,7 @@ export async function fetch(req: Request) {
 ```
 
 Register only the application `Fetch` event for this module. Embedded V8 refuses
-its `node:crypto` import. The [Node compatibility example](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/node/app.ts)
+its `node:crypto` import. The [Node compatibility example](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/node/app.ts)
 also exercises npm, native addons, dynamic imports, and React server rendering.
 Direct Node filesystem and network effects are outside Cellar's transactions
 and cancellation guarantees; use the SDK when an effect must follow Cellar's
@@ -263,7 +263,7 @@ cross a platform's per-argument size limit.
 These entry points use a fleet deployment named `counter-app`, version `v1`,
 with a `Counter` class and a `COUNTERS` namespace binding. Registration does not
 create that deployment or binding. Follow the reference examples for complete
-project configuration; the [Node example's Rust entry point](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/node/main.rs)
+project configuration; the [Node example's Rust entry point](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/node/main.rs)
 also shows a local deployment graph for development.
 
 ### Embedded V8 entry point
@@ -342,14 +342,14 @@ import and connects the process inventory to deployment admission.
 Register the class first, then call
 `Source::filesystem(class, cellar::sdk::filesystem::Policy::default())` before
 starting the runtime. Its invocations receive `ctx.fs`; stateless/facet access
-is refused. The [filesystem guide](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar/application/filesystem/README.md)
+is refused. The [filesystem guide](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar/application/filesystem/README.md)
 describes the bounded POSIX profile and native lifetime/proof contract.
 For reader classes, register `Policy { read_only: true, ..Policy::default() }`;
 `(await ctx.fs.capabilities()).read_only` reports the policy, and filesystem
 mutations return EROFS without restricting local business-state writes.
 `@cellar/sdk` provides declarations and
-[durable file tools](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-sdk/README.md#per-cell-files-and-durable-file-tools).
-The [session example](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/filesystem-agent/README.md) demonstrates
+[durable file tools](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-sdk/README.md#per-cell-files-and-durable-file-tools).
+The [session example](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/filesystem-agent/README.md) demonstrates
 saved decisions, file/receipt transactions and follow-up workspace access.
 
 Filesystem-enabled sources require `max_value_bytes >= 4096`. Capabilities
@@ -366,6 +366,75 @@ bounded whole-file reads, stateless directory pages and `telldir`. They may
 overlap without advancing descriptor offsets. Await handle-state changes and
 mutations sequentially, including `read`, `readdir`, seek, open/close and proof
 barriers; overlapping calls retain the normal `ConcurrentMutation` refusal.
+
+## Shared-group cells
+
+A class can run on a shared-group Raft namespace instead of a Fleet activation.
+Register its events, then declare it shared. The declaration supplies the
+schema identity that the application owns and SQL that initializes each cell
+once:
+
+```rust
+use cellar_javascript::{EventKind, Source, SharedCell};
+
+let source = Source::new(include_str!("app.bundle.js"), "app.ts")
+    .events([EventKind::Fetch])
+    .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
+    .shared_cell("Counter", SharedCell {
+        schema_version: 1,
+        schema_digest: COUNTER_SCHEMA, // nonzero; change it with the schema
+        initializer: "CREATE TABLE visits(id INTEGER PRIMARY KEY);".into(),
+    })?;
+```
+
+The adapter derives the class's Raft definition from its events: `Fetch` adds
+buffered fetch commands, `Alarm` adds durable callbacks, and WebSocket events
+add shared sessions, which also need `Fetch` and `WebSocketClose`. The backend
+(V8 or Node), the initializer text and the declared schema form the class's
+voting identity; a code change keeps its namespace. Provision the namespace
+with the schema digest that `resolve_raft_class` returns after deployment
+validation.
+
+Only the group leader runs JavaScript for a shared cell; followers apply the
+committed image. A source with shared classes declares no Fleet classes or
+sandbox executors and refuses `workers_lifetimes` and `workers_http_streams` at
+startup. A shared class registers only `Fetch`, `Alarm`, WebSocket events and
+typed RPC services. Inside a shared cell, operations without a
+shared-group owner refuse before any effect with
+`UnsupportedCapability/not_committed`: the Workers profile, containers,
+sandboxes, streamed or early response heads, polled WebSockets and dials from a
+class without `WebSocketOpen`. Accept sockets with `{hibernating: true}`.
+A shared fetch response is part of the command receipt, so the Raft result
+limit, 64 KiB by default, bounds its body rather than `max_body_bytes`.
+The [design](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/cell-groups/language-adapters.md)
+records the execution model and the remaining increments.
+
+### Facets
+
+A shared class can open child cells whose databases live inside its own
+replicated image. Register the child's `Fetch` handler and declare it as a
+facet of the parent:
+
+```rust
+let source = source
+    .cell_events("Ledger", [EventKind::Fetch])
+    .shared_facet("Counter", "Ledger", LEDGER_SCHEMA)?; // change with the schema
+```
+
+```js
+const ledger = ctx.facets.get("ledger", { class: "Ledger", id: "account" });
+const response = await ledger.fetch(request("http://facet/add", { method: "POST" }));
+await ctx.facets.abort("ledger", "reset"); // keeps the child's database
+await ctx.facets.delete("ledger"); // deletes the child's subtree
+```
+
+A child's writes commit with the parent's command; a child that throws rolls
+back its own writes, and the parent can continue. A child may open its own
+facets, three levels deep. Handles belong to the invocation, open the child on
+the first fetch, and refuse with `FacetAborted` after `abort` or `delete`.
+A child registers only `Fetch` and is not itself shared. Fleet cells refuse
+facets with `UnsupportedCapability`. See the
+[facets design](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/cell-groups/facets.md#javascript-and-python-cells).
 
 ## Build and deliver
 
@@ -393,9 +462,9 @@ Node.js
                   Node remains a serving dependency.
 ```
 
-From the repository root, use the repository Rust toolchain and a writable,
-checkout-specific `CARGO_TARGET_DIR` as required by [AGENTS.md](https://github.com/crabbuild/cellar/blob/v0.1.1/AGENTS.md).
-Build the existing examples before running their tests:
+From the repository root, use the repository Rust toolchain and the shared build
+rules in [AGENTS.md](https://github.com/crabbuild/cellar/blob/v0.2.0/AGENTS.md#build-and-validation). Build the existing
+examples before running their tests:
 
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
@@ -421,11 +490,11 @@ These commands build the checked-in examples. To adapt the counter above, use
 its matching fetch-only registrations and deployment names. Generated bundles
 are ignored by Git and must exist before Cargo's `include_str!` runs.
 
-The [embedded delivery guide](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/javascript/README.md) uses the
+The [embedded delivery guide](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/javascript/README.md) uses the
 existing native executable packaging and digest verification. The
-[Node delivery guide](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/node/README.md#run-and-deliver) distinguishes
+[Node delivery guide](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/node/README.md#run-and-deliver) distinguishes
 a relocatable local delivery directory from a
-[fleet package](https://github.com/crabbuild/cellar/blob/v0.1.1/examples/node/README.md#native-fleet-packaging-and-installation),
+[fleet package](https://github.com/crabbuild/cellar/blob/v0.2.0/examples/node/README.md#native-fleet-packaging-and-installation),
 whose runtime is restored at the exact compiled prefix. Build Node packages and
 native addons for the target OS/CPU; operating-system libraries may still need
 separate provisioning. Changing code, dependencies, or runtime inputs requires
@@ -464,7 +533,7 @@ queue budget. Node old-space limits apply per isolate, including this worker;
 they do not bound total process memory. The application event-loop watchdog
 stays active during a wait.
 This plumbing is preparation for the
-[Cloudflare compatibility profile](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/sandbox-provider-progress.md),
+[Cloudflare compatibility profile](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/sandbox-provider-progress.md),
 not a published Workers/DO API or full package compatibility. Normal Cellar
 application code continues to use the typed asynchronous storage facade.
 
@@ -501,7 +570,7 @@ promise. In Node, cancelled application code may continue its own OS work.
 
 Generated clients accept `{timeoutMs, signal}`. Use a native Node `AbortSignal`,
 or bundle a compatible implementation for embedded V8. The
-[SDK example](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-sdk/README.md#cancel-a-named-call) shows both.
+[SDK example](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-sdk/README.md#cancel-a-named-call) shows both.
 
 Every generated call starts a private budget before codecs run. Verification,
 encoding, native admission/transport/proof and decoding share the original
@@ -545,11 +614,11 @@ before importing the application. Cancellation never promises rollback, and
 synced writes remain committed. The signed two-node fixture now tests guest
 remote/nested deadlines, receiver caps, slow codecs and Node control queueing.
 Broader proof/lifecycle waits, dependency cycles and cancellation qualification
-remain in the [RPC ledger](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/named-typed-rpc/implementation-status.md).
+remain in the [RPC ledger](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/named-typed-rpc/implementation-status.md).
 
 ## Limits, errors, and shutdown
 
-Defaults come from [Options](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/mod.rs) and [NodeOptions](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/mod.rs):
+Defaults come from [Options](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/mod.rs) and [NodeOptions](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/mod.rs):
 
 | Setting | Default | Scope |
 | --- | --- | --- |
@@ -694,8 +763,8 @@ diagnostics. It reads native reservation counters and requires no guest call:
 The fields are sampled independently. They do not measure heap, RSS or cached
 cell objects, and `stopped` alone does not prove cleanup. Join callers and the
 host before checking that native reservations returned to zero. The
-[owned Node qualification](https://github.com/crabbuild/cellar/blob/v0.1.1/tools/rpc/README.md#owned-node-worker-loss-and-active-call-shutdown)
-and [V8 qualification](https://github.com/crabbuild/cellar/blob/v0.1.1/tools/rpc/README.md#owned-v8-termination-and-active-call-shutdown)
+[owned Node qualification](https://github.com/crabbuild/cellar/blob/v0.2.0/tools/rpc/README.md#owned-node-worker-loss-and-active-call-shutdown)
+and [V8 qualification](https://github.com/crabbuild/cellar/blob/v0.2.0/tools/rpc/README.md#owned-v8-termination-and-active-call-shutdown)
 use these counters during real typed calls, process loss, watchdog termination
 and shutdown.
 
@@ -706,6 +775,8 @@ JSON values must use finite numbers, safe integers, and nesting depth at most
 | SDK error | Meaning for this operation |
 | --- | --- |
 | `Conflict / not_committed` | The checked batch applied no changes. |
+| `UnsupportedCapability / not_committed` | A shared-group cell refused an operation that has no shared owner, before any effect. |
+| `Overloaded / not_committed` | A shared-group cell refused WebSocket output beyond its per-invocation bound. |
 | `ValidationError / not_committed` | Validation refused the operation before effects. |
 | Synchronous `ContextExpired`, `ContextMismatch`, or another admission refusal with `not_committed` | The call was refused before submission. |
 | `Ambiguous / unknown` | A submitted mutation or its result failed; effects may have committed. |
@@ -718,16 +789,16 @@ does not prove that an earlier operation was refused.
 
 There is no automatic mutation replay. Reconcile unknown outcomes before
 retrying. SDK errors expose `code` and `outcome`; `CellarError` is a TypeScript
-interface, not a runtime class. See the [shared guest boundary](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-guest/README.md)
+interface, not a runtime class. See the [shared guest boundary](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-guest/README.md)
 for failure provenance and conversion limits, and the
-[SDK guide](https://github.com/crabbuild/cellar/blob/v0.1.1/packages/cellar-sdk/README.md) for application error handling.
+[SDK guide](https://github.com/crabbuild/cellar/blob/v0.2.0/packages/cellar-sdk/README.md) for application error handling.
 
 For named RPC, an entered handler's fixed failure category survives with
 `unknown` effects. A child `DeadlineExceeded/not_committed` can therefore escape
 its parent as `DeadlineExceeded/unknown`. Earlier synced writes remain visible.
 Exception text, arbitrary codes and outcome getters cannot claim rollback;
 the native completion channel accepts only fixed categories. The
-[provenance matrix](https://github.com/crabbuild/cellar/blob/v0.1.1/tools/rpc/README.md#failures-after-a-parent-commits)
+[provenance matrix](https://github.com/crabbuild/cellar/blob/v0.2.0/tools/rpc/README.md#failures-after-a-parent-commits)
 checks this for both V8/TS and Node/JS.
 
 These are trusted application runtimes. V8 heap exhaustion can terminate the
@@ -757,29 +828,29 @@ production multi-node fault or performance qualification.
 
 | Source | Responsibility |
 | --- | --- |
-| [application.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/application.rs) | `Source` registration, native `Application`/`Cell` proxies, and SDK execution within each invocation. |
-| [lifetime.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/lifetime.rs) | Native-owned non-HTTP result publication and retained background drivers. |
-| [callbacks/mod.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/callbacks/mod.rs) | Native block/transaction callback scopes and bounded synchronous callback servicing. |
-| [runtime/mod.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/mod.rs) | Options, bounded channels, byte reservations, and joined bootstrap. |
-| [runtime/runner.js](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/runner.js) | Shared SDK facade, export validation, and activation-local objects. |
-| [runtime/engine/mod.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/engine/mod.rs) | V8 isolate, continuation/activation identity, promises, and watchdog. |
-| [runtime/engine/codec.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/engine/codec.rs) | Bounded structured-clone conversion inside the optional V8 engine. |
-| [runtime/node/mod.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/mod.rs) | Node startup, authentication, liveness checks, and process ownership. |
-| [runtime/node/bootstrap.mjs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/bootstrap.mjs) | Small pipe launcher; keeps runtime bytes and private configuration out of argv. |
-| [runtime/node/worker.mjs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/worker.mjs) | Node module loading, async context, and synchronous reply admission. |
-| [runtime/node/io.mjs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/io.mjs) | Private socket worker, bounded frames/queues and synchronous reply wakeups. |
-| [runtime/node/transport.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/transport.rs) | Bounded, length-prefixed JSON transport separate from stdout/stderr. |
-| [runtime/node/package.rs](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-javascript/runtime/node/package.rs) | Build-bound Node inventory verification. |
-| [cellar-guest](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-guest/README.md) | Shared native operation validation, storage batches, and failure envelopes. |
+| [application.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/application.rs) | `Source` registration, native `Application`/`Cell` proxies, and SDK execution within each invocation. |
+| [lifetime.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/lifetime.rs) | Native-owned non-HTTP result publication and retained background drivers. |
+| [callbacks/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/callbacks/mod.rs) | Native block/transaction callback scopes and bounded synchronous callback servicing. |
+| [runtime/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/mod.rs) | Options, bounded channels, byte reservations, and joined bootstrap. |
+| [runtime/runner.js](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/runner.js) | Shared SDK facade, export validation, and activation-local objects. |
+| [runtime/engine/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/engine/mod.rs) | V8 isolate, continuation/activation identity, promises, and watchdog. |
+| [runtime/engine/codec.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/engine/codec.rs) | Bounded structured-clone conversion inside the optional V8 engine. |
+| [runtime/node/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/mod.rs) | Node startup, authentication, liveness checks, and process ownership. |
+| [runtime/node/bootstrap.mjs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/bootstrap.mjs) | Small pipe launcher; keeps runtime bytes and private configuration out of argv. |
+| [runtime/node/worker.mjs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/worker.mjs) | Node module loading, async context, and synchronous reply admission. |
+| [runtime/node/io.mjs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/io.mjs) | Private socket worker, bounded frames/queues and synchronous reply wakeups. |
+| [runtime/node/transport.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/transport.rs) | Bounded, length-prefixed JSON transport separate from stdout/stderr. |
+| [runtime/node/package.rs](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-javascript/runtime/node/package.rs) | Build-bound Node inventory verification. |
+| [cellar-guest](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-guest/README.md) | Shared native operation validation, storage batches, and failure envelopes. |
 
-For design context, see [ADR 005](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/adr/005-embedded-javascript.md) and
-[delivery gates](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/008-embedded-javascript-typescript.md). For repeatable
-measurements, use the [bridge benchmark](https://github.com/crabbuild/cellar/blob/v0.1.1/tools/perf/javascript/README.md)
-and read its [recorded results and limits](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/javascript-bridge-performance-2026-10-22.md).
+For design context, see [ADR 005](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/adr/005-embedded-javascript.md) and
+[delivery gates](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/008-embedded-javascript-typescript.md). For repeatable
+measurements, use the [bridge benchmark](https://github.com/crabbuild/cellar/blob/v0.2.0/tools/perf/javascript/README.md)
+and read its [recorded results and limits](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/javascript-bridge-performance-2026-10-22.md).
 
 A Rust host can select another container or sandbox backend with
 `Source::container_provider(Arc<dyn Provider>)`; see
-[`cellar-container`](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-container/README.md) for the provider contract.
+[`cellar-container`](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-container/README.md) for the provider contract.
 The default provider preserves the native Docker/Podman behavior.
 
 
