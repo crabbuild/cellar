@@ -12,8 +12,8 @@ After the load and the archive drain, one SDK fence challenge revokes the whole
 old generation and the platform erases every old voter and disk. Stable groups
 restore through the stable managed recovery, and an unpublished parent through
 its transition recovery first. One recovery runs at a time. Replacement voters
-run on a second physical host. The SDK refuses a replacement on a fenced host,
-and this driver never bypasses that rule.
+run under a separately bound host identity. The SDK checks that identity
+against the fenced host inventory.
 """
 import collections
 import hashlib
@@ -872,6 +872,9 @@ class ManagedScenario:
         restore['peer_seed_bytes'] = {row['container']: self.counters[row['container']]
                                       for row in self.rows(1, range(self.cohort['nodes']))}
         self.evidence.record['stops'] = stops
+        # Retain the authority journal separately from credential-bearing configuration.
+        with self.launcher.lock():
+            save(self.directory / self.launcher.ledger_name, self.launcher.read())
         self.save()
 
 

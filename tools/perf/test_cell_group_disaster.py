@@ -88,6 +88,30 @@ def write_placement(directory, configuration, scenario, record):
                  'source': engine_record(source, 'a'), 'replacement': engine_record(target, 'b'),
                  'voters': voters}
     campaign.save(directory / 'managed-docker.json', placement)
+    fenced = [row['history'] for row in record['archive']]
+    if scenario['publication'] == 'unpublished':
+        fenced.extend(row['history'] for row in record['transition']['children'])
+    declarations = {
+        str(generation): sorted(f"{'1' * 64}/{'2' * 64}/" + history.replace(':', '/')
+                                for history in histories)
+        for generation, histories in enumerate((fenced,
+                                                 [row['history'] for row in record['restore']['histories']]))
+    }
+    nodes = []
+    for container, voter in voters.items():
+        engine = placement['source' if voter['generation'] == 0 else 'replacement']
+        boot = read_json(directory / voter['capacity'][0])['boot']
+        nodes.append({key: voter[key] for key in ('generation', 'name', 'volume')} | {
+            'container_id': container, 'identity': {
+                'node': bytes(boot['node']).hex(), 'disk': bytes(boot['disk']).hex(),
+                'physical_host': engine['physical_host']}})
+    keys = ('node', 'disk', 'physical_host')
+    campaign.save(directory / 'managed-launcher.json', {
+        'format': 1, 'run_id': scenario['owner'], 'revoked': [0], 'deployments': declarations,
+        'nodes': nodes, 'revoked_histories': declarations['0'], 'requests': {'3' * 64: {
+            'intent_digest': '4' * 64, 'directory_digest': '5' * 64, 'generations': [0],
+            'histories': declarations['0'],
+            'writers': [[node['identity'][key] for key in keys] for node in nodes if node['generation'] == 0]}}})
     return placement
 
 
@@ -121,17 +145,23 @@ class Driver:
     def container(self, name):
         return hashlib.sha256(name.encode()).hexdigest() if self.docker_ids else name
 
+    def history(self, name):
+        if self.docker_ids and self.scenario['namespace'] == 'managed':
+            digest = hashlib.sha256(name.encode()).hexdigest()
+            return digest[:32] + ':' + digest[32:]
+        return name
+
     def build(self):
         cohort, scenario, cells = self.cohort, self.scenario, self.cells
         occupancy, nodes = cohort['occupancy'], cohort['nodes']
         ordered = disaster.routing_order(cells)
-        groups = [{'history': f'source-{index}', 'cells': ordered[index * occupancy:(index + 1) * occupancy],
+        groups = [{'history': self.history(f'source-{index}'), 'cells': ordered[index * occupancy:(index + 1) * occupancy],
                    'voters': [1 + (index + k) % nodes for k in range(3)]} for index in range(len(cells) // occupancy)]
         transition, sources = None, list(groups)
         if scenario['publication'] != 'none':
             parent = groups[cohort['split']['group']]
             middle = parent['cells'].index(cohort['split']['pivot'])
-            children = [{'history': f'child-{index}', 'cells': part, 'voters': [1 + (index + k + 2) % nodes for k in range(3)]}
+            children = [{'history': self.history(f'child-{index}'), 'cells': part, 'voters': [1 + (index + k + 2) % nodes for k in range(3)]}
                         for index, part in enumerate((parent['cells'][:middle], parent['cells'][middle:]))]
             transition = {'parent': parent['history'], 'pivot': cohort['split']['pivot'], 'children': children,
                           'published': scenario['publication'] == 'published'}
@@ -171,7 +201,7 @@ class Driver:
             self.witness(event='restart_probe', container=self.container(f'old-{index}'), accepted=False)
         for index in range(1, nodes + 1):
             self.witness(event='launch', generation=1, container=self.container(f'new-{index}'), volume=f'new-disk-{index}', node=index)
-        histories = [{'history': 'restored-' + row['history'], 'source': row['history'], 'cells': row['cells'],
+        histories = [{'history': self.history('restored-' + row['history']), 'source': row['history'], 'cells': row['cells'],
                       'voters': row['voters']} for row in sources]
         restored = {cell: row for row in histories for cell in row['cells']}
         baseline = dict(self.state) if scenario['namespace'] == 'managed' else dict.fromkeys(cells, 0)
@@ -572,6 +602,50 @@ class ManagedPlacement(unittest.TestCase):
                 verify_placement(directory, config, checked, scenario, witness, resources)
 
 
+class Stop(unittest.TestCase):
+    def test_stop_uses_retained_engines_and_only_started_scenario_ownership(self):
+        configuration = paired_config(settings())
+        profile = small()
+        planned = disaster.plan(configuration, profile)
+        scenario = planned[0]['scenarios'][0]
+        record = {'format': 1, 'profile': disaster.PROFILE, 'settings': configuration,
+                  'preflight': {'profile': profile, 'cohorts': planned,
+                                'replacement': replacement_preflight(configuration)},
+                  'cohorts': [{'plan': planned[0], 'scenarios': {scenario['name']: 'started'}}]}
+        owner = scenario['owner']
+        engines = {}
+        for generation, engine_info in enumerate((configuration, configuration['disaster_replacement'])):
+            container = str(generation + 1) * 64
+            running = {container}
+            def invoke(*args, running=running, container=container, engine_info=engine_info):
+                if args == ('info', '--format', '{{.ID}}'):
+                    return engine_info['engine_id']
+                if args == ('ps', '-q', '--no-trunc', '--filter', 'label=' + disaster.DRIVER_LABEL + '=' + owner):
+                    return ' '.join(running)
+                if args == ('inspect', container):
+                    return json.dumps([{'Id': container, 'Config': {'Labels': {disaster.DRIVER_LABEL: owner}},
+                                        'State': {'Running': bool(running)}}])
+                if args == ('stop', '--time', '60', container):
+                    running.remove(container)
+                    return container
+                self.fail(f'unexpected Docker operation {args}')
+            engines[engine_info['context']] = Engine(engine_info['context'], engine_info['engine_id'], invoke)
+        def engine_for(context, identity):
+            engine = engines[context]
+            self.assertEqual(engine.identity, identity)
+            return engine
+        with patch.object(disaster, 'Engine', side_effect=engine_for), patch(
+                'cell_group_disaster_managed_docker.Engine', side_effect=engine_for):
+            self.assertEqual(disaster.stop(record), [
+                {'context': configuration['disaster_replacement']['context'], 'scenario': scenario['name'],
+                 'container': '2' * 64},
+                {'context': configuration['context'], 'scenario': scenario['name'], 'container': '1' * 64}])
+            self.assertEqual(disaster.stop(record), [])
+            record['cohorts'][0]['scenarios']['unknown'] = 'started'
+            with self.assertRaisesRegex(ValueError, 'retained disaster scenario differs'):
+                disaster.stop(record)
+
+
 class Report(unittest.TestCase):
     """Full-size synthetic run through export and the actual acceptance checker."""
 
@@ -658,7 +732,7 @@ class Report(unittest.TestCase):
         def check():
             self.plan.check_profile(report, self.profile, campaign.digest(CATALOG), REVISION, self.root, EXECUTABLE)
 
-        for item in observations[:2]:
+        for item in observations[:3]:
             witness = self.root / item['path']
             original = witness.read_bytes()
             with self.subTest(artifact=witness.name):
@@ -671,7 +745,7 @@ class Report(unittest.TestCase):
                 witness.write_bytes(original)
 
         incomplete = copy.deepcopy(topology)
-        incomplete['managed_deployments'][0]['observations'].pop(1)
+        incomplete['managed_deployments'][0]['observations'].pop(2)
         campaign.save(path, incomplete)
         topology_artifact['sha256'] = campaign.digest(path)
         with self.assertRaisesRegex(self.plan.PlanError, 'Missing/duplicate managed Docker boot capacity'):
@@ -682,6 +756,18 @@ class Report(unittest.TestCase):
         topology_artifact['sha256'] = campaign.digest(path)
         with self.assertRaisesRegex(self.plan.PlanError, 'Incomplete managed Docker deployment matrix'):
             check()
+
+    def test_rehashed_run_refuses_a_launcher_that_did_not_revoke_the_source(self):
+        run = self.root / 'data' / RUN
+        shutil.copytree(self.base, run)
+        journal = run / 'cohort-000/scenario-managed-reclaimed/managed-launcher.json'
+        record = read_json(journal)
+        record['revoked'] = []
+        campaign.save(journal, record)
+        campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
+        with self.assertRaisesRegex(ValueError, 'did not revoke the source generation'):
+            disaster.export(run, self.root / 'evidence', self.root)
+        self.assertFalse((self.root / 'evidence').exists())
 
     def test_managed_rss_limit_must_match_independent_boot_evidence(self):
         run = self.root / 'data' / RUN

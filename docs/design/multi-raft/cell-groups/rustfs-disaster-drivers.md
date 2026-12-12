@@ -41,7 +41,9 @@ that `verify_scenario` checks:
   archived index and reclaimed index. A `reclaimed` scenario needs a reclaimed
   index of at least 1.
 - **Authority witness.** The launch, inventory, fence, old-host restart probe
-  and retained-restart events.
+  and retained-restart events. For managed Docker deployments, the exported
+  launcher journal ties those events to permanent source revocation, voter
+  placement, and each voter's observed node and disk identities.
 - **Restore.** The restored histories, the replica observations after
   restoration and after the retained restart, old-token probes, restored
   receipt callbacks and peer-seed bytes per new voter. For the managed counter,

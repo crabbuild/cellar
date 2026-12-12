@@ -179,9 +179,12 @@ an independent verifier for retained scenario evidence and the profile report
 that `plan.py` accepts. It never provisions, signals or deletes anything. The
 six [scenario drivers](../../docs/design/multi-raft/cell-groups/rustfs-disaster-drivers.md)
 run on a development-only native platform, whose runs never count as evidence.
-The three unmanaged drivers also deploy on Docker. The managed drivers still
-lack their Docker replacement engine, so `preflight` validates the complete plan
-and then refuses before any Engine call. No campaign run of this profile exists.
+All six drivers deploy on Docker. The managed scenarios require a second
+dedicated Engine with the same source-built image. Set `disaster_replacement`
+in the private configuration to `context`, `engine_id` and `rustfs_host`. The
+RustFS host address must be reachable from the replacement Engine. Preflight
+reports the pinned Engine pair and checks both hosts' capacity, label inventory
+and network pool before provisioning.
 
 ### Plan
 
@@ -278,8 +281,15 @@ voter process's initializer and `Add` callbacks, and `recovery_peer_received_byt
 counts seed payload bytes received from a peer. That includes the snapshot
 metadata of an archive-backed seed through a live peer. `peer_seed_bytes` sums
 it over every new voter; a zero-quorum restore has no peer source, so it must
-stay zero. The driver increment must still bind the authority witness to the
-sole launcher's durable journal before any run can count. Remaining CG-13 work:
-the managed drivers' Docker replacement engine, then the six-cohort run on a
-host with enough CPU and memory. The CG-13 evidence record needs the six exact
-case gates and this report at one source revision.
+stay zero. The managed verifier matches the launcher's durable journal to the
+Docker placement, boot measurements, fenced histories and replacement histories.
+The report retains that journal alongside the managed Docker placement.
+
+After an interrupted driver has exited, use `stop --run` to join any containers
+owned by its started scenarios on either Engine. The command uses the saved
+campaign plan even if the campaign never wrote its receipt. It keeps the
+containers, disks, logs and evidence for investigation.
+
+The full six-cohort run still requires a source Engine with 8 CPUs and 20 GiB
+and a replacement Engine with 7 CPUs and 17 GiB. CG-13 requires that run and the
+six exact case gates at one source revision.

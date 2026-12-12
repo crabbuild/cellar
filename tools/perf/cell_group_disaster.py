@@ -17,6 +17,7 @@ counted as zero. The scenario drivers that produce the evidence are separate.
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -219,6 +220,56 @@ def run(settings, checked, output, record):
         persist()
         save(output / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(output)})
     return verify(output)
+
+
+def stop(record):
+    """Join owned containers from an interrupted campaign using its saved plan."""
+    from cell_group_disaster_managed_docker import replacement_engine
+    from raft_disaster import owned_container
+
+    require(record['format'] == 1 and record['profile'] == PROFILE, 'different disaster campaign')
+    settings, checked = record['settings'], record['preflight']
+    planned = plan(settings, checked['profile'])
+    require(planned == checked['cohorts'], 'retained disaster plan differs')
+    rows = record['cohorts']
+    require([row['plan'] for row in rows] == planned[:len(rows)], 'retained disaster cohort differs')
+    started = []
+    for row in rows:
+        scenarios = row['plan']['scenarios']
+        require(set(row['scenarios']) <= {spec['name'] for spec in scenarios}
+                and all(status in ('started', 'completed') for status in row['scenarios'].values()),
+                'retained disaster scenario differs')
+        started.extend(spec for spec in scenarios if spec['name'] in row['scenarios'])
+
+    if not started:
+        return []
+    source = Engine(settings['context'], settings['engine_id'])
+    source.bind()
+    replacement = None
+    if any(spec['namespace'] == 'managed' for spec in started):
+        replacement = replacement_engine(settings)
+        target = checked['replacement']
+        require(target['context'] == replacement.context and target['engine_id'] == replacement.identity,
+                'replacement engine differs from retained preflight')
+        replacement.bind()
+
+    joined = []
+    for spec in started:
+        owner = spec['owner']
+        engines = (replacement, source) if spec['namespace'] == 'managed' else (source,)
+        label = f'{DRIVER_LABEL}={owner}'
+        for engine in engines:
+            engine.bind()
+            present = engine.invoke('ps', '-q', '--no-trunc', '--filter', 'label=' + label).split()
+            for container in present:
+                require(re.fullmatch(r'[0-9a-f]{64}', container), 'invalid Docker container ID')
+                state = owned_container(engine.invoke, container, owner)['State']
+                if state['Running']:
+                    engine.invoke('stop', '--time', '60', container)
+                require(not owned_container(engine.invoke, container, owner)['State']['Running'],
+                        'owned disaster container did not join')
+                joined.append({'context': engine.context, 'scenario': spec['name'], 'container': container})
+    return joined
 
 
 def trace(seed, name, arrivals, cells):
@@ -684,7 +735,7 @@ def verify(root):
     planned = plan(settings, profile)
     require(record['preflight']['cohorts'] == planned and [row['plan'] for row in record['cohorts']] == planned
             and all(row['completed'] is True for row in record['cohorts']), 'cohort identity or completion differs')
-    from cell_group_disaster_managed_docker import verify_placement
+    from cell_group_disaster_managed_docker import verify_launcher, verify_placement
 
     executable = record['preflight']['build']['binary_sha256']
     cohorts, placements = [], []
@@ -698,6 +749,12 @@ def verify(root):
                 observed = read_json(scenario / 'evidence.json')
                 capacities = verify_placement(scenario, settings, record['preflight'], spec,
                                               authority(observed['authority'], cohort), observed['resources'])
+                fenced = [row['history'] for row in observed['archive']]
+                if spec['publication'] == 'unpublished':
+                    # The SDK fences declared children even when only the parent has an archive.
+                    fenced.extend(row['history'] for row in observed['transition']['children'])
+                verify_launcher(scenario, read_json(scenario / 'managed-docker.json'), fenced,
+                                [row['history'] for row in observed['restore']['histories']])
                 placements.append({'directory': scenario.relative_to(root).as_posix(), 'capacity': capacities})
         metrics = cohort_metrics(list(scenarios.values()))
         cohorts.append({**{key: cohort[key] for key in ('ordinal', 'repetition', 'image_mode', 'occupancy')},
@@ -767,7 +824,7 @@ def export(run, evidence, repository=campaign.ROOT):
     for placement in result['managed_placements']:
         directory = placement['directory']
         prefix = f'managed-topology/{directory}'
-        evidence_files = ['managed-docker.json', *placement['capacity']]
+        evidence_files = ['managed-docker.json', 'managed-launcher.json', *placement['capacity']]
         deployments.append({'directory': directory, 'observations': [
             put(f'{prefix}/{name}', run / directory / name) for name in evidence_files]})
     topology = put('topology.json', {

@@ -323,6 +323,67 @@ class ManagedDockerPlatform(DockerPlatform):
         require(not failures, 'managed Docker cleanup failed: ' + '; '.join(failures))
 
 
+def verify_launcher(directory, placement, fenced_histories, restored_histories):
+    """Join the durable launch and revocation inventory to the placement evidence."""
+    from cell_group_disaster import fields
+    from managed_group_fence import ManagedLauncher, identifier, physical_identity
+
+    journal = fields(read_json(directory / ManagedLauncher.ledger_name),
+                     'format run_id revoked nodes deployments requests revoked_histories',
+                     'managed launcher journal')
+    require(type(journal['format']) is int and journal['format'] == 1
+            and journal['run_id'] == placement['owner'] and journal['revoked'] == [0],
+            'managed launch journal did not revoke the source generation')
+    deployments = fields(journal['deployments'], '0 1', 'managed launch declarations')
+    for histories in deployments.values():
+        require(isinstance(histories, list) and histories
+                and all(isinstance(history, str)
+                        and re.fullmatch(r'[0-9a-f]{64}/[0-9a-f]{64}/[0-9a-f]{32}/[0-9a-f]{32}', history)
+                        for history in histories)
+                and histories == sorted(set(histories)), 'invalid managed launch histories')
+    require(len({history.rsplit('/', 2)[0] for histories in deployments.values() for history in histories}) == 1,
+            'managed launcher declarations span different namespaces')
+    require(isinstance(journal['nodes'], list), 'missing durable launch inventory')
+    voters, source_writers = dict(placement['voters']), set()
+    for node in journal['nodes']:
+        fields(node, 'generation name volume container_id identity', 'managed launch row')
+        voter = voters.pop(node['container_id'], None)
+        require(voter is not None and all(node[key] == voter[key] for key in ('generation', 'name', 'volume')),
+                'durable launch inventory differs from observed placement')
+        identity = physical_identity(node['identity'])
+        engine = placement['source' if node['generation'] == 0 else 'replacement']
+        require(identity['physical_host'] == engine['physical_host'], 'durable launch used another host')
+        boot = read_json(directory / voter['capacity'][0])['boot']
+        require(all(bytes(boot[key]).hex() == identity[key] for key in ('node', 'disk')),
+                'durable launch identity differs from its boot')
+        if node['generation'] == 0:
+            source_writers.add(tuple(identity[key] for key in ('node', 'disk', 'physical_host')))
+    require(not voters, 'durable launch inventory omitted voters')
+
+    requests = journal['requests']
+    require(isinstance(requests, dict) and requests, 'missing durable fence requests')
+    revoked = set()
+    for digest, request in requests.items():
+        identifier(digest, 32)
+        fields(request, 'intent_digest directory_digest histories writers generations', 'managed fence request')
+        identifier(request['intent_digest'], 32)
+        identifier(request['directory_digest'], 32)
+        histories, writers = request['histories'], request['writers']
+        require(request['generations'] == [0] and isinstance(histories, list) and histories
+                and all(isinstance(history, str) and history in deployments['0']
+                        and history not in deployments['1'] for history in histories)
+                and isinstance(writers, list) and writers
+                and all(isinstance(writer, list) and all(isinstance(item, str) for item in writer)
+                        and tuple(writer) in source_writers for writer in writers),
+                'durable fence request differs from the source declaration')
+        revoked.update(histories)
+    require(journal['revoked_histories'] == sorted(revoked)
+            and {':'.join(history.split('/')[-2:]) for history in revoked} == set(fenced_histories),
+            'durable revocation differs from the fenced histories')
+    require({':'.join(history.split('/')[-2:]) for history in deployments['1']} == set(restored_histories),
+            'durable replacement declaration differs from the restored histories')
+
+
 def verify_placement(directory, settings, checked, scenario, witness, resources):
     """Replay managed engine and boot observations against the fence inventory."""
     from cell_group_disaster import count, fields

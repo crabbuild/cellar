@@ -353,9 +353,21 @@ def check_managed_docker_witness(root, topology_path, topology, profile):
                     and path.name not in files, "Misplaced/duplicate managed Docker observation")
             files[path.name] = item["sha256"]
         require("managed-docker.json" in files, "Missing managed Docker placement")
+        require("managed-launcher.json" in files, "Missing managed launcher journal")
         placement = read_json(base / "managed-docker.json")
         require(isinstance(placement, dict) and placement.get("format") == 1
                 and isinstance(placement.get("voters"), dict), "Invalid managed Docker placement")
+        journal = read_json(base / "managed-launcher.json")
+        require(isinstance(journal, dict) and type(journal.get("format")) is int and journal["format"] == 1
+                and journal.get("run_id") == placement.get("owner") and journal.get("revoked") == [0]
+                and isinstance(journal.get("nodes"), list), "Invalid managed launcher journal")
+        launched = {}
+        for node in journal["nodes"]:
+            require(isinstance(node, dict) and isinstance(node.get("container_id"), str)
+                    and SHA256.fullmatch(node["container_id"]) and node["container_id"] not in launched,
+                    "Invalid durable launch inventory")
+            launched[node["container_id"]] = node
+        require(set(launched) == set(placement["voters"]), "Durable launch inventory differs from placement")
         missing_slots, capacities = slots.copy(), set()
         for container, voter in placement["voters"].items():
             require(SHA256.fullmatch(container) and isinstance(voter, dict), "Invalid managed Docker voter")
@@ -363,6 +375,8 @@ def check_managed_docker_witness(root, topology_path, topology, profile):
             require(type(generation) is int and type(slot) is int and (generation, slot) in missing_slots,
                     "Invalid/duplicate managed Docker voter slot")
             missing_slots.remove((generation, slot))
+            require(all(launched[container].get(key) == voter.get(key) for key in ("generation", "name", "volume")),
+                    "Durable launch row differs from placement")
             references = voter.get("capacity")
             require(isinstance(references, list) and len(references) >= 1 + generation,
                     "Missing managed Docker boot capacities")
@@ -371,7 +385,7 @@ def check_managed_docker_witness(root, topology_path, topology, profile):
                         and name not in capacities and files.get(name) == name[9:-5],
                         "Missing/duplicate managed Docker boot capacity")
                 capacities.add(name)
-        require(not missing_slots and set(files) == capacities | {"managed-docker.json"},
+        require(not missing_slots and set(files) == capacities | {"managed-docker.json", "managed-launcher.json"},
                 "Incomplete managed Docker placement inventory")
     require(not expected, "Incomplete managed Docker deployment matrix")
 
