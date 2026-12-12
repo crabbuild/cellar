@@ -13,6 +13,121 @@ pub(crate) async fn with_checkpoint(rooted: bool) -> Result<()> {
     publication(rooted, true).await
 }
 
+pub(crate) async fn append_during_settlement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let faults = apply_faults::physical::Faults::new(root.path().join("node-2/pages"), None);
+    let filesystem = Arc::new(apply_faults::physical::FaultFileSystem {
+        faults: faults.clone(),
+    });
+    let cluster =
+        Cluster::with_storage(RaftRuntimeOptions::default(), root, filesystem.clone()).await?;
+    let fixture = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
+    let (mut fixture, route, first, second) = enroll_sql_cells(fixture, false, filesystem).await?;
+    let work = async {
+        for node in 0..3 {
+            apply::install(&mut fixture, &first, node).await?;
+        }
+        let group = fixture.cluster.voters[1].log.cell_group(&route.history)?;
+        let before = group.group_manifest()?.context("follower durable root")?;
+        let first_executor = fixture.private_cell(&first).await?;
+        let second_executor = fixture.private_cell(&second).await?;
+        let (mut first_executor, first_prepared, mut second_executor, second_prepared) = fixture
+            .cluster
+            .domain
+            .blocking(move || -> Result<_> {
+                let stage = |mut executor: CellPrivateExecutor, tag, result: &'static [u8]| {
+                    let CellStageOutcome::Prepared(prepared) =
+                        executor.stage(cell_attempt(tag)?, true, |tx| {
+                            tx.execute("UPDATE value SET n=n+1", [])?;
+                            Ok(result.to_vec())
+                        })?
+                    else {
+                        anyhow::bail!("new attempt receipt required");
+                    };
+                    executor.mark_submitted(prepared.proposal())?;
+                    Ok::<_, anyhow::Error>((executor, prepared))
+                };
+                let (first, first_prepared) = stage(first_executor, 244, b"first receipt")?;
+                let (second, second_prepared) = stage(second_executor, 245, b"second receipt")?;
+                Ok((first, first_prepared, second, second_prepared))
+            })?
+            .await??;
+        let first_proposal = accepted_private(&fixture.runtimes[0], &first_prepared).await?;
+        fixture.drive(Some(first_proposal.position.index)).await?;
+        anyhow::ensure!(group.group_manifest()?.as_ref() == Some(&before));
+
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel::<()>(0);
+        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = held.recv();
+        }));
+        let follower = fixture.runtimes[1].clone();
+        let history = route.history;
+        let flushing = fixture
+            .cluster
+            .domain
+            .spawn(async move { follower.persist_root(history).await })?;
+        let overlapped = tokio::time::timeout(Duration::from_secs(5), async {
+            waiting.await.context("root directory sync entered")?;
+            let second = accepted_private(&fixture.runtimes[0], &second_prepared).await?;
+            while group.last_index()? < second.position.index.get() {
+                fixture.pump(&[], &mut BTreeMap::new()).await?;
+                tokio::task::yield_now().await;
+            }
+            anyhow::ensure!(
+                group.group_manifest()?.as_ref() == Some(&before),
+                "append selected the root while its directory sync was held"
+            );
+            anyhow::ensure!(
+                fixture.runtimes[1].status(history).await?.applied == first_proposal.position,
+                "append replaced the applied root while its barriers were held"
+            );
+            Ok::<_, anyhow::Error>(second.position)
+        })
+        .await;
+        // Drop cancels the gate even if an assertion or timeout failed.
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), flushing).await???;
+        let second_position = overlapped.context("same-group append waited for root sync")??;
+        fixture.drive(Some(second_position.index)).await?;
+        fixture.persist_roots(history).await?;
+        anyhow::ensure!(
+            group
+                .group_manifest()?
+                .context("settled follower root")?
+                .position()
+                == second_position
+        );
+        let first_authority = fixture.runtimes[0]
+            .execution_authority(history, first)
+            .await?;
+        let second_authority = fixture.runtimes[0]
+            .execution_authority(history, second)
+            .await?;
+        fixture
+            .cluster
+            .domain
+            .blocking(move || -> Result<()> {
+                let first = first_executor.finish(first_authority)?;
+                let second = second_executor.finish(second_authority)?;
+                assert_eq!(first.receipt.result(), b"first receipt");
+                assert_eq!(first.position, first_proposal.position);
+                assert_eq!(second.receipt.result(), b"second receipt");
+                assert_eq!(second.position, second_position);
+                first_executor.close()?;
+                second_executor.close()?;
+                Ok(())
+            })?
+            .await??;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = fixture.close().await;
+    work?;
+    cleanup
+}
+
 pub(crate) async fn follower(rooted: bool) -> Result<()> {
     let (mut fixture, route, cell, _) = enrolled_sql_cells(rooted).await?;
     fixture.hold_apply_node = 1;
