@@ -5,9 +5,9 @@ use super::*;
 use cellar::raft::hosting::{
     Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetCatalogError,
     FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
-    FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, NodeRaft, PartitionBasis,
-    PartitionDecision, RaftCellsOperator, RaftPeerNode, ReopenedManagedCellGroupTransition,
-    RuntimeError, SplitReason,
+    FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, PartitionBasis,
+    PartitionDecision, RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
+    SplitReason,
 };
 use cellar::raft::verification::{
     cell_groups::{
@@ -2837,46 +2837,6 @@ async fn start_recovery_voter(
 ) -> Result<RecoveryVoter> {
     let (root, node, host, _) = boot_archived_voter(&fixture, root, mode, generation).await?;
     Ok((root, node, host, fixture))
-}
-
-async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
-    fixture: &Fixture,
-    root: R,
-    mode: LogOpenMode,
-    generation: u8,
-) -> Result<(R, Node, RaftCells, RaftPeerNode)> {
-    let fixture = fixture.clone();
-    let domain = fixture.domain.clone();
-    // Keep retained boot off the transition scenario's polling stack.
-    let boot = domain.spawn(Box::pin(async move {
-        let node = start_node(
-            root.as_ref(),
-            fixture.application.clone(),
-            &fixture.spec.label,
-        )
-        .await?;
-        let result = Box::pin(async {
-            let (mut config, services) = fixture.config(&node, mode, generation).await?;
-            crate::managed_fixture::archives::configure(&mut config);
-            let peer = config.peers[0].clone();
-            Box::pin(NodeRaft::new(&node).start_raft_cells(config, services))
-                .await
-                .map(|host| (host, peer))
-                .context("open the retained voter Raft host")
-        })
-        .await;
-        match result {
-            Ok((host, peer)) => Ok((root, node, host, peer)),
-            Err(error) => {
-                let stopped = node.shutdown(ShutdownMode::Preserve).await;
-                Err(error.context(format!(
-                    "start retained voter {} at process generation {generation}, shutdown={stopped:?}",
-                    fixture.spec.label
-                )))
-            }
-        }
-    }))?;
-    boot.await?
 }
 
 fn pending_recovery_route_fenced(error: &CellDispatchError) -> bool {

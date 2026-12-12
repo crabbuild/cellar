@@ -66,6 +66,9 @@ class PlanTests(unittest.TestCase):
             elif "--exact" in command:
                 name = command[command.index("--exact") - 1]
                 output = f"running 1 test\ntest {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 3 filtered out; finished in 0.01s\n"
+                if name in plan.DISASTER_STORES:
+                    output += "".join(f"CG-13 RustFS {store} {mode}\n" for store in plan.DISASTER_STORES[name]
+                                      for mode in ("materialized", "extents"))
             elif command[0] == "cargo" and command[2] == "test":
                 output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s\n"
             item = self.put(f".cellar/commands/{task['id']}/{index}.log", output)
@@ -203,6 +206,83 @@ class PlanTests(unittest.TestCase):
             task["depends_on"].remove("CG-17")
             with self.subTest(task=tid), self.assertRaisesRegex(plan.PlanError, "must gate qualification and cutover"):
                 self.contract()
+
+    def test_disaster_rejects_memory_fallback_missing_mode_and_duplicate_store(self):
+        for case, stores in plan.DISASTER_STORES.items():
+            rows = [f"CG-13 RustFS {store} {mode}" for store in stores for mode in ("materialized", "extents")]
+            plan.check_stores("\n".join(rows), case)
+            for missing in ([], rows[:-1], rows + rows[:1], [row.replace("RustFS", "Memory") for row in rows]):
+                with self.subTest(case=case, rows=missing), self.assertRaisesRegex(plan.PlanError, "store observations"):
+                    plan.check_stores("\n".join(missing), case)
+
+    def crash_fixture(self):
+        binary = self.put(".cellar/process/runner", "fixture only")
+        traces = []
+        for mode in ("materialized", "extents"):
+            for cut in sorted(plan.CRASH_CUTS):
+                name = f"{mode}-{cut}"
+                start = {"launch_id": name, "disk": name, "executable_sha256": binary["sha256"]}
+                events = [dict(start, kind="started"),
+                          dict(kind="held", launch_id=name, cut=cut, acknowledged_sha256="a"*64),
+                          dict(kind="reaped", launch_id=name, signal=9),
+                          dict(start, kind="reopened", launch_id=name+"-restart"),
+                          dict(kind="verified", launch_id=name+"-restart", replayed_sha256="a"*64,
+                               duplicate_callbacks=0, partial_admission=False, joined=True)]
+                traces.append(self.put(f".cellar/process/{name}.json",
+                                       dict(source_revision=self.revision, image_mode=mode, cut=cut,
+                                            executable=binary, events=events)))
+        return self.put(".cellar/process/matrix.json", dict(source_revision=self.revision, traces=traces))
+
+    def test_process_cuts_require_owned_kill_retained_replay_and_join(self):
+        record = dict(source_revision=self.revision, crash_cuts=self.crash_fixture())
+        plan.check_crash_cuts(record, self.root)
+        matrix = plan.read_json(self.root / record["crash_cuts"]["path"])
+        original = plan.read_json(self.root / matrix["traces"][0]["path"])
+        for index, field, value in [(1, "cut", "foreign"), (2, "signal", 15), (2, "launch_id", "other"),
+                                    (3, "disk", "fresh"), (3, "executable_sha256", "d"*64),
+                                    (4, "replayed_sha256", "e"*64), (4, "duplicate_callbacks", 1),
+                                    (4, "partial_admission", True), (4, "joined", False)]:
+            row = copy.deepcopy(original)
+            row["events"][index][field] = value
+            matrix["traces"][0] = self.put(".cellar/process/mutated.json", row)
+            record["crash_cuts"] = self.put(".cellar/process/matrix.json", matrix)
+            with self.subTest(field=field), self.assertRaises(plan.PlanError):
+                plan.check_crash_cuts(record, self.root)
+        matrix["traces"].pop(0)
+        record["crash_cuts"] = self.put(".cellar/process/matrix.json", matrix)
+        with self.assertRaisesRegex(plan.PlanError, "Missing process cuts"):
+            plan.check_crash_cuts(record, self.root)
+
+    def test_campaign_cases_require_current_clean_inputs_and_matching_profiles(self):
+        self.git("init", "--quiet")
+        self.put(".gitignore", ".cellar/\n")
+        self.put(plan.PROFILE_MANIFEST, self.profiles)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Profile catalog")
+        self.revision = self.git("rev-parse", "HEAD")
+        self.profile_digest = plan.digest(self.root / plan.PROFILE_MANIFEST)
+        record = dict(format=1, task_id="CG-15", source_revision=self.revision,
+                      qualified_executable_sha256=self.executable, profiles=[])
+        with patch.object(plan, "ROOT", self.root):
+            for name, required in plan.PROFILE_CASES.items():
+                record["profiles"] = [self.put(f".cellar/{pid}.json", self.profile_fixture(pid)[1])
+                                      for pid in sorted(required)]
+                with self.subTest(name=name):
+                    plan.campaign_case(name, record)
+                    with self.assertRaisesRegex(plan.PlanError, "Missing campaign profiles"):
+                        plan.campaign_case(name, dict(record, profiles=record["profiles"][:-1]))
+                    with self.assertRaisesRegex(plan.PlanError, "duplicate profile"):
+                        plan.campaign_case(name, dict(record, profiles=record["profiles"] * 2))
+            with self.assertRaisesRegex(plan.PlanError, "Wrong campaign task"):
+                plan.campaign_case(plan.COVERAGE_CASE, record)
+            with self.assertRaisesRegex(plan.PlanError, "Missing primitive coverage report"):
+                plan.campaign_case(plan.HISTORY_CASE, record)
+            with self.assertRaisesRegex(plan.PlanError, "source is not HEAD"):
+                plan.campaign_case(plan.CRASH_CASE, dict(record, source_revision="b" * 40))
+            plan.campaign_case(plan.CRASH_CASE, dict(record, crash_cuts=self.crash_fixture()))
+            self.put(plan.PROFILE_MANIFEST, {})
+            with self.assertRaisesRegex(plan.PlanError, "dirty"):
+                plan.campaign_case(plan.CRASH_CASE, record)
 
     def test_release_cases_and_fault_qualification_dependency_cannot_be_removed(self):
         release = next(task for task in self.manifest["tasks"] if task["id"] == "CG-16")
@@ -441,6 +521,9 @@ class PlanTests(unittest.TestCase):
         def frozen_contract(root, revision, path):
             self.assertEqual(revision, self.revision)
             self.assertIn(path, plan.PRIMITIVE_CONTRACT_FILES)
+            if path.endswith("primitive-inventory.json"):
+                inventory = plan.read_json(plan.ROOT / path)
+                return json.dumps(dict(inventory, status="partial")).encode()
             return (plan.ROOT / path).read_bytes()
 
         with patch.object(plan, "git_bytes", side_effect=frozen_contract), \
@@ -637,6 +720,7 @@ class PlanTests(unittest.TestCase):
                 record["qualified_executable_sha256"] = self.executable
             if task["id"] in {"CG-15", "CG-16"}:
                 record["profiles"] = list(profile_items.values())
+                record["crash_cuts"] = self.crash_fixture()
                 record["qualified_executable_sha256"] = self.executable
                 record["primitive_test_executable_sha256"] = "e" * 64
             if task["id"] == "CG-16":

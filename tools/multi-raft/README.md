@@ -128,7 +128,13 @@ acceptance report requires a reviewed catalog; the current partial catalog
 refuses it. A reviewed catalog must also give a required cell to every CG-17
 case except the verifier's own, cases 20 and 31. Otherwise an ordinary pass of
 the case's named test would satisfy `plan.py`. `check-catalog` lists the other
-cases that still lack cells as `cases_without_cells`.
+cases that still lack cells as `cases_without_cells`. This list is now
+empty. Missing deployment drivers still block acceptance.
+
+The `cg13-recovery` and `cg15-reclaim` suites in `cell_groups.py` run the
+native disaster and reclamation tests against an owned RustFS backend.
+See [campaign inputs](../../docs/design/multi-raft/cell-groups/qualification.md#external-recovery-and-campaign-inputs)
+for the exact selectors, crash matrix and retained profile checks.
 
 ### Compiled export audit
 

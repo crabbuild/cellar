@@ -102,6 +102,13 @@ fn primitives_coverage_manifest_and_rejection() -> Result<()> {
                 .is_some_and(|n| n > 0),
         "the coverage catalog lists no required cells: {catalog}"
     );
+    ensure!(
+        catalog["unclassified_exports"].as_u64() == Some(0)
+            && catalog["cases_without_cells"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "the coverage catalog leaves exports or workload cases unassigned: {catalog}"
+    );
     let rejections = acceptance::python_tests("tools/multi-raft", &["test_primitive_coverage"])?;
     ensure!(
         rejections >= COVERAGE_REJECTION_TESTS,
@@ -564,6 +571,15 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
     .await
 }
 
+#[path = "support/cell_group_campaign.rs"]
+mod campaign;
+
+#[test]
+#[ignore = "requires every coverage cell at the same source"]
+fn primitives_complete_coverage_evidence() -> Result<()> {
+    campaign::verify("primitives_complete_coverage_evidence")
+}
+
 /// Formal CG-17 cases with no delivered driver for any of their cells. Each
 /// is ignored with its blocker, so test output never shows it passing, and it
 /// fails when run. The case driver map in primitive-runner.md lists the gaps.
@@ -582,15 +598,15 @@ macro_rules! blocked_cases {
 
 blocked_cases! {
     primitives_capability_inventory_and_deployment_bounds =>
-        "blocked: no required cells or deployment-bounds driver",
+        "blocked: no deployment-bounds driver",
     primitives_async_callbacks_commit_and_retry =>
-        "blocked: no required cells or async callback driver",
+        "blocked: no async callback driver",
     primitives_workflow_steps_waits_retries_and_cancel =>
         "blocked: no Workflow driver",
     primitives_alarms_cron_occurrence_identity =>
         "blocked: no alarm or cron driver",
     primitives_blob_filesystem_recovery_closure =>
-        "blocked: no required cells or payload closure driver",
+        "blocked: no payload closure driver",
     primitives_websocket_reconnect_and_stale_owner =>
         "blocked: no WebSocket driver",
     primitives_container_restart_and_fencing =>
@@ -609,30 +625,28 @@ blocked_cases! {
         "blocked: no shutdown fault driver",
     primitives_feature_modes_and_cutover =>
         "blocked: no feature-mode or compatibility slot plan",
-    primitives_complete_coverage_evidence =>
-        "blocked: the complete report needs every required cell to pass",
     primitives_activation_storage_backend_bridge =>
         "blocked: no SQL effect bridge driver",
     primitives_async_nested_transactions_and_output_gates =>
-        "blocked: no required cells or nested transaction driver",
+        "blocked: no nested transaction driver",
     primitives_external_execution_fence_and_reconciliation =>
-        "blocked: no required cells or external fence driver",
+        "blocked: no external fence driver",
     primitives_due_work_recovery_without_requests =>
-        "blocked: no required cells or due-work driver",
+        "blocked: no due-work driver",
     primitives_payload_reference_publication_and_gc =>
         "blocked: no Blob payload driver",
     primitives_filesystem_descriptors_transactions_and_gc =>
         "blocked: no filesystem driver",
     primitives_receipt_retention_pruning_and_recreation =>
-        "blocked: no required cells or receipt horizon driver",
+        "blocked: no receipt horizon driver",
     primitives_schema_definition_and_deployment_changes =>
-        "blocked: no required cells or schema change driver",
+        "blocked: no schema change driver",
     primitives_fleet_bucket_regression_and_no_fallback =>
         "blocked: no Fleet or bucket compatibility slot plan",
 }
 
 /// Every formal CG-17 case in tasks.json is a named entry point of this
-/// binary, and exactly the blocked cases are ignored.
+/// binary, and only blocked drivers and the external report check are ignored.
 #[test]
 #[allow(clippy::disallowed_methods)] // The Docker image omits the task list; read the checkout's.
 fn primitive_formal_cases_are_named_entry_points() -> Result<()> {
@@ -681,7 +695,11 @@ fn primitive_formal_cases_are_named_entry_points() -> Result<()> {
         .copied()
         .filter(|case| ignored.contains(*case))
         .collect();
-    let blocked: BTreeSet<_> = BLOCKED_CASES.iter().copied().collect();
+    let blocked: BTreeSet<_> = BLOCKED_CASES
+        .iter()
+        .copied()
+        .chain(["primitives_complete_coverage_evidence"])
+        .collect();
     ensure!(
         skipped == blocked && blocked.is_subset(&cases),
         "ignored CG-17 cases {skipped:?} differ from the blocked cases {blocked:?}"

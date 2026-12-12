@@ -64,6 +64,76 @@ SCENARIOS = {
               {"clock-forward", "clock-backward", "clock-leader-changed",
                "process-suspended", "process-resumed", "timer-recovered"}),
 }
+# These contracts supplement the common lifecycle for the listed native
+# entries. In particular an ordinary lost reply cannot stand in for a
+# callback interruption, a deployment refusal, or a restart without traffic.
+SCOPED_SCENARIOS = {
+    "bounds": (
+        "primitives_capability_inventory_and_deployment_bounds",
+        ("bounds-refused", "fallback-absent", "bounds-admitted", "provenance-refused"),
+        {"alarms-cron", "auxiliary", "blob", "cell-event-log", "cell-kv-sql", "cell-storage",
+         "cell-workflow", "codecs", "container", "event-catalog", "event-stream", "filesystem", "http-rpc",
+         "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "named-cell-bindings",
+         "outbox-inbox", "public-ingress", "queue", "raft-sql-effects", "sql-binding", "websocket",
+         "workflow"},
+    ),
+    "callback": (
+        "primitives_async_callbacks_commit_and_retry",
+        ("callback-held", "await-unlocked", "callback-reentered", "callback-cancelled",
+         "commit-reply-lost", "leader-killed", "same-id-reconciled"),
+        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow",
+         "container", "event-stream", "filesystem", "kv-binding", "kv-stateless-identity",
+         "named-cell-bindings", "outbox-inbox", "queue", "raft-sql-effects", "sql-binding", "workflow"},
+    ),
+    "closure": (
+        "primitives_blob_filesystem_recovery_closure",
+        ("payload-acknowledged", "log-reclaimed", "payload-missing", "admission-refused",
+         "old-writers-fenced", "voter-disk-erased", "fresh-incarnation", "closure-restored"),
+        {"blob", "filesystem"},
+    ),
+    "nested": (
+        "primitives_async_nested_transactions_and_output_gates",
+        ("transaction-held", "leader-killed", "continuation-released", "stale-settlement-refused",
+         "output-gated", "commit-reply-lost", "submitted-ambiguous", "rejection-proven",
+         "same-id-reconciled"),
+        {"cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow", "filesystem",
+         "raft-sql-effects", "sql-binding"},
+    ),
+    "fence": (
+        "primitives_external_execution_fence_and_reconciliation",
+        ("intent-committed", "callback-held", "leader-killed", "split", "merge", "stale-result-refused",
+         "generation-fenced", "provider-unavailable-refused", "commit-reply-lost", "same-id-reconciled"),
+        {"container", "http-rpc", "workflow"},
+    ),
+    "due-work": (
+        "primitives_due_work_recovery_without_requests",
+        ("work-due", "leader-killed", "parked", "woken", "work-resumed", "generation-isolated",
+         "undeployed"),
+        {"alarms-cron", "container", "event-stream", "filesystem", "outbox-inbox", "queue", "workflow"},
+    ),
+    "horizon": (
+        "primitives_receipt_retention_pruning_and_recreation",
+        ("receipt-retained", "receipt-pruned", "retention-expired", "stale-refused", "purged", "recreated",
+         "cell-moved", "archive-restored", "partial-transfer-settled"),
+        {"cell-event-log", "event-stream", "kv-stateless-identity", "named-cell-bindings", "outbox-inbox",
+         "queue", "sql-binding", "workflow"},
+    ),
+    "redeploy": (
+        "primitives_schema_definition_and_deployment_changes",
+        ("obligations-pending", "schema-changed", "change-refused", "mixed-refused",
+         "stale-executor-refused", "undeployed", "redeployed", "obligations-resumed"),
+        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow",
+         "container", "event-stream", "filesystem", "named-cell-bindings", "outbox-inbox", "queue",
+         "raft-sql-effects", "sql-binding", "workflow"},
+    ),
+}
+
+
+def scoped_requirements():
+    return {key: {"case": case, "faults": list(faults), "entries": sorted(entries)}
+            for key, (case, faults, entries) in SCOPED_SCENARIOS.items()}
+
+
 EPHEMERAL_SCENARIOS = ("retry", "leader", "movement", "shutdown")
 FORWARDED_SCENARIOS = ("retry", "leader", "shutdown")
 LANGUAGE_SCENARIOS = {
@@ -473,13 +543,17 @@ def load_contracts(contract_bytes, cases):
             and any(entry["family"] == "payload" and entry["provider"] == "rustfs" for entry in entries),
             "Missing required real provider")
 
-    fields(requirements, "format axes features scenarios language_scenarios", "primitive requirements")
+    fields(requirements, "format axes features scenarios language_scenarios scoped_scenarios", "primitive requirements")
     require(format_one(requirements["format"]) and requirements["axes"] == AXES
             and all(type(value) is int for value in requirements["axes"]["occupancy"])
             and requirements["features"] == list(FEATURES), "Incomplete primitive configuration axes")
     require(requirements["scenarios"] == {
         key: {"case": case, "faults": sorted(faults)} for key, (case, faults) in SCENARIOS.items()
     }, "Incomplete primitive fault schedule")
+    require(requirements["scoped_scenarios"] == scoped_requirements()
+            and all(case in cases and entries <= native_entries.keys()
+                    for case, _, entries in SCOPED_SCENARIOS.values()),
+            "Incomplete scoped primitive fault schedule")
     require(requirements["language_scenarios"] == {entry: list(scenarios) for entry, scenarios in LANGUAGE_SCENARIOS.items()},
             "Incomplete hybrid language fault schedule")
     require(all(case is None or case in cases for case, _ in SCENARIOS.values()),
@@ -507,11 +581,16 @@ def cells(inventory):
             scenarios = LANGUAGE_SCENARIOS[entry["native_entry"]]
         if entry["id"] not in CLOCK_ENTRIES:
             scenarios = tuple(scenario for scenario in scenarios if scenario != "clock")
+        scenarios += tuple(name for name, (_, _, entries) in SCOPED_SCENARIOS.items() if entry.get("native_entry", entry["id"]) in entries)
         for scenario, image, namespace, minimum, occupancy, path in itertools.product(
                 scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
             config = {"backend": "cell-group-raft", "feature": feature, "image": image, "namespace": namespace,
                       "minimum": minimum, "occupancy": occupancy, "path": path, "provider": entry["provider"]}
-            case, faults = SCENARIOS[scenario]
+            if scenario in SCOPED_SCENARIOS:
+                case, order, _ = SCOPED_SCENARIOS[scenario]
+                faults = set(order)
+            else:
+                case, faults = SCENARIOS[scenario]
             if state != "replicated" and scenario == "retry":
                 faults = set()
             yield cell_id(entry, scenario, config), (entry, scenario, case or entry["case"], config, faults)
@@ -776,6 +855,14 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             replacement_standby(subjects, source_voters)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    for selected, order, _ in SCOPED_SCENARIOS.values():
+        if case == selected:
+            kinds = [event["kind"] for event in observation["events"]]
+            require(tuple(kind for kind in kinds if kind in faults) == order,
+                    "Incorrect scoped fault order or repeated observation")
+            if "work-due" in faults:
+                require("client-request" not in kinds[kinds.index("work-due"):kinds.index("work-resumed")],
+                        "Client traffic drove idle work recovery")
     require(not suspended, "Observed process suspension has no matching resume")
     if has_replacement:
         witnessed = {check_replacement(group, voters, replacements, restarts) for group in groups}
@@ -843,7 +930,7 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
     require(observed_symbols == symbols, "State ledger omits or substitutes public operations")
     payloads = ledger["payloads"]
     require(isinstance(payloads, list) and len(payloads) <= 16384, "Invalid payload evidence")
-    if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster"):
+    if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster", "closure"):
         require(payloads, "Payload recovery requires restored bytes")
     for payload in payloads:
         fields(payload, "expected_sha256 restored", "payload reconciliation")

@@ -342,7 +342,11 @@ async fn group_recovery_import_rebinds_complete_cut() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn group_recovery_cancelled_import_retains_physical_admission() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(disaster_fixture::cancel_import(rooted)).await?;
+        Box::pin(disaster_fixture::cancel_import(
+            rooted,
+            Arc::new(object_store::memory::InMemory::new()),
+        ))
+        .await?;
     }
     Ok(())
 }

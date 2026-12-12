@@ -92,3 +92,62 @@ async fn registered_writes_survive_process_crash() -> Result<()> {
 async fn enrollment_process_fixture() -> Result<()> {
     source_fixture::group_enrollment_crash_child().await
 }
+
+#[path = "support/cell_group_campaign.rs"]
+mod campaign;
+
+// Run these with the exact commands from the plan. They require real
+// deployment artifacts even when the in-process portion succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a complete retained primitive history"]
+async fn history_oracle_rejects_cross_cell_loss() -> Result<()> {
+    campaign::verify("history_oracle_rejects_cross_cell_loss")?;
+    for rooted in [false, true] {
+        Box::pin(managed_split_history(rooted)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires the retained process-kill and cold-restart matrix"]
+async fn all_new_durable_crash_cuts() -> Result<()> {
+    campaign::verify("all_new_durable_crash_cuts")?;
+    for rooted in [false, true] {
+        Box::pin(source_fixture::group_install_and_membership_crash(rooted)).await?;
+        Box::pin(source_fixture::group_enrollment_crash(rooted)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated RustFS backend"]
+async fn rustfs_reclaim_and_transition_recovery() -> Result<()> {
+    for rooted in [false, true] {
+        source_fixture::reclaim_on_rustfs(rooted).await?;
+        let store = rustfs::store("faults-transition", rooted)?;
+        Box::pin(bootstrap::transition::restart::qualify(
+            rooted,
+            Arc::new(fault::Store::around(store)),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the managed and unmanaged disk-loss campaign"]
+fn rustfs_zero_quorum_transition_matrix() -> Result<()> {
+    campaign::verify("rustfs_zero_quorum_transition_matrix")
+}
+
+#[test]
+#[ignore = "requires all six retained load and wake profiles"]
+fn load_and_wake_profiles_complete() -> Result<()> {
+    campaign::verify("load_and_wake_profiles_complete")
+}
+
+#[test]
+#[ignore = "requires the 24-hour soak and independent-host profiles"]
+fn soak_and_domain_loss_history() -> Result<()> {
+    campaign::verify("soak_and_domain_loss_history")
+}
