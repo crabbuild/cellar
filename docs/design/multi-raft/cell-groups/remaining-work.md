@@ -8,6 +8,37 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
+## Qualification order
+
+The merged 0.2.0 baseline is `ad55cf497`. The matrix below includes the
+qualification follow-up from #388. Publishing the SDK did not
+qualify the shared runtime. The dated audits below keep the original scopes
+and failures. Use the [task graph](tasks.json) for dependencies and the
+[driver map](primitive-runner.md#case-driver-map) for current coverage.
+
+| Boundary | Evidence required for closure |
+| --- | --- |
+| CG-01–12 and CG-14 | Reproduce the 147 named gates, source hashes, test binaries and shared checks on a clean revision. Historical DONE records are absent locally. Restore verifiable records before trusting downstream readiness. |
+| CG-13 | Run the six recovery cases against both image modes on RustFS and all 36 disaster deployments. Verify managed and unmanaged recovery of topology, pending transitions, fenced writers, fresh histories and retained receipts in both image modes. |
+| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. Only 640 of 12,464 cells have drivers. Deliver the remaining 11,824, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
+| CG-15 after CG-17 | Run the required density, mixed Quorum, mixed S3, hot/cold, split/merge, hibernate/wake, disaster, independent-domain loss and 24-hour soak profiles. Preserve the physical journals, resource bounds, histories, and independent state checks. Local processes cannot establish host independence. |
+| CG-16 after CG-15 | Verify the same revision's release, primitive and deployment executables, CLI, console, Axum, feature combinations and Fleet/bucket regressions. Require the release verifier before cutover. |
+| [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
+| [Parent package](../README.md#delivery-status) | Review source drift before reusing the MR baseline. Finish MR-13 resource and lifecycle bounds, MR-14 batching and throughput, then MR-15 failure histories. Measure [large-cell recovery](../010-large-cell-recovery-time.md), MR-16 capacity tiers and MR-17 federation separately. Earlier single-cell results do not establish any shared-group capacity. |
+
+At `ad55cf497`, all 85 parent source hashes differ. Of 120 fleet files,
+90 differ and 15 have moved or disappeared. Review the changed contracts and
+follow the moved owners before updating either baseline. The 24 cell-group
+anchors pass their independent source check. The full cell-group and fleet
+validators still require the original completion artifacts or reviewed
+replacement evidence.
+
+The [cross-family schedules](primitive-runner.md#cross-family-schedules)
+close the eight missing case assignments. Their 4,928 cells cover deployment
+bounds, callbacks, payload recovery, nested transactions, external fences,
+due work, receipt horizons and redeployment. Matrix expansion alone earns
+zero acceptance credit. Check it with `python3 tools/multi-raft/primitive_coverage.py check-catalog`.
+
 ## Audit on main `4135487d6` — 2026-12-01
 
 Main `4135487d6` adds the runner contract (#251) to `2b52606d6`. CG-01–12 and
