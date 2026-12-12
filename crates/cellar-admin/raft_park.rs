@@ -40,7 +40,7 @@ pub(crate) async fn dispatch(
     principal.require(&fleet, permission)?;
     let Ok(Json(request)) = body else {
         return Ok(failure(RaftFleetFailure::invalid(
-            "invalid group park request",
+            "expected a group park plan with a group ID, incarnation and distinct request and settlement IDs",
         )));
     };
     if let Err(error) = request.validate(&namespace, &operation) {
@@ -78,7 +78,7 @@ pub(crate) async fn dispatch(
         Ok(bytes) => hex_digest(&bytes),
         Err(_) => {
             return Ok(failure(RaftFleetFailure::invalid(
-                "invalid group park request",
+                "could not encode the group park plan for audit",
             )))
         }
     };

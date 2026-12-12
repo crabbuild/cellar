@@ -32,17 +32,11 @@ impl RaftTransport {
             return Err(TransportError::Overloaded);
         }
         if registry
-            .groups
-            .values()
-            .chain(registry.query_groups.values())
-            .flat_map(|route| &route.peers)
-            .any(|peer| peer.replica.node == grant.peer.node && !grant.peer.same_host(peer))
-            || registry
-                .command_origins
-                .iter()
-                .filter(|(other, _)| **other != key)
-                .filter_map(|(_, old)| old.peer.as_ref())
-                .any(|peer| peer.node == grant.peer.node && *peer != grant.peer)
+            .command_origins
+            .iter()
+            .filter(|(other, _)| **other != key)
+            .filter_map(|(_, old)| old.peer.as_ref())
+            .any(|peer| peer.node == grant.peer.node && *peer != grant.peer)
         {
             return Err(TransportError::StalePeer);
         }

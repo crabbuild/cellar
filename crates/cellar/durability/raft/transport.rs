@@ -4,14 +4,11 @@
 //! query listeners/workers/budgets preserve progress while queries await LTX.
 
 use super::budget::{Budget, Permit};
+use super::cell_groups::CellGroupRuntime;
 use super::completion::RuntimeError;
 use super::mailbox;
 use super::performance::{Operation, Timer};
-use super::runtime::RaftRuntime;
 use cellar_logic::cell_group::GroupHistory;
-#[path = "transport_runtime.rs"]
-mod runtime_adapter;
-use runtime_adapter::TransportRuntime;
 #[path = "group_snapshot_transport/mod.rs"]
 mod group_snapshots;
 #[path = "transport_shared.rs"]
@@ -25,7 +22,7 @@ use super::transport_options::{NamespaceQueryOrigin, RaftPeerNode, RaftTls, Tran
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
 use ::raft::prelude::{Message, MessageType};
-use cellar_logic::consensus::{ClusterId, GroupScope, NamespaceId, NodeId, ReplicaIdentity};
+use cellar_logic::consensus::{ClusterId, NamespaceId, NodeId, ReplicaIdentity};
 pub(crate) use group_snapshots::seed::Grant as CellGroupSeedGrant;
 pub(crate) use group_snapshots::seed::{ManagedArchiveSeed, ManagedPeerSeed};
 pub use group_snapshots::{
@@ -202,26 +199,13 @@ impl From<RuntimeError> for TransportError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RaftPeer<S = GroupScope> {
+pub struct RaftPeer<S = GroupHistory> {
     pub replica: ReplicaIdentity<S>,
     pub label: String,
     pub server_name: String,
     pub control_address: SocketAddr,
     pub data_address: SocketAddr,
     pub query_address: SocketAddr,
-}
-
-impl<S> RaftPeer<S> {
-    fn same_host(&self, other: &Self) -> bool {
-        self.replica.node == other.replica.node
-            && self.replica.disk == other.replica.disk
-            && self.replica.process == other.replica.process
-            && self.label == other.label
-            && self.server_name == other.server_name
-            && self.control_address == other.control_address
-            && self.data_address == other.data_address
-            && self.query_address == other.query_address
-    }
 }
 
 impl<S> From<&RaftPeer<S>> for RaftPeerNode {
@@ -277,7 +261,7 @@ impl RaftPeerNode {
 /// An already authorized routing view, installed by the membership controller.
 /// Installing it never creates storage or changes Raft's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupRoute<S = GroupScope> {
+pub struct GroupRoute<S = GroupHistory> {
     pub scope: S,
     pub schema_digest: [u8; 32],
     pub revision: u64,
@@ -347,7 +331,6 @@ struct SendRequest {
     member: cellar_logic::consensus::MemberId,
     header: RequestHeader,
     body: Vec<u8>,
-    snapshot: bool,
     result: Option<oneshot::Sender<Result<(), TransportError>>>,
     queued: Option<Timer>,
     _node: Permit,
@@ -374,7 +357,6 @@ struct PoolStart {
 struct Registry {
     closed: bool,
     tasks: usize,
-    groups: BTreeMap<GroupScope, Arc<GroupRoute>>,
     physical_groups: BTreeMap<GroupHistory, Arc<GroupRoute<GroupHistory>>>,
     // One bounded lifecycle token per physical route. Advisory process/member
     // refreshes keep it; explicit replacement/removal starts another lifetime.
@@ -382,7 +364,6 @@ struct Registry {
     group_checkpoint_pool: Option<crate::raft::cell_groups::CellGroupCheckpointPool>,
     group_archive_seeds: Option<crate::raft::cell_groups::ArchiveSeedClient>,
     group_checkpoints: BTreeMap<GroupHistory, std::sync::Weak<group_snapshots::Endpoint>>,
-    query_groups: BTreeMap<GroupScope, Arc<GroupRoute>>,
     cell_query_groups: BTreeMap<GroupHistory, Arc<GroupRoute<GroupHistory>>>,
     // One scalar lifetime per bounded discovery entry, independent of endpoint
     // snapshots and advisory leader generations. Entered RPCs pin this lifetime.
@@ -401,10 +382,7 @@ struct Registry {
 
 impl Registry {
     fn route_count(&self) -> usize {
-        self.groups.len()
-            + self.physical_groups.len()
-            + self.query_groups.len()
-            + self.cell_query_groups.len()
+        self.physical_groups.len() + self.cell_query_groups.len()
     }
 
     fn prune_pools(&mut self) {
@@ -412,16 +390,10 @@ impl Registry {
             .retain(|history, _| self.cell_query_groups.contains_key(history));
         self.leaders.prune(&self.cell_query_groups);
         let used: BTreeSet<_> = self
-            .groups
+            .physical_groups
             .values()
-            .chain(self.query_groups.values())
+            .chain(self.cell_query_groups.values())
             .flat_map(|route| route.peers.iter().map(|peer| peer.replica.node))
-            .chain(
-                self.physical_groups
-                    .values()
-                    .chain(self.cell_query_groups.values())
-                    .flat_map(|route| route.peers.iter().map(|peer| peer.replica.node)),
-            )
             .chain(
                 self.origins
                     .values()
@@ -443,7 +415,7 @@ impl Registry {
 struct State {
     performance: Arc<super::performance::Registry>,
     domain: DomainToken,
-    runtime: TransportRuntime,
+    runtime: CellGroupRuntime,
     auth: Arc<PeerAuth>,
     tls: RaftTls,
     options: TransportOptions,
@@ -538,50 +510,8 @@ impl RaftTransport {
 
     /// All three listeners must be caller-bound. Accepted sockets, deadlines and
     /// workers belong to the runtime's execution domain and join on its shutdown.
-    pub async fn start(
-        runtime: RaftRuntime,
-        auth: Arc<PeerAuth>,
-        tls: RaftTls,
-        control: TcpListener,
-        data: TcpListener,
-        query: TcpListener,
-        options: TransportOptions,
-    ) -> Result<Self, TransportError> {
-        Self::start_runtime(
-            TransportRuntime::Legacy(runtime),
-            auth,
-            tls,
-            control,
-            data,
-            query,
-            options,
-        )
-        .await
-    }
-
     pub async fn start_shared(
-        runtime: super::cell_groups::CellGroupRuntime,
-        auth: Arc<PeerAuth>,
-        tls: RaftTls,
-        control: TcpListener,
-        data: TcpListener,
-        query: TcpListener,
-        options: TransportOptions,
-    ) -> Result<Self, TransportError> {
-        Self::start_runtime(
-            TransportRuntime::Shared(runtime),
-            auth,
-            tls,
-            control,
-            data,
-            query,
-            options,
-        )
-        .await
-    }
-
-    async fn start_runtime(
-        runtime: TransportRuntime,
+        runtime: CellGroupRuntime,
         auth: Arc<PeerAuth>,
         tls: RaftTls,
         control: TcpListener,
@@ -622,13 +552,11 @@ impl RaftTransport {
             registry: Mutex::new(Registry {
                 closed: false,
                 tasks: 0,
-                groups: BTreeMap::new(),
                 physical_groups: BTreeMap::new(),
                 physical_owners: BTreeMap::new(),
                 group_checkpoint_pool: None,
                 group_archive_seeds: None,
                 group_checkpoints: BTreeMap::new(),
-                query_groups: BTreeMap::new(),
                 cell_query_groups: BTreeMap::new(),
                 cell_query_lifetimes: BTreeMap::new(),
                 leaders: leader_cache::Cache::new(&options),
@@ -673,7 +601,7 @@ impl RaftTransport {
             ),
             inspection_enabled: AtomicBool::new(false),
             options,
-            claim: Mutex::new(Some(claim)),
+            claim: Mutex::new(Some(Box::new(claim))),
             snapshot_source_budget: Budget::new(snapshot_memory, 1),
             snapshot_receive_budget: Budget::new(snapshot_memory + seed_recovery_memory, 1),
             snapshot_connections: Arc::new(Semaphore::new(1)),
@@ -705,266 +633,6 @@ impl RaftTransport {
 
     pub fn query_address(&self) -> SocketAddr {
         self.handle.0.local_query
-    }
-
-    pub fn install_group(&self, route: GroupRoute) -> Result<(), TransportError> {
-        let state = &self.handle.0;
-        route
-            .scope
-            .validate()
-            .map_err(|_| TransportError::Identity)?;
-        let group = state
-            .runtime
-            .log()
-            .group(&route.scope)
-            .map_err(|_| TransportError::UnknownGroup)?;
-        let local = group.identity();
-        if route.revision == 0 || route.peers.is_empty() || route.peers.len() > 128 {
-            return Err(TransportError::Invalid("invalid group route".into()));
-        }
-        let cache = group
-            .read()
-            .map_err(|e| TransportError::Runtime(e.into()))?;
-        let conf = cache.conf_state.clone();
-        let membership = cache.membership.clone();
-        drop(cache);
-        let members: BTreeSet<_> = conf
-            .voters
-            .iter()
-            .chain(&conf.voters_outgoing)
-            .chain(&conf.learners)
-            .chain(&conf.learners_next)
-            .copied()
-            .collect();
-        let mut ids = BTreeSet::new();
-        let mut nodes = BTreeSet::new();
-        for peer in &route.peers {
-            if peer.replica.scope != route.scope
-                || !members.contains(&peer.replica.member.get())
-                || !membership.permits(&peer.replica)
-                || !ids.insert(peer.replica.member)
-                || !nodes.insert(peer.replica.node)
-                || crate::machine::validate_node_name(&peer.label).is_err()
-                || rustls::pki_types::ServerName::try_from(peer.server_name.clone()).is_err()
-                || peer.control_address == peer.data_address
-                || peer.query_address == peer.control_address
-                || peer.query_address == peer.data_address
-            {
-                return Err(TransportError::Identity);
-            }
-        }
-        let own = route
-            .peers
-            .iter()
-            .find(|p| p.replica.member == local.member)
-            .ok_or(TransportError::Identity)?;
-        if own.replica != *local || own.label != state.auth.source() {
-            return Err(TransportError::Identity);
-        }
-        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
-        state.admit(&registry)?;
-        for peer in &route.peers {
-            registry.check_node_view(&RaftPeerNode::from(peer))?;
-            registry.check_physical_endpoint(&RaftPeerNode::from(peer))?;
-        }
-        if registry.query_groups.contains_key(&route.scope) {
-            return Err(TransportError::Identity);
-        }
-        if let Some(old) = registry.groups.get(&route.scope) {
-            if **old == route {
-                return Ok(());
-            }
-            if old.revision >= route.revision || old.schema_digest != route.schema_digest {
-                return Err(TransportError::StalePeer);
-            }
-            for peer in &route.peers {
-                if let Some(previous) = old
-                    .peers
-                    .iter()
-                    .find(|p| p.replica.member == peer.replica.member)
-                {
-                    if previous.replica.node != peer.replica.node
-                        || previous.replica.disk != peer.replica.disk
-                    {
-                        return Err(TransportError::Identity);
-                    }
-                }
-            }
-        } else if registry.route_count() >= state.options.max_groups {
-            return Err(TransportError::Overloaded);
-        }
-        // Existing peers' physical addresses/process must agree across groups.
-        // A controller removes conflicting old routing views before replacement.
-        for peer in route.peers.iter().filter(|p| p.replica.node != local.node) {
-            if registry
-                .groups
-                .values()
-                .filter(|g| g.scope != route.scope)
-                .flat_map(|g| &g.peers)
-                .any(|p| p.replica.node == peer.replica.node && !p.same_host(peer))
-            {
-                return Err(TransportError::StalePeer);
-            }
-        }
-        let physical: Vec<_> = route
-            .peers
-            .iter()
-            .filter(|peer| peer.replica.node != local.node)
-            .map(RaftPeerNode::from)
-            .collect();
-        for peer in &physical {
-            if registry
-                .query_groups
-                .values()
-                .flat_map(|view| &view.peers)
-                .any(|other| other.replica.node == peer.node && !peer.same_host(other))
-                || registry
-                    .origins
-                    .values()
-                    .filter_map(|grant| grant.peer.as_ref())
-                    .any(|other| other.node == peer.node && other != peer)
-            {
-                return Err(TransportError::StalePeer);
-            }
-        }
-        let starts = state.prepare_pools(&mut registry, &physical)?;
-        registry.groups.insert(route.scope.clone(), Arc::new(route));
-        registry.prune_pools();
-        drop(registry);
-        state.start_pools(starts)?;
-        Ok(())
-    }
-
-    pub fn remove_group(&self, scope: &GroupScope) -> Result<(), TransportError> {
-        let state = &self.handle.0;
-        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
-        state.admit(&registry)?;
-        registry.groups.remove(scope);
-        registry.prune_pools();
-        drop(registry);
-        Ok(())
-    }
-
-    /// Queue without waiting on a slow peer. The returned delivery owns the
-    /// completion only; queued/in-flight bytes remain charged if it is dropped.
-    /// Immediate refusal has not delivered a message; the dispatcher must retain
-    /// or report it as unreachable. Accepted queue failures are reported here.
-    pub fn submit(&self, scope: &GroupScope, message: Message) -> Result<Delivery, TransportError> {
-        let state = &self.handle.0;
-        let lane = frame::classify(&message)?;
-        let size = message.compute_size() as usize;
-        if size > frame::payload_limit(lane, &state.options) {
-            return Err(TransportError::Limit);
-        }
-        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
-        state.admit(&registry)?;
-        let route = registry
-            .groups
-            .get(scope)
-            .ok_or(TransportError::UnknownGroup)?
-            .clone();
-        let local = state
-            .runtime
-            .log()
-            .group(scope)
-            .map_err(|_| TransportError::UnknownGroup)?
-            .identity()
-            .clone();
-        if message.from != local.member.get() {
-            return Err(TransportError::Identity);
-        }
-        let peer = route
-            .peers
-            .iter()
-            .find(|p| p.replica.member.get() == message.to)
-            .ok_or(TransportError::Identity)?
-            .clone();
-        if peer.replica.node == local.node {
-            return Err(TransportError::Identity);
-        }
-        let pool = registry
-            .pools
-            .get(&peer.replica.node)
-            .ok_or(TransportError::StalePeer)?
-            .clone();
-        drop(registry);
-        let charge = size + state.options.max_header_bytes + frame::PREFIX + frame::TAG;
-        let node_permit = state
-            .outgoing
-            .lane(lane)
-            .acquire(charge)
-            .ok_or(TransportError::Overloaded)?;
-        let peer_permit = pool
-            .outgoing
-            .lane(lane)
-            .acquire(charge)
-            .ok_or(TransportError::Overloaded)?;
-        // Encoding and hashing bulk data must not hold the shared registry
-        // mutex or allocate decoded Entry copies on the sender.
-        let body = message
-            .write_to_bytes()
-            .map_err(|_| TransportError::Protocol)?;
-        let wire_route = Route::new(
-            &local,
-            state.auth.source(),
-            &peer.replica,
-            &peer.label,
-            route.schema_digest,
-        )?;
-        frame::scan_message(&body, state.options.max_entries)?;
-        let mut header = RequestHeader::new(wire_route, 1, lane, &body);
-        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
-        state.admit(&registry)?;
-        if !registry
-            .groups
-            .get(scope)
-            .is_some_and(|r| Arc::ptr_eq(r, &route))
-            || !registry
-                .pools
-                .get(&peer.replica.node)
-                .is_some_and(|p| Arc::ptr_eq(p, &pool))
-        {
-            return Err(TransportError::StalePeer);
-        }
-        // Assign and enqueue under one short lock so concurrent senders cannot
-        // invert the authenticated sequence on a shared connection.
-        let sequence = state
-            .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .map_err(|_| TransportError::Closed)?
-            + 1;
-        header.set_sequence(sequence);
-        let (result, wait) = oneshot::channel();
-        let request = SendRequest {
-            _source: None,
-            route: SendRoute::Legacy {
-                scope: scope.clone(),
-                route,
-                peer: peer.clone(),
-            },
-            member: peer.replica.member,
-            header,
-            body,
-            snapshot: message.get_msg_type() == MessageType::MsgSnapshot,
-            result: Some(result),
-            queued: Some(state.performance.timer(match lane {
-                Lane::Control => Operation::ControlQueue,
-                Lane::Data => Operation::DataQueue,
-            })),
-            _node: node_permit,
-            _peer: peer_permit,
-        };
-        pool.tx[lane_index(lane)].try_send(request).map_err(|e| {
-            let error = match &e {
-                mpsc::error::TrySendError::Full(_) => TransportError::Overloaded,
-                mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
-            };
-            if let Some(timer) = e.into_inner().queued.take() {
-                timer.finish(false);
-            }
-            error
-        })?;
-        Ok(Delivery { result: wait })
     }
 
     pub fn usage(&self) -> TransportUsage {
@@ -1316,7 +984,7 @@ impl State {
             query_items: qi + rqi,
             tasks: registry.tasks,
             peers: registry.pools.len(),
-            groups: registry.groups.len() + registry.physical_groups.len(),
+            groups: registry.physical_groups.len(),
             accepted: self.accepted.load(Ordering::Acquire),
             refused: self.refused.load(Ordering::Acquire),
             failed: self.failed.load(Ordering::Acquire),
@@ -1324,98 +992,11 @@ impl State {
     }
 
     fn current(&self, request: &SendRequest) -> bool {
-        match &request.route {
-            SendRoute::Legacy { scope, route, peer } => self.current_route(scope, route, peer),
-            SendRoute::Physical { route, peer } => self.current_physical(route, peer),
-        }
-    }
-
-    fn current_route(&self, scope: &GroupScope, route: &Arc<GroupRoute>, peer: &RaftPeer) -> bool {
-        self.registry.lock().is_ok_and(|r| {
-            self.admit(&r).is_ok()
-                && r.groups.get(scope).is_some_and(|g| Arc::ptr_eq(g, route))
-                && r.pools
-                    .get(&peer.replica.node)
-                    .is_some_and(|p| p.peer.same_host(peer))
-                && self.runtime.log().group(scope).is_ok_and(|group| {
-                    group.read().is_ok_and(|g| {
-                        let conf = &g.conf_state;
-                        if !g.membership.permits(group.identity())
-                            || !g.membership.permits(&peer.replica)
-                        {
-                            return false;
-                        }
-                        [group.identity().member.get(), peer.replica.member.get()]
-                            .into_iter()
-                            .all(|member| {
-                                conf.voters
-                                    .iter()
-                                    .chain(&conf.voters_outgoing)
-                                    .chain(&conf.learners)
-                                    .chain(&conf.learners_next)
-                                    .any(|id| *id == member)
-                            })
-                    })
-                })
-        })
+        self.current_physical(&request.route.route, &request.route.peer)
     }
 
     fn authorize(&self, header: &RequestHeader) -> Result<Arc<Pool>, TransportError> {
-        self.authorize_route(&header.route)
-    }
-
-    fn authorize_route(&self, wire: &Route) -> Result<Arc<Pool>, TransportError> {
-        if wire.is_group() {
-            return self.authorize_physical(wire);
-        }
-        let (source, target) = wire.decode()?;
-        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
-        self.admit(&registry)?;
-        let route = registry
-            .groups
-            .get(&target.scope)
-            .ok_or(TransportError::UnknownGroup)?;
-        let group = self
-            .runtime
-            .log()
-            .group(&target.scope)
-            .map_err(|_| TransportError::UnknownGroup)?;
-        if *group.identity() != target
-            || wire.target_label() != self.auth.source()
-            || wire.schema() != route.schema_digest
-        {
-            return Err(TransportError::StalePeer);
-        }
-        let peer = route
-            .peers
-            .iter()
-            .find(|p| p.replica == source && p.label == wire.source_label())
-            .ok_or(TransportError::StalePeer)?;
-        let cache = group
-            .read()
-            .map_err(|e| TransportError::Runtime(e.into()))?;
-        if !cache.membership.permits(&source) || !cache.membership.permits(&target) {
-            return Err(TransportError::StalePeer);
-        }
-        let conf = &cache.conf_state;
-        for member in [source.member.get(), target.member.get()] {
-            if !conf
-                .voters
-                .iter()
-                .chain(&conf.voters_outgoing)
-                .chain(&conf.learners)
-                .chain(&conf.learners_next)
-                .any(|id| *id == member)
-            {
-                return Err(TransportError::StalePeer);
-            }
-        }
-        registry
-            .pools
-            .get(&source.node)
-            .filter(|p| p.peer.same_host(peer))
-            .cloned()
-            .ok_or(TransportError::StalePeer)
+        self.authorize_physical(&header.route)
     }
 
     async fn bounded<T>(
@@ -1687,8 +1268,13 @@ impl State {
             });
             let result = self
                 .bounded(Some(&pool), async {
+                    // Snapshot bytes require the bounded checkpoint protocol.
+                    if message.get_msg_type() == MessageType::MsgSnapshot {
+                        return Err(TransportError::Protocol);
+                    }
+                    let (source, _) = header.route.decode_group()?;
                     self.runtime
-                        .admit_route(&header.route, message)
+                        .admit_step(source.scope, message)
                         .await
                         .map_err(TransportError::from)
                 })

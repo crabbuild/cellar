@@ -182,17 +182,16 @@ async fn joined_route_requires_the_committed_node_disk_and_cluster() -> anyhow::
     publisher.close().await
 }
 
-fn scope(id: u8) -> anyhow::Result<GroupScope> {
-    Ok(GroupScope {
+fn scope(id: u8) -> anyhow::Result<GroupHistory> {
+    Ok(GroupHistory {
         cluster: ClusterId::new([1; 16])?,
         namespace: NamespaceId::new([id; 16])?,
-        cell: format!("Counter:{id}"),
         group: GroupId::new([id; 16])?,
         incarnation: IncarnationId::new([4; 16])?,
     })
 }
 
-fn route(fixture: &Fixture, scope: &GroupScope, query: bool) -> anyhow::Result<GroupRoute> {
+fn route(fixture: &Fixture, scope: &GroupHistory, query: bool) -> anyhow::Result<GroupRoute> {
     let mut peers = vec![];
     for id in if query { 2..=3 } else { 1..=3 } {
         let mut peer = peer(id)?;
@@ -203,7 +202,7 @@ fn route(fixture: &Fixture, scope: &GroupScope, query: bool) -> anyhow::Result<G
         }
         peers.push(RaftPeer {
             replica: ReplicaIdentity {
-                scope: scope.clone(),
+                scope: *scope,
                 member: MemberId::new(u64::from(id))?,
                 node: peer.node,
                 disk: peer.disk,
@@ -217,7 +216,7 @@ fn route(fixture: &Fixture, scope: &GroupScope, query: bool) -> anyhow::Result<G
         });
     }
     Ok(GroupRoute {
-        scope: scope.clone(),
+        scope: *scope,
         schema_digest: [9; 32],
         revision: 1,
         peers,
@@ -348,15 +347,14 @@ async fn cell_query_lifetime_fences_removal_configuration_and_selected_endpoint(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow::Result<()> {
-    use crate::raft::storage::GroupBootstrap;
+    use crate::raft::storage::CellGroupBootstrap;
     let scopes = [scope(2)?, scope(3)?, scope(4)?];
     let groups = scopes[..2]
         .iter()
         .map(|scope| {
-            Ok(GroupBootstrap {
-                scope: scope.clone(),
+            Ok(CellGroupBootstrap {
+                route: group_route(*scope)?,
                 member: MemberId::new(1)?,
-                birth_digest: [10; 32],
                 voters: (1..=3).map(MemberId::new).collect::<Result<_, _>>()?,
                 learners: vec![],
             })
@@ -377,9 +375,11 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
         .map(|(i, s)| route(&fixture, s, i == 2))
         .collect::<anyhow::Result<Vec<_>>>()?;
     for r in &routes[..2] {
-        fixture.transport.install_group(r.clone())?;
+        fixture.transport.install_physical_group(r.clone())?;
     }
-    fixture.transport.install_query_group(routes[2].clone())?;
+    fixture
+        .transport
+        .install_cell_query_group(routes[2].clone())?;
     let trusted = peer(2)?;
     let mut publisher = Publisher::new(trusted.clone()).await?;
     let first = publisher.view().await?;
@@ -401,9 +401,9 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
             scopes
                 .iter()
                 .map(|s| {
-                    r.groups
+                    r.physical_groups
                         .get(s)
-                        .or_else(|| r.query_groups.get(s))
+                        .or_else(|| r.cell_query_groups.get(s))
                         .unwrap()
                         .clone()
                 })
@@ -413,7 +413,12 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
         )
     };
     let seed_epoch = state.seed_peer_epoch(&trusted)?;
-    let conf = fixture.log.group(&scopes[0])?.read()?.conf_state.clone();
+    let conf = fixture
+        .log
+        .cell_group(&scopes[0])?
+        .read()?
+        .conf_state
+        .clone();
     publisher.restart().await?;
     let latest = publisher.view().await?;
     assert!(latest.revision() > first.revision());
@@ -440,7 +445,7 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
     {
         let r = state.registry.lock().unwrap();
         assert!(Arc::ptr_eq(&r.pools[&trusted.node], &old_pool));
-        assert!(Arc::ptr_eq(&r.groups[&scopes[0]], &old_routes[0]));
+        assert!(Arc::ptr_eq(&r.physical_groups[&scopes[0]], &old_routes[0]));
         assert_eq!(r.node_views[&trusted.node], first);
     }
     assert!(!*old_pool.stop.borrow());
@@ -481,7 +486,11 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
     {
         let r = state.registry.lock().unwrap();
         for (i, s) in scopes.iter().enumerate() {
-            let current = r.groups.get(s).or_else(|| r.query_groups.get(s)).unwrap();
+            let current = r
+                .physical_groups
+                .get(s)
+                .or_else(|| r.cell_query_groups.get(s))
+                .unwrap();
             assert!(!Arc::ptr_eq(current, &old_routes[i]));
             assert_eq!(current.revision, 1);
             assert_eq!(
@@ -498,12 +507,12 @@ async fn process_refresh_is_atomic_across_routes_grants_and_capacity() -> anyhow
         assert_eq!(r.origins[&key].revision, 1);
         assert_eq!(r.origins[&key].peer.as_ref(), Some(&publisher.peer));
     }
-    assert_eq!(fixture.log.group(&scopes[0])?.read()?.conf_state, conf);
+    assert_eq!(fixture.log.cell_group(&scopes[0])?.read()?.conf_state, conf);
     for (i, r) in routes.into_iter().enumerate() {
         let result = if i == 2 {
-            fixture.transport.install_query_group(r)
+            fixture.transport.install_cell_query_group(r)
         } else {
-            fixture.transport.install_group(r)
+            fixture.transport.install_physical_group(r)
         };
         assert_eq!(result, Err(TransportError::StalePeer));
     }
@@ -535,7 +544,7 @@ async fn process_refresh_pins_instance_and_future_route_admission() -> anyhow::R
     // Discovery alone installs no group, pool or query permission.
     assert_eq!(fixture.transport.usage().peers, 0);
     assert_eq!(fixture.transport.usage().groups, 0);
-    assert!(fixture.log.groups()?.is_empty());
+    assert!(fixture.log.cell_groups()?.is_empty());
     let conflict = publisher.conflicting_attempt().await?;
     assert_eq!(conflict.revision(), first.revision());
     assert_eq!(conflict.peer(), first.peer());
@@ -545,7 +554,7 @@ async fn process_refresh_pins_instance_and_future_route_admission() -> anyhow::R
         Err(TransportError::StalePeer)
     );
     let routed = route(&fixture, &scope(4)?, true)?;
-    fixture.transport.install_query_group(routed.clone())?;
+    fixture.transport.install_cell_query_group(routed.clone())?;
     let mut wrong = trusted.clone();
     wrong.disk = DiskLineage::new([99; 16])?;
     assert_eq!(
@@ -560,7 +569,7 @@ async fn process_refresh_pins_instance_and_future_route_admission() -> anyhow::R
     let mut stale = routed;
     stale.revision = 2;
     assert_eq!(
-        fixture.transport.install_query_group(stale),
+        fixture.transport.install_cell_query_group(stale),
         Err(TransportError::StalePeer)
     );
     let clone = Publisher::new(publisher.peer.clone()).await?;
@@ -613,7 +622,7 @@ async fn process_observation_and_seed_epochs_have_fixed_node_limits() -> anyhow:
         Err(TransportError::Overloaded)
     ));
     assert_eq!(fixture.transport.usage().peers, 0);
-    assert!(fixture.log.groups()?.is_empty());
+    assert!(fixture.log.cell_groups()?.is_empty());
     for publisher in publishers {
         publisher.close().await?;
     }

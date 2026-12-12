@@ -18,6 +18,11 @@ from urllib.parse import unquote, urlsplit
 
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parents[3]
+PACKAGE_PATH = PACKAGE.relative_to(ROOT)
+TASK_MANIFEST = (PACKAGE_PATH / "tasks.json").as_posix()
+PROFILE_MANIFEST = (PACKAGE_PATH / "profiles.json").as_posix()
+RELEASE_VALIDATION_FILES = [(PACKAGE_PATH / name).as_posix()
+                            for name in ("baseline.json", "plan.py", "profiles.json")]
 HOST_MANIFEST = "crates/cellar/Cargo.toml"
 STATUSES = {"TODO", "IN_PROGRESS", "BLOCKED", "DONE"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -59,6 +64,12 @@ PRIMITIVE_CASES = {
     "primitives_coverage_manifest_and_rejection",
     "primitives_fleet_bucket_regression_and_no_fallback",
 }
+RELEASE_CASES = {
+    "no_legacy_per_cell_consensus_path",
+    "public_group_operations_end_to_end",
+    "release_all_modes_and_shutdown",
+    "release_evidence_single_source",
+}
 PRIMITIVE_INTEGRATION_SCOPE = {
     "crates/cellar/runtime/", "crates/cellar/storage/", "crates/cellar/node/",
     "crates/cellar/execution/", "crates/cellar-logic/", "crates/cellar-native/",
@@ -97,7 +108,7 @@ def nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def read_json(path):
+def parse_json(content):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -108,7 +119,11 @@ def read_json(path):
     def constant(value):
         raise PlanError(f"Non-finite JSON value: {value}")
 
-    return json.loads(path.read_text(), object_pairs_hook=unique, parse_constant=constant)
+    return json.loads(content, object_pairs_hook=unique, parse_constant=constant)
+
+
+def read_json(path):
+    return parse_json(path.read_bytes())
 
 
 def within(root, name):
@@ -169,7 +184,9 @@ def cargo(toolchain, *args):
 
 
 def read_host_package(content):
-    return tomllib.loads(content.decode())["package"]["name"]
+    name = tomllib.loads(content.decode())["package"]["name"]
+    require(nonempty(name), "Missing host Cargo package at evidence source")
+    return name
 
 
 def test_command(task, toolchain, host_package):
@@ -197,9 +214,17 @@ def task_commands(task, toolchain, host_package):
     return commands
 
 
-def release_commands(toolchain):
+def release_commands(toolchain, package):
     return [cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
+            ["python3", "tools/native_test_shards.py", "check"],
+            ["python3", "-m", "unittest", "discover", "-s", PACKAGE_PATH.as_posix(), "-p", "test_plan.py"],
             ["python3", "tools/check_native_dependencies.py"], ["python3", "tools/docs/check.py"],
+            cargo(toolchain, "check", "-p", package, "-p", "cellar-python", "--no-default-features", "--lib", "--locked"),
+            cargo(toolchain, "test", "-p", package, "--no-default-features", "--test", "native_cell_groups_public",
+                  "--locked", "--", "feature_off_fleet_contract_unchanged", "--exact", "--test-threads=1"),
+            cargo(toolchain, "test", "-p", package, "--test", "native_cli", "--locked", "--", "--test-threads=1"),
+            cargo(toolchain, "test", "-p", "cellar-admin", "--test", "console", "--locked", "--", "--test-threads=1"),
+            cargo(toolchain, "test", "-p", "cellar-axum", "--no-default-features", "--locked"),
             cargo(toolchain, "check", "--workspace", "--all-targets", "--all-features", "--locked"),
             cargo(toolchain, "test", "--workspace", "--all-features", "--lib", "--tests", "--locked", "--", "--test-threads=1"),
             cargo(toolchain, "test", "--workspace", "--all-features", "--doc", "--locked"),
@@ -211,7 +236,7 @@ def commands_for(task, manifest, host_package):
     tasks = manifest["tasks"] if task["id"] == "CG-16" else [task]
     commands = [command for item in tasks for command in task_commands(item, manifest["toolchain"], host_package)]
     if task["id"] == "CG-16":
-        commands.extend(release_commands(manifest["toolchain"]))
+        commands.extend(release_commands(manifest["toolchain"], host_package))
     return [list(command) for command in dict.fromkeys(tuple(command) for command in commands)]
 
 
@@ -288,7 +313,14 @@ def validate_contract(manifest, baseline, profiles, root):
     for tid in ("CG-15", "CG-16"):
         require("CG-17" in by_id[tid]["depends_on"],
                 f"{tid}: full primitive compatibility must gate qualification and cutover")
+    release = by_id["CG-16"]
+    require("CG-15" in release["depends_on"], "CG-16: CG-15 must gate release qualification")
+    require(release["capability"] == "release" and release["test_target"] == "native_cell_groups_release"
+            and RELEASE_CASES <= {case["name"] for case in release["test_cases"]},
+            "CG-16: incomplete required release qualification cases")
     for task in tasks:
+        if task["id"] == "CG-16":
+            require(len(task["evidence"]) <= 1, "CG-16 needs one unambiguous combined release record")
         if task["status"] == "DONE":
             require(all(by_id[d]["status"] == "DONE" for d in task["depends_on"]), f'{task["id"]}: DONE before dependency')
             require(task["evidence"], f'{task["id"]}: DONE without evidence')
@@ -455,14 +487,36 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
     topology = read_json(artifact(root, artifacts["topology"]))
     require(topology.get("kind") == profile["topology"], "Actual topology mismatch")
     nodes = topology.get("nodes", [])
-    require(len(nodes) == profile["nodes"] and len({n["id"] for n in nodes}) == len(nodes), "Incomplete topology inventory")
+    require(isinstance(nodes, list) and len(nodes) == profile["nodes"]
+            and all(isinstance(node, dict) and nonempty(node.get("id")) for node in nodes)
+            and len({n["id"] for n in nodes}) == len(nodes), "Incomplete topology inventory")
+    topology_summary = {"kind": topology["kind"], "nodes": len(nodes)}
     if profile["topology"] == "independent_hosts":
-        require(len({n["physical_host"] for n in nodes}) == len(nodes), "Containers do not prove independent hosts")
-        require(len({n["failure_domain"] for n in nodes}) >= profile["voters"], "Independent failure domains missing")
+        require(all(nonempty(node.get(key)) for node in nodes for key in ("physical_host", "failure_domain")),
+                "Missing independent host or failure domain identity")
+        hosts = len({n["physical_host"] for n in nodes})
+        domains = len({n["failure_domain"] for n in nodes})
+        require(hosts == len(nodes), "Containers do not prove independent hosts")
+        require(domains >= profile["voters"], "Independent failure domains missing")
+        topology_summary.update(physical_hosts=hosts, failure_domains=domains)
     verified = read_json(artifact(root, artifacts["verification"]))
     require(verified.get("source_revision") == revision and verified.get("complete") is True, "History verification incomplete")
     require(verified.get("ledger_sha256") == artifacts["ledger"]["sha256"], "History verification used another ledger")
     require(verified.get("measurements_sha256") == artifacts["measurements"]["sha256"], "History verification used another measurement set")
+    return {
+        "topology": topology_summary,
+        "cells": profile["cells"],
+        "voters": profile["voters"],
+        "occupancies": profile["occupancies"],
+        "gated_occupancies": profile["gate_occupancies"],
+        "image_modes": profile["image_modes"],
+        "offered_requests_per_second": profile["offered_requests_per_second"],
+        "minimum_candidate_duration_seconds": min(row["measured_seconds"] for _, row in candidates),
+        "candidate_repetitions": profile["repetitions"],
+        "metrics": {name: metrics[name] for name in profile["checks"]},
+        "artifact_sha256": {role: artifacts[role]["sha256"]
+                            for role in ("ledger", "measurements", "topology", "fault_schedule", "verification")},
+    }
 
 
 def check_primitive_evidence(record, manifest, root):
@@ -479,10 +533,51 @@ def check_primitive_evidence(record, manifest, root):
     primitive = next(task for task in manifest["tasks"] if task["id"] == "CG-17")
     cases = {case["name"] for case in primitive["test_cases"]}
     try:
-        return verifier.verify_report(root, report, contracts, cases, revision,
-                                      record["source_inputs"], test_sha)
+        summary = verifier.verify_report(root, report, contracts, cases, revision,
+                                         record["source_inputs"], test_sha)
+        if record["task_id"] == "CG-16":
+            return release_capabilities(verifier, contracts, cases, summary)
+        return summary
     except (ValueError, TypeError, KeyError, OSError) as error:
         raise PlanError(f"Primitive coverage refused: {error}") from error
+
+
+def release_capabilities(verifier, contracts, cases, summary):
+    # Derive capabilities from the verified frozen inventory. No private
+    # ledger or artifact paths belong in the public matrix.
+    inventory = verifier.load_contracts(contracts, cases)
+    matrix = [
+        {"id": identifier, "entry": entry["id"], "family": entry["family"], "scenario": scenario,
+         "case": case, "configuration": configuration, "faults": sorted(faults)}
+        for identifier, (entry, scenario, case, configuration, faults) in verifier.cells(inventory)
+    ]
+    require(len(matrix) == summary["covered_cells"] and len(inventory["entries"]) == summary["entries"],
+            "Incomplete primitive release matrix")
+    return {**summary, "matrix": matrix,
+            "contracts_sha256": {name: hashlib.sha256(data).hexdigest() for name, data in contracts.items()}}
+
+
+def check_exact_pass(output, name):
+    # A second ignored or failing run cannot be hidden behind a passing line.
+    selected = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)(?: .*)?$", output, re.M)
+    summaries = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.M)
+    require(selected == [(name, "ok")], f"Case did not pass: {name}")
+    require(summaries == [("ok", "1", "0", "0")], f"Not exactly one passing case: {name}")
+
+
+def check_release_regressions(outputs, toolchain, package):
+    # A successful Cargo exit can select no tests. Require executable
+    # libtest output from every separate release test mode.
+    for argv in release_commands(toolchain, package):
+        if argv[0] != "cargo" or argv[2] != "test":
+            continue
+        output = outputs[tuple(argv)].read_text()
+        if "--exact" in argv:
+            check_exact_pass(output, argv[argv.index("--exact") - 1])
+        summaries = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; ", output, re.M)
+        require(summaries and any(int(passed) > 0 for _, passed, _ in summaries)
+                and all(status == "ok" and failed == "0" for status, _, failed in summaries),
+                f"Release regression did not pass tests: {shlex.join(argv)}")
 
 
 def check_evidence(task, record, manifest, baseline, profiles, profile_digest, root):
@@ -531,25 +626,49 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
             name = case["name"]
             require(re.search(rf"^{re.escape(name)}: test$", inventory, re.M), f"Case absent from inventory: {name}")
             output = outputs[tuple(prefix + [name, "--exact", "--test-threads=1"])].read_text()
-            require(re.search(rf"^test {re.escape(name)} \.\.\. ok$", output, re.M), f"Case did not pass: {name}")
-            require("test result: ok. 1 passed; 0 failed; 0 ignored;" in output, f"Not exactly one passing case: {name}")
+            check_exact_pass(output, name)
+    if tid == "CG-16":
+        check_release_regressions(outputs, manifest["toolchain"], host_package)
     required_profiles = {p["id"] for p in profiles["profiles"] if p["required"]} if tid in {"CG-15", "CG-16"} else set()
     if tid == "CG-13":
         required_profiles.add("rustfs_disaster")
-    seen = set()
+    profile_results = {}
     by_id = {p["id"]: p for p in profiles["profiles"]}
     for item in record.get("profiles", []):
         report = read_json(artifact(root, item))
         pid = report.get("profile_id")
-        require(pid in by_id and pid not in seen, "Unknown/duplicate profile evidence")
+        require(pid in by_id and pid not in profile_results, "Unknown/duplicate profile evidence")
         qualified = record.get("qualified_executable_sha256", "")
         require(SHA256.fullmatch(qualified), "Missing qualified deployment executable digest")
-        check_profile(report, by_id[pid], profile_digest, revision, root, qualified)
-        seen.add(pid)
-    require(required_profiles <= seen, f"Missing required profile evidence: {sorted(required_profiles - seen)}")
-    if tid in {"CG-17", "CG-15", "CG-16"}:
-        check_primitive_evidence(record, manifest, root)
-    return revision
+        profile = check_profile(report, by_id[pid], profile_digest, revision, root, qualified)
+        profile_results[pid] = {"report_sha256": item["sha256"], **profile}
+    missing = required_profiles - profile_results.keys()
+    require(not missing, f"Missing required profile evidence: {sorted(missing)}")
+    primitive = check_primitive_evidence(record, manifest, root) if tid in {"CG-17", "CG-15", "CG-16"} else None
+    if tid != "CG-16":
+        return {"source_revision": revision}
+    binaries = record.get("executables")
+    require(isinstance(binaries, dict), "Missing retained release executables")
+    for role, field in (("release_test", "executable_sha256"), ("deployment", "qualified_executable_sha256"),
+                        ("primitive_test", "primitive_test_executable_sha256")):
+        item = binaries.get(role)
+        require(isinstance(item, dict) and item.get("sha256") == record[field],
+                f"Release executable digest mismatch: {role}")
+        artifact(root, item)
+    return {
+        "format": 1,
+        "source_revision": revision,
+        "limitations": record["limitations"],
+        "test_executable_sha256": record["executable_sha256"],
+        "qualified_executable_sha256": record["qualified_executable_sha256"],
+        "profiles_sha256": profile_digest,
+        "profiles": profile_results,
+        "primitive_coverage": {
+            "test_executable_sha256": record["primitive_test_executable_sha256"],
+            "report_sha256": record["primitive_coverage"]["sha256"],
+            **primitive,
+        },
+    }
 
 
 def check_links(package, root):
@@ -687,18 +806,37 @@ def preflight(baseline, root, names=None):
 
 def require_release_inputs(root, revision):
     require(REVISION.fullmatch(revision), "Invalid qualified source revision")
-    compared = subprocess.run(["git", "diff", "--quiet", revision, "HEAD", "--", *RUNTIME_PATHS],
-                              cwd=root, capture_output=True, check=False)
-    require(compared.returncode == 0, "Current executable inputs differ from qualified source")
-    changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *RUNTIME_PATHS],
-                                      cwd=root, text=True)
-    require(not changed, "Release executable inputs are dirty")
-    compared = subprocess.run(["git", "diff", "--quiet", revision, "HEAD", "--", *PRIMITIVE_CONTRACT_FILES],
-                              cwd=root, capture_output=True, check=False)
-    require(compared.returncode == 0, "Current primitive contracts differ from qualified source")
-    changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
-                                       *PRIMITIVE_CONTRACT_FILES], cwd=root, text=True)
-    require(not changed, "Release primitive contracts are dirty")
+    for inputs, paths in (("executable inputs", RUNTIME_PATHS),
+                          ("primitive contracts", PRIMITIVE_CONTRACT_FILES),
+                          ("release validation inputs", RELEASE_VALIDATION_FILES)):
+        compared = subprocess.run(["git", "diff", "--quiet", revision, "HEAD", "--", *paths],
+                                  cwd=root, capture_output=True, check=False)
+        require(compared.returncode == 0, f"Current {inputs} differ from qualified source")
+        changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *paths],
+                                          cwd=root, text=True)
+        require(not changed, f"Release {inputs} are dirty")
+
+
+def task_contract(manifest):
+    # The task manifest doubles as a progress ledger. Freeze everything
+    # except the entries that record completion and evidence custody.
+    tasks = [{key: value for key, value in task.items() if key not in {"status", "evidence"}}
+             for task in manifest["tasks"]]
+    return json.dumps({**manifest, "tasks": tasks}, sort_keys=True)
+
+
+def release_envelope(root, manifest, stats, evidence):
+    require(stats["done"] == len(manifest["tasks"]), "Release blocked: implementation tasks/evidence incomplete")
+    require(evidence is not None, "Missing verified CG-16 evidence")
+    revision = evidence["source_revision"]
+    require_release_inputs(root, revision)
+    frozen = parse_json(git_bytes(root, revision, TASK_MANIFEST))
+    contract = task_contract(manifest)
+    require(task_contract(frozen) == contract, "Current task contracts differ from qualified source")
+    profile_digest = hashlib.sha256(git_bytes(root, revision, PROFILE_MANIFEST)).hexdigest()
+    require(profile_digest == evidence["profiles_sha256"], "Current profile contracts differ from qualified source")
+    return {**evidence, "task_contract_sha256": hashlib.sha256(contract.encode()).hexdigest(),
+            "accepted_tasks": stats["done"], "accepted_cases": stats["required_cases"]}
 
 
 def validate(package=PACKAGE, root=ROOT):
@@ -706,18 +844,23 @@ def validate(package=PACKAGE, root=ROOT):
     require((package / "implementation-plan.md").read_text() == index_text(manifest), "Implementation index is stale; regenerate with plan.py index")
     stats["local_links"] = check_links(package, root)
     profile_digest = digest(package / "profiles.json")
+    release_evidence = None
     for task in manifest["tasks"]:
         for path in task["evidence"]:
-            check_evidence(task, read_json(within(root, path)), manifest, baseline, profiles, profile_digest, root)
+            data = within(root, path).read_bytes()
+            checked = check_evidence(task, parse_json(data), manifest, baseline, profiles, profile_digest, root)
+            if task["id"] == "CG-16":
+                release_evidence = {**checked, "task_record_sha256": hashlib.sha256(data).hexdigest()}
     stats["done"] = sum(t["status"] == "DONE" for t in manifest["tasks"])
-    return manifest, baseline, profiles, stats
+    return manifest, baseline, profiles, stats, release_evidence
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("validate", "ready", "index", "release"):
+    for name in ("validate", "ready", "index"):
         sub.add_parser(name)
+    sub.add_parser("release").add_argument("--json", action="store_true", help="emit the verified release envelope")
     sub.add_parser("show").add_argument("task")
     sub.add_parser("preflight").add_argument("--task")
     args = parser.parse_args()
@@ -725,7 +868,7 @@ def main():
         manifest, _, _, _ = load()
         print(index_text(manifest), end="")
         return 0
-    manifest, baseline, profiles, stats = validate()
+    manifest, baseline, profiles, stats, evidence = validate()
     by_id = {task["id"]: task for task in manifest["tasks"]}
     if args.command == "validate":
         print(json.dumps(stats, indent=2))
@@ -741,10 +884,12 @@ def main():
                  and all(by_id[d]["status"] == "DONE" for d in t["depends_on"])]
         print(json.dumps({"dependency_ready": ready, "done": stats["done"], "note": "Ready means eligible to implement, not implemented."}, indent=2))
     elif args.command == "release":
-        require(stats["done"] == len(manifest["tasks"]), "Release blocked: implementation tasks/evidence incomplete")
-        revision = read_json(within(ROOT, by_id["CG-16"]["evidence"][-1]))["source_revision"]
-        require_release_inputs(ROOT, revision)
-        print(f"Release evidence verified for {revision}; only the recorded topology/load envelope is qualified.")
+        envelope = release_envelope(ROOT, manifest, stats, evidence)
+        if args.json:
+            print(json.dumps(envelope, indent=2, sort_keys=True, allow_nan=False))
+        else:
+            revision = envelope["source_revision"]
+            print(f"Release evidence verified for {revision}; only the recorded topology/load envelope is qualified.")
     return 0
 
 

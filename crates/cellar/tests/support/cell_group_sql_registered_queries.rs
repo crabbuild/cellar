@@ -56,7 +56,7 @@ pub(crate) async fn queries(rooted: bool) -> Result<()> {
         })?
         .query("Get", [53; 32], move |context, input| {
             observed.fetch_add(1, Ordering::SeqCst);
-            let QueryVersion::Cell(observation) = context.version() else { anyhow::bail!("shared query received a group cut") };
+            let observation = context.version();
             assert_eq!(context.identity(), &observation.version.history);
             for sql in ["UPDATE value SET n=999 RETURNING n", "PRAGMA user_version=8", "ATTACH DATABASE ':memory:' AS other", "SELECT count(*) FROM __sys_raft_receipts"] {
                 assert!(context.query_row(sql, [], |row| row.get::<_, i64>(0)).is_err(), "{sql}");

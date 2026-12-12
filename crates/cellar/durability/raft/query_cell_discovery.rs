@@ -204,7 +204,7 @@ impl RaftTransport {
         configuration: Option<leader_cache::Configuration>,
     ) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         match runtime.log().cell_group(&route.scope) {
             Ok(group) if group.consensus_claimed.load(Ordering::Acquire) => {
                 return Err(TransportError::Identity)
@@ -285,12 +285,6 @@ impl RaftTransport {
                 .flat_map(|view| &view.peers)
                 .any(|other| other.replica.node == peer.node && !peer.same_host(other))
                 || registry
-                    .groups
-                    .values()
-                    .chain(registry.query_groups.values())
-                    .flat_map(|view| &view.peers)
-                    .any(|other| other.replica.node == peer.node && !peer.same_host(other))
-                || registry
                     .origins
                     .values()
                     .chain(registry.inspection_origins.values())
@@ -355,7 +349,6 @@ impl RaftTransport {
         history: &GroupHistory,
     ) -> Result<bool, TransportError> {
         let state = &self.handle.0;
-        state.runtime.shared()?;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
         if registry
@@ -379,7 +372,6 @@ impl RaftTransport {
     /// and retiring peer pools that no other route or grant retains.
     pub fn remove_cell_query_group(&self, history: &GroupHistory) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        state.runtime.shared()?;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
         registry.cell_query_groups.remove(history);
@@ -419,9 +411,7 @@ impl State {
         peer: &RaftPeer<GroupHistory>,
         lifetime: &Arc<()>,
     ) -> bool {
-        let Ok(runtime) = self.runtime.shared() else {
-            return false;
-        };
+        let runtime = &self.runtime;
         let group = match runtime.log().cell_group(&route.scope) {
             Ok(group) if group.consensus_claimed.load(Ordering::Acquire) => Some(group),
             Ok(_) | Err(LogError::NotFound) => None,

@@ -21,12 +21,12 @@ pub use crate::raft::completion::{
     RuntimeEventKind, SnapshotCompletion,
 };
 pub use crate::raft::execution::{
-    query_registered, AppliedExecution, CellCommittedReceipt, CellEnrollmentAttempt,
-    CellEnrollmentResolution, CellPreparedCommand, CellPrivateEnrollment, CellPrivateExecutor,
-    CellProposalRejection, CellReconciliation, CellStageOutcome, CellSubmissionOutcome,
-    CommandAttempt, CommandAuthority, CommandRequest, CommittedReceipt, ExecutionError,
-    ExecutionLimits, ExecutionStatus, PreparedCommand, PrivateExecutor, PrivateOptions,
-    RegisteredQueryOutput, RootPrivateOptions, StageOutcome, StoredReceipt,
+    AppliedExecution, CellCommittedReceipt, CellEnrollmentAttempt, CellEnrollmentResolution,
+    CellPreparedCommand, CellPrivateEnrollment, CellPrivateExecutor, CellProposalRejection,
+    CellReconciliation, CellStageOutcome, CellSubmissionOutcome, CommandAttempt, CommandAuthority,
+    CommandRequest, CommittedReceipt, ExecutionError, ExecutionLimits, ExecutionStatus,
+    PreparedCommand, PrivateExecutor, PrivateOptions, RootPrivateOptions, StageOutcome,
+    StoredReceipt,
 };
 pub use crate::raft::fleet_catalog::{
     FleetBirthAuthorization, FleetBirthReservation, FleetCatalog, FleetCatalogError, FleetChange,
@@ -59,9 +59,7 @@ pub use crate::raft::inspection::{
 pub use crate::raft::member_state::{GroupMembership, JoiningMember};
 pub use crate::raft::options::RaftRuntimeOptions;
 pub use crate::raft::options::{LogOpenMode, ReplicaLogOptions};
-pub use crate::raft::rooted::{
-    query_registered_rooted, RootImageApplier, RootPublishedImage, RootQueryOptions,
-};
+pub use crate::raft::rooted::{RootImageApplier, RootPublishedImage};
 pub use crate::raft::runtime::{RaftRuntime, RuntimeEvents};
 pub use crate::raft::snapshot::{
     PreparedSnapshot, RootSnapshotSet, RootSnapshotSource, SnapshotCheckpoint, SnapshotDownload,
@@ -104,4 +102,48 @@ pub mod cell_groups {
         CellVersion, CommitWitness, GroupHistory, GroupRoute, MembershipRevision, MutationSequence,
         ParkGeneration, RouteEpoch, TransitionId,
     };
+}
+
+/// Exercise a registered callback against a fixture-owned immutable database.
+/// The fixture owns the observation and pin. This grants no read authority.
+pub fn verify_cell_query(
+    class: &crate::sdk::RaftClass,
+    contract: &crate::sdk::OperationContract,
+    input: &[u8],
+    schema: [u8; 32],
+    observation: &cell_groups::CellVersionObservation,
+    database: crate::storage::ImmutableQuery,
+    limits: ExecutionLimits,
+) -> Result<Vec<u8>, ExecutionError> {
+    use crate::application::consensus::QueryAdmission;
+    use crate::raft::execution;
+    execution::validate_admitted_query(
+        class,
+        contract,
+        input,
+        schema,
+        limits,
+        QueryAdmission::Public,
+    )?;
+    observation
+        .version
+        .image
+        .validate()
+        .and_then(|()| observation.witness.validate(&observation.version.history))
+        .map_err(|_| ExecutionError::Invalid("cell query observation"))?;
+    let bytes = class
+        .invoke_cell_query(
+            contract,
+            observation,
+            database.with_result_limit(limits.max_result_bytes),
+            input,
+            QueryAdmission::Public,
+        )
+        .map_err(execution::storage)?;
+    if bytes.len() > limits.max_result_bytes {
+        return Err(ExecutionError::Refused(
+            cellar_logic::consensus::CommandFailure::Overloaded,
+        ));
+    }
+    Ok(bytes)
 }

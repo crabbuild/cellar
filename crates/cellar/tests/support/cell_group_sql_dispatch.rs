@@ -62,9 +62,7 @@ pub(crate) async fn routed(rooted: bool) -> Result<()> {
         [82; 32],
         move |context, input| {
             count.fetch_add(1, Ordering::SeqCst);
-            let QueryVersion::Cell(observation) = context.version() else {
-                anyhow::bail!("group cut")
-            };
+            let observation = context.version();
             assert_eq!(context.identity(), &observation.version.history);
             if input.starts_with(b"hold") {
                 entered

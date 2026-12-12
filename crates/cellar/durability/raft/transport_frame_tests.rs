@@ -2,14 +2,12 @@
 
 use super::*;
 use ::raft::prelude::Entry;
-use cellar_logic::consensus::*;
 
-fn replica(member: u64) -> ReplicaIdentity {
+fn replica(member: u64) -> ReplicaIdentity<GroupHistory> {
     ReplicaIdentity {
-        scope: GroupScope {
+        scope: GroupHistory {
             cluster: ClusterId::new([1; 16]).unwrap(),
             namespace: NamespaceId::new([2; 16]).unwrap(),
-            cell: "Counter:1".into(),
             group: GroupId::new([3; 16]).unwrap(),
             incarnation: IncarnationId::new([4; 16]).unwrap(),
         },
@@ -29,7 +27,7 @@ fn request() -> (RequestHeader, Vec<u8>) {
     };
     message.set_msg_type(MessageType::MsgHeartbeat);
     let body = message.write_to_bytes().unwrap();
-    let route = Route::new(&replica(1), "node-1", &replica(2), "node-2", [5; 32]).unwrap();
+    let route = Route::new_group(&replica(1), "node-1", &replica(2), "node-2", [5; 32]).unwrap();
     (RequestHeader::new(route, 1, Lane::Control, &body), body)
 }
 
@@ -208,19 +206,8 @@ fn strict_header_identity_sequence_and_protocol() {
 
 #[test]
 fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
-    let physical = |n| {
-        let peer = replica(n);
-        ReplicaIdentity {
-            scope: GroupHistory::from(&peer.scope),
-            member: peer.member,
-            node: peer.node,
-            disk: peer.disk,
-            process: peer.process,
-        }
-    };
-    let route = Route::new_group(&physical(1), "node-1", &physical(2), "node-2", [5; 32]).unwrap();
-    assert!(route.decode().is_err());
-    assert_eq!(route.decode_group().unwrap(), (physical(1), physical(2)));
+    let route = Route::new_group(&replica(1), "node-1", &replica(2), "node-2", [5; 32]).unwrap();
+    assert_eq!(route.decode_group().unwrap(), (replica(1), replica(2)));
     let (mut request, body) = request();
     request.route = route.clone();
     let auth = PeerAuth::new([8; 32], "node-1").unwrap();
@@ -239,9 +226,9 @@ fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
     )
     .unwrap();
     let mut changed = request.clone();
-    let mut target = physical(2);
+    let mut target = replica(2);
     target.scope.incarnation = IncarnationId::new([77; 16]).unwrap();
-    let mut source = physical(1);
+    let mut source = replica(1);
     source.scope = target.scope;
     changed.route = Route::new_group(&source, "node-1", &target, "node-2", [5; 32]).unwrap();
     assert_eq!(
@@ -252,7 +239,17 @@ fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
     invalid.scope = History::Group([[0; 16]; 4]);
     assert!(invalid.validate().is_err());
     let mut old = serde_json::to_value(route).unwrap();
-    old["scope"] = serde_json::to_value(WireScope::from(&replica(1).scope)).unwrap();
+    let history = replica(1).scope;
+    let legacy = serde_json::json!({
+        "cluster": hex::encode(history.cluster.bytes()),
+        "namespace": hex::encode(history.namespace.bytes()),
+        "group": hex::encode(history.group.bytes()),
+        "incarnation": hex::encode(history.incarnation.bytes()),
+        "cell": "Counter:1",
+    });
+    old["scope"] = serde_json::json!({"kind":"Cell", "identity":legacy});
+    assert!(serde_json::from_value::<Route>(old.clone()).is_err());
+    old["scope"] = legacy;
     assert!(serde_json::from_value::<Route>(old).is_err());
     request.protocol = Sha256::digest(
         b"cellar-raft-peer-1:tls13-exporter:hmac-sha256:protobuf2:bounded-strict:extent-stream",

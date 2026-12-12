@@ -86,7 +86,6 @@ impl RaftTransport {
         pool: CellGroupCheckpointPool,
     ) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        state.runtime.shared()?;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
         if registry.group_checkpoint_pool.is_some() {
@@ -111,7 +110,7 @@ impl RaftTransport {
         applier: CellGroupApplier,
     ) -> Result<CellGroupCheckpointRegistration, TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         if !applier.belongs_to_engine(&runtime.log().owner()) {
             return Err(TransportError::Identity);
         }
