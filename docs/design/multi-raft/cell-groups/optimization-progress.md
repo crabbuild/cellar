@@ -16,6 +16,29 @@ the old raw media or privacy caches are still available. The current campaign
 starts a fresh private evidence baseline and keeps generated outputs outside
 this tree.
 
+## Same-group appends during root settlement — 2026-12-11
+
+The [lazy apply runtime](lazy-apply-durability.md#combined-root-and-log-write)
+releases the group's log write slot while its applied root settles. After the
+barriers complete, the next collected Ready can publish that exact root in
+its batch. An idle group or an ineligible Ready takes the standalone path.
+
+The local RF3 execution fixture held a follower's manifest directory sync,
+persisted the next same-group entry on that follower, and verified both command
+receipts. Seven existing append and commit-publication controls passed, including
+the materialized and rooted checkpoint cases.
+
+The process-crash fixture killed the runtime during the directory sync, before
+and after the root engine sync, and after root publication. On reopening the
+follower it verified the selected root, replayed the persisted append suffix,
+and checked both acknowledged receipts against their Raft positions and image
+digests. These process cuts preserve the operating system page cache. Power-loss
+qualification requires a filesystem that discards unflushed data.
+
+The C1, C4 and C16 timing comparison is pending. The instrumented baseline and
+candidate expose root-settlement and append-wait histograms. The local guest can
+assign separate block devices to voters and RustFS on a shared physical drive.
+
 ## Lazy apply durability and deferred live-apply syncs — 2026-12-08
 
 Source: branch `perf/multi-raft-apply-throughput` on main `f73830937`, through

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unittest
 from raft_metrics import (
-    BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
+    APPLY_PHASE_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
     COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
 )
@@ -210,7 +210,7 @@ class ReclamationVocabulary(unittest.TestCase):
         oldest = RETAINED_COUNTERS.index('sql_worker_queue_waits')
         retained = {oldest, RETAINED_COUNTERS.index('sql_read_admission_refusals')}
         for kept in range(oldest + 1, len(RETAINED_COUNTERS)):
-            raw = observation(counters=RETAINED_COUNTERS)
+            raw = observation(operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
             raw['counters'] = raw['counters'][:kept]
             with self.subTest(kept=kept):
                 if kept in retained:
@@ -219,8 +219,8 @@ class ReclamationVocabulary(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         snapshot(raw)
 
-        older = observation(counters=RETAINED_COUNTERS)
-        later = observation(stamp=2, counters=RETAINED_COUNTERS)
+        older = observation(operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
+        later = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS, counters=RETAINED_COUNTERS)
         self.assertEqual(tuple(delta(older, later)['counters']), RETAINED_COUNTERS)
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
             delta(older, observation(stamp=2))
@@ -229,6 +229,16 @@ class ReclamationVocabulary(unittest.TestCase):
             raw['counters'] = [counter for counter in raw['counters'] if counter['name'] != name]
             with self.subTest(name=name), self.assertRaises(ValueError):
                 snapshot(raw)
+
+    def test_root_settlement_histograms_preserve_the_previous_schema(self):
+        before = observation(operations=APPLY_PHASE_OPERATIONS)
+        after = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS)
+        self.assertEqual(tuple(delta(before, after)['operations']), APPLY_PHASE_OPERATIONS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(before, observation(stamp=2))
+        partial = observation(operations=OPERATIONS[:-1])
+        with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+            snapshot(partial)
 
     def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
         for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),
