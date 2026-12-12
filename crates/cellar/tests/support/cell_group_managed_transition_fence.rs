@@ -2,6 +2,7 @@
 
 //! Fence and erase only the disks owned by the managed host test.
 use super::*;
+use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::future::BoxFuture;
 use sha2::{Digest as _, Sha256};
@@ -14,12 +15,12 @@ type PhysicalVoter = (NodeId, DiskLineage, IncarnationId);
 /// that boundary; its key-only adapter cannot initiate a physical fence.
 pub(super) async fn verify_rustfs_operator(
     fixture: &Fixture,
-    selected: &cellar::sdk::fleet_operations::RaftFleetTransitionRecoverySelection,
+    selected: &cellar::fleet::management::RaftFleetTransitionRecoverySelection,
     principal: &str,
     store: &crate::rustfs_operator::OperatorStoreConfig,
     receipt: [u8; 32],
 ) -> Result<()> {
-    use cellar::sdk::fleet_operations::{
+    use cellar::fleet::management::{
         RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
     };
     use serde_json::json;
@@ -132,7 +133,9 @@ impl Sources {
         } = self;
         // Stop and join every process before removing any source disk.
         Box::pin(super::close(nodes, &hosts, None)).await?;
-        ensure!(hosts.iter().all(RaftCells::is_closed));
+        ensure!(hosts
+            .iter()
+            .all(|cells| RaftCellsOperator::new(cells).is_closed()));
         drop(hosts);
         domain
             .blocking(move || {
@@ -241,7 +244,7 @@ impl TransitionFence {
             fixtures.iter().zip(&*roots).zip(&*nodes).zip(&*hosts)
         {
             let spec = &fixture.spec;
-            let identity = host.identity();
+            let identity = RaftCellsOperator::new(host).identity();
             ensure!(
                 identity.node == spec.node && identity.disk == spec.disk,
                 "foreign test voter for {}",
@@ -297,7 +300,7 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
         let attempted = match config {
             Ok((mut config, services)) => {
                 crate::managed_fixture::archives::configure(&mut config);
-                Ok(Box::pin(node.start_raft_cells(config, services)).await)
+                Ok(Box::pin(NodeRaft::new(&node).start_raft_cells(config, services)).await)
             }
             Err(error) => Err(error),
         };
@@ -309,15 +312,15 @@ pub(super) async fn check_old_boot_refused(fixture: &Fixture) -> Result<()> {
             Err(error) => {
                 ensure!(
                     error.chain().any(|cause| matches!(
-                        cause.downcast_ref::<cellar::application::consensus::CatalogError>(),
-                        Some(cellar::application::consensus::CatalogError::LostStableState)
+                        cause.downcast_ref::<cellar::raft::hosting::CatalogError>(),
+                        Some(cellar::raft::hosting::CatalogError::LostStableState)
                     )),
                     "expected the permanent engine pin to refuse an old voter on empty storage: {error:#}"
                 );
                 Ok(())
             }
             Ok(host) => {
-                host.close().await?;
+                RaftCellsOperator::new(&host).close().await?;
                 anyhow::bail!("a new engine booted with an erased voter's identity");
             }
         }

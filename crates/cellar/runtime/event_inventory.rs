@@ -50,7 +50,7 @@ fn optional_decimal(row: &SqlRow, key: &str) -> Result<Option<i64>> {
 
 fn present(db: &Storage, table: &str) -> Result<bool> {
     Ok(!db
-        .system_sql(
+        .system_sql_read(
             "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name=?",
             &[table.into()],
         )?
@@ -92,14 +92,18 @@ fn describe(context: &Context, scope: &str) -> Result<Descriptor> {
             resource,
         }
     } else {
-        Descriptor::Source {
-            scope: scope.into(),
-            incarnation: db.outbox_incarnation()?,
-            history: present(&db, "__sys_outbox_operations")?,
-        }
+        source_descriptor(&db, scope)?
     };
     descriptor.validate(scope)?;
     Ok(descriptor)
+}
+
+fn source_descriptor(db: &Storage, scope: &str) -> Result<Descriptor> {
+    Ok(Descriptor::Source {
+        scope: scope.into(),
+        incarnation: db.outbox_incarnation()?,
+        history: present(db, "__sys_outbox_operations")?,
+    })
 }
 
 fn history(db: &Storage, scope: &str, limit: usize, cursor: Option<&str>) -> Result<HistoryPage> {
@@ -114,7 +118,7 @@ fn history(db: &Storage, scope: &str, limit: usize, cursor: Option<&str>) -> Res
     }
     // All operation kinds advance the range, including retries. Filtering
     // lifecycle records first would scan arbitrarily many retained retry rows.
-    let rows=db.system_sql("SELECT sequence,operation,created_ms,coalesce(json_extract(receipt,'$.source'),json_extract(receipt,'$.expected.source')) AS source,coalesce(json_extract(receipt,'$.incarnation'),json_extract(receipt,'$.expected.incarnation')) AS incarnation,json_extract(receipt,'$.retired_incarnation') AS retired_incarnation,json_extract(receipt,'$.state') AS state,json_extract(receipt,'$.discarded_rows') AS discarded_rows,json_extract(receipt,'$.discarded_bytes') AS discarded_bytes FROM __sys_outbox_operations WHERE sequence>? ORDER BY sequence LIMIT ?",&[after.into(),i64::try_from(limit+1)?.into()])?;
+    let rows=db.system_sql_read("SELECT sequence,operation,created_ms,coalesce(json_extract(receipt,'$.source'),json_extract(receipt,'$.expected.source')) AS source,coalesce(json_extract(receipt,'$.incarnation'),json_extract(receipt,'$.expected.incarnation')) AS incarnation,json_extract(receipt,'$.retired_incarnation') AS retired_incarnation,json_extract(receipt,'$.state') AS state,json_extract(receipt,'$.discarded_rows') AS discarded_rows,json_extract(receipt,'$.discarded_bytes') AS discarded_bytes FROM __sys_outbox_operations WHERE sequence>? ORDER BY sequence LIMIT ?",&[after.into(),i64::try_from(limit+1)?.into()])?;
     let more = rows.len() > limit;
     let mut records = Vec::new();
     for row in rows.into_iter().take(limit) {
@@ -248,7 +252,49 @@ pub(crate) async fn invoke(
     );
     let request: InventoryRequest =
         serde_json::from_value(crate::application::decode_rpc(&args)?.to_json()?)?;
-    let value = match run(&context, &scope, &request) {
+    let value = reply(run(&context, &scope, &request))?;
+    Ok(Output::Rpc(crate::application::encode_rpc(
+        &cellar_native::clone::StructuredValue::from_json(value)?,
+    )?))
+}
+
+/// Describe a shared-group business cell or page its retained source receipts
+/// from an immutable image, as `invoke` would reply.
+pub(crate) fn read_image(
+    db: &Storage,
+    scope: &str,
+    request: &InventoryRequest,
+) -> Result<serde_json::Value> {
+    ensure!(
+        !crate::application::event_stream::is_event_scope(scope),
+        "stream and catalog inventory is observed through their service"
+    );
+    reply((|| {
+        request.validate(scope)?;
+        let reply = match request {
+            InventoryRequest::Describe => {
+                let descriptor = source_descriptor(db, scope)?;
+                descriptor.validate(scope)?;
+                InventoryReply::Descriptor(descriptor)
+            }
+            InventoryRequest::History { limit, cursor } => {
+                InventoryReply::History(history(db, scope, *limit, cursor.as_deref())?)
+            }
+            InventoryRequest::Resources { .. } | InventoryRequest::Producers { .. } => {
+                return Err(DeliveryError::new(
+                    ErrorCode::InvalidRequest,
+                    "a source cell has no resource or producer inventory",
+                )
+                .into())
+            }
+        };
+        reply.validate(scope, request)?;
+        Ok(reply)
+    })())
+}
+
+fn reply(result: Result<InventoryReply>) -> Result<serde_json::Value> {
+    let value = match result {
         Ok(reply) => serde_json::json!({"result":reply}),
         Err(error) => {
             let error = error
@@ -261,7 +307,5 @@ pub(crate) async fn invoke(
         }
     };
     crate::application::event_stream::encoding::json(&value, MAX_REPLY_BYTES)?;
-    Ok(Output::Rpc(crate::application::encode_rpc(
-        &cellar_native::clone::StructuredValue::from_json(value)?,
-    )?))
+    Ok(value)
 }

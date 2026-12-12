@@ -74,9 +74,9 @@ pub(crate) async fn verify(rooted: bool, cancel: bool) -> Result<()> {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::sync_channel(1);
         image_release = Some(release);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
-            wait.recv_timeout(Duration::from_secs(10)).expect("release entered image barrier");
+            wait.recv_timeout(Duration::from_secs(10)).expect("release entered image write");
         }));
         let caller = pool.clone();
         let worker = applier.clone();
@@ -179,7 +179,7 @@ pub(crate) async fn verify(rooted: bool, cancel: bool) -> Result<()> {
         let _ = release.send(());
     }
     *faults.read_open.lock().unwrap() = None;
-    *faults.before_directory_sync.lock().unwrap() = None;
+    *faults.before_file_create.lock().unwrap() = None;
     if let Some(task) = waiter.take() {
         task.abort();
         let _ = task.await;
@@ -229,10 +229,10 @@ pub(crate) async fn uncommitted(rooted: bool) -> Result<()> {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::sync_channel(1);
         image_release = Some(release);
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             wait.recv_timeout(Duration::from_secs(10))
-                .expect("release uncommitted-prefix image barrier");
+                .expect("release uncommitted-prefix image write");
         }));
         let caller = pool.clone();
         let worker = applier.clone();
@@ -349,7 +349,7 @@ pub(crate) async fn uncommitted(rooted: bool) -> Result<()> {
     if let Some(release) = image_release.take() {
         let _ = release.send(());
     }
-    *faults.before_directory_sync.lock().unwrap() = None;
+    *faults.before_file_create.lock().unwrap() = None;
     if let Some(task) = waiter.take() {
         task.abort();
         let _ = task.await;

@@ -2,6 +2,7 @@
 
 //! Ordinary KV APIs, large immutable values and operator edits on managed RF3.
 use super::*;
+use cellar::raft::hosting::{CellGroupPayloadLimits, RaftCellsOperator};
 use cellar::sdk::kv::{ListOptions, PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]
@@ -98,7 +99,7 @@ impl Coverage {
 
 fn preparations(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     cluster.hosts.iter().try_fold(0_u64, |sum, host| {
-        let snapshot = host.performance();
+        let snapshot = RaftCellsOperator::new(host).performance();
         ensure!(snapshot.available && !snapshot.saturated);
         let value = snapshot
             .counters
@@ -331,6 +332,45 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
                 options.cursor = page.cursor;
             }
         }
+        "ReadMetadata" => {
+            let read = namespace
+                .get_with_metadata(context, "page/α", ReadType::Text)
+                .await?;
+            ensure!(
+                matches!(&read.value, Some(ReadValue::Text(value)) if value == "value")
+                    && read.metadata == Some(json!({"key": "page/α"})),
+                "unexpected KV value or metadata: {:?}",
+                read.metadata
+            );
+        }
+        "WriteRead" => {
+            for value in ["one", "two"] {
+                namespace
+                    .put_text(context, "read-your-writes", value, PutOptions::default())
+                    .await?;
+                ensure!(
+                    matches!(namespace.get(context, "read-your-writes", ReadType::Text).await?, Some(ReadValue::Text(read)) if read == value),
+                    "a read missed its own callback's write of {value}"
+                );
+            }
+        }
+        "ReadBoundary" => {
+            let Some(ReadValue::Bytes(actual)) = namespace
+                .get(context, "inline-boundary", ReadType::Bytes)
+                .await?
+            else {
+                anyhow::bail!("inline boundary value absent")
+            };
+            ensure!(actual == vec![127; cellar_logic::kv::MAX_INLINE_VALUE_BYTES]);
+        }
+        "ReadColdSide" => {
+            ensure!(context
+                .kv("SIDE")?
+                .get(context, "cold", ReadType::Text)
+                .await?
+                .is_none());
+        }
+        "ClockRead" => return revisions::clock_read(context, &namespace).await,
         "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
         "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,
         "RevisionReadPrimary" => return revisions::read(context, &namespace).await,
@@ -443,6 +483,13 @@ fn application(
         "Aggregate",
         "ProofGuard",
         "PublicLarge",
+        "List",
+        "ListPages",
+        "ReadMetadata",
+        "WriteRead",
+        "ReadBoundary",
+        "ReadColdSide",
+        "ClockRead",
     ]
     .into_iter()
     .enumerate()
@@ -519,6 +566,98 @@ async fn public_ok(cluster: &ManagedCluster, node: usize, method: &str) -> Resul
         "public KV {method}: {status}: {body}"
     );
     Ok(())
+}
+
+/// A stateful Counter cell: its SDK KV calls take the stateful binding paths.
+struct StatefulSource {
+    history: CellHistory,
+    sequence: u64,
+}
+
+impl StatefulSource {
+    async fn enroll(cluster: &ManagedCluster, name: &str, tag: u8) -> Result<Self> {
+        let group = cluster.history;
+        let namespace = cellar_native::cell_id::Namespace::new(
+            "Counter",
+            format!("cells:v1:{}:{SCRIPT}:Counter", SCRIPT.len()),
+        );
+        let history = CellHistory {
+            cluster: group.cluster,
+            namespace: group.namespace,
+            cell: CellId::new(namespace.id_from_name(name).scope())?,
+            incarnation: IncarnationId::new([tag; 16])?,
+        };
+        let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+        cluster.hosts[leader]
+            .cell(history.clone())?
+            .enroll(
+                CellEnrollmentRequest {
+                    creation: ProposalId::new([tag; 16])?,
+                    durability: Durability::Quorum,
+                },
+                TIMEOUT,
+            )
+            .await
+            .with_context(|| format!("enroll stateful KV source {name}"))?;
+        Ok(Self {
+            history,
+            sequence: 0,
+        })
+    }
+
+    /// Sends the next command under the cell's sequence contract. A reply, or a
+    /// definite `Interrupted` of this command, uses up its number. Any other
+    /// definite refusal did not commit, so the next command reuses the number.
+    /// An ambiguous outcome may have committed, and only the identical command
+    /// may resend its number, so the fixture stops there.
+    async fn call(&mut self, cluster: &ManagedCluster, method: &str) -> Result<Vec<u8>> {
+        let sequence = self.sequence + 1;
+        let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+        let source = cluster.hosts[leader].cell(self.history.clone())?;
+        let start = cellar::asyncrt::mono_ms();
+        let reply = source
+            .command(
+                &source.contract(method)?,
+                b"null".to_vec(),
+                bindings::options(sequence, Durability::Quorum)?,
+            )
+            .await;
+        eprintln!(
+            "stateful KV {method}: elapsed_ms={} success={}",
+            cellar::asyncrt::mono_ms() - start,
+            reply.is_ok()
+        );
+        let error = match reply {
+            Ok(reply) => {
+                self.sequence = sequence;
+                return Ok(reply.result);
+            }
+            Err(error) => error,
+        };
+        ensure!(
+            !error.ambiguous,
+            "stateful KV {method}: ambiguous outcome at sequence {sequence}: {error}"
+        );
+        // Only an interruption of this command commits its number, as in
+        // `CellCommandError::proves_interruption`.
+        if matches!(
+            error.cause.refusal(),
+            Some(CommandFailure::Interrupted { command, .. }) if *command == error.command
+        ) {
+            self.sequence = sequence;
+        }
+        Err(error).with_context(|| format!("stateful KV {method}"))
+    }
+
+    async fn ok(&mut self, cluster: &ManagedCluster, method: &str) -> Result<()> {
+        let result = self.call(cluster, method).await?;
+        ensure!(
+            result == b"true",
+            "stateful KV {method}: {}",
+            String::from_utf8_lossy(&result)
+        );
+        Ok(())
+    }
 }
 
 async fn admin(cluster: &ManagedCluster, body: serde_json::Value) -> Result<serde_json::Value> {
@@ -653,7 +792,7 @@ pub async fn qualify_ingress_deadline(real_rustfs: bool) -> Result<()> {
 
 fn payload_recovery_usage(cluster: &ManagedCluster, stage: &str) -> Result<()> {
     for (node, host) in cluster.hosts.iter().enumerate() {
-        let usage = host
+        let usage = RaftCellsOperator::new(host)
             .resource_usage()
             .host
             .payloads
@@ -830,7 +969,7 @@ async fn run(
             let kv_leader = managed_fixture::leader(&cluster.hosts, kv_group).await?;
             let target = (leader + 1) % 3;
             if kv_leader != target {
-                let handle = cluster.hosts[kv_leader].group(kv_group)?;
+                let handle = RaftCellsOperator::new(&cluster.hosts[kv_leader]).group(kv_group)?;
                 let status = handle.replication_status(TIMEOUT).await?;
                 handle
                     .transfer_leadership(
@@ -1166,7 +1305,7 @@ async fn run(
     // joined host/domain shutdown establishes quiescence, including reader cleanup.
     let payloads_joined = (|| -> Result<()> {
         for host in &cluster.hosts {
-            let usage = host
+            let usage = RaftCellsOperator::new(host)
                 .resource_usage()
                 .host
                 .payloads

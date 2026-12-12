@@ -2,6 +2,7 @@
 
 //! Complete-group coverage must include B even when only A is awaiting S3.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 struct Base {
     h: Harness,
@@ -505,8 +506,8 @@ async fn corrupt(rooted: bool, store: Arc<dyn ObjectStore>) -> Result<()> {
         .context("corrupt B must refuse A S3 acknowledgement")?;
     assert!(error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Archive(_)
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Archive(_))
     ));
     let status = base.h.controllers[0]
         .archive_status(base.h.route.history)?

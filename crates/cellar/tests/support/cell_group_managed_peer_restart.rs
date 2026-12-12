@@ -3,6 +3,7 @@
 //! A stopped peer's authenticated endpoint remains in the managed directory.
 
 use super::*;
+use cellar::raft::hosting::{FleetNodeState, NodeRaft, RaftCellsOperator};
 
 pub async fn run(rooted: bool) -> Result<()> {
     let first = Fixture::new(rooted).await?;
@@ -18,9 +19,12 @@ pub async fn run(rooted: bool) -> Result<()> {
             let node = nodes.last().context("new managed peer")?;
             let (config, services) = fixture.config(node, LogOpenMode::Create, 24).await?;
             addresses.push(config.peers[0].control_address);
-            let host = node.start_raft_cells(config, services).await?;
+            let host = NodeRaft::new(node)
+                .start_raft_cells(config, services)
+                .await?;
             previous.push(
-                host.observe_node(TIMEOUT)
+                RaftCellsOperator::new(&host)
+                    .observe_node(TIMEOUT)
                     .await?
                     .fleet_boot
                     .context("original boot")?,
@@ -47,11 +51,11 @@ pub async fn run(rooted: bool) -> Result<()> {
             .config_with_control_candidate(node, LogOpenMode::Resume, 25, Some(candidate))
             .await?;
         let selected = config.peers[0].control_address;
-        let host = node
+        let host = NodeRaft::new(node)
             .start_raft_cells(config, services)
             .await
             .context("retained boot after foreign loopback port reuse")?;
-        let view = host.observe_node(TIMEOUT).await?;
+        let view = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
         let boot = view.fleet_boot.context("retained boot")?;
         hosts.push(host);
         ensure!(
@@ -88,7 +92,7 @@ pub async fn run(rooted: bool) -> Result<()> {
     }
     for host in hosts {
         let result = async {
-            let report = host.close().await?;
+            let report = RaftCellsOperator::new(&host).close().await?;
             ensure!(report.groups_total == 0);
             ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
             Ok::<_, anyhow::Error>(())

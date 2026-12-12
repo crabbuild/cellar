@@ -2,6 +2,8 @@
 
 //! A complete backend outage bounds Quorum admission without inventing S3 proof.
 use super::*;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use raft::Storage as _;
 use std::path::PathBuf;
 
@@ -292,7 +294,10 @@ async fn run(
         .err()
         .context("cold ingress must refuse unavailable discovery")?;
     assert!(!error.ambiguous);
-    assert!(matches!(*error.cause, CellDispatchError::Routing(_)));
+    assert!(matches!(
+        dispatch_fault(&error.cause),
+        Some(DispatchFault::Routing(_))
+    ));
     assert!(cold_store.gets.load(Ordering::SeqCst) > cold_gets);
     assert_eq!(h.calls.load(Ordering::SeqCst), 1);
     drop(cold);
@@ -394,8 +399,10 @@ async fn run(
         .context("retention ceiling must refuse new command")?;
     assert!(
         matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded
+            )))
         ),
         "retention ceiling refusal: {refused}"
     );
@@ -422,8 +429,8 @@ async fn run(
         .context("S3 output cannot settle during full outage")?;
     assert!(error.ambiguous);
     assert!(matches!(
-        error.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+        dispatch_fault(error.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
     ));
     assert_eq!(h.calls.load(Ordering::SeqCst) as u64, OFFLINE_COMMANDS);
     assert!(
@@ -451,12 +458,14 @@ async fn run(
         .context("stored S3 minimum survives caller downgrade")?;
     assert!(downgraded.ambiguous);
     assert!(matches!(
-        downgraded.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+        dispatch_fault(downgraded.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
     ));
     assert_eq!(h.calls.load(Ordering::SeqCst) as u64, OFFLINE_COMMANDS);
 
     let checkpoints = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    // Capture reads the durable root, which follows lazily applied mutations.
+    h.fixture.persist_roots(h.route.history).await?;
     let source = h.fixture.runtimes[0]
         .capture_checkpoint(h.route.history, &checkpoints)
         .await?;
@@ -550,6 +559,7 @@ async fn run(
     h.fixture.runtimes[0]
         .publish_checkpoint(h.route.history, prepared)
         .await?;
+    h.fixture.persist_roots(h.route.history).await?;
     for node in 0..3 {
         if node != 0 {
             controller::wait_for(async || Ok(checkpoints.usage().sources == 0)).await?;

@@ -4,8 +4,8 @@
 
 `primitive_compare.py` measures the public SQL, KV and Queue bindings against
 shared local RustFS. Each case launches three independent node containers, each
-limited to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
-have separate containers, each also limited to 1 vCPU and 2 GiB. CPU sets isolate
+limited by default to **1 vCPU, 2 GiB RAM and no additional swap**. RustFS and the load client
+have separate containers, each also limited to 1 vCPU and 2 GiB. By default, CPU sets isolate
 the three nodes (0–2), store (3) and client (4). The Colima VM needs at least five
 CPUs and 11 GiB available memory; the measured VM capacity is recorded.
 
@@ -45,6 +45,21 @@ Bucket/Fleet receive the same binding population and requests. Each case gets a
 fresh RustFS process, data volume and bucket. The runner waits for
 [storage/IAM readiness](https://docs.rustfs.com/en/operations/status-check) at
 `/health/ready` before issuing S3 mutations. Failed resources remain retained.
+
+For a matched same-group append experiment, use one `kv` case in
+`raft-quorum`, place all test cells in one group, and pass
+`--concurrency 1 4 16 --raft-write-metrics`. Build each arm with the same
+runner and instrumentation. The runner samples all three voters immediately
+before and after each write window. It retains engine file syncs per
+acknowledged write, settlement and append-wait histograms, acknowledgement
+p99, and retained entries per group at both boundaries.
+
+Pass `--data-mounts VOTER1 VOTER2 VOTER3 RUSTFS` with four fresh, empty directories
+on the Docker host. The runner verifies that each is on a distinct block device
+and records the device and filesystem. Use fresh directories for each arm.
+Guest loop devices backed by the same physical disk support a local diagnostic.
+For a physical-disk comparison, provision separate physical devices for the
+voters and RustFS and keep other jobs off those devices.
 
 The explicit comparison policy uses one host executor thread and one core
 executor thread per node, a five-second actor operation deadline and a
@@ -362,6 +377,49 @@ profile records the value as `raft_archive_reuse_bytes`, and each node's
 initialization profile records the bank and its reuse limit as
 `archiveReuseBytes` and `archiveObjectReuses`. See
 [archive verification reuse](../../docs/design/multi-raft/cell-groups/archive-verification-reuse.md).
+
+`--archive-background-interval-ms N` (10–60000) controls how soon the same Raft
+group can start another quiet background archive turn. The primitive harness
+defaults to 2000 ms. A new foreground S3 cohort can bypass one coalescing
+delay. Other groups can keep the background lane occupied. The runner
+requires every voter to report an explicit override and records it as
+`raft_archive_background_interval_ms` in the run profile.
+
+To test lease renewal under background archive load, run the same immutable
+image twice on the same otherwise idle VM with fresh per-run volumes. Use the
+following arguments with `INTERVAL=2000` and `INTERVAL=60000`, using a fresh
+output directory for each. Repeat in the reverse arm order when comparing
+performance.
+
+```sh
+python3 tools/perf/primitive_compare.py \
+  --context "$CONTEXT" --image "$IMAGE" --output "$OUTPUT" \
+  --families workflow --modes raft-quorum --entities 1024 --cells-per-group 64 \
+  --concurrency 1 4 16 --repetitions 1 --seconds 30 --warmup 5 \
+  --archive-background-interval-ms "$INTERVAL" \
+  --archive-reuse-bytes 134217728 --lease-trace --trace cellar::raft::group_archive \
+  --continue-after-failure
+```
+
+Compare matching windows by setup and completed population. Use each load
+window's wall-clock timestamps and the resource samples' observation times to
+align guest logs and host samples, allowing for clock skew. Compare renewal
+latency, deadline overrun, headroom, ambiguous or rejected renewals and fences
+on every voter. Compare RustFS I/O pressure, CPU pressure and block I/O. Archive
+launches with zero waiters and archive GET bytes per committed entry show
+whether the interval reduced work. Check the final observed archive debt,
+including lag entries and retained bytes, beside the exact Workflow outcome
+ledger. Treat changed phase coverage, missing pressure counters and a later
+failing window as limits on the comparison.
+
+The Workflow workload uses quorum acknowledgements. Run
+`native_cell_groups_archive_controller::s3_commands_require_exact_archived_results`
+and `s3_foreground_progresses_during_background_publication` for the foreground
+S3 contract. The separate native-node
+`filesystem_s3_socket_stalls_fence_unproven_writes_and_refuse_failed_recovery`
+control requires a private loopback S3 bucket and credentials. It checks that
+a real transport stall still fences the owner with an unproven write and a
+failed recovery refuses admission.
 
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock

@@ -3,6 +3,8 @@
 //! Dependent SDK dispatch waits for its source's exact durability proof.
 
 use super::*;
+use cellar::raft::hosting::{NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 type ChildCall = futures_util::future::BoxFuture<
     'static,
@@ -92,8 +94,8 @@ impl Cell for Dependent {
                     ensure!(
                         !error.ambiguous
                             && matches!(
-                                error.cause.as_ref(),
-                                CellDispatchError::Runtime(RuntimeError::Overloaded)
+                                dispatch_fault(error.cause.as_ref()),
+                                Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                             )
                     );
                     anyhow::bail!("roll back oversized child admission")
@@ -169,8 +171,8 @@ impl Cell for Dependent {
                         ensure!(
                             !error.ambiguous
                                 && matches!(
-                                    error.cause.as_ref(),
-                                    CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                                    dispatch_fault(error.cause.as_ref()),
+                                    Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                                 )
                         );
                         json!({"expired":true})
@@ -313,7 +315,7 @@ async fn cursor_images_released(hosts: &[RaftCells]) -> Result<()> {
         loop {
             let mut retained = false;
             for host in hosts {
-                let usage = host
+                let usage = RaftCellsOperator::new(host)
                     .resource_usage()
                     .serving_images
                     .extents
@@ -335,8 +337,8 @@ fn first_gate_snapshot(hosts: &[RaftCells], calls: &AtomicUsize) -> serde_json::
         .iter()
         .enumerate()
         .map(|(node, host)| {
-            let usage = host.resource_usage();
-            let performance = host.performance();
+            let usage = RaftCellsOperator::new(host).resource_usage();
+            let performance = RaftCellsOperator::new(host).performance();
             let counters: std::collections::BTreeMap<_, _> = performance
                 .counters
                 .into_iter()
@@ -478,14 +480,14 @@ async fn run_with_store(
             // Routing is not permission. Grant each current peer boot explicitly.
             for host in &cluster.hosts {
                 for peer in &cluster.peers {
-                    if peer.node != host.identity().node {
-                        host.grant_query_origin(NamespaceQueryOrigin {
+                    if peer.node != RaftCellsOperator::new(host).identity().node {
+                        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
                             cluster: group.cluster,
                             namespace: group.namespace,
                             revision: 1,
                             peer: peer.clone(),
                         })?;
-                        host.grant_command_origin(NamespaceCommandOrigin {
+                        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
                             cluster: group.cluster,
                             namespace: group.namespace,
                             revision: 1,
@@ -688,7 +690,7 @@ async fn run_with_store(
                     );
                     cellar::asyncrt::timeout(TIMEOUT, async {
                         loop {
-                            let usage = cluster.hosts[leader].resource_usage();
+                            let usage = RaftCellsOperator::new(&cluster.hosts[leader]).resource_usage();
                             if usage.sql.context("SQL writer accounting")?.active_cells == 0 {
                                 if rooted {
                                     ensure!(usage.serving_images.extents.context("extent image accounting")?.workspaces != 0,
@@ -700,7 +702,7 @@ async fn run_with_store(
                         }
                     }).await.context("read cursor did not release writer admission before fencing")??;
                     let next = (leader + 1) % 3;
-                    let handle = cluster.hosts[leader].group(group)?;
+                    let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                     let deadline = cellar::asyncrt::mono_ms() + u64::try_from(TIMEOUT.as_millis())?;
                     let remaining = || -> Result<Duration> {
                         Ok(Duration::from_millis(deadline.checked_sub(cellar::asyncrt::mono_ms())
@@ -730,7 +732,7 @@ async fn run_with_store(
                     }
                     cellar::asyncrt::timeout(TIMEOUT, async {
                         loop {
-                            let status = cluster.hosts[next].group(group)?.status().await?;
+                            let status = RaftCellsOperator::new(&cluster.hosts[next]).group(group)?.status().await?;
                             if status.ready && status.leader == Some(next as u64 + 1) {
                                 break Ok::<_, anyhow::Error>(());
                             }
@@ -785,10 +787,7 @@ async fn run_with_store(
                 .await
                 .expect_err("admitted callback Busy");
             retain_failure("admitted-busy", &error);
-            ensure!(matches!(
-                error.cause.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Busy)
-            ));
+            ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Busy))));
             ensure!(calls.load(Ordering::Acquire) == 6);
             ensure!(value(&source, 233).await? == 14);
             if rooted {

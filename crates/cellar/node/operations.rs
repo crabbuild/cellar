@@ -2,7 +2,7 @@
 
 //! Host-owned stop receipts. These observations never grant cell authority.
 use crate::bucket::Bucket;
-use crate::management::{StopMode, StopProof, StopReceipt};
+use crate::fleet::management::{StopMode, StopProof, StopReceipt};
 use crate::node_lifecycle::NodeOutcome;
 use anyhow::{ensure, Context, Result};
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,8 @@ impl NodeOperations {
     /// Reserve once before the first storage await. Cancellation leaves an
     /// uncertain request reserved; it cannot authorize a second stop operation.
     pub(crate) async fn begin(&self, operation_id: &str, mode: StopMode) -> Result<StopReceipt> {
-        let key = crate::management::receipt_key(&self.node, &self.generation, operation_id)?;
+        let key =
+            crate::fleet::management::receipt_key(&self.node, &self.generation, operation_id)?;
         let now = crate::ownership_store::now_ms();
         let receipt = StopReceipt {
             version: 1,
@@ -121,8 +122,11 @@ impl NodeOperations {
     }
 
     async fn publish(&self, receipt: &StopReceipt) -> Result<()> {
-        let key =
-            crate::management::receipt_key(&self.node, &self.generation, &receipt.operation_id)?;
+        let key = crate::fleet::management::receipt_key(
+            &self.node,
+            &self.generation,
+            &receipt.operation_id,
+        )?;
         for _ in 0..3 {
             let (bytes, token) = self
                 .bucket

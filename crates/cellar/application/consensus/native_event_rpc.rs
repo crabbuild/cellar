@@ -22,6 +22,9 @@ pub(crate) enum Authority {
     Name(event_stream::name_resolution::NameAuthority),
     Catalog(crate::runtime::rpc_authority::CatalogAuthority),
     Sandbox(crate::application::sandbox_catalog::shared::Authority),
+    /// Outbox administration of the owning cell itself. It carries no binding
+    /// name and never selects an event service.
+    Source(crate::runtime::SourceAuthority),
 }
 
 impl From<event_stream::Authority> for Authority {
@@ -43,6 +46,11 @@ impl Authority {
         name: Option<&str>,
         method: &str,
     ) -> Result<()> {
+        if let Self::Source(authority) = self {
+            authority.validate_target(scope, method)?;
+            ensure!(name.is_none(), "source operator RPC names a binding");
+            return Ok(());
+        }
         let expected_name = self.target_name(scope, method)?;
         ensure!(
             name == Some(expected_name.as_str()),
@@ -53,6 +61,7 @@ impl Authority {
 
     pub(crate) fn target_name(&self, scope: &str, method: &str) -> Result<String> {
         Ok(match self {
+            Self::Source(_) => anyhow::bail!(CommandFailure::UnsupportedCapability),
             Self::Event(authority) => {
                 event_stream::validate_target(scope, authority)?;
                 authority.validate_operator_target(scope, method)?;
@@ -74,13 +83,19 @@ impl Authority {
         })
     }
 
-    pub(crate) fn install(self, context: &mut crate::application::Context) {
+    /// A source authority is not installed: it replaces the application turn.
+    pub(crate) fn install(
+        self,
+        context: &mut crate::application::Context,
+    ) -> Option<crate::runtime::SourceAuthority> {
         match self {
             Self::Event(authority) => context.event_authority = Some(authority),
             Self::Name(authority) => context.name_authority = Some(authority),
             Self::Catalog(authority) => context.catalog_authority = Some(authority),
             Self::Sandbox(authority) => context.sandbox_authority = Some(authority),
+            Self::Source(authority) => return Some(authority),
         }
+        None
     }
 }
 
@@ -203,6 +218,13 @@ fn request_parts(input: &[u8]) -> Result<(Header, &[u8])> {
     let header: Header = serde_json::from_slice(header)?;
     validate_method(&header.method)?;
     Ok((header, rpc))
+}
+
+/// The method an encoded request names, for the qualification reply-loss
+/// probe's evidence. Only the header is decoded.
+#[cfg(feature = "qualification-sql-reply-loss")]
+pub(crate) fn method(input: &[u8]) -> Option<String> {
+    request_parts(input).ok().map(|(header, _)| header.method)
 }
 
 /// Probe an exact provisioning receipt without decoding the large definition

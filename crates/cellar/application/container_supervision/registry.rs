@@ -264,6 +264,17 @@ impl Application for Supervised {
         self.application.filesystem_policy(class)
     }
 
+    fn event_log_policy(&self, class: &str) -> Option<crate::application::event_log::Policy> {
+        self.application.event_log_policy(class)
+    }
+
+    fn cell_storage_capabilities(
+        &self,
+        class: &str,
+    ) -> Option<crate::application::cell_storage::Capabilities> {
+        self.application.cell_storage_capabilities(class)
+    }
+
     fn sandbox_executor(
         &self,
         class: &str,

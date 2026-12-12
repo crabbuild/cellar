@@ -5,6 +5,7 @@ use super::histories::{catalog_error, validate_request};
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::cell_groups::RangeDirectory;
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::{cell_group::GroupHistory, consensus::NodeId};
 
 impl FleetCatalog {
@@ -57,7 +58,7 @@ impl FleetCatalog {
         if !source
             .members
             .iter()
-            .any(|member| member.node == observer.identity().node.bytes())
+            .any(|member| member.node == RaftCellsOperator::new(observer).identity().node.bytes())
         {
             return Err(FleetCatalogError::Conflict);
         }
@@ -68,7 +69,7 @@ impl FleetCatalog {
                 .run(deadline.remaining()?, self.host_from(&current, node))
                 .await?
                 .boot_binding()?;
-            let sample = observer
+            let sample = RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(node, current.revision(), deadline.remaining()?)
                 .await
                 .map_err(FleetCatalogError::Observation)?;

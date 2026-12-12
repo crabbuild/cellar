@@ -2,9 +2,10 @@
 
 //! Real TLS output proofs, original deadlines and physical response ownership.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
-    CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
-    CellRemoteReceiptResponse,
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellar::raft::verification::cell_groups::{
+    dispatch_fault, CellCommandGateway, CellRemoteCommandResponse, CellRemoteEnrollmentResponse,
+    CellRemoteReceiptResponse, DispatchFault,
 };
 #[path = "cell_group_s3_remote_wire.rs"]
 mod wire;
@@ -28,7 +29,7 @@ impl Remote {
             .install_cell_query_group(h.fixture.tcp_route(h.route.history)?)?;
         router.grant(&h.fixture, 1)?;
         h.fixture.transports[0].grant_command_origin(
-            cellar::application::consensus::NamespaceCommandOrigin {
+            cellar::raft::hosting::NamespaceCommandOrigin {
                 cluster: h.route.history.cluster,
                 namespace: h.route.history.namespace,
                 revision: 1,
@@ -59,9 +60,7 @@ impl Remote {
         Ok(h.fixture.transports[0].install_cell_command_gateway(
             dispatcher,
             h.controllers[0].clone(),
-            cellar::application::consensus::verification::cell_groups::CellGroupNamespaceStorage::new(
-                options,
-            )?,
+            cellar::raft::verification::cell_groups::CellGroupNamespaceStorage::new(options)?,
         )?)
     }
 
@@ -302,10 +301,10 @@ pub(crate) async fn s3_remote_outputs(rooted: bool, store: Arc<dyn ObjectStore>)
     assert!(!error.ambiguous, "unbound remote S3 command: {error}");
     let id = error.command;
     assert!(matches!(
-        *error.cause,
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(&error.cause),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
     assert!(receipt(&h, &remote, false, Durability::S3).await.is_err());
     assert!(enrollment(&h, &remote, Durability::S3).await.is_err());
@@ -344,10 +343,10 @@ pub(crate) async fn s3_remote_outputs(rooted: bool, store: Arc<dyn ObjectStore>)
     assert!(error.ambiguous);
     assert_eq!(error.command, id);
     assert!(matches!(
-        *error.cause,
-        CellDispatchError::Execution(ExecutionError::Refused(
+        dispatch_fault(&error.cause),
+        Some(DispatchFault::Execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability
-        ))
+        )))
     ));
     assert_eq!(h.calls.load(Ordering::SeqCst), 1);
     assert_eq!(h.initializations.load(Ordering::SeqCst), 0);

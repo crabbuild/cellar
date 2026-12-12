@@ -6,11 +6,14 @@
 mod manifest_pages;
 
 use anyhow::{Context, Result};
-use cellar::application::consensus::verification::cell_groups::GroupRoute;
-use cellar::application::consensus::{
-    verification::{cell_groups::*, *},
-    *,
+use cellar::application::consensus::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, GroupEntryLimits,
+    ImageCommitment, InitialMember, LogOpenMode, LtxImage, ManifestLimits, RaftRuntimeOptions,
+    ReplicaLogOptions, RouteEpoch, RuntimeError,
 };
+use cellar::raft::verification::cell_groups::GroupRoute;
+use cellar::raft::verification::{cell_groups::*, *};
 use cellar::sdk::ExecutionDomain;
 use cellar_ltx::{
     apply::{ImageState, ImageUpdate, LtxSegment},
@@ -362,6 +365,16 @@ impl Cluster {
     }
 
     async fn drive_partition(&mut self, isolated: bool, excluded: Option<usize>) -> Result<()> {
+        self.drive_with_flush(isolated, excluded, true).await
+    }
+
+    async fn drive_with_flush(
+        &mut self,
+        isolated: bool,
+        excluded: Option<usize>,
+        idle_flush: bool,
+    ) -> Result<()> {
+        let mut flushed = vec![None; self.voters.len()];
         for _ in 0..2000 {
             let mut progress = false;
             for (n, voter) in self.voters.iter_mut().enumerate() {
@@ -393,15 +406,24 @@ impl Cluster {
                                 .complete_apply(apply.ticket, prepared)?;
                         }
                     }
-                    CellGroupEffect::Applied { ticket, manifest } => {
+                    CellGroupEffect::Applied {
+                        ticket,
+                        manifest,
+                        durable,
+                    } => {
                         assert_eq!(ticket.position(), manifest.position());
-                        assert_eq!(
-                            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
-                            Some(manifest.as_ref())
-                        );
+                        let persisted = voter.log.cell_groups()?[0].group_manifest()?;
+                        if durable {
+                            assert_eq!(persisted.as_ref(), Some(manifest.as_ref()));
+                        } else {
+                            let persisted = persisted.expect("durable root");
+                            assert!(persisted.position().index < manifest.position().index);
+                            assert_eq!(persisted.route(), manifest.route());
+                        }
                     }
                     CellGroupEffect::CheckpointInstalled { manifest }
-                    | CellGroupEffect::CheckpointPublished { manifest } => {
+                    | CellGroupEffect::CheckpointPublished { manifest }
+                    | CellGroupEffect::RootPersisted { manifest } => {
                         assert_eq!(
                             voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
                             Some(manifest.as_ref())
@@ -429,6 +451,23 @@ impl Cluster {
                     Ok(()) => progress = true,
                     Err(RuntimeError::NotReady) => self.network.push_back(message),
                     Err(error) => return Err(error.into()),
+                }
+            }
+            // An idle production owner flushes its lazily applied root on the
+            // next tick. Quiescence stands in for that tick, once per root.
+            if !progress && idle_flush {
+                for (n, voter) in self.voters.iter_mut().enumerate() {
+                    if excluded == Some(n) {
+                        continue;
+                    }
+                    let owner = voter.owner.as_mut().unwrap();
+                    let applied = owner.manifest().marker().clone();
+                    let durable = voter.log.cell_groups()?[0].group_manifest()?;
+                    if durable.as_ref() != Some(&applied) && flushed[n].as_ref() != Some(&applied) {
+                        owner.persist_root()?;
+                        flushed[n] = Some(applied);
+                        progress = true;
+                    }
                 }
             }
             // A bounded receiver may refuse messages until a held apply settles.

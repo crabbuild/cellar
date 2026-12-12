@@ -2,6 +2,7 @@
 
 //! Real source collection preserves colocated child serving and retained restart.
 use super::*;
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator};
 
 pub(super) async fn expect_refusal(
     endpoint: &RaftFleetControl,
@@ -91,8 +92,8 @@ pub(super) async fn collect(
 }
 
 async fn assert_collected(host: &RaftCells, history: GroupHistory, colocated: bool) -> Result<()> {
-    let sample = host
-        .inspect_peer_physical_inventory(host.identity().node, 1, TIMEOUT)
+    let sample = RaftCellsOperator::new(host)
+        .inspect_peer_physical_inventory(RaftCellsOperator::new(host).identity().node, 1, TIMEOUT)
         .await?;
     ensure!(
         sample.view.registered_histories == u32::from(colocated)
@@ -107,10 +108,10 @@ async fn assert_collected(host: &RaftCells, history: GroupHistory, colocated: bo
         .group_history(&history)
         .is_none());
     ensure!(matches!(
-        host.group(history),
-        Err(cellar::application::consensus::RuntimeError::NotFound)
+        RaftCellsOperator::new(host).group(history),
+        Err(cellar::raft::hosting::RuntimeError::NotFound)
     ));
-    ensure!(!host.is_closed());
+    ensure!(!RaftCellsOperator::new(host).is_closed());
     Ok(())
 }
 
@@ -128,7 +129,13 @@ pub(super) async fn retained_restart(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    ensure!(old.close().await?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
+    ensure!(
+        RaftCellsOperator::new(&old)
+            .close()
+            .await?
+            .mutation_outcomes
+            == MutationOutcomes::NoUnresolvedLocalProducers
+    );
     drop(old);
     let fixture = &cluster.fixtures[0];
     let node = managed_fixture::start_node(
@@ -140,7 +147,9 @@ pub(super) async fn retained_restart(
     let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 91).await?;
     managed_fixture::archives::configure(&mut config);
     cluster.peers[0] = config.peers[0].clone();
-    let host = node.start_raft_cells(config, services).await?;
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
     cluster.nodes.insert(0, node);
     cluster.hosts.insert(0, host.clone());
     let endpoint = Box::pin(control(cluster, rooted, roots))

@@ -3,10 +3,11 @@
 //! Retained event metadata selects history without a redundant name barrier.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 fn count(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     cluster.hosts.iter().try_fold(0, |total, host| {
-        let sample = host.performance();
+        let sample = RaftCellsOperator::new(host).performance();
         ensure!(sample.available && !sample.saturated);
         let value = sample
             .counters
@@ -46,6 +47,10 @@ pub async fn qualify(real: bool) -> Result<()> {
         let mut fixture =
             Fixture::with_definition_policies(rooted, definitions, app, store.clone()).await?;
         fixture.configuration = Some(configuration);
+        // The producer, broker and catalog namespaces share the fixture's 16-MiB
+        // bank with their invocation, binding-proof and route banks. Default
+        // 4-MiB directory caches overflow it before the host finishes startup.
+        fixture.directory_cache_bytes = Some(2 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 16 * 1024;
         fixture.effects = Some(RaftEffectOptions {
@@ -82,7 +87,8 @@ pub async fn qualify(real: bool) -> Result<()> {
                 // This warms no namespace range cache or logical-name selection.
                 for host in &cluster.hosts {
                     for history in [cluster.history, stream, catalog] {
-                        host.group(history)?
+                        RaftCellsOperator::new(host)
+                            .group(history)?
                             .quorum_membership(TIMEOUT)
                             .await
                             .context("post-restart metadata group quorum")?;
@@ -135,7 +141,7 @@ pub async fn qualify(real: bool) -> Result<()> {
             }
         }
         for host in &cluster.hosts {
-            if let Err(error) = host.close().await {
+            if let Err(error) = RaftCellsOperator::new(host).close().await {
                 cleanup.push(error.to_string());
             }
         }

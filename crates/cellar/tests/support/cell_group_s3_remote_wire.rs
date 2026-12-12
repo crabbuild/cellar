@@ -3,6 +3,7 @@
 //! A deliberately slow independent TLS reader holds an actual response write.
 use super::super::super::super::network_probes::Connection;
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -333,11 +334,13 @@ pub(crate) async fn s3_remote_slow_delivery(
                 .err()
                 .context("held wire proof bounds S3 admission")?;
             assert!(matches!(
-                refused,
-                CellDispatchError::Runtime(RuntimeError::Overloaded)
-                    | CellDispatchError::Execution(ExecutionError::Refused(
-                        CommandFailure::Overloaded
-                    ))
+                dispatch_fault(&refused),
+                Some(
+                    DispatchFault::Runtime(RuntimeError::Overloaded)
+                        | DispatchFault::Execution(ExecutionError::Refused(
+                            CommandFailure::Overloaded
+                        ))
+                )
             ));
             drop(overloaded);
             assert!(written(&h)? > before, "real socket output entered");
@@ -362,7 +365,7 @@ pub(crate) async fn s3_remote_slow_delivery(
                         .is_err());
                     drop(connection);
                     h.fixture.transports[0].grant_command_origin(
-                        cellar::application::consensus::NamespaceCommandOrigin {
+                        cellar::raft::hosting::NamespaceCommandOrigin {
                             cluster: h.route.history.cluster,
                             namespace: h.route.history.namespace,
                             revision: 3,

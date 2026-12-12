@@ -3,7 +3,11 @@
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::sdk::consensus::verification::RootPrivateOptions;
+use cellar::raft::hosting::{
+    CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
+    NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,
+};
+use cellar::raft::verification::RootPrivateOptions;
 
 const WRITER_WORKSPACES: usize = 8;
 
@@ -271,6 +275,21 @@ pub async fn run() -> Result<()> {
         archive.max_reused_bytes = bytes;
     }
     let (reuse_bytes, object_reuses) = (archive.max_reused_bytes, archive.max_object_reuses);
+    match std::env::var("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS") {
+        Ok(value) => {
+            let interval = value
+                .parse()
+                .context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS")?;
+            ensure!(
+                (10..=60_000).contains(&interval),
+                "archive background interval must be 10-60000 ms"
+            );
+            archive.background_interval_ms = interval;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(error).context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS"),
+    }
+    let archive_background_interval = archive.background_interval_ms;
     // Matched overload experiments may shorten the actor operation deadline,
     // which bounds each public request and its binding calls.
     let operation_ms = match std::env::var("CELLAR_PERF_OPERATION_DEADLINE_MS") {
@@ -297,7 +316,8 @@ pub async fn run() -> Result<()> {
         "extentWriterWorkspaces":inventory.max_workspaces,
         "maxCallbacks":shared.controller.max_callbacks,
         "maxParallelApply":shared.controller.max_parallel_apply,
-        "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,"layout":layout.json(placement)});
+        "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,
+        "archiveBackgroundIntervalMs":archive_background_interval,"layout":layout.json(placement)});
     let initialize = std::env::var("RAFT_INITIALIZE").as_deref() == Ok("1");
     ensure!(!initialize || i == 1, "initialization owner");
     raft_setup::prepare(
@@ -354,7 +374,7 @@ async fn convergence(
     let position = |position: LogPosition| serde_json::json!({"index": position.index.get(), "term": position.term.get()});
     let mut groups = Vec::with_capacity(layout.groups.len());
     for group in &layout.groups {
-        let observed = service
+        let observed = RaftCellsOperator::new(service)
             .group(group.history)?
             .observe(Duration::from_secs(5))
             .await?;
@@ -494,7 +514,7 @@ async fn serve(
             catalog:raft_setup::catalog_options(),namespaces:vec![namespace(&layout,schema)?],
             groups:layout.groups.iter().map(|group|RaftGroupAssignment{history:group.history,placement:RaftGroupPlacement::Replica}).collect(), peers,host };
         raft.infrastructure.log.max_groups=layout.groups.len();raft.infrastructure.consensus.max_groups=layout.groups.len();
-        let service = node.start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
+        let service = NodeRaft::new(&node).start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
             versions:VersionKeys::new(VersionSigningKey::new([29;32],u64::MAX)?,vec![],Duration::from_secs(86400))? }).await?;
         // Wider populations get one additional second per frozen cell.
         let setup = Duration::from_secs(180 + u64::try_from(layout.total)?);
@@ -513,7 +533,7 @@ async fn serve(
                 }
                 let result:Result<()> = async {
                     let selected=layout.groups.get(ordinal).context("group outside population")?;
-                    let group=service.group(selected.history)?;
+                    let group=RaftCellsOperator::new(&service).group(selected.history)?;
                     let observed=group.observe(Duration::from_secs(5)).await?;
                     let target=MemberId::new((ordinal % 3 + 1) as u64)?;
                     ensure!(observed.status.ready && observed.status.leader==Some(u64::from(i)),"only ready local leader can balance");
@@ -533,10 +553,11 @@ async fn serve(
                 let result:Result<_> = async {
                     let mut groups=Vec::new();
                     for group in &layout.groups {
-                        let status=service.group(group.history)?.observe(Duration::from_secs(5)).await?;
-                        groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,"term":status.status.term.get()}));
+                        let status=RaftCellsOperator::new(&service).group(group.history)?.observe(Duration::from_secs(5)).await?;
+                        groups.push(serde_json::json!({"leader":status.status.leader,"ready":status.status.ready,"cells":status.cells,
+                            "term":status.status.term.get(),"retained_entries":status.retained_entries}));
                     }
-                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":service.performance()}))
+                    Ok(serde_json::json!({"node":i,"profile":profile,"groups":groups,"resources":resource_snapshot(&service).await?,"performance":RaftCellsOperator::new(&service).performance()}))
                 }.await;
                 match result {Ok(value)=>(axum::http::StatusCode::OK,axum::Json(value)),Err(error)=>(axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:#}")})))}
             }
@@ -569,7 +590,7 @@ async fn serve(
         .await;
     admin.abort();
     let _ = admin.await;
-    let report = service
+    let report = RaftCellsOperator::new(&service)
         .close()
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;

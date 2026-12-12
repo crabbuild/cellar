@@ -5,9 +5,14 @@
 mod configuration;
 mod effects;
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::ExecutionError;
 use cellar::engine_api::{Compat, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
+use cellar::raft::hosting::{
+    CatalogOptions, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{
     path::{Path, PathBuf},
@@ -121,7 +126,7 @@ async fn leader(services: &[Option<RaftCells>], receiver: bool) -> Result<usize>
         loop {
             for (index, service) in services.iter().enumerate() {
                 let Some(service) = service else { continue };
-                if service
+                if RaftCellsOperator::new(service)
                     .group(effects::group(receiver)?)?
                     .status()
                     .await
@@ -172,14 +177,12 @@ async fn write_with_client(
         // only this same command identity, contract and input until the
         // original deadline. A definite pre-submission readiness refusal also
         // retains this identity/input; no error is interpreted as rollback.
-        if !matches!(&result, Err(error) if matches!(error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
-                | CellDispatchError::Execution(ExecutionError::Busy
-                    | ExecutionError::Refused(CommandFailure::Overloaded)))
-                || (!error.ambiguous && matches!(error.cause.as_ref(),
-                    CellDispatchError::Runtime(RuntimeError::NotReady | RuntimeError::NotLeader))))
-            || tokio::time::Instant::now() >= deadline
-        {
+        let retry = result.as_ref().is_err_and(|error| {
+            error.cause.is_overloaded()
+                || error.cause.refusal() == Some(&CommandFailure::Overloaded)
+                || (!error.ambiguous && (error.cause.is_not_ready() || error.cause.is_not_leader()))
+        });
+        if !retry || tokio::time::Instant::now() >= deadline {
             return Ok(result?);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -195,7 +198,7 @@ async fn drain(services: &mut [Option<RaftCells>], nodes: &mut [Option<Node>]) -
         failed |= node.shutdown(ShutdownMode::Preserve).await.is_err();
     }
     for service in services.iter_mut().filter_map(Option::take) {
-        failed |= !matches!(service.close().await,Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
+        failed |= !matches!(RaftCellsOperator::new(&service).close().await,Ok(report) if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers && report.groups.iter().all(|group| !group.failed));
     }
     ensure!(
         !failed,
@@ -247,7 +250,7 @@ async fn main() -> Result<()> {
         for (index,listeners) in listeners.into_iter().enumerate() {
             let node=nodes[index].as_ref().context("node")?;let log_dir=node.info().data_dir.join("raft");
             let mode=if log_dir.exists(){LogOpenMode::Resume}else{LogOpenMode::Create};
-            let service=node.start_raft_cells(RaftCellsConfig{infrastructure:NodeRaftConfig{log:ReplicaLogOptions::new(log_dir,peers[index].node,peers[index].disk,peers[index].process,mode),consensus:RaftRuntimeOptions{tick_interval_ms:Some(30),..Default::default()},transport:TransportOptions::default()},catalog:CatalogOptions{prefix:"demo/raft-effects".into(),..Default::default()},namespaces:configuration::namespaces(definitions[0].1)?,groups:[false,true].into_iter().map(|receiver|Ok(RaftGroupAssignment{history:effects::group(receiver)?,placement:RaftGroupPlacement::Replica})).collect::<Result<_>>()?,peers:peers.clone(),query_origins:vec![],command_origins:vec![],host:RaftHostOptions{max_groups:2,max_input_bytes:64*1024,effects:Some(RaftEffectOptions{interval_ms:20,..Default::default()}),..Default::default()},shared:configuration::limits()},RaftCellsServices{recovery:None,listeners,tls:tls.clone(),store:store.clone(),application:definitions[index].0.clone(),versions:VersionKeys::new(VersionSigningKey::new([53;32],u64::MAX)?,vec![],Duration::from_secs(86400))?}).await?;
+            let service=NodeRaft::new(node).start_raft_cells(RaftCellsConfig{infrastructure:NodeRaftConfig{log:ReplicaLogOptions::new(log_dir,peers[index].node,peers[index].disk,peers[index].process,mode),consensus:RaftRuntimeOptions{tick_interval_ms:Some(30),..Default::default()},transport:TransportOptions::default()},catalog:CatalogOptions{prefix:"demo/raft-effects".into(),..Default::default()},namespaces:configuration::namespaces(definitions[0].1)?,groups:[false,true].into_iter().map(|receiver|Ok(RaftGroupAssignment{history:effects::group(receiver)?,placement:RaftGroupPlacement::Replica})).collect::<Result<_>>()?,peers:peers.clone(),query_origins:vec![],command_origins:vec![],host:RaftHostOptions{max_groups:2,max_input_bytes:64*1024,effects:Some(RaftEffectOptions{interval_ms:20,..Default::default()}),..Default::default()},shared:configuration::limits()},RaftCellsServices{recovery:None,listeners,tls:tls.clone(),store:store.clone(),application:definitions[index].0.clone(),versions:VersionKeys::new(VersionSigningKey::new([53;32],u64::MAX)?,vec![],Duration::from_secs(86400))?}).await?;
             services.push(Some(service));
         }
         routing.install(RaftNativeEffectSink::new((0..3).map(|index|cell(&services,index,true)).collect::<Result<_>>()?,Duration::from_millis(1000),60_000)?)?;
@@ -260,7 +263,7 @@ async fn main() -> Result<()> {
         write(&cell(&services,primary,false)?,contracts.0.clone(),vec![],1).await?;
         let input=7i64.to_be_bytes().to_vec();
         let first=write(&cell(&services,primary,false)?,contracts.1.clone(),input.clone(),2).await?;
-        let report=services[primary].take().context("primary service")?.close().await?;
+        let report=RaftCellsOperator::new(&services[primary].take().context("primary service")?).close().await?;
         nodes[primary].take().context("primary node")?.shutdown(ShutdownMode::Preserve).await?;
         let replacement=leader(&services,false).await?;ensure!(replacement!=primary);
         let retried=write(&cell(&services,replacement,false)?,contracts.1.clone(),input,2).await?;

@@ -1,6 +1,6 @@
 {
   "handlers": {
-    "events": ["fetch"],
+    "events": ["fetch", "queue"],
     "cells": {"StoragePeer": ["fetch"], "StorageProbe": ["fetch", "alarm"]},
     "initial_reads": {
       "StoragePeer": {"fetch": ["count", "storage-marker"]},

@@ -345,6 +345,15 @@ impl KvOperator {
             request,
             receipt_identity,
         });
+        if let Some(leader) = leader {
+            // The voter can still be completing an apply or checkpoint after the
+            // independent read proves the edit. The kill guard checks the exact
+            // term and history of the aligned leader once it is ready.
+            super::primitive_leader::settled(deployment, &[0, 1, 2], "kv", |_, ready| {
+                ready.member == leader + 1
+            })
+            .await?;
+        }
         Ok(())
     }
 

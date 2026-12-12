@@ -158,6 +158,24 @@ scheduler, command/result and source image capacity; a SQL-only profile refuses
 instead of receiving larger limits. This candidate still requires its public RF3
 and RustFS qualification; these API paths are not family acceptance evidence.
 
+The first activation runs under the node's operation deadline. If it fails or
+the deadline elapses, `Node::activate_event_resources` returns that error and
+the generation's readiness latch records it. The node's run loop waits on that
+latch, so the error ends the loop. Ending the loop closes the node's registered
+Raft host, so the node stops voting in every group it hosts, not only the event
+groups. Public ingress never opens: the loop accepts public connections and
+external ingress only after activation succeeds. The embedded node then shuts
+down its execution domain, and a later call fails with `node is closing`.
+Dropping the call before it returns has the same effect; the latch then
+records `event resource activation cancelled`. The daemon runs the same
+activation inside its run loop, so the same failure closes its Raft host and
+the daemon exits with the error. A failed reload leaves the node on its current
+generation. Activating an already active generation again, or calling
+`RaftCells::activate_event_generation`, returns the error without ending a run
+loop; that generation's event bindings refuse with `Unavailable` until an
+activation succeeds. [Node run loop](../../../../crates/cellar/node/driver.rs),
+[activation](../../../../crates/cellar/node/event_resources.rs)
+
 Reuse existing stream, subscription and catalog state machines. Qualify
 publication/read, lease fetch, inbox/sync/ack, retry/extend, configuration,
 retirement and operators. Long polling releases the writer between proven roots.

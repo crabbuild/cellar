@@ -578,7 +578,7 @@ impl CellGroupController {
         let work = {
             let mut registration = shared
                 .registration()
-                .map_err(super::CellDispatchError::Runtime)?;
+                .map_err(super::CellDispatchError::runtime)?;
             registration.work.take()
         };
         let _work = work;

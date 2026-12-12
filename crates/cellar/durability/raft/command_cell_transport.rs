@@ -9,7 +9,7 @@ use super::*;
 use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
-    CellRoutingLimits, EnrollmentRecord,
+    CellRoutingLimits, DispatchFailure, DispatchFault, EnrollmentRecord,
 };
 use crate::raft::leader_advice::MutationDisposition;
 use crate::raft::query_identity::QueryRoute;
@@ -843,10 +843,10 @@ impl State {
                                     disk: local.disk,
                                     process: local.process,
                                 };
-                                crate::sql_reply_loss_probe::observe_receipt(
+                                crate::raft::verification::sql_reply_loss_probe::observe_receipt(
                                     (source, &request.peer.replica, &request.cell),
                                     &call.request,
-                                    crate::sql_reply_loss_probe::ReceivedReceipt {
+                                    crate::raft::verification::sql_reply_loss_probe::ReceivedReceipt {
                                         durability: value.value.durability,
                                         minimum: value.minimum_durability,
                                         result: &value.value.value.result,
@@ -869,13 +869,13 @@ impl State {
                                     Err(error) => {
                                         if matches!(
                                             error.cause.as_ref(),
-                                            crate::raft::cell_groups::CellDispatchError::Runtime(
+                                            crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                                                 crate::raft::completion::RuntimeError::NotLeader
-                                            ) | crate::raft::cell_groups::CellDispatchError::Execution(
+                                            ))) | crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                                                 crate::raft::execution::ExecutionError::Refused(
                                                     CommandFailure::NotLeader { .. }
                                                 )
-                                            )
+                                            )))
                                         ) {
                                             self.suspect_cell_leader(
                                                 &request.route,
@@ -942,7 +942,7 @@ impl State {
     ) -> Result<super::query_replies::Reply, TransportError> {
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let probe = crate::sql_reply_loss_probe::matches_receipt(
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_receipt(
             (route_identity.0, &route_identity.1, &route_identity.2),
             &call.request,
         );
@@ -990,7 +990,10 @@ impl State {
         .await;
         #[cfg(feature = "qualification-sql-reply-loss")]
         let witness = probe.and_then(|probe| {
-            crate::sql_reply_loss_probe::completed_receipt(probe, result.as_ref().ok()?)
+            crate::raft::verification::sql_reply_loss_probe::completed_receipt(
+                probe,
+                result.as_ref().ok()?,
+            )
         });
         let reply =
             super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)?;
@@ -1026,7 +1029,7 @@ impl State {
             Arc::new(crate::raft::cell_groups::CellEnrollmentError {
                 creation: call.request.creation,
                 ambiguous,
-                cause: Box::new(CellDispatchError::Execution(
+                cause: Box::new(CellDispatchError::execution(
                     crate::raft::execution::ExecutionError::Refused(reason),
                 )),
             })
@@ -1149,14 +1152,11 @@ impl State {
         }
         let route_identity = route.decode_shared()?;
         #[cfg(feature = "qualification-sql-reply-loss")]
-        let probe = if admission == CommandAdmission::Binding {
-            crate::sql_reply_loss_probe::matches_command(
-                (route_identity.0, &route_identity.1, &route_identity.2),
-                &call.request,
-            )
-        } else {
-            None
-        };
+        let probe = crate::raft::verification::sql_reply_loss_probe::matches_command(
+            (route_identity.0, &route_identity.1, &route_identity.2),
+            admission,
+            &call.request,
+        );
         let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways
@@ -1267,7 +1267,7 @@ impl State {
         #[cfg(feature = "qualification-sql-reply-loss")]
         let drop_candidate = match (probe, &result, disposition) {
             (Some(probe), Ok(result), MutationDisposition::Applied) => {
-                crate::sql_reply_loss_probe::completed(probe, command, result)
+                crate::raft::verification::sql_reply_loss_probe::completed(probe, command, result)
             }
             _ => None,
         };
@@ -1289,7 +1289,9 @@ fn invocation_failure(
 ) -> CommandFailure {
     if matches!(
         error,
-        CellDispatchError::Execution(crate::raft::execution::ExecutionError::Uncertain)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            crate::raft::execution::ExecutionError::Uncertain
+        )))
     ) {
         return CommandFailure::Ambiguous { command };
     }
@@ -1299,11 +1301,15 @@ fn invocation_failure(
 fn command_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::execution::ExecutionError;
     match error {
-        CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Refused(failure),
+        ))) => failure.clone(),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        ))) => CommandFailure::NotLeader { leader: None },
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::Overloaded,
+        ))) => CommandFailure::Overloaded,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,
         _ => CommandFailure::Unavailable,
     }

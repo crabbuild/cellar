@@ -24,7 +24,7 @@ pub struct CellEnrollmentState {
 impl CellEnrollmentState {
     pub(crate) fn reserve_log(
         &self,
-        envelope: crate::application::consensus::EnvelopeLimits,
+        envelope: crate::raft::hosting::EnvelopeLimits,
     ) -> Result<Arc<super::log_retention::LogReservation>, RuntimeError> {
         self.group
             .log_retention()
@@ -94,21 +94,17 @@ impl CellEnrollmentState {
 
     pub fn check(&self) -> Result<(), RuntimeError> {
         let cache = self.group.read()?;
-        let current = cache
-            .group_manifest
-            .as_ref()
-            .ok_or(RuntimeError::NotReady)?;
+        let current = cache.serving_manifest().ok_or(RuntimeError::NotReady)?;
         let key = cell_routing_key(self.cell.namespace, &self.cell.cell);
         if !current.is_active()
             || self.term.get() == 0
             || cache.hard_state.term != self.term.get()
             || current.position().term != self.term
-            || current.position().index.get() > cache.hard_state.commit
+            || current.position().index.get() > cache.serving_commit()
             || current.route() != &self.route
             || !cache.membership.permits_group(self.group.identity())
             || cache
-                .manifest_pins
-                .as_ref()
+                .serving_pins()
                 .ok_or(RuntimeError::NotReady)?
                 .get(&key)
                 .map(|(leaf, _)| &leaf.enrollment)

@@ -58,6 +58,15 @@ impl RaftFleetFailure {
         }
     }
 
+    /// A read-only observation this server cannot answer; nothing was submitted.
+    pub fn unavailable(message: &str) -> Self {
+        Self {
+            code: RaftFleetFailureCode::Unavailable,
+            outcome: RaftFleetOutcome::NotSubmitted,
+            message: message.into(),
+        }
+    }
+
     pub fn unsupported() -> Self {
         Self {
             code: RaftFleetFailureCode::Unsupported,

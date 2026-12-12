@@ -4,6 +4,7 @@
 
 use super::workflow_contract as contract;
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::workflow::{Event, Step, WaitOptions};
 use cellar_native::clone::StructuredValue;
 
@@ -396,15 +397,39 @@ async fn operator(
     generation: Option<&str>,
     signed: bool,
 ) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    let body = json!({"binding":"WF", "instance":id,
+        "command":command, "expected_generation":generation});
+    send_operator(cluster, id, true, body, signed).await
+}
+
+/// Inventory knows a listed scope but not its name or instance.
+async fn inventory(
+    cluster: &ManagedCluster,
+    id: &str,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    let body = json!({"binding":"WF", "command":{"operation":"inspect"}});
+    send_operator(cluster, id, false, body, true).await
+}
+
+async fn send_operator(
+    cluster: &ManagedCluster,
+    id: &str,
+    named: bool,
+    body: serde_json::Value,
+    signed: bool,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
     let info = cluster.nodes[1].info();
     let scope = cellar::engine_api::workflow_cell_scope(contract::SCRIPT, "orders", id);
-    let name = format!("orders/{id}");
-    let path = format!(
-        "/runtime/{scope}?name={}",
-        url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>()
-    );
-    let payload = serde_json::to_vec(&json!({"binding":"WF", "instance":id,
-        "command":command, "expected_generation":generation}))?;
+    let path = if named {
+        let name = format!("orders/{id}");
+        format!(
+            "/runtime/{scope}?name={}",
+            url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>()
+        )
+    } else {
+        format!("/runtime/{scope}")
+    };
+    let payload = serde_json::to_vec(&body)?;
     let request = reqwest::Client::builder()
         .no_proxy()
         .timeout(TIMEOUT + Duration::from_secs(1))
@@ -937,6 +962,11 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             let generation = inspected["result"]["generation"]
                 .as_str()
                 .context("Workflow generation")?;
+            let (status, listed) = inventory(&cluster, "recovery").await?;
+            ensure!(
+                status == 200 && listed["result"]["generation"] == generation,
+                "Workflow inventory inspect: {status} {listed}"
+            );
             let (status, body) = operator(
                 &cluster,
                 "recovery",
@@ -1178,7 +1208,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         for (node, host) in cluster.hosts.iter().enumerate() {
             eprintln!(
                 "Workflow failure resources: {}",
-                json!({"node":node,"resources":host.resource_usage(),"performance":host.performance()})
+                json!({"node":node,"resources":RaftCellsOperator::new(host).resource_usage(),"performance":RaftCellsOperator::new(host).performance()})
             );
         }
     }

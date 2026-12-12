@@ -55,6 +55,7 @@ GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
 GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
 GUEST_BINDING_ENV = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                     "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
                      "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
@@ -203,7 +204,7 @@ class Docker:
              "control": 7001, "data": 7002, "query": 7003}
 
     def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn", *, package_files=None,
-                 runtime="Node"):
+                 runtime="Node", binary_dir=None):
         self.lab, self.image, self.private, self.log = lab, image, Path(private), log
         self.mode, self.deployment, self.ident = mode, deployment, ident
         self.feature = deployment.get("feature", "native")
@@ -211,9 +212,11 @@ class Docker:
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
         self.guest_binding_probe = any(deployment.get(profile) for profile in GUEST_BINDING_ENV)
         minimum = deployment.get("minimum")
+        # The guest voter opens the probe group beside its target's own.
+        target = "queue" if deployment.get("guest_queue_binding") else "sql"
         managed_retry = (mode == "managed"
                          and (deployment.get("guest_storage_retry") or self.guest_binding_probe)
-                         and deployment.get("target") == "sql" and minimum in {"quorum", "s3"}
+                         and deployment.get("target") == target and minimum in {"quorum", "s3"}
                          and deployment.get("image") in {"materialized", "extents"}
                          and deployment.get("occupancy") in {1, 2})
         require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]
@@ -224,6 +227,7 @@ class Docker:
         self.package_files = package_files
         self.root = f"{guest_root}/{ident}"
         self.report = f"{guest_root}/report"
+        self.binary_dir = f"{self.report}/{binary_dir or Path('binaries') / self.feature}"
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
         self.operator = None
@@ -317,6 +321,7 @@ class Docker:
                 clock = f"clock-{voter['slot']}"
                 voter["clock_directory"] = f"{self.root}/{clock}"
                 files[f"{clock}/offset-ms"] = (b"0\n", 0o444)
+            voter["configuration"] = config
             files[f"{prefix}/config.json"] = (json.dumps(config, indent=2).encode(), 0o600)
             files[f"{prefix}/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
             files[f"{prefix}/version-key"] = ((self.secrets["version_key"] + "\n").encode(), 0o600)
@@ -341,7 +346,7 @@ class Docker:
             f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
             f"AWS_SECRET_ACCESS_KEY={self.secrets['secret']} AWS_REGION=us-east-1 "
             f"AWS_EC2_METADATA_DISABLED=true RUST_LOG={shlex.quote(self.log)}\n"
-            f"exec {shlex.quote(self.report)}/binaries/native/voter provision {shlex.quote(self.root + '/provision')}\n",
+            f"exec {shlex.quote(self.binary_dir + '/voter')} provision {shlex.quote(self.root + '/provision')}\n",
             timeout=300)
         (self.private / "provision.log").write_text(redact((output + errors).decode(errors="replace"),
                                                            self.secret_values()))
@@ -514,7 +519,7 @@ done'''
     def execute(self, argv, environment):
         settings = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items())
         code, output, errors = self.lab.guest(
-            settings + f"exec {shlex.quote(self.report)}/binaries/{self.feature}/cli " + " ".join(map(shlex.quote, argv))
+            settings + f"exec {shlex.quote(self.binary_dir + '/cli')} " + " ".join(map(shlex.quote, argv))
             + "\n", timeout=180)
         return code, output.decode(errors="replace"), errors.decode(errors="replace")
 
@@ -701,11 +706,14 @@ for clock do cat "$clock/offset-ms"; done
             "timeNano": confirmed,
         })
 
-    def control_voter(self, action, slot, process, offset_ms=None):
+    def control_voter(self, action, slot, process, offset_ms=None, selection=None):
         """Check container ownership before touching physical state."""
         voter = planned_voter(self.voters, slot, process)
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
                 "Invalid controlled container identity")
+        require((action == "redeploy") == (selection is not None), "Only a redeploy selects a deployment")
+        if action == "redeploy":
+            return self.redeploy(voter, selection)
         if action == "clock-offset-voters":
             return self.clock_offset_voters(process, clock_offset(offset_ms))
         container, state, raw_labels = self.lab.docker(
@@ -801,6 +809,48 @@ cat offset-ms
         code = int(self.lab.docker("wait", process, timeout=20))
         require(code == (137 if action == "kill" else 0), f"Slot {slot} exited with {code}")
         return {"process": process, "exit_code": code}
+
+    def redeploy(self, voter, selection):
+        """Stop the three original voters, select a deployment, then start them.
+
+        `docker start` keeps each container's identity, disk and limits. No
+        voter starts until all have stopped, so members never run mixed
+        deployments. An exit while the redeploy starts fails the action.
+        """
+        voters = self.voters[:INITIAL_VOTERS]
+        require(voter is voters[0] and self.deployment.get("target") == "events",
+                "A redeploy names slot 0 of an events deployment")
+        containers = [other["container"] for other in voters]
+        rows = self.lab.docker(
+            "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
+            *containers, timeout=15).splitlines()
+        require(len(rows) == len(containers), "Redeploy voter inspection is incomplete")
+        for slot, (expected, row) in enumerate(zip(containers, rows)):
+            container, state, raw_labels = row.split(" ", 2)
+            labels = json.loads(raw_labels)
+            owned = {LABEL: self.ident, ROLE: "voter", SLOT: str(slot)}
+            require(container == expected and state == "running" and isinstance(labels, dict)
+                    and all(labels.get(key) == value for key, value in owned.items()),
+                    f"Slot {slot} is not an owned running voter")
+        stopped_ns = time.time_ns()
+        for other in voters:
+            self.lab.docker("stop", "--time", "60", other["container"], timeout=75)
+            code = int(self.lab.docker("wait", other["container"], timeout=20))
+            require(code == 0, f"Slot {other['slot']} exited with {code} for a redeploy")
+        for other in voters:
+            other["configuration"] = {**other["configuration"], "selection": selection}
+        self.lab.push(self.root, {
+            f"slot-{other['slot']}/config.json": (json.dumps(other["configuration"], indent=2).encode(), 0o600)
+            for other in voters})
+        started_ns = time.time_ns()
+        for other in voters:
+            self.lab.docker("start", other["container"], timeout=60)
+        for other in voters:
+            self.wait(other, 120, ready=True, restart_exits=False)
+            record = self.identity(other, other["plan"]["voter_sha256"])
+            require(record == other["plan"], f"Slot {other['slot']} restarted with different limits or identity")
+        return {"process": voter["container"], "redeploy": {
+            "selection": selection, "stopped_ns": stopped_ns, "started_ns": started_ns, "ready_ns": time.time_ns()}}
 
     def wait_lease_expired(self, slot, process):
         started = self.lab.docker("inspect", "--format", "{{.State.StartedAt}}", process, timeout=15)
@@ -983,7 +1033,7 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=Fa
 
 
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
-              guest_storage_retry=False, voter_only=False, sql_child_reply=False):
+              guest_storage_retry=False, voter_only=False, sql_child_reply=False, event_append_reply=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
@@ -995,17 +1045,19 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
                                            voter_only=voter_only)
     require(not sql_child_reply or (feature != "native" and guest_storage_retry),
             "The SQL child reply probe requires compiled guest binaries")
+    require(not event_append_reply or (feature == "native" and not voter_only),
+            "The event append reply probe requires the native voter image")
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",
                        '{{index .Config.Labels "org.opencontainers.image.revision"}}', image) == revision,
             "The image was built from another source revision")
-    if feature != "native":
+    if not voter_only:
         qualification = lab.docker("image", "inspect", "--format",
                                    '{{index .Config.Labels "' + SQL_REPLY_LOSS_LABEL + '"}}', image)
-        require(qualification == ("1" if sql_child_reply else "0"),
-                "The guest image's SQL reply-loss build mode differs from this run")
+        require(qualification == ("1" if sql_child_reply or event_append_reply else "0"),
+                "The image's SQL reply-loss build mode differs from this run")
     isolated = ("run", "--rm", "--network", "none", "--entrypoint")
     embedded = {}
     for line in lab.docker(*isolated, "cat", image, f"{binary_root}/{MANIFEST}").splitlines():
@@ -1065,7 +1117,7 @@ def read_image_package(lab, image, package, members, limit):
 
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
-                guest_storage_retry=False, voter_only=False):
+                guest_storage_retry=False, voter_only=False, binary_dir=None):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
     binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
                                            voter_only=voter_only)
@@ -1073,7 +1125,8 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
-    directory = report / "binaries" / feature
+    binary_dir = binary_dir or Path("binaries") / feature
+    directory = report / binary_dir
     directory.mkdir(parents=True, exist_ok=True)
     helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
     try:
@@ -1085,7 +1138,7 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
             with open(target, "rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == digests[role],
                         f"The report binds a different {role} executable; use a new report")
-        quoted = shlex.quote(f"{guest_report}/binaries/{feature}")
+        quoted = shlex.quote(f"{guest_report}/{binary_dir}")
         lab.run(f"mkdir -p -m 700 {quoted} && " + " && ".join(
             f"docker cp {helper}:{binary_root}/{name} {quoted}/{role}"
             for role, name in binaries.items()))

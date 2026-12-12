@@ -451,6 +451,10 @@ async fn run(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<
             command(&fixture, class.clone(), cell, ordinal, sequence).await?;
         }
         if sequence == 1 {
+            // Ordinary commands leave the durable root behind the applied one,
+            // and recovery refuses a selection that a lazy root write moves
+            // under it. Settle the root before pinning the old reader.
+            fixture.persist_roots(route.history).await?;
             reader = Some(fixture.appliers[&(0, route.history)].1.recover_selected()?);
         }
     }
@@ -458,6 +462,7 @@ async fn run(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<
     let (_, pin) = reader.pin_cell(&a.cell).context("old image")?;
     let old_bytes = read_image(&pin)?;
     drop(pin);
+    fixture.persist_roots(route.history).await?;
     let group = fixture.cluster.voters[0].log.cell_group(&route.history)?;
     let cut = group.group_manifest()?.context("covered cut")?;
     archive_controller::published(&controllers[0], route.history, cut.position().index).await?;
@@ -481,6 +486,10 @@ async fn run(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<
             command(&fixture, class.clone(), cell, ordinal, sequence).await?;
         }
     }
+    // A graceful close persists a lagging applied root; settle it first so
+    // the saved selection is the one restart must reproduce.
+    fixture.persist_roots(route.history).await?;
+    fixture.persist_roots(second).await?;
     let saved: Vec<_> = fixture
         .cluster
         .voters
@@ -705,6 +714,7 @@ async fn run(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<
         command(&fixture, class.clone(), cell, ordinal, TOTAL + 1).await?;
     }
     assert_eq!(calls.load(Ordering::SeqCst), (TOTAL + 1) as usize * 2);
+    fixture.persist_roots(route.history).await?;
     for node in 0..3 {
         let root = fixture.appliers[&(node, route.history)]
             .1

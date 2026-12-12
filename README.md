@@ -37,7 +37,7 @@ a cell; cells communicate through calls or durable events.
 
 You need Rust 1.94.1 or later, Cargo, native C/C++ build tools, and curl. Run
 these commands from a checkout of this repository. See [build guidance](AGENTS.md#build-and-validation)
-for local target-directory setup.
+for local build setup.
 
 Start the counter application:
 

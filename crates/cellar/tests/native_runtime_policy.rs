@@ -708,8 +708,10 @@ async fn closing_during_native_warmup_refuses_maintenance_without_panicking() ->
         .await;
     // Join before checking the result, including the failing pre-fix path.
     owner.shutdown().await;
+    // Warmup may poll supports_cell again when its raft-class scan resolves
+    // every class, so this proves only that the close happened in validation.
     ensure!(
-        validations.load(Ordering::SeqCst) == 1,
+        validations.load(Ordering::SeqCst) >= 1,
         "native validation did not enter"
     );
     ensure!(owner.is_closed());

@@ -74,11 +74,13 @@ pub(super) async fn read_reply(
     Ok(body)
 }
 
+/// Observe the probe group, then each `services` group in order, on all three voters.
 pub(super) async fn observe_rf3(
     client: &Client,
     slots: &[evidence::Slot],
     token: &str,
     config: &evidence::Configuration,
+    services: &[&str],
 ) -> Result<Vec<Group>> {
     let mut groups = None;
     for (index, slot) in slots.iter().enumerate() {
@@ -95,9 +97,11 @@ pub(super) async fn observe_rf3(
                 && observation.mode == config.namespace
                 && observation.image == config.image
                 && observation.minimum == config.minimum
-                && observation.groups.len() == 2
-                && observation.groups[0].history.starts_with("probe/")
-                && observation.groups[1].history.starts_with("sql/")
+                && observation.groups.len() == services.len() + 1
+                && std::iter::once(&"probe")
+                    .chain(services)
+                    .zip(&observation.groups)
+                    .all(|(name, group)| group.history.starts_with(&format!("{name}/")))
                 && observation
                     .groups
                     .iter()
@@ -377,7 +381,7 @@ pub async fn run() -> Result<()> {
         )
         .await?;
     }
-    let groups = observe_rf3(&client, &slots, token, config).await?;
+    let groups = observe_rf3(&client, &slots, token, config, &["sql"]).await?;
     let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
     if let (Some(original), Some(later)) = (&original_archive, &later_archive) {
         let primary = &groups[0].history;

@@ -3,8 +3,9 @@
 //! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
-use cellar::sdk::consensus::verification::TransportError;
-use cellar::sdk::consensus::MAX_ISSUER_CLOCK_LEAD_MS;
+use cellar::raft::hosting::{RaftCellsOperator, MAX_ISSUER_CLOCK_LEAD_MS};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
+use cellar::raft::verification::TransportError;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
 pub(super) const INSTANCE: &str = "absolute-sleep";
@@ -112,7 +113,7 @@ pub(super) async fn event_workflow(
 }
 
 fn query_bytes_written(host: &RaftCells) -> Result<u64> {
-    let snapshot = host.performance();
+    let snapshot = RaftCellsOperator::new(host).performance();
     ensure!(snapshot.available && !snapshot.saturated);
     snapshot
         .counters
@@ -210,8 +211,8 @@ pub(super) async fn exercise_event_wait(
         .context("the selected issuer returned a Workflow version outside the signed allowance")?;
     ensure!(
         matches!(
-            error.as_ref(),
-            CellDispatchError::Transport(TransportError::Authentication)
+            dispatch_fault(error.as_ref()),
+            Some(DispatchFault::Transport(TransportError::Authentication))
         ),
         "over-limit issuer clock lead returned another error: {error:#}"
     );
@@ -240,8 +241,8 @@ pub(super) async fn exercise(
     );
     ensure!(initial_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == original as i64);
     let successor = (original + 1) % cluster.hosts.len();
-    let sender = cluster.hosts[original].group(group)?;
-    let receiver = cluster.hosts[successor].group(group)?;
+    let sender = RaftCellsOperator::new(&cluster.hosts[original]).group(group)?;
+    let receiver = RaftCellsOperator::new(&cluster.hosts[successor]).group(group)?;
     let target = MemberId::new(successor as u64 + 1)?;
     let before_transfer = sender.replication_status(TIMEOUT).await?;
     sender

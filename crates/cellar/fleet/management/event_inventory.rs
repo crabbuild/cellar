@@ -45,19 +45,24 @@ fn decode(cursor: Option<String>, selector: &str) -> Result<Option<String>> {
         .transpose()
 }
 
+/// Continuations name their phase: Raft-hosted classes first, then bucket owners.
+const RAFT: &str = "raft:";
+const BUCKET: &str = "bucket:";
+const RAFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaftPosition {
+    class: String,
+    cells: Option<String>,
+}
+
+/// Scopes, the phase-tagged continuation, scanned entries and failed entries.
+type ScopePage = (Vec<String>, Option<String>, usize, usize);
+
 impl FleetClient {
-    /// One provider page, four concurrent owner probes; unavailable is never empty.
-    pub async fn event_inventory_page(&self, fleet: &str, request: PageRequest) -> Result<Value> {
-        let limit = request.limit()?;
-        let prefix = request.prefix.unwrap_or_default();
-        ensure!(
-            prefix.is_empty() || cellar_logic::cell::valid_cell_scope(&prefix),
-            "invalid cell prefix"
-        );
-        let selector = hex::encode(Sha256::digest(serde_json::to_vec(
-            &json!({"fleet":fleet,"backend":format!("{:?}",self.bucket.backend),"bucket":self.bucket.name,"prefix":self.bucket.prefix,"filter":prefix}),
-        )?));
-        let token = decode(request.cursor, &selector)?;
+    async fn bucket_scopes(&self, prefix: &str, token: &str, limit: usize) -> Result<ScopePage> {
+        let token = (!token.is_empty()).then(|| token.to_owned());
         let page = self
             .bucket
             .common_prefixes_page(&format!("cells/{prefix}"), None, token.clone(), limit)
@@ -71,8 +76,105 @@ impl FleetClient {
         let scopes = crate::cell_cli::cell_scopes_from_prefixes(page.prefixes, None, None)
             .filter(|scope| seen.insert(scope.clone()))
             .collect::<Vec<_>>();
+        let failed = scanned - scopes.len();
+        let next = page.page_token.map(|token| format!("{BUCKET}{token}"));
+        Ok((scopes, next, scanned, failed))
+    }
+
+    /// One class's page of Raft-hosted business cells. `None` when no such
+    /// class matches `prefix`, so the scan starts with bucket owners.
+    async fn raft_scopes(
+        &self,
+        prefix: &str,
+        position: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<ScopePage>> {
+        let Some(raft) = &self.raft else {
+            return Ok(None);
+        };
+        let position: Option<RaftPosition> = position.map(serde_json::from_str).transpose()?;
+        let class_filter = prefix.split_once(':').map(|(class, _)| class);
+        let classes: Vec<String> = raft
+            .classes(RAFT_TIMEOUT)
+            .await?
+            .into_iter()
+            .filter(|class| {
+                !crate::deploy::is_reserved_class(class)
+                    && class_filter.map_or(class.starts_with(prefix), |filter| filter == class)
+                    && position
+                        .as_ref()
+                        .is_none_or(|position| *class >= position.class)
+            })
+            .collect();
+        let Some(class) = classes.first() else {
+            return Ok(position.map(|_| (Vec::new(), Some(BUCKET.into()), 0, 0)));
+        };
+        let cursor = position
+            .filter(|position| position.class == *class)
+            .and_then(|position| position.cells);
+        let page = raft
+            .class_cells(
+                class,
+                cursor.as_deref(),
+                limit.clamp(1, 256) as u16,
+                RAFT_TIMEOUT,
+            )
+            .await?;
+        let scopes: Vec<String> = page
+            .scopes
+            .into_iter()
+            .filter(|scope| scope.starts_with(prefix))
+            .collect();
+        let next = match (page.next, classes.get(1)) {
+            (Some(cells), _) => Some(RaftPosition {
+                class: class.clone(),
+                cells: Some(cells),
+            }),
+            (None, Some(next)) => Some(RaftPosition {
+                class: next.clone(),
+                cells: None,
+            }),
+            (None, None) => None,
+        };
+        let next = match next {
+            Some(position) => format!("{RAFT}{}", serde_json::to_string(&position)?),
+            None => BUCKET.into(),
+        };
+        let scanned = scopes.len();
+        Ok(Some((scopes, Some(next), scanned, page.unavailable.len())))
+    }
+
+    /// One provider page, four concurrent owner probes; unavailable is never empty.
+    pub async fn event_inventory_page(&self, fleet: &str, request: PageRequest) -> Result<Value> {
+        let limit = request.limit()?;
+        let prefix = request.prefix.unwrap_or_default();
+        ensure!(
+            prefix.is_empty() || cellar_logic::cell::valid_cell_scope(&prefix),
+            "invalid cell prefix"
+        );
+        let selector = hex::encode(Sha256::digest(serde_json::to_vec(
+            &json!({"fleet":fleet,"backend":format!("{:?}",self.bucket.backend),"bucket":self.bucket.name,"prefix":self.bucket.prefix,"filter":prefix}),
+        )?));
+        let token = decode(request.cursor, &selector)?;
+        let (scopes, next_token, scanned, failed) = match token
+            .as_deref()
+            .and_then(|token| token.strip_prefix(BUCKET))
+        {
+            Some(token) => self.bucket_scopes(&prefix, token, limit).await?,
+            None => {
+                let raft = token.as_deref().map(|token| {
+                    token
+                        .strip_prefix(RAFT)
+                        .ok_or_else(|| anyhow::anyhow!("invalid event inventory cursor"))
+                });
+                match self.raft_scopes(&prefix, raft.transpose()?, limit).await? {
+                    Some(page) => page,
+                    None => self.bucket_scopes(&prefix, "", limit).await?,
+                }
+            }
+        };
         let mut totals = StateTotals::default();
-        totals.failed += scanned - scopes.len();
+        totals.failed += failed;
         let mut probes = stream::iter(scopes.into_iter().map(|scope| async move {
             let observation = async {
                 let descriptor = self
@@ -95,8 +197,7 @@ impl FleetClient {
                 Err(_) => { totals.failed += 1; records.push(json!({"scope":scope,"status":"unavailable"})); }
             }
         }
-        let next = page
-            .page_token
+        let next = next_token
             .map(|token| -> Result<String> {
                 Ok(format!(
                     "events1:{}",

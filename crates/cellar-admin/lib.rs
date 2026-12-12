@@ -26,7 +26,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use cellar::management::FleetClient;
+use cellar::fleet::management::FleetClient;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -67,6 +67,8 @@ pub fn router(console: Console) -> Result<Router> {
     let state = Arc::new(console);
     let api = Router::new()
         .route("/fleets/{fleet}/raft/status", get(raft::status))
+        .route("/fleets/{fleet}/raft/inventory", get(raft::inventory))
+        .route("/fleets/{fleet}/raft/groups/{group}/cells", get(raft::cells))
         .route(
             "/fleets/{fleet}/raft/maintenance/{operation}",
             get(raft_maintenance::status),
@@ -268,6 +270,15 @@ pub fn router(console: Console) -> Result<Router> {
         .route(
             "/fleets/{fleet}/cells/{scope}/filesystem",
             get(api::filesystem),
+        )
+        .route(
+            "/fleets/{fleet}/cells/{scope}/filesystem/browse",
+            post(api::filesystem_browse),
+        )
+        .route("/fleets/{fleet}/filesystem/cells", get(api::filesystem_cells))
+        .route(
+            "/fleets/{fleet}/cells/{scope}/websockets",
+            get(api::websocket_sessions),
         )
         .route("/fleets/{fleet}/applications", get(api::applications))
         .route(

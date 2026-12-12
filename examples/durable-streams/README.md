@@ -101,8 +101,8 @@ caller-owned executors remain alive through that join.
 ## Run end to end
 
 Prerequisites: the repository's Rust toolchain, native C/C++ build tools and curl.
-Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for a private
-Cargo target directory. Start with a new tutorial data directory:
+Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for local
+builds. Start with a new tutorial data directory:
 
 ```sh
 cargo run -p cellar-main --bin cellar-example-streams --locked -- \

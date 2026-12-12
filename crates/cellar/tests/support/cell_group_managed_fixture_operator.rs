@@ -3,8 +3,23 @@
 //! Real operator CLI and admin admission for the managed fixture.
 
 use super::*;
-use cellar::application::consensus::{CellGroupRecoveryPool, FleetGroupArchiveVerifier};
-use cellar::sdk::fleet_operations::*;
+use cellar::fleet::management::{
+    RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupPublish,
+    RaftFleetFirstGroupStandby, RaftFleetOutcome, RaftFleetTransitionActivation,
+    RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
+    RaftFleetTransitionBasis, RaftFleetTransitionChildSetup, RaftFleetTransitionChildSetupRequest,
+    RaftFleetTransitionPreparation, RaftFleetTransitionPrepareRequest,
+    RaftFleetTransitionPublication, RaftFleetTransitionPublishRequest, RaftFleetTransitionResume,
+    RaftFleetTransitionResumeAcceptance, RaftFleetTransitionSealAuthorization,
+    RaftFleetTransitionSealRequest, RaftFleetTransitionSourceArchive, RaftFleetTransitionSourceCut,
+    RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSeal,
+    RaftFleetTransitionSourceSealRequest, RaftFleetTransitionStatus,
+};
+use cellar::raft::hosting::{
+    CellGroupRecoveryPool, CellGroupStartupError, FleetGroupArchiveVerifier,
+    FleetGroupAuthorization, RaftCellsOperator, RaftManagedFirstGroupRequest,
+};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 #[path = "raft_first_group_operator_cli.rs"]
@@ -804,11 +819,18 @@ async fn exercise(
         f.store.head(key).await,
         Err(object_store::Error::NotFound { .. })
     ));
-    let readiness = voter
+    let readiness = RaftCellsOperator::new(voter)
         .start_managed_first_group(history, Duration::from_millis(250))
         .await;
     ensure!(matches!(readiness, Err(CellGroupStartupError::Refused(_))));
-    ensure!(voter.observe_node(TIMEOUT).await?.node.groups == 0);
+    ensure!(
+        RaftCellsOperator::new(voter)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 0
+    );
     ensure!(matches!(
         f.store.head(key).await,
         Err(object_store::Error::NotFound { .. })

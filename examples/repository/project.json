@@ -1,0 +1,18 @@
+{
+  "cargo_manifest": "../../Cargo.toml",
+  "package": "cellar-main",
+  "binary": "cellar-native-examples",
+  "profile": "dev",
+  "primary": {
+    "script_name": "native-repository",
+    "application_version": "v1",
+    "cells": ["Repository"],
+    "bindings": [
+      {
+        "type": "durable_object_namespace",
+        "name": "REPOSITORIES",
+        "class_name": "Repository"
+      }
+    ]
+  }
+}

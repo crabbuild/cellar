@@ -3,6 +3,7 @@
 //! Real public closure must join collection past its physical deletion barrier.
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::Catalog,
     group_host::{collection::Collection, startup_tests::StartupNode},
@@ -82,12 +83,22 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
         cache: None,
         accounting: None,
     };
-    // The engine has no groups: its complete recovered reference set is empty.
+    // The engine has no groups: its complete recovered reference set is empty,
+    // so adoption removes the orphan before any replay could recreate it.
     let inventories = images
         .adopt_recovered(&node.log, &[], &[])
         .await?
         .into_iter()
         .collect();
+    assert_eq!(store.usage()?.objects, 0);
+    let orphan = store.clone();
+    node.domain
+        .blocking(move || -> anyhow::Result<_> {
+            let bytes = vec![8; 4096];
+            orphan.put_extent_bytes(ExtentId::of(&bytes)?, &bytes)?;
+            Ok(())
+        })?
+        .await??;
     let collection = Collection::new(inventories)?.ok_or_else(|| anyhow::anyhow!("collection"))?;
     let observer = collection.observer();
     *gate.sync_path.lock().unwrap() = Some(directory);
@@ -105,10 +116,12 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
     let budget = public.control_budget().clone();
     let pending = budget.usage();
     assert!(pending.0 > 4096 && pending.1 == 2);
-    let worker = public.resource_usage().control_services;
+    let worker = RaftCellsOperator::new(&public)
+        .resource_usage()
+        .control_services;
     assert_eq!(worker.workers, 1);
     assert_eq!(worker.bytes, 4096);
-    let mut closing = Box::pin(public.close());
+    let mut closing = Box::pin(RaftCellsOperator::new(&public).close());
     assert!(
         tokio::time::timeout(Duration::from_millis(30), &mut closing)
             .await
@@ -120,15 +133,29 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
         pending,
         "cancelled close released admitted physical collection"
     );
-    assert_eq!(public.resource_usage().control_services, worker);
+    assert_eq!(
+        RaftCellsOperator::new(&public)
+            .resource_usage()
+            .control_services,
+        worker
+    );
     assert!(
         node.log.storage_instance().is_ok(),
         "storage closed before collector joined"
     );
     drop(release);
-    tokio::time::timeout(Duration::from_secs(5), public.close()).await??;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        RaftCellsOperator::new(&public).close(),
+    )
+    .await??;
     assert_eq!(budget.usage(), (0, 0));
-    assert_eq!(public.resource_usage().control_services, Default::default());
+    assert_eq!(
+        RaftCellsOperator::new(&public)
+            .resource_usage()
+            .control_services,
+        Default::default()
+    );
     assert_eq!(store.usage()?.objects, 0);
     let finished = observer
         .capture()

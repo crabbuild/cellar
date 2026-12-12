@@ -3,6 +3,7 @@
 //! Spend a joined local engine receipt once; unknown occupancy remains charged.
 use super::*;
 use crate::raft::fleet_catalog::{deadline::Deadline, managed_source_settlement::SlotRelease};
+use crate::raft::hosting::RaftCellsOperator;
 use crate::{application::consensus::RaftCells, raft::storage::MemberReclaimAck};
 
 const KIND: u8 = 237;
@@ -119,7 +120,7 @@ impl FleetHostAuthorization {
         let fence = hash(&encode(KIND, record, LIMIT)?);
         if !record.complete
             || record.node != self.node().bytes()
-            || observer.identity().node != self.node()
+            || RaftCellsOperator::new(observer).identity().node != self.node()
         {
             return Err(FleetCatalogError::Conflict);
         }
@@ -191,7 +192,7 @@ impl FleetHostAuthorization {
             .control_budget()
             .acquire(2 * crate::raft::physical_inventory::RESPONSE_BYTES)
             .ok_or(FleetCatalogError::Overloaded)?;
-        let sample = observer
+        let sample = RaftCellsOperator::new(observer)
             .inspect_peer_physical_inventory(
                 self.node(),
                 snapshot.revision(),

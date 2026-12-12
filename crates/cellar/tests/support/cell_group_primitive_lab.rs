@@ -15,6 +15,9 @@ use tokio::fs;
 const CONTROL_ENV: &str = "CELLAR_PRIMITIVE_CONTROL";
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(180);
+/// A redeploy stops all three voters before it starts any, then waits for
+/// each to serve, so it outlasts a single voter's action.
+const REDEPLOY_TIMEOUT: Duration = Duration::from_secs(480);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Action {
@@ -28,6 +31,9 @@ pub(super) enum Action {
     WaitLeaseExpired,
     ClockOffset(i64),
     VoterClockOffset(i64),
+    /// Stop the three voters, select their declared successor deployment and
+    /// start them together.
+    RedeploySuccessor,
 }
 
 impl Action {
@@ -43,6 +49,19 @@ impl Action {
             Self::WaitLeaseExpired => ("wait-lease-expired", None),
             Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
             Self::VoterClockOffset(offset) => ("clock-offset-voters", Some(offset)),
+            Self::RedeploySuccessor => ("redeploy", None),
+        }
+    }
+
+    /// The deployment a redeploy selects, from the runner's closed set.
+    fn selection(self) -> Option<&'static str> {
+        matches!(self, Self::RedeploySuccessor).then_some("successor")
+    }
+
+    fn timeout(self) -> Duration {
+        match self {
+            Self::RedeploySuccessor => REDEPLOY_TIMEOUT,
+            _ => ACTION_TIMEOUT,
         }
     }
 }
@@ -55,6 +74,8 @@ struct Request<'a> {
     process: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     offset_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +94,7 @@ pub(super) struct ActionResult {
     pub offset_ms: Option<i64>,
     pub capacity: Option<serde_json::Value>,
     pub admin: Option<String>,
+    pub redeploy: Option<evidence::RedeployTiming>,
 }
 
 pub(super) struct Lab {
@@ -131,10 +153,11 @@ impl Lab {
             slot,
             process,
             offset_ms,
+            selection: action.selection(),
         })?;
         fs::write(&temporary, data).await?;
         fs::rename(temporary, request).await?;
-        let result = tokio::time::timeout(ACTION_TIMEOUT, async {
+        let result = tokio::time::timeout(action.timeout(), async {
             loop {
                 match fs::read(&response).await {
                     Ok(reply) => return Ok(reply),
@@ -292,6 +315,18 @@ async fn check_running_lab() -> Result<()> {
     ensure!(admitted.capacity.is_some() && admitted.admin.is_some());
     ensure!(lab.action(Action::Stop, standby.slot).await?.exit_code == Some(0));
     Ok(())
+}
+
+#[test]
+fn redeploy_names_its_selection_on_the_runner_mailbox() {
+    assert_eq!(
+        (
+            Action::RedeploySuccessor.fields(),
+            Action::RedeploySuccessor.selection(),
+            Action::Stop.selection(),
+        ),
+        (("redeploy", None), Some("successor"), None)
+    );
 }
 
 #[test]

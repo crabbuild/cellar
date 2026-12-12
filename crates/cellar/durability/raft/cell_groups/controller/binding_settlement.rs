@@ -4,7 +4,7 @@
 use super::*;
 use crate::raft::cell_groups::{
     BindingTargetProof, CellDispatchError, CellExecutionAuthority, CellGroupDispatcher,
-    CellSqlOptions,
+    CellSqlOptions, DispatchFailure, DispatchFault,
 };
 use crate::raft::execution::{
     binding_seal, CommandAttempt, ReceiptSettlement, ReceiptSettlementWork,
@@ -76,30 +76,30 @@ pub(super) async fn expire_invocation(
     let route = discovered.route();
     let work = shared
         .registration()
-        .map_err(CellDispatchError::Runtime)?
+        .map_err(CellDispatchError::runtime)?
         .work
         .take();
     let turn = shared
         .binding_turns
         .acquire(&cell)
-        .map_err(CellDispatchError::Runtime)?;
+        .map_err(CellDispatchError::runtime)?;
     let authority = shared
         .runtime
         .independent_cell_authority(route.history, cell.clone())
         .await
-        .map_err(CellDispatchError::Runtime)?;
+        .map_err(CellDispatchError::runtime)?;
     if authority.route() != route
         || authority.term() != discovered.term()
         || expired(shared, deadline)?
     {
-        return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        return Err(CellDispatchError::runtime(RuntimeError::NotReady));
     }
     let option_bytes =
-        super::commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?;
+        super::commands::option_bytes(&mut options).map_err(CellDispatchError::runtime)?;
     let permit = option_bytes
         .checked_add(4096)
         .and_then(|bytes| shared.commands.acquire(bytes))
-        .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+        .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
     use rand::RngCore as _;
     let mut rng = crate::asyncrt::rng("invocation-receipt-settlement");
     let mut proposal = [0; 16];
@@ -144,7 +144,7 @@ pub(super) async fn expire_invocation(
             },
         })))
         .map_err(|error| {
-            CellDispatchError::Runtime(match error {
+            CellDispatchError::runtime(match error {
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
                 tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
             })
@@ -152,25 +152,25 @@ pub(super) async fn expire_invocation(
     tokio::pin!(receiver);
     loop {
         if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         let now = shared
             .domain
             .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         if now >= deadline {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
         }
         // Shutdown joins effects before retiring the controller's SQL producers.
         // Dropping this waiter leaves the admitted proposal owned by the controller.
         let timer = shared
             .domain
             .sleep_until(now.saturating_add(100).min(deadline))
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         crate::asyncrt::select_biased! {
             "invocation settlement effect deadline and shutdown";
             _ = timer => (),
-            result = &mut receiver => return result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+            result = &mut receiver => return result.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
         }
     }
 }
@@ -205,7 +205,7 @@ impl Request {
         let mut unresolved = false;
         let result = async {
             if reply.is_closed() || expired(shared, deadline)? {
-                return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
             }
             settle(
                 &runtime,
@@ -236,7 +236,7 @@ impl Request {
                     )
                     .await?
                     .map(Some)
-                    .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady)),
+                    .ok_or(CellDispatchError::runtime(RuntimeError::NotReady)),
                 (Reply::Invocation(_), ReceiptSettlementWork::Invocation(staged)) => {
                     dispatcher
                         .prove_invocation_expiry(
@@ -256,16 +256,18 @@ impl Request {
         .await;
         if unresolved {
             let failure = match result {
-                Err(CellDispatchError::Runtime(error)) => CellGroupControllerError::Runtime(error),
-                Err(CellDispatchError::Execution(error)) => {
-                    CellGroupControllerError::Apply(Arc::new(error))
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error)))) => {
+                    CellGroupControllerError::Runtime(error)
                 }
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+                    error,
+                )))) => CellGroupControllerError::Apply(Arc::new(error)),
                 Err(CellDispatchError::Invalid(reason)) => {
                     CellGroupControllerError::Invalid(reason)
                 }
                 _ => CellGroupControllerError::Invalid("unresolved binding settlement producer"),
             };
-            reply.send(Err(CellDispatchError::Runtime(
+            reply.send(Err(CellDispatchError::runtime(
                 RuntimeError::GroupQuarantined,
             )));
             requests::Completed::ReceiptSettlement(Box::new(Unresolved {
@@ -284,7 +286,7 @@ fn expired(shared: &Shared, deadline: u64) -> Result<bool, CellDispatchError> {
     Ok(shared
         .domain
         .mono_ms()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
         >= deadline)
 }
 
@@ -321,25 +323,25 @@ async fn settle(
             *unresolved = true;
             sql.resume(cell.clone(), proposal)
                 .await
-                .map_err(CellDispatchError::Execution)?
+                .map_err(CellDispatchError::execution)?
         }
-        Err(error) => return Err(CellDispatchError::Execution(error.error)),
+        Err(error) => return Err(CellDispatchError::execution(error.error)),
     };
     *unresolved = true;
     sql.mark_submitted(cell.clone(), proposal)
         .await
-        .map_err(CellDispatchError::Execution)?;
+        .map_err(CellDispatchError::execution)?;
     loop {
         if reply.is_closed() || expired(shared, deadline)? {
             if let Some(rejected) = prepared
                 .cancel_before_submission()
-                .map_err(CellDispatchError::Runtime)?
+                .map_err(CellDispatchError::runtime)?
             {
                 sql.reject(cell, rejected)
                     .await
-                    .map_err(CellDispatchError::Execution)?;
+                    .map_err(CellDispatchError::execution)?;
                 *unresolved = false;
-                return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
             }
             break;
         }
@@ -347,9 +349,9 @@ async fn settle(
             Ok(CellSqlSubmission::Rejected(rejected)) => {
                 sql.reject(cell, rejected)
                     .await
-                    .map_err(CellDispatchError::Execution)?;
+                    .map_err(CellDispatchError::execution)?;
                 *unresolved = false;
-                return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                return Err(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::Unavailable,
                 )));
             }
@@ -359,13 +361,13 @@ async fn settle(
                 let expiry = shared
                     .domain
                     .sleep_until(deadline)
-                    .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
                 crate::asyncrt::select! {
-                    changed = progress.changed() => changed.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+                    changed = progress.changed() => changed.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
                     _ = expiry => (),
                 }
             }
-            Err(error) => return Err(CellDispatchError::Runtime(error)),
+            Err(error) => return Err(CellDispatchError::runtime(error)),
         }
     }
 
@@ -386,7 +388,7 @@ async fn settle(
                         return check_observation(&work, result.result());
                     }
                     Err(ExecutionError::Busy | ExecutionError::Uncertain) => (),
-                    Err(error) => return Err(CellDispatchError::Execution(error)),
+                    Err(error) => return Err(CellDispatchError::execution(error)),
                 }
             }
         }
@@ -402,13 +404,13 @@ async fn settle(
                     }
                     Ok(CellSqlReceiptReconciliation::Excluded) => {
                         *unresolved = false;
-                        return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                        return Err(CellDispatchError::execution(ExecutionError::Refused(
                             CommandFailure::Unavailable,
                         )));
                     }
                     Ok(CellSqlReceiptReconciliation::Pending)
                     | Err(ExecutionError::Busy | ExecutionError::Uncertain) => (),
-                    Err(error) => return Err(CellDispatchError::Execution(error)),
+                    Err(error) => return Err(CellDispatchError::execution(error)),
                 }
             }
             Ok(_) => {
@@ -422,12 +424,12 @@ async fn settle(
                 | RuntimeError::StaleCompletion
                 | RuntimeError::Overloaded,
             ) => (),
-            Err(error) => return Err(CellDispatchError::Runtime(error)),
+            Err(error) => return Err(CellDispatchError::runtime(error)),
         }
         progress
             .changed()
             .await
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     }
 }
 

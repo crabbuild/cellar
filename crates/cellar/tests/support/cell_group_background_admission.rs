@@ -2,6 +2,7 @@
 
 //! Background apply and an application command share one physical SQL worker.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 pub(crate) async fn run(expire: bool) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -59,7 +60,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
 
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, hold) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = hold.recv_timeout(Duration::from_secs(15));
     }));
@@ -73,7 +74,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         .await?;
     tokio::time::timeout(Duration::from_secs(5), started)
         .await
-        .context("background apply entered physical page sync")??;
+        .context("background apply entered physical page write")??;
     let pool = fixture.appliers[&(0, route.history)].0.clone();
     let held = pool.usage()?;
     assert_eq!(held.limits.workers, 1);
@@ -148,8 +149,8 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         .context("second pending command exceeded admission")?;
     assert!(!refused.ambiguous);
     assert!(matches!(
-        refused.cause.as_ref(),
-        CellDispatchError::Runtime(RuntimeError::Overloaded)
+        dispatch_fault(refused.cause.as_ref()),
+        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
     ));
     let pending = if expire {
         let error = call
@@ -158,8 +159,8 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             .err()
             .context("queued command deadline")?;
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ));
         assert_eq!(pool.usage()?.queued_or_running, 2);
         None

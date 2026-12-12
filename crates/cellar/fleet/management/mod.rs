@@ -6,13 +6,18 @@
 //! opens a cell's SQLite files. Authentication of the human operator belongs
 //! to the embedding management service.
 
+mod blob;
+pub use blob::MAX_BLOB_DOWNLOAD_BYTES;
 mod crons;
 mod event_inventory;
 mod events;
 mod filesystem;
 pub use crons::CronConfiguration;
 pub use events::{EventStreamAction, OutboxAction};
-pub use filesystem::{FilesystemQuotas, FilesystemState, FilesystemUsage};
+pub use filesystem::{
+    FilesystemCellPage, FilesystemEntry, FilesystemEntryKind, FilesystemQuotas, FilesystemReply,
+    FilesystemRequest, FilesystemState, FilesystemUsage,
+};
 mod inventory;
 mod kv;
 pub use kv::{EditExpiration, EditIdentity, KvEdit, RevisionCondition};
@@ -28,24 +33,26 @@ pub use operations::{StopMode, StopProof, StopReceipt};
 pub use raft::{
     FleetRestartService, FleetRestartServiceOptions, FleetRestartServiceStatus,
     RaftFleetAcceptance, RaftFleetAutomaticPartitionOptions, RaftFleetBegin,
-    RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation, RaftFleetConnection,
-    RaftFleetControl, RaftFleetEvacuationAcceptance, RaftFleetEvacuationDebt,
-    RaftFleetEvacuationPhase, RaftFleetEvacuationProgress, RaftFleetEvacuationStatus,
-    RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupAcceptance,
-    RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
-    RaftFleetFirstGroupStage, RaftFleetFirstGroupStandby, RaftFleetFirstGroupVoter,
+    RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation, RaftFleetCellPage,
+    RaftFleetCellRow, RaftFleetClassCells, RaftFleetConnection, RaftFleetControl,
+    RaftFleetEvacuationAcceptance, RaftFleetEvacuationDebt, RaftFleetEvacuationPhase,
+    RaftFleetEvacuationProgress, RaftFleetEvacuationStatus, RaftFleetFailure, RaftFleetFailureCode,
+    RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
+    RaftFleetFirstGroupPublish, RaftFleetFirstGroupStage, RaftFleetFirstGroupStandby,
+    RaftFleetFirstGroupVoter, RaftFleetGroupRow, RaftFleetGroupSample, RaftFleetInventory,
     RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction, RaftFleetMaintenanceCancel,
     RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare, RaftFleetMaintenanceReturnContext,
     RaftFleetMaintenanceStatus, RaftFleetMovement, RaftFleetMovements, RaftFleetNamespace,
-    RaftFleetNamespaceScope, RaftFleetNodeAcceptance, RaftFleetNodeAction, RaftFleetNodeAdmission,
-    RaftFleetNodeCancel, RaftFleetNodeCapacity, RaftFleetNodeDescriptor, RaftFleetNodeOperation,
-    RaftFleetNodeRemove, RaftFleetNodeState, RaftFleetNodeStatus, RaftFleetNodeStop,
-    RaftFleetOperation, RaftFleetOutcome, RaftFleetParkPhase, RaftFleetParkRequest,
-    RaftFleetParkStatus, RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
+    RaftFleetNamespaceRow, RaftFleetNamespaceScope, RaftFleetNodeAcceptance, RaftFleetNodeAction,
+    RaftFleetNodeAdmission, RaftFleetNodeCancel, RaftFleetNodeCapacity, RaftFleetNodeDescriptor,
+    RaftFleetNodeOperation, RaftFleetNodeRemove, RaftFleetNodeRow, RaftFleetNodeState,
+    RaftFleetNodeStatus, RaftFleetNodeStop, RaftFleetOperation, RaftFleetOutcome,
+    RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetParkStatus,
+    RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
     RaftFleetPartitionPlanContext, RaftFleetPartitionPlanner, RaftFleetPartitionPoll,
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
     RaftFleetPartitionService, RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
-    RaftFleetPreparedRecoveryRange, RaftFleetRegisterNode, RaftFleetStatus,
+    RaftFleetPreparedRecoveryRange, RaftFleetRegisterNode, RaftFleetReplicaRow, RaftFleetStatus,
     RaftFleetTransitionActivation, RaftFleetTransitionActivationPosition,
     RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
     RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
@@ -71,6 +78,7 @@ pub use raft::{
 };
 pub use raft_stop::{RaftStopHandoff, RaftStopOwners, RaftStopProof};
 mod routing;
+mod websockets;
 mod workflows;
 pub use crate::application::workflow::OperatorAction as WorkflowAction;
 
@@ -91,6 +99,7 @@ pub struct FleetClient {
     bucket: Bucket,
     allow_public_peers: bool,
     raft: Option<RaftFleetControl>,
+    declared: Option<std::sync::Arc<[crate::protocol::Manifest]>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +119,7 @@ impl FleetClient {
             bucket,
             allow_public_peers,
             raft: None,
+            declared: None,
         }
     }
 
@@ -118,6 +128,31 @@ impl FleetClient {
     pub fn with_raft_fleet(mut self, control: RaftFleetControl) -> Self {
         self.raft = Some(control);
         self
+    }
+
+    /// Serve this complete application inventory instead of bucket deployment
+    /// pointers, for hosts that compile their applications rather than adopt
+    /// published packages, such as Raft cell groups. Manifests are trusted
+    /// server configuration; the first one is the fleet's primary application.
+    pub fn with_declared_applications(
+        mut self,
+        manifests: Vec<crate::protocol::Manifest>,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=64).contains(&manifests.len()),
+            "declare between 1 and 64 applications"
+        );
+        let mut names = std::collections::BTreeSet::new();
+        for manifest in &manifests {
+            ensure!(
+                inventory::valid_application_name(&manifest.script_name)
+                    && names.insert(manifest.script_name.as_str()),
+                "invalid or duplicate declared application {}",
+                manifest.script_name
+            );
+        }
+        self.declared = Some(manifests.into());
+        Ok(self)
     }
 
     pub fn raft_fleet(&self) -> Option<&RaftFleetControl> {

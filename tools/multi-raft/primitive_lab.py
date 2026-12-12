@@ -49,6 +49,8 @@ TARGET_FIRST_GROUPS = {
     "kv": (("0e" * 16, "0f" * 16, "10" * 16),),
     "queue": (("15" * 16, "16" * 16, "17" * 16),
               ("1a" * 16, "1b" * 16, "1c" * 16)),
+    "events": (("1f" * 16, "20" * 16, "21" * 16),
+               ("24" * 16, "25" * 16, "26" * 16)),
 }
 # A voter that exits before it serves is restarted on its retained disk at
 # most this many times. Its startup may refuse on an unconfirmed fleet write.
@@ -135,6 +137,10 @@ def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, vot
               "store": store, "ingress": ingress, "voters": voters}
     if deployment.get("binding") == "kv":
         config["binding"] = "kv"
+    # Startup activation creates one stream and one catalog cell per declared
+    # resource, so the events voter declares one resource per occupied cell.
+    if config["target"] == "events":
+        config["occupancy"] = deployment["occupancy"]
     if deployment.get("binding_capacity"):
         config["binding_capacity"] = True
         if deployment.get("binding_capacity_forwarded"):
@@ -396,10 +402,13 @@ class Development:
     def control_error(self, error):
         return redact(str(error), self.secret_values())
 
-    def control_voter(self, action, slot, process, offset_ms=None):
+    def control_voter(self, action, slot, process, offset_ms=None, selection=None):
         """Act only on a child owned by this exact execution."""
         voter = planned_voter(self.voters, slot, process)
         require(action != "clock-offset" and offset_ms is None, "Clock faults require the Docker platform")
+        require((action == "redeploy") == (selection is not None), "Only a redeploy selects a deployment")
+        if action == "redeploy":
+            return self.redeploy(voter, selection)
         child = voter.get("process")
         if action == "start":
             require(child is None or child.poll() is not None, f"Slot {slot} is already running")
@@ -424,6 +433,36 @@ class Development:
             raise RunnerError(f"Timed out joining slot {slot} after {action}") from error
         require(code == (-signal.SIGKILL if action == "kill" else 0), f"Slot {slot} exited with {code}")
         return {"process": process, "exit_code": code}
+
+    def redeploy(self, voter, selection):
+        """Stop the three original voters, select a deployment, then start them.
+
+        No voter starts until all have stopped, so members never run mixed
+        deployments. An exit while the redeploy starts fails the action.
+        """
+        voters = self.voters[:INITIAL_VOTERS]
+        require(voter is voters[0] and self.deployment.get("target") == "events",
+                "A redeploy names slot 0 of an events deployment")
+        require(all(other.get("process") is not None and other["process"].poll() is None for other in voters),
+                "A redeploy requires every original voter running")
+        stopped_ns = time.time_ns()
+        for other in voters:
+            other["process"].send_signal(signal.SIGTERM)
+            try:
+                code = other["process"].wait(60)
+            except subprocess.TimeoutExpired as error:
+                raise RunnerError(f"Timed out joining slot {other['slot']} for a redeploy") from error
+            require(code == 0, f"Slot {other['slot']} exited with {code} for a redeploy")
+        for other in voters:
+            write_json(other["config"], {**json.loads(other["config"].read_text()), "selection": selection})
+        started_ns = time.time_ns()
+        for other in voters:
+            self.start(other)
+        deadline = time.monotonic() + 120
+        for other in voters:
+            self.wait(other, deadline, ready=True, restart_exits=False)
+        return {"process": voter["plan"]["id"], "redeploy": {
+            "selection": selection, "stopped_ns": stopped_ns, "started_ns": started_ns, "ready_ns": time.time_ns()}}
 
     def run_test(self, report, ident, argv, timeout):
         """Run the exact case from the report root. Returns (stdout, stderr, exit code)."""

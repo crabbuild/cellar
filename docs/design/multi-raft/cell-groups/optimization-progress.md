@@ -16,6 +16,207 @@ the old raw media or privacy caches are still available. The current campaign
 starts a fresh private evidence baseline and keeps generated outputs outside
 this tree.
 
+## Same-group appends during root settlement — 2026-12-11
+
+The [lazy apply runtime](lazy-apply-durability.md#combined-root-and-log-write)
+releases the group's log write slot while its applied root settles. After the
+barriers complete, the next collected Ready can publish that exact root in
+its batch. An idle group or an ineligible Ready takes the standalone path.
+
+Native verification at `1d52fb1e6` passed all nine focused execution cases.
+The local RF3 execution fixture held a follower's manifest directory sync,
+persisted the next same-group entry on that follower, and verified both command
+receipts. Seven existing append and commit-publication controls passed, including
+the materialized and rooted checkpoint cases.
+
+The process-crash fixture killed the runtime during the directory sync, before
+and after the root engine sync, and after root publication. On reopening the
+follower it verified the selected root, replayed the persisted append suffix,
+and checked both acknowledged receipts against their Raft positions and image
+digests. These process cuts preserve the operating system page cache. Power-loss
+qualification requires a filesystem that discards unflushed data.
+
+The local KV timing case used 24 cells in one RF3 group, with one pinned vCPU
+and 2 GiB RAM per voter. The three voters and RustFS used separate ext4 guest
+block devices on one physical drive. Both images passed the full source and
+executable inventory checks and used the same locked compiler and lab profile.
+The baseline (`8fae2054e1d6`) passed all 24 windows, including two write windows
+at each concurrency. The candidate (`c90d12aad8f1`) passed its C1 write window
+and hit a deadline in C1 history. Its fresh retry (`52afa697fe39`) passed C1
+and C4 and hit two deadlines in the C16 write window.
+
+The table covers completed, verified write windows. Baseline p99 pools both
+repeats at each concurrency. Engine file syncs per acknowledgement divide each
+voter's sync count by the write acknowledgements in the same windows. Retained
+entry counts were equal across voters at the sampled boundaries.
+
+| Arm | Concurrency | Acknowledgements | p99 (ms) | Engine file syncs per ack, voters 1/2/3 | Retained entries per voter, before → after | Blocked append samples, voters 1/2/3 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| Baseline | 1 | 195 | 3284.2 | 1.769 / 1.728 / 1.744 | 55 → 89, 337 → 498 | 18 / 39 / 27 |
+| Baseline | 4 | 1246 | 1564.3 | 1.164 / 1.219 / 1.205 | 126 → 949, 923 → 1346 | 93 / 114 / 139 |
+| Baseline | 16 | 1226 | 2384.3 | 0.901 / 1.126 / 1.129 | 236 → 749, 806 → 1519 | 59 / 102 / 98 |
+| Candidate | 1 | 98 | 3253.6 | 1.796 / 1.776 / 1.704 | 90 → 188 | 0 / 0 / 0 |
+| Candidate retry | 1 | 233 | 890.7 | 1.622 / 1.506 / 1.519 | 89 → 322 | 0 / 0 / 0 |
+| Candidate retry | 4 | 240 | 1011.8 | 1.012 / 1.212 / 1.217 | 141 → 381 | 0 / 0 / 0 |
+
+Baseline append-wait p99 bucket bounds in voter order were 100/5000/1000 ms
+at C1, 250/100/1000 ms at C4 and 1000/250/1000 ms at C16. The verified candidate
+windows recorded 77/76/69 root settlements in the first C1 case, 137/118/122
+in retry C1 and 66/52/59 in retry C4. The append-wait histograms had zero samples
+in those windows. Other queue and application waits still contribute to write
+latency.
+
+The failed C16 retry window had 353 acknowledgements in 355 attempts. Its
+acknowledged subset measured 7526.1 ms p99, and retained entries rose from 353
+to 708 on each voter. Root-settlement samples were 27/62/57 with p99 bucket upper
+bounds of 1/5/5 s and zero blocked append samples. All 326/405/406 engine file
+syncs succeeded, with p99 bucket upper bounds of 1 s on every voter. In the
+baseline's first C16 window, the corresponding engine-sync bounds were 250 ms
+and the root-settlement bounds were at most 1 s. Retry node logs recorded
+readiness. Across the retry, the 98 resource samples per container recorded zero
+CPU quota throttling and zero OOM events. Peak 10-second full I/O pressure on
+the voters reached 39.22/26.42/28.00 percent.
+
+All three timed-out mutations resolved as committed. The first candidate
+recorded 3/3 voter convergence checks and the retry recorded 8/8. Both recorded
+zero unresolved writes, history violations or receipt mismatches. The HTTP 503
+deadlines leave availability under this load open.
+
+The disk controls exceeded the 25-percent pairing threshold. Mean fixed 4 KiB
+fsync probes in milliseconds for voters 1/2/3 and RustFS were 93.2/98.1/37.9/82.3
+for the baseline, 14.8/37.3/12.9/14.5 for the candidate and 3.9/32.8/5.7/7.4 for
+the retry. The shared physical drive and incomplete candidate matrix limit
+the figures to diagnostics. The deadline cause remains undetermined. An
+isolated-disk comparison is still needed for p99, sync cost and retention claims.
+
+## Lazy apply durability and deferred live-apply syncs — 2026-12-08
+
+Source: branch `perf/multi-raft-apply-throughput` on main `f73830937`, through
+`f42afcd0c`. The profile is unchanged from the entry below: three RF3 voters
+with 2 vCPU, 4 GiB and a loop-backed 20-GiB ext4 disk each, 24 cells in three
+groups, on one shared VM.
+
+The branch implements the [lazy apply durability](lazy-apply-durability.md)
+design. A replica acknowledges an ordinary mutation after quorum commit and
+leader apply. It serves the applied root before that root is durable, and it
+recovers the gap from the Raft log. Live apply and the leader's rooted preview
+write extents, image roots and manifest packs without syncing them. Each owed
+sync joins its store's owed set, and every returned root carries barriers for
+them. The runtime settles those barriers on a per-group blocking task before
+the root's engine write joins a batch, so one group's settle never delays
+another group's log sync. Enrollment, configuration and control entries keep
+synchronous roots. The prefetch reservation now covers only what a prefetch
+retains.
+
+The first fault-free A/B found a correctness defect: one of three candidate KV
+runs quarantined a group 0.8 s into the C4 warmup. A deferred publication that
+re-read an owed extent wrote back the persistence it had observed before the
+read. A runtime settle, which now runs outside the inventory's mutation lane,
+could complete during that read. The write-back then turned a just-settled
+`Durable` extent back into `Written` after it had left the owed set, and the
+seal refused the closure as `Unverified`. A successful read now only raises
+the observation. `a_settle_during_a_deferred_recheck_keeps_its_closure_sealable`
+runs the settle inside that read window; it fails without the fix. Quarantine
+now logs its cause. The page store has no equivalent race: a reader that
+misses both the owed set and the `persisted` flag only syncs the pack again.
+
+The shared VM's disk speed varied between runs (mean engine file sync 5–23
+ms), so the comparison pairs runs with similar sync times. All windows passed
+with readback verified. Throughput is in requests per second, with the median
+latency in parentheses:
+
+| Disk | Case | Base C1 | Cand C1 | Base C4 | Cand C4 | Base C16 | Cand C16 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 5–6 ms | KV | 24.5 (37 ms) | 58.2 (15 ms) | 37.8 (97 ms) | 93.9 (38 ms) | 46.0 (320 ms) | 104.4 (136 ms) |
+| 5–6 ms | SQL | 26.0 (36 ms) | 58.1 (13–16 ms) | 37.8 (97 ms) | 77.5 (38–50 ms) | 46.8 (328 ms) | 97.6 (138–145 ms) |
+| ~20 ms | KV | 5.6 (140–177 ms) | 11.0 (80 ms) | 10.0 | 22.7 | 10.2 | 19.9 |
+| ~20 ms | SQL | 6.7 (130–154 ms) | 10.7 (69–82 ms) | 8.5 | 16.0 | 10.2 | 26.1 |
+
+On the faster disk the candidate reached 2.0–2.5× the baseline's throughput
+at every concurrency, with 1.9–2.8× lower median latency. On the slower disk
+KV reached 2.0–2.3×; SQL reached 1.6× at C1, 1.9× at C4 and 2.6× at C16.
+The fast-disk candidate runs predate the fix, which changes no performance
+path; the six fixed-candidate cases all passed. An earlier no-sync prototype reached
+2.9–3.4×, so the remaining gap is mostly the log sync and the settle chain.
+
+Checks run on this source: all `cellar-ltx` targets; the `cell_groups` library
+tests (224); 306 of 310 SDK execution tests; and the effects, snapshot,
+transitions, split/merge and archive-controller targets. The four execution
+failures were timing-sensitive tests under parallel load and
+`shared_remote_queries`, which also fails 6 of 12 runs on the parent commit.
+The routing target
+`unrelated_follower_keeps_leader` fails on main. This is not release
+qualification.
+
+Remaining work, in order:
+
+1. Let a group keep appending to its log while its root-only write settles
+   and persists. The runtime holds one write slot per group, so a settle
+   currently stalls that group's next Ready.
+2. Combine the root write with the pending log append (step 5 of the design).
+3. Measure on an isolated disk; this profile's noise exceeds the effect of
+   individual steps at C16.
+
+## Deferred extent syncs in image publication — 2026-12-05
+
+Source: branch `perf/multi-raft-apply-throughput` on main `5d96ef324`. The
+profile used three RF3 voters, each with 2 vCPU, 4 GiB RAM and a fixed 20-GiB
+loop-backed ext4 disk, plus RustFS and a load client with 2 vCPU each, all on
+one shared Docker Desktop VM. It ran 24 cells in three groups of eight. Every
+window passed with readback verified. Other agents' containers shared the
+VM's disk, and the mean engine file sync ranged from 3.5 to 15.7 ms
+between runs. For that reason, the results below are given in engine-sync
+units (phase time divided by the same run's mean `engine_file_sync`), and
+throughput is compared only between adjacent, interleaved runs.
+
+On the measured profile, each committed entry pays its syncs serially. The
+leader's command preparation publishes a durable preview image before
+proposing. Every replica's apply then publishes or rechecks the image, writes
+a manifest page pack (a pack sync and a directory sync), and writes its engine
+root. At C1 the KV and SQL cases paid about 2.4–2.85 units for image
+preparation and 2.1 for manifest preparation. Command preparation took
+4.3–5.2 units and settlement 6.8–8.1. Most optional prefetch pairs were
+refused by the apply bank: 281 refusals against 94 hits on one node, because
+each prefetch conservatively reserves another full image workspace, including
+its 68-MiB decode bound.
+
+The change syncs the result root first and then the publication's new extents,
+which keep their original descriptors and receive a writeback hint when
+written. The shared directory barrier still follows; see the
+[LTX guide](../../../../crates/cellar-ltx/README.md). On a loop-backed probe
+the deferred sequence cost about one engine sync, because ext4 coalesced the
+files into one journal commit. In the cluster at C1, image preparation fell
+to about 1.9 units and leader command preparation to 3.0–3.5 units, about 30%
+lower. Settlement stayed near 7 units. Across two interleaved C1/C4/C16
+rounds, image preparation fell from 4.9 to 3.4 units, leader preparation from
+13.9 to 10.1 and settlement from 20.9 to 18.7. The SQL write rate rose
+1.22–1.31×. Raw KV throughput was lower for the candidate (0.52–0.91×), but
+one baseline KV run had a disk about three times faster (5.0 ms against
+12–15 ms per sync), so this pair cannot resolve a KV throughput change. A
+single `syncfs` per publication was no faster than the deferred per-file
+syncs on the probe, so it was not adopted.
+
+This is not the 2× target. Settlement is now the larger cost, and each group
+still applies one entry at a time through manifest and root syncs. The
+remaining levers, in measured order of impact:
+
+1. Batch several committed entries into one manifest pack and one engine root
+   write (item 3 of the earlier campaign in
+   [remaining work](remaining-work.md)), generalizing prepared pairs.
+2. Treat the Raft log as the apply write-ahead log (item 4 there). This removes
+   per-entry image and manifest syncs on every replica.
+3. Size a prefetch reservation from what it retains rather than another full
+   image workspace. The successor is prepared in the same admitted task after
+   the first image releases its decode and extent scratch. The prefetch
+   pressure control must first be recalibrated, because its eviction case
+   depends on today's reservation size.
+4. Fold a pending log append into the apply root write, so one engine sync
+   covers both while a follower is also applying.
+
+The manifest pack cannot use the same reordering: `pack::open` refuses a
+malformed pack, so a pack renamed before its data was durable could block
+recovery after a crash.
+
 ## Updated-main workspace qualification
 
 Main has since advanced to `b23ec563f` with merged #186. Its integration with

@@ -8,6 +8,7 @@ producer's symbol list.
 """
 
 import argparse
+import base64
 from collections import Counter
 import hashlib
 import hmac
@@ -34,7 +35,8 @@ LANGUAGE_ROOTS = {
                    "packages/cellar-sdk/rpc/client.d.ts"},
     "python": {"crates/cellar-python/python/cellar.py", "crates/cellar-python/python/cellar_rpc.pyi"},
 }
-SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}.union(*LANGUAGE_ROOTS.values())
+SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs",
+             "crates/cellar/application/consensus/mod.rs"}.union(*LANGUAGE_ROOTS.values())
 DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
@@ -106,6 +108,31 @@ GUEST_SQL_CLIENT = re.compile(r"52434231[0-9a-f]{24}")
 GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
 GROUP_COMPONENT = re.compile(r"[0-9a-f]{32}")
 GUEST_CHILD_GROUP = re.compile(r"sql/[0-9a-f]{32}/[0-9a-f]{32}")
+# Guest Queue symbols by language, each with the delivery decisions its record
+# covers. The send settles none; its record is the original send receipt.
+GUEST_QUEUE_DECISIONS = ("ack", "retry", "retry-all", "ack-all")
+GUEST_QUEUE_SYMBOLS = {
+    "javascript": {"@cellar/sdk::Context.queue().send": (), "@cellar/sdk::Application.queue": GUEST_QUEUE_DECISIONS,
+                   "@cellar/sdk::Context.settle": GUEST_QUEUE_DECISIONS},
+    "python": {"cellar.Context.queue().send": (), "cellar.Message.ack": ("ack",), "cellar.Message.retry": ("retry",),
+               "cellar.Batch.retry_all": ("retry-all",), "cellar.Batch.ack_all": ("ack-all",)},
+}
+# Each guest source queue by occupancy, with its dead-letter queue and batches
+# in delivery order. The original is acknowledged beside a message retried to
+# exhaustion, whose second delivery shares its batch with an acknowledged
+# filler; a pair is then retried and acknowledged as whole batches.
+GUEST_QUEUES = {
+    "primitive-guest-q0": ("primitive-dlq0", (
+        (("original", 1, "ack"), ("dead", 1, "retry")),
+        (("dead", 2, "retry"), ("filler", 1, "ack")),
+        (("pair-first", 1, "retry-all"), ("pair-second", 1, "retry-all")),
+        (("pair-first", 2, "ack-all"), ("pair-second", 2, "ack-all")))),
+    "primitive-guest-q1": ("primitive-dlq1", (
+        (("neighbor-a", 1, "retry"), ("neighbor-b", 1, "retry")),
+        (("neighbor-a", 2, "retry"), ("neighbor-b", 2, "retry")))),
+}
+GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("filler", "ack"), ("pair-first", "batch"),
+                         ("pair-second", "batch"))
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -637,8 +664,14 @@ def guest_named_child_retry_profile(entry, scenario, config):
     return entry in GUEST_NAMED_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
 
 
+def guest_queue_retry_profile(entry, scenario, config):
+    """A packaged guest's retry cell of the Queue contract it shares with the native entry."""
+    return (entry.get("native_entry") == "queue" and entry.get("language") in GUEST_QUEUE_SYMBOLS
+            and guest_binding_retry_profile(entry["id"], scenario, config))
+
+
 def check_observations(observation, config, binaries, revision, case, faults, development=False, *,
-                       guest_archive=False, guest_sql_child=False, guest_named_child=False):
+                       guest_archive=False, guest_sql_child=False, guest_named_child=False, guest_queue=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
     require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
@@ -684,13 +717,16 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     for event in events:
         kind = event.get("kind") if isinstance(event, dict) else None
         require(isinstance(kind, str), "Invalid fault event kind")
-        details = " clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS else ""
+        details = (" clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS
+                   else " redeploy" if kind == "successor-selected" else "")
         if guest_archive and kind in ("commit-reply-lost", "same-id-reconciled"):
             details = " guest_archive"
         if guest_sql_child and kind in ("commit-reply-lost", "same-id-reconciled"):
             details = " guest_sql_child"
         if guest_named_child and kind in ("commit-reply-lost", "same-id-reconciled"):
             details = " guest_named_child"
+        if guest_queue and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_queue"
         fields(event, "sequence kind subjects" + details, "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
@@ -1081,6 +1117,129 @@ def check_guest_named_child_retry(ledger, observations, entry, scenario, config)
                 "Guest S3 named Fetches need two ordered archive decisions for the same target")
 
 
+def compact_json(value):
+    """The drivers' serde_json bytes: sorted keys, no spaces and raw UTF-8."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def guest_queue_messages(batches, plan, source):
+    """Match the guest's batches to `plan` and return each publish's broker message ID.
+
+    A message keeps its ID and timestamp across attempts.
+    """
+    require(isinstance(batches, list) and len(batches) == len(plan)
+            and all(isinstance(batch, list) and len(batch) == len(steps) for batch, steps in zip(batches, plan)),
+            f"Guest Queue {source} batches differ from their settlement plan")
+    first = {}
+    for delivery, (ident, attempts, decision) in zip(itertools.chain(*batches), itertools.chain(*plan)):
+        fields(delivery, "message id attempts timestamp_ms decision", "guest Queue delivery")
+        message = (delivery["message"], delivery["timestamp_ms"])
+        require(delivery["id"] == ident and type(delivery["attempts"]) is int and delivery["attempts"] == attempts
+                and delivery["decision"] == decision and text(message[0])
+                and type(message[1]) is int and message[1] > 0 and first.setdefault(ident, message) == message,
+                f"Guest Queue {source} delivery differs from its plan or changed its message identity")
+    messages = {ident: message for ident, (message, _) in first.items()}
+    require(len(set(messages.values())) == len(messages), f"Guest Queue {source} deliveries reuse a message ID")
+    return messages
+
+
+def check_guest_dead_letters(copies, source, messages):
+    """Each exhausted publish arrives once under its original ID, payload and source provenance."""
+    require(isinstance(copies, list) and len(copies) == len(messages), f"{source} dead-lettered other messages")
+    transfers = set()
+    for ident, message in messages.items():
+        found = [copy for copy in copies if isinstance(copy, dict) and copy.get("id") == message]
+        copy = found[0] if len(found) == 1 else {}
+        provenance = copy.get("provenance")
+        transfer = provenance.get("transferId") if isinstance(provenance, dict) else None
+        payload = compact_json({"id": ident, "settle": "retry"})
+        expected = {"id": message, "bodyBase64": base64.b64encode(payload).decode(), "contentType": "json",
+                    "size": len(payload), "attempts": 0, "state": "visible", "transferTarget": None,
+                    "deadLetterSource": source,
+                    "provenance": {"sourceQueue": source, "transferId": transfer, "kind": None, "targetQueue": None}}
+        require(set(expected) <= set(copy) and {key: copy[key] for key in expected} == expected
+                and type(copy["size"]) is int and type(copy["attempts"]) is int
+                and text(transfer) and transfer not in transfers,
+                f"The dead letter of {ident} lost its original identity, payload or provenance")
+        transfers.add(transfer)
+
+
+def check_guest_queue_retry(ledger, observations, entry, scenario, config):
+    """Bind a guest's lost publish to its exact send receipt and both brokers' settlement.
+
+    Two voters read the original send's stored receipt without a new command.
+    The pinned source and dead-letter peeks must match the guest's deliveries.
+    """
+    if not guest_queue_retry_profile(entry, scenario, config):
+        return
+    voters = {process["id"] for process in observations["processes"]}
+    require(len(voters) == 3 and all(set(group["voters"]) == voters for group in observations["groups"]),
+            "Guest Queue retry requires every group on the same three voters")
+    events = observations["events"]
+    require([event["kind"] for event in events] == ["commit-reply-lost", "same-id-reconciled"],
+            "Guest Queue retry requires one lost publish reply and its reconciliation")
+    lost, reconciled = (event["guest_queue"] for event in events)
+    fields(lost, "observer receipt", "guest Queue reply witness")
+    fields(reconciled, "observer receipt settlement", "guest Queue reconciliation")
+    receipt = lost["receipt"]
+    fields(receipt, "client sequence source_incarnation target_incarnation minimum result_sha256 reply",
+           "guest Queue send receipt")
+    reply = receipt["reply"]
+    fields(reply, "backlogCount backlogBytes oldestMessageTimestamp", "guest Queue send reply")
+    original = compact_json({"id": "original", "settle": "ack"})
+    # The original publish is the only message in its fresh queue.
+    require(matches(receipt["client"], GUEST_SQL_CLIENT) and type(receipt["sequence"]) is int
+            and receipt["sequence"] == 1 and receipt["minimum"] == config["minimum"]
+            and all(matches(receipt[key], GROUP_COMPONENT) for key in ("source_incarnation", "target_incarnation"))
+            and matches(receipt["result_sha256"], SHA) and receipt["result_sha256"] != "0" * 64
+            and all(type(value) is int and value > 0 for value in reply.values())
+            and [reply["backlogCount"], reply["backlogBytes"]] == [1, len(original)],
+            "Invalid guest Queue send receipt")
+    observers = [lost["observer"], reconciled["observer"]]
+    require(reconciled["receipt"] == receipt and all(matches(observer, SHA) for observer in observers)
+            and len(set(observers)) == 2 and set(observers) <= voters,
+            "Two voters must read the same original guest Queue send receipt")
+    identity = f"queue-send/{receipt['client']}/1"
+    require(all(event["subjects"] == [identity] for event in events),
+            "Guest Queue reply loss and recovery must name the original send")
+    settlement = reconciled["settlement"]
+    fields(settlement, "deliveries queues", "guest Queue settlement")
+    deliveries, queues = settlement["deliveries"], settlement["queues"]
+    sources = list(GUEST_QUEUES)[:config["occupancy"]]
+    fields(deliveries, " ".join(sources), "guest Queue deliveries")
+    fields(queues, " ".join(name for source, (dead, _) in GUEST_QUEUES.items() for name in (source, dead)),
+           "guest Queue broker peeks")
+    for source, (dead, plan) in GUEST_QUEUES.items():
+        if source not in sources:
+            require(queues[source] is None and queues[dead] is None,
+                    "A single-cell guest Queue run created the neighbor queues")
+            continue
+        messages = guest_queue_messages(deliveries[source], plan, source)
+        final = {ident: decision for ident, _, decision in itertools.chain(*plan)}
+        require(queues[source] == [], f"Guest Queue {source} kept a settled message")
+        check_guest_dead_letters(queues[dead], source, {ident: messages[ident] for ident, decision in final.items()
+                                                        if decision.startswith("retry")})
+    symbols = GUEST_QUEUE_SYMBOLS[entry["language"]]
+    require(set(symbols) == set(entry["symbols"]) and len(ledger["records"]) == len(symbols),
+            "Guest Queue ledger must record each public symbol once")
+    published = sha(compact_json([{"id": ident, "settle": settle} for ident, settle in GUEST_QUEUE_PUBLISHED]))
+    settled = list(itertools.chain(*deliveries[sources[0]]))
+    for symbol, decisions in symbols.items():
+        if decisions:
+            name, proof = f"queue-settlement/{sources[0]}/{symbol}", "none"
+            selected = [delivery for delivery in settled if delivery["decision"] in decisions]
+            result = {"outcome": "observed", "result_sha256": sha(compact_json(selected)),
+                      "state_sha256": sha(compact_json(queues)), "error_code": None}
+        else:
+            name, proof = f"{identity}/{symbol}", config["minimum"]
+            result = {"outcome": "committed", "result_sha256": receipt["result_sha256"],
+                      "state_sha256": published, "error_code": None}
+        rows = [row for row in ledger["records"] if row["symbol"] == symbol]
+        require(len(rows) == 1 and rows[0]["identity"] == name and rows[0]["proof"] == proof
+                and rows[0]["expected"] == result and rows[0]["observed"] == result,
+                f"Guest Queue ledger does not bind {symbol} to the send receipt or the settlement")
+
+
 def check_guest_archive_retry(ledger, observations, events, identity, config):
     require(identity == "cells/one/original", "Guest archive retry must name the original named-cell write")
     groups = observations["groups"]
@@ -1364,7 +1523,9 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
 
 
 def check_queue_groups(observations, entry, scenario, config):
-    if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
+    # A guest Queue entry shares the native Queue contract and its groups.
+    if (entry.get("native_entry", entry["id"]) != "queue" or scenario not in {"retry", "clock"}
+            or config["backend"] != "cell-group-raft"):
         return
     groups = [group["history"].split("/") for group in observations["groups"]]
     require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
@@ -1407,6 +1568,97 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
                 and records[0]["observed"]["outcome"] == "observed"
                 and records[0]["observed"]["state_sha256"] == sha(state),
                 "Queue batch member lacks its successor settlement")
+
+# Case 5's entries each lose one committed reply and replay it under its
+# original identity: an outbox effect command or a stream acknowledgment.
+EVENT_REPLAYS = {"outbox-inbox": "cellar::sdk::CommandContext::emit",
+                 "event-stream": "cellar::sdk::event_stream::Subscription::ack"}
+STREAM_SUCCESSOR = "cellar::sdk::Registry::raft_event_stream_successor"
+STREAM_RESOURCE = re.compile(r"[0-9a-f]{32}")
+
+
+def check_event_retry(ledger, observations, entry, scenario, config):
+    """The probe sources its own stream and catalog groups, and one command
+    lost its committed reply and replayed under its original identity."""
+    symbol = EVENT_REPLAYS.get(entry["id"])
+    if symbol is None or (scenario, config["backend"]) != ("retry", "cell-group-raft"):
+        return
+    groups = [group["history"].split("/") for group in observations["groups"]]
+    require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
+            and {group[0] for group in groups} == {"probe", "events", "catalog"}
+            and len({group[1] for group in groups}) == 3,
+            "Event coverage needs separate probe, stream and catalog histories")
+    expected = ["commit-reply-lost", "same-id-reconciled"]
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected
+            and len(events[0]["subjects"]) == 1 and events[1]["subjects"] == events[0]["subjects"],
+            "A lost reply must precede the replay of one original command")
+    require(any(row["symbol"] == symbol and row["identity"] == f'{events[0]["subjects"][0]}/{symbol}'
+                and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+            "Replay identity lacks its original committed command")
+
+
+def check_stream_successor(ledger, observations, entry, scenario, config):
+    """After the replay every stream voter restarted onto the declared
+    successor, activated it under the class schemas admitted before the
+    restart, and the path then served the successor."""
+    if (entry["id"], scenario, config["backend"]) != ("event-stream", "retry", "cell-group-raft"):
+        return
+    kinds = [event["kind"] for event in observations["events"]]
+    require(kinds.count("successor-selected") == 1 and "same-id-reconciled" in kinds
+            and kinds.index("successor-selected") > kinds.index("same-id-reconciled"),
+            "Stream recovery needs one successor redeploy after the replay")
+    event = observations["events"][kinds.index("successor-selected")]
+    cut = event["redeploy"]
+    fields(cut, "selection stopped_ns started_ns ready_ns retired selected admitted voters", "successor redeploy")
+    times = [cut[name] for name in ("stopped_ns", "started_ns", "ready_ns")]
+    require(cut["selection"] == "successor" and all(type(time) is int for time in times)
+            and 0 < times[0] < times[1] < times[2]
+            and matches(cut["retired"], STREAM_RESOURCE) and matches(cut["selected"], STREAM_RESOURCE)
+            and cut["retired"] != cut["selected"],
+            "Invalid successor redeploy cut")
+    admitted = cut["admitted"]
+    require(isinstance(admitted, dict) and set(admitted) == {"probe", "events", "catalog"}
+            and all(matches(digest, SHA) for digest in admitted.values()),
+            "Successor redeploy lacks the class schemas admitted before it")
+    stream = next(group for group in observations["groups"] if group["history"].startswith("events/"))
+    voters = array(cut["voters"], 3, "redeployed voters")
+    for voter in voters:
+        fields(voter, "process resource state schemas", "redeployed voter")
+        require(voter["resource"] == cut["selected"] and voter["state"] == "active"
+                and voter["schemas"] == admitted,
+                "A redeployed voter did not activate the successor under its admitted schemas")
+    require(len(voters) == 3 and event["subjects"] == [voter["process"] for voter in voters]
+            and set(event["subjects"]) == set(stream["voters"]),
+            "Successor redeploy must restart every stream voter")
+    require(any(row["symbol"] == STREAM_SUCCESSOR and row["identity"] == f"successor-admin/{STREAM_SUCCESSOR}"
+                and row["observed"]["outcome"] == "observed" for row in ledger["records"]),
+            "Stream recovery lacks the successor's observation")
+
+
+def check_stream_append_reply_loss(ledger, observations, entry, scenario, config):
+    """The sdk cell's stream append lost its committed reply, and the source
+    reconciled it through the original receipt instead of appending again. The
+    append is internal to the source and stream cells, so one path proves it."""
+    if (entry["id"], scenario, config["backend"]) != ("outbox-inbox", "retry", "cell-group-raft"):
+        return
+    kinds = ["stream-append-reply-lost", "stream-append-receipt-replayed"]
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    if config["path"] != "sdk":
+        require(not events, "Only the sdk outbox cell cuts a stream append reply")
+        return
+    require([event["kind"] for event in events] == kinds
+            and len(events[0]["subjects"]) == 1 and events[1]["subjects"] == events[0]["subjects"],
+            "A lost stream append reply must precede the replay of its original receipt")
+    subject = events[0]["subjects"][0]
+    # A source binding client is "RCB1" and 12 digest bytes; the sequence follows.
+    require(re.fullmatch(r"52434231[0-9a-f]{24}:[1-9][0-9]*", subject),
+            "A stream append cut must name its binding command")
+    symbol = "cellar::sdk::Storage::emit"
+    require(any(row["symbol"] == symbol and row["identity"] == f"{subject}/{symbol}"
+                and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+            "A replayed stream append lacks its committed note")
+
 
 def check_queue_clock(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
@@ -1495,8 +1747,9 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
                 "Native primitive test executable differs from task evidence")
         guest_sql = guest_sql_child_retry_profile(entry["id"], scenario, config)
         guest_named = guest_named_child_retry_profile(entry["id"], scenario, config)
+        guest_queue = guest_queue_retry_profile(entry, scenario, config)
         verify_storage = storage_verifiers.get(entry["id"])
-        if guest_sql or guest_named:
+        if guest_sql or guest_named or guest_queue:
             verify_storage = verify_javascript_storage if config["feature"] == "javascript" else verify_python_storage
         if verify_storage:
             application = selected["application"]
@@ -1515,11 +1768,12 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
         check_observations(observations, config, selected, revision, case, faults,
                            guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
-                           guest_sql_child=guest_sql, guest_named_child=guest_named)
+                           guest_sql_child=guest_sql, guest_named_child=guest_named, guest_queue=guest_queue)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_guest_named_child_retry(ledger, observations, entry, scenario, config)
+        check_guest_queue_retry(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_recovery(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1527,6 +1781,9 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_queue_groups(observations, entry, scenario, config)
         check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
+        check_event_retry(ledger, observations, entry, scenario, config)
+        check_stream_append_reply_loss(ledger, observations, entry, scenario, config)
+        check_stream_successor(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -1548,6 +1805,7 @@ JOURNAL_RULES = {
     "process-resumed": ((("container", "unpause", None, None),),),
     "old-writers-fenced": ((("container", "destroy", None, None),),),
     "joined-close": ((("container", "die", "exitCode", {"0"}),),),
+    "successor-selected": ((("container", "die", "exitCode", {"0"}), ("container", "start", None, None)),),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
@@ -1729,7 +1987,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_observations(observations, config, binaries, revision, case, faults, development,
                        guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
                        guest_sql_child=guest_sql_child_retry_profile(entry["id"], scenario, config),
-                       guest_named_child=guest_named_child_retry_profile(entry["id"], scenario, config))
+                       guest_named_child=guest_named_child_retry_profile(entry["id"], scenario, config),
+                       guest_queue=guest_queue_retry_profile(entry, scenario, config))
     require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
     if journal_path is not None:
@@ -1737,6 +1996,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_guest_named_child_retry(ledger, observations, entry, scenario, config)
+    check_guest_queue_retry(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_recovery(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1744,6 +2004,9 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_queue_groups(observations, entry, scenario, config)
     check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
+    check_event_retry(ledger, observations, entry, scenario, config)
+    check_stream_append_reply_loss(ledger, observations, entry, scenario, config)
+    check_stream_successor(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

@@ -4,6 +4,14 @@
 //! and namespace policy. Secrets stay in private files the runner names here.
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::{Bucket, StaticCredentials};
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
+    CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
+    CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
+    CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits, CellRange,
+    CellSqlLimits, DirectoryLimits, FleetCatalog, InitialMember, LogOpenMode, ManifestLimits,
+    RaftNamespaceRegistration, RaftPeerNode, RaftTls, RouteEpoch, VersionKeys, VersionSigningKey,
+};
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use std::{
@@ -49,6 +57,8 @@ pub enum Target {
     Sql,
     Kv,
     Queue,
+    /// EventStream resources and signed Raft effects, sourced by the probe.
+    Events,
 }
 
 impl Target {
@@ -57,6 +67,7 @@ impl Target {
             Self::Sql => Namespace::Sql,
             Self::Kv => Namespace::Kv,
             Self::Queue => Namespace::Queue,
+            Self::Events => Namespace::Events,
         }
     }
 
@@ -65,6 +76,7 @@ impl Target {
             Self::Sql => &[Namespace::Probe, Namespace::Sql],
             Self::Kv => &[Namespace::Probe, Namespace::Kv],
             Self::Queue => &[Namespace::Probe, Namespace::Queue, Namespace::DeadLetter],
+            Self::Events => &[Namespace::Probe, Namespace::Events, Namespace::EventCatalog],
         }
     }
 }
@@ -106,6 +118,16 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
+/// Which declared definition each events resource deploys. A redeploy after
+/// retiring the initial resources selects their declared successors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Selection {
+    #[default]
+    Initial,
+    Successor,
+}
+
 /// One deployment of the probe and its selected binding namespaces. All
 /// groups share the image form and durability minimum the runner selected.
 #[derive(Clone, Debug, Deserialize)]
@@ -127,6 +149,14 @@ pub struct Config {
     /// Place the dependent capacity target in the fixture's second group.
     #[serde(default)]
     pub binding_capacity_forwarded: bool,
+    /// Cells per group of the events target. Activation creates one stream
+    /// and one catalog cell per declared resource at startup, so the voter
+    /// declares exactly this many resources.
+    #[serde(default)]
+    pub occupancy: Option<usize>,
+    /// The deployment the runner selected for the events target's resources.
+    #[serde(default)]
+    pub selection: Selection,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -172,6 +202,18 @@ impl Config {
         ensure!(
             !config.binding_capacity_forwarded || config.binding_capacity,
             "forwarded capacity requires the binding capacity diagnostic"
+        );
+        ensure!(
+            if config.target == Target::Events {
+                matches!(config.occupancy, Some(1 | 2))
+            } else {
+                config.occupancy.is_none()
+            },
+            "the events target, and only it, declares an occupancy of one or two"
+        );
+        ensure!(
+            config.selection == Selection::Initial || config.target == Target::Events,
+            "only the events target selects a successor deployment"
         );
         ensure!(
             !config.binding_capacity
@@ -293,8 +335,8 @@ impl Config {
     pub fn connection(
         &self,
         declarations: &[RaftNamespaceRegistration],
-    ) -> Result<cellar::sdk::fleet_operations::RaftFleetConnection> {
-        use cellar::sdk::fleet_operations::{
+    ) -> Result<cellar::fleet::management::RaftFleetConnection> {
+        use cellar::fleet::management::{
             RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
         };
         Ok(RaftFleetConnection {
@@ -377,7 +419,14 @@ pub enum Namespace {
     Sql,
     Kv,
     Queue,
+    /// The Queue group when a packaged guest consumes it. The broker class is
+    /// the guest deployment's own, so its schema differs from the native one.
+    GuestQueue,
     DeadLetter,
+    /// EventStream partitions of the events target's resources.
+    Events,
+    /// The EventStream catalog of each resource's application.
+    EventCatalog,
 }
 
 impl Namespace {
@@ -386,8 +435,10 @@ impl Namespace {
             Self::Probe => [2; 16],
             Self::Sql => [3; 16],
             Self::Kv => [14; 16],
-            Self::Queue => [21; 16],
+            Self::Queue | Self::GuestQueue => [21; 16],
             Self::DeadLetter => [26; 16],
+            Self::Events => [31; 16],
+            Self::EventCatalog => [36; 16],
         })?)
     }
 
@@ -396,7 +447,9 @@ impl Namespace {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
             Self::Kv => cellar::deploy::KV_CLASS,
-            Self::Queue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+            Self::Queue | Self::GuestQueue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+            Self::Events => cellar::deploy::EVENT_STREAM_CLASS,
+            Self::EventCatalog => cellar::deploy::EVENT_CATALOG_CLASS,
         }
     }
 
@@ -412,8 +465,10 @@ impl Namespace {
             Self::Probe => "probe",
             Self::Sql => "sql",
             Self::Kv => "kv",
-            Self::Queue => "queue",
+            Self::Queue | Self::GuestQueue => "queue",
             Self::DeadLetter => "dlq",
+            Self::Events => "events",
+            Self::EventCatalog => "catalog",
         }
     }
 
@@ -423,8 +478,10 @@ impl Namespace {
             Self::Probe => ([5; 16], [4; 16]),
             Self::Sql => ([6; 16], [7; 16]),
             Self::Kv => ([15; 16], [16; 16]),
-            Self::Queue => ([22; 16], [23; 16]),
+            Self::Queue | Self::GuestQueue => ([22; 16], [23; 16]),
             Self::DeadLetter => ([27; 16], [28; 16]),
+            Self::Events => ([32; 16], [33; 16]),
+            Self::EventCatalog => ([37; 16], [38; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -443,8 +500,10 @@ impl Namespace {
                 Self::Probe => [12; 16],
                 Self::Sql => [13; 16],
                 Self::Kv => [17; 16],
-                Self::Queue => [24; 16],
+                Self::Queue | Self::GuestQueue => [24; 16],
                 Self::DeadLetter => [29; 16],
+                Self::Events => [34; 16],
+                Self::EventCatalog => [39; 16],
             })?,
             voters: (0..INITIAL_VOTERS)
                 .map(|index| {
@@ -460,6 +519,12 @@ impl Namespace {
 }
 
 /// Bounds for the selected single-group namespaces.
+/// EventStream sources and the effect lane run on the shared durable work
+/// scheduler; the other targets leave it off.
+pub fn effects(target: Target) -> Option<RaftEffectOptions> {
+    (target == Target::Events).then(RaftEffectOptions::default)
+}
+
 pub fn limits(target: Target) -> CellGroupNodeLimits {
     let groups = target.namespaces().len();
     CellGroupNodeLimits {

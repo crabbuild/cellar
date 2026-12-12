@@ -353,7 +353,7 @@ async fn lost_maintenance_waiter_commits_one_pass_and_fresh_scans_converge() -> 
 
 #[tokio::test]
 async fn host_loop_uses_canonical_scope_and_joins_on_shutdown() -> Result<()> {
-    use crate::bucket::{BlobAttributes, Bucket};
+    use crate::bucket::{open_dev_with_multipart_policy, BlobAttributes};
 
     let directory = tempfile::tempdir()?;
     let database = directory.path().join("objects.sqlite");
@@ -361,7 +361,7 @@ async fn host_loop_uses_canonical_scope_and_joins_on_shutdown() -> Result<()> {
     let owner = domain(&clock);
     let result = owner
         .run(async {
-            let mut bucket = Bucket::open_dev_with_multipart_policy(
+            let mut bucket = open_dev_with_multipart_policy(
                 &database,
                 MultipartMaintenancePolicy {
                     idle_interval: Duration::from_millis(5),

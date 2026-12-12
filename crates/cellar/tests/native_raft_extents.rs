@@ -7,6 +7,16 @@
 mod public_node;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
+    CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
+    InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsOperator, RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
+    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{consensus::*, *};
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
@@ -104,7 +114,7 @@ impl Group {
     }
 
     async fn ready(&self, service: &RaftCells) -> Result<RaftCellHandle> {
-        let group = service.group(self.birth.history)?;
+        let group = RaftCellsOperator::new(service).group(self.birth.history)?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 if group
@@ -179,61 +189,62 @@ async fn start(
         });
     }
     host.max_input_bytes = shared.dispatch.max_input_bytes;
-    node.start_raft_cells(
-        RaftCellsConfig {
-            infrastructure: NodeRaftConfig {
-                log,
-                consensus: RaftRuntimeOptions {
-                    max_groups: 2,
-                    tick_interval_ms: Some(20),
-                    ..Default::default()
+    NodeRaft::new(node)
+        .start_raft_cells(
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: 2,
+                        tick_interval_ms: Some(20),
+                        ..Default::default()
+                    },
+                    transport: TransportOptions::default(),
                 },
-                transport: TransportOptions::default(),
+                catalog: CatalogOptions::default(),
+                namespaces: groups
+                    .iter()
+                    .map(|group| group.config(host.extents.is_none()))
+                    .collect(),
+                groups: groups
+                    .iter()
+                    .take(attached)
+                    .map(|group| RaftGroupAssignment {
+                        history: group.birth.history,
+                        placement: RaftGroupPlacement::Replica,
+                    })
+                    .collect(),
+                peers: vec![peer],
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared,
             },
-            catalog: CatalogOptions::default(),
-            namespaces: groups
-                .iter()
-                .map(|group| group.config(host.extents.is_none()))
-                .collect(),
-            groups: groups
-                .iter()
-                .take(attached)
-                .map(|group| RaftGroupAssignment {
-                    history: group.birth.history,
-                    placement: RaftGroupPlacement::Replica,
-                })
-                .collect(),
-            peers: vec![peer],
-            query_origins: vec![],
-            command_origins: vec![],
-            host,
-            shared,
-        },
-        RaftCellsServices {
-            listeners,
-            tls: RaftTls::new(
-                vec![include_bytes!("../transport/tcp/fixtures/ca.der")
-                    .to_vec()
-                    .into()],
-                vec![include_bytes!("../transport/tcp/fixtures/server.der")
-                    .to_vec()
-                    .into()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(
-                    include_bytes!("../transport/tcp/fixtures/key.der").to_vec(),
-                )
-                .into(),
-            )?,
-            store,
-            application,
-            versions: VersionKeys::new(
-                VersionSigningKey::new([9; 32], u64::MAX)?,
-                vec![],
-                Duration::from_secs(60),
-            )?,
-            recovery: None,
-        },
-    )
-    .await
+            RaftCellsServices {
+                listeners,
+                tls: RaftTls::new(
+                    vec![include_bytes!("../transport/tcp/fixtures/ca.der")
+                        .to_vec()
+                        .into()],
+                    vec![include_bytes!("../transport/tcp/fixtures/server.der")
+                        .to_vec()
+                        .into()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        include_bytes!("../transport/tcp/fixtures/key.der").to_vec(),
+                    )
+                    .into(),
+                )?,
+                store,
+                application,
+                versions: VersionKeys::new(
+                    VersionSigningKey::new([9; 32], u64::MAX)?,
+                    vec![],
+                    Duration::from_secs(60),
+                )?,
+                recovery: None,
+            },
+        )
+        .await
 }
 
 fn counter(callbacks: Arc<Callbacks>) -> Result<RaftClass> {
@@ -351,8 +362,8 @@ async fn write(
             Err(error)
                 if matches!(error.cause.refusal(), Some(CommandFailure::Overloaded))
                     || matches!(
-                        *error.cause,
-                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                        dispatch_fault(&error.cause),
+                        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                     ) =>
             {
                 // Capture may exhaust physical roots after the private SQL
@@ -371,10 +382,14 @@ async fn write(
 }
 
 async fn close(node: Node, service: RaftCells) -> Result<()> {
-    let closed = service.close().await;
+    let closed = RaftCellsOperator::new(&service).close().await;
     let shutdown = node.shutdown(ShutdownMode::Preserve).await;
     ensure!(
-        service.resource_usage().serving_images.extents.is_none(),
+        RaftCellsOperator::new(&service)
+            .resource_usage()
+            .serving_images
+            .extents
+            .is_none(),
         "retained SDK handle owns extent storage after close"
     );
     ensure!(closed?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
@@ -483,13 +498,15 @@ async fn exercise(max_roots: usize) -> Result<()> {
             ensure!(right.result == (3 * i64::try_from(sequence)?).to_be_bytes());
             retained = Some(right);
         }
-        let usage = service
+        let usage = RaftCellsOperator::new(&service)
             .resource_usage()
             .serving_images
             .extents
             .context("missing shared node inventory")?;
         ensure!(!usage.quarantined && usage.roots <= max_roots && usage.workspaces <= 2);
-        let text = service.resource_usage().prometheus();
+        let text = RaftCellsOperator::new(&service)
+            .resource_usage()
+            .prometheus();
         for inventory in ["serving", "archive_verifier"] {
             for metric in [
                 "bytes",
@@ -511,7 +528,10 @@ async fn exercise(max_roots: usize) -> Result<()> {
             )));
         }
         for group in &groups {
-            let observed = service.group(group.birth.history)?.observe(TIMEOUT).await?;
+            let observed = RaftCellsOperator::new(&service)
+                .group(group.birth.history)?
+                .observe(TIMEOUT)
+                .await?;
             ensure!(observed.archive_required && observed.checkpoint.index.get() > 0);
         }
         retained.context("missing retained receipt")
@@ -536,19 +556,24 @@ async fn exercise(max_roots: usize) -> Result<()> {
     .await?;
     let result = async {
         let a = groups[0].ready(&service).await?;
-        let b = service.group(groups[1].birth.history)?;
+        let b = RaftCellsOperator::new(&service).group(groups[1].birth.history)?;
         ensure!(
             b.status().await.is_err(),
             "retained group gained a runtime owner"
         );
-        ensure!(service.resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(&service)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         for sequence in 17..=32 {
             ensure!(
                 write(&a, &increment, sequence, 1, &calls).await?.result
                     == i64::try_from(sequence)?.to_be_bytes()
             );
         }
-        let collected = service
+        let collected = RaftCellsOperator::new(&service)
             .resource_usage()
             .collection
             .context("node collector")?;

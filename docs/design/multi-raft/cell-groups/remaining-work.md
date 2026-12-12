@@ -156,19 +156,31 @@ No required cell names eight CG-17 cases: 1, 3, 8, 22, 23, 24, 28 and 29.
 refuses until each has cells. Only the verifier's own cases, 20 and 31, need
 none.
 
-The export audit passes in all three feature modes on macOS: 9,726 compiled
-symbols, 5,299 of them required. #333 classifies the 64 exports outside the
-four groups that await an
-[owner decision](sdk-export-classification.md#unclassified-exports-and-options)
+The export audit passes in all three feature modes on macOS. #333 classified
+the 64 exports outside the four groups that then awaited an owner decision,
 under the [same rules](sdk-export-classification.md#later-classifications).
-The 46 Cloudflare, Daytona, Modal and Runloop provider exports join
-`container`, the nine native SSE session exports join `websocket`, eight
-shared-facet database interfaces join `raft-sql-effects` and
-`RaftClass::facet_class` joins `auxiliary`. The catalog then lists 2,683
-classified symbols and 2,814 unclassified exports, with 6,560 required cells
-unchanged. Every unclassified export is in one of the four groups:
-`consensus::verification` 1,538, `fleet_operations` 315, Raft hosting and
-operator types 797, and Fleet durability, actor and host filesystem 164.
+The 46 Cloudflare, Daytona, Modal and Runloop provider exports joined
+`container`, the nine native SSE session exports joined `websocket`, eight
+shared-facet database interfaces joined `raft-sql-effects` and
+`RaftClass::facet_class` joined `auxiliary`. That left 2,814 unclassified
+exports in the four groups: `consensus::verification` 1,538,
+`fleet_operations` 315, Raft hosting and operator types 797, and Fleet
+durability, actor and host filesystem 164. The
+[owner decisions](sdk-export-classification.md#owner-decisions) moved them out
+of `cellar::sdk`: to `cellar::raft::verification`, `cellar::fleet::management`
+and `cellar::raft::hosting`, and the Fleet durability and actor interfaces to
+the modules that define them. The 160 exports that application contracts
+name stay and join the entries that name them, and `SignedPeerTransport` stays
+as node configuration in `public-ingress`. The dispatch, shutdown and
+enrollment errors are [opaque](sdk-export-classification.md#opaque-dispatch-and-shutdown-errors),
+so the 21 internal error types they carried stay out of `cellar::sdk`. The
+audit then compiled 4,571 symbols, 2,671 of them required, and the catalog
+listed 2,869 classified symbols. The SDK then exported the
+[host items its signatures name](sdk-export-classification.md#host-items-that-sdk-signatures-name).
+At main `7619016ba` the audit compiles 5,018 symbols, 2,822 of them required,
+and the catalog lists 3,020 classified symbols across 39 entries, no
+unclassified exports and 6,636 required cells. #364's `event-catalog` entry
+added the last 76 cells; neither SDK step changed any.
 
 The hosted providers e2b, Vercel, Cloudflare, Daytona, Modal and Runloop stay
 supported. Their container cells need real provider accounts and stay open,
@@ -244,6 +256,12 @@ with 1,770 ms remaining, and the SDK source and target ran on the same
 voter. The four-run report retains the failed attempt alongside the three
 passes. The earlier deadline failures remain relevant.
 
+One more run at `7804b1553` kept the same deadlines and failed the same rewind
+assertion while other checkouts' builds ran on the host. Its readback batch
+took 1,943 ms with 1,600 ms left. Native HTTP and Axum read in 12 and 13 ms.
+The SDK callback took 1,530 ms across the same four phases
+([record](progress.md#cg-17-p0-kv-clock-rerun--2026-12-08)).
+
 On main `42d509387`, five real RustFS runs of the ordinary provider SDK
 matrix passed in both image modes and at both minima. Extent/S3 Create
 took 556–828 ms across those runs. Twelve additional isolated extent/S3
@@ -256,15 +274,16 @@ expiry-witness symbols that #318 had placed in the `kv-binding` entry.
 Every `kv-binding` execution stopped there, and the KV binding probe failed
 without a deployment. The symbols are harness instruments, not KV binding
 operations: the coverage app's ingress calls them to read each voter's KV
-expiry rows, and they live in the hidden `consensus::verification` module of
-unstable verification interfaces. A driver claim on its SDK, native and Axum
-paths would be false. The
+expiry rows, and they live in the hidden module of unstable verification
+interfaces, now `cellar::raft::verification`. A driver claim on its SDK, native
+and Axum paths would be false. The
 [catalog checkpoint](progress.md#cg-17-catalog-after-guest-facets-and-volume-custody)
-moves `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
-`unclassified` with the other verification exports, which await an owner
-decision. The enum's three variants leave the catalog, because the audit
-requires an enum's variants only when one of them is classified. The probe
-now passes without a deployment; the Docker rerun is pending.
+moved `KvExpiryRow`, `KvExpiryWitness` and `kv_expiry_witness` to
+`unclassified` with the other verification exports, and the
+[owner decisions](sdk-export-classification.md#owner-decisions) then moved
+them out of `cellar::sdk`. The enum's three variants left the catalog, because
+the audit requires an enum's variants only when one of them is classified. The
+probe now passes without a deployment; the Docker rerun is pending.
 
 The private S3 settlement output-loss fixture now arms the archive write
 fault at the committed command's typed output handoff. The old fixture
@@ -327,7 +346,7 @@ exports still need classification.
 | Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
 | P0. Settle the exact child at capacity | Independent Docker voters with RustFS passed separate source and target leader kills with a full 128 KiB target and exhausted receipt and client quotas at materialized Quorum and extent S3. The extent-S3 same-group cut also passed. All returned the original interruption receipts, proved definite capacity refusals, and reused one released receipt slot. | Isolate the mixed-minimum S3 deadline miss before the child's first committed checkpoint. Run the independent S3 WAL-pressure cut. Kill the owner after separately losing reservation and business replies and require the original child and parent results or typed `Interrupted`. |
-| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Trace the extent-S3 KV deadline at the rearmed readback. Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
+| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. The managed SQL leader case passed at materialized Quorum and extent S3, including minority refusal, catch-up, standby replacement and retained restart through SDK, native HTTP and Axum on independent RustFS voters. Coordinated KV clock recovery passed all three paths at managed materialized Quorum. SDK promote and finish cover unmanaged replacement. | Rerun the extent-S3 KV clock case on a quiet host. Stateful SDK gets and lists now take the [source-proven read route](named-bindings.md#source-proven-kv-reads); on `582e0fe8c` they took 283–756 ms on a disturbed host. That run failed before the rewind, in the idle-expiry witness, while S3 verification took 2.6–2.9 s per sweep ([record](progress.md#cg-17-source-proven-kv-reads--2026-12-08)). Close the intermittent SQL and EventStream activation failures within their original deadlines. Qualify unmanaged replacement, transactions, sessions, bookmarks, KV revisions and large values across the remaining physical profiles. |
 | P0. Qualify provider, network and language owners | Supervised Destroy passed at materialized Quorum and extent S3. Engine runs also proved materialized Quorum provider restart, invocation relays and outbound interception after owner loss. Independent Docker and RustFS voters passed exact SQL reply loss on Node and V8 and both named Fetch reply-loss cuts on Node. All three runtimes passed hosted dependent typed RPC replay and parked context revocation. | Verify the lease callback and physical relay exit together on both Engine profiles. Implement the approved volume recovery fencing and validate capture and restore. Rerun the corrected CPython SQL, named Fetch and alarms. Close the compound S3 write deadline, prove forwarded delivery and held S3 recovery with independent guest voters, and run the 1,184 planned language cells for formal qualification. |
 | P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
 
@@ -1456,9 +1475,11 @@ authorization, history selection, FIFO, request admission and deadline remain.
 The shared codecs preserve values and revisions; scalar length checks bound
 returned buffers. Cold initialization, external values and larger replies retain
 the original command path. Only an explicit eligibility result permits that
-fallback; other read errors retain their cause. Stateful source calls stay on
-their original journaled protocol. Stale private reads refuse before decoding,
-and S3-minimum reads still require selected-image archive coverage.
+fallback; other read errors retain their cause. Stateful source calls with
+effects stay on their original journaled protocol; eligible stateful KV gets and
+lists use the [source-proven read route](named-bindings.md#source-proven-kv-reads).
+Stale private reads refuse before decoding, and S3-minimum reads still require
+selected-image archive coverage.
 
 The byte-identical matched RF3 regression records **three read commits before /
 zero after** in both image modes. A real write advances the group and fresh

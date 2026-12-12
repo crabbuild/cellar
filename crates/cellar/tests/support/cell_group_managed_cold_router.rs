@@ -2,6 +2,10 @@
 
 //! A retained ingress returns with no local group after all birth voters retire.
 use super::*;
+use cellar::raft::hosting::{
+    FleetMovementPhase, LeadershipTransfer, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft,
+    RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RaftPeerNode, RuntimeError,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_cold_router_returns_after_all_birth_voters_retire() -> Result<()> {
@@ -113,7 +117,14 @@ async fn exercise(cluster: &mut ManagedCluster, disk: &Path) -> Result<()> {
         let other = ingress.cell(seed.cells[1].clone())?;
         let unchanged = read_at(&other, member, &seed.receipts[1], 216).await?;
         ensure!(unchanged.result == 11i64.to_be_bytes());
-        ensure!(ingress.resource_usage().host.controller.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -155,7 +166,14 @@ async fn exercise(cluster: &mut ManagedCluster, disk: &Path) -> Result<()> {
         );
         let read = read_at(&handle, MemberId::new(4)?, &written, 217).await?;
         ensure!(read.served_by_node.node == cluster.fixtures[3].spec.node);
-        ensure!(ingress.resource_usage().host.controller.groups == 0);
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .resource_usage()
+                .host
+                .controller
+                .groups
+                == 0
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -181,7 +199,7 @@ async fn replace_birth_voter(
             .iter()
             .find(|i| **i != obsolete)
             .context("joined survivor")?;
-        let group = cluster.hosts[source].group(cluster.history)?;
+        let group = RaftCellsOperator::new(&cluster.hosts[source]).group(cluster.history)?;
         let progress = group.replication_status(TIMEOUT).await?;
         let target_member = MemberId::new(target as u64 + 1)?;
         group
@@ -196,7 +214,7 @@ async fn replace_birth_voter(
             .await?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let status = cluster.hosts[target]
+                let status = RaftCellsOperator::new(&cluster.hosts[target])
                     .group(cluster.history)?
                     .status()
                     .await?;
@@ -269,7 +287,7 @@ async fn replace_birth_voter(
         .is_empty());
     ensure!(catalog.pending_movements(&cut, TIMEOUT).await?.is_empty());
     discover(cluster).await?;
-    let inventory = cluster.hosts[source]
+    let inventory = RaftCellsOperator::new(&cluster.hosts[source])
         .inspect_peer_physical_inventory(
             cluster.fixtures[obsolete].spec.node,
             cut.revision(),
@@ -282,7 +300,7 @@ async fn replace_birth_voter(
         .group_history(&cluster.history)
         .context("retained birth voter root")?;
     ensure!(!history.in_configuration() && history.member().get() == obsolete as u64 + 1);
-    let retired = cluster.hosts[obsolete].group(cluster.history)?;
+    let retired = RaftCellsOperator::new(&cluster.hosts[obsolete]).group(cluster.history)?;
     let read = tokio::time::timeout(
         Duration::from_millis(250),
         retired.quorum_membership(TIMEOUT),
@@ -295,7 +313,7 @@ async fn replace_birth_voter(
         .find(|i| **i == obsolete)
         .context("replace live birth voter")? = spare;
     let leader = live_leader(cluster, live).await?;
-    let quorum = cluster.hosts[leader]
+    let quorum = RaftCellsOperator::new(&cluster.hosts[leader])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -344,8 +362,17 @@ async fn open_router(
             placement: RaftGroupPlacement::QueryRouter,
         });
         let peer = config.peers[0].clone();
-        let ingress = node.start_raft_cells(config, services).await?;
-        ensure!(ingress.observe_node(TIMEOUT).await?.node.groups == 0);
+        let ingress = NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await?;
+        ensure!(
+            RaftCellsOperator::new(&ingress)
+                .observe_node(TIMEOUT)
+                .await?
+                .node
+                .groups
+                == 0
+        );
         Ok::<_, anyhow::Error>((ingress, peer))
     }
     .await;
@@ -363,7 +390,7 @@ async fn close_router(node: Node, ingress: RaftCells) -> Result<()> {
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
-    let report = ingress.close().await?;
+    let report = RaftCellsOperator::new(&ingress).close().await?;
     ensure!(
         report.groups_total == 0
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -381,15 +408,17 @@ async fn grant(
     let cut = router.catalog.read(TIMEOUT).await?;
     ensure!(hosts.len() == members.len());
     for (host, member) in hosts.iter().zip(members) {
-        ensure!(host.identity().node == cluster.fixtures[*member].spec.node);
+        ensure!(
+            RaftCellsOperator::new(host).identity().node == cluster.fixtures[*member].spec.node
+        );
         inspect_current(host, router.spec.node, cut.revision()).await?;
-        host.grant_query_origin(NamespaceQueryOrigin {
+        RaftCellsOperator::new(host).grant_query_origin(NamespaceQueryOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,
             peer: peer.clone(),
         })?;
-        host.grant_command_origin(NamespaceCommandOrigin {
+        RaftCellsOperator::new(host).grant_command_origin(NamespaceCommandOrigin {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
             revision: 1,

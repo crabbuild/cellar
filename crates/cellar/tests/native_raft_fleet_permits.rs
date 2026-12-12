@@ -3,6 +3,10 @@
 //! Exact shared-group membership permits through rooted managed movement APIs.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{
+    CellGroupControlError, FleetCatalogError, FleetPermitPhase, LogOpenMode, NodeRaft,
+    RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement, RepairStep, RuntimeError,
+};
 use cellar::sdk::{consensus::*, *};
 use managed_fixture::{
     archives, inspect_current, movement, request, start_node, ArchiveSetup, FirstGroupSetup,
@@ -28,6 +32,7 @@ mod managed_fixture;
 
 #[path = "support/raft_fleet_permits_shared.rs"]
 mod fixture;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use fixture::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -272,8 +277,9 @@ async fn fleet_permit_joint_cancel() -> Result<()> {
             matches!(
                 refused
                     .downcast_ref::<Arc<CellDispatchError>>()
-                    .map(Arc::as_ref),
-                Some(CellDispatchError::Runtime(
+                    .map(Arc::as_ref)
+                    .and_then(dispatch_fault),
+                Some(DispatchFault::Runtime(
                     RuntimeError::DeadlineExceeded | RuntimeError::NotReady
                 ))
             ),
@@ -434,7 +440,7 @@ async fn fleet_permit_no_manual_bypass() -> Result<()> {
         )?;
         let mut wrong = f.activation(f.primary, false)?;
         wrong.member = MemberId::new(5)?;
-        ensure!(f.cluster.hosts[SPARE]
+        ensure!(RaftCellsOperator::new(&f.cluster.hosts[SPARE])
             .activate_managed_learner_group(reserved.group.clone(), reserved.permit.clone(), wrong)
             .await
             .is_err());
@@ -479,7 +485,9 @@ async fn fleet_permit_legacy_startup_cannot_seed_managed_history() -> Result<()>
             });
             archives::configure(&mut options);
             let before = f.catalog().read(TIMEOUT).await?.revision();
-            let refused = node.start_raft_cells(options, services).await;
+            let refused = NodeRaft::new(&node)
+                .start_raft_cells(options, services)
+                .await;
             node.shutdown(ShutdownMode::Preserve).await?;
             ensure!(
                 refused.is_err(),

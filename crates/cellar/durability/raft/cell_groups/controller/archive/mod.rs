@@ -8,6 +8,9 @@ mod journal;
 pub(super) mod late;
 mod maintenance;
 mod provision;
+#[cfg(test)]
+#[path = "publication_lane_tests.rs"]
+mod publication_lane_tests;
 mod queue;
 #[cfg(test)]
 mod retry_tests;
@@ -317,6 +320,12 @@ pub(super) enum Completed {
     Maintenance(Box<maintenance::Completed>),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum PublicationLane {
+    Primary,
+    Foreground,
+}
+
 #[derive(Default)]
 pub(super) struct Manager {
     // Private request order seals a verification's cohort independently of
@@ -326,10 +335,9 @@ pub(super) struct Manager {
     queue: PublicationQueue,
     job: Option<BoxFuture<'static, PublicationCompleted>>,
     active_group: Option<GroupHistory>,
-    active_background: bool,
-    // One foreground publication may bypass an already entered background
-    // publication for another group. Both retain the existing physical banks;
-    // this adds no quota and never permits two writers for one journal.
+    // The second slot can serve a waiting output for another group while the
+    // first publication is entered. Both use the existing physical budgets
+    // and each group still has one journal writer.
     foreground_job: Option<BoxFuture<'static, PublicationCompleted>>,
     foreground_group: Option<GroupHistory>,
     proof_job: Option<BoxFuture<'static, ProofCompleted>>,
@@ -785,13 +793,20 @@ impl Manager {
         };
     }
 
+    fn publication_lane(&self) -> Option<PublicationLane> {
+        match (self.job.is_some(), self.foreground_job.is_some()) {
+            (false, _) => Some(PublicationLane::Primary),
+            (true, false) => Some(PublicationLane::Foreground),
+            (true, true) => None,
+        }
+    }
+
     pub fn launch(&mut self, runtime: &CellGroupRuntime, shared: &Shared, now: u64) {
         self.launch_proof(now);
         self.launch_maintenance(runtime, shared, now);
-        let bypass = self.job.is_some();
-        if self.foreground_job.is_some() || bypass && !self.active_background {
+        let Some(lane) = self.publication_lane() else {
             return;
-        }
+        };
         // A proof batch temporarily owns its requests outside the entry. That
         // group remains foreground while the independent proof lane is active.
         let proof_group = self.proof_group;
@@ -815,7 +830,7 @@ impl Manager {
             {
                 Eligibility::Blocked
             } else if entry.waiters.is_empty() && proof_group != Some(group) {
-                if bypass || shared.foregrounds.blocks(group, now) {
+                if lane == PublicationLane::Foreground || shared.foregrounds.blocks(group, now) {
                     Eligibility::Blocked
                 } else {
                     Eligibility::Background
@@ -872,6 +887,10 @@ impl Manager {
                 group = ?group.group, stage = "launch", waiters = count);
         settlement::prune(&mut waiters, now);
         let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(async move {
+            // Jobs cover only persisted roots. A refused request leaves the
+            // lazily applied root to the owner's idle tick flush; failures
+            // surface through the job's own runtime reads.
+            let _ = runtime.persist_root(group).await;
             let mut maintenance_pending = false;
             let mut completed_coverage = None;
             let result = std::panic::AssertUnwindSafe(async {
@@ -1001,12 +1020,11 @@ impl Manager {
                 capacity_wait: capacity.take(),
             }
         });
-        if bypass {
+        if lane == PublicationLane::Foreground {
             self.foreground_group = Some(group);
             self.foreground_job = Some(publication);
         } else {
             self.active_group = Some(group);
-            self.active_background = background;
             self.job = Some(publication);
         }
     }
@@ -1037,7 +1055,6 @@ impl Manager {
             assert_eq!(self.active_group, Some(completed.group));
             self.job = None;
             self.active_group = None;
-            self.active_background = false;
         }
         self.handoff = None;
         self.capacity_waits.remove(&completed.group);

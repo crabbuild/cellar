@@ -2,6 +2,7 @@
 
 //! Shared business operations and HTTP normalization for both example hosts.
 use anyhow::{ensure, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{consensus::*, Application, Invocation, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::{
@@ -243,7 +244,7 @@ impl CounterApi {
             .map_err(|_| anyhow::anyhow!("query identity exhausted"))?;
         let mut hash = Sha256::new();
         hash.update(b"cellar-counter-query-1\0");
-        hash.update(owner.identity().process.bytes());
+        hash.update(RaftCellsOperator::new(owner).identity().process.bytes());
         hash.update(sequence.to_be_bytes());
         ProposalId::new(hash.finalize()[..16].try_into()?).map_err(Into::into)
     }
@@ -267,7 +268,7 @@ impl CounterApi {
             return text(401, "unauthorized");
         }
         let service = match self.cells.lock().ok().and_then(|cells| cells.clone()) {
-            Some(service) if !service.is_closed() => service,
+            Some(service) if !RaftCellsOperator::new(&service).is_closed() => service,
             _ => return text(503, "Raft bindings are not ready"),
         };
         let parsed = (|| -> Result<_> {
@@ -410,10 +411,8 @@ impl CounterApi {
 
 fn failure_reply(error: &CellDispatchError, ambiguous: Option<CommandId>) -> Reply {
     let failure = error.refusal().cloned().unwrap_or(match error {
-        CellDispatchError::Runtime(RuntimeError::NotLeader) => {
-            CommandFailure::NotLeader { leader: None }
-        }
-        CellDispatchError::Runtime(RuntimeError::Overloaded) => CommandFailure::Overloaded,
+        _ if error.is_not_leader() => CommandFailure::NotLeader { leader: None },
+        _ if error.is_overloaded() => CommandFailure::Overloaded,
         CellDispatchError::Version(VersionError::WrongHistory) => CommandFailure::WrongIncarnation,
         CellDispatchError::Version(_) => CommandFailure::VersionUnavailable,
         CellDispatchError::Registration(_) => CommandFailure::UnsupportedCapability,

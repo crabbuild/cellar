@@ -5,8 +5,11 @@
 
 pub mod configuration;
 pub mod controller_manifest;
+#[cfg(feature = "qualification-sql-reply-loss")]
+pub mod event_append_reply_loss;
 mod guest_binding_receipt;
 mod guest_named_receipt;
+mod guest_queue_receipt;
 mod guest_sql_receipt;
 #[cfg(feature = "qualification-sql-reply-loss")]
 mod guest_sql_reply_loss;

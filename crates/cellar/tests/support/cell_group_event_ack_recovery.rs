@@ -2,6 +2,7 @@
 
 //! A committed child Ack does not make an interrupted parent's result known.
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 use futures_util::future::BoxFuture;
 
 #[derive(Default)]
@@ -70,7 +71,7 @@ pub(super) async fn wait_for_settlement(
         loop {
             let mut settled = settled_before_restart;
             for (host, before) in cluster.hosts.iter().zip(initial) {
-                let after = host.performance();
+                let after = RaftCellsOperator::new(host).performance();
                 ensure!(
                     before.available && after.available && !before.saturated && !after.saturated
                 );
@@ -97,7 +98,7 @@ pub(super) async fn wait_for_settlement(
             .zip(initial)
             .enumerate()
             .map(|(voter, (host, before))| {
-                let after = host.performance();
+                let after = RaftCellsOperator::new(host).performance();
                 let closed = closed.and_then(|closed| closed.get(voter)).map_or_else(
                     String::new,
                     |closed| {
@@ -307,7 +308,11 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
             })
             .await
             .context("Ack recovery publication")??;
-            let initial: Vec<_> = cluster.hosts.iter().map(RaftCells::performance).collect();
+            let initial: Vec<_> = cluster
+                .hosts
+                .iter()
+                .map(|cells| RaftCellsOperator::new(cells).performance())
+                .collect();
             let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
             let source = cluster.hosts[leader].cell(sink.clone())?;
             let contract = source.contract("HoldAck")?;

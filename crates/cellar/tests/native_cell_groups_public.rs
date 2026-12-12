@@ -70,6 +70,12 @@ fn harness_rejects_stale_binary() -> Result<()> {
     Ok(())
 }
 
+fn tail(output: &[u8], lines: usize) -> String {
+    let text = String::from_utf8_lossy(output);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
 fn digest(path: &Path) -> Result<Vec<u8>> {
     Ok(Sha256::digest(std::fs::read(path)?).to_vec())
 }
@@ -118,10 +124,14 @@ fn counter_process(single_cell: bool) -> Result<()> {
         .context("start original public native/Axum process drill")?;
     std::fs::write(root.join("stdout.log"), &output.stdout)?;
     std::fs::write(root.join("stderr.log"), &output.stderr)?;
+    // CI keeps the job log, not the retained directory, so print the end of
+    // the drill's own output with the failure.
     ensure!(
         output.status.success(),
-        "public SDK process drill failed; retained evidence at {}",
-        root.display()
+        "public SDK process drill failed; retained evidence at {}\nstdout ends:\n{}\nstderr ends:\n{}",
+        root.display(),
+        tail(&output.stdout, 20),
+        tail(&output.stderr, 40)
     );
     ensure!(digest(binary)? == expected, "public SDK executable changed");
     let inventory: serde_json::Value =

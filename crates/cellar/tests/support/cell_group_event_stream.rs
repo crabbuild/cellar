@@ -3,6 +3,7 @@
 //! Public publication, leased delivery and source/inbox recovery on shared RF3.
 
 use super::*;
+use cellar::raft::hosting::{RaftCellsOperator, RaftPerformanceSnapshot};
 
 #[path = "cell_group_event_ack_recovery.rs"]
 mod ack_recovery;
@@ -15,6 +16,7 @@ pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()>
     Box::pin(ack_recovery::qualify(real, minimum)).await
 }
 pub use activation::qualify as qualify_retained_metadata;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::event_stream::{self as events, BatchOptions, Event, Stream};
 use cellar::sdk::OutboxOptions;
 pub use retention::qualify as qualify_retention;
@@ -172,7 +174,7 @@ impl Cell for Caller {
                             },
                         )?;
                         ensure!(
-                            tx.sql("SELECT random()", &[]).is_err(),
+                            tx.storage().sql("SELECT random()", &[]).is_err(),
                             "event emission replaced the command authorizer"
                         );
                         if method == "Rollback" {
@@ -643,7 +645,7 @@ async fn call_options(
         let before = cluster
             .hosts
             .iter()
-            .map(|host| host.performance())
+            .map(|host| RaftCellsOperator::new(host).performance())
             .collect::<Vec<_>>();
         eprintln!(
             "EventStream command start cell={} method={method} sequence={} at_ms={}",
@@ -668,8 +670,8 @@ async fn call_options(
             let refused = response.as_ref().err().is_some_and(|error| {
                 !error.ambiguous
                     && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::Overloaded))
                     )
             });
             if !refused {
@@ -729,8 +731,8 @@ async fn call_options(
                 }
                 if (readonly || consumer)
                     && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                     )
                     && cellar::asyncrt::mono_ms() < recovery_deadline
                 {
@@ -757,7 +759,7 @@ async fn call_options(
                     cluster
                         .hosts
                         .iter()
-                        .map(|host| host.resource_usage())
+                        .map(|host| RaftCellsOperator::new(host).resource_usage())
                         .collect::<Vec<_>>()
                 )
             })?,
@@ -768,7 +770,7 @@ async fn call_options(
 
 fn report_progress(cluster: &ManagedCluster, before: &[RaftPerformanceSnapshot], method: &str) {
     for (node, (before, host)) in before.iter().zip(&cluster.hosts).enumerate() {
-        let after = host.performance();
+        let after = RaftCellsOperator::new(host).performance();
         let operations = before.operations.iter().zip(&after.operations)
             .filter(|(a, b)| a.started != b.started || a.sum_us != b.sum_us)
             .map(|(a, b)| json!({"name":b.name,"started":b.started.checked_sub(a.started),
@@ -968,7 +970,7 @@ async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) ->
                 named_service::activate_at(&cluster, "catalog-archive", 1).await?;
                 let node_count = if cold_only { 1 } else { cluster.nodes.len() };
                 for (index, node) in cluster.nodes.iter().take(node_count).enumerate() {
-                    let before = cluster.hosts.iter().map(|host| host.performance()).collect::<Vec<_>>();
+                    let before = cluster.hosts.iter().map(|host| RaftCellsOperator::new(host).performance()).collect::<Vec<_>>();
                     eprintln!("EventStream activation node={index}: START at_ms={}", cellar::asyncrt::mono_ms());
                     let activated = node.activate_event_resources().await;
                     eprintln!("EventStream activation node={index}: ok={} at_ms={}", activated.is_ok(), cellar::asyncrt::mono_ms());
@@ -1025,7 +1027,7 @@ async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) ->
                 })
                 .await
                 .with_context(|| {
-                    format!("autonomous catalog provisioning deadline: {configuration}; admission: {:?}", cluster.hosts.iter().map(|host| host.resource_usage()).collect::<Vec<_>>())
+                    format!("autonomous catalog provisioning deadline: {configuration}; admission: {:?}", cluster.hosts.iter().map(|host| RaftCellsOperator::new(host).resource_usage()).collect::<Vec<_>>())
                 })??;
                 call(
                     &cluster,
@@ -1369,7 +1371,7 @@ async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) ->
             }
         }
         for host in &cluster.hosts {
-            if let Err(error) = host.close().await {
+            if let Err(error) = RaftCellsOperator::new(host).close().await {
                 cleanup.push(error.to_string());
             }
         }

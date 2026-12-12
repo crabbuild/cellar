@@ -3,6 +3,7 @@
 //! Reserve fresh children and admit one exact managed split or merge.
 
 use super::*;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::{CatalogError, InitialMember},
     cell_groups::{CellGroupBirthSpec, DirectoryMutation, TransitionPhase},
@@ -305,6 +306,17 @@ impl RaftFleetControl {
     }
 
     pub async fn transition_basis(
+        &self,
+        namespace: &str,
+        timeout: Duration,
+    ) -> Result<RaftFleetTransitionBasis> {
+        self.observe(timeout, |timeout| {
+            self.transition_basis_once(namespace, timeout)
+        })
+        .await
+    }
+
+    async fn transition_basis_once(
         &self,
         namespace: &str,
         timeout: Duration,
@@ -689,12 +701,13 @@ impl RaftFleetControl {
                 turn.remaining()?,
             )
             .await?;
-        let node = self
-            .node_observer
-            .as_ref()
-            .ok_or_else(RaftFleetFailure::unsupported)?
-            .identity()
-            .node;
+        let node = RaftCellsOperator::new(
+            self.node_observer
+                .as_ref()
+                .ok_or_else(RaftFleetFailure::unsupported)?,
+        )
+        .identity()
+        .node;
         let payload = serde_json::to_string(&(principal, request))
             .map_err(|_| RaftFleetFailure::invalid("partition work request"))?;
         self.catalog

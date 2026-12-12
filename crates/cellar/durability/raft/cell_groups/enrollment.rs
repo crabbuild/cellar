@@ -3,10 +3,10 @@
 //! Deterministic enrollment admission. Decisions and decoded records are data,
 //! never proof of leadership, a committed enrollment or a published image.
 
-use crate::application::consensus::{
-    group_protocol::{CellGroupEntry, GroupCommand, GroupEntryLimits},
-    ImageCommitment, LtxImage, ProtocolError,
+use crate::application::consensus::group_protocol::{
+    CellGroupEntry, GroupCommand, GroupEntryLimits,
 };
+use crate::raft::hosting::{ImageCommitment, LtxImage, ProtocolError};
 use cellar_logic::{cell_group::*, consensus::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ pub enum EnrollmentPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnrollmentError {
-    Protocol(ProtocolError),
+    Protocol(ProtocolFailure),
     NotEnrollment,
     Sealed,
     Retired,
@@ -41,6 +41,35 @@ impl std::fmt::Display for EnrollmentError {
 }
 
 impl std::error::Error for EnrollmentError {}
+
+impl EnrollmentError {
+    pub(crate) fn protocol(error: ProtocolError) -> Self {
+        Self::Protocol(ProtocolFailure(error))
+    }
+}
+
+/// Enrollment data that failed protocol validation. `Display` names the
+/// failure and `source()` returns the internal protocol error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolFailure(pub(crate) ProtocolError);
+
+impl std::fmt::Debug for ProtocolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Display for ProtocolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid Raft update envelope")
+    }
+}
+
+impl std::error::Error for ProtocolFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 /// Immutable creation identity retained alongside the cell's committed state.
 /// It survives subsequent cell mutations and normal group transfers. The host
@@ -92,7 +121,7 @@ impl EnrollmentRecord {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, EnrollmentError> {
-        let image = LtxImage::try_from(self.initial).map_err(EnrollmentError::Protocol)?;
+        let image = LtxImage::try_from(self.initial).map_err(EnrollmentError::protocol)?;
         if image.txid == 0
             && (image.checksum != 0
                 || image.commitment != ImageCommitment::Sha256(Sha256::digest([]).into()))
@@ -147,7 +176,7 @@ pub fn decide_enrollment(
         EnrollmentPhase::Active => {}
     }
     let entry =
-        CellGroupEntry::decode(request, route, limits).map_err(EnrollmentError::Protocol)?;
+        CellGroupEntry::decode(request, route, limits).map_err(EnrollmentError::protocol)?;
     let GroupCommand::Enroll { cell, image, .. } = entry.command else {
         return Err(EnrollmentError::NotEnrollment);
     };

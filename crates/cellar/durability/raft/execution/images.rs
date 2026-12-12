@@ -4,7 +4,7 @@
 //! Commitment kinds stay explicit; an extent root is never a flat digest.
 
 use super::*;
-use crate::application::consensus::{CellUpdate, ImageCommitment, LtxImage};
+use crate::raft::hosting::{CellUpdate, ImageCommitment, LtxImage};
 use crate::raft::{cache::CommittedImage, rooted::RootPublishedImage};
 use cellar_ltx::{
     internal::{
@@ -666,9 +666,13 @@ impl Images {
                 files: &update.files,
             },
             history,
+            false,
         )
     }
 
+    /// The prepared image owes its extent syncs to the store's barrier: only
+    /// committed apply, which rechecks it and binds that barrier to its root,
+    /// may make it durable.
     pub(super) fn preview_cell(
         &self,
         options: &Options,
@@ -677,7 +681,7 @@ impl Images {
         update: &crate::raft::working::CapturedUpdate,
         history: [u8; 32],
     ) -> anyhow::Result<Preview> {
-        self.preview_payload(options, Some(base), id, update.as_ref(), history)
+        self.preview_payload(options, Some(base), id, update.as_ref(), history, true)
     }
 
     pub(super) fn preview_initial(
@@ -687,7 +691,7 @@ impl Images {
         update: &crate::raft::working::CapturedUpdate,
         history: [u8; 32],
     ) -> anyhow::Result<Preview> {
-        self.preview_payload(options, None, id, update.as_ref(), history)
+        self.preview_payload(options, None, id, update.as_ref(), history, false)
     }
 
     fn preview_payload(
@@ -697,6 +701,7 @@ impl Images {
         id: ImageId,
         update: crate::raft::working::CapturedUpdateRef<'_>,
         history: [u8; 32],
+        deferred: bool,
     ) -> anyhow::Result<Preview> {
         let crate::raft::working::CapturedUpdateRef {
             base: before,
@@ -754,7 +759,13 @@ impl Images {
                         })
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                let prepared = store.prepare_image_root(
+                let prepare = if deferred {
+                    NodeExtentStore::prepare_deferred_image_root
+                } else {
+                    NodeExtentStore::prepare_image_root
+                };
+                let prepared = prepare(
+                    store,
                     base,
                     &ImageRootUpdate {
                         base: before,

@@ -62,8 +62,7 @@ needed; never use a global Docker prune or delete a Colima profile as cleanup.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite archive-owners \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-archive-owners-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-archive-owners-001
 ```
 
 This component case holds a real immutable image/extent filesystem read during
@@ -94,8 +93,7 @@ fencing. Use a fresh output directory and the existing owned RustFS backend:
 
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite controller-provider \
-  --backend /absolute/owned/rustfs-run --output /absolute/new/evidence \
-  --target-directory /absolute/checkout-private/target
+  --backend /absolute/owned/rustfs-run --output /absolute/new/evidence
 ```
 
 `--suite provider-journals` runs the three fixed public journal, provider-proof
@@ -107,7 +105,7 @@ or ignored-only results cannot pass.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite provider-journals \
   --backend /private/run/rustfs --output /private/run/provider-evidence \
-  --target-directory "${CARGO_TARGET_DIR:-$PWD/target}" --keep-going
+  --keep-going
 ```
 
 These are provider-journal and identity-checking maintenance fixtures on three
@@ -160,16 +158,16 @@ feature conditions.
 
 The audit fails on inventory symbols the compiler no longer exports. It also
 fails on exports that neither an entry nor the inventory's `unclassified` list
-names, and on list entries that are classified or absent. The list only records
-exports that predate the audit; classify a new export into its entry. The one
-exception is a group whose placement awaits an owner decision.
-[SDK export classification](../../docs/design/multi-raft/cell-groups/sdk-export-classification.md#unclassified-exports-and-options)
-lists the four groups: `consensus::verification`, `fleet_operations`, the Raft
-hosting and operator types in `consensus`, and the Fleet durability, actor and
-host-filesystem types. A new export in one of them joins its group in the list
-until that decision. A `reviewed` inventory must have an empty list. To audit the same source again
-without rebuilding, keep the JSON with `--save-rustdoc DIR` and pass
-`--rustdoc DIR`.
+names, and on list entries that are classified or absent. The list is empty;
+classify a new export into its entry. Interfaces that are not application
+contracts stay outside `cellar::sdk`: the
+[owner decisions](../../docs/design/multi-raft/cell-groups/sdk-export-classification.md#owner-decisions)
+moved verification, Raft hosting and fleet management interfaces to
+`cellar::raft::verification`, `cellar::raft::hosting` and
+`cellar::fleet::management`, and the Fleet durability and actor interfaces to
+the modules that define them. A `reviewed`
+inventory must have an empty list. To audit the same source again without
+rebuilding, keep the JSON with `--save-rustdoc DIR` and pass `--rustdoc DIR`.
 
 The [format-1 schema](../../docs/design/multi-raft/cell-groups/primitive-coverage.schema.json)
 defines the report envelope. `plan.py` reads the three contracts from the tested
@@ -339,6 +337,11 @@ label is `HEAD` and its embedded source manifest matches the checkout; and each
 executable's digest inside it. The runner copies the executables into the
 report and into the guest, checking each digest.
 
+Outbox and inbox cells cut one stream append reply on their voters, so build
+their image with `--build-arg QUALIFICATION_SQL_REPLY_LOSS=1` and run them
+without other entries. Every other native run needs the default `0` build;
+preflight checks the image's label.
+
 To run the native case 12 retry probe, use the same Docker image and replace
 the entry and scenario arguments with
 `--entry auxiliary --entry codecs --scenario retry --probe case12-retry`.
@@ -401,8 +404,7 @@ stream or WebSocket upgrade still requires its separate session adapter.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite ordinary-cache \
   --backend /absolute/owned/rustfs-backend \
-  --output /absolute/new/cache-evidence \
-  --target-directory "${CARGO_TARGET_DIR:-$PWD/target}"
+  --output /absolute/new/cache-evidence
 ```
 
 This is one auxiliary API component gate. It cannot accept the full CG-17
@@ -419,8 +421,7 @@ export CELLAR_DOCKER_BACKEND_SOCKET="$HOME/.colima/cellar-multi-raft-my-checkout
 export CELLAR_DOCKER_BACKEND_IMAGE="sha256:REPLACE_WITH_THE_FULL_LOCAL_IMAGE_ID"
 python3 tools/multi-raft/cell_groups.py --suite native-docker --keep-going \
   --backend /absolute/owned/rustfs-backend \
-  --output /absolute/fresh/native-docker-evidence \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /absolute/fresh/native-docker-evidence
 ```
 
 The runner refuses another profile's socket or a mutable image tag. Each
@@ -476,8 +477,7 @@ Run the scoped ordinary JSON RPC adapter against an owned RustFS backend:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite ordinary-primitives \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-ordinary-primitives-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-ordinary-primitives-001
 ```
 
 Pass `--keep-going` to collect all standalone primitive case results after a
@@ -530,8 +530,7 @@ suite:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite named-bindings --keep-going \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-named-bindings-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-named-bindings-001
 ```
 
 Each process must complete materialized and extent images with Quorum and S3
@@ -549,8 +548,7 @@ Run the public range-repair cases against the same owned backend:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-range-repairs \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-range-repairs-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-range-repairs-001
 ```
 
 Three exact cases cover fourteen fresh seven-node fixtures across both image
@@ -580,8 +578,7 @@ symbols, and one Cargo build job. The record captures those explicit settings.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-authority \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-authority-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-authority-001
 ```
 
 Two fresh RF3/ingress fixtures cover SDK, native HTTP and Axum in both image
@@ -605,8 +602,7 @@ voter-process or performance qualification.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-advice \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-advice-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-advice-001
 ```
 
 Two cases cover SDK, native HTTP and Axum in both image modes. The first retains
@@ -636,8 +632,8 @@ routing before the old reply is released. The ledger records the actual old
 writer outcome and requires the first recovered command and exact replay to use
 one cached RPC each. A closed old socket is recorded as a refused tail, without
 claiming that the client decoded it. Run it with
-`cell_groups.py --suite routing-boot` and the same explicit backend, output and
-checkout-private target arguments. This candidate still needs its own runtime
+`cell_groups.py --suite routing-boot` and the same explicit backend and output
+arguments. This candidate still needs its own runtime
 evidence; removed-member and full RO-03 acceptance remain open.
 
 ## Removed-member wire advice
@@ -645,8 +641,7 @@ evidence; removed-member and full RO-03 acceptance remain open.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-removed \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-removed-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-removed-001
 ```
 
 Six fresh caller/image fixtures replace a real voter through the existing
@@ -673,8 +668,7 @@ acceptance remain open.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-read-cohorts \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-read-cohorts-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-read-cohorts-001
 ```
 
 The RO-11 fixture uses SDK, native HTTP and Axum queries with real RustFS and
@@ -696,8 +690,7 @@ cuts or the complete RO/CG/OPT release gates.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite routing-endpoint \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-routing-endpoint-001 \
-  --target-directory /absolute/checkout-private/target
+  --output /tmp/cellar-routing-endpoint-001
 ```
 
 Four cases cover SDK, native HTTP and Axum in both image modes. A selected
@@ -722,7 +715,6 @@ Run the fixed settlement campaign against an owned RustFS backend:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite binding-settlement \
   --backend /tmp/cellar-raft-local-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-MY-CHECKOUT" \
   --output /tmp/cellar-binding-settlement-001 --keep-going
 ```
 
@@ -765,7 +757,6 @@ has a source-pinned native HTTP/Axum campaign:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite ordinary-event-stream \
   --backend /tmp/cellar-raft-local-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-MY-CHECKOUT" \
   --output /tmp/cellar-raft-events-001 --keep-going
 ```
 
@@ -792,8 +783,7 @@ Use an owned loopback RustFS backend and a fresh evidence directory:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite managed-shutdown-retirement \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-managed-shutdown-retirement-rustfs-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /tmp/cellar-managed-shutdown-retirement-rustfs-001
 ```
 
 Both image modes replace an actual RF3 voter while that voter's admitted archive
@@ -815,8 +805,7 @@ Use the same owned loopback RustFS backend and a fresh output directory.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite managed-ingress \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-managed-ingress-rustfs-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /tmp/cellar-managed-ingress-rustfs-001
 ```
 
 The suite runs the managed native and Axum request drill in both image modes.
@@ -1063,14 +1052,12 @@ or complete local disk loss immediately after range publication.
 ## Shared cell-group archive checks
 
 Commit the test and harness sources, then run the native three-voter TLS fixture
-against the prepared RustFS backend. Use an absolute Cargo target directory unique
-to this checkout and a fresh output directory:
+against the prepared RustFS backend. Use a fresh output directory:
 
 ```sh
 python3 tools/multi-raft/cell_groups.py \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-cell-groups-rustfs-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /tmp/cellar-cell-groups-rustfs-001
 ```
 
 The runner verifies the backend's ownership label, image, running state, endpoint
@@ -1147,8 +1134,7 @@ For CG-08, select the fixed effects case set:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite effects \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-cell-groups-effects-rustfs-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /tmp/cellar-cell-groups-effects-rustfs-001
 ```
 
 This runs the exact `rustfs_claim_receiver_and_completion_use_verified_coverage`
@@ -1189,14 +1175,14 @@ python3 tools/perf/raft.py --context colima-cellar-multi-raft --port-base 19900 
 python3 tools/perf/analyze_raft.py /tmp/cellar-raft-nodes-001
 ```
 
-This harness uses embedded SDK startup. Production `NativeDaemon::raft_cells`
+This harness uses embedded SDK startup. Production `HostRaft::raft_cells`
 has a separate process qualification; physical CLI/RustFS recovery drills remain
 part of the operating qualification.
 
 ## Remaining qualification
 
 An additional vertical slice must launch a compiled native application through
-`NativeDaemon::raft_cells`, using real RustFS clients, authenticated TLS links,
+`HostRaft::raft_cells`, using real RustFS clients, authenticated TLS links,
 unique persistent node disks and fresh process identities. Each group needs
 three voters; on five nodes, rotate voter placement between groups and use the
 remaining nodes as learners so all five can serve follower reads. Ordinary
@@ -1702,8 +1688,7 @@ cargo +1.98.1 test -p cellar-main --test native_cell_groups_transitions --locked
   -- child_requires_install_and_publication --exact --test-threads=1
 python3 tools/multi-raft/cell_groups.py --suite managed-transition \
   --backend /tmp/cellar-raft-local-001 \
-  --output /tmp/cellar-transitions-rustfs-001 \
-  --target-directory "$HOME/Workspace/crabbuild-target/cellar-my-checkout"
+  --output /tmp/cellar-transitions-rustfs-001
 ```
 
 The RustFS transition and split/merge suites select this target and retain their
@@ -2022,8 +2007,7 @@ RustFS backend with `local.py`, commit the qualification sources, then run:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite workflow-lifecycle --keep-going \
   --backend /absolute/owned/rustfs-run \
-  --output /absolute/new/workflow-lifecycle-run \
-  --target-directory /absolute/checkout-private/target
+  --output /absolute/new/workflow-lifecycle-run
 ```
 
 The fixture establishes an initial serving RF3 quorum before issuing a new
@@ -2048,8 +2032,7 @@ with materialized and extent images against the owned RustFS backend:
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite workflow-deletion --keep-going \
   --backend /absolute/owned/rustfs-run \
-  --output /absolute/new/workflow-deletion-run \
-  --target-directory /absolute/checkout-private/target
+  --output /absolute/new/workflow-deletion-run
 ```
 
 Each image performs eight delete/recreate cycles while a Workflow callback is
@@ -2065,8 +2048,7 @@ clock/deployment changes and the complete Workflow matrix remain separate gates.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite live-binding-recovery --keep-going \
   --backend /absolute/owned/rustfs-run \
-  --output /absolute/new/live-binding-recovery-run \
-  --target-directory /absolute/checkout-private/target
+  --output /absolute/new/live-binding-recovery-run
 ```
 
 Both materialized and extent cases cover Quorum and S3 source minima with the

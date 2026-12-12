@@ -45,6 +45,10 @@ pub(super) struct Storage {
     pub(super) images: CellGroupApplyImages,
     limits: GroupEntryLimits,
     max_effect_rows: u32,
+    // Only the host's recovered, group-exclusive page directory enables this.
+    collect_pages: bool,
+    // Within `live`: image and page syncs are deferred to the stores' barriers.
+    deferred: bool,
 }
 
 impl Storage {
@@ -68,7 +72,36 @@ impl Storage {
             images,
             limits,
             max_effect_rows,
+            collect_pages: false,
+            deferred: false,
         })
+    }
+
+    /// Live committed apply defers its image and page syncs. Every root it
+    /// returns must pass through `owing` before the owner may persist it.
+    fn live<T>(
+        &mut self,
+        prepare: impl FnOnce(&mut Self) -> Result<T, ExecutionError>,
+    ) -> Result<T, ExecutionError> {
+        let pages = self.pages.defer_barriers(true);
+        let deferred = std::mem::replace(&mut self.deferred, true);
+        let result = prepare(self);
+        self.deferred = deferred;
+        self.pages.defer_barriers(pages);
+        result
+    }
+
+    /// Bind the syncs deferred so far, which include every file `root`
+    /// references, to the root's engine publication.
+    fn owing(
+        &self,
+        mut root: PreparedGroupManifest,
+    ) -> Result<PreparedGroupManifest, ExecutionError> {
+        root.barriers = super::root::RootBarriers::new(
+            self.pages.barrier().map_err(storage)?,
+            self.images.barrier()?,
+        );
+        Ok(root)
     }
 }
 
@@ -141,10 +174,9 @@ impl CellGroupApplier {
     pub(crate) fn effect_hint(
         &self,
     ) -> Result<(cellar_logic::consensus::LogIndex, Option<u64>), ExecutionError> {
-        let marker = self
-            .group
-            .group_manifest()
-            .map_err(storage)?
+        let cache = self.group.read().map_err(storage)?;
+        let marker = cache
+            .serving_manifest()
             .ok_or(ExecutionError::Invalid("effect group manifest missing"))?;
         Ok((
             marker.position().index,
@@ -193,6 +225,13 @@ impl CellGroupApplier {
             .checked_add(work.entry.data.len())
             .and_then(|n| n.checked_add(owner.images.memory_bound()))
             .and_then(|n| n.checked_add(super::page_store::DIRECTORY_BATCH_BYTES))
+            .and_then(|n| {
+                n.checked_add(if owner.collect_pages {
+                    super::page_store::LIVE_COLLECTION_BYTES
+                } else {
+                    0
+                })
+            })
             .and_then(|n| n.checked_add(4096))
             .ok_or(ExecutionError::Invalid("apply reservation overflow"))
     }
@@ -210,7 +249,7 @@ impl CellGroupApplier {
             return Err(ExecutionError::Invalid("group apply identity/entry"));
         }
         let cache = self.group.read().map_err(storage)?;
-        if cache.group_manifest.as_ref() != Some(work.base.marker())
+        if cache.serving_manifest() != Some(work.base.marker())
             || !work.ticket.covers_committed_entry(&self.group, &cache)
             || cache.entries.get(&work.entry.index) != Some(&work.entry)
             || !cache.membership.permits_group(self.group.identity())
@@ -254,24 +293,29 @@ impl CellGroupApplier {
         })?;
         let next = if work.entry.get_entry_type() == ::raft::prelude::EntryType::EntryConfChangeV2 {
             let cache = self.group.read().map_err(storage)?;
-            owner.prepare_entry_with_image(
-                &work.base,
-                &work.entry,
-                Some((&cache.conf_state, &cache.membership)),
-                false,
-                prepared_image,
-                ApplyObservations(Some(performance)),
-            )?
+            owner.live(|owner| {
+                owner.prepare_entry_with_image(
+                    &work.base,
+                    &work.entry,
+                    Some((&cache.conf_state, &cache.membership)),
+                    false,
+                    prepared_image,
+                    ApplyObservations(Some(performance)),
+                )
+            })?
         } else {
-            owner.prepare_entry_with_image(
-                &work.base,
-                &work.entry,
-                None,
-                false,
-                prepared_image,
-                ApplyObservations(Some(performance)),
-            )?
+            owner.live(|owner| {
+                owner.prepare_entry_with_image(
+                    &work.base,
+                    &work.entry,
+                    None,
+                    false,
+                    prepared_image,
+                    ApplyObservations(Some(performance)),
+                )
+            })?
         };
+        let next = owner.owing(next)?;
         self.check(work)?;
         Ok(next)
     }

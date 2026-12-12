@@ -3,6 +3,7 @@
 //! Known local execution still needs real quorum; hints cannot authorize RPC.
 use super::remote_queries::{dispatcher, gateways, invocation, keys};
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use object_store::{path::Path, ObjectStore};
 
 pub(crate) async fn cached_dispatch_execution() -> Result<()> {
@@ -162,8 +163,11 @@ pub(crate) async fn cached_dispatch_execution() -> Result<()> {
         assert!(matches!(
             remote
                 .execute_remote(&fixture.transports[1], MemberId::new(1)?)
-                .await,
-            Err(CellDispatchError::Transport(TransportError::Query(
+                .await
+                .as_ref()
+                .err()
+                .and_then(dispatch_fault),
+            Some(DispatchFault::Transport(TransportError::Query(
                 CommandFailure::Unavailable
             )))
         ));

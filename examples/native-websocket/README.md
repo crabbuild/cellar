@@ -16,8 +16,8 @@ The source also demonstrates declined upgrades and cell-owned outbound events.
 ## Run end to end
 
 Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools and curl.
-Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for the
-target directory. In terminal 1:
+Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for local
+builds. In terminal 1:
 
 ```sh
 CELLAR_WEBSOCKET_PEER=ws://127.0.0.1:9876 \

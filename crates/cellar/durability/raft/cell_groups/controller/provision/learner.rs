@@ -3,7 +3,7 @@
 //! Learners keep one physical preparation through grant, install and
 //! attachment. Neither a reservation nor a staged mapping can create genesis.
 use super::*;
-use crate::application::consensus::LearnerActivation;
+use crate::raft::hosting::LearnerActivation;
 use crate::raft::{
     cache::GroupLog,
     cell_groups::{checkpoint::UnmanagedRepairSeed, CellGroupBirth},

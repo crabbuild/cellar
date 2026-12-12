@@ -32,6 +32,7 @@ mod node_retirement;
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::engine_api::HttpResponse;
+use cellar::raft::hosting::{NodeRaft, NodeRaftConfig, NodeRaftListeners};
 use cellar::sdk::*;
 use std::{
     path::Path,
@@ -334,6 +335,31 @@ async fn public_node_shutdown_drains_alarm_background_before_the_durability_cut(
                 && report.cells_drained
                 && !report.drain_timed_out,
             "alarm background drain incomplete: {report:?}"
+        );
+        // A Preserve stop bounds the stored lease's expiry, so a host can wait
+        // it out without a bucket read. A Handoff stop reports no bound.
+        // The stopped node's domain is closed, so the read needs its own.
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let ownership = cellar::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "alarm".into(),
+            String::new(),
+        );
+        let stored = reader
+            .run(async { ownership.read_node_lease("alarm").await })
+            .await??
+            .map(|lease| lease.expires_ms);
+        let bound = report.node_lease_expires_ms;
+        ensure!(
+            if mode == ShutdownMode::Preserve {
+                stored
+                    .zip(bound)
+                    .is_some_and(|(stored, bound)| stored <= bound)
+            } else {
+                bound.is_none()
+            },
+            "{mode:?} stop reported lease bound {bound:?} for stored expiry {stored:?}"
         );
         ensure!(
             owner.application_work().pending_events == 0,
@@ -1140,7 +1166,7 @@ async fn start(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_node_joins_raft_service_with_retained_handles() -> Result<()> {
-    use cellar::application::consensus::verification::*;
+    use cellar::raft::verification::*;
     use cellar_logic::consensus::{DiskLineage, NodeId, ProcessGeneration};
     let directory = tempfile::tempdir()?;
     let core = Executor::new("raft-embedded-core")?;
@@ -1166,7 +1192,7 @@ async fn embedded_node_joins_raft_service_with_retained_handles() -> Result<()> 
         )
         .into(),
     )?;
-    let service = node
+    let service = NodeRaft::new(&node)
         .start_raft_service(
             NodeRaftConfig {
                 log: ReplicaLogOptions::new(
@@ -2113,7 +2139,9 @@ async fn management_resource_writes_survive_forced_owner_closure() -> Result<()>
 
 async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
     use base64::Engine;
-    use cellar::management::{EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition};
+    use cellar::fleet::management::{
+        EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition,
+    };
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2317,7 +2345,7 @@ async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<()> {
-    use cellar::management::{FleetClient, PageRequest};
+    use cellar::fleet::management::{FleetClient, PageRequest};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2441,7 +2469,7 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_work() -> Result<()> {
-    use cellar::management::{FleetClient, NodeAction, StopMode};
+    use cellar::fleet::management::{FleetClient, NodeAction, StopMode};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());

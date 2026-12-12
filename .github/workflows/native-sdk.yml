@@ -4,6 +4,7 @@ name: Cellar SDK
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -59,9 +60,12 @@ on:
 permissions:
   contents: read
 
+# A new commit cancels its pull request's older run. Main pushes share the
+# ref's group: a started run always completes and a newer merge supersedes
+# one still pending. Each dispatch has its own group and is never cancelled.
 concurrency:
-  group: cellar-sdk-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'qualification' && format('diagnostic-{0}', github.run_id) || 'qualification' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_VERSION: 1.98.1
@@ -417,6 +421,18 @@ jobs:
           cargo test --locked -p cellar-main --all-features --test native_node --no-run
           # Complete build writeback before the live durability qualification.
           sync -f "${CARGO_TARGET_DIR:-$PWD/target}"
+          # FULL-sync lease commits on the root disk have stalled past the
+          # one-second lease. The hosted runner has no separate /mnt disk, so
+          # the probe prints the root disk's flush latency for the same window.
+          python3 tools/perf/flush_probe.py "$RUNNER_TEMP" \
+            < /dev/null > "$RUNNER_TEMP/flush-probe.log" 2>&1 &
+          probe=$!
+          report_probe() {
+            kill -TERM "$probe" 2>/dev/null || echo "::warning::flush probe exited early"
+            wait "$probe" || true
+            cat "$RUNNER_TEMP/flush-probe.log"
+          }
+          trap report_probe EXIT
           cargo test --locked -p cellar-main --all-features --test native_node \
             filesystem_dense_capacity_cold_recovery -- --ignored --nocapture \
             2>&1 | tee "$RUNNER_TEMP/filesystem-dense-capacity.log"
@@ -560,10 +576,12 @@ jobs:
 
 
   qualification:
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification')
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.mode == 'qualification') }}
     needs: [check, rust_sdk, native_shards, native_tests]
     # Preserve the existing required contexts across the campaign split. A
     # failed, cancelled or skipped job or shard must fail the original gate.
+    # Not `always()`: a superseded run would hold its concurrency group until
+    # this gate got a runner, leaving the newer commit's run pending.
     name: Rust framework and SDK (${{ matrix.python }})
     runs-on: ubuntu-22.04
     timeout-minutes: 5

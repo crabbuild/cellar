@@ -134,10 +134,10 @@ impl CellGroupHost {
             registration.storage.validate_namespace(&config)?;
             let bytes = bytes
                 .checked_add(registration.storage.bytes())
-                .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
             let admission = budget
                 .acquire(bytes)
-                .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+                .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
             let key = (config.cluster, config.namespace);
             if namespaces.contains_key(&key) {
                 return Err(CellDispatchError::Invalid("duplicate host namespace"));
@@ -158,7 +158,7 @@ impl CellGroupHost {
             .own_host_resources(Arc::new(HostResources {
                 namespaces: namespaces.clone(),
             }))
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 controller,
@@ -189,7 +189,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(history.cluster, history.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?
             .clone();
         Ok(CellGroupCellHandle {
             host: self.inner.clone(),
@@ -208,7 +208,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(cluster, namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         Ok(binding.dispatcher.directory())
     }
 
@@ -221,7 +221,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(history.cluster, history.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         binding.dispatcher.refresh_routes().await
     }
 
@@ -243,7 +243,7 @@ impl CellGroupHost {
             .namespaces
             .get(&(cluster, namespace))
             .map(|binding| binding.dispatcher.directory())
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))
     }
 
     pub(crate) fn cron_cells(
@@ -350,17 +350,17 @@ impl Binding {
     fn options(&self, history: &CellHistory) -> Result<CellSqlOptions, CellDispatchError> {
         self.storage
             .lock()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
             .as_ref()
             .map(|storage| storage.for_cell(history))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))
+            .ok_or(CellDispatchError::runtime(RuntimeError::Closed))
     }
 }
 
 impl Inner {
     fn check_open(&self) -> Result<(), CellDispatchError> {
         if crate::application::consensus::callback_active() {
-            return Err(CellDispatchError::Execution(
+            return Err(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                 ),
@@ -374,7 +374,7 @@ impl Inner {
             || self.domain.mono_ms().is_err()
             || self.controller.usage().closing
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         Ok(())
     }

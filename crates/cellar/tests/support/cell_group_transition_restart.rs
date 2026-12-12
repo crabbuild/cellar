@@ -3,6 +3,10 @@
 //! Cancel a controller observation and resume solely from the rooted operation.
 //! Voter process-kill and independent-host schedules belong to CG-15.
 use super::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, FleetCatalog, RaftCellsOperator, ReopenedManagedCellGroupTransition,
+    RuntimeError,
+};
 use std::cell::RefCell;
 
 #[path = "cell_group_transition_history.rs"]
@@ -179,7 +183,7 @@ async fn observe_writers(
         let host = cluster
             .hosts
             .iter()
-            .find(|host| host.identity() == *serving_node)
+            .find(|host| RaftCellsOperator::new(host).identity() == *serving_node)
             .context("foreign-token probe owner")?;
         let handle = host.cell(probe.cell.clone())?;
         let mut invocation = [140 + ordinal as u8; 16];
@@ -244,7 +248,7 @@ async fn observe_cell_writer(
         [cluster.history, child]
             .into_iter()
             .map(move |history| async move {
-                let group = match host.group(history) {
+                let group = match RaftCellsOperator::new(host).group(history) {
                     Ok(group) => group,
                     Err(RuntimeError::NotFound) => return Ok(None),
                     Err(error) => return Err(error),
@@ -263,7 +267,7 @@ async fn observe_cell_writer(
         .into_iter()
         .flatten()
     {
-        ready.push((group, host.identity()));
+        ready.push((group, RaftCellsOperator::new(host).identity()));
         if Some(group) == expected {
             writer = Some(host);
         }
@@ -286,6 +290,10 @@ async fn observe_cell_writer(
                 },
             )
             .await?;
+        ensure!(
+            query.served_by_node == RaftCellsOperator::new(writer).identity()
+                && query.version.history == cell
+        );
         // A zero delta is a real replicated mutation with a new receipt, while
         // retaining the original fixture's independently checked business values.
         let sequence = match phase {

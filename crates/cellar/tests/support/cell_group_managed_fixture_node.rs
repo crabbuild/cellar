@@ -3,6 +3,16 @@
 //! Managed namespace capability and actual node startup fixture.
 
 use super::*;
+use cellar::raft::hosting::{
+    Catalog, CatalogOptions, CellGroupCheckpointPolicy, CellGroupControllerLimits,
+    CellGroupHostLimits, CellGroupNodeLimits, CellGroupPayloadLimits, CellGroupProvisionLimits,
+    CellSqlLimits, DirectoryLimits, FleetCatalog, FleetMovementServiceOptions, FleetNodeSpec,
+    FleetRequestIdentity, LogOpenMode, ManifestLimits, NodeRaftConfig, RaftCellsConfig,
+    RaftCellsServices, RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig,
+    RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode,
+    RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
+    VersionSigningKey,
+};
 use object_store::list::*;
 
 pub struct NoListing;
@@ -51,6 +61,8 @@ pub struct Fixture {
     pub wall_clocks: std::collections::BTreeMap<NodeId, Arc<cellar::asyncrt::WallClock>>,
     /// Optional wall source installed before the node's execution domain starts.
     pub wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
+    /// An explicit node lease TTL for clock-step drills, in place of 1 s.
+    pub node_lease_ttl_ms: Option<u64>,
     pub effects: Option<RaftEffectOptions>,
     pub cell_limits: cellar::application::limits::CellLimits,
     pub sql_workers: usize,
@@ -269,6 +281,7 @@ impl Fixture {
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clocks: Default::default(),
             wall_clock: None,
+            node_lease_ttl_ms: None,
             effects: None,
             cell_limits: Default::default(),
             sql_workers: 2,
@@ -315,6 +328,7 @@ impl Fixture {
                     .get(&self.spec.node)
                     .cloned()
                     .or_else(|| self.wall_clock.clone()),
+                node_lease_ttl_ms: self.node_lease_ttl_ms,
             },
         ))
         .await
@@ -648,6 +662,7 @@ struct Frontend {
     )>,
     blob_bucket: Option<Bucket>,
     wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
+    node_lease_ttl_ms: Option<u64>,
 }
 
 async fn start_configured_node(
@@ -669,6 +684,7 @@ async fn start_configured_node(
         cohosted,
         blob_bucket,
         wall_clock,
+        node_lease_ttl_ms,
     } = frontend;
     let classes = vec![];
     let shutdown = ShutdownPolicy::default();
@@ -699,7 +715,7 @@ async fn start_configured_node(
                 idle_evict_ms: None,
                 pressure: Default::default(),
             },
-            lease_ttl_ms: 1000,
+            lease_ttl_ms: node_lease_ttl_ms.unwrap_or(1000),
             placement_weight: 1,
             generation: probe_signer.public_key_hex(),
             resume_generation: None,

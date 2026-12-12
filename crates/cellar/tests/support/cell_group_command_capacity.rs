@@ -2,6 +2,7 @@
 
 //! A refused reservation has no callback to replay and no physical owner to cancel.
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 
 struct Release(Option<std::sync::mpsc::SyncSender<()>>);
 
@@ -192,8 +193,8 @@ async fn run_mode(mode: Completion) -> Result<()> {
                 } else if matches!(mode, Completion::Deadline) {
                     let error = response.await.err().context("original capacity deadline")?;
                     assert!(matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+                        dispatch_fault(error.cause.as_ref()),
+                        Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
                     ));
                     wait_for(async || {
                         Ok(controllers[0].usage().retained_commands == 0
@@ -321,10 +322,10 @@ pub(crate) async fn terminal_refusals() -> Result<()> {
                     .err()
                     .context("terminal overload")?;
                 assert!(matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         cellar_logic::consensus::CommandFailure::Overloaded
-                    ))
+                    )))
                 ));
                 // The bank refuses an oversized request before enqueue, so no
                 // callback can have run. A callback's own refusal follows
@@ -460,10 +461,10 @@ pub(crate) async fn queue_refusal() -> Result<()> {
                 .context("full SQL queue")?;
             anyhow::ensure!(
                 matches!(
-                    error.cause.as_ref(),
-                    CellDispatchError::Execution(ExecutionError::Refused(
+                    dispatch_fault(error.cause.as_ref()),
+                    Some(DispatchFault::Execution(ExecutionError::Refused(
                         cellar_logic::consensus::CommandFailure::Overloaded
-                    ))
+                    )))
                 ),
                 "full queue returned {error}"
             );

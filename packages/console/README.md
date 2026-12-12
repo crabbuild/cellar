@@ -160,3 +160,30 @@ application integer values too.
 
 See [event console implementation and verification](../../docs/design/006-event-console.md)
 and [primitive qualification status](../../docs/design/outbox-implementation-status.md).
+
+## Cell group workspaces
+
+The **Cell groups** navigation appears only for fleets whose management server
+has a [managed Raft adapter](../../crates/cellar-admin/README.md#managed-raft-placement-operations).
+Topology reads the catalog inventory: namespaces, group histories with their
+key ranges, epochs and voter/learner membership, and live leader, commit,
+apply and cell samples for groups hosted by the serving node. Group samples
+from other nodes are absent rather than inferred.
+
+Raft fleets publish no node leases, so the fleet **Overview**, **Nodes** and
+**Cells** pages switch to the catalog: Overview summarizes active nodes, live
+groups, replica and leader placement and applied cells per namespace; Nodes
+shows the Raft node list; and Cells pages through one group's applied cells as
+the serving node's replica holds them. When the host declares its compiled
+applications, the Applications, SQL, KV, Queue, Workflow and Cron pages read
+those bindings and reach cells through the voters; Event streams,
+Subscriptions and Outboxes stay empty until the application declares streams.
+
+Nodes lists catalog node state and voter counts. Operations shows the current
+placement operation and looks up operation, movement, evacuation and
+maintenance records by ID. Every mutation opens a review dialog with the exact
+JSON body the server receives, prefilled with fresh request IDs and the observed
+catalog revision. Mutations follow the CLI's identity rules: retry sends the
+unchanged body, and an `unknown` outcome tells the operator to reconcile before
+changing the request. The server enforces each `fleet_*` permission. The
+dialog's permission check only disables controls.

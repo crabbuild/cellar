@@ -1,8 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { serialize, deserialize } from "node:v8";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -101,6 +103,49 @@ test("bodyless requests keep their signal lease until explicit disposal", async 
   await received.dispose();
   assert.equal(received.stream.signal.aborted, true);
   assert.equal(releases(), 1);
+});
+
+test("transferred requests keep the producer Request alive through abort", async () => {
+  if (typeof globalThis.gc !== "function") {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--expose-gc",
+        "--test",
+        "--test-name-pattern=^transferred requests keep the producer Request alive through abort$",
+        fileURLToPath(import.meta.url),
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return;
+  }
+
+  const codec = makeMessages(makeReadables(), makeRequests);
+  function transfer(controller) {
+    const request = new Request("https://example.test/", {
+      signal: controller.signal,
+    });
+    return codec.send(request, context);
+  }
+  const controller = new AbortController();
+  const sender = transfer(controller);
+  const notification = sender.invoke("signal");
+  try {
+    for (let i = 0; i < 5; i++) {
+      globalThis.gc();
+      await new Promise(setImmediate);
+    }
+    controller.abort("producer abort");
+    await new Promise(setImmediate);
+  } finally {
+    await sender.close();
+  }
+  assert.deepEqual(await notification, {
+    aborted: true,
+    reason: "producer abort",
+  });
 });
 
 test("request transfer refuses used or locked bodies and pre-aborted requests without taking ownership", async () => {

@@ -18,14 +18,16 @@ impl RaftCells {
         settled: u64,
         timeout: Duration,
     ) -> Result<u64, FleetCatalogError> {
-        if self.is_closed() {
+        if RaftCellsOperator::new(self).is_closed() {
             return Err(FleetCatalogError::Closed);
         }
         authority
             .settle_due_raft_segment_purge(&self.handle.core.log, settled, timeout)
             .await
     }
+}
 
+impl RaftCellsOperator<'_> {
     /// Purge local Raft segments and settle their file lengths in the managed
     /// Fleet. Returns the new rooted segment-file byte floor for this engine.
     ///
@@ -38,12 +40,13 @@ impl RaftCells {
         timeout: Duration,
     ) -> impl Future<Output = Result<u64, CellGroupControllerError>> + Send + 'static {
         let admitted = self
+            .cells
             .metadata_admission(
                 timeout,
                 crate::raft::physical_inventory::SEGMENT_SETTLEMENT_BYTES,
             )
             .map_err(super::startup::admission_error);
-        let owner = self.internal_observer();
+        let owner = self.cells.internal_observer();
         async move {
             let (deadline, _memory) = admitted?;
             let core = &owner.handle.core;

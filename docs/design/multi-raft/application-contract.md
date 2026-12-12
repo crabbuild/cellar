@@ -20,7 +20,7 @@ flowchart LR
 
 - This is the SDK contract delivered across MR-06 through MR-12.
 - Restricted `RaftClass`, `CommandContext`, `QueryContext` and operation registration are now exported through `cellar::sdk`.
-- `Node::start_raft_cells`, public command/query handles and receipts connect Quorum/S3 commands and committed-image reads to node-owned producers.
+- `NodeRaft::start_raft_cells`, public command/query handles and receipts connect Quorum/S3 commands and committed-image reads to node-owned producers.
 - The counter example in `examples/raft-counter/README.md` uses both native HTTP and Axum.
 - Local Stale, AtLeast and safe ReadIndex paths are implemented and qualified in MR-08, including bounded replica routing and explicit same-consistency leader fallback.
 - MR-09 connects S3 output gates, stronger receipt retries and archive image restoration, qualified in the [archive audit](archive-audit.md).
@@ -113,7 +113,7 @@ counters. Missing binding, identity or counters refuse; startup never replaces
 them. Neither a prepared intent nor an opened archive supplies a learner seed,
 fresh quorum, local reclamation proof or disaster fencing authority.
 
-`RaftCells::identity` exposes the immutable node/disk/process tuple as metadata.
+`RaftCellsOperator::identity` exposes the immutable node/disk/process tuple as metadata.
 For example, an ingress can combine its complete process generation with a
 checked sequence to allocate query invocation IDs shared by native and Axum
 handlers. Identity metadata does not authorize a stale process to serve or restart.
@@ -220,11 +220,17 @@ unpolled responses keep their charge until dropped.
 `RaftCellHandle::command`, `query` and `receipt` admit synchronously before returning a future. Dropping the future cancels its waiter. An unpolled waiter does not suspend its deadline: the node checks expiry before starting queued private work and before submission. A readiness observation is a hint; every command still checks live authority and can be refused if it changed.
 
 `CellCommandError` preserves the original command ID, a conservative ambiguity
-flag and its typed cause. `CellDispatchError::refusal()` exposes a local or
-authenticated remote application refusal without importing verification interfaces.
-A refusal does not clear the enclosing command's ambiguity. HTTP projection must
-retain both the command identity/ambiguity and the cause; it cannot infer rollback
-from an availability or archive error.
+flag and its cause. Applications decide on a `CellDispatchError` with
+`refusal()`, a local or authenticated remote application refusal;
+`ambiguous_command()`, the command a failed routing attempt may have submitted;
+and the `is_uncertain`, `is_deadline_exceeded`, `is_not_ready`, `is_not_leader`
+and `is_overloaded` predicates. Routing, runtime, execution, transport and
+archive failures share the opaque `Failed` variant: its `Display` names the
+condition, while its `source()` chain and `Debug` output carry the internal
+cause for logs, not for decisions. A refusal does not clear the enclosing
+command's ambiguity. HTTP projection must retain both the command
+identity/ambiguity and the cause; it cannot infer rollback from an availability
+or archive error.
 
 Only an exact seal clears the ambiguity that SQL entry sets. A seal retires an
 unsubmitted preparation before append, for example when the leader's settle

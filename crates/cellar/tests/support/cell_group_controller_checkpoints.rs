@@ -61,15 +61,15 @@ pub(crate) async fn checkpoint_during_apply(rooted: bool) -> Result<()> {
     let before_b = group.group_manifest()?.context("second durable cut")?;
     assert!(group.checkpoint_manifest()?.is_none());
 
-    // Block actual image persistence on this node, not a consensus/log fence.
+    // Block an actual image write on this node, not a consensus/log fence.
     // The sole SQL apply slot and its retained physical owners remain occupied.
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::sync_channel(1);
     let release = ReleaseApply(release);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         wait.recv_timeout(Duration::from_secs(30))
-            .expect("release actual image persistence");
+            .expect("release actual image write");
     }));
     let before_a = fixture.cluster.voters[0]
         .log

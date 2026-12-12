@@ -5,14 +5,14 @@
 //! no root checkpoint of the same cell RPC committed before it. A write that
 //! may have been submitted stays unknown.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
-    CellGroupNamespaceStorage, CellRemoteCommandResponse,
-};
-use cellar::application::consensus::NamespaceCommandOrigin;
 use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use cellar::engine_api::RpcData;
+use cellar::raft::hosting::NamespaceCommandOrigin;
+use cellar::raft::verification::cell_groups::{
+    dispatch_fault, CellGroupNamespaceStorage, CellRemoteCommandResponse, DispatchFault,
+};
 use std::collections::BTreeMap;
 
 /// The sampling write's physical apply is held this long. Its settle time
@@ -162,11 +162,11 @@ impl Cell for RpcCell {
     }
 }
 
-/// Hold the next physical page-directory sync of node 0 until released.
+/// Hold the next physical page-directory write of node 0 until released.
 fn hold_next_apply(faults: &physical::Faults) -> (tokio::sync::oneshot::Receiver<()>, Release) {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = held.recv_timeout(Duration::from_secs(30));
     }));
@@ -194,8 +194,10 @@ fn sealed_refusal(refused: &CellCommandError, id: CommandId) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded
+            )))
         ),
         "{refused:?}"
     );
@@ -419,8 +421,10 @@ async fn run_mode(rooted: bool) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded
+            )))
         ),
         "{refused:?}"
     );
@@ -585,8 +589,8 @@ async fn run_mode(rooted: bool) -> Result<()> {
     );
     anyhow::ensure!(
         matches!(
-            unknown.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            dispatch_fault(unknown.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::DeadlineExceeded))
         ),
         "{unknown:?}"
     );

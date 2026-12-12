@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::AtomicBool;
 
 const CAPTURE_PAGES: u64 = 32;
@@ -220,8 +221,7 @@ async fn exercise(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
         .context("over-budget private capture returned a result")?;
     ensure!(error.command == original.id && error.ambiguous);
     ensure!(
-        matches!(error.cause.as_ref(), CellDispatchError::Execution(ExecutionError::Storage(cause))
-            if cause.chain().any(|reason| reason.to_string().contains("capture decoded output exceeds its bounds"))),
+        matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Storage(cause))) if cause.chain().any(|reason| reason.to_string().contains("capture decoded output exceeds its bounds"))),
         "expected WAL capture refusal before preparing the final mutation: {error}"
     );
 
@@ -275,7 +275,7 @@ async fn exercise(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
     ensure!(
         matches!(
             settled.version.image.commitment,
-            cellar::application::consensus::verification::cell_groups::CellImageCommitment::Extents { .. }
+            cellar::raft::verification::cell_groups::CellImageCommitment::Extents { .. }
         ) == rooted
     );
     Ok(())

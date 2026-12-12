@@ -2,6 +2,7 @@
 
 //! An unrelated endpoint update cannot discard an unchanged leader's reply.
 use super::*;
+use cellar::raft::hosting::{Catalog, CatalogOptions, InspectionError, RaftCellsOperator};
 use std::sync::atomic::AtomicBool;
 
 struct Release {
@@ -96,7 +97,7 @@ pub(super) async fn exercise(
                     .lookup(&before_view, &logical.cell),
             )
             .await??;
-        let configuration = cluster.managed.hosts[0]
+        let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
             .group(group)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -138,7 +139,7 @@ pub(super) async fn exercise(
         let cut = cluster.managed.fixtures[0].catalog.read(TIMEOUT).await?;
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                if cluster.managed.hosts[INGRESS]
+                if RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                     .observe_node(TIMEOUT)
                     .await?
                     .fleet_trust_revision
@@ -151,7 +152,7 @@ pub(super) async fn exercise(
         })
         .await
         .context("inflight ingress installs changed follower boot trust")??;
-        let old_inspection = cluster.managed.hosts[INGRESS]
+        let old_inspection = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
             .inspect_peer_node(old.node, cut.revision(), TIMEOUT)
             .await;
         ensure!(
@@ -208,7 +209,7 @@ pub(super) async fn exercise(
                 loop {
                     ensure!(!done.load(Ordering::Acquire), "inflight command finished before controlled endpoint update");
                     if callbacks.load(Ordering::Acquire) == before_callbacks + 1
-                        && cluster.managed.hosts[0].resource_usage().host.controller.retained_s3 == 1
+                        && RaftCellsOperator::new(&cluster.managed.hosts[0]).resource_usage().host.controller.retained_s3 == 1
                         && archive.group_archive_puts_entered.load(Ordering::Acquire) > before_archives
                     { break; }
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -223,12 +224,12 @@ pub(super) async fn exercise(
                 let probing = work(cluster)?;
                 loop {
                     ensure!(!done.load(Ordering::Acquire), "inflight command finished while its archive proof was held");
-                    if cluster.managed.hosts[INGRESS].inspect_peer_node(current.node, cut.revision(), TIMEOUT).await.is_ok() { break; }
+                    if RaftCellsOperator::new(&cluster.managed.hosts[INGRESS]).inspect_peer_node(current.node, cut.revision(), TIMEOUT).await.is_ok() { break; }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let probed = work(cluster)?;
                 ensure!(cluster.managed.peers[0] == leader && callbacks.load(Ordering::Acquire) == before_callbacks + 1);
-                eprintln!("ENDPOINT_INFLIGHT_CUT {}", serde_json::json!({"caller": caller, "extents": rooted, "event": "follower_accepted_while_admitted_s3_held", "command": format!("{:?}", selected.id), "callbacks": callbacks.load(Ordering::Acquire), "retained_s3": cluster.managed.hosts[0].resource_usage().host.controller.retained_s3, "selected_leader_unchanged": true, "membership_revision": format!("{revision:?}"), "directory": hex::encode(before_view.digest())}));
+                eprintln!("ENDPOINT_INFLIGHT_CUT {}", serde_json::json!({"caller": caller, "extents": rooted, "event": "follower_accepted_while_admitted_s3_held", "command": format!("{:?}", selected.id), "callbacks": callbacks.load(Ordering::Acquire), "retained_s3": RaftCellsOperator::new(&cluster.managed.hosts[0]).resource_usage().host.controller.retained_s3, "selected_leader_unchanged": true, "membership_revision": format!("{revision:?}"), "directory": hex::encode(before_view.digest())}));
                 release.archive();
                 Ok::<_, anyhow::Error>((probing, probed))
             }).await.context("unrelated endpoint update within original command deadline")?
@@ -305,7 +306,7 @@ pub(super) async fn exercise(
             .run(cluster.managed.directory.lookup(&after_view, &logical.cell))
             .await??;
         ensure!(before_view.digest() == after_view.digest() && before_route == after_route);
-        let configuration = cluster.managed.hosts[0]
+        let configuration = RaftCellsOperator::new(&cluster.managed.hosts[0])
             .group(group)?
             .quorum_membership(TIMEOUT)
             .await?;
@@ -316,7 +317,7 @@ pub(super) async fn exercise(
         );
         drop(configuration);
         ensure!(
-            cluster.managed.hosts[INGRESS]
+            RaftCellsOperator::new(&cluster.managed.hosts[INGRESS])
                 .observe_node(TIMEOUT)
                 .await?
                 .node

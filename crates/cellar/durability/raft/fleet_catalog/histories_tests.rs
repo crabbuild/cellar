@@ -64,6 +64,31 @@ fn history_refuses_missing_bounds_and_invalid_ranges() {
     assert!(inverted.encode().is_err());
 }
 
+#[test]
+fn operator_view_copies_rooted_membership_and_range() {
+    let mut history = fixture();
+    history.learners = vec![Member {
+        member: 4,
+        node: [4; 16],
+    }];
+    history.origin = Origin::Observed;
+    let view = history.view().unwrap();
+    assert_eq!(view.scope, history.binding.scope().unwrap());
+    assert_eq!((view.lower, view.upper), (history.lower, history.upper));
+    assert_eq!(view.epoch, 7);
+    assert_eq!(view.state, FleetHistoryState::Reserved);
+    assert!(!view.managed);
+    assert_eq!(
+        view.voters
+            .iter()
+            .map(|v| (v.member, v.node))
+            .collect::<Vec<_>>(),
+        (1..=3).map(|m| (m, [m as u8; 16])).collect::<Vec<_>>()
+    );
+    assert_eq!(view.learners.len(), 1);
+    assert_eq!(view.learners[0].member, 4);
+}
+
 fn fixture() -> FleetHistory {
     let namespace = NamespaceId::new([2; 16]).unwrap();
     let mut names = ["Counter:a", "Counter:z"];

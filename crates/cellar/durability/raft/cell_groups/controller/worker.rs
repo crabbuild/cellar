@@ -301,6 +301,7 @@ impl Worker {
             return Err(error);
         }
         if self.quarantined.insert(group) {
+            tracing::warn!(?group, %error, "quarantining cell group");
             // Stop application admission first. Runtime revocation then bypasses
             // any waiting apply, fences captured leader authority and refuses
             // new direct/transport work without dropping the RawNode claim.
@@ -356,7 +357,10 @@ impl Worker {
                     let now = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?;
                     self.archives.wake_capacity(group, now);
                 },
-                _ = domain.wait_for_work() => return Err(CellGroupControllerError::Closed),
+                _ = domain.wait_for_work() => {
+                    self.runtime.wait_closed().await?;
+                    return Err(CellGroupControllerError::Closed);
+                },
                 _ = timer => {
                     self.progress.send_replace(());
                     wake_at = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?
@@ -483,7 +487,12 @@ impl Worker {
                     self.progress.send_replace(());
                 }
                 event = self.events.recv() => {
-                    let event = event.ok_or(CellGroupControllerError::Closed)?;
+                    let Some(event) = event else {
+                        // The runtime drops its event sender after joining the
+                        // worker. Preserve its terminal failure if it has one.
+                        self.runtime.wait_closed().await?;
+                        return Err(CellGroupControllerError::Closed);
+                    };
                     let group = event.group();
                     if !self.roster.contains_key(&group) && (self.shared.groups.detached(&group)
                         || self.runtime.log().source_reclamation(group).await.map_err(RuntimeError::from)?.is_some()
@@ -558,10 +567,16 @@ impl Worker {
                                     }
                                 }
                             }
+                            // An archive job persists a lazily applied root before
+                            // covering it.
                             self.archives.applied(group, manifest.position().index);
                             self.effects.observe(group, manifest.position().index, manifest.root().next_due_unix_millis())?;
                             // Only this post-sync event advances the published count.
                             self.shared.applied.fetch_add(1, Ordering::Relaxed);
+                            self.progress.send_replace(());
+                        }
+                        CellGroupEffect::RootPersisted { manifest } => {
+                            self.archives.applied(group, manifest.position().index);
                             self.progress.send_replace(());
                         }
                         CellGroupEffect::CheckpointPublished { manifest } => {

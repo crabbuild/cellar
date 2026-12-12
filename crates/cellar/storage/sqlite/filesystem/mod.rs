@@ -10,10 +10,12 @@ use crate::application::filesystem::{
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
+mod browse;
 mod content;
 mod gc;
 mod inspection;
 mod namespace;
+pub(crate) use browse::{browse, browse_owned};
 pub(crate) use inspection::inspect;
 
 pub(crate) struct Database<'a> {

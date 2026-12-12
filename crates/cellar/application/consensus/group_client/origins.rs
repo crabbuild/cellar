@@ -6,46 +6,6 @@ use crate::raft::transport_options::{NamespaceCommandOrigin, NamespaceQueryOrigi
 use cellar_logic::consensus::{ClusterId, NamespaceId, NodeId};
 
 impl RaftCells {
-    /// Permit an explicitly selected managed node to originate namespace reads.
-    /// The owned directory must already have accepted its current physical boot.
-    /// Reapply host policy after restarting this transport. Subsequent directory
-    /// refreshes fence superseded processes using the existing grant lifecycle.
-    pub fn grant_managed_query_origin(
-        &self,
-        cluster: ClusterId,
-        namespace: NamespaceId,
-        node: NodeId,
-        revision: u64,
-    ) -> Result<(), CellDispatchError> {
-        let peer = self.managed_origin_peer(cluster, namespace, node)?;
-        self.grant_query_origin(NamespaceQueryOrigin {
-            cluster,
-            namespace,
-            revision,
-            peer,
-        })
-    }
-
-    /// Permit an explicitly selected managed node to originate namespace writes.
-    /// This is trusted host policy, independent of voting membership. The grant
-    /// uses only the currently installed directory process and its endpoints;
-    /// missing discovery refuses admission. Revisions retain revocation fences.
-    pub fn grant_managed_command_origin(
-        &self,
-        cluster: ClusterId,
-        namespace: NamespaceId,
-        node: NodeId,
-        revision: u64,
-    ) -> Result<(), CellDispatchError> {
-        let peer = self.managed_origin_peer(cluster, namespace, node)?;
-        self.grant_command_origin(NamespaceCommandOrigin {
-            cluster,
-            namespace,
-            revision,
-            peer,
-        })
-    }
-
     fn managed_origin_peer(
         &self,
         cluster: ClusterId,
@@ -66,26 +26,70 @@ impl RaftCells {
             .core
             .transport
             .observed_peer(node)
-            .map_err(CellDispatchError::Transport)?
-            .ok_or(CellDispatchError::Runtime(
+            .map_err(CellDispatchError::transport)?
+            .ok_or(CellDispatchError::runtime(
                 crate::raft::completion::RuntimeError::NotReady,
             ))
+    }
+}
+
+impl RaftCellsOperator<'_> {
+    /// Permit an explicitly selected managed node to originate namespace reads.
+    /// The owned directory must already have accepted its current physical boot.
+    /// Reapply host policy after restarting this transport. Subsequent directory
+    /// refreshes fence superseded processes using the existing grant lifecycle.
+    pub fn grant_managed_query_origin(
+        &self,
+        cluster: ClusterId,
+        namespace: NamespaceId,
+        node: NodeId,
+        revision: u64,
+    ) -> Result<(), CellDispatchError> {
+        let peer = self.cells.managed_origin_peer(cluster, namespace, node)?;
+        self.grant_query_origin(NamespaceQueryOrigin {
+            cluster,
+            namespace,
+            revision,
+            peer,
+        })
+    }
+
+    /// Permit an explicitly selected managed node to originate namespace writes.
+    /// This is trusted host policy, independent of voting membership. The grant
+    /// uses only the currently installed directory process and its endpoints;
+    /// missing discovery refuses admission. Revisions retain revocation fences.
+    pub fn grant_managed_command_origin(
+        &self,
+        cluster: ClusterId,
+        namespace: NamespaceId,
+        node: NodeId,
+        revision: u64,
+    ) -> Result<(), CellDispatchError> {
+        let peer = self.cells.managed_origin_peer(cluster, namespace, node)?;
+        self.grant_command_origin(NamespaceCommandOrigin {
+            cluster,
+            namespace,
+            revision,
+            peer,
+        })
     }
 
     /// Permit this exact peer process to originate reads for an owned
     /// namespace. The destination still proves the requested consistency.
     /// Managed discovery must verify the current boot and endpoints first.
     pub fn grant_query_origin(&self, grant: NamespaceQueryOrigin) -> Result<(), CellDispatchError> {
-        self.check_open()?;
-        self.handle
+        self.cells.check_open()?;
+        self.cells
+            .handle
             .core
             .host
             .namespace_directory(grant.cluster, grant.namespace)?;
-        self.handle
+        self.cells
+            .handle
             .core
             .transport
             .grant_query_origin(grant)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 
     /// Permit this exact peer process to originate commands for an owned
@@ -97,16 +101,18 @@ impl RaftCells {
         &self,
         grant: NamespaceCommandOrigin,
     ) -> Result<(), CellDispatchError> {
-        self.check_open()?;
-        self.handle
+        self.cells.check_open()?;
+        self.cells
+            .handle
             .core
             .host
             .namespace_directory(grant.cluster, grant.namespace)?;
-        self.handle
+        self.cells
+            .handle
             .core
             .transport
             .grant_command_origin(grant)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 
     /// Revoke namespace write permission while retaining its revision tombstone.
@@ -118,15 +124,17 @@ impl RaftCells {
         node: NodeId,
         revision: u64,
     ) -> Result<(), CellDispatchError> {
-        self.check_open()?;
-        self.handle
+        self.cells.check_open()?;
+        self.cells
+            .handle
             .core
             .host
             .namespace_directory(cluster, namespace)?;
-        self.handle
+        self.cells
+            .handle
             .core
             .transport
             .revoke_command_origin(cluster, namespace, node, revision)
-            .map_err(CellDispatchError::Transport)
+            .map_err(CellDispatchError::transport)
     }
 }

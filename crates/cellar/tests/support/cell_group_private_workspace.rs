@@ -5,6 +5,7 @@
 
 use super::rpc_progress::physical;
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use std::{path::PathBuf, sync::atomic::AtomicBool, sync::Condvar};
 
 #[derive(Default)]
@@ -163,7 +164,7 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
         let group = cluster.history;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         if leader != 0 {
-            cluster.hosts[leader].group(group)?.transfer_leader(MemberId::new(1)?).await?;
+            RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?.transfer_leader(MemberId::new(1)?).await?;
         }
         cellar::asyncrt::timeout(TIMEOUT, async {
             while managed_fixture::leader(&cluster.hosts, group).await? != 0 {
@@ -187,7 +188,7 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
         let warmed = source.command(&source.contract("Run")?, b"{}".to_vec(), warm).await?;
         ensure!(warmed.result == b"1" && control.calls.load(Ordering::Acquire) == 1);
 
-        let before = cluster.hosts[0].resource_usage();
+        let before = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage();
         ensure!(before.sql.context("SQL observer")?.active_cells == 0);
         if rooted {
             ensure!(before.serving_images.extents.context("extent observer")?.workspaces == 0);
@@ -209,7 +210,7 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
                 cellar::asyncrt::timeout(TIMEOUT, control.entered.notified()).await.context("selected workspace preparation")?;
                 ensure!(!completed.load(Ordering::Acquire), "reply preceded joined workspace preparation");
                 ensure!(control.calls.load(Ordering::Acquire) == 1, "held preparation entered the callback");
-                let held = cluster.hosts[0].resource_usage();
+                let held = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage();
                 let sql = held.sql.context("held SQL observer")?;
                 ensure!(sql.active_cells == 1 && sql.retained_bytes > 0, "private workspace preparation released admission early");
                 if rooted {
@@ -235,7 +236,7 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
         ensure!(receipt.id == replay.id && receipt.result == replay.result && receipt.version == replay.version
             && replay.durability == durability && control.calls.load(Ordering::Acquire) == 2);
         ensure!(read(&source, 233).await? == 1);
-        let settled = cluster.hosts[0].resource_usage();
+        let settled = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage();
         ensure!(settled.sql.context("settled SQL observer")?.active_cells == 0);
         if rooted {
             let extents = settled.serving_images.extents.context("settled extent observer")?;

@@ -164,6 +164,9 @@ impl NodeExtentStore {
         if !self.inner.state()?.references_reconciled {
             return Err(StoreError::Unreconciled);
         }
+        // An owed sync releases its file by name; no name it holds may be
+        // deleted and recreated before it settles.
+        self.settle_owed()?;
         let roots = {
             let state = self.inner.state()?;
             state

@@ -2,7 +2,7 @@
 
 //! Bounded, same-owner physical log metadata for administration and measurement.
 use super::CellGroupStatus;
-use crate::application::consensus::RaftReplicaRole;
+use crate::raft::hosting::RaftReplicaRole;
 use cellar_logic::{
     cell_group::{CellKey, GroupHistory, GroupRoute, MembershipRevision},
     cell_group_placement::{
@@ -49,6 +49,26 @@ pub struct CellGroupPartitionCell {
     pub next: Option<CellKey>,
     pub has_predecessor: bool,
     pub logical_bytes: u64,
+}
+
+/// One applied cell in a selected local manifest. Advisory only: a later
+/// apply may install a newer version or move the cell to another group.
+#[derive(Clone, Debug)]
+pub struct CellGroupCellEntry {
+    pub key: CellKey,
+    pub sequence: u64,
+    pub logical_bytes: u64,
+    pub last_mutation: LogPosition,
+}
+
+/// A contiguous rank range of one selected local manifest, in key order.
+#[derive(Clone, Debug)]
+pub struct CellGroupCellPage {
+    pub route: GroupRoute,
+    pub applied: LogPosition,
+    pub cells: u32,
+    pub start: u32,
+    pub entries: Vec<CellGroupCellEntry>,
 }
 
 /// A lower bound for one writer in a complete one-second owner window.

@@ -492,7 +492,14 @@ pub async fn run(mut execution: evidence::Execution) -> Result<()> {
     let mut initial = execution.plan().slots.clone();
     initial.sort_by_key(|slot| slot.slot);
     initial.truncate(3);
-    let groups = observe_rf3(&deployment.client, &initial, &deployment.token, &config).await?;
+    let groups = observe_rf3(
+        &deployment.client,
+        &initial,
+        &deployment.token,
+        &config,
+        &["sql"],
+    )
+    .await?;
     let mut drivers: Vec<Box<dyn FamilyDriver>> = vec![Box::new(GuestStorageLeader::new(
         python,
         config.minimum.clone(),

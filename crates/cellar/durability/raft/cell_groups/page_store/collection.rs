@@ -3,7 +3,13 @@
 //! Physical container release; logical page removal alone earns no quota credit.
 
 use super::*;
+use crate::raft::cache::GroupLog;
+use cellar_logic::cell_group::GroupHistory;
 use std::ops::Bound::{Excluded, Unbounded};
+
+const LIVE_SCAN_PAGES: usize = 256;
+pub(super) const LIVE_UNLINKS: usize = 8;
+pub(crate) const LIVE_COLLECTION_BYTES: usize = 2 * DIRECTORY_BATCH_BYTES + MAX_PAGE_BYTES;
 
 // Only a bounded container reference and offset survive a maintenance turn.
 // Its existing inventory marks record any pins acquired between scan steps.
@@ -36,9 +42,66 @@ impl ManifestPageStore {
             return Err(ManifestError::Limit);
         }
         self.retention.can_reclaim()?;
+        // Relocation and unlink reason only about packs whose barriers completed.
+        self.barriers.settle_all()?;
+        self.reclaim_packs(scan_limit, file_limit, max_compaction_pages)
+    }
+
+    /// The caller owns a recovered, group-exclusive page store and serializes
+    /// collection with preparation and pin acquisition. Run ahead of quota
+    /// pressure so a replacement pack can fit alongside its source.
+    pub(in crate::raft::cell_groups) fn reclaim_live(
+        &mut self,
+        group: &GroupLog<GroupHistory>,
+    ) -> Result<ManifestReclaimReport, ManifestError> {
+        self.require_live()?;
+        if self.usage.pages < self.max_pages.div_ceil(2)
+            && self.usage.bytes < self.max_bytes.div_ceil(2)
+        {
+            return Ok(ManifestReclaimReport::default());
+        }
+        if self.directory_batch.is_some() {
+            return Ok(ManifestReclaimReport::default());
+        }
+        let marker = group
+            .group_manifest()
+            .map_err(|_| ManifestError::Quarantined)?
+            .ok_or(ManifestError::Invalid(
+                "live collection without selected root",
+            ))?;
+        match self.retention.require_selected(group, &marker) {
+            Ok(()) => (),
+            // An engine publication can move the marker between these reads.
+            Err(ManifestError::Conflict) => return Ok(ManifestReclaimReport::default()),
+            Err(error) => return Err(error),
+        }
+        // A subsequent engine publication can only select an already pinned
+        // closure. With the store exclusively borrowed, no new unpinned page
+        // can become reachable while this turn scans, relocates or unlinks.
+        self.reclaim_packs(LIVE_SCAN_PAGES, LIVE_UNLINKS, MAX_BATCH_PAGES)
+    }
+
+    fn reclaim_packs(
+        &mut self,
+        scan_limit: usize,
+        file_limit: usize,
+        max_compaction_pages: usize,
+    ) -> Result<ManifestReclaimReport, ManifestError> {
         let mut report = ManifestReclaimReport::default();
         let mut removed_pages = 0;
         let mut removed_bytes = 0;
+        while report.files < file_limit {
+            let Some((_, discarded)) = self.discarded.pop_first() else {
+                break;
+            };
+            self.quarantined = true;
+            self.filesystem.remove_file(&discarded.path)?;
+            removed_pages += discarded.pages;
+            removed_bytes += discarded.bytes;
+            report.pages += discarded.pages;
+            report.files += 1;
+            report.bytes += discarded.bytes;
+        }
         while report.scanned < scan_limit && report.files < file_limit {
             let mut scan = match self.collection_scan.take() {
                 Some(scan) => scan,
@@ -57,6 +120,13 @@ impl ManifestPageStore {
                 }
             };
             let source = scan.source.clone();
+            // Leave owed packs to their ordinary root flush. A busy group can
+            // still collect older packs on each apply without forcing a sync.
+            if source.owed.load(Ordering::Acquire) {
+                self.collection_cursor = Some(source.id);
+                report.scanned += 1;
+                continue;
+            }
             while scan.next < source.records.len() && report.scanned < scan_limit {
                 let record = source.records[scan.next];
                 if let Some(entry) = self
@@ -102,6 +172,9 @@ impl ManifestPageStore {
                 let end = records.last().unwrap().end();
                 let target_id = pack::identity(&records, end);
                 let target = if let Some(existing) = self.packs.get(&target_id).cloned() {
+                    if existing.owed.load(Ordering::Acquire) {
+                        continue;
+                    }
                     // An interrupted prior compaction can leave an identical
                     // completed destination. Validate its actual selected bytes
                     // and complete fresh owner barriers before releasing source.
@@ -139,7 +212,7 @@ impl ManifestPageStore {
                     }
                     copied_pages = records.len();
                     copied_bytes = length;
-                    let opened = self.finish_pack(Pending {
+                    let (opened, _) = self.finish_pack(Pending {
                         path,
                         file: Mutex::new(file),
                         records,

@@ -14,7 +14,9 @@ fn transient_reader_unavailability_does_not_wait_for_a_cell_mutation() {
         assert!(
             matches!(
                 classify_query_error(error, may_wait),
-                QueryError::Return(CellDispatchError::Runtime(RuntimeError::NotReady))
+                QueryError::Return(CellDispatchError::Failed(DispatchFailure(
+                    DispatchFault::Runtime(RuntimeError::NotReady)
+                )))
             ),
             "transient reader refusal must request fresh authority, not a cell mutation"
         );
@@ -29,7 +31,9 @@ fn read_error_policy_preserves_deadlines_fences_and_storage_failures() {
                 ExecutionError::Storage(anyhow::Error::new(RuntimeError::DeadlineExceeded)),
                 may_wait
             ),
-            QueryError::Return(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
+            QueryError::Return(CellDispatchError::Failed(DispatchFailure(
+                DispatchFault::Runtime(RuntimeError::DeadlineExceeded)
+            )))
         ));
         for error in [
             ExecutionError::Storage(anyhow::anyhow!("NotReady")),
@@ -40,7 +44,9 @@ fn read_error_policy_preserves_deadlines_fences_and_storage_failures() {
         ] {
             assert!(matches!(
                 classify_query_error(error, may_wait),
-                QueryError::Return(CellDispatchError::Execution(_))
+                QueryError::Return(CellDispatchError::Failed(DispatchFailure(
+                    DispatchFault::Execution(_)
+                )))
             ));
         }
     }
@@ -57,7 +63,9 @@ fn logical_activation_pending_keeps_only_its_authorized_version_wait() {
         );
         match classify_query_error(pending, may_wait) {
             QueryError::WaitForChange => assert!(may_wait),
-            QueryError::Return(CellDispatchError::Execution(_)) => assert!(!may_wait),
+            QueryError::Return(CellDispatchError::Failed(DispatchFailure(
+                DispatchFault::Execution(_),
+            ))) => assert!(!may_wait),
             _ => panic!("logical activation pending must not become generic reader retry"),
         }
     }

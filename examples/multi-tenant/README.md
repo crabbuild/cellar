@@ -21,7 +21,7 @@ handler is a module compiled into `cellar-native-examples` by
 
 Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
 and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-when selecting a target directory for this checkout. The local walkthrough needs no
+for local builds. The local walkthrough needs no
 external service or cloud credential.
 
 In terminal 1:

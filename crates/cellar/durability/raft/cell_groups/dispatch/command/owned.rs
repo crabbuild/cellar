@@ -12,7 +12,7 @@ impl CellCommandInvocation {
     }
 
     pub(crate) fn binding_turn_refusal(&self) -> CellCommandError {
-        self.error(CellDispatchError::Execution(ExecutionError::Refused(
+        self.error(CellDispatchError::execution(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability,
         )))
     }
@@ -47,7 +47,7 @@ impl CellCommandInvocation {
         }
         let deadline = self.session.deadline_ms();
         if domain.mono_ms().map_err(|_| self.error(closed()))? >= deadline {
-            return Err(self.error(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)));
+            return Err(self.error(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)));
         }
         let bytes = self
             .request
@@ -55,7 +55,7 @@ impl CellCommandInvocation {
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(8192))
-            .ok_or_else(|| self.error(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
+            .ok_or_else(|| self.error(CellDispatchError::runtime(RuntimeError::Overloaded)))?;
         Ok((self.request.id, deadline, bytes))
     }
 
@@ -110,16 +110,16 @@ impl CellCommandInvocation {
             .ok_or(CellDispatchError::Invalid("missing controller preparation"))?;
         let Some(proof) = prepared
             .cancel_before_submission()
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
         else {
             return Ok(false);
         };
         loop {
             match self.reject(proof.clone()).await {
                 Ok(_) => return Ok(true),
-                Err(CellDispatchError::Execution(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                     ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded),
-                )) => {
+                )))) => {
                     progress.changed().await.map_err(|_| closed())?;
                 }
                 Err(error) => return Err(error),
@@ -147,15 +147,15 @@ impl CellCommandInvocation {
                 .log()
                 .cell_group(&expected.group)
                 .and_then(|group| group.group_manifest())
-                .map_err(|error| self.error(CellDispatchError::Runtime(error.into())))?
-                .ok_or_else(|| self.error(CellDispatchError::Runtime(RuntimeError::NotFound)))?;
+                .map_err(|error| self.error(CellDispatchError::runtime(error.into())))?
+                .ok_or_else(|| self.error(CellDispatchError::runtime(RuntimeError::NotFound)))?;
             if !selected.is_active() || !expected.matches(selected.route()) {
-                return Err(self.error(CellDispatchError::Runtime(RuntimeError::NotReady)));
+                return Err(self.error(CellDispatchError::runtime(RuntimeError::NotReady)));
             }
             let attempt = self
                 .session
                 .begin_destination(selected.route().clone())
-                .map_err(|error| self.error(CellDispatchError::Routing(error)))?;
+                .map_err(|error| self.error(CellDispatchError::routing(error)))?;
             self.attempt = Some(attempt);
             self.dispatched = false;
         } else {
@@ -206,7 +206,7 @@ impl CellCommandInvocation {
                                 .session
                                 .refresh(&previous)
                                 .await
-                                .map_err(CellDispatchError::Routing)
+                                .map_err(CellDispatchError::routing)
                                 .map_err(|cause| self.error(cause))?;
                             self.attempt = Some(refreshed);
                         }
@@ -230,9 +230,13 @@ impl CellCommandInvocation {
                                     )
                                 ) || matches!(
                                     error.cause.as_ref(),
-                                    CellDispatchError::Transport(
-                                        crate::raft::transport::TransportError::CommandNotSent(_)
-                                    )
+                                    CellDispatchError::Failed(DispatchFailure(
+                                        DispatchFault::Transport(
+                                            crate::raft::transport::TransportError::CommandNotSent(
+                                                _
+                                            )
+                                        )
+                                    ))
                                 ))
                                 && usize::from(self.current()?.ordinal())
                                     < self.session.maximum_attempts() =>
@@ -298,12 +302,12 @@ impl CellCommandInvocation {
             .clone();
         self.session
             .validate_attempt(&attempt)
-            .map_err(CellDispatchError::Routing)?;
+            .map_err(CellDispatchError::routing)?;
         if !roster
             .contains(&attempt.route().history)
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
         {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotFound));
+            return Err(CellDispatchError::runtime(RuntimeError::NotFound));
         }
         // Refuse before any preparation when this group's recent settle times
         // already predict a missed deadline. Nothing has been prepared, so the
@@ -313,7 +317,7 @@ impl CellCommandInvocation {
                 crate::raft::performance::Counter::CellCommandDeadlineRefusals,
                 1,
             );
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 CommandFailure::Overloaded,
             )));
         }
@@ -348,7 +352,7 @@ impl CellCommandInvocation {
                 crate::raft::performance::Counter::CellCommandDeadlineRefusals,
                 1,
             );
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            return Err(CellDispatchError::execution(ExecutionError::Refused(
                 CommandFailure::Overloaded,
             )));
         }
@@ -376,9 +380,9 @@ impl CellCommandInvocation {
             .await;
         let outcome = match &settled {
             Ok(_) => crate::raft::cell_groups::runtime::Settled::Completed,
-            Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)) => {
-                crate::raft::cell_groups::runtime::Settled::DeadlineExceeded
-            }
+            Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::DeadlineExceeded,
+            )))) => crate::raft::cell_groups::runtime::Settled::DeadlineExceeded,
             Err(_) => crate::raft::cell_groups::runtime::Settled::Other,
         };
         if let Ok(now) = self.dispatcher.domain.mono_ms() {
@@ -395,7 +399,7 @@ impl CellCommandInvocation {
         let accepted = loop {
             if self.expired()? {
                 if self.cancel_unsubmitted(progress).await? {
-                    return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                    return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
                 }
                 break None;
             }
@@ -421,22 +425,22 @@ impl CellCommandInvocation {
                         crate::raft::performance::Counter::CellCommandSubmissionRejections,
                         1,
                     );
-                    return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    return Err(CellDispatchError::execution(ExecutionError::Refused(
                         CommandFailure::Overloaded,
                     )));
                 }
-                Err(CellDispatchError::Runtime(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                     RuntimeError::NotReady | RuntimeError::Overloaded,
-                ))
-                | Err(CellDispatchError::Execution(
+                ))))
+                | Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                     ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded),
-                )) => {
+                )))) => {
                     // Retry only the exact prepared submission; no new callback.
                     progress.changed().await.map_err(|_| closed())?;
                 }
-                Err(CellDispatchError::Runtime(
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                     RuntimeError::NotLeader | RuntimeError::StaleCompletion,
-                )) => break None,
+                )))) => break None,
                 Err(error) => {
                     // An untouched preparation can be sealed even if the SQL
                     // mark/submission mailbox refused. Other errors stay owned.
@@ -459,7 +463,7 @@ impl CellCommandInvocation {
             match self.settle_at().await {
                 Ok(CellCommandSettlement::Committed(response)) => return Ok(response),
                 Ok(CellCommandSettlement::NotCommitted) => {
-                    return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    return Err(CellDispatchError::execution(ExecutionError::Refused(
                         CommandFailure::Unavailable,
                     )))
                 }
@@ -470,24 +474,24 @@ impl CellCommandInvocation {
                             1,
                         );
                     }
-                    return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    return Err(CellDispatchError::execution(ExecutionError::Refused(
                         reason,
                     )));
                 }
                 Err(
-                    error @ CellDispatchError::Runtime(
+                    error @ CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
                         RuntimeError::NotReady
                         | RuntimeError::NotLeader
                         | RuntimeError::Overloaded
                         | RuntimeError::StaleCompletion,
-                    ),
+                    ))),
                 )
                 | Err(
-                    error @ CellDispatchError::Execution(
+                    error @ CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                         ExecutionError::Uncertain
                         | ExecutionError::Busy
                         | ExecutionError::Refused(CommandFailure::Overloaded),
-                    ),
+                    ))),
                 ) => {
                     if self.output.is_some() && output_retryable(&error) {
                         return self.finish_owned_output(progress).await;
@@ -523,9 +527,10 @@ impl CellCommandInvocation {
         let mut observed_cut = None;
         let mut writers = sql.writer_progress();
         let mut waited = false;
+        let mut archive_waited = false;
         loop {
             if self.expired()? {
-                return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
             }
             // Nothing has entered SQL while this command waited, so a refusal
             // is still definite. Once this group's settle estimate reaches the
@@ -537,7 +542,7 @@ impl CellCommandInvocation {
                     crate::raft::performance::Counter::CellCommandDeadlineRefusals,
                     1,
                 );
-                return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                return Err(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::Overloaded,
                 )));
             }
@@ -550,9 +555,9 @@ impl CellCommandInvocation {
                 .await
             {
                 Err(
-                    error @ CellDispatchError::Execution(
+                    error @ CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                         ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded),
-                    ),
+                    ))),
                 ) if (self.writer_wait || self.capacity_wait.is_some())
                     && self.origin.is_none()
                     && self.output.is_none() =>
@@ -586,7 +591,7 @@ impl CellCommandInvocation {
                     // Worker/callback errors never acquire this retry proof.
                     let _writer_wait = sql
                         .note_writer_wait(&attempt.request().cell)
-                        .map_err(CellDispatchError::Execution)?;
+                        .map_err(CellDispatchError::execution)?;
                     let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
                         self.wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
@@ -605,15 +610,24 @@ impl CellCommandInvocation {
                     }
                     waited = true;
                 }
-                Err(CellDispatchError::Runtime(RuntimeError::NotReady))
-                    if (!self.ambiguous || self.writer_wait || self.capacity_wait.is_some())
-                        && self.origin.is_none()
-                        && self.output.is_none() =>
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                    RuntimeError::NotReady,
+                )))) if (!self.ambiguous || self.writer_wait || self.capacity_wait.is_some())
+                    && self.origin.is_none()
+                    && self.output.is_none() =>
                 {
+                    // A leader without its S3 archive refuses and queues discovery,
+                    // which attaches an existing binding within milliseconds. Wait
+                    // for that one outcome; a failed discovery still refuses below.
+                    if !archive_waited && self.wait_for_archive(runtime, &group, progress).await? {
+                        archive_waited = true;
+                        waited = true;
+                        continue;
+                    }
                     let status = runtime
                         .status(attempt.route().history)
                         .await
-                        .map_err(CellDispatchError::Runtime)?;
+                        .map_err(CellDispatchError::runtime)?;
                     let cut = (
                         status.term.get(),
                         status.applied.index.get(),
@@ -627,7 +641,7 @@ impl CellCommandInvocation {
                             observed_cut = Some(cut);
                             continue;
                         }
-                        return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                        return Err(CellDispatchError::runtime(RuntimeError::NotReady));
                     }
                     observed_cut = Some(cut);
                     tracing::debug!(
@@ -644,7 +658,7 @@ impl CellCommandInvocation {
                         .map_err(|_| closed())?;
                     crate::asyncrt::select! {
                         result = progress.changed() => result.map_err(|_| closed())?,
-                        _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                        _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
                     }
                     waited = true;
                 }
@@ -672,9 +686,9 @@ impl CellCommandInvocation {
         loop {
             if !roster
                 .contains(&attempt.route().history)
-                .map_err(CellDispatchError::Runtime)?
+                .map_err(CellDispatchError::runtime)?
             {
-                return Err(CellDispatchError::Runtime(RuntimeError::NotFound));
+                return Err(CellDispatchError::runtime(RuntimeError::NotFound));
             }
             // Controller retry ticks are lifecycle observations, not returned
             // SQL credit. Keep this registered budget waiter across those wakes
@@ -684,6 +698,49 @@ impl CellCommandInvocation {
                 result = progress.changed() => result.map_err(|_| closed())?,
                 result = writers.changed() => result.map_err(|_| closed())?,
                 _ = &mut timer => return Ok(()),
+            }
+        }
+    }
+
+    /// Waits while this node discovers an S3 command's missing group archive.
+    /// False when no discovery is pending, so the caller's refusal stands.
+    async fn wait_for_archive(
+        &self,
+        runtime: &CellGroupRuntime,
+        group: &cellar_logic::cell_group::GroupHistory,
+        progress: &mut watch::Receiver<()>,
+    ) -> Result<bool, CellDispatchError> {
+        let Some(archive) = self
+            .dispatcher
+            .s3
+            .as_ref()
+            .filter(|_| self.request.durability == Durability::S3)
+        else {
+            return Ok(false);
+        };
+        if !archive.discovering(group)? {
+            return Ok(false);
+        }
+        tracing::debug!(
+            target: "cellar::raft::execution_readiness",
+            history = ?group,
+            "S3 command waits for archive discovery before SQL"
+        );
+        // The caller rechecks the deadline and the estimate at the wake time.
+        let mut timer = std::pin::pin!(self
+            .dispatcher
+            .domain
+            .sleep_until(self.estimate_wake(runtime, group))
+            .map_err(|_| closed())?);
+        // Discovery installs its outcome before leaving the pending set. The
+        // controller signals progress after completion and on each retry tick.
+        loop {
+            crate::asyncrt::select! {
+                result = progress.changed() => result.map_err(|_| closed())?,
+                _ = &mut timer => return Ok(true),
+            }
+            if !archive.discovering(group)? {
+                return Ok(true);
             }
         }
     }
@@ -711,7 +768,7 @@ impl CellCommandInvocation {
             let timer = domain.sleep_until(deadline).map_err(|_| closed())?;
             let result = crate::asyncrt::select! {
                 result = self.finish_output() => result,
-                _ = timer => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
             };
             match result {
                 Ok(response) => return Ok(response),
@@ -723,7 +780,7 @@ impl CellCommandInvocation {
             let timer = domain.sleep_until(deadline).map_err(|_| closed())?;
             crate::asyncrt::select! {
                 result = progress.changed() => result.map_err(|_| closed())?,
-                _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
             }
         }
     }
@@ -732,8 +789,8 @@ impl CellCommandInvocation {
 fn output_retryable(error: &CellDispatchError) -> bool {
     matches!(
         error,
-        CellDispatchError::Runtime(
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
             RuntimeError::NotReady | RuntimeError::Overloaded | RuntimeError::StaleCompletion
-        )
+        )))
     )
 }

@@ -574,7 +574,7 @@ impl Namespace {
                 }),
             )
             .await
-            .map_err(|_| super::consensus::RuntimeError::DeadlineExceeded)??
+            .map_err(|_| crate::raft::completion::RuntimeError::DeadlineExceeded)??
         } else {
             input.as_mut().await?
         };

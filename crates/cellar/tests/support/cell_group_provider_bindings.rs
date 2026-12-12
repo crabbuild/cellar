@@ -638,17 +638,20 @@ async fn qualify_with_input_limit(real_rustfs: bool, max_input_bytes: usize) -> 
                     } else {
                         // The denied output checkpoint can already be committed
                         // to quorum when the original invocation expires. That
-                        // partial RPC must remain uncertain: backend restoration
-                        // cannot fabricate its final result or rerun its body.
+                        // partial RPC stays uncertain until its receipt is due,
+                        // then settles as interrupted after that one checkpoint.
+                        // Backend restoration cannot fabricate its final result
+                        // or rerun its body.
                         let error = receipt
                             .err()
                             .context("partial provider RPC became complete")?;
+                        let settled = CommandFailure::Interrupted {
+                            command: options.id,
+                            checkpoints: 1,
+                        };
                         ensure!(
-                            matches!(
-                                error.as_ref(),
-                                CellDispatchError::Execution(ExecutionError::Uncertain)
-                            ),
-                            "original provider checkpoint lost its typed uncertainty: {error}"
+                            error.is_uncertain() || error.refusal() == Some(&settled),
+                            "partial provider RPC was neither uncertain nor interrupted: {error}"
                         );
                     }
                     ensure!(

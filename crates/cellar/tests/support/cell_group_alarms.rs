@@ -3,6 +3,7 @@
 //! Ordinary alarm APIs, generation visibility and autonomous RF3 restart.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 use futures_util::TryStreamExt;
 use std::sync::atomic::AtomicBool;
 
@@ -561,7 +562,7 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
         .and_then(std::convert::identity);
     if work.is_err() {
         for (index, host) in cluster.hosts.iter().enumerate() {
-            if let Ok(group) = host.group(cluster.history) {
+            if let Ok(group) = RaftCellsOperator::new(host).group(cluster.history) {
                 eprintln!(
                     "alarm failure node={index} status={:?}",
                     group.replication_status(TIMEOUT).await
@@ -576,7 +577,7 @@ async fn case(real_rustfs: bool, external: bool, rooted: bool, minimum: Durabili
         }
     }
     for host in &cluster.hosts {
-        if let Err(error) = host.close().await {
+        if let Err(error) = RaftCellsOperator::new(host).close().await {
             cleanup.push(error.to_string());
         }
     }

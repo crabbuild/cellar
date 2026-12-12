@@ -102,7 +102,7 @@ async fn recover_pending_owner(
 ) -> Result<prepare::Prepared, CellGroupControllerError> {
     log.domain()
         .blocking(move || {
-            let current = applier.recover_selected()?;
+            let current = applier.recover_selected_live()?;
             Ok(prepare::Prepared { applier, current })
         })
         .map_err(|_| CellGroupControllerError::Closed)?
@@ -312,7 +312,7 @@ impl CellGroupController {
         route: GroupRoute,
         host: crate::raft::fleet_catalog::FleetHostAuthorization,
         authorization: crate::raft::fleet_catalog::FleetPermitAuthorization,
-        activation: crate::application::consensus::LearnerActivation,
+        activation: crate::raft::hosting::LearnerActivation,
         deadline: u64,
     ) -> Result<CellGroupProvisionCall, CellGroupControllerError> {
         if activation.from_s3 {
@@ -345,7 +345,7 @@ impl CellGroupController {
         directory: RangeDirectory,
         route: GroupRoute,
         seed: UnmanagedRepairSeed,
-        activation: crate::application::consensus::LearnerActivation,
+        activation: crate::raft::hosting::LearnerActivation,
         deadline: u64,
     ) -> Result<CellGroupProvisionCall, CellGroupControllerError> {
         let admission = learner::UnmanagedAdmission::new(seed, activation, deadline)?;

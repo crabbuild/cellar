@@ -4,6 +4,7 @@
 //! owning SQL pool closes. The original preparation is never a serving proof.
 
 use super::*;
+use cellar::raft::hosting::RaftPerformanceSnapshot;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy)]
@@ -46,23 +47,22 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
     };
     let fixture = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
     let (mut fixture, route, _, _) = enroll_sql_cells(fixture, rooted, filesystem).await?;
+    // Under pressure the bank holds the retained first apply (71,320,449 bytes)
+    // and the successor's fresh apply (71,324,898), but not also the
+    // 99,202-byte prefetch that reusing it would keep, so the successor must
+    // evict the prefetch.
+    let bank = if matches!(check, Check::Pressure) {
+        142_695_000
+    } else {
+        512 * 1024 * 1024
+    };
     let limits = CellSqlLimits {
         workers: 1,
         queue_per_worker: 4,
         max_pending_cells: 4,
         group_pending_cells: 4,
-        node_bytes: if matches!(check, Check::Pressure) {
-            200
-        } else {
-            512
-        } * 1024
-            * 1024,
-        group_bytes: if matches!(check, Check::Pressure) {
-            200
-        } else {
-            512
-        } * 1024
-            * 1024,
+        node_bytes: bank,
+        group_bytes: bank,
     };
     let cells = [
         history(&route, "prefetch-trigger")?,
@@ -129,16 +129,16 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
             let pairs_before = count("cell_apply_prepared_pairs")?;
             let snapshot = log.performance_snapshot();
             let failed_before = snapshot.operations.iter().find(|operation| operation.name == "sql_manifest_prepare").context("manifest phase")?.failed;
-            faults.mode.store(super::super::apply_faults::physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+            faults.mode.store(super::super::apply_faults::physical::FAIL_FILE_CREATE, Ordering::Release);
             assert!(pool.prepare_apply(&applier, first_work.clone()).await.is_err());
-            assert_eq!(faults.mode.load(Ordering::Acquire), 0, "pair did not reach the real manifest barrier");
+            assert_eq!(faults.mode.load(Ordering::Acquire), 0, "pair did not reach the real manifest write");
             assert_eq!(count("cell_apply_prepared_pairs")?, pairs_before);
             let snapshot = log.performance_snapshot();
             assert_eq!(snapshot.operations.iter().find(|operation| operation.name == "sql_manifest_prepare").context("manifest phase")?.failed - failed_before, 1);
             assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
             assert_eq!(pool.usage()?.apply_retained_operations, 0);
             assert_eq!(pool.usage()?.apply_retained_bytes, 0);
-            // A failed persistence barrier quarantines this page owner. It
+            // A failed physical write quarantines this page owner. It
             // must not issue a preparation or publication proof on retry.
             assert!(pool.prepare_apply(&applier, first_work).await.is_err());
             assert_eq!(group.group_manifest()?.as_ref(), Some(&before));
@@ -149,7 +149,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
         let pairs_before = count("cell_apply_prepared_pairs")?;
         let ready = pool.prepare_apply(&applier, first_work).await?;
         assert_eq!(count("cell_apply_prepared_pairs")? - pairs_before, 1, "committed backlog did not prepare a pair");
-        assert_eq!(barriers() - before_barrier, 1, "two committed closures must share one actual directory barrier");
+        assert_eq!(barriers(), before_barrier, "live apply must defer its directory barrier to the root write");
         let mut retained_first = matches!(check, Check::Pressure | Check::ItemPressure | Check::ItemPressureReadFailure).then(|| ready.clone());
         ready.complete(&fixture.runtimes[0]).await?;
         let work = tokio::time::timeout(Duration::from_secs(10), async {
@@ -161,6 +161,7 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
         }).await??;
         let before = group.group_manifest()?.context("selected root before successor")?;
         assert_eq!(before.position().index.get() + 1, work.ticket.position().index.get());
+        assert_eq!(barriers() - before_barrier, 1, "two committed closures must share one actual directory barrier");
         assert!(pool.usage()?.apply_retained_operations > 0, "prepared successor was not charged");
         if matches!(check, Check::Close) {
             pool.close().await?;

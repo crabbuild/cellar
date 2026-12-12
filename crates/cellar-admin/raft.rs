@@ -12,7 +12,14 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use cellar::sdk::fleet_operations::*;
+use cellar::fleet::management::{
+    RaftFleetAcceptance, RaftFleetBegin, RaftFleetCancel, RaftFleetControl, RaftFleetFailure,
+    RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChildSetupRequest,
+    RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
+    RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
+    RaftFleetTransitionSourceSealRequest,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -60,6 +67,52 @@ pub(crate) async fn status(
     principal.require(&fleet, Permission::MetadataRead)?;
     Ok(match backend(&console, &fleet) {
         Ok(control) => match control.status(TIMEOUT).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => failure(error),
+        },
+        Err(error) => failure(error),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InventoryQuery {
+    limit: Option<usize>,
+}
+
+pub(crate) async fn inventory(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+    Query(query): Query<InventoryQuery>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::MetadataRead)?;
+    Ok(match backend(&console, &fleet) {
+        Ok(control) => match control.inventory(query.limit.unwrap_or(256), TIMEOUT).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => failure(error),
+        },
+        Err(error) => failure(error),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CellsQuery {
+    start: Option<u32>,
+    limit: Option<u16>,
+}
+
+pub(crate) async fn cells(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path((fleet, group)): Path<(String, String)>,
+    Query(query): Query<CellsQuery>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::MetadataRead)?;
+    let (start, limit) = (query.start.unwrap_or(0), query.limit.unwrap_or(100));
+    Ok(match backend(&console, &fleet) {
+        Ok(control) => match control.cells(&group, start, limit, TIMEOUT).await {
             Ok(value) => Json(value).into_response(),
             Err(error) => failure(error),
         },

@@ -6,7 +6,8 @@ use super::*;
 use crate::raft::cell_groups::dispatch::mutation_route::MutationSelectionError;
 use crate::raft::cell_groups::{
     BindingTargetProof, CellCommandRequest, CellDispatchError, CellEffectAuthority,
-    CellGroupDispatcher, CellReadConsistency, CellRoutingLimits, CellSqlOptions,
+    CellGroupDispatcher, CellReadConsistency, CellRoutingLimits, CellSqlOptions, DispatchFailure,
+    DispatchFault,
 };
 use crate::raft::execution::binding_seal;
 use crate::raft::receipts::BindingReservationDecision;
@@ -36,7 +37,7 @@ impl CellGroupController {
                 .domain
                 .run(async { crate::asyncrt::wall_ms() })
                 .await
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
             let now = u64::try_from(now)
                 .map_err(|_| CellDispatchError::Invalid("binding reservation clock"))?;
             let remaining = source
@@ -45,7 +46,7 @@ impl CellGroupController {
                 .min(source.request.target.retry_until_ms)
                 .checked_sub(now)
                 .filter(|ms| *ms != 0)
-                .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+                .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                     CommandFailure::CommandExpired,
                 )))?;
             limits.timeout = limits
@@ -61,7 +62,7 @@ impl CellGroupController {
                 .max(dispatcher.host_binding()?.0.minimum_durability);
         let (mut session, _admission, keys) =
             dispatcher.binding_target_session(cell.clone(), &operation, schema, limits)?;
-        let mut attempt = session.begin().await.map_err(CellDispatchError::Routing)?;
+        let mut attempt = session.begin().await.map_err(CellDispatchError::routing)?;
         loop {
             let selected = crate::raft::cell_groups::dispatch::mutation_route::mutation_peer(
                 &shared.runtime,
@@ -77,7 +78,7 @@ impl CellGroupController {
                 // All later attempts use the same source and target identity.
                 session
                     .mark_submitted(&attempt)
-                    .map_err(CellDispatchError::Routing)?;
+                    .map_err(CellDispatchError::routing)?;
             }
             let result = match selected {
                 Ok(Some(member)) => transport
@@ -90,7 +91,7 @@ impl CellGroupController {
                         session.deadline_ms(),
                     )
                     .await
-                    .map_err(CellDispatchError::Transport),
+                    .map_err(CellDispatchError::transport),
                 Ok(None) => {
                     let destination = (attempt.route().clone(), session.deadline_ms());
                     match &operation {
@@ -143,7 +144,7 @@ impl CellGroupController {
                     attempt = session
                         .refresh(&attempt)
                         .await
-                        .map_err(CellDispatchError::Routing)?;
+                        .map_err(CellDispatchError::routing)?;
                     continue;
                 }
                 Err(MutationSelectionError::Terminal(error)) => return Err(error),
@@ -188,7 +189,7 @@ impl CellGroupController {
                     attempt = session
                         .retry(&attempt)
                         .await
-                        .map_err(CellDispatchError::Routing)?;
+                        .map_err(CellDispatchError::routing)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -237,14 +238,14 @@ impl CellGroupController {
         let shared = &self.handle.0;
         let _work = shared
             .registration()
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
             .work
             .take();
         let (route, deadline) = target;
         let sql = shared
             .sql
             .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?;
         if let Some(proof) = dispatcher
             .observe_binding_target(
                 &shared.runtime,
@@ -274,10 +275,10 @@ impl CellGroupController {
                 shared
                     .domain
                     .mono_ms()
-                    .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
             )
             .filter(|n| *n != 0)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
         let retry_until_ms = u64::try_from(crate::asyncrt::wall_ms())
             .map_err(|_| CellDispatchError::Invalid("binding clock"))?
             .checked_add(options.limits().max_retry_window_ms.min(60_000))
@@ -316,8 +317,8 @@ impl CellGroupController {
             .map_err(|e| *e.error.cause)?;
         let response = call.response().await.map_err(|e| {
             e.cause.refusal().cloned().map_or(
-                CellDispatchError::Execution(ExecutionError::Uncertain),
-                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                CellDispatchError::execution(ExecutionError::Uncertain),
+                |failure| CellDispatchError::execution(ExecutionError::Refused(failure)),
             )
         })?;
         if !matches!(response.result(), [1 | 2]) || response.durability() < minimum {
@@ -343,7 +344,7 @@ impl CellGroupController {
         let shared = &self.handle.0;
         let _work = shared
             .registration()
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
             .work
             .take();
         let (namespace, class, _) = dispatcher.host_binding()?;
@@ -365,7 +366,9 @@ impl CellGroupController {
                 Ok(authorized) => authorized,
                 // The refused attempt's command can still hold this cell's turn
                 // until its owner joins it. Wait for it within the deadline.
-                Err(CellDispatchError::Runtime(RuntimeError::Overloaded)) if lost => {
+                Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                    RuntimeError::Overloaded,
+                )))) if lost => {
                     pause_before(shared, deadline).await?;
                     continue;
                 }
@@ -412,20 +415,20 @@ impl CellGroupController {
             .min(request.target.retry_until_ms)
             .checked_sub(now)
             .filter(|ms| *ms != 0)
-            .ok_or(CellDispatchError::Execution(ExecutionError::Refused(
+            .ok_or(CellDispatchError::execution(ExecutionError::Refused(
                 CommandFailure::CommandExpired,
             )))?;
         let deadline = deadline.min(
             shared
                 .domain
                 .mono_ms()
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
                 .saturating_add(business_remaining),
         );
         let sql = shared
             .sql
             .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?;
         if let Some(proof) = dispatcher
             .observe_binding_target(
                 &shared.runtime,
@@ -437,7 +440,7 @@ impl CellGroupController {
             )
             .await?
         {
-            fence.check().map_err(CellDispatchError::Runtime)?;
+            fence.check().map_err(CellDispatchError::runtime)?;
             return Ok(Reservation::Proven(proof));
         }
 
@@ -479,7 +482,7 @@ impl CellGroupController {
             )
             .await
             .map_err(|error| *error.cause)?;
-        fence.check().map_err(CellDispatchError::Runtime)?;
+        fence.check().map_err(CellDispatchError::runtime)?;
         invocation.bind_binding_reservation_term(term);
         invocation
             .bind_remote_route(
@@ -503,8 +506,12 @@ impl CellGroupController {
             Ok(response) => response,
             Err(error) => {
                 let cause = match error.cause.as_ref() {
-                    CellDispatchError::Archive(_) => "archive",
-                    CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => "deadline",
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Archive(_))) => {
+                        "archive"
+                    }
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                        RuntimeError::DeadlineExceeded,
+                    ))) => "deadline",
                     cause if cause.refusal().is_some() => "refusal",
                     _ => "execution",
                 };
@@ -536,8 +543,8 @@ impl CellGroupController {
                     return Ok(Reservation::LostSequence(id));
                 }
                 return Err(refusal.map_or(
-                    CellDispatchError::Execution(ExecutionError::Uncertain),
-                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                    CellDispatchError::execution(ExecutionError::Uncertain),
+                    |failure| CellDispatchError::execution(ExecutionError::Refused(failure)),
                 ));
             }
         };
@@ -611,7 +618,7 @@ impl CellGroupController {
         }
         let work = shared
             .registration()
-            .map_err(CellDispatchError::Runtime)?
+            .map_err(CellDispatchError::runtime)?
             .work
             .take();
         let (turn, fence, term) =
@@ -621,25 +628,25 @@ impl CellGroupController {
         let request = original.original(&class, &cell).map_err(|error| {
             error.downcast_ref::<CommandFailure>().cloned().map_or(
                 CellDispatchError::Invalid("binding settlement target identity"),
-                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                |failure| CellDispatchError::execution(ExecutionError::Refused(failure)),
             )
         })?;
         let authority = shared
             .runtime
             .independent_cell_authority(route.history, cell.clone())
             .await
-            .map_err(CellDispatchError::Runtime)?;
+            .map_err(CellDispatchError::runtime)?;
         if authority.route() != &route || authority.term() != term {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
         }
-        fence.check().map_err(CellDispatchError::Runtime)?;
+        fence.check().map_err(CellDispatchError::runtime)?;
 
         let bytes =
-            super::commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?;
+            super::commands::option_bytes(&mut options).map_err(CellDispatchError::runtime)?;
         let permit = shared
             .commands
             .acquire(bytes + 40 * 1024)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         use rand::RngCore as _;
         let mut rng = crate::asyncrt::rng("binding-reservation-settlement");
         let mut proposal = [0; 16];
@@ -671,7 +678,7 @@ impl CellGroupController {
         let timeout = shared
             .domain
             .sleep_until(deadline)
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         binding_target_remaining(shared, deadline)?;
         let (reply, receiver) = tokio::sync::oneshot::channel();
         shared
@@ -694,15 +701,15 @@ impl CellGroupController {
                 },
             )))
             .map_err(|error| {
-                CellDispatchError::Runtime(match error {
+                CellDispatchError::runtime(match error {
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
                     tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
                 })
             })?;
         crate::asyncrt::select_biased! {
             "binding settlement output deadline";
-            _ = timeout => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
-            result = receiver => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+            _ = timeout => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
+            result = receiver => result.map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?,
         }
     }
 }
@@ -725,9 +732,9 @@ async fn pause_before(shared: &Shared, deadline: u64) -> Result<(), CellDispatch
     let now = shared
         .domain
         .mono_ms()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     if now >= deadline {
-        return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
     }
     shared
         .domain
@@ -735,7 +742,7 @@ async fn pause_before(shared: &Shared, deadline: u64) -> Result<(), CellDispatch
             now.saturating_add(shared.limits.retry_interval_ms)
                 .min(deadline),
         )
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
         .await;
     Ok(())
 }
@@ -747,11 +754,11 @@ fn binding_target_remaining(
     let now = shared
         .domain
         .mono_ms()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     let remaining = deadline
         .checked_sub(now)
         .filter(|ms| *ms != 0)
-        .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+        .ok_or(CellDispatchError::runtime(RuntimeError::DeadlineExceeded))?;
     Ok(std::time::Duration::from_millis(remaining))
 }
 
@@ -767,28 +774,28 @@ async fn authorize_target_binding(
         .request
         .target
         .check_target(cell)
-        .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
+        .map_err(|failure| CellDispatchError::execution(ExecutionError::Refused(failure)))?;
     let turn = shared
         .binding_turns
         .acquire(cell)
-        .map_err(CellDispatchError::Runtime)?;
+        .map_err(CellDispatchError::runtime)?;
     let execution = shared
         .runtime
         .independent_cell_authority(route.history, cell.clone())
         .await
-        .map_err(CellDispatchError::Runtime)?;
+        .map_err(CellDispatchError::runtime)?;
     if execution.route() != route {
-        return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        return Err(CellDispatchError::runtime(RuntimeError::NotReady));
     }
     let term = execution.term();
     let version = execution.cell().version.clone();
     let fence = execution
         .effect_authority(&version, term)
-        .map_err(CellDispatchError::Runtime)?;
+        .map_err(CellDispatchError::runtime)?;
     dispatcher
         .require_binding_source(source, binding_target_remaining(shared, deadline)?)
         .await?;
-    fence.check().map_err(CellDispatchError::Runtime)?;
+    fence.check().map_err(CellDispatchError::runtime)?;
     Ok((turn, fence, term))
 }
 
@@ -807,7 +814,7 @@ pub(super) async fn next_system(
         ));
     }
     let client = crate::raft::effects::system_client(&cell)
-        .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
+        .map_err(|failure| CellDispatchError::execution(ExecutionError::Refused(failure)))?;
     next_local_client(shared, options, cell, route, deadline, client).await
 }
 
@@ -822,7 +829,7 @@ async fn next_local_client(
     let sql = shared
         .sql
         .upgrade()
-        .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?;
     loop {
         let selected = async {
             let authority = shared
@@ -834,7 +841,7 @@ async fn next_local_client(
                     deadline,
                 )
                 .await
-                .map_err(CellDispatchError::Runtime)?;
+                .map_err(CellDispatchError::runtime)?;
             if authority.route() != &route {
                 return Err(CellDispatchError::Invalid("binding maintenance route"));
             }
@@ -852,7 +859,7 @@ async fn next_local_client(
                     .to_vec())
                 })
                 .await
-                .map_err(CellDispatchError::Execution)?;
+                .map_err(CellDispatchError::execution)?;
             if read.version().history != cell {
                 return Err(CellDispatchError::Invalid(
                     "local command allocator history",
@@ -869,16 +876,18 @@ async fn next_local_client(
         }
         .await;
         match selected {
-            Err(CellDispatchError::Runtime(RuntimeError::Overloaded | RuntimeError::NotReady))
-            | Err(CellDispatchError::Execution(
+            Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                RuntimeError::Overloaded | RuntimeError::NotReady,
+            ))))
+            | Err(CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
                 ExecutionError::Busy | ExecutionError::Refused(CommandFailure::Overloaded),
-            )) => {
+            )))) => {
                 let now = shared
                     .domain
                     .mono_ms()
-                    .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
                 if now >= deadline {
-                    return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+                    return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
                 }
                 // Only repeat the read, within its original maintenance budget.
                 // Retrying the whole turn would publish another source claim.
@@ -888,7 +897,7 @@ async fn next_local_client(
                         now.saturating_add(shared.limits.retry_interval_ms)
                             .min(deadline),
                     )
-                    .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
                     .await;
             }
             result => return result,

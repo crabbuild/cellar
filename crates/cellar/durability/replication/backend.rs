@@ -1486,8 +1486,7 @@ impl LtxRepl {
                     node_config(&bucket, endpoint.as_deref(), &region, credentials.as_ref());
                 config.path = prefix;
                 config.timestamp_metadata_key = metadata;
-                let store = config
-                    .build_s3()
+                let store = cellar_ltx::client::object_store::build_s3(&config)
                     .map_err(|error| anyhow!("build shared object store: {error}"))?;
                 ReplicaStorage::s3(store, config)?
             }
@@ -5690,7 +5689,7 @@ fn reset_submitted(cells: &Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>) {
     }
 }
 
-/// Node-level object-store config (no per-cell prefix). `build_store` on this
+/// Node-level object-store config (no per-cell prefix). `build_store` with this
 /// yields the one shared client; per-cell clients set only `path`.
 fn node_config(
     bucket: &str,
@@ -5730,7 +5729,7 @@ fn node_config(
         path: String::new(),
         region: region.to_string(),
         // A custom endpoint (Blob/MinIO) uses path-style addressing, matching
-        // `ObjectStoreConfig::from_url`'s default for non-AWS hosts.
+        // `config_from_url`'s default for non-AWS hosts.
         force_path_style: !endpoint.is_empty(),
         endpoint,
         access_key_id,

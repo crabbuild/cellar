@@ -3,7 +3,13 @@
 //! S3 seed failure, successor and physical archive-debt oracles.
 
 use super::{movement::*, *};
-use cellar::application::consensus::verification::TransportError;
+use cellar::raft::hosting::{
+    CellGroupControllerError, CellGroupStartupError, FleetCatalogError,
+    FleetMovementExecutionRequest, FleetMovementPhase, LeadershipTransfer, LearnerActivation,
+    LogOpenMode, NodeRaft, RaftCellsOperator, RaftGroupAssignment, RaftGroupPlacement,
+    RuntimeError,
+};
+use cellar::raft::verification::TransportError;
 
 pub async fn refuse_then_failover(
     cluster: &ManagedCluster,
@@ -27,17 +33,15 @@ pub async fn refuse_then_failover(
         }
         Err(error) => return Err(error).context("begin S3 refusal fixture"),
     }
-    let current = cluster.hosts[source]
+    let current = RaftCellsOperator::new(&cluster.hosts[source])
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await
         .context("observe committed Seeding before S3 denial")?;
     ensure!(
-        current
-            .membership()
-            .fleet_status()
-            .is_some_and(|status| status.phase
-                == Some(cellar::application::consensus::FleetPermitPhase::Seeding)),
+        current.membership().fleet_status().is_some_and(
+            |status| status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Seeding)
+        ),
         "S3 refusal fixture did not reach committed Seeding"
     );
     drop(current);
@@ -64,7 +68,7 @@ pub async fn refuse_then_failover(
         .store(true, Ordering::Release);
     let refused = async {
         for attempt in 0..8 {
-            let result = target
+            let result = RaftCellsOperator::new(target)
                 .activate_managed_learner_group(group.clone(), permit.clone(), activation.clone())
                 .await;
             match result {
@@ -80,7 +84,14 @@ pub async fn refuse_then_failover(
                     eprintln!(
                         "S3 denial attempt {attempt}: ambiguous response; exact admission retained"
                     );
-                    ensure!(target.resource_usage().host.controller.groups == 0);
+                    ensure!(
+                        RaftCellsOperator::new(target)
+                            .resource_usage()
+                            .host
+                            .controller
+                            .groups
+                            == 0
+                    );
                     ensure!(
                         catalog
                             .pending_reservations(&catalog.read(TIMEOUT).await?, TIMEOUT)
@@ -137,7 +148,7 @@ pub async fn refuse_then_failover(
     store
         .deny_group_payload_reads
         .store(true, Ordering::Release);
-    let second = target
+    let second = RaftCellsOperator::new(target)
         .activate_managed_learner_group(group.clone(), permit.clone(), activation.clone())
         .await;
     store
@@ -162,10 +173,24 @@ pub async fn refuse_then_failover(
         .any(|pending| pending));
     // Node inventory includes the retained staged engine mapping. Admission is
     // proved independently by the controller and its absent runtime owner.
-    ensure!(target.observe_node(TIMEOUT).await?.node.groups == 1);
-    ensure!(target.resource_usage().host.controller.groups == 0);
     ensure!(
-        target
+        RaftCellsOperator::new(target)
+            .observe_node(TIMEOUT)
+            .await?
+            .node
+            .groups
+            == 1
+    );
+    ensure!(
+        RaftCellsOperator::new(target)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
+    );
+    ensure!(
+        RaftCellsOperator::new(target)
             .resource_usage()
             .host
             .controller
@@ -173,11 +198,14 @@ pub async fn refuse_then_failover(
             == 1
     );
     ensure!(matches!(
-        target.group(cluster.history)?.status().await,
+        RaftCellsOperator::new(target)
+            .group(cluster.history)?
+            .status()
+            .await,
         Err(RuntimeError::NotFound)
     ));
     ensure!(
-        target
+        RaftCellsOperator::new(target)
             .resource_usage()
             .host
             .controller
@@ -191,7 +219,7 @@ pub async fn refuse_then_failover(
             .len()
             == 1
     );
-    let fallback = target
+    let fallback = RaftCellsOperator::new(target)
         .activate_managed_learner_group(
             group,
             permit,
@@ -210,9 +238,16 @@ pub async fn refuse_then_failover(
         ),
         "a retained S3 learner changed transfer modes: {fallback:?}"
     );
-    ensure!(target.resource_usage().host.controller.groups == 0);
+    ensure!(
+        RaftCellsOperator::new(target)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 0
+    );
     eprintln!("S3 payload refusal witnessed before attachment; peer fallback refused; preparation and debit retained");
-    let group = cluster.hosts[source].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[source]).group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;
     let next = (source + 2) % 3;
     let transfer = LeadershipTransfer {
@@ -227,7 +262,9 @@ pub async fn refuse_then_failover(
         ),
         "active repair handoff guard changed"
     );
-    let report = cluster.hosts[source].close().await?;
+    let report = RaftCellsOperator::new(&cluster.hosts[source])
+        .close()
+        .await?;
     ensure!(report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers);
     // The original source has joined with its journal still pending. Recover
     // writes now so the surviving quorum can repair; source 0's fault wrapper
@@ -248,14 +285,14 @@ pub async fn refuse_then_failover(
         // joined teardown so intermittent election/persistence failures retain
         // their actual owner state without extending or rescuing the attempt.
         for (i, host) in survivors.iter().zip(&hosts) {
-            let status = match host.group(cluster.history) {
+            let status = match RaftCellsOperator::new(host).group(cluster.history) {
                 Ok(group) => format!(
                     "{:?}",
                     tokio::time::timeout(Duration::from_millis(200), group.status()).await
                 ),
                 Err(error) => format!("{error:?}"),
             };
-            let usage = host.resource_usage();
+            let usage = RaftCellsOperator::new(host).resource_usage();
             eprintln!("S3 failover readiness failed: stopped={source} live={i} status={status} controller={:?} runtime={:?} sql={:?} transport={:?}",
                 usage.host.controller, usage.runtime, usage.sql, usage.transport);
         }
@@ -270,7 +307,7 @@ pub async fn refuse_then_failover(
     let permit = catalog
         .authorize_membership(&cut, &cluster.history, TIMEOUT)
         .await?;
-    let retried = target
+    let retried = RaftCellsOperator::new(target)
         .activate_managed_learner_group(
             group,
             permit,
@@ -300,7 +337,10 @@ pub async fn refuse_then_failover(
 async fn wait_for_seed_debt(host: &RaftCells, pending: bool) -> Result<()> {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let usage = host.resource_usage().host.controller;
+            let usage = RaftCellsOperator::new(host)
+                .resource_usage()
+                .host
+                .controller;
             if usage.active_archive_seeds == 0 && (usage.archive_seed_cleanup_errors > 0) == pending
             {
                 return;
@@ -340,7 +380,7 @@ pub fn retained_seed_debt(cluster: &ManagedCluster) -> Result<SeedDebt> {
     let sources = cluster.hosts[..3]
         .iter()
         .enumerate()
-        .filter(|(_, host)| host.is_closed())
+        .filter(|(_, host)| RaftCellsOperator::new(host).is_closed())
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
     ensure!(
@@ -348,7 +388,7 @@ pub fn retained_seed_debt(cluster: &ManagedCluster) -> Result<SeedDebt> {
         "seed retirement outage did not select one source"
     );
     let source = sources[0];
-    ensure!(cluster.hosts[source].is_closed());
+    ensure!(RaftCellsOperator::new(&cluster.hosts[source]).is_closed());
     let journals = seed_journals(&cluster.nodes[source])?;
     let mut identities = Vec::new();
     for journal in &journals {
@@ -365,7 +405,10 @@ pub fn retained_seed_debt(cluster: &ManagedCluster) -> Result<SeedDebt> {
 pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> Result<()> {
     // Every old host has joined. Reopen only the source: cleanup must not need
     // a live quorum, a learner request or new activation authority.
-    ensure!(cluster.hosts.iter().all(RaftCells::is_closed));
+    ensure!(cluster
+        .hosts
+        .iter()
+        .all(|cells| RaftCellsOperator::new(cells).is_closed()));
     let f = &cluster.fixtures[debt.source];
     f.store.deny_registry_writes.store(true, Ordering::Release);
     let node = start_node(
@@ -383,7 +426,9 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             history: cluster.history,
             placement: RaftGroupPlacement::Replica,
         });
-        node.start_raft_cells(config, services).await
+        NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await
     }
     .await;
     let host = match started {
@@ -398,7 +443,12 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
     let work = async {
         // Inventory is available while the recovered engine is open. Closing
         // seals its I/O admission, independently of cleanup's physical joins.
-        ensure!(host.resource_usage().retained_manifest_cells == Some(2));
+        ensure!(
+            RaftCellsOperator::new(&host)
+                .resource_usage()
+                .retained_manifest_cells
+                == Some(2)
+        );
         wait_for_seed_debt(&host, true)
             .await
             .context("restart did not discover existing seed debt")?;
@@ -414,18 +464,28 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             .await
             .context("restart cleanup did not enter the actual archive read")?;
         let closing_host = host.clone();
-        let mut closing = tokio::spawn(async move { closing_host.close().await });
+        let mut closing =
+            tokio::spawn(async move { RaftCellsOperator::new(&closing_host).close().await });
         ensure!(
             tokio::time::timeout(Duration::from_millis(30), &mut closing)
                 .await
                 .is_err(),
             "close released an entered seed cleanup read"
         );
-        ensure!(host.is_closed(), "close waiter did not seal admission");
+        ensure!(
+            RaftCellsOperator::new(&host).is_closed(),
+            "close waiter did not seal admission"
+        );
         closing.abort();
         ensure!(matches!(closing.await, Err(error) if error.is_cancelled()));
-        let usage = host.resource_usage().host.controller;
-        ensure!(usage.active_archive_seed_cleanup == 1 && usage.s3_bytes >= 8192);
+        let usage = RaftCellsOperator::new(&host)
+            .resource_usage()
+            .host
+            .controller;
+        ensure!(
+            usage.active_archive_seed_cleanup == 1 && usage.s3_bytes >= 8192,
+            "seed cleanup usage while its read is held: {usage:?}"
+        );
         f.store.deny_registry_writes.store(false, Ordering::Release);
         drop(release);
         wait_for_seed_debt(&host, false)
@@ -469,7 +529,7 @@ pub async fn verify_blocked_settlement(
     observer: &RaftCells,
     obsolete: usize,
 ) -> Result<()> {
-    let observed = observer
+    let observed = RaftCellsOperator::new(observer)
         .group(cluster.history)?
         .quorum_membership(TIMEOUT)
         .await?;
@@ -487,7 +547,7 @@ pub async fn verify_blocked_settlement(
         .membership()
         .fleet_status()
         .context("repaired fleet status")?;
-    ensure!(status.phase == Some(cellar::application::consensus::FleetPermitPhase::Complete));
+    ensure!(status.phase == Some(cellar::raft::hosting::FleetPermitPhase::Complete));
     drop(observed);
     let catalog = &cluster.fixtures[0].catalog;
     let cut = catalog.read(TIMEOUT).await?;
@@ -499,8 +559,20 @@ pub async fn verify_blocked_settlement(
         .fail_fleet_confirmation
         .load(Ordering::Acquire));
     let target = &cluster.hosts[3];
-    ensure!(target.resource_usage().host.controller.groups == 1);
-    ensure!(target.resource_usage().retained_manifest_cells == Some(2));
+    ensure!(
+        RaftCellsOperator::new(target)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 1
+    );
+    ensure!(
+        RaftCellsOperator::new(target)
+            .resource_usage()
+            .retained_manifest_cells
+            == Some(2)
+    );
     for (i, (cell, receipt)) in seed.cells.iter().zip(&seed.receipts).enumerate() {
         let handle = target.cell(cell.clone())?;
         let restored = handle
@@ -520,12 +592,13 @@ pub async fn verify_blocked_settlement(
             restored.result == [7i64, 11][i].to_be_bytes() && restored.version == receipt.version
         );
         ensure!(
-            restored.served_by == MemberId::new(4)? && restored.served_by_node == target.identity()
+            restored.served_by == MemberId::new(4)?
+                && restored.served_by_node == RaftCellsOperator::new(target).identity()
         );
     }
     let members = voters
         .into_iter()
-        .filter(|id| !cluster.hosts[*id as usize - 1].is_closed())
+        .filter(|id| !RaftCellsOperator::new(&cluster.hosts[*id as usize - 1]).is_closed())
         .collect::<Vec<_>>();
     ensure!(members.len() == 2);
     let live = members

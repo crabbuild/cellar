@@ -6,10 +6,13 @@
 //! listed explicitly in its configuration.
 use crate::configuration::{limits, Config, Namespace};
 use anyhow::{ensure, Result};
-use cellar::sdk::{
-    consensus::*, Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
-    NodeRaftListeners,
+use cellar::raft::hosting::{
+    CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, NativeRaftCells,
+    NativeRaftNode, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
+    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNamespaceProvisioning, RaftRuntimeOptions, ReplicaLogOptions, TransportOptions,
 };
+use cellar::sdk::{consensus::*, Application, ExecutionDomain};
 use std::{io::Write as _, path::Path, sync::Arc};
 
 fn namespace(
@@ -33,8 +36,10 @@ fn namespace(
                     operation: ProposalId::new(match namespace {
                         Namespace::Probe => [10; 16],
                         Namespace::Sql | Namespace::Kv => [11; 16],
-                        Namespace::Queue => [12; 16],
+                        Namespace::Queue | Namespace::GuestQueue => [12; 16],
                         Namespace::DeadLetter => [13; 16],
+                        Namespace::Events => [14; 16],
+                        Namespace::EventCatalog => [15; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -142,6 +147,7 @@ pub async fn prepare_namespaces(
     let mut host = RaftHostOptions {
         max_groups: shared.controller.max_groups,
         max_input_bytes: shared.dispatch.max_input_bytes,
+        effects: crate::configuration::effects(config.target),
         ..Default::default()
     };
     if config.image_storage()? == RaftImageStorage::Extents {

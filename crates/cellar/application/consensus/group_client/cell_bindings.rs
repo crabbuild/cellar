@@ -212,6 +212,22 @@ impl Host for BindingHost {
         )?)
     }
 
+    fn kv_read_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+        method: &str,
+    ) -> anyhow::Result<Option<Route>> {
+        let route = self.route(source, configuration, scope, method)?;
+        Ok(self
+            .owner()?
+            .handle
+            .core
+            .host
+            .kv_inline_read_route(&route, method)?)
+    }
+
     fn query(&self, route: Route, input: Vec<u8>, timeout: Duration) -> HandlerFuture<RpcData> {
         let prepared = require_framework_dispatch()
             .and_then(|()| self.owner())

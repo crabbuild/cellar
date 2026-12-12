@@ -33,11 +33,11 @@ impl RaftDispatchContext {
         let wall = u64::try_from(crate::asyncrt::wall_ms())?;
         let now = domain
             .mono_ms()
-            .map_err(|_| consensus::RuntimeError::Closed)?;
+            .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?;
         let remaining = deadline
             .checked_sub(now)
             .filter(|n| *n != 0)
-            .ok_or(consensus::RuntimeError::DeadlineExceeded)?;
+            .ok_or(crate::raft::hosting::RuntimeError::DeadlineExceeded)?;
         wall.checked_add(remaining)
             .filter(|deadline| i64::try_from(*deadline).is_ok())
             .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
@@ -228,14 +228,14 @@ impl RaftDispatch {
             .context
             .domain
             .mono_ms()
-            .map_err(|_| consensus::RuntimeError::Closed)?;
+            .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?;
         let until = now
             .checked_add(u64::try_from(delay.as_millis())?)
             .ok_or(consensus::CommandFailure::Overloaded)?;
         self.context
             .domain
             .sleep_until(until)
-            .map_err(|_| consensus::RuntimeError::Closed)?
+            .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?
             .await;
         self.remaining().map(|_| ())
     }
@@ -252,7 +252,7 @@ impl RaftDispatch {
         let wall = u64::try_from(crate::asyncrt::wall_ms())?;
         let started = domain
             .mono_ms()
-            .map_err(|_| consensus::RuntimeError::Closed)?;
+            .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?;
         // A second limit can only narrow the first; it cannot restart its
         // timeout or replace a shorter deadline from another domain.
         let timeout = timeout.min(self.remaining()?);
@@ -262,7 +262,7 @@ impl RaftDispatch {
         }
         .deadline_at(started)
         .ok_or_else(|| {
-            anyhow!(consensus::RuntimeError::Invalid(
+            anyhow!(crate::raft::hosting::RuntimeError::Invalid(
                 "SDK dispatch deadline".into()
             ))
         })?;
@@ -288,22 +288,22 @@ impl RaftDispatch {
             .context
             .domain
             .mono_ms()
-            .map_err(|_| consensus::RuntimeError::Closed)?;
+            .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?;
         let mut remaining = self
             .context
             .deadline
             .checked_sub(now)
             .filter(|n| *n != 0)
-            .ok_or_else(|| anyhow!(consensus::RuntimeError::DeadlineExceeded))?;
+            .ok_or_else(|| anyhow!(crate::raft::hosting::RuntimeError::DeadlineExceeded))?;
         if let Some((domain, deadline, _)) = &self.target {
             let now = domain
                 .mono_ms()
-                .map_err(|_| consensus::RuntimeError::Closed)?;
+                .map_err(|_| crate::raft::hosting::RuntimeError::Closed)?;
             remaining = remaining.min(
                 deadline
                     .checked_sub(now)
                     .filter(|n| *n != 0)
-                    .ok_or_else(|| anyhow!(consensus::RuntimeError::DeadlineExceeded))?,
+                    .ok_or_else(|| anyhow!(crate::raft::hosting::RuntimeError::DeadlineExceeded))?,
             );
         }
         Ok(Duration::from_millis(remaining))
@@ -510,7 +510,7 @@ impl RaftDispatch {
                 async move {
                     receive
                         .await
-                        .map_err(|_| anyhow!(consensus::RuntimeError::Closed))?
+                        .map_err(|_| anyhow!(crate::raft::hosting::RuntimeError::Closed))?
                 },
                 move || response_permit.check(),
             )),

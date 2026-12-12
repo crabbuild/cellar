@@ -3,6 +3,7 @@
 //! Real catalog CAS/archive I/O and voter disks, with a contract-test authority.
 //! This is not Docker host fencing or fresh-incarnation serving qualification.
 use super::*;
+use cellar::raft::hosting::{DisasterFenceAuthority, VersionKeys, VersionSigningKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "cell_group_disaster_activation.rs"]

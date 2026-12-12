@@ -3,11 +3,10 @@
 //! Exact partition geometry and immutable directory-plan refusals.
 use crate::{managed_fixture::fault, route};
 use anyhow::{ensure, Result};
-use cellar::application::consensus::{
-    verification::{
-        cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
-    },
-    *,
+use cellar::application::consensus::*;
+use cellar::raft::hosting::{CellRange, DirectoryLimits, RouteEpoch};
+use cellar::raft::verification::{
+    cell_groups::*, Catalog, CatalogError, CatalogOptions, InitialMember, NamespaceConfig,
 };
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::{MemberId, NodeId};

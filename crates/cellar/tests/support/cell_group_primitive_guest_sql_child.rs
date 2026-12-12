@@ -532,7 +532,7 @@ pub(super) async fn recover(
     )
     .await?;
     let owners = probe.separate_owners().await?;
-    let groups = observe_rf3(client, slots, token, config).await?;
+    let groups = observe_rf3(client, slots, token, config, &["sql"]).await?;
     let request = client
         .post(format!(
             "{}/sql-retry/write",

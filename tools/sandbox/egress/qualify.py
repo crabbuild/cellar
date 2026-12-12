@@ -107,7 +107,6 @@ def toml_value(value):
 
 def build_engine_test(evidence):
     environment = os.environ.copy()
-    environment.setdefault("CARGO_TARGET_DIR", str(ROOT / ".cellar/target-egress-native"))
     environment.update({
         "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
         "CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "2",

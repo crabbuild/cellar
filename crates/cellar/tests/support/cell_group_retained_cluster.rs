@@ -201,7 +201,7 @@ impl RetainedCluster {
                 extents,
             });
         }
-        let physical = cellar::application::consensus::verification::GroupRoute {
+        let physical = cellar::raft::verification::GroupRoute {
             scope: route.history,
             schema_digest: route.schema_digest,
             revision: 1,

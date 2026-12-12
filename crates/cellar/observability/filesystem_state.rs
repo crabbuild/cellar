@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Bounded owner observations. File names, contents and host paths are absent.
+//! Bounded owner observations. Usage samples omit file names and contents;
+//! read-only browsing returns them within page and byte bounds. Host paths
+//! are always absent.
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +77,134 @@ pub struct FilesystemState {
     pub live_handles: u64,
     #[serde(with = "number")]
     pub pinned_inodes: u64,
+}
+
+/// Entries in one directory page of a [`FilesystemRequest::List`] reply.
+pub const MAX_LIST_ENTRIES: usize = 256;
+/// Bytes in one [`FilesystemRequest::Read`] reply.
+pub const MAX_READ_BYTES: u32 = 64 << 10;
+/// An encoded request, including its path.
+pub const MAX_REQUEST_BYTES: usize = 8 << 10;
+/// An encoded reply: a full directory page or a read's base64 bytes.
+pub const MAX_REPLY_BYTES: usize = 256 << 10;
+
+/// One bounded read-only operator request against a cell's files. Paths are
+/// UTF-8 and absolute; entries whose names are not UTF-8 are listed but not
+/// addressable. Requests never initialize, open or mutate the filesystem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FilesystemRequest {
+    /// Captured quotas and aggregate usage.
+    Usage,
+    /// The metadata of `path` and, for a directory, one page of entries
+    /// after the opaque `after` cursor.
+    List {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+    },
+    /// Up to `length` bytes of the regular file at `path`.
+    Read {
+        path: String,
+        #[serde(with = "number")]
+        offset: u64,
+        length: u32,
+    },
+}
+
+impl FilesystemRequest {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Usage => {}
+            Self::List { path, after } => {
+                ensure!(
+                    path.starts_with('/') && path.len() <= 4096,
+                    "filesystem paths are absolute and at most 4096 bytes"
+                );
+                ensure!(
+                    after
+                        .as_deref()
+                        .is_none_or(|cursor| cursor.parse::<u64>().is_ok()),
+                    "invalid directory cursor"
+                );
+            }
+            Self::Read {
+                path,
+                offset,
+                length,
+            } => {
+                ensure!(
+                    path.starts_with('/') && path.len() <= 4096,
+                    "filesystem paths are absolute and at most 4096 bytes"
+                );
+                ensure!(
+                    *offset <= i64::MAX as u64 && (1..=MAX_READ_BYTES).contains(length),
+                    "read 1–{MAX_READ_BYTES} bytes at a valid offset"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemEntryKind {
+    File,
+    Directory,
+}
+
+/// One inode as an operator sees it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemEntry {
+    /// The name, with invalid UTF-8 replaced; empty for the root.
+    pub name: String,
+    /// The exact name bytes when they are not UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_base64: Option<String>,
+    pub kind: FilesystemEntryKind,
+    #[serde(with = "number")]
+    pub inode: u64,
+    #[serde(with = "number")]
+    pub size: u64,
+    #[serde(with = "number")]
+    pub allocated_bytes: u64,
+    #[serde(with = "number")]
+    pub version: u64,
+    pub mode: u32,
+    pub mtime_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FilesystemReply {
+    Usage {
+        quotas: FilesystemQuotas,
+        /// None means the filesystem has never been initialized.
+        #[serde(deserialize_with = "present_usage")]
+        usage: Option<FilesystemUsage>,
+    },
+    List {
+        path: String,
+        #[serde(with = "number")]
+        revision: u64,
+        entry: FilesystemEntry,
+        entries: Vec<FilesystemEntry>,
+        next: Option<String>,
+    },
+    Read {
+        path: String,
+        #[serde(with = "number")]
+        revision: u64,
+        entry: FilesystemEntry,
+        #[serde(with = "number")]
+        offset: u64,
+        data_base64: String,
+        eof: bool,
+    },
+    /// The request named no readable inode; nothing was changed.
+    Refused { errno: String, message: String },
 }
 
 fn present_usage<'de, D: serde::Deserializer<'de>>(

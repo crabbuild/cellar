@@ -23,7 +23,7 @@ This audit covers the registered command/query path delivered by MR-07. It does 
 ## Mode and target identity
 
 - A Raft target is the complete cluster/namespace/cell/group/incarnation identity, not a class name alone.
-- `Node::start_raft_cells` checks the selected application definition, namespace mode, class/schema/command-manifest digest and canonical cell scope before opening the log service.
+- `NodeRaft::start_raft_cells` checks the selected application definition, namespace mode, class/schema/command-manifest digest and canonical cell scope before opening the log service.
 - Catalog root creation is conditional and reconciled by reading the exact immutable record.
 - A conflicting root cannot be replaced by a lease expiry, a different process generation or a changed request mode.
 
@@ -35,7 +35,7 @@ This audit covers the registered command/query path delivered by MR-07. It does 
 - The current Fleet namespace facade cannot resolve one of those Raft bindings.
 - It derives its own namespace key from script/class and returns ordinary Fleet stubs.
 - `Registry::validate_configuration` refuses a Raft definition in Fleet's `do_classes`; native worker validation independently requires a mutable factory for an ordinary class.
-- `Node::start_raft_cells` refuses a selected mutable factory or workflow before catalog creation or private execution.
+- `NodeRaft::start_raft_cells` refuses a selected mutable factory or workflow before catalog creation or private execution.
 - The Axum definition builder delegates the same restricted class lookup and preserves the registration exclusion.
 
 - No conversion or fallback connects these two facades.

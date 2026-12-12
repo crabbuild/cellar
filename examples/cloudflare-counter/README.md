@@ -144,8 +144,8 @@ node --check examples/cloudflare-counter/worker.js
 node --check examples/cloudflare-counter/public/app.mjs
 ```
 
-For native compilation and Clippy, select a checkout-specific target directory
-as required by the repository's `AGENTS.md`:
+For native compilation and Clippy, follow the build rules in the repository's
+`AGENTS.md`:
 
 ```sh
 cargo check --locked -p cellar-main --bin cellar-cloudflare-counter

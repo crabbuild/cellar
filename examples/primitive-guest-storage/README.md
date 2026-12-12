@@ -19,7 +19,7 @@ quorum durability, and a development object store.
 Run the Node fixture from the repository root with Node on `PATH`.
 
 ```sh
-cargo nextest run --locked --config build.incremental=true -p cellar-javascript \
+cargo nextest run --locked -p cellar-javascript \
   --features node --test primitive_guest_storage
 ```
 
@@ -32,7 +32,7 @@ npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/primitive-guest-storage --ignore-scripts
 npm run --prefix examples/primitive-guest-storage build
 CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE="$PWD/examples/primitive-guest-storage/app.bundle.js" \
-  cargo nextest run --locked --config build.incremental=true -p cellar-javascript \
+  cargo nextest run --locked -p cellar-javascript \
   --features embed --test primitive_guest_storage --run-ignored only \
   -E 'test(=v8_bundled_storage_survives_leader_transfer)'
 ```
@@ -52,7 +52,7 @@ install. Use `cargo test` so the fixture can initialize CPython on its main thre
 
 ```sh
 PYO3_PYTHON="$(command -v python3.14)" \
-  cargo test --locked --config build.incremental=true -p cellar-python \
+  cargo test --locked -p cellar-python \
   --features embed --test primitive_guest_storage -- \
   python_packaged_storage_survives_leader_transfer --exact
 ```
@@ -90,7 +90,7 @@ compiled file inventory before importing the module.
 
 ```sh
 CELLAR_NODE_INVENTORY=/absolute/node-inventory.json \
-  cargo build --locked --config build.incremental=true -p cellar-javascript \
+  cargo build --locked -p cellar-javascript \
   --features node --example cellar-primitive-node-storage
 ```
 
@@ -109,7 +109,7 @@ pin its SHA-256 when building the voter.
 ```sh
 bundle="$PWD/examples/primitive-guest-storage/app.bundle.js"
 CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$(shasum -a 256 "$bundle" | cut -d ' ' -f 1)" \
-  cargo build --locked --config build.incremental=true -p cellar-javascript \
+  cargo build --locked -p cellar-javascript \
   --features embed --example cellar-primitive-v8-storage
 ```
 
@@ -133,14 +133,14 @@ python=/absolute/runtime/bin/python3.14
 state=$(mktemp -d)
 example=examples/primitive-guest-storage
 env -u CELLAR_PYTHON_INVENTORY PYO3_PYTHON="$python" \
-  cargo build --locked --config build.incremental=true -p cellar-python \
+  cargo build --locked -p cellar-python \
   --features embed --example cellar-primitive-python-storage --target-dir "$state/build"
 "$python" tools/python/environment.py capture --python "$python" \
   --native-host "$state/build/debug/examples/cellar-primitive-python-storage" \
   --source "$example/app.py" --filename app.py --descriptor "$example/python_descriptor.json" \
   --target "$(rustc -vV | sed -n 's/^host: //p')" --output "$state/python-inventory.json"
 CELLAR_PYTHON_INVENTORY="$state/python-inventory.json" PYO3_PYTHON="$python" \
-  cargo build --locked --config build.incremental=true -p cellar-python \
+  cargo build --locked -p cellar-python \
   --features embed --example cellar-primitive-python-storage --target-dir "$state/build"
 ```
 

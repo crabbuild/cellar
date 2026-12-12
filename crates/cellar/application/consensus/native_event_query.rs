@@ -5,6 +5,7 @@
 
 use super::{native_event_rpc, native_rpc, OperationContract, OperationKind, QueryContext};
 use crate::application::{event_stream, Output};
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use sha2::{Digest, Sha256};
 
 const OPERATION: &str = "__sys_raft_event_query";
@@ -92,13 +93,17 @@ pub(crate) fn configuration_target_missing(error: &anyhow::Error) -> bool {
         Some(RuntimeError::NotFound)
     ) || matches!(
         error.downcast_ref::<CellDispatchError>(),
-        Some(CellDispatchError::Runtime(RuntimeError::NotFound))
+        Some(CellDispatchError::Failed(DispatchFailure(
+            DispatchFault::Runtime(RuntimeError::NotFound)
+        )))
     ) || error
         .downcast_ref::<std::sync::Arc<CellDispatchError>>()
         .is_some_and(|error| {
             matches!(
                 error.as_ref(),
-                CellDispatchError::Runtime(RuntimeError::NotFound)
+                CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                    RuntimeError::NotFound
+                )))
             )
         })
 }

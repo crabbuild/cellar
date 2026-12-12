@@ -6,12 +6,14 @@
 
 mod image;
 mod inventory;
+mod owed;
 mod publication;
 mod read;
 mod reclaim;
 mod workspace;
 
 pub use image::{ImageRootUpdate, PreparedImageRoot, RootApplyWork, SealedImageRoot};
+pub use owed::ExtentBarrier;
 pub use workspace::{NodeWorkspace, WorkspaceBounds};
 
 use super::{
@@ -144,12 +146,18 @@ impl ExtentRootReference {
     }
 }
 
-// FileSynced and Durable both follow full independent identity verification.
-// Only Durable includes the completed directory barrier. FileSynced cannot
-// supply a local closure seal; reopening or a failed read clears observations.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Written, FileSynced and Durable all follow full independent identity
+// verification. Written still owes its file sync, which an image publication
+// defers to its seal, or a deferred seal to the inventory's owed set. Only
+// Durable includes the completed directory barrier, and only Durable supplies
+// a local closure seal that needs no settle. Reopening or a failed read clears
+// observations. Variants are ordered by completed barriers: a settle outside
+// the mutation lane may complete them while a verifier reads, so a successful
+// read only raises an observation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ObjectPersistence {
     Unverified,
+    Written,
     FileSynced,
     Durable,
 }
@@ -158,6 +166,9 @@ enum ObjectPersistence {
 enum DirectorySync {
     Immediate,
     ImagePublication,
+    /// An image publication whose file syncs and directory barrier join the
+    /// inventory's owed set instead of completing before its seal.
+    Deferred,
 }
 
 struct ObjectEntry {
@@ -200,6 +211,7 @@ struct State {
     quarantined: bool,
     references_reconciled: bool,
     reclaim_scan_needed: bool,
+    owed: owed::Owed,
 }
 
 struct Inner {
@@ -209,6 +221,10 @@ struct Inner {
     state: Mutex<State>,
     idle: Condvar,
     serialized: bool,
+    // The newest owed generation whose syncs and directory barrier completed.
+    settled: std::sync::atomic::AtomicU64,
+    // Serializes settles; taken before the state lock, never inside it.
+    settling: Mutex<()>,
     _lock: HostFileLock,
 }
 
@@ -438,8 +454,10 @@ impl RootView {
 }
 
 /// Returned only after the entire local object closure was verified and synced
-/// and its exact metadata file/directory barriers completed. Native authority
-/// and durable marker publication remain separate host operations.
+/// and its exact metadata file/directory barriers completed, or, for a deferred
+/// publication, after those syncs joined the owed set that its inventory's
+/// barrier settles. Native authority and durable marker publication remain
+/// separate host operations.
 pub struct SealedRoot(RootView);
 
 impl SealedRoot {

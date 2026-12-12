@@ -46,10 +46,21 @@ import {
   type Operation,
   type Page,
 } from "@/lib/api"
+import { RaftSummary } from "@/components/raft-summary"
+import { useRaft, useRaftAvailable, type RaftInventory } from "@/lib/raft"
 
 export default function Overview() {
   const { fleet = "" } = useParams()
-  const nodes = useApi<Page<Node>>(fleetPath(fleet, "/nodes"))
+  const raft = useRaftAvailable(fleet)
+  const inventory = useRaft<RaftInventory>(
+    fleet,
+    "/inventory?limit=1024",
+    raft.available
+  )
+  const nodes = useApi<Page<Node>>(
+    fleetPath(fleet, "/nodes"),
+    !raft.pending && !raft.available
+  )
   const apps = useApi<Page<Application>>(fleetPath(fleet, "/applications"))
   const operations = useApi<{ items: Operation[] }>(
     fleetPath(fleet, "/operations")
@@ -85,195 +96,204 @@ export default function Overview() {
         description="A clear view of your infrastructure and the cells it runs."
       >
         <Refresh
-          busy={nodes.isFetching || apps.isFetching}
+          busy={nodes.isFetching || inventory.isFetching || apps.isFetching}
           onClick={() => {
-            void nodes.refetch()
+            if (raft.available) void inventory.refetch()
+            else void nodes.refetch()
             void apps.refetch()
             void operations.refetch()
           }}
         />
       </PageHeading>
-      <Feedback loading={nodes.isPending} error={nodes.error}>
-        <div className="fleet-summary">
-          <div className="summary-signal">
-            <Network />
-            <div>
-              <span className="eyebrow">Fleet observation</span>
-              <h2>
-                {!nodes.data
-                  ? "Waiting for observations"
-                  : !nodes.data.items.length
-                    ? "Ready for your first node"
-                    : attention
-                      ? `${attention} node${attention === 1 ? " needs" : "s need"} attention`
-                      : "Your fleet, at a glance"}
-              </h2>
-              <p>
-                {nodes.data
-                  ? `Last observed ${date(nodes.data.observed_at)}`
-                  : "Connect a fleet to inspect its infrastructure."}
-              </p>
+      {raft.pending ? (
+        <Feedback loading>{null}</Feedback>
+      ) : raft.available ? (
+        <Feedback loading={inventory.isPending} error={inventory.error}>
+          {inventory.data ? <RaftSummary data={inventory.data} /> : null}
+        </Feedback>
+      ) : (
+        <Feedback loading={nodes.isPending} error={nodes.error}>
+          <div className="fleet-summary">
+            <div className="summary-signal">
+              <Network />
+              <div>
+                <span className="eyebrow">Fleet observation</span>
+                <h2>
+                  {!nodes.data
+                    ? "Waiting for observations"
+                    : !nodes.data.items.length
+                      ? "Ready for your first node"
+                      : attention
+                        ? `${attention} node${attention === 1 ? " needs" : "s need"} attention`
+                        : "Your fleet, at a glance"}
+                </h2>
+                <p>
+                  {nodes.data
+                    ? `Last observed ${date(nodes.data.observed_at)}`
+                    : "Connect a fleet to inspect its infrastructure."}
+                </p>
+              </div>
             </div>
+            <Badge variant="outline">
+              {nodes.data?.coverage === "complete"
+                ? "Inventory observed"
+                : "Partial observation"}
+            </Badge>
           </div>
-          <Badge variant="outline">
-            {nodes.data?.coverage === "complete"
-              ? "Inventory observed"
-              : "Partial observation"}
-          </Badge>
-        </div>
-        <div className="metric-grid">
-          {[
-            {
-              label: "Current node leases",
-              value: nodes.data ? current.length : "—",
-              sub: `${nodes.data?.items.length ?? "—"} node records on this page`,
-              icon: Server,
-            },
-            {
-              label: "Reported owned cells",
-              value: nodes.data ? owned.toLocaleString() : "—",
-              sub: incomplete
-                ? "Partial reporting · current leases"
-                : "Across current node leases",
-              icon: Box,
-            },
-            {
-              label: "Resident cells",
-              value: nodes.data ? residents.toLocaleString() : "—",
-              sub: "Active residency on observed nodes",
-              icon: CircleDot,
-            },
-            {
-              label: "Resource bindings",
-              value: resourceCount ?? "—",
-              sub: "Shared resources may appear more than once",
-              icon: Layers3,
-            },
-          ].map(({ label, value, sub, icon: Icon }) => (
-            <Card key={label}>
-              <CardHeader>
-                <CardDescription>{label}</CardDescription>
-                <CardAction>
-                  <Icon className="metric-icon" />
-                </CardAction>
-              </CardHeader>
-              <CardContent>
-                <div className="metric-value">{value}</div>
-                <p className="metric-caption">{sub}</p>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-        {nodes.data?.coverage === "partial" ? (
-          <Alert>
-            <Network />
-            <AlertTitle>This is a partial fleet observation</AlertTitle>
-            <AlertDescription>
-              Counts cover the returned node page. Open Nodes to continue the
-              inventory.
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        <Card>
-          <CardHeader>
-            <CardTitle>Cell placement</CardTitle>
-            <CardDescription>
-              Reported ownership across your nodes. Select a node to inspect its
-              observation.
-            </CardDescription>
-            <CardAction>
-              <Button asChild variant="ghost" size="sm">
-                <Link to={`../nodes`}>
-                  View nodes
-                  <ArrowUpRight data-icon="inline-end" />
-                </Link>
-              </Button>
-            </CardAction>
-          </CardHeader>
-          <CardContent>
-            {nodes.data?.items.length ? (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Node</TableHead>
-                    <TableHead>Observed state</TableHead>
-                    <TableHead>Owned cells</TableHead>
-                    <TableHead>Residents</TableHead>
-                    <TableHead>Memory · RSS</TableHead>
-                    <TableHead>CPU</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {nodes.data.items.map((node) => (
-                    <TableRow key={node.id}>
-                      <TableCell>
-                        <Link
-                          className="entity-link"
-                          to={`../nodes/${encodeURIComponent(node.id)}`}
-                        >
-                          <span className="entity-icon">
-                            <Server />
-                          </span>
-                          <span>
-                            {node.id}
-                            <small>{node.address}</small>
-                          </span>
-                        </Link>
-                      </TableCell>
-                      <TableCell>
-                        <Status
-                          label={
-                            !node.lease_current
-                              ? "Lease expired"
-                              : node.load.draining
-                                ? "Draining"
-                                : node.load.pressured
-                                  ? "Under pressure"
-                                  : "Lease current"
-                          }
-                          tone={
-                            !node.lease_current ||
-                            node.load.pressured ||
-                            node.load.draining
-                              ? "warning"
-                              : "good"
-                          }
-                        />
-                      </TableCell>
-                      <TableCell>
-                        <div className="placement-number">
-                          {node.load.owned_cells?.toLocaleString() ??
-                            "Not reported"}
-                        </div>
-                        <div className="placement-track" aria-hidden>
-                          <div
-                            style={{
-                              width: `${Math.min(100, ((node.load.owned_cells ?? 0) / Math.max(1, owned)) * 100)}%`,
-                            }}
-                          />
-                        </div>
-                      </TableCell>
-                      <TableCell>{node.load.resident_cells}</TableCell>
-                      <TableCell>{bytes(node.load.rss_bytes)}</TableCell>
-                      <TableCell>
-                        {node.load.sampled_ms
-                          ? `${(node.load.cpu_percent_x100 / 100).toFixed(1)}%`
-                          : "Not reported"}
-                      </TableCell>
+          <div className="metric-grid">
+            {[
+              {
+                label: "Current node leases",
+                value: nodes.data ? current.length : "—",
+                sub: `${nodes.data?.items.length ?? "—"} node records on this page`,
+                icon: Server,
+              },
+              {
+                label: "Reported owned cells",
+                value: nodes.data ? owned.toLocaleString() : "—",
+                sub: incomplete
+                  ? "Partial reporting · current leases"
+                  : "Across current node leases",
+                icon: Box,
+              },
+              {
+                label: "Resident cells",
+                value: nodes.data ? residents.toLocaleString() : "—",
+                sub: "Active residency on observed nodes",
+                icon: CircleDot,
+              },
+              {
+                label: "Resource bindings",
+                value: resourceCount ?? "—",
+                sub: "Shared resources may appear more than once",
+                icon: Layers3,
+              },
+            ].map(({ label, value, sub, icon: Icon }) => (
+              <Card key={label}>
+                <CardHeader>
+                  <CardDescription>{label}</CardDescription>
+                  <CardAction>
+                    <Icon className="metric-icon" />
+                  </CardAction>
+                </CardHeader>
+                <CardContent>
+                  <div className="metric-value">{value}</div>
+                  <p className="metric-caption">{sub}</p>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+          {nodes.data?.coverage === "partial" ? (
+            <Alert>
+              <Network />
+              <AlertTitle>This is a partial fleet observation</AlertTitle>
+              <AlertDescription>
+                Counts cover the returned node page. Open Nodes to continue the
+                inventory.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          <Card>
+            <CardHeader>
+              <CardTitle>Cell placement</CardTitle>
+              <CardDescription>
+                Reported ownership across your nodes. Select a node to inspect
+                its observation.
+              </CardDescription>
+              <CardAction>
+                <Button asChild variant="ghost" size="sm">
+                  <Link to={`../nodes`}>
+                    View nodes
+                    <ArrowUpRight data-icon="inline-end" />
+                  </Link>
+                </Button>
+              </CardAction>
+            </CardHeader>
+            <CardContent>
+              {nodes.data?.items.length ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Node</TableHead>
+                      <TableHead>Observed state</TableHead>
+                      <TableHead>Owned cells</TableHead>
+                      <TableHead>Residents</TableHead>
+                      <TableHead>Memory · RSS</TableHead>
+                      <TableHead>CPU</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            ) : (
-              <Nothing
-                title="No node observations"
-                description="Start a Cellar application using this fleet’s bucket. Its lease will appear here when published."
-              />
-            )}
-            <Coverage page={nodes.data} />
-          </CardContent>
-        </Card>
-      </Feedback>
+                  </TableHeader>
+                  <TableBody>
+                    {nodes.data.items.map((node) => (
+                      <TableRow key={node.id}>
+                        <TableCell>
+                          <Link
+                            className="entity-link"
+                            to={`../nodes/${encodeURIComponent(node.id)}`}
+                          >
+                            <span className="entity-icon">
+                              <Server />
+                            </span>
+                            <span>
+                              {node.id}
+                              <small>{node.address}</small>
+                            </span>
+                          </Link>
+                        </TableCell>
+                        <TableCell>
+                          <Status
+                            label={
+                              !node.lease_current
+                                ? "Lease expired"
+                                : node.load.draining
+                                  ? "Draining"
+                                  : node.load.pressured
+                                    ? "Under pressure"
+                                    : "Lease current"
+                            }
+                            tone={
+                              !node.lease_current ||
+                              node.load.pressured ||
+                              node.load.draining
+                                ? "warning"
+                                : "good"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <div className="placement-number">
+                            {node.load.owned_cells?.toLocaleString() ??
+                              "Not reported"}
+                          </div>
+                          <div className="placement-track" aria-hidden>
+                            <div
+                              style={{
+                                width: `${Math.min(100, ((node.load.owned_cells ?? 0) / Math.max(1, owned)) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        </TableCell>
+                        <TableCell>{node.load.resident_cells}</TableCell>
+                        <TableCell>{bytes(node.load.rss_bytes)}</TableCell>
+                        <TableCell>
+                          {node.load.sampled_ms
+                            ? `${(node.load.cpu_percent_x100 / 100).toFixed(1)}%`
+                            : "Not reported"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              ) : (
+                <Nothing
+                  title="No node observations"
+                  description="Start a Cellar application using this fleet’s bucket. Its lease will appear here when published."
+                />
+              )}
+              <Coverage page={nodes.data} />
+            </CardContent>
+          </Card>
+        </Feedback>
+      )}
       <div className="overview-bottom">
         <Card>
           <CardHeader>

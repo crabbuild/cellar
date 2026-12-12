@@ -64,33 +64,19 @@ async fn checked(app: &AppHandle, request: Request<Incoming>) -> anyhow::Result<
             "invalid inventory bounds or scope",
         )));
     }
-    let authority = crate::runtime::rpc_authority::InventoryAuthority::mint(scope.clone())?;
-    let (reply, receiver) = oneshot::channel();
-    let call = RpcCallReq {
-        reservation: None,
-        parent_cancellation: None,
-        signal: None,
-        deadline_ms: None,
-        authority: Some(crate::runtime::RpcAuthority::Inventory(authority)),
-        request_id: Some(crate::engine_api::next_request_id()),
-        cancel: None,
-        scope: scope.clone(),
-        name: None,
-        method: crate::runtime::event_inventory::METHOD.into(),
-        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
-            serde_json::to_value(&command)?,
-        )?)?,
-        reply,
+    let value = if super::raft_route::hosted(app, &scope)? {
+        use crate::application::consensus::native_operator_query::OperatorQuery;
+        super::raft_route::operator_query(
+            app,
+            scope.clone(),
+            OperatorQuery::EventInventory {
+                request: command.clone(),
+            },
+        )
+        .await?
+    } else {
+        owner_inventory(app, &scope, &command).await?
     };
-    let (_, result) =
-        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
-    let data = result??;
-    let bytes = data.payload_bytes();
-    anyhow::ensure!(
-        bytes <= 4 * crate::runtime::event_inventory::MAX_REPLY_BYTES,
-        "encoded inventory reply exceeds bounds"
-    );
-    let value = crate::application::decode_rpc_result(&data)?.to_json()?;
     let reply: crate::event_inventory::InventoryReply = serde_json::from_value(
         value
             .get("result")
@@ -104,4 +90,38 @@ async fn checked(app: &AppHandle, request: Request<Incoming>) -> anyhow::Result<
         "inventory reply exceeds bounds"
     );
     Ok(peer_response(response(StatusCode::OK, bytes)))
+}
+
+async fn owner_inventory(
+    app: &AppHandle,
+    scope: &str,
+    command: &crate::event_inventory::InventoryRequest,
+) -> anyhow::Result<serde_json::Value> {
+    let authority = crate::runtime::rpc_authority::InventoryAuthority::mint(scope.into())?;
+    let (reply, receiver) = oneshot::channel();
+    let call = RpcCallReq {
+        reservation: None,
+        parent_cancellation: None,
+        signal: None,
+        deadline_ms: None,
+        authority: Some(crate::runtime::RpcAuthority::Inventory(authority)),
+        request_id: Some(crate::engine_api::next_request_id()),
+        cancel: None,
+        scope: scope.into(),
+        name: None,
+        method: crate::runtime::event_inventory::METHOD.into(),
+        args: crate::application::encode_rpc(&cellar_native::clone::StructuredValue::from_json(
+            serde_json::to_value(command)?,
+        )?)?,
+        reply,
+    };
+    let (_, result) =
+        futures_util::future::join(super::dispatch_rpc_call(app.clone(), call), receiver).await;
+    let data = result??;
+    let bytes = data.payload_bytes();
+    anyhow::ensure!(
+        bytes <= 4 * crate::runtime::event_inventory::MAX_REPLY_BYTES,
+        "encoded inventory reply exceeds bounds"
+    );
+    crate::application::decode_rpc_result(&data)?.to_json()
 }

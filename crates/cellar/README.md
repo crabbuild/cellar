@@ -33,8 +33,7 @@ The installed command is `cellar`.
 ## Run an application
 
 From the repository root, use Rust and Cargo with native C/C++ build tools.
-Follow [build setup](../../AGENTS.md#build-and-validation) for a target directory
-unique to your checkout, then start the counter:
+Follow [build setup](../../AGENTS.md#build-and-validation), then start the counter:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
@@ -88,10 +87,11 @@ binary. Follow [packaging and deployment](../../docs/12-packaging-deployment.md)
 when promoting an application to a fleet.
 
 Compiled applications can opt into one node-owned Raft cell host through
-`Host::raft_cells`. Preparation supplies explicit Raft resources and policies;
-the daemon resolves the active compiled application and binds SDK handles before
-public ingress. Run with an absolute persistent `--data-dir`, retain claimed
-disks, and restart the process for deployment changes. See the
+`cellar::raft::hosting::HostRaft::raft_cells`. Preparation supplies explicit Raft
+resources and policies; the daemon resolves the active compiled application and
+binds SDK handles before public ingress. Run with an absolute persistent
+`--data-dir`, retain claimed disks, and restart the process for deployment
+changes. See the
 [production Raft startup contract](../../docs/design/multi-raft/operations-design.md#production-cli-startup)
 for startup failure, cancellation, resume and qualification boundaries.
 

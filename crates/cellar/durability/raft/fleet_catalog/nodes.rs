@@ -102,6 +102,21 @@ fn required_nullable<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 }
 
 impl NodeRecord {
+    pub(super) fn view(&self) -> super::FleetNodeView {
+        super::FleetNodeView {
+            node: self.node,
+            disk: self.disk,
+            physical_host: self.physical_host,
+            label: self.label.clone(),
+            server_name: self.server_name.clone(),
+            state: self.state,
+            epoch: self.epoch,
+            operation: self.operation,
+            process: self.boot.as_ref().map(|boot| boot.process),
+            isolated: self.isolation.is_some(),
+        }
+    }
+
     pub(super) fn activate_capacity(&mut self, state: FleetNodeState) -> Result<()> {
         if !matches!(
             self.state,

@@ -432,7 +432,10 @@ async fn archive_activation_drains_an_admitted_checkpoint_at_storage() -> anyhow
             Arc::new(cellar_ltx::DirectFileSystem),
         ))
         .await??;
-    let initial = bootstrap(5);
+    let mut initial = bootstrap(5);
+    // Raft can put a replacement voter first after applying a membership change.
+    // The local checkpoint encodes the same voters in canonical order.
+    initial.voters.rotate_right(1);
     let group = log.create_cell_group(initial.clone()).await?;
     let genesis = group.group_manifest()?.unwrap();
     let earlier = group.archive_compaction.admit(&genesis)?.unwrap();
@@ -493,6 +496,11 @@ async fn archive_activation_drains_an_admitted_checkpoint_at_storage() -> anyhow
     let checkpoint = domain
         .blocking(move || capture.capture(&source, &cut)?.prepare_publication())?
         .await??;
+    assert_eq!(group.initial_state()?.conf_state.voters, vec![3, 1, 2]);
+    assert_eq!(
+        checkpoint.snapshot().get_metadata().get_conf_state().voters,
+        vec![1, 2, 3]
+    );
     let admitted = group
         .archive_compaction
         .admit(checkpoint.marker())?

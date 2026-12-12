@@ -2,7 +2,7 @@
 
 //! Whole-group configuration changes over actual TCP Raft and production apply.
 use super::*;
-use cellar::application::consensus::verification::JoiningMember;
+use cellar::raft::verification::JoiningMember;
 use cellar_logic::consensus::OperationId;
 use raft::{
     prelude::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2},
@@ -889,7 +889,7 @@ pub(crate) async fn membership_lifecycle(rooted: bool) -> Result<()> {
             fixture.runtimes[0]
                 .transfer_leadership(
                     route.history,
-                    cellar::application::consensus::LeadershipTransfer {
+                    cellar::raft::hosting::LeadershipTransfer {
                         target: MemberId::new(2)?,
                         expected_term: term,
                         expected_revision: revision
@@ -1120,7 +1120,7 @@ pub(crate) async fn membership_quorum_floor() -> Result<()> {
             .await?;
         let transfer = runtime.transfer_leadership_before(
             route.history,
-            cellar::application::consensus::LeadershipTransfer {
+            cellar::raft::hosting::LeadershipTransfer {
                 target: MemberId::new(2)?,
                 expected_term: runtime.status(route.history).await?.term,
                 expected_revision: LogIndex::new(before.membership_revision()),

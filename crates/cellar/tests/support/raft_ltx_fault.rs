@@ -28,6 +28,8 @@ pub const FAIL_PACK_RENAME_AFTER: u8 = 12;
 pub const BEFORE_PACK_RENAME: u8 = 13;
 pub const AFTER_PACK_RENAME: u8 = 14;
 pub const AFTER_PACK_FRAME_WRITE: u8 = 15;
+/// Fails the next file creation in the selected directory, before it exists.
+pub const FAIL_FILE_CREATE: u8 = 16;
 
 type ReadOpenHook = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
@@ -52,6 +54,9 @@ pub struct Faults {
     pub synced_paths: Mutex<Vec<PathBuf>>,
     pub removed_paths: Mutex<Vec<PathBuf>>,
     pub before_directory_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The next file creation in the selected directory. Live apply creates its
+    /// extents, roots, images and page packs there but defers their syncs.
+    pub before_file_create: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub before_snapshot_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub read_open: Mutex<Option<ReadOpenHook>>,
     pub lock_open: Mutex<Option<ReadOpenHook>>,
@@ -83,6 +88,7 @@ impl Faults {
             synced_paths: Mutex::new(Vec::new()),
             removed_paths: Mutex::new(Vec::new()),
             before_directory_sync: Mutex::new(None),
+            before_file_create: Mutex::new(None),
             before_snapshot_close: Mutex::new(None),
             read_open: Mutex::new(None),
             lock_open: Mutex::new(None),
@@ -101,6 +107,24 @@ impl Faults {
     fn opening_read(&self, path: &Path) -> io::Result<()> {
         let hook = self.read_open.lock().unwrap().clone();
         hook.map_or(Ok(()), |hook| hook(path))
+    }
+
+    fn creating(&self, path: &Path) -> io::Result<()> {
+        if path.parent() != Some(self.directory.as_path())
+            || path
+                .file_name()
+                .is_some_and(|name| name == "LOCK" || name == "images.lock")
+        {
+            return Ok(());
+        }
+        let observe = self.before_file_create.lock().unwrap().take();
+        if let Some(observe) = observe {
+            observe();
+        }
+        if self.take(FAIL_FILE_CREATE) {
+            return Err(io::Error::other("injected file creation failure"));
+        }
+        Ok(())
     }
 
     pub fn pause(&self) -> io::Result<()> {
@@ -307,6 +331,7 @@ impl FileSystem for FaultFileSystem {
     }
 
     fn create_read_write(&self, path: &Path) -> io::Result<HostFile> {
+        self.faults.creating(path)?;
         let image_output = path.extension().is_some_and(|p| p == "stage")
             || path.extension().is_some_and(|p| p == "sqlite")
                 && path.file_stem().is_some_and(|name| name.len() == 32);
@@ -357,6 +382,7 @@ impl FileSystem for FaultFileSystem {
     }
 
     fn create_new(&self, path: &Path) -> io::Result<HostFile> {
+        self.faults.creating(path)?;
         if path.extension().is_some_and(|p| p == "sqlite") {
             self.faults.image_creates.fetch_add(1, Ordering::AcqRel);
         }

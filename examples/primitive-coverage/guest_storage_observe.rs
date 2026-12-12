@@ -10,7 +10,10 @@ use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, TIMEOUT};
 #[cfg(feature = "qualification-sql-reply-loss")]
 use crate::guest_sql_reply_loss as reply_loss;
 use crate::guest_storage_archive as archive;
-use crate::{guest_named_receipt as named_receipt, guest_sql_receipt as sql_receipt};
+use crate::{
+    guest_named_receipt as named_receipt, guest_queue_receipt as queue_receipt,
+    guest_sql_receipt as sql_receipt,
+};
 use crate::{managed, replacement};
 use anyhow::Result;
 use axum::{
@@ -19,11 +22,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use cellar::raft::hosting::{
+    FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration, RuntimeError,
+};
 use cellar::sdk::{
-    consensus::{
-        CellId, FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration,
-        RuntimeError,
-    },
+    consensus::{CellId, NodeIdentity, RaftCells},
     ExecutionDomain,
 };
 use futures_util::future::{select, Either};
@@ -78,6 +81,7 @@ struct Observer {
     service: RaftCells,
     authorization: String,
     sql_source: Option<CellId>,
+    queue_source: Option<CellId>,
     named_cells: Option<named_receipt::Cells>,
     alarm: Option<alarm::Collector>,
     admission: Option<AdmissionProbe>,
@@ -102,14 +106,14 @@ impl Observer {
     }
 
     fn local_identity(&self) -> Result<NodeIdentity, StatusCode> {
-        if self.service.is_closed() {
+        if RaftCellsOperator::new(&self.service).is_closed() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let configured = self
             .config
             .peer(self.config.slot)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let local = self.service.identity();
+        let local = RaftCellsOperator::new(&self.service).identity();
         if (local.node, local.disk) != (configured.node, configured.disk)
             || (self.config.mode == Mode::Unmanaged && local.process != configured.process)
         {
@@ -201,9 +205,9 @@ async fn observe(
     let managed = observer.config.mode == Mode::Managed;
     let standby = observer.config.is_standby();
     let mut groups = Vec::new();
-    for namespace in [Namespace::Probe, Namespace::Sql] {
+    for &namespace in observer.config.target.namespaces() {
         let history = namespace.group().map_err(unavailable)?;
-        let handle = match observer.service.group(history) {
+        let handle = match RaftCellsOperator::new(&observer.service).group(history) {
             Ok(handle) => handle,
             Err(RuntimeError::NotFound) if standby => continue,
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
@@ -262,8 +266,7 @@ async fn observe_lifecycle_owner(
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
     let history = Namespace::Probe.group().map_err(unavailable)?;
     let local = observer.local_identity()?;
-    let observation = observer
-        .service
+    let observation = RaftCellsOperator::new(&observer.service)
         .group(history)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .observe(TIMEOUT)
@@ -331,6 +334,27 @@ async fn observe_sql_receipt(
         .map(Json)
         .map_err(|error| {
             tracing::warn!(%error, "guest SQL receipt observation unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
+}
+
+async fn observe_queue_receipt(
+    State(observer): State<Arc<Observer>>,
+    Path(stage): Path<queue_receipt::Stage>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    observer.authorize(&headers)?;
+    observer.local_identity()?;
+    let source = observer.queue_source.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let minimum = observer
+        .config
+        .durability()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    queue_receipt::observe(&observer.service, source, stage, minimum)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "guest Queue receipt observation unavailable");
             StatusCode::SERVICE_UNAVAILABLE
         })
 }
@@ -459,7 +483,7 @@ async fn observe_reply_loss(
 struct ChildArchiveRequest {
     #[serde(default)]
     probe: reply_loss::Probe,
-    dropped: cellar::sql_reply_loss_probe::ArchiveWitness,
+    dropped: cellar::raft::verification::sql_reply_loss_probe::ArchiveWitness,
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]
@@ -543,6 +567,10 @@ pub enum BindingObservation<'a> {
         script: &'a str,
         source: &'a str,
     },
+    Queue {
+        script: &'a str,
+        source: &'a str,
+    },
     Named {
         script: &'a str,
         source: &'a str,
@@ -565,9 +593,12 @@ impl Server {
             }
             _ => None,
         };
-        let (sql_source, named_cells) = match binding {
+        let (sql_source, queue_source, named_cells) = match binding {
             Some(BindingObservation::Sql { script, source }) => {
-                (Some(archive::probe_cell(script, source)?), None)
+                (Some(archive::probe_cell(script, source)?), None, None)
+            }
+            Some(BindingObservation::Queue { script, source }) => {
+                (None, Some(archive::probe_cell(script, source)?), None)
             }
             Some(BindingObservation::Named {
                 script,
@@ -575,12 +606,13 @@ impl Server {
                 peer,
             }) => (
                 None,
+                None,
                 Some(named_receipt::Cells {
                     source: archive::probe_cell(script, source)?,
                     target: archive::probe_cell(script, peer)?,
                 }),
             ),
-            Some(BindingObservation::Alarm) | None => (None, None),
+            Some(BindingObservation::Alarm) | None => (None, None, None),
         };
         let ingress = listener(config.ingress)?;
         let admin = config
@@ -615,6 +647,7 @@ impl Server {
                 service,
                 authorization,
                 sql_source,
+                queue_source,
                 named_cells,
                 alarm,
                 admission,
@@ -629,6 +662,7 @@ impl Server {
                 .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
                 .route("/observe/sql-retry/{stage}", get(observe_sql_receipt))
+                .route("/observe/queue-retry/{stage}", get(observe_queue_receipt))
                 .route("/observe/named-retry/{stage}", get(observe_named_receipt))
                 .route("/capacity", post(capacity));
             #[cfg(feature = "qualification-sql-reply-loss")]

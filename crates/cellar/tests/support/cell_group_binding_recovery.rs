@@ -2,9 +2,8 @@
 
 //! Recovery settles the original parent receipt without replaying the callback.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::{
-    cell_image_history_digest, CellImageCommitment,
-};
+use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::{cell_image_history_digest, CellImageCommitment};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,13 +56,11 @@ pub(super) async fn interrupted_receipt(
             return Ok(failure.clone());
         }
         ensure!(
-            matches!(
-                error.as_ref(),
-                CellDispatchError::Execution(ExecutionError::Uncertain)
-            ) || matches!(
-                error.refusal(),
-                Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
-            ),
+            error.is_uncertain()
+                || matches!(
+                    error.refusal(),
+                    Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
+                ),
             "unexpected error observing original receipt: {error}"
         );
         ensure!(
@@ -237,19 +234,24 @@ async fn run_case(
                 None => None,
             };
             let before_stop = if cut == RecoveryCut::StopLeader {
-                let old = cluster.hosts[leader]
+                let old = RaftCellsOperator::new(&cluster.hosts[leader])
                     .group(group)?
                     .quorum_membership(TIMEOUT)
                     .await?;
                 ensure!(old.status().leader == Some(old.replica().member.get()));
-                ensure!(old.replica().node_identity() == cluster.hosts[leader].identity());
+                ensure!(
+                    old.replica().node_identity()
+                        == RaftCellsOperator::new(&cluster.hosts[leader]).identity()
+                );
                 ensure!(old.configuration().voters == [1, 2, 3]);
                 let survivors = cluster
                     .hosts
                     .iter()
                     .enumerate()
                     .filter(|(index, _)| *index != leader)
-                    .map(|(index, host)| (index as u64 + 1, host.identity()))
+                    .map(|(index, host)| {
+                        (index as u64 + 1, RaftCellsOperator::new(host).identity())
+                    })
                     .collect::<Vec<_>>();
                 Some((old.barrier().term, old.membership().revision(), survivors))
             } else {
@@ -289,7 +291,10 @@ async fn run_case(
                 .await
                 .context("target recovery cut within the original deadline")??;
                 if capacity.is_some() && image_bytes.is_none() {
-                    let admission = cluster.hosts[leader].resource_usage().host.controller;
+                    let admission = RaftCellsOperator::new(&cluster.hosts[leader])
+                        .resource_usage()
+                        .host
+                        .controller;
                     ensure!(
                         admission.ordinary.items == 2 && admission.ordinary.max_items == 2,
                         "the parent and held child must fill ordinary admission: {:?}",
@@ -297,7 +302,10 @@ async fn run_case(
                     );
                 }
                 if let Some((term, _, _)) = &before_stop {
-                    let current = cluster.hosts[leader].group(group)?.status().await?;
+                    let current = RaftCellsOperator::new(&cluster.hosts[leader])
+                        .group(group)?
+                        .status()
+                        .await?;
                     ensure!(
                         current.ready
                             && current.term == *term
@@ -336,9 +344,12 @@ async fn run_case(
                     ensure!(cluster
                         .hosts
                         .iter()
-                        .map(RaftCells::identity)
+                        .map(|cells| RaftCellsOperator::new(cells).identity())
                         .eq(survivors.iter().map(|(_, identity)| *identity)));
-                    ensure!(cluster.hosts.iter().all(|host| !host.is_closed()));
+                    ensure!(cluster
+                        .hosts
+                        .iter()
+                        .all(|host| !RaftCellsOperator::new(host).is_closed()));
                     let members = survivors
                         .iter()
                         .map(|(member, _)| *member)
@@ -346,7 +357,7 @@ async fn run_case(
                     let leader =
                         managed_fixture::movement::current_leader(&cluster.hosts, &members, group)
                             .await?;
-                    let observed = cluster.hosts[leader]
+                    let observed = RaftCellsOperator::new(&cluster.hosts[leader])
                         .group(group)?
                         .quorum_membership(TIMEOUT)
                         .await?;
@@ -540,7 +551,7 @@ async fn stop_leader(cluster: &mut ManagedCluster, leader: usize) -> Result<()> 
     // hold the node's graceful pre-drain past the original invocation deadline.
     let (outcome, report) = futures_util::future::join(
         node.shutdown(cellar::sdk::ShutdownMode::Preserve),
-        host.close(),
+        RaftCellsOperator::new(&host).close(),
     )
     .await;
     let outcome = outcome?;
@@ -550,7 +561,7 @@ async fn stop_leader(cluster: &mut ManagedCluster, leader: usize) -> Result<()> 
     );
     let report = report?;
     ensure!(
-        report.node == host.identity()
+        report.node == RaftCellsOperator::new(&host).identity()
             && report.groups_total == 1
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers,
         "leader shutdown must join the original Raft owner: {report:?}"

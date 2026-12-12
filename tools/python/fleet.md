@@ -39,8 +39,8 @@ or mismatched observations. Both modes keep identical admission limits.
 
 ## Functional S3 recovery
 
-Build on the checkout's Rust toolchain, with its own writable target directory
-and a shared-library CPython 3.14.5 or 3.14.5t selected by `PYO3_PYTHON`:
+Build on the checkout's Rust toolchain, with a shared-library CPython 3.14.5 or
+3.14.5t selected by `PYO3_PYTHON`:
 
 ```sh
 cargo build --locked -p cellar-main --bin cellar-perf-cells --bin cellar-perf-load

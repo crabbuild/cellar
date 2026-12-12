@@ -2,6 +2,7 @@
 
 //! Contention must park the writer using its exact original command proof.
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 #[derive(Default)]
 pub(super) struct Wait {
@@ -208,7 +209,7 @@ async fn selected(real: bool, dirty: bool, profile: bool) -> Result<()> {
                         )
                         .await?;
                     let before = profile.then(|| {
-                        cluster.hosts.iter().map(|host| host.performance()).collect::<Vec<_>>()
+                        cluster.hosts.iter().map(|host| RaftCellsOperator::new(host).performance()).collect::<Vec<_>>()
                     });
                     let started = cellar::asyncrt::mono_ms();
                     if profile {
@@ -222,7 +223,7 @@ async fn selected(real: bool, dirty: bool, profile: bool) -> Result<()> {
                         // duration and must not be added across nodes.
                         eprintln!("provider_create_profile_performance {}", json!({
                             "before":before,
-                            "after":cluster.hosts.iter().map(|host|host.performance()).collect::<Vec<_>>()
+                            "after":cluster.hosts.iter().map(|host|RaftCellsOperator::new(host).performance()).collect::<Vec<_>>()
                         }));
                     }
                     let created = created?;

@@ -14,6 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[path = "host_activity.rs"]
 mod activity;
 pub use activity::IoActivity;
+#[path = "host_durable.rs"]
+mod durable;
+pub use durable::{create_dir_all_durable, RootedFileSystem};
 
 type HostFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type BlockingJob = Box<dyn FnOnce() + Send>;
@@ -62,6 +65,16 @@ pub trait HostFileIo: Send {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "streaming cache advice is unsupported",
+        ))
+    }
+
+    /// Submit this file's dirty data for writeback without waiting. This is a
+    /// scheduling hint that supplies no persistence proof: the caller still
+    /// syncs the file. Providers may return Unsupported.
+    fn start_writeback(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "writeback hint is unsupported",
         ))
     }
 
@@ -163,6 +176,12 @@ impl HostFile {
     /// providers retain normal I/O; a successful hint proves no data property.
     pub fn advise_streaming(&mut self) -> io::Result<()> {
         self.inner.advise_streaming()
+    }
+
+    /// Request early writeback ahead of a later sync. A successful hint proves
+    /// no data property; unsupported providers keep ordinary sync behavior.
+    pub fn start_writeback(&mut self) -> io::Result<()> {
+        self.inner.start_writeback()
     }
 
     pub fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -347,52 +366,12 @@ pub trait FileSystem: Send + Sync {
             "modification time is unsupported",
         ))
     }
-}
 
-/// Create each missing directory and durably publish its parent entry. A child
-/// directory fsync alone does not make a newly created ancestor recoverable.
-pub fn create_dir_all_durable(filesystem: &dyn FileSystem, path: &Path) -> io::Result<()> {
-    if !path.is_absolute() || path.components().take(129).count() > 128 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bounded absolute directory required",
-        ));
+    /// A directory that its owner made durable together with every ancestor,
+    /// where [`create_dir_all_durable`] may stop syncing. `None` walks to `/`.
+    fn durable_root(&self) -> Option<&Path> {
+        None
     }
-    let mut missing = Vec::new();
-    let mut current = path;
-    loop {
-        match filesystem.metadata(current) {
-            Ok(metadata) if metadata.is_dir => break,
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "image ancestor is not a directory",
-                ))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(current.to_path_buf())
-            }
-            Err(error) => return Err(error),
-        }
-        current = current.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "missing filesystem root")
-        })?;
-    }
-    for directory in missing.iter().rev() {
-        filesystem.create_dir_all(directory)?;
-        filesystem.sync_all(directory)?;
-        if let Some(parent) = directory.parent() {
-            filesystem.sync_all(parent)?;
-        }
-    }
-    // A directory may have been created by the caller just before this open.
-    // Existence alone is not evidence that any ancestor entry was synced.
-    let mut current = Some(path);
-    while let Some(directory) = current {
-        filesystem.sync_all(directory)?;
-        current = directory.parent();
-    }
-    Ok(())
 }
 
 /// The telemetry-only microsecond clock for the capture ledger
@@ -495,6 +474,32 @@ impl HostFileIo for DirectFile {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "native streaming cache advice is unsupported",
+            ))
+        }
+    }
+
+    fn start_writeback(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: this live file owns the descriptor for the synchronous
+            // call. A zero offset and length cover the whole file, and
+            // SYNC_FILE_RANGE_WRITE only submits writeback: it neither waits
+            // nor changes file data, and borrows no pointer.
+            let result = unsafe {
+                libc::sync_file_range(self.file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
+            };
+            if result == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native writeback hint is unsupported",
             ))
         }
     }

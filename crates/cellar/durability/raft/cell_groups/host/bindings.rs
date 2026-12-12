@@ -12,6 +12,7 @@ enum Access {
     QueueOperator,
     KvOperator,
     WorkflowOperator,
+    Operator,
     Event,
 }
 
@@ -28,7 +29,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&key)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration)
             || !owner.class.has_sandbox_catalog()
             || !owner.class.allows_cell_binding(scope)
@@ -61,7 +62,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(history.cluster, history.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         binding
             .class
             .enrolled_event_configuration(history, request, enrollment, input)
@@ -97,7 +98,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(source.cluster, source.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration) {
             return Err(CellDispatchError::Registration(
                 RegistrationError::ContractMismatch,
@@ -193,6 +194,19 @@ impl CellGroupHost {
             return Err(CellDispatchError::Invalid(
                 "sandbox requires an authenticated parent binding",
             ));
+        }
+        if let crate::application::consensus::native_event_rpc::Authority::Source(caller) =
+            authority
+        {
+            if cluster.is_some() {
+                return Err(CellDispatchError::Invalid(
+                    "source administration is not a cell binding",
+                ));
+            }
+            caller
+                .validate_target(scope, method)
+                .map_err(|_| CellDispatchError::Invalid("source operator authority"))?;
+            return self.source_operator_route(scope, log);
         }
         authority
             .target_name(scope, method)
@@ -315,7 +329,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(target.cluster, target.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if binding.class.name() != crate::deploy::KV_CLASS {
             return Err(CellDispatchError::Invalid("KV payload class"));
         }
@@ -344,7 +358,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(source.cluster, source.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if binding.class.name() != crate::deploy::KV_CLASS
             || binding.class.cell_configuration_digest() != Some(configuration)
         {
@@ -377,7 +391,7 @@ impl CellGroupHost {
                 .dispatcher
                 .bindings
                 .set(host.clone())
-                .map_err(|_| CellDispatchError::Runtime(RuntimeError::AlreadyAttached))?;
+                .map_err(|_| CellDispatchError::runtime(RuntimeError::AlreadyAttached))?;
         }
         Ok(())
     }
@@ -396,7 +410,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&key)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if owner.class.cell_configuration_digest() != Some(configuration) {
             return Err(CellDispatchError::Registration(
                 RegistrationError::ContractMismatch,
@@ -406,7 +420,7 @@ impl CellGroupHost {
             .split_once(':')
             .ok_or(CellDispatchError::Invalid("cell binding scope"))?;
         if !owner.class.allows_cell_binding(scope) {
-            return Err(CellDispatchError::Execution(
+            return Err(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                 ),
@@ -450,7 +464,7 @@ impl CellGroupHost {
                 .class
                 .queue_redrives_from(scope, source.cell.as_str())
         {
-            return Err(CellDispatchError::Execution(
+            return Err(CellDispatchError::execution(
                 crate::raft::execution::ExecutionError::Refused(
                     cellar_logic::consensus::CommandFailure::UnsupportedCapability,
                 ),
@@ -532,7 +546,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         if target.class.name() != class
             || !(class == crate::deploy::SQL_CLASS || crate::deploy::is_workflow_class(class))
         {
@@ -573,7 +587,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         selected.contract = target
             .class
             .queue_metrics_query_contract()
@@ -637,7 +651,7 @@ impl CellGroupHost {
             .inner
             .namespaces
             .get(&(selected.cluster, selected.namespace))
-            .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+            .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
         let Some(contract) = target.class.kv_inline_read_contract(method) else {
             return Ok(None);
         };
@@ -686,6 +700,49 @@ impl CellGroupHost {
         selected.history_hint = target
             .dispatcher
             .applied_history_hint(log, &selected.cell)?;
+        Ok(selected)
+    }
+
+    /// The one loaded namespace of the scope's class. Inspection never
+    /// selects or enrolls another cell.
+    pub(crate) fn operator_route(
+        &self,
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let (key, target) = select_class_owner(&self.inner.namespaces, scope, |binding| {
+            binding.class.operator_query_contract().is_some()
+        })?;
+        let contract = crate::application::consensus::native_operator_query::contract();
+        let mut selected = route(key, target, scope, &contract.operation, Access::Operator)?;
+        selected.history_hint = target
+            .dispatcher
+            .applied_history_hint(log, &selected.cell)?;
+        Ok(selected)
+    }
+
+    /// Outbox administration of an existing source cell. It enters the
+    /// owning turn through the private event command and never enrolls one.
+    pub(crate) fn source_operator_route(
+        &self,
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let (key, target) = select_class_owner(&self.inner.namespaces, scope, |binding| {
+            binding.class.event_source_configuration().is_some()
+                && binding.class.event_contract().is_some()
+        })?;
+        let contract =
+            crate::application::consensus::native_event_rpc::contract(target.class.name());
+        let mut selected = route(key, target, scope, &contract.operation, Access::Event)?;
+        selected.history_hint = target
+            .dispatcher
+            .applied_history_hint(log, &selected.cell)?;
+        if selected.history_hint.is_none() {
+            return Err(CellDispatchError::runtime(RuntimeError::NotFound));
+        }
         Ok(selected)
     }
 
@@ -793,9 +850,9 @@ fn route(
     let limits = target
         .storage
         .lock()
-        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
         .as_ref()
-        .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?
+        .ok_or(CellDispatchError::runtime(RuntimeError::Closed))?
         .options_limits();
     let contract = match access {
         Access::Binding => target.class.binding_contract(method),
@@ -803,6 +860,7 @@ fn route(
         Access::QueueOperator => target.class.queue_operator_contract(),
         Access::KvOperator => target.class.kv_operator_contract(),
         Access::WorkflowOperator => target.class.workflow_operator_contract(),
+        Access::Operator => target.class.operator_query_contract(),
         Access::Event => target.class.event_contract(),
     }
     .ok_or_else(|| {
@@ -825,7 +883,7 @@ fn route(
         max_input_bytes: target.dispatcher.input_limit(),
         max_result_bytes: limits.max_result_bytes,
         max_retry_window_ms: limits.max_retry_window_ms,
-        json_only: if matches!(access, Access::Event) {
+        json_only: if matches!(access, Access::Event | Access::Operator) {
             false
         } else {
             target
@@ -912,6 +970,30 @@ fn select_event_owner<'a>(
     Ok((*key, binding.as_ref()))
 }
 
+/// The one loaded namespace of a scope's class that `admits` an operator path.
+fn select_class_owner<'a>(
+    namespaces: &'a BTreeMap<(ClusterId, NamespaceId), Arc<Binding>>,
+    scope: &str,
+    admits: impl Fn(&Binding) -> bool,
+) -> Result<((ClusterId, NamespaceId), &'a Binding), CellDispatchError> {
+    let class = scope
+        .split_once(':')
+        .ok_or(CellDispatchError::Invalid("operator cell scope"))?
+        .0;
+    let mut owners = namespaces
+        .iter()
+        .filter(|(_, binding)| binding.class.name() == class && admits(binding));
+    let (key, binding) = owners.next().ok_or(CellDispatchError::Invalid(
+        "no loaded namespace admits this operator path",
+    ))?;
+    if owners.next().is_some() {
+        return Err(CellDispatchError::Invalid(
+            "operator namespace is ambiguous",
+        ));
+    }
+    Ok((*key, binding.as_ref()))
+}
+
 /// Namespace declarations are the durable ownership catalogue. Loading another
 /// producer cannot relocate a Queue; conflicting explicit owners fail closed.
 fn select_queue<'a>(
@@ -957,7 +1039,7 @@ fn select<'a>(
 ) -> Result<((ClusterId, NamespaceId), &'a Binding), CellDispatchError> {
     let current = namespaces
         .get(&source)
-        .ok_or(CellDispatchError::Runtime(RuntimeError::NotFound))?;
+        .ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
     if current.class.name() == class {
         return Ok((source, current));
     }

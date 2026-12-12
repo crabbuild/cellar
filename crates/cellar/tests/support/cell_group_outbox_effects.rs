@@ -6,6 +6,7 @@ use cellar::application::consensus::{
     RaftDeliveryRequest, RaftEffectOptions, RaftEffectSigningKey, RaftEffectSink,
     RaftEffectSourceGrant, RaftEffectTarget, RaftInbox, RaftOutbox, RaftOutboxLimits,
 };
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::sync::{

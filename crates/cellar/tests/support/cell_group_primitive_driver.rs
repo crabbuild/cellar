@@ -137,6 +137,21 @@ impl Faults {
         });
     }
 
+    /// The successor deployment every original voter activated, attached to
+    /// every cell because the runner restarted all three.
+    pub(super) fn redeploy(&mut self, cut: evidence::RedeployCut) {
+        self.events.push(Fault {
+            path: None,
+            kind: "successor-selected",
+            subjects: cut
+                .voters
+                .iter()
+                .map(|voter| voter.process.clone())
+                .collect(),
+            evidence: Some(evidence::EventEvidence::Redeploy { redeploy: cut }),
+        });
+    }
+
     pub(super) fn kv_ttl(
         &mut self,
         path: Path,
@@ -292,7 +307,7 @@ pub struct ObservedGroup {
     pub cells: u64,
     pub(super) namespace: String,
     pub(super) leader_slot: usize,
-    term: u64,
+    pub(super) term: u64,
     pub(super) membership_revision: u64,
     pub(super) members: BTreeMap<usize, u64>,
     caught_up: bool,
@@ -481,41 +496,53 @@ impl Deployment {
             let Some(group) = groups.iter().find(|group| group.leader_slot != target) else {
                 return Ok((target, groups));
             };
-            let target_member = *group
-                .members
-                .get(&target)
-                .context("target member is missing")?;
-            let base = &self.slots[group.leader_slot].command;
-            let response = self
-                .client
-                .post(format!("{base}/transfer/{}", group.namespace))
-                .bearer_auth(&self.token)
-                .timeout(remaining.min(Duration::from_secs(6)))
-                .json(&json!({
-                    "member": target_member,
-                    "term": group.term,
-                    "revision": group.membership_revision,
-                }))
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            let reply: Value = response.json().await?;
-            match status {
-                202 => ensure!(
-                    reply["member"] == target_member,
-                    "handoff accepted another voter"
-                ),
-                409 | 503 => ensure!(
-                    reply["failure"].is_string(),
-                    "unexpected handoff reply: {reply}"
-                ),
-                _ => anyhow::bail!(
-                    "leadership handoff on {} returned {status}: {reply}",
-                    group.history
-                ),
-            }
+            self.handoff(group, target, remaining).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Ask `group`'s leader to hand leadership to the voter at `target`. A
+    /// refused or accepted handoff proves no election; callers observe again.
+    pub(super) async fn handoff(
+        &self,
+        group: &ObservedGroup,
+        target: usize,
+        remaining: Duration,
+    ) -> Result<()> {
+        let target_member = *group
+            .members
+            .get(&target)
+            .context("target member is missing")?;
+        let base = &self.slots[group.leader_slot].command;
+        let response = self
+            .client
+            .post(format!("{base}/transfer/{}", group.namespace))
+            .bearer_auth(&self.token)
+            .timeout(remaining.min(Duration::from_secs(6)))
+            .json(&json!({
+                "member": target_member,
+                "term": group.term,
+                "revision": group.membership_revision,
+            }))
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await?;
+        match status {
+            202 => ensure!(
+                reply["member"] == target_member,
+                "handoff accepted another voter"
+            ),
+            409 | 503 => ensure!(
+                reply["failure"].is_string(),
+                "unexpected handoff reply: {reply}"
+            ),
+            _ => anyhow::bail!(
+                "leadership handoff on {} returned {status}: {reply}",
+                group.history
+            ),
+        }
+        Ok(())
     }
 
     /// Both survivors must agree, then catch the follower up to their leader's
@@ -780,8 +807,11 @@ pub(super) async fn run_execution(
         check_coverage(driver.as_ref())?;
     }
     let leader = scenario == "leader";
-    // The Queue drivers read leases and dead letters through the signed operator.
-    let use_operator = entries.contains("kv-operator-revisions") || entries.contains("queue");
+    // The Queue drivers read leases and dead letters, and the catalog driver
+    // reads EventStream catalogs, through the signed operator.
+    let use_operator = entries.contains("kv-operator-revisions")
+        || entries.contains("queue")
+        || entries.contains("event-catalog");
     let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
@@ -790,6 +820,11 @@ pub(super) async fn run_execution(
     // Occupancy is verified by observation before any scenario step.
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
+    } else if entries.contains("outbox-inbox")
+        || entries.contains("event-stream")
+        || entries.contains("event-catalog")
+    {
+        &["probe", "events", "catalog"]
     } else if entries.contains("sql-binding") {
         &["probe", "sql"]
     } else {

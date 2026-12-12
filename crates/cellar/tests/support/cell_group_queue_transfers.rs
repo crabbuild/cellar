@@ -4,6 +4,7 @@
 
 use super::*;
 use base64::Engine as _;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn submit(cluster: &ManagedCluster, transfers: serde_json::Value) -> Result<(u16, String)> {
     let response = reqwest::Client::builder()
@@ -145,7 +146,7 @@ async fn exercise_receipt_expiry(s: &Scenario) -> Result<()> {
     // In an empty destination the scheduler can sweep and complete in a
     // single commit. Observe that advance without issuing any Queue calls.
     let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
-    let group = s.cluster.hosts[leader].group(s.dead)?;
+    let group = RaftCellsOperator::new(&s.cluster.hosts[leader]).group(s.dead)?;
     let before = group.status().await?;
     ensure!(
         cellar::asyncrt::wall_ms() < earliest_expiry,

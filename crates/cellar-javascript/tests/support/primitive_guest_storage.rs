@@ -4,6 +4,7 @@
 
 use super::{relay, shared_cluster};
 use anyhow::{bail, ensure, Context as _, Result};
+use cellar::raft::hosting::RaftCellsOperator;
 use cellar::sdk::{
     consensus::{Durability, RaftImageStorage},
     Application,
@@ -47,7 +48,7 @@ pub(super) async fn exercise_writer_parking(
     use cellar::sdk::consensus::RaftCells;
 
     fn counts(cells: &RaftCells) -> Result<(u64, u64)> {
-        let snapshot = cells.performance();
+        let snapshot = RaftCellsOperator::new(cells).performance();
         let counter = |name| {
             snapshot
                 .counters
@@ -239,7 +240,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: boo
     }
     for slot in 0..2 {
         let history = shared_cluster::history_at(slot)?;
-        let proof = cluster.cells[observer]
+        let proof = RaftCellsOperator::new(&cluster.cells[observer])
             .group(history)?
             .quorum_membership(shared_cluster::TIMEOUT)
             .await?;

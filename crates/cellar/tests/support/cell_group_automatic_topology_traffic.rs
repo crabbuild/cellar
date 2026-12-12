@@ -2,7 +2,8 @@
 
 //! Bounded foreground requests run while the owning fault drive joins restarts.
 use super::*;
-use cellar::application::consensus::verification::{ExecutionError, RuntimeError, TransportError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
+use cellar::raft::verification::{ExecutionError, RuntimeError, TransportError};
 use cellar_logic::consensus::CommandFailure;
 
 #[derive(Default)]
@@ -33,17 +34,17 @@ fn retryable(error: &CellDispatchError) -> bool {
     ) {
         return true;
     }
-    match error {
-        CellDispatchError::Runtime(error) => runtime(error),
-        CellDispatchError::Execution(ExecutionError::Busy) => true,
-        CellDispatchError::Transport(TransportError::Runtime(error)) => runtime(error),
-        CellDispatchError::Transport(
+    match dispatch_fault(error) {
+        Some(DispatchFault::Runtime(error)) => runtime(error),
+        Some(DispatchFault::Execution(ExecutionError::Busy)) => true,
+        Some(DispatchFault::Transport(TransportError::Runtime(error))) => runtime(error),
+        Some(DispatchFault::Transport(
             TransportError::Io(_)
             | TransportError::Timeout
             | TransportError::Overloaded
             | TransportError::UnknownGroup
             | TransportError::StalePeer,
-        ) => true,
+        )) => true,
         _ => false,
     }
 }

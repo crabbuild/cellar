@@ -731,8 +731,8 @@ Joined voters must match their committed disk bindings. The transport installs
 the route by committed membership revision. Discovery remains advisory and
 preserves namespace grants and destination checks.
 
-Managed embedders can call `RaftCells::grant_query_origin` and
-`RaftCells::grant_command_origin` after discovery has accepted the peer's actual
+Managed embedders can call `RaftCellsOperator::grant_query_origin` and
+`RaftCellsOperator::grant_command_origin` after discovery has accepted the peer's actual
 boot and endpoints. The host verifies that it owns the namespace. The transport
 checks the current peer view and monotonic permission revision. Read and write
 grants are independent. `revoke_command_origin` retains a revision tombstone and
@@ -1160,7 +1160,7 @@ Consumer ports and the combined public/managed/backend gates remain unfinished.
 
 ## Adaptive partition admission
 
-The SDK's `fleet_operations::RaftFleetPartitionScheduler` connects bounded
+`cellar::fleet::management::RaftFleetPartitionScheduler` connects bounded
 local group observations to the managed split/merge admission path. Its explicit
 policy supplies sampling, hysteresis, cooldown, load and operation limits. Each
 `observe` call reads one selected directory route and one local Raft owner;
@@ -1283,6 +1283,9 @@ inside its original routing session; it retains its identity, input, attempt ban
 and deadline. Transmitted mutations are never retried by this discovery path.
 Former parent ingress can issue reads or a first S3 write after retirement without
 waiting for a background sweep. Discovery grants no application-origin permission.
+A child leader that has not attached its archive yet queues one archive discovery
+for that write and waits for its outcome before SQL, inside the write's deadline.
+A missing binding still refuses the write.
 
 Raft ticks and inbound work stop for the retired history while admitted persistence
 and apply completions keep their owners. The

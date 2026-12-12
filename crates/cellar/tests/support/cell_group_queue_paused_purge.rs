@@ -3,6 +3,7 @@
 //! A paused Queue still retires an expired purge obligation on its successor.
 
 use super::*;
+use cellar::raft::hosting::RaftCellsOperator;
 
 async fn exercise(s: &Scenario) -> Result<()> {
     let _release = ReleaseBatch(s.signals.clone());
@@ -33,10 +34,14 @@ async fn exercise(s: &Scenario) -> Result<()> {
     ensure!(rows[0]["id"] == retired.messages()[0].id);
 
     let leader = managed_fixture::leader(&s.cluster.hosts, s.queue).await?;
-    let term = s.cluster.hosts[leader].group(s.queue)?.status().await?.term;
+    let term = RaftCellsOperator::new(&s.cluster.hosts[leader])
+        .group(s.queue)?
+        .status()
+        .await?
+        .term;
     let successor = (leader + 1) % s.cluster.hosts.len();
     move_leader(&s.cluster, s.queue, successor).await?;
-    let group = s.cluster.hosts[successor].group(s.queue)?;
+    let group = RaftCellsOperator::new(&s.cluster.hosts[successor]).group(s.queue)?;
     let cut = group.status().await?;
     ensure!(cut.term > term && cellar::asyncrt::wall_ms() < expires);
 

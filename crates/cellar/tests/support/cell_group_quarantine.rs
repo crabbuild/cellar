@@ -4,6 +4,7 @@
 use super::apply_faults::physical;
 use super::remote_queries::{keys, wait_for};
 use super::*;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn group_quarantine_retains_producer_and_serves_healthy_group() -> Result<()> {
@@ -86,7 +87,7 @@ pub(crate) async fn group_quarantine_retains_producer_and_serves_healthy_group()
             .await?;
         faults
             .mode
-            .store(physical::FAIL_DIRECTORY_SYNC, Ordering::Release);
+            .store(physical::FAIL_FILE_CREATE, Ordering::Release);
         let call = controllers[0].command(
             controller_commands::invocation(
                 &dispatcher,
@@ -101,8 +102,8 @@ pub(crate) async fn group_quarantine_retains_producer_and_serves_healthy_group()
         let error = call.response().await.err().context("quarantined command")?;
         assert!(error.ambiguous);
         assert!(matches!(
-            error.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::GroupQuarantined)
+            dispatch_fault(error.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::GroupQuarantined))
         ));
         wait_for(async || {
             Ok(controllers[0].usage().quarantined_groups == 1
@@ -165,8 +166,8 @@ pub(crate) async fn group_quarantine_retains_producer_and_serves_healthy_group()
             .context("quarantine refusal")?;
         assert!(!refused.ambiguous);
         assert!(matches!(
-            refused.cause.as_ref(),
-            CellDispatchError::Runtime(RuntimeError::GroupQuarantined)
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Runtime(RuntimeError::GroupQuarantined))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         registration::enroll(&f, &controllers[0], &healthy_dispatch, &healthy_cell).await?;

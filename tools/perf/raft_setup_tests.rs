@@ -3,6 +3,8 @@
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
+use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
@@ -113,7 +115,10 @@ async fn leader(services: &[RaftCells], history: GroupHistory) -> Result<usize> 
         loop {
             for (index, service) in services.iter().enumerate() {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let observed = service.group(history)?.observe(remaining).await?;
+                let observed = RaftCellsOperator::new(service)
+                    .group(history)?
+                    .observe(remaining)
+                    .await?;
                 if observed.status.ready
                     && observed.status.leader == Some(observed.replica.member.get())
                 {
@@ -126,14 +131,26 @@ async fn leader(services: &[RaftCells], history: GroupHistory) -> Result<usize> 
     .await?
 }
 
+/// Returns the checkout's Cargo target directory for retained evidence:
+/// `CARGO_TARGET_DIR` where stock Cargo honours it, otherwise the workspace
+/// `target` directory, which a Cargo fork with a fixed build layout always uses.
+fn checkout_target_directory() -> Result<PathBuf> {
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        return Ok(PathBuf::from(target));
+    }
+    let package =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").context("Cargo package directory")?);
+    let workspace = package.ancestors().nth(2).context("workspace directory")?;
+    Ok(workspace.join("target"))
+}
+
 async fn run(
     total: usize,
     occupancy: usize,
     root_limit: Option<usize>,
     warm_cache: bool,
 ) -> Result<()> {
-    let target =
-        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").context("checkout target directory")?);
+    let target = checkout_target_directory()?;
     let retained = target.join("qualification-evidence/perf-runner-native");
     std::fs::create_dir_all(&retained)?;
     let root = tempfile::Builder::new()
@@ -266,27 +283,28 @@ async fn run(
                 host: host.clone(),
             };
             services.push(
-                node.start_raft_cells(
-                    config,
-                    RaftCellsServices {
-                        recovery: None,
-                        listeners,
-                        tls: tls()?,
-                        store: store.clone(),
-                        application: application.clone(),
-                        versions: VersionKeys::new(
-                            VersionSigningKey::new([29; 32], u64::MAX)?,
-                            vec![],
-                            Duration::from_secs(86400),
-                        )?,
-                    },
-                )
-                .await?,
+                NodeRaft::new(node)
+                    .start_raft_cells(
+                        config,
+                        RaftCellsServices {
+                            recovery: None,
+                            listeners,
+                            tls: tls()?,
+                            store: store.clone(),
+                            application: application.clone(),
+                            versions: VersionKeys::new(
+                                VersionSigningKey::new([29; 32], u64::MAX)?,
+                                vec![],
+                                Duration::from_secs(86400),
+                            )?,
+                        },
+                    )
+                    .await?,
             );
         }
         let enrollment_before = services
             .iter()
-            .map(RaftCells::performance)
+            .map(|cells| RaftCellsOperator::new(cells).performance())
             .collect::<Vec<_>>();
         let enrollment_started = std::time::Instant::now();
         let enrollment = futures_util::future::try_join_all(services.iter().enumerate().map(
@@ -303,7 +321,7 @@ async fn run(
         .await;
         let enrollment_after = services
             .iter()
-            .map(RaftCells::performance)
+            .map(|cells| RaftCellsOperator::new(cells).performance())
             .collect::<Vec<_>>();
         std::fs::write(
             root.join("enrollment-performance.json"),
@@ -319,7 +337,7 @@ async fn run(
                 for (ordinal, group) in layout.groups.iter().enumerate() {
                     observations.push_str(&format!(
                         "node {node} group {ordinal}: {:?}\n",
-                        service
+                        RaftCellsOperator::new(service)
                             .group(group.history)?
                             .observe(Duration::from_secs(5))
                             .await
@@ -471,7 +489,7 @@ async fn run(
                 );
                 let resources = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        let resources = service.resource_usage();
+                        let resources = RaftCellsOperator::new(service).resource_usage();
                         if resources
                             .serving_images
                             .extents
@@ -516,7 +534,7 @@ async fn run(
                     let mut caught_up = true;
                     for service in &services {
                         for group in &layout.groups {
-                            let handle = service.group(group.history)?;
+                            let handle = RaftCellsOperator::new(service).group(group.history)?;
                             let observed = handle.observe(Duration::from_secs(5)).await?;
                             let archive =
                                 handle.archive_status()?.context("archive observation")?;
@@ -535,7 +553,7 @@ async fn run(
                 // archive jobs have completed and released verification pins.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 for service in &services {
-                    let resources = service.resource_usage();
+                    let resources = RaftCellsOperator::new(service).resource_usage();
                     let images = resources
                         .archive_verifier_images
                         .and_then(|images| images.extents)
@@ -556,14 +574,16 @@ async fn run(
             .await??;
         }
         for service in &services {
-            let observed = service.observe_node(Duration::from_secs(5)).await?;
+            let observed = RaftCellsOperator::new(service)
+                .observe_node(Duration::from_secs(5))
+                .await?;
             ensure!(
                 observed.node.groups as usize == layout.groups.len()
                     && observed.registered_histories as usize == layout.groups.len(),
                 "physical group population changed"
             );
             for group in &layout.groups {
-                let observed = service
+                let observed = RaftCellsOperator::new(service)
                     .group(group.history)?
                     .observe(Duration::from_secs(5))
                     .await?;
@@ -580,13 +600,14 @@ async fn run(
         eprintln!("retained failure {}: {error:#}", root.display());
         let mut diagnostic = String::new();
         for (ordinal, service) in services.iter().enumerate() {
-            let resources = match serde_json::to_string(&service.resource_usage()) {
-                Ok(resources) => resources,
-                Err(error) => format!("resource serialization failed: {error}"),
-            };
+            let resources =
+                match serde_json::to_string(&RaftCellsOperator::new(service).resource_usage()) {
+                    Ok(resources) => resources,
+                    Err(error) => format!("resource serialization failed: {error}"),
+                };
             diagnostic.push_str(&format!("node {ordinal} resources {resources}\n",));
             for (group, planned) in layout.groups.iter().enumerate() {
-                let handle = match service.group(planned.history) {
+                let handle = match RaftCellsOperator::new(service).group(planned.history) {
                     Ok(handle) => handle,
                     Err(error) => {
                         diagnostic.push_str(&format!(
@@ -664,7 +685,7 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         ambiguous,
         cause: Box::new(cause),
     };
-    use cellar::sdk::consensus::verification::ExecutionError;
+    use cellar::raft::verification::ExecutionError;
     use cellar_logic::consensus::CommandFailure;
     // Unknown or capacity-refused creations reissue the same deterministic request.
     assert!(retry_creation(&error(
@@ -672,17 +693,23 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         CellDispatchError::Invalid("lost reply")
     )));
     for cause in [
-        CellDispatchError::Runtime(RuntimeError::Overloaded),
-        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded)),
+        dispatch_error(DispatchFault::Runtime(RuntimeError::Overloaded)),
+        dispatch_error(DispatchFault::Runtime(RuntimeError::DeadlineExceeded)),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::Overloaded,
+        ))),
     ] {
         assert!(retry_creation(&error(false, cause)));
     }
     // Definite conflicts or invalid requests still stop setup.
     for cause in [
         CellDispatchError::Invalid("destination route binding"),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::CommandConflict)),
-        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::WrongIncarnation)),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::CommandConflict,
+        ))),
+        dispatch_error(DispatchFault::Execution(ExecutionError::Refused(
+            CommandFailure::WrongIncarnation,
+        ))),
     ] {
         assert!(!retry_creation(&error(false, cause)));
     }

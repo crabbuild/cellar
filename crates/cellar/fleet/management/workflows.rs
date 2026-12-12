@@ -23,9 +23,10 @@ impl FleetClient {
         );
         let scope =
             crate::engine_api::workflow_cell_scope(application, &binding.identity, instance);
+        let name = format!("{}/{instance}", binding.identity);
         let mut result=self.call(
             scope.clone(),
-            None,
+            Some(&name),
             json!({"binding":binding.name,"instance":instance,"command":command,"expected_generation":expected_generation}),
         )
         .await?;
@@ -49,26 +50,24 @@ impl FleetClient {
     ) -> Result<Page<Value>> {
         let limit = request.limit()?.min(20);
         let class = crate::deploy::workflow_class(application);
-        let page = self
-            .cells(PageRequest {
-                prefix: Some(format!("{class}:")),
-                limit: Some(limit),
-                cursor: request.cursor,
-            })
-            .await?;
-        let mut warnings = page.warnings;
+        let ClassScopes {
+            scopes,
+            next,
+            mut warnings,
+            concurrency,
+        } = self.class_scopes(&class, request.cursor, limit).await?;
         let mut items = Vec::new();
-        let mut results = stream::iter(page.items.into_iter().map(|cell| async move {
+        let mut results = stream::iter(scopes.into_iter().map(|scope| async move {
             let value = self
                 .call(
-                    cell.scope.clone(),
+                    scope.clone(),
                     None,
                     json!({"binding":binding,"command":{"operation":"inspect"}}),
                 )
                 .await;
-            (cell.scope, value)
+            (scope, value)
         }))
-        .buffered(4);
+        .buffered(concurrency);
         while let Some((scope, result)) = results.next().await {
             match result {
                 Ok(Value::Null) => {}
@@ -76,9 +75,66 @@ impl FleetClient {
                     value["scope"] = json!(scope);
                     items.push(value);
                 }
-                Err(_) => warnings.push(format!("Could not inspect workflow cell {scope}")),
+                Err(error) => {
+                    tracing::debug!(%scope, error = format!("{error:#}"), "workflow inventory inspection failed");
+                    warnings.push(format!("Could not inspect workflow cell {scope}"));
+                }
             }
         }
-        Ok(Page::new(items, page.next_cursor, warnings))
+        Ok(Page::new(items, next, warnings))
+    }
+
+    /// One page of cell scopes of `class`. Raft cell groups record cells in
+    /// their replicas, not in bucket ownership records.
+    pub(super) async fn class_scopes(
+        &self,
+        class: &str,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> Result<ClassScopes> {
+        if let Some(raft) = &self.raft {
+            if raft.hosts_class(class, RAFT_TIMEOUT).await? {
+                let page = raft
+                    .class_cells(class, cursor.as_deref(), limit as u16, RAFT_TIMEOUT)
+                    .await?;
+                let warnings = page
+                    .unavailable
+                    .iter()
+                    .map(|group| format!("Could not list cells of group {group} on this server"))
+                    .collect();
+                // Each inspection is a command in the class's shared group,
+                // which refuses overlapping commands as overload while its
+                // settle estimate predicts a missed deadline.
+                return Ok(ClassScopes {
+                    scopes: page.scopes,
+                    next: page.next,
+                    warnings,
+                    concurrency: 1,
+                });
+            }
+        }
+        let page = self
+            .cells(PageRequest {
+                prefix: Some(format!("{class}:")),
+                limit: Some(limit),
+                cursor,
+            })
+            .await?;
+        Ok(ClassScopes {
+            scopes: page.items.into_iter().map(|cell| cell.scope).collect(),
+            next: page.next_cursor,
+            warnings: page.warnings,
+            concurrency: 4,
+        })
     }
 }
+
+pub(super) struct ClassScopes {
+    pub(super) scopes: Vec<String>,
+    pub(super) next: Option<String>,
+    pub(super) warnings: Vec<String>,
+    /// Inspections in flight at once.
+    concurrency: usize,
+}
+
+const RAFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

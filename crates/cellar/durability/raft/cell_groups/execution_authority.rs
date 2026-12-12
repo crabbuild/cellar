@@ -92,15 +92,13 @@ impl GroupLog<GroupHistory> {
                 .chain(&cache.conf_state.voters_outgoing)
                 .any(|member| *member == self.identity.member.get())
             || cache
-                .group_manifest
-                .as_ref()
+                .serving_manifest()
                 .is_none_or(|manifest| !manifest.is_active() || manifest.route() != route)
         {
             return Ok(None);
         }
         Ok(cache
-            .manifest_pins
-            .as_ref()
+            .serving_pins()
             .and_then(|pins| pins.get(&key))
             .filter(|(leaf, _)| leaf.enrollment.schema() == schema)
             .map(|(leaf, _)| leaf.version.history.clone()))
@@ -249,13 +247,12 @@ impl CellActivationFence {
         }
         let cache = self.cache.upgrade()?;
         let cache = cache.read().ok()?;
-        let current = cache.group_manifest.as_ref()?;
+        let current = cache.serving_manifest()?;
         if !current.is_active() || current.route() != &self.route {
             return None;
         }
         cache
-            .manifest_pins
-            .as_ref()?
+            .serving_pins()?
             .get(&key)
             .map(|(leaf, _)| leaf.version.history.clone())
     }
@@ -281,8 +278,7 @@ impl CellActivationFence {
         };
         let key = cell_routing_key(self.route.history.namespace, &self.version.history.cell);
         cache
-            .group_manifest
-            .as_ref()
+            .serving_manifest()
             .is_some_and(|manifest| manifest.is_active() && manifest.route() == &self.route)
             && cache.hard_state.term == self.term.get()
             && cache.membership.permits_group(&self.identity)
@@ -291,8 +287,7 @@ impl CellActivationFence {
                 .voters
                 .contains(&self.identity.member.get())
             && cache
-                .manifest_pins
-                .as_ref()
+                .serving_pins()
                 .and_then(|pins| pins.get(&key))
                 .is_some_and(|(leaf, _)| {
                     if successor {
@@ -335,7 +330,7 @@ impl CellExecutionAuthority {
 
     pub(crate) fn reserve_log(
         &self,
-        envelope: crate::application::consensus::EnvelopeLimits,
+        envelope: crate::raft::hosting::EnvelopeLimits,
     ) -> Result<Arc<super::log_retention::LogReservation>, RuntimeError> {
         self.group
             .log_retention()
@@ -414,7 +409,7 @@ impl CellExecutionAuthority {
             .ok_or(RuntimeError::NotReady)?;
         if entry.term != position.term.get()
             || entry.data.as_ref() != bytes
-            || cache.hard_state.commit < position.index.get()
+            || cache.serving_commit() < position.index.get()
         {
             return Err(RuntimeError::StaleCompletion);
         }
@@ -426,10 +421,7 @@ impl CellExecutionAuthority {
             return Err(RuntimeError::NotReady);
         }
         let cache = self.group.read()?;
-        let current = cache
-            .group_manifest
-            .as_ref()
-            .ok_or(RuntimeError::NotReady)?;
+        let current = cache.serving_manifest().ok_or(RuntimeError::NotReady)?;
         let key = cell_routing_key(
             self.route.history.namespace,
             &self.leaf.version.history.cell,
@@ -443,8 +435,7 @@ impl CellExecutionAuthority {
             || current.route() != &self.route
             || !cache.membership.permits_group(self.group.identity())
             || cache
-                .manifest_pins
-                .as_ref()
+                .serving_pins()
                 .and_then(|pins| pins.get(&key))
                 .is_none_or(|(leaf, _)| leaf != &self.leaf)
             || self.leader_term.load(Ordering::Acquire) != self.term.get()
@@ -495,17 +486,13 @@ impl CellEffectAuthority {
             return Err(RuntimeError::NotReady);
         }
         let cache = execution.group.read()?;
-        let current = cache
-            .group_manifest
-            .as_ref()
-            .ok_or(RuntimeError::NotReady)?;
+        let current = cache.serving_manifest().ok_or(RuntimeError::NotReady)?;
         let key = cell_routing_key(
             execution.route.history.namespace,
             &self.minimum.history.cell,
         );
         let (leaf, _pin) = cache
-            .manifest_pins
-            .as_ref()
+            .serving_pins()
             .and_then(|pins| pins.get(&key))
             .ok_or(RuntimeError::NotReady)?;
         if !current.is_active()
@@ -530,7 +517,7 @@ impl CellEffectAuthority {
     }
 }
 
-/// A durable current-term applied cut, including on a follower. This permits
+/// A committed current-term applied cut, including on a follower. This permits
 /// receipt inspection and retirement of older-term producers, never new SQL
 /// execution, a linearizable query, or an S3 acknowledgement.
 pub struct CellReconciliationAuthority {
@@ -588,7 +575,7 @@ impl CellReconciliationAuthority {
         self.check()?;
         let cache = self.group.read()?;
         let position = self.leaf.last_mutation;
-        Ok(cache.hard_state.commit >= position.index.get()
+        Ok(cache.serving_commit() >= position.index.get()
             && cache
                 .entries
                 .get(&position.index.get())
@@ -599,10 +586,7 @@ impl CellReconciliationAuthority {
 
     pub fn check(&self) -> Result<(), RuntimeError> {
         let cache = self.group.read()?;
-        let current = cache
-            .group_manifest
-            .as_ref()
-            .ok_or(RuntimeError::NotReady)?;
+        let current = cache.serving_manifest().ok_or(RuntimeError::NotReady)?;
         let key = cell_routing_key(
             self.route.history.namespace,
             &self.leaf.version.history.cell,
@@ -611,12 +595,11 @@ impl CellReconciliationAuthority {
             || self.term.get() == 0
             || cache.hard_state.term != self.term.get()
             || current.position().term != self.term
-            || current.position().index.get() > cache.hard_state.commit
+            || current.position().index.get() > cache.serving_commit()
             || current.route() != &self.route
             || !cache.membership.permits_group(self.group.identity())
             || cache
-                .manifest_pins
-                .as_ref()
+                .serving_pins()
                 .and_then(|pins| pins.get(&key))
                 .is_none_or(|(leaf, _)| leaf != &self.leaf)
         {

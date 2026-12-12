@@ -44,7 +44,7 @@ impl CellCommandInvocation {
                 Repair::Placement => self.session.refresh(&previous).await,
                 Repair::Next | Repair::Backoff => self.session.retry(&previous).await,
             }
-            .map_err(|cause| self.error(CellDispatchError::Routing(cause)))?;
+            .map_err(|cause| self.error(CellDispatchError::routing(cause)))?;
             self.attempt = Some(attempt);
             self.dispatched = false;
             let member = match Box::pin(super::super::mutation_route::mutation_peer(
@@ -97,10 +97,11 @@ impl CellCommandInvocation {
                 Err(cause) if retryable(&cause) => {
                     repair = if matches!(
                         cause,
-                        CellDispatchError::Runtime(RuntimeError::NotFound)
-                            | CellDispatchError::Transport(
-                                TransportError::UnknownGroup | TransportError::StalePeer
-                            )
+                        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                            RuntimeError::NotFound
+                        ))) | CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
+                            TransportError::UnknownGroup | TransportError::StalePeer
+                        )))
                     ) {
                         Repair::Placement
                     } else {
@@ -120,7 +121,9 @@ pub(super) fn retryable(error: &CellDispatchError) -> bool {
     // that an earlier admitted command did not commit, so keep ambiguity sticky.
     if matches!(
         error,
-        CellDispatchError::Transport(TransportError::CommandOriginRefused)
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
+            TransportError::CommandOriginRefused
+        )))
     ) {
         return false;
     }
@@ -133,22 +136,22 @@ pub(super) fn retryable(error: &CellDispatchError) -> bool {
         )
     ) || matches!(
         error,
-        CellDispatchError::Execution(ExecutionError::Uncertain)
-            | CellDispatchError::Runtime(
-                RuntimeError::NotLeader
-                    | RuntimeError::NotReady
-                    | RuntimeError::NotFound
-                    | RuntimeError::DeadlineExceeded
-                    | RuntimeError::Overloaded
-                    | RuntimeError::StaleCompletion
-            )
-            | CellDispatchError::Transport(
-                TransportError::Io(_)
-                    | TransportError::Timeout
-                    | TransportError::UnknownGroup
-                    | TransportError::StalePeer
-                    | TransportError::Overloaded
-                    | TransportError::Closed
-            )
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(
+            ExecutionError::Uncertain
+        ))) | CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+            RuntimeError::NotLeader
+                | RuntimeError::NotReady
+                | RuntimeError::NotFound
+                | RuntimeError::DeadlineExceeded
+                | RuntimeError::Overloaded
+                | RuntimeError::StaleCompletion
+        ))) | CellDispatchError::Failed(DispatchFailure(DispatchFault::Transport(
+            TransportError::Io(_)
+                | TransportError::Timeout
+                | TransportError::UnknownGroup
+                | TransportError::StalePeer
+                | TransportError::Overloaded
+                | TransportError::Closed
+        )))
     )
 }

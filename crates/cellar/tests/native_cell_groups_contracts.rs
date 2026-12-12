@@ -3,13 +3,15 @@
 //! Cell-group protocol boundary tests. These do not qualify a running group.
 
 use anyhow::Result;
-use cellar::application::consensus::verification::cell_groups::*;
-use cellar::application::consensus::verification::{Catalog, CatalogOptions};
 use cellar::application::consensus::{
     ClusterId, GroupId, IncarnationId, LogIndex, LogPosition, ProposalId, Term, VersionError,
-    VersionKeys, VersionSigningKey, VersionToken, MAX_ISSUER_CLOCK_LEAD_MS,
 };
 use cellar::application::consensus::{NamespaceConfig, NamespaceId, NamespaceMode};
+use cellar::raft::hosting::{
+    VersionKeys, VersionSigningKey, VersionToken, MAX_ISSUER_CLOCK_LEAD_MS,
+};
+use cellar::raft::verification::cell_groups::*;
+use cellar::raft::verification::{Catalog, CatalogOptions};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -382,8 +384,8 @@ fn ltx_cut() -> image_fixture::Cut {
     image_fixture::Cut::new(&before, &after, 1, true, true)
 }
 
-fn image_value(image: cellar_ltx::apply::ImageState) -> cellar::application::consensus::LtxImage {
-    cellar::application::consensus::LtxImage {
+fn image_value(image: cellar_ltx::apply::ImageState) -> cellar::raft::hosting::LtxImage {
+    cellar::raft::hosting::LtxImage {
         epoch: image.epoch,
         txid: image.txid.0,
         checksum: image.checksum,
@@ -419,9 +421,8 @@ fn rehash(bytes: &mut [u8]) {
 
 #[test]
 fn envelope_rejects_wrong_cell_and_domain() {
-    use cellar::application::consensus::{
-        CellUpdate, EnvelopeLimits, GroupScope, LtxUpdate, ProtocolError,
-    };
+    use cellar::application::consensus::GroupScope;
+    use cellar::raft::hosting::{CellUpdate, EnvelopeLimits, LtxUpdate, ProtocolError};
     let cut = ltx_cut();
     assert!(cellar_ltx::ltx::decode_file(&cut.bytes).is_ok());
     let route = group_route();
@@ -517,7 +518,7 @@ fn envelope_rejects_wrong_cell_and_domain() {
 
 #[test]
 fn codec_limits_before_allocation() {
-    use cellar::application::consensus::ProtocolError;
+    use cellar::raft::hosting::ProtocolError;
     let cut = ltx_cut();
     let route = group_route();
     let limits = GroupEntryLimits::default();
@@ -615,7 +616,8 @@ fn codec_limits_before_allocation() {
 
 #[test]
 fn group_administration_roundtrips_and_golden() {
-    use cellar::application::consensus::{DiskLineage, MemberId, NodeId, ProtocolError};
+    use cellar::application::consensus::{DiskLineage, MemberId, NodeId};
+    use cellar::raft::hosting::ProtocolError;
     let route = group_route();
     let limits = GroupEntryLimits::default();
     let transition = TransitionId::new([77; 16]).unwrap();
@@ -837,7 +839,7 @@ fn group_administration_roundtrips_and_golden() {
 
 #[test]
 fn group_enrollment_contains_replayable_initial_image() {
-    use cellar::application::consensus::{ImageCommitment, ProtocolError};
+    use cellar::raft::hosting::{ImageCommitment, ProtocolError};
     use sha2::{Digest, Sha256};
     let initial = image_fixture::image(
         None,

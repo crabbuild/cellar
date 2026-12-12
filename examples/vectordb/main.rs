@@ -29,7 +29,7 @@ impl Cell for Vector {
             }
             let storage = context.storage()?;
             storage.transaction_sync(|tx| {
-                tx.sql(
+                tx.storage().sql(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS colors USING vec0(embedding float[3], label text)",
                     &[],
                 )?;
@@ -39,7 +39,7 @@ impl Cell for Vector {
                         (2, "green", "[0,255,0]"),
                         (3, "blue", "[0,0,255]"),
                     ] {
-                        tx.sql(
+                        tx.storage().sql(
                             "INSERT INTO colors(rowid,embedding,label) VALUES (?,vec_f32(?),?)",
                             &[
                                 serde_json::json!(id),

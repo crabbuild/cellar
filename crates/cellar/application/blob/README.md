@@ -105,10 +105,10 @@ after it. Temporary stages recheck the upload at indexed part publication.
 Host configuration is explicit and captured before startup:
 
 ```rust
-use cellar::bucket::{Bucket, MultipartMaintenancePolicy};
+use cellar::bucket::{open_dev_with_multipart_policy, MultipartMaintenancePolicy};
 use std::{path::Path, time::Duration};
 
-let bucket = Bucket::open_dev_with_multipart_policy(
+let bucket = open_dev_with_multipart_policy(
     Path::new("objects.sqlite"),
     MultipartMaintenancePolicy {
         upload_ttl: Some(Duration::from_secs(7 * 24 * 60 * 60)),
@@ -119,12 +119,12 @@ let bucket = Bucket::open_dev_with_multipart_policy(
 ```
 
 `upload_ttl: None` disables deadlines for new uploads only. Without a running
-host or explicit `Bucket::reap_expired_multipart` calls, physical collection
-waits; deadline checks still refuse expired operations. Wall-clock rollback
-before any expiry observation delays retirement. Deleting one large SQLite
-part still costs time proportional to its size; pass counts do not bound disk
-latency or WAL size. This internal schema cutover refuses older local upload
-layouts and requires a fresh development store; it performs no migration.
+host, physical collection waits; deadline checks still refuse expired
+operations. Wall-clock rollback before any expiry observation delays
+retirement. Deleting one large SQLite part still costs time proportional to
+its size; pass counts do not bound disk latency or WAL size. This internal
+schema cutover refuses older local upload layouts and requires a fresh
+development store; it performs no migration.
 
 S3/GCS lifecycle and custom-provider cleanup require their own qualification.
 They do not inherit the local host's maintenance guarantee.

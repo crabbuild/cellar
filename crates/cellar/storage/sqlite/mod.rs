@@ -36,12 +36,14 @@ pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};
 pub(crate) mod raft_facets;
 pub use raft_facets::FacetDatabase;
+pub(crate) mod cell_workflow;
 mod console;
 pub(crate) mod container_bindings;
 pub(crate) mod container_execution;
 pub(crate) mod container_maintenance;
 pub(crate) mod container_outbound;
 mod erase;
+pub(crate) mod event_log;
 mod event_schema;
 pub(crate) mod filesystem;
 #[cfg(test)]
@@ -1035,6 +1037,8 @@ fn finish_open(
     }
     schema(&c)?;
     filesystem::validate_existing(&c)?;
+    event_log::validate_existing(&c)?;
+    cell_workflow::validate_existing(&c)?;
     if replicated_wake {
         wake_record::initialize(&c, scope, epoch)?;
     }
@@ -2507,7 +2511,7 @@ pub(crate) fn sql_page_usage(scope: &str) -> Result<(u64, u64), String> {
     .unwrap_or_else(|| Err(format!("no db for {scope}")))
 }
 
-fn connection_page_usage(connection: &Connection) -> rusqlite::Result<(u64, u64)> {
+pub(crate) fn connection_page_usage(connection: &Connection) -> rusqlite::Result<(u64, u64)> {
     as_framework_sql(|| {
         connection
             .prepare_cached(

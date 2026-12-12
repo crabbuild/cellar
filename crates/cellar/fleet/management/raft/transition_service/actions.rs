@@ -2,7 +2,9 @@
 
 //! Execute at most one local step and one coordination step per rooted round.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::fleet_catalog::{ReopenedManagedCellGroupTransition, TransitionOperatorStep};
+use crate::raft::hosting::RaftCellsOperator;
 use cellar_logic::cell_group::GroupRoute;
 use sha2::{Digest, Sha256};
 
@@ -151,7 +153,10 @@ pub(super) async fn local(
             state.action("source-quiesced");
             return Ok(());
         }
-        if observer.group(route.history).is_ok() {
+        if RaftCellsOperator::new(observer)
+            .group(route.history)
+            .is_ok()
+        {
             state.action("quiesce-retired-source");
             cx.control
                 .quiesce_transition_source(
@@ -181,7 +186,10 @@ pub(super) async fn local(
     };
     if sources {
         let route = &cx.parents[index % cx.parents.len()];
-        if observer.group(route.history).is_ok() {
+        if RaftCellsOperator::new(observer)
+            .group(route.history)
+            .is_ok()
+        {
             let request = cx.source(
                 route,
                 if phase == Some(TransitionPhase::SealAuthorized) {
@@ -234,7 +242,7 @@ pub(super) async fn local(
             if !birth
                 .voters
                 .iter()
-                .any(|member| member.node == observer.identity().node)
+                .any(|member| member.node == RaftCellsOperator::new(observer).identity().node)
             {
                 return Ok(());
             }
@@ -267,7 +275,10 @@ pub(super) async fn local(
         }
         Some(TransitionPhase::Published) => {
             let route = &cx.children[index % cx.children.len()];
-            if observer.group(route.history).is_err() {
+            if RaftCellsOperator::new(observer)
+                .group(route.history)
+                .is_err()
+            {
                 return Ok(());
             }
             let request = RaftFleetTransitionActivationRequest {
@@ -292,15 +303,17 @@ pub(super) async fn local(
         }
         Some(TransitionPhase::Active) => {
             let route = &cx.children[index % cx.children.len()];
-            if let Ok(group) = observer.group(route.history) {
+            if let Ok(group) = RaftCellsOperator::new(observer).group(route.history) {
                 state.action("attach-child-archive");
                 group
                     .ensure_existing_archive(turn.remaining()?)
                     .await
                     .map_err(|error| match error {
-                        crate::raft::cell_groups::CellDispatchError::Runtime(
-                            crate::raft::completion::RuntimeError::Overloaded,
-                        ) => FleetCatalogError::Overloaded.into(),
+                        crate::raft::cell_groups::CellDispatchError::Failed(DispatchFailure(
+                            DispatchFault::Runtime(
+                                crate::raft::completion::RuntimeError::Overloaded,
+                            ),
+                        )) => FleetCatalogError::Overloaded.into(),
                         _ => RaftFleetFailure::from(FleetCatalogError::Unconfirmed),
                     })?;
             }

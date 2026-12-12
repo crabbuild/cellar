@@ -16,6 +16,7 @@ enum Family {
     Queue,
     QueueMetrics,
     BindingPrepare,
+    Operator,
 }
 
 pub(in crate::raft) struct CellQueryCall {
@@ -63,6 +64,7 @@ impl CellQueryCall {
             QueryAdmission::QueueOperator(_) => b"CLGCQY01".to_vec(),
             QueryAdmission::QueueMetrics(_) => b"CLGQMY01".to_vec(),
             QueryAdmission::BindingPrepare(_) => b"CLGBPQ01".to_vec(),
+            QueryAdmission::Operator(_) => b"CLGOPQ01".to_vec(),
         };
         if let Some(minimum) = self.admission.minimum() {
             if !request.consistency.is_linearizable() {
@@ -133,6 +135,10 @@ impl CellQueryCall {
         Self::decode_inner(bytes, limit, Family::BindingPrepare)
     }
 
+    pub fn decode_operator(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
+        Self::decode_inner(bytes, limit, Family::Operator)
+    }
+
     fn decode_inner(bytes: &[u8], limit: usize, family: Family) -> Result<Self, TransportError> {
         if bytes.len() > limit {
             return Err(TransportError::Limit);
@@ -144,6 +150,7 @@ impl CellQueryCall {
             Family::Queue => b"CLGCQY01",
             Family::QueueMetrics => b"CLGQMY01",
             Family::BindingPrepare => b"CLGBPQ01",
+            Family::Operator => b"CLGOPQ01",
         };
         if body.take(8)? != expected {
             return Err(TransportError::Protocol);
@@ -161,6 +168,7 @@ impl CellQueryCall {
                 Family::Queue => QueryAdmission::QueueOperator(minimum),
                 Family::QueueMetrics => QueryAdmission::QueueMetrics(minimum),
                 Family::BindingPrepare => QueryAdmission::BindingPrepare(minimum),
+                Family::Operator => QueryAdmission::Operator(minimum),
                 Family::Public => return Err(TransportError::Protocol),
             }
         };

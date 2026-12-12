@@ -6,13 +6,14 @@ use crate::{
     guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
+use cellar::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     application::consensus::command_request_digest,
+    raft::verification::sql_reply_loss_probe::{self, Arm},
     sdk::consensus::{
-        CellGroupObservation, CellHistory, CellId, CommandId, GroupHistory, LeadershipTransfer,
-        MemberId, NodeIdentity, ProcessGeneration, RaftCells,
+        CellHistory, CellId, CommandId, GroupHistory, MemberId, NodeIdentity, ProcessGeneration,
+        RaftCells,
     },
-    sql_reply_loss_probe::{self, Arm},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};
@@ -118,10 +119,10 @@ pub(super) struct Selection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SelectedOwner {
-    slot: usize,
-    member: u64,
-    term: u64,
+pub(super) struct SelectedOwner {
+    pub(super) slot: usize,
+    pub(super) member: u64,
+    pub(super) term: u64,
     process: [u8; 16],
 }
 
@@ -158,7 +159,7 @@ pub(super) fn supported(config: &Config) -> bool {
         && config.admin.is_some() == (config.mode == Mode::Managed && config.slot == 0)
 }
 
-fn selected_member(mode: Mode, slot: usize, member: u64) -> Result<MemberId> {
+pub(super) fn selected_member(mode: Mode, slot: usize, member: u64) -> Result<MemberId> {
     ensure!(slot < INITIAL_VOTERS, "invalid guest probe voter slot");
     ensure!(
         mode == Mode::Managed || member == slot as u64 + 1,
@@ -184,7 +185,7 @@ fn verify_local_member(
     identity: NodeIdentity,
 ) -> Result<()> {
     let configured = configured_node(config, config.slot)?;
-    let local = service.identity();
+    let local = RaftCellsOperator::new(service).identity();
     ensure!(
         local.node == configured.node
             && local.disk == configured.disk
@@ -209,7 +210,7 @@ async fn remote_voter(
     }
     // Managed boot chooses its process, and the fleet can permute the initial
     // member IDs. Check the selected remote voter over authenticated transport.
-    let observed = service
+    let observed = RaftCellsOperator::new(service)
         .inspect_peer_physical_inventory(configured.node, 1, TIMEOUT)
         .await?;
     let actual = observed.view.node.identity;
@@ -229,7 +230,7 @@ async fn remote_voter(
     Ok(actual)
 }
 
-async fn selected_node(
+pub(super) async fn selected_node(
     config: &Config,
     service: &RaftCells,
     owner: &SelectedOwner,
@@ -237,7 +238,7 @@ async fn selected_node(
     history: GroupHistory,
 ) -> Result<NodeIdentity> {
     let node = if owner.slot == config.slot {
-        service.identity()
+        RaftCellsOperator::new(service).identity()
     } else {
         remote_voter(config, service, owner.slot, member, history).await?
     };
@@ -248,13 +249,16 @@ async fn selected_node(
     Ok(node)
 }
 
-async fn observation(
+pub(super) async fn observation(
     config: &Config,
     service: &RaftCells,
     namespace: Namespace,
 ) -> Result<CellGroupObservation> {
     let history = namespace.group()?;
-    let observation = service.group(history)?.observe(TIMEOUT).await?;
+    let observation = RaftCellsOperator::new(service)
+        .group(history)?
+        .observe(TIMEOUT)
+        .await?;
     ensure!(
         observation.replica.scope == history,
         "unexpected guest fault group history"
@@ -294,7 +298,7 @@ impl Fault {
             "guest fault already armed"
         );
         let history = Namespace::Probe.group()?;
-        let probe = service.group(history)?;
+        let probe = RaftCellsOperator::new(service).group(history)?;
         let membership = async { Ok::<_, anyhow::Error>(probe.quorum_membership(TIMEOUT).await?) };
         let (proof, _) = tokio::try_join!(
             membership,
@@ -398,7 +402,7 @@ impl Fault {
             source: source_node,
             target: target_replica,
             history: target_history,
-            input_digest: command_request_digest(&input),
+            input_digest: Some(command_request_digest(&input)),
             durability: config.durability()?,
         };
         let armed = Armed {

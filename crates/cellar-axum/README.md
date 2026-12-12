@@ -177,7 +177,7 @@ both hosts.
 ## Validate changes
 
 Run both adapter feature modes and the counter integration tests from the
-repository root, using the target directory required by
+repository root, following
 [build guidance](../../AGENTS.md#build-and-validation):
 
 ```sh

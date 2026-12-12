@@ -94,7 +94,8 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
-RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
+RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue",
+                 "outbox-inbox", "event-stream", "event-catalog"}
 MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
@@ -193,12 +194,22 @@ def execution_id(report, name, private=None):
     return ident
 
 
+def outbox_reply_build(executions):
+    """Outbox cells cut a stream append reply, so their voters need the
+    reply-loss build. No other cell may qualify on that build."""
+    outbox = {planned["entry"] == "outbox-inbox" for planned in executions}
+    require(len(outbox) == 1, "Outbox cells run alone on the reply-loss build")
+    return True in outbox
+
+
 def voter_deployment(planned):
     """Select the application binding without changing the evidence axes."""
     kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
     deployment = {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
     if planned["entry"] == "queue":
         deployment["target"] = "queue"
+    if planned["entry"] in {"outbox-inbox", "event-stream", "event-catalog"}:
+        deployment["target"] = "events"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
     if planned.get("case") == CASE12_RETRY_PROBE:
@@ -209,16 +220,20 @@ def voter_deployment(planned):
         deployment["guest_sql_binding"] = True
     if planned.get("case") == GUEST_NAMED_PROBE or planned.get("guest_named_retry"):
         deployment["guest_named_binding"] = True
+    if planned.get("guest_queue_retry"):
+        deployment.update(target="queue", guest_queue_binding=True)
     case = planned.get("case")
     if case in BINDING_CAPACITY_OPTIONS.values():
         deployment.update(binding_capacity=True, physical_controls=True)
         if case != BINDING_CAPACITY_PROBE:
             deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
-    if queue_retry:
+    # The EventStream driver redeploys every voter onto a declared successor.
+    if queue_retry or planned["entry"] == "event-stream":
         deployment["physical_controls"] = True
-    # The Queue drivers read leases and dead letters through the signed operator.
-    if planned["entry"] in {"kv-operator-revisions", "queue"}:
+    # The Queue drivers read leases and dead letters, and the catalog driver
+    # reads EventStream catalogs, through the signed operator.
+    if planned["entry"] in {"kv-operator-revisions", "queue", "event-catalog"}:
         deployment["operator_credentials"] = True
     return deployment
 
@@ -345,6 +360,19 @@ def guest_named_retry(execution, runtime):
     return {**execution, "guest_named_retry": runtime}
 
 
+def guest_queue_retry(execution, runtime):
+    """Select a packaged guest Queue retry cell for case 4."""
+    require(runtime in GUEST_FEATURES, "Unknown guest Queue retry runtime")
+    feature = GUEST_FEATURES[runtime]
+    entry, cells, deployment = execution["entry"], execution["cells"], execution["deployment"]
+    require(entry == f"{feature}-queue" and execution["case"] == "primitives_queue_leases_ack_retry_and_dead_letter"
+            and deployment["feature"] == feature and len(cells) == 1
+            and coverage.guest_binding_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
+            and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED}),
+            f"The {runtime} Queue retry driver needs a managed or unmanaged Quorum or S3 SDK guest Queue retry cell")
+    return {**execution, "guest_queue_retry": runtime}
+
+
 def sql_probe(execution, replace):
     require(execution["entry"] == "sql-binding" and execution["scenario"] == "leader",
             "The SQL probe needs a SQL leader deployment")
@@ -467,18 +495,19 @@ def write_guest_artifact(path, data):
                     f"The report binds a different guest artifact at {path.name}. Use a new report.")
 
 
-def stage_guest(report, repository=ROOT):
+def stage_guest(report, repository=ROOT, *, binary_dir=None):
     """Prepare the Node storage application role for a source-bound physical run."""
     revision, _ = source_revision(repository)
     try:
         package = node_storage_from_revision(repository, revision)
     except (coverage.CoverageError, KeyError, tarfile.TarError) as error:
         raise RunnerError(str(error)) from error
-    return stage_guest_package(report, revision, package)
+    return stage_guest_package(report, revision, package, binary_dir=binary_dir)
 
 
-def stage_guest_package(report, revision, package, *, feature="javascript", runtime="node", provenance=None):
-    directory = report / "binaries" / feature
+def stage_guest_package(report, revision, package, *, feature="javascript", runtime="node", provenance=None,
+                        binary_dir=None):
+    directory = report / (binary_dir or Path("binaries") / feature)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "application.tar"
     manifest = {"id": f"{feature}-{runtime}-storage-application", "role": "application", "feature": feature,
@@ -495,36 +524,38 @@ def stage_guest_package(report, revision, package, *, feature="javascript", runt
     return manifest
 
 
-def stage_v8_guest(lab, image, report, revision, manifest):
+def stage_v8_guest(lab, image, report, revision, manifest, *, binary_dir=None):
     package = coverage.pack_storage(read_v8_package(lab, image), coverage.V8_STORAGE_FILES, "V8")
     coverage.verify_v8_storage(package, manifest)
     provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
         {"path": path, "sha256": digest} for path, digest in manifest.items()
     ])}
-    return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance)
+    return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance,
+                               binary_dir=binary_dir)
 
 
-def stage_python_guest(lab, image, report, revision, manifest):
+def stage_python_guest(lab, image, report, revision, manifest, *, binary_dir=None):
     package = coverage.pack_storage(read_python_package(lab, image), coverage.PYTHON_STORAGE_FILES,
                                     "CPython", limit=coverage.MAX_PYTHON_PACKAGE_BYTES)
     coverage.verify_python_storage(package, manifest)
     provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
         {"path": path, "sha256": digest} for path, digest in manifest.items()
     ])}
-    return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance)
+    return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance,
+                               binary_dir=binary_dir)
 
 
-def stage_verified_guest(lab, image, report, revision, manifest, runtime):
+def stage_verified_guest(lab, image, report, revision, manifest, runtime, *, binary_dir=None):
     """Stage the source-bound application and return its verified mount files."""
     if runtime == "V8":
-        guest = stage_v8_guest(lab, image, report, revision, manifest)
+        guest = stage_v8_guest(lab, image, report, revision, manifest, binary_dir=binary_dir)
         verify = coverage.verify_v8_storage
     elif runtime == "CPython":
-        guest = stage_python_guest(lab, image, report, revision, manifest)
+        guest = stage_python_guest(lab, image, report, revision, manifest, binary_dir=binary_dir)
         verify = coverage.verify_python_storage
     else:
         require(runtime == "Node", "Unknown guest storage runtime")
-        guest = stage_guest(report)
+        guest = stage_guest(report, binary_dir=binary_dir)
         verify = coverage.verify_node_storage
     require(guest["source_revision"] == revision, "The staged package comes from another revision")
     artifact = guest["artifact"]
@@ -552,7 +583,7 @@ def check_cells(report, directory, contexts, platform):
     return checks
 
 
-def run_execution(platform, report, planned, binaries, revision, dirty, timeout):
+def run_execution(platform, report, planned, binaries, revision, dirty, timeout, *, binary_dir=None):
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, _ = execution_slots(planned)
@@ -565,6 +596,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     guest_retry = planned.get("guest_storage_retry")
     sql_retry = planned.get("guest_sql_retry")
     named_retry = planned.get("guest_named_retry")
+    queue_retry = planned.get("guest_queue_retry")
     binding_capacity = planned["case"] in BINDING_CAPACITY_OPTIONS.values()
     if guest_retry:
         require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
@@ -578,7 +610,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     if named_retry:
         require(platform.name == "docker", f"The {named_retry} named retry driver requires Docker")
         guest_named_retry(planned, named_retry)
-    require(diagnostic or retry or leader or clock or guest_retry or sql_retry or named_retry,
+    if queue_retry:
+        require(platform.name == "docker", f"The {queue_retry} Queue retry driver requires Docker")
+        guest_queue_retry(planned, queue_retry)
+    require(diagnostic or retry or leader or clock or guest_retry or sql_retry or named_retry or queue_retry,
             f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
@@ -592,7 +627,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         _, contexts = write_plan(report, ident, planned, platform.name, revision, binaries, processes,
                                  slot_records, rustfs)
         feature = planned["deployment"]["feature"]
-        argv = [f"binaries/{feature}/test", planned["case"]]
+        argv = [str((binary_dir or Path("binaries") / feature) / "test"), planned["case"]]
         if planned["case"] in STORAGE_PROBES.values():
             argv.extend(slot["endpoints"]["public"] for slot in slot_records)
         elif binding_capacity:
@@ -644,12 +679,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         else:
             attempt["checks"] = check_cells(report, directory, contexts, platform.name)
             attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
-            if guest_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
-                attempt.update(passed=False, error=f"The {guest_retry} storage retry voters did not exit cleanly")
-            if sql_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
-                attempt.update(passed=False, error=f"The {sql_retry} SQL retry voters did not exit cleanly")
-            if named_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
-                attempt.update(passed=False, error=f"The {named_retry} named retry voters did not exit cleanly")
+            for runtime, driver in ((guest_retry, "storage"), (sql_retry, "SQL"), (named_retry, "named"),
+                                    (queue_retry, "Queue")):
+                if runtime and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                    attempt.update(passed=False, error=f"The {runtime} {driver} retry voters did not exit cleanly")
     attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
@@ -675,14 +708,19 @@ def artifact(report, path):
     return {"path": str(path.relative_to(report)), "sha256": sha_file(path)}
 
 
-def report_binaries(report, feature, revision):
+def report_binaries(report, feature, revision, binary_dir):
     require(feature in coverage.FEATURES, f"Unknown report feature {feature}")
-    directory = report / "binaries" / feature
-    binaries = {role: {"id": f"{feature}-{role}", "role": role, "source_revision": revision,
+    feature_dir = Path("binaries") / feature
+    require(binary_dir == feature_dir
+            or (binary_dir.parent == feature_dir and coverage.matches(binary_dir.name, coverage.SHA)),
+            f"Invalid staged {feature} executable directory")
+    directory = report / binary_dir
+    prefix = feature if binary_dir == feature_dir else f"{feature}-{binary_dir.name}"
+    binaries = {role: {"id": f"{prefix}-{role}", "role": role, "source_revision": revision,
                        "feature": feature, "artifact": artifact(report, directory / role)}
                 for role in ("voter", "cli", "test")}
     if feature == "native":
-        application = {**binaries["voter"], "id": "native-application", "role": "application"}
+        application = {**binaries["voter"], "id": f"{prefix}-application", "role": "application"}
     else:
         staged = coverage.read_json((directory / "application.json").read_bytes())
         require(isinstance(staged, dict) and staged.get("feature") == feature and staged.get("role") == "application"
@@ -691,7 +729,7 @@ def report_binaries(report, feature, revision):
         package = artifact(report, directory / "application.tar")
         require(staged.get("artifact") == package and package["sha256"] != binaries["voter"]["artifact"]["sha256"],
                 f"Staged {feature} application package differs")
-        application = {"id": staged["id"], "role": "application", "source_revision": revision,
+        application = {"id": f"{prefix}-application", "role": "application", "source_revision": revision,
                        "feature": feature, "artifact": package}
     return {**binaries, "application": application}
 
@@ -712,23 +750,24 @@ def assemble(report, repository=ROOT):
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
     revision = next(iter(revisions), None)
-    binaries_by_feature = {}
-    if (report / "binaries/native").is_dir():
-        binaries_by_feature["native"] = report_binaries(report, "native", revision)
+    binaries_by_dir = {}
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
         journal = artifact(report, directory / "journal.jsonl")
+        test_path = Path(attempt["argv"][0])
         for context_path in sorted(attempt["checks"]):
             context = json.loads((report / context_path).read_text())
             if context["cell"] in cited:
                 continue
             cited.add(context["cell"])
             feature = context["configuration"]["feature"]
-            if feature not in binaries_by_feature:
-                binaries_by_feature[feature] = report_binaries(report, feature, revision)
-            binaries = binaries_by_feature[feature]
-            require(context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+            binary_dir = test_path.parent
+            if binary_dir not in binaries_by_dir:
+                binaries_by_dir[binary_dir] = report_binaries(report, feature, revision, binary_dir)
+            binaries = binaries_by_dir[binary_dir]
+            require(binaries["test"]["feature"] == feature and attempt["argv"][0] == binaries["test"]["artifact"]["path"]
+                    and context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
                     f"The staged {feature} binaries differ from {context_path}")
             artifacts = report / context["artifact_prefix"]
             runs.append({"cell": context["cell"], "case": context["case"], "configuration": context["configuration"],
@@ -754,8 +793,8 @@ def assemble(report, repository=ROOT):
     value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
-             "binaries": [binary for feature in sorted(binaries_by_feature)
-                          for binary in binaries_by_feature[feature].values()],
+             "binaries": [binary for directory in sorted(binaries_by_dir)
+                          for binary in binaries_by_dir[directory].values()],
              "runs": sorted(runs, key=lambda run: run["cell"])}
     write_json(report / "report.json", value)
     return {"status": status, "inventory_cells": len(expected), "cited_cells": len(cited),
@@ -794,6 +833,8 @@ def main():
                        help="run: exercise selected packaged SQL profiles with exact child reply loss")
     retry.add_argument("--guest-named-retry", choices=GUEST_FEATURES,
                        help="run: exercise selected packaged named Fetch profiles with exact child reply loss")
+    retry.add_argument("--guest-queue-retry", choices=GUEST_FEATURES,
+                       help="run: exercise selected packaged Queue profiles with a lost publish reply")
     retry.add_argument("--guest-storage-leader", choices=GUEST_FEATURES,
                        help="run: drive selected managed packaged storage profiles through case 14's leader faults")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
@@ -825,6 +866,8 @@ def main():
                 "The compiled guest SQL retry driver requires a Docker run without --probe")
         require(args.guest_named_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
                 "The compiled guest named retry driver requires a Docker run without --probe")
+        require(args.guest_queue_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled guest Queue retry driver requires a Docker run without --probe")
         require(args.guest_storage_leader is None
                 or (args.command == "run" and args.probe is None and args.platform == "docker"),
                 "The compiled guest storage leader driver requires a Docker run without --probe")
@@ -855,7 +898,7 @@ def main():
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
         guest_batch = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry,
-                           args.guest_storage_leader))
+                           args.guest_queue_retry, args.guest_storage_leader))
         compiled_guest = guest_batch or guest_sql or guest_named
         if args.guest_retry_runtime is not None:
             runtime = args.guest_retry_runtime
@@ -866,6 +909,9 @@ def main():
         if args.guest_named_retry is not None:
             runtime = args.guest_named_retry
             executions = [guest_named_retry(execution, runtime) for execution in executions]
+        if args.guest_queue_retry is not None:
+            runtime = args.guest_queue_retry
+            executions = [guest_queue_retry(execution, runtime) for execution in executions]
         if args.guest_storage_leader is not None:
             runtime = args.guest_storage_leader
             executions = [guest_storage_leader(execution, runtime) for execution in executions]
@@ -899,10 +945,12 @@ def main():
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
         revision, dirty = source_revision()
+        binary_dir = Path("binaries") / feature
         if args.platform == "docker":
             require(None not in (args.image, args.colima_profile, args.colima_home),
                     "the Docker platform needs --image, --colima-profile and --colima-home")
             require(not dirty, "The Docker platform runs only a committed, clean source")
+            event_append_reply = outbox_reply_build(executions)
             lab = Colima(args.colima_profile, args.colima_home)
             guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
@@ -910,20 +958,23 @@ def main():
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
                                 runtime=runtime, guest_storage_retry=compiled_guest,
                                 sql_child_reply=sql_child_reply or args.guest_sql_retry is not None
-                                or args.guest_named_retry is not None)
+                                or args.guest_named_retry is not None, event_append_reply=event_append_reply)
+            binary_dir /= args.image.removeprefix("sha256:")
             package_files, application = None, None
             if feature != "native":
-                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
+                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime,
+                                                               binary_dir=binary_dir)
                 application = artifact["sha256"]
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
                                    feature=feature, application=application, runtime=runtime,
-                                   guest_storage_retry=compiled_guest)
+                                   guest_storage_retry=compiled_guest, binary_dir=binary_dir)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 deployment = voter_deployment(planned)
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              deployment, ident, args.voter_log, package_files=package_files, runtime=runtime)
+                              deployment, ident, args.voter_log, package_files=package_files, runtime=runtime,
+                              binary_dir=binary_dir)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -942,7 +993,8 @@ def main():
             ident = execution_id(report, planned["name"], private)
             selected = platform(planned, ident)
             selected.ident = ident
-            attempt = run_execution(selected, report, planned, binaries, revision, dirty, args.timeout)
+            attempt = run_execution(selected, report, planned, binaries, revision, dirty, args.timeout,
+                                    binary_dir=binary_dir)
             failed += not attempt["passed"]
             print(json.dumps({key: attempt.get(key) for key in ("execution", "passed", "exit_code", "seconds",
                                                                  "restarts", "error")}), flush=True)

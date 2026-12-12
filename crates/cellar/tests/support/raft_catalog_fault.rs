@@ -1059,6 +1059,10 @@ impl ObjectStore for Store {
             }
         }
         if path.as_ref().contains("/cell-group-archives/") {
+            // Name the read an armed gate holds: CI keeps only this output.
+            if self.group_archive_read.armed.load(Ordering::Acquire) {
+                eprintln!("group archive read at the armed gate: {path}");
+            }
             self.group_archive_read.pause().await;
         }
         let _ = READ_COUNTS.try_with(|counts| {

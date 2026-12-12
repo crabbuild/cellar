@@ -491,7 +491,7 @@ impl ReplicaLog {
     }
 
     /// Cumulative observations for this engine and its owning host, if present.
-    pub fn performance_snapshot(&self) -> crate::application::consensus::RaftPerformanceSnapshot {
+    pub fn performance_snapshot(&self) -> crate::raft::hosting::RaftPerformanceSnapshot {
         self.inner.performance.snapshot()
     }
 
@@ -2188,6 +2188,17 @@ impl Worker {
                     write.group.identity(),
                 )?;
                 grant.check_lifecycle(self.lifecycle.guard.as_ref())?;
+            }
+        }
+        // Live apply defers the file and directory syncs of the packs and
+        // extents a root references. Complete them before this batch can make
+        // that root the recovery selection.
+        for write in writes {
+            if let Some(prepared) = write.prepared_group_manifest() {
+                prepared
+                    .barriers
+                    .settle()
+                    .map_err(|e| LogError::Invalid(e.to_string()))?;
             }
         }
         // Estimates do not replace a check of the actual serialized metadata.

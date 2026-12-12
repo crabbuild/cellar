@@ -140,7 +140,7 @@ impl AuditStore {
         fleet: &str,
         actor: &str,
         operation: &str,
-        receipt: &cellar::management::StopReceipt,
+        receipt: &cellar::fleet::management::StopReceipt,
     ) -> Result<()> {
         if !receipt.domain_joined {
             return Ok(());

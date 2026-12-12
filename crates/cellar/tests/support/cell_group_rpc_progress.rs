@@ -3,6 +3,8 @@
 //! A proven callback is independent of later apply work for another cell.
 
 use super::*;
+use cellar::raft::hosting::{CellGroupControllerError, RaftCellsOperator, RaftCloseError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use sha2::{Digest, Sha256};
 use std::sync::Condvar;
 
@@ -85,7 +87,7 @@ fn hold_private_preparation(
     // Opening an extent workspace uses the same inventory directory. Arm only
     // after SQL has run so that this gate selects immutable image persistence.
     *preparation.lock().unwrap() = Some(Box::new(move || {
-        *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
             let _ = entered.send(());
             let _ = held.recv_timeout(Duration::from_secs(15));
         }));
@@ -134,7 +136,7 @@ impl Drop for DenyReopen {
 fn hold_apply(faults: &physical::Faults) -> (Release, tokio::sync::oneshot::Receiver<()>) {
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
         let _ = held.recv_timeout(Duration::from_secs(15));
     }));
@@ -373,7 +375,7 @@ async fn run_mode_with_workers(
             let group = cluster.history;
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
             if leader != 0 {
-                let handle = cluster.hosts[leader].group(group)?;
+                let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                 let status = handle.replication_status(TIMEOUT).await?;
                 handle
                     .transfer_leadership(
@@ -410,7 +412,7 @@ async fn run_mode_with_workers(
             }
             let group_hash: [u8; 32] = hash.finalize().into();
             let source_hash =
-                cellar::sdk::consensus::verification::cell_groups::cell_image_history_digest(
+                cellar::raft::verification::cell_groups::cell_image_history_digest(
                     &source_history,
                 );
             ensure!(
@@ -426,7 +428,7 @@ async fn run_mode_with_workers(
                     ..source_history.clone()
                 })
                 .find(|history| {
-                    let hash = cellar::sdk::consensus::verification::cell_groups::cell_image_history_digest(history);
+                    let hash = cellar::raft::verification::cell_groups::cell_image_history_digest(history);
                     u64::from_le_bytes(hash[..8].try_into().unwrap()) % workers as u64
                         == u64::from_le_bytes(group_hash[..8].try_into().unwrap()) % workers as u64
                 })
@@ -452,17 +454,17 @@ async fn run_mode_with_workers(
             if matches!(mode, Mode::FailedPreview | Mode::FailedCheckpointPreview) {
                 let fault = faults.clone();
                 *preparation.lock().unwrap() = Some(Box::new(move || {
-                    *fault.before_directory_sync.lock().unwrap() = Some(Box::new(|| {
+                    *fault.before_file_create.lock().unwrap() = Some(Box::new(|| {
                         panic!("injected RPC image capture task failure");
                     }));
                 }));
                 let error = other.command(&add, b"{}".to_vec(), interleaving::command(189, 1, Durability::Quorum)?).await.err().context("capture task failure acknowledged")?;
                 ensure!(error.ambiguous && error.command == interleaving::command(189, 1, Durability::Quorum)?.id, "lost original capture identity: {error:?}");
-                ensure!(matches!(error.cause.as_ref(), CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Unavailable))), "capture failure remained serving: {error:?}");
+                ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Refused(CommandFailure::Unavailable)))), "capture failure remained serving: {error:?}");
                 ensure!(captures.load(Ordering::Acquire) == 1, "capture task failure replayed callback");
-                let closed = cellar::asyncrt::timeout(TIMEOUT, cluster.hosts[0].close()).await?.err().context("fatal capture failure lost close error")?;
+                let closed = cellar::asyncrt::timeout(TIMEOUT, RaftCellsOperator::new(&cluster.hosts[0]).close()).await?.err().context("fatal capture failure lost close error")?;
                 ensure!(matches!(closed.controller.as_deref(), Some(CellGroupControllerError::Command(_))), "capture failure lost controller custody: {closed:?}");
-                let sql = cluster.hosts[0].resource_usage().sql.context("closed SQL owner")?;
+                let sql = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage().sql.context("closed SQL owner")?;
                 ensure!(sql.running_workers == 0 && sql.active_cells == 0 && sql.retained_operations == 0 && sql.retained_bytes == 0 && sql.apply_retained_operations == 0 && sql.apply_retained_bytes == 0 && sql.queued_or_running == 0 && sql.completion_reservations == 0 && sql.closing, "capture failure retained SQL work: {sql:?}");
                 expected_close = Some(closed);
                 return Ok(());
@@ -477,13 +479,13 @@ async fn run_mode_with_workers(
                     entered = cellar::asyncrt::timeout(TIMEOUT, started) => { entered??; }
                 }
                 drop(command);
-                let status = cluster.hosts[0].group(group)?.status().await?;
+                let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                 ensure!(status.applied.index == status.committed, "cancelled private image was submitted");
-                let usage = cluster.hosts[0].resource_usage().sql.context("SQL custody")?;
+                let usage = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage().sql.context("SQL custody")?;
                 ensure!(usage.active_cells == 1 && usage.retained_bytes != 0, "cancellation released entered image I/O");
-                let mut close = Box::pin(cluster.hosts[0].close());
+                let mut close = Box::pin(RaftCellsOperator::new(&cluster.hosts[0]).close());
                 ensure!(cellar::asyncrt::timeout(Duration::from_millis(30), &mut close).await.is_err(), "host close detached entered image I/O");
-                let usage = cluster.hosts[0].resource_usage().sql.context("closing SQL custody")?;
+                let usage = RaftCellsOperator::new(&cluster.hosts[0]).resource_usage().sql.context("closing SQL custody")?;
                 ensure!(usage.active_cells == 1 && usage.retained_bytes != 0, "close released physical custody before join");
                 drop(release);
                 let report = cellar::asyncrt::timeout(TIMEOUT, close).await??;
@@ -503,7 +505,7 @@ async fn run_mode_with_workers(
                     },
                     async {
                         cellar::asyncrt::timeout(TIMEOUT, started).await??;
-                        let status = cluster.hosts[0].group(group)?.status().await?;
+                        let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                         ensure!(status.applied.index == status.committed, "private image reached Raft before its persistence barrier");
                         let response = cellar::asyncrt::timeout(Duration::from_secs(1), source.query(
                             ProposalId::new([193; 16])?, &source.contract("Probe")?, vec![], QueryOptions::default(),
@@ -532,7 +534,7 @@ async fn run_mode_with_workers(
                     async {
                         let observed = async {
                             cellar::asyncrt::timeout(TIMEOUT, started).await??;
-                            let status = cluster.hosts[0].group(group)?.status().await?;
+                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                             ensure!(status.applied.index < status.committed, "held unrelated committed apply");
                             let contract = source.contract("Prepare")?;
                             let mut command = Box::pin(source.command(&contract, b"{}".to_vec(), options.clone()));
@@ -543,7 +545,7 @@ async fn run_mode_with_workers(
                                 }
                             }
                             ensure!(calls.load(Ordering::Acquire) == 1);
-                            let status = cluster.hosts[0].group(group)?.status().await?;
+                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                             ensure!(status.applied.index < status.committed, "preparation waited for group catch-up");
                             gates[0].release.notify_one();
                             ensure!(
@@ -592,7 +594,7 @@ async fn run_mode_with_workers(
                                 drop(release);
                                 cellar::asyncrt::timeout(TIMEOUT, async {
                                     loop {
-                                        let status = cluster.hosts[0].group(group)?.status().await?;
+                                        let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                                         if status.ready && status.applied.index == status.committed {
                                             break Ok::<_, anyhow::Error>(());
                                         }
@@ -609,7 +611,7 @@ async fn run_mode_with_workers(
                                     async {
                                         let observed = async {
                                             cellar::asyncrt::timeout(TIMEOUT, started).await??;
-                                            let status = cluster.hosts[0].group(group)?.status().await?;
+                                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                                             ensure!(status.applied.index < status.committed, "held unrelated committed apply");
                                             // The retained writer already contains this exact
                                             // captured checkpoint. Its settlement must not
@@ -622,7 +624,7 @@ async fn run_mode_with_workers(
                                                 gates[0].entered.notified(),
                                             ).await.with_context(|| format!("applied checkpoint settlement stalled; immutable receipt reopens={}", reopened.load(Ordering::Acquire)))?;
                                             ensure!(reopened.load(Ordering::Acquire) == 0, "checkpoint reopened an immutable receipt reader");
-                                            let status = cluster.hosts[0].group(group)?.status().await?;
+                                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                                             ensure!(status.applied.index < status.committed, "checkpoint waited for group catch-up");
                                             Ok::<_, anyhow::Error>(())
                                         }.await;
@@ -646,7 +648,7 @@ async fn run_mode_with_workers(
                     let (entered, started) = tokio::sync::oneshot::channel();
                     let (release, held) = std::sync::mpsc::sync_channel(1);
                     let release = Release(Some(release));
-                    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+                    *faults.before_file_create.lock().unwrap() = Some(Box::new(move || {
                         let _ = entered.send(());
                         let _ = held.recv_timeout(Duration::from_secs(15));
                     }));
@@ -659,7 +661,7 @@ async fn run_mode_with_workers(
                         async {
                             let observed = async {
                                 cellar::asyncrt::timeout(TIMEOUT, started).await??;
-                                let status = cluster.hosts[0].group(group)?.status().await?;
+                                let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                                 ensure!(
                                     status.applied.index < status.committed,
                                     "held committed tail"
@@ -671,7 +673,7 @@ async fn run_mode_with_workers(
                                 )
                                 .await
                                 .context("proven callback blocked by unrelated unapplied entry")?;
-                                let status = cluster.hosts[0].group(group)?.status().await?;
+                                let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
                                 ensure!(
                                     status.applied.index < status.committed,
                                     "callback waited for group catch-up"

@@ -1,10 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::application::consensus::VersionSigningKey;
-use crate::raft::cell_groups::{CellDispatchError, CellEnrollmentError, CellQueryConsistency};
+use crate::raft::cell_groups::{
+    CellDispatchError, CellEnrollmentError, CellQueryConsistency, DispatchFailure, DispatchFault,
+};
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::ExecutionError;
+use crate::raft::hosting::VersionSigningKey;
 use cellar_logic::cell_group::{CellHistory, CellId, GroupHistory};
 use cellar_logic::consensus::*;
 use std::time::Duration;
@@ -2569,7 +2571,7 @@ fn shared_enrollment_reply_binds_creation_cell_schema_and_initial_image() {
         assert_eq!(decoded.creation, original.creation);
         assert!(!decoded.ambiguous);
         assert!(matches!(decoded.cause.as_ref(),
-            CellDispatchError::Execution(ExecutionError::Refused(actual)) if actual == &failure));
+            CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(ExecutionError::Refused(actual)))) if actual == &failure));
     }
 }
 
@@ -2577,7 +2579,7 @@ fn enrollment_refusal(failure: CommandFailure, ambiguous: bool) -> CellEnrollmen
     CellEnrollmentError {
         creation: enrollment_call().request.creation,
         ambiguous,
-        cause: Box::new(CellDispatchError::Execution(ExecutionError::Refused(
+        cause: Box::new(CellDispatchError::execution(ExecutionError::Refused(
             failure,
         ))),
     }
@@ -2601,7 +2603,7 @@ fn enrollment_reply_preserves_typed_runtime_cause_and_entry_disposition() {
             let original = CellEnrollmentError {
                 creation: call.request.creation,
                 ambiguous,
-                cause: Box::new(CellDispatchError::Runtime(reason)),
+                cause: Box::new(CellDispatchError::runtime(reason)),
             };
             let bytes = enrollment::encode_result(&Err(&original), 4096).unwrap();
             let decoded = enrollment::decode_result(
@@ -2615,7 +2617,9 @@ fn enrollment_reply_preserves_typed_runtime_cause_and_entry_disposition() {
             .unwrap_err();
             assert_eq!(decoded.creation, original.creation);
             assert_eq!(decoded.ambiguous, ambiguous);
-            let CellDispatchError::Runtime(actual) = decoded.cause.as_ref() else {
+            let CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(actual))) =
+                decoded.cause.as_ref()
+            else {
                 panic!("runtime enrollment failure changed its domain");
             };
             assert_eq!(std::mem::discriminant(actual), expected);
@@ -2630,7 +2634,7 @@ fn enrollment_non_entry_reply_rejects_foreign_creation_and_malformed_disposition
     let failure = CellEnrollmentError {
         creation: call.request.creation,
         ambiguous: false,
-        cause: Box::new(CellDispatchError::Runtime(RuntimeError::NotReady)),
+        cause: Box::new(CellDispatchError::runtime(RuntimeError::NotReady)),
     };
     let bytes = enrollment::encode_result(&Err(&failure), 4096).unwrap();
     let decode = |body: &[u8]| {

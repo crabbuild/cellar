@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::{options::ParkAction, *};
+use crate::fleet::management::{
+    RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetParkStatus, RaftFleetWakeStatus,
+};
 
 pub(super) async fn execute(
     client: &http::Client,

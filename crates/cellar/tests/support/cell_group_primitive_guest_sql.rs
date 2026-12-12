@@ -295,7 +295,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         )
         .await?;
     }
-    let groups = observe_rf3(&client, &slots, token.trim(), config).await?;
+    let groups = observe_rf3(&client, &slots, token.trim(), config, &["sql"]).await?;
     ensure!(
         original_groups
             .as_ref()
@@ -358,7 +358,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
     Ok(())
 }
 
-fn hex_bytes(value: &Value, bytes: usize) -> bool {
+pub(super) fn hex_bytes(value: &Value, bytes: usize) -> bool {
     value.as_str().is_some_and(|encoded| {
         encoded.len() == bytes * 2
             && encoded

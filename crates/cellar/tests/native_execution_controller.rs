@@ -4,7 +4,7 @@
 //! These do not establish a Raft quorum, authenticate an RPC transport, or
 //! qualify the normal native Container adapter.
 use anyhow::{ensure, Result};
-use cellar::application::consensus::verification::cell_groups::cell_image_history_digest;
+use cellar::raft::verification::cell_groups::cell_image_history_digest;
 use cellar::sdk::{consensus::*, containers::*, ExecutionDomain};
 use sha2::{Digest, Sha256};
 use std::{

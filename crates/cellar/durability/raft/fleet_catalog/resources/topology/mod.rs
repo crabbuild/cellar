@@ -9,6 +9,7 @@ use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::catalog::RangeDirectory;
 use crate::raft::host::RaftPeerNodeObservation;
+use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::member_state::{JoiningMember, RepairPlan};
 use cellar_logic::consensus::{MemberId, ProposalId};
 use cellar_logic::raft_fleet::{balance_topology, TopologyGroup, TopologyPolicy, TopologyView};
@@ -269,7 +270,7 @@ impl FleetCatalog {
         transcript.update((bounds.len() as u64).to_be_bytes());
         let mut nodes = Vec::with_capacity(hosts.len());
         for (host, capacity, resources) in hosts {
-            let physical = observer
+            let physical = RaftCellsOperator::new(observer)
                 .inspect_peer_physical_inventory(
                     host.node(),
                     snapshot.revision(),

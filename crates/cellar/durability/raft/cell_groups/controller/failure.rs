@@ -2,6 +2,7 @@
 
 //! Group isolation never converts shared-engine uncertainty into availability.
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{cell_groups::CellDispatchError, storage::LogError};
 
 fn runtime(error: &RuntimeError) -> bool {
@@ -31,8 +32,10 @@ fn execution(error: &ExecutionError) -> bool {
 
 fn dispatch(error: &CellDispatchError) -> bool {
     match error {
-        CellDispatchError::Runtime(error) => runtime(error),
-        CellDispatchError::Execution(error) => execution(error),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => runtime(error),
+        CellDispatchError::Failed(DispatchFailure(DispatchFault::Execution(error))) => {
+            execution(error)
+        }
         _ => false,
     }
 }

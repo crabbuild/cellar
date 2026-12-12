@@ -10,6 +10,44 @@ use cellar_ltx::{
 };
 
 impl CellGroupApplier {
+    /// Recover the hosting path's exclusively opened per-group page store
+    /// before enabling bounded collection on its serialized apply turns.
+    /// Archive verifiers own separate stores, and transfer and reader roots on
+    /// this owner retain their page leases through each operation.
+    pub(crate) fn recover_live(
+        group: GroupLog<GroupHistory>,
+        pages: ManifestPageStore,
+        images: CellGroupApplyImages,
+        manifest_limits: ManifestLimits,
+        limits: GroupEntryLimits,
+        max_effect_rows: u32,
+    ) -> Result<(Self, PreparedGroupManifest), ExecutionError> {
+        let applier = Self::new(
+            group,
+            pages,
+            images,
+            manifest_limits,
+            limits,
+            max_effect_rows,
+        )?;
+        let root = applier.recover_selected_live()?;
+        Ok((applier, root))
+    }
+
+    /// Also used when a hosted split or recovery seed transfers its already
+    /// open physical owner to the controller instead of reopening its store.
+    pub(in crate::raft::cell_groups) fn recover_selected_live(
+        &self,
+    ) -> Result<PreparedGroupManifest, ExecutionError> {
+        let mut owner = self
+            .storage
+            .lock()
+            .map_err(|_| ExecutionError::Invalid("poisoned recovery owner"))?;
+        let (current, _) = self.recover_roots(&mut owner)?;
+        owner.collect_pages = true;
+        Ok(current)
+    }
+
     /// Verify the persisted selected root and all physical cell images. Run on
     /// the owning blocking execution domain, before starting its Raft owner.
     /// This grants no quorum or serving authority: startup still consumes the

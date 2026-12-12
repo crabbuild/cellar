@@ -11,7 +11,7 @@ use axum::{
     Extension, Json,
 };
 use base64::Engine;
-use cellar::management::{PageRequest, QueueAction, WorkflowAction};
+use cellar::fleet::management::{FilesystemRequest, PageRequest, QueueAction, WorkflowAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -168,6 +168,100 @@ pub(crate) async fn filesystem(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FilesystemCellsQuery {
+    class: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn filesystem_cells(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<FilesystemCellsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let page = fleet(&console, &principal, &id, Permission::MetadataRead)?
+        .client
+        .filesystem_cells(&query.class, query.cursor, query.limit.unwrap_or(50))
+        .await?;
+    Ok(Json(
+        serde_json::to_value(page).map_err(anyhow::Error::from)?,
+    ))
+}
+
+pub(crate) async fn filesystem_browse(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path((id, scope)): Path<(String, String)>,
+    Json(request): Json<FilesystemRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let client = &fleet(&console, &principal, &id, Permission::DataRead)?.client;
+    if !cellar_logic::cell::valid_cell_scope(&scope) || !scope.contains(':') {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid filesystem browsing scope".into(),
+        ));
+    }
+    request
+        .validate()
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let reply = client
+        .filesystem_browse(&scope, &request)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Filesystem browsing unavailable".into(),
+            )
+        })?;
+    Ok(Json(
+        serde_json::to_value(reply).map_err(anyhow::Error::from)?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WebSocketSessionsQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn websocket_sessions(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path((id, scope)): Path<(String, String)>,
+    Query(query): Query<WebSocketSessionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let client = &fleet(&console, &principal, &id, Permission::DataRead)?.client;
+    let limit = query.limit.unwrap_or(50);
+    if !cellar_logic::cell::valid_cell_scope(&scope)
+        || !scope.contains(':')
+        || !(1..=100).contains(&limit)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid WebSocket session scope or page limit".into(),
+        ));
+    }
+    let page = client
+        .websocket_sessions(&scope, query.after, limit)
+        .await
+        .map_err(|error| {
+            const REFUSAL: &str = "only shared-group cells replicate WebSocket sessions";
+            if format!("{error:#}").contains(REFUSAL) {
+                ApiError(StatusCode::BAD_REQUEST, REFUSAL.into())
+            } else {
+                ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "WebSocket session inventory unavailable".into(),
+                )
+            }
+        })?;
+    Ok(Json(page))
+}
+
 pub(crate) async fn applications(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
@@ -263,15 +357,30 @@ enum ResourceAction {
     },
     KvEdit {
         key: String,
-        edit: cellar::management::KvEdit,
+        edit: cellar::fleet::management::KvEdit,
     },
     KvDeleteIf {
         key: String,
-        condition: cellar::management::RevisionCondition,
+        condition: cellar::fleet::management::RevisionCondition,
     },
     Queue {
         operation: QueueAction,
         limit: u32,
+    },
+    BlobList {
+        #[serde(default)]
+        prefix: String,
+        cursor: Option<String>,
+        delimiter: Option<String>,
+    },
+    BlobHead {
+        key: String,
+    },
+    BlobGet {
+        key: String,
+    },
+    BlobDelete {
+        key: String,
     },
 }
 
@@ -291,7 +400,10 @@ impl ResourceAction {
             | Self::Queue {
                 operation: QueueAction::Info | QueueAction::Peek,
                 ..
-            } => Permission::DataRead,
+            }
+            | Self::BlobList { .. }
+            | Self::BlobHead { .. }
+            | Self::BlobGet { .. } => Permission::DataRead,
             _ => Permission::DataWrite,
         }
     }
@@ -301,6 +413,10 @@ impl ResourceAction {
             Self::Sql { .. } | Self::SqlMigrations { .. } => "sql",
             Self::Workflow { .. } | Self::WorkflowList { .. } => "workflow",
             Self::Queue { .. } => "queue",
+            Self::BlobList { .. }
+            | Self::BlobHead { .. }
+            | Self::BlobGet { .. }
+            | Self::BlobDelete { .. } => "blob_bucket",
             _ => "kv",
         }
     }
@@ -462,6 +578,28 @@ pub(crate) async fn resource_action(
                 .client
                 .queue(&binding.identity, operation, limit)
                 .await
+        }
+        ResourceAction::BlobList {
+            prefix,
+            cursor,
+            delimiter,
+        } => {
+            fleet
+                .client
+                .blob_list(
+                    &binding.identity,
+                    &prefix,
+                    cursor.as_deref(),
+                    delimiter.as_deref(),
+                )
+                .await
+        }
+        ResourceAction::BlobHead { key } => fleet.client.blob_head(&binding.identity, &key).await,
+        ResourceAction::BlobGet { key } => {
+            fleet.client.blob_download(&binding.identity, &key).await
+        }
+        ResourceAction::BlobDelete { key } => {
+            fleet.client.blob_delete(&binding.identity, &key).await
         }
     };
     if let Some(operation) = &mut operation {

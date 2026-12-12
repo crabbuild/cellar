@@ -40,13 +40,13 @@ impl CellGroupController {
     ) -> Result<CellQueryCall, CellDispatchError> {
         let shared = &self.handle.0;
         let (identity, deadline, bytes) = invocation.controller_admission(&shared.domain)?;
-        let mut registration = shared.registration().map_err(CellDispatchError::Runtime)?;
+        let mut registration = shared.registration().map_err(CellDispatchError::runtime)?;
         if shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+            return Err(CellDispatchError::runtime(RuntimeError::Closed));
         }
         let bytes = bytes
-            .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+            .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::runtime)?)
+            .ok_or(CellDispatchError::runtime(RuntimeError::Overloaded))?;
         let lane = invocation.lane();
         let budget = match lane {
             QueryLane::Ordinary => &shared.commands,
@@ -64,7 +64,7 @@ impl CellGroupController {
                 limits = ?budget.capacity(),
                 "query refused by the controller budget"
             );
-            CellDispatchError::Runtime(RuntimeError::Overloaded)
+            CellDispatchError::runtime(RuntimeError::Overloaded)
         })?;
         let (reply, receiver) = oneshot::channel();
         shared
@@ -81,7 +81,7 @@ impl CellGroupController {
                 }),
             })))
             .map_err(|error| {
-                CellDispatchError::Runtime(match error {
+                CellDispatchError::runtime(match error {
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
                     tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
                 })
@@ -92,7 +92,7 @@ impl CellGroupController {
                 identity,
                 deadline,
                 domain: shared.domain.clone(),
-                failure: |_, reason| CellDispatchError::Runtime(reason),
+                failure: |_, reason| CellDispatchError::runtime(reason),
             },
         })
     }

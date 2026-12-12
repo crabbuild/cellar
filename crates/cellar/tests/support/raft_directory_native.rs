@@ -3,9 +3,18 @@
 //! Shared advertised endpoints and process fences across two physical groups.
 use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
-use cellar::application::consensus::verification::{
-    cell_groups::CellGroupCheckpointError, TransportError,
+use cellar::raft::hosting::{
+    CatalogOptions, CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControlError,
+    CellGroupControllerError, CellGroupNodeLimits, CellGroupStartupError, CellRange, InitialMember,
+    InspectionError, JoiningMember, LearnerActivation, LogOpenMode, NamespaceQueryOrigin, NodeRaft,
+    NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftInspectionScanOptions,
+    RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
+    RaftNodeDirectoryOptions, RaftNodeProfile, RaftPeerNode, RaftPeerNodeObservation,
+    RaftRuntimeOptions, RaftTls, RepairPhase, RepairPlan, ReplicaLogOptions, RouteEpoch,
+    RuntimeError, TransportOptions, UnmanagedReplacementPreflight, VersionKeys, VersionSigningKey,
 };
+use cellar::raft::verification::{cell_groups::CellGroupCheckpointError, TransportError};
 use cellar::sdk::{consensus::*, *};
 use std::{
     sync::{
@@ -17,6 +26,7 @@ use std::{
 
 #[path = "raft_directory_managed.rs"]
 mod managed;
+use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use managed::Managed;
 #[path = "raft_peer_inspection_native.rs"]
 mod inspection;
@@ -320,78 +330,79 @@ impl Cluster {
             });
         }
         self.services[index] = Some(
-            node.start_raft_cells(
-                RaftCellsConfig {
-                    infrastructure: NodeRaftConfig {
-                        log,
-                        consensus: RaftRuntimeOptions {
-                            tick_interval_ms: Some(20),
+            NodeRaft::new(node)
+                .start_raft_cells(
+                    RaftCellsConfig {
+                        infrastructure: NodeRaftConfig {
+                            log,
+                            consensus: RaftRuntimeOptions {
+                                tick_interval_ms: Some(20),
+                                max_groups: GROUPS,
+                                ..Default::default()
+                            },
+                            transport: TransportOptions::default(),
+                        },
+                        catalog: catalog_options(),
+                        namespaces,
+                        groups,
+                        peers: if managed.is_some() {
+                            vec![peer.clone()]
+                        } else {
+                            self.peers.clone()
+                        },
+                        query_origins: if managed.is_none() && index == 0 {
+                            vec![NamespaceQueryOrigin {
+                                cluster: self.namespaces[0].cluster,
+                                namespace: self.namespaces[0].namespace,
+                                revision: 1,
+                                peer: self.peers[2].clone(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        command_origins: vec![],
+                        host: RaftHostOptions {
+                            managed,
                             max_groups: GROUPS,
+                            max_input_bytes: shared.dispatch.max_input_bytes,
+                            inspection_scan: RaftInspectionScanOptions {
+                                interval_ms: 20,
+                                groups_per_batch: 1,
+                                ..Default::default()
+                            },
+                            node_profile: Some(RaftNodeProfile {
+                                pool: "native".into(),
+                                region: "local".into(),
+                                zone: format!("zone-{index}"),
+                                group_capacity: GROUPS as u32,
+                                byte_capacity: storage * GROUPS as u64,
+                                bytes_per_group: storage,
+                                leader_capacity: GROUPS as u32,
+                                draining: false,
+                            }),
+                            node_directory: Some(RaftNodeDirectoryOptions {
+                                poll_ms: 20,
+                                timeout_ms: 5000,
+                                batch_nodes: 3,
+                            }),
                             ..Default::default()
                         },
-                        transport: TransportOptions::default(),
+                        shared,
                     },
-                    catalog: catalog_options(),
-                    namespaces,
-                    groups,
-                    peers: if managed.is_some() {
-                        vec![peer.clone()]
-                    } else {
-                        self.peers.clone()
+                    RaftCellsServices {
+                        recovery: None,
+                        listeners,
+                        tls: tls()?,
+                        store: self.store.clone(),
+                        application: self.applications[index].clone(),
+                        versions: VersionKeys::new(
+                            VersionSigningKey::new([31; 32], u64::MAX)?,
+                            vec![],
+                            Duration::from_secs(86400),
+                        )?,
                     },
-                    query_origins: if managed.is_none() && index == 0 {
-                        vec![NamespaceQueryOrigin {
-                            cluster: self.namespaces[0].cluster,
-                            namespace: self.namespaces[0].namespace,
-                            revision: 1,
-                            peer: self.peers[2].clone(),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    command_origins: vec![],
-                    host: RaftHostOptions {
-                        managed,
-                        max_groups: GROUPS,
-                        max_input_bytes: shared.dispatch.max_input_bytes,
-                        inspection_scan: RaftInspectionScanOptions {
-                            interval_ms: 20,
-                            groups_per_batch: 1,
-                            ..Default::default()
-                        },
-                        node_profile: Some(RaftNodeProfile {
-                            pool: "native".into(),
-                            region: "local".into(),
-                            zone: format!("zone-{index}"),
-                            group_capacity: GROUPS as u32,
-                            byte_capacity: storage * GROUPS as u64,
-                            bytes_per_group: storage,
-                            leader_capacity: GROUPS as u32,
-                            draining: false,
-                        }),
-                        node_directory: Some(RaftNodeDirectoryOptions {
-                            poll_ms: 20,
-                            timeout_ms: 5000,
-                            batch_nodes: 3,
-                        }),
-                        ..Default::default()
-                    },
-                    shared,
-                },
-                RaftCellsServices {
-                    recovery: None,
-                    listeners,
-                    tls: tls()?,
-                    store: self.store.clone(),
-                    application: self.applications[index].clone(),
-                    versions: VersionKeys::new(
-                        VersionSigningKey::new([31; 32], u64::MAX)?,
-                        vec![],
-                        Duration::from_secs(86400),
-                    )?,
-                },
-            )
-            .await?,
+                )
+                .await?,
         );
         Ok(())
     }
@@ -421,7 +432,7 @@ impl Cluster {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let result = service
+            let result = RaftCellsOperator::new(service)
                 .inspect_peer_physical_inventory(
                     peer.node,
                     revision,
@@ -443,8 +454,8 @@ impl Cluster {
             loop {
                 for index in 0..VOTERS {
                     if let Ok(service) = self.service(index) {
-                        if !service.is_closed()
-                            && service
+                        if !RaftCellsOperator::new(service).is_closed()
+                            && RaftCellsOperator::new(service)
                                 .group(self.births[group].history)?
                                 .status()
                                 .await
@@ -491,10 +502,10 @@ impl Cluster {
                 Err(error)
                     if !error.ambiguous
                         && matches!(
-                            *error.cause,
-                            CellDispatchError::Runtime(
+                            dispatch_fault(&error.cause),
+                            Some(DispatchFault::Runtime(
                                 RuntimeError::Overloaded | RuntimeError::NotLeader
-                            )
+                            ))
                         ) =>
                 {
                     tokio::time::sleep(Duration::from_millis(5)).await
@@ -532,7 +543,10 @@ impl Cluster {
             NodeOutcome::Stopped(_)
         ));
         ensure!(
-            service.close().await?.mutation_outcomes
+            RaftCellsOperator::new(&service)
+                .close()
+                .await?
+                .mutation_outcomes
                 == MutationOutcomes::NoUnresolvedLocalProducers
         );
         Ok(())
@@ -585,7 +599,7 @@ async fn activate_static_learner(
 ) -> Result<(), CellGroupStartupError> {
     let deadline = Instant::now() + activation.timeout;
     loop {
-        let result = standby
+        let result = RaftCellsOperator::new(standby)
             .activate_unmanaged_learner_group(preflight.clone(), started_at, activation.clone())
             .await;
         if !matches!(
@@ -617,7 +631,7 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
     let result = async {
         let receipt = cluster.write(0, 1, 7).await?;
         let leader = cluster.leader(0).await?;
-        let group = cluster.service(leader)?.group(cluster.births[0].history)?;
+        let group = RaftCellsOperator::new(cluster.service(leader)?).group(cluster.births[0].history)?;
         let before = group.quorum_membership(TIMEOUT).await?;
         let route = before.root().route().clone();
         let position = before.barrier();
@@ -661,7 +675,7 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let actual_standby = cluster.service(VOTERS)?.observe_node(TIMEOUT).await?;
+        let actual_standby = RaftCellsOperator::new(cluster.service(VOTERS)?).observe_node(TIMEOUT).await?;
         ensure!(observed.route == route && observed.plan == plan);
         ensure!(observed.barrier.index >= position.index);
         ensure!(observed.voters == voters && observed.learners.is_empty());
@@ -774,7 +788,7 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
         };
         let wrong_owner = cluster.service((leader + 1) % VOTERS)?;
         ensure!(matches!(
-            wrong_owner
+            RaftCellsOperator::new(wrong_owner)
                 .activate_unmanaged_learner_group(observed.clone(), started_at, activation.clone())
                 .await,
             Err(CellGroupStartupError::Refused(
@@ -789,10 +803,10 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
             Err(CellGroupStartupError::Unconfirmed(CellGroupControllerError::Checkpoint(error)))
                 if matches!(error.as_ref(), CellGroupCheckpointError::Invalid("seed unmanaged repair"))
         ), "seed admitted an unrelated repair: {rejected:?}");
-        ensure!(standby.observe_node(TIMEOUT).await?.registered_histories == 0);
+        ensure!(RaftCellsOperator::new(standby).observe_node(TIMEOUT).await?.registered_histories == 0);
         activate_static_learner(standby, &observed, started_at, activation.clone()).await?;
         activate_static_learner(standby, &observed, started_at, activation).await?;
-        let learner = standby.group(route.history)?;
+        let learner = RaftCellsOperator::new(standby).group(route.history)?;
         let seeded = learner.quorum_membership_after(started_at, TIMEOUT).await?;
         ensure!(seeded.replica().member == plan.replacement.member);
         ensure!(seeded.replica().node_identity() == observed.standby);
@@ -892,7 +906,7 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
         let leader = cluster.leader(0).await?;
         let obsolete = MemberId::new(((leader + 1) % VOTERS + 1) as u64)?;
         let history = cluster.births[0].history;
-        let group = cluster.service(leader)?.group(history)?;
+        let group = RaftCellsOperator::new(cluster.service(leader)?).group(history)?;
         let before = group.quorum_membership(TIMEOUT).await?;
         let peer = &cluster.peers[VOTERS];
         let plan = RepairPlan {
@@ -987,7 +1001,7 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
         let after_seed = cluster.write(0, 2, 5).await?;
         let through = after_seed.witness.position.index;
         ensure!(before_seed.witness.position.index < started_at && started_at < through);
-        let target = cluster.service(VOTERS)?.group(history)?;
+        let target = RaftCellsOperator::new(cluster.service(VOTERS)?).group(history)?;
         let local = target.quorum_membership_after(through, TIMEOUT).await?;
         ensure!(
             local.replica().node_identity() == preflight.standby
@@ -1071,8 +1085,7 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
             .await?;
         ensure!(replay.membership().repair_status()? == Some(proof.clone()));
         drop(replay);
-        let removed = cluster
-            .service((obsolete.get() - 1) as usize)?
+        let removed = RaftCellsOperator::new(cluster.service((obsolete.get() - 1) as usize)?)
             .group(history)?;
         ensure!(matches!(
             removed
@@ -1095,15 +1108,14 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
             .restart_with_assignment(VOTERS, Some(history))
             .await?;
         ensure!(matches!(
-            cluster
-                .service(VOTERS)?
+            RaftCellsOperator::new(cluster.service(VOTERS)?)
                 .activate_unmanaged_learner_group(preflight.clone(), started_at, activation)
                 .await,
             Err(CellGroupStartupError::Refused(
                 CellGroupControllerError::Invalid("unmanaged learner owner")
             ))
         ));
-        let target = cluster.service(VOTERS)?.group(history)?;
+        let target = RaftCellsOperator::new(cluster.service(VOTERS)?).group(history)?;
         let resumed = target
             .quorum_membership_after(proof.changed_at, TIMEOUT)
             .await?;
@@ -1157,9 +1169,9 @@ async fn native_timer_refreshes_restarted_process_across_cell_groups() -> Result
     let retired = cluster.service(target)?.clone();
     let previous = cluster.peers[target].clone();
     cluster.restart(target).await?;
-    ensure!(retired.is_closed());
+    ensure!(RaftCellsOperator::new(&retired).is_closed());
     ensure!(matches!(
-        retired.observe_node(TIMEOUT).await,
+        RaftCellsOperator::new(&retired).observe_node(TIMEOUT).await,
         Err(CommandFailure::Unavailable)
     ));
     assert_ne!(cluster.peers[target].process, previous.process);
@@ -1199,8 +1211,7 @@ async fn native_directory_outage_preserves_cached_quorum_routes() -> Result<()> 
     // Node zero accepts namespace read grants from node two. That grant is
     // insufficient for the Fleet physical-inspection protocol.
     ensure!(matches!(
-        cluster
-            .service(2)?
+        RaftCellsOperator::new(cluster.service(2)?)
             .inspect_peer_physical_inventory(cluster.peers[0].node, 1, TIMEOUT)
             .await,
         Err(InspectionError::Refused)
@@ -1296,7 +1307,7 @@ async fn native_self_view_ignores_old_revision_and_joins_superseded_host() -> Re
     cluster.store.inner.put(&key, stale.into()).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     ensure!(
-        !service.is_closed(),
+        !RaftCellsOperator::new(&service).is_closed(),
         "stale self observation closed the current owner"
     );
     cluster
@@ -1307,17 +1318,21 @@ async fn native_self_view_ignores_old_revision_and_joins_superseded_host() -> Re
     let newer = superseded_view(&original, process, revision + 100)?;
     cluster.store.inner.put(&key, newer.into()).await?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !service.is_closed() {
+        while !RaftCellsOperator::new(&service).is_closed() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await?;
     ensure!(matches!(
-        service.observe_node(TIMEOUT).await,
+        RaftCellsOperator::new(&service).observe_node(TIMEOUT).await,
         Err(CommandFailure::Unavailable)
     ));
     ensure!(
-        service.close().await?.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
+        RaftCellsOperator::new(&service)
+            .close()
+            .await?
+            .mutation_outcomes
+            == MutationOutcomes::NoUnresolvedLocalProducers
     );
     assert_eq!(cluster.write(0, 1, 1).await?.result, 1_i64.to_be_bytes());
     cluster.close().await

@@ -105,7 +105,10 @@ pub(crate) fn fetch(
         let deadline = call_scope
             .deadline_ms
             .map_or(deadline, |parent| parent.min(deadline));
-        anyhow::ensure!(deadline > now, super::RuntimeError::DeadlineExceeded);
+        anyhow::ensure!(
+            deadline > now,
+            crate::raft::completion::RuntimeError::DeadlineExceeded
+        );
         let owner = services.raft_lifecycle().application_service()?;
         let admitted = services
             .admit_outbound_fetch(&scope, name.as_deref(), &request)

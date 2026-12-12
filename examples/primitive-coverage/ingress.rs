@@ -22,7 +22,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::application::consensus::verification::cell_groups::CellImageCommitment;
+use cellar::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellar::raft::verification::cell_groups::{dispatch_fault, CellImageCommitment, DispatchFault};
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -45,6 +46,9 @@ pub struct Ingress {
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
+    effects: Option<Arc<crate::events::Effects>>,
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    event_fault: Option<cellar_primitive_coverage::event_append_reply_loss::Fault>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -67,6 +71,7 @@ impl Ingress {
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
         binding_capacity: Option<Arc<binding_capacity::Cut>>,
+        effects: Option<Arc<crate::events::Effects>>,
     ) -> anyhow::Result<Arc<Self>> {
         let standby_origin = if config.mode == Mode::Managed
             && !config.is_standby()
@@ -101,12 +106,22 @@ impl Ingress {
             started_at: Instant::now(),
             queue,
             binding_capacity,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            event_fault: effects
+                .is_some()
+                .then(|| cellar_primitive_coverage::event_append_reply_loss::Fault::new(config)),
+            effects,
             standby_origin,
             deployment,
         }))
     }
 
     fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
+        // Stateless handlers reach the events probes by name, so commands
+        // and enrollment address the same named cells.
+        if self.effects.is_some() {
+            return crate::events::probe(name);
+        }
         match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
             Some(false) if name == "p1" => binding_capacity::target(false),
             Some(true) if name == "t0" => binding_capacity::target(true),
@@ -126,7 +141,7 @@ impl Ingress {
     fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
         self.authorized(headers)?;
         match self.cells.lock().ok().and_then(|cells| cells.clone()) {
-            Some(service) if !service.is_closed() => Ok(service),
+            Some(service) if !RaftCellsOperator::new(&service).is_closed() => Ok(service),
             Some(_) => Err(failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Raft service is closed",
@@ -139,6 +154,40 @@ impl Ingress {
             )),
         }
     }
+}
+
+/// Names a dispatch failure by its public condition, or `Closed` for a runtime
+/// closed during dispatch. Replies and their checks compare these names; the
+/// error's Debug text stays diagnostic. A replica that is not ready reports the
+/// `Unavailable` refusal.
+fn dispatch_failure(error: &CellDispatchError) -> String {
+    if let Some(refusal) = error.refusal() {
+        return format!("Refused({refusal:?})");
+    }
+    let condition = if error.is_uncertain() {
+        "Uncertain"
+    } else if error.is_deadline_exceeded() {
+        "DeadlineExceeded"
+    } else if error.is_not_leader() {
+        "NotLeader"
+    } else if error.is_overloaded() {
+        "Overloaded"
+    } else if matches!(
+        dispatch_fault(error),
+        Some(DispatchFault::Runtime(RuntimeError::Closed))
+    ) {
+        // The lease-expiry probe tells fencing's closed dispatcher from internal
+        // faults. No application needs that, so only this driver names it.
+        "Closed"
+    } else {
+        match error {
+            CellDispatchError::Invalid(_) => "Invalid",
+            CellDispatchError::Registration(_) => "Registration",
+            CellDispatchError::Version(_) => "Version",
+            _ => "Failed",
+        }
+    };
+    condition.into()
 }
 
 pub(crate) fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
@@ -171,7 +220,10 @@ async fn membership(
     };
     let observed = async {
         let history = namespace.group()?;
-        let proof = service.group(history)?.quorum_membership(TIMEOUT).await?;
+        let proof = RaftCellsOperator::new(&service)
+            .group(history)?
+            .quorum_membership(TIMEOUT)
+            .await?;
         let configuration = proof.configuration();
         Ok::<_, anyhow::Error>(json!({
             "namespace": namespace.name(),
@@ -349,7 +401,7 @@ async fn command(
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
                 },
-                &format!("{:?}", error.cause),
+                &dispatch_failure(&error.cause),
                 error.ambiguous,
             ),
         },
@@ -362,6 +414,75 @@ async fn container_socket_state(
     headers: HeaderMap,
 ) -> Reply {
     probe_query(ingress, name, headers, crate::container_port::SOCKET_STATE).await
+}
+
+async fn effects_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::events::STATE).await
+}
+
+/// `POST /event-append-fault`: arm this owner's half of one cut of the
+/// probe's append to `E0`. The driver arms the source and stream leaders.
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn arm_event_append_fault(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Json(selection): Json<cellar_primitive_coverage::event_append_reply_loss::Selection>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(fault) = &ingress.event_fault else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    let armed = async {
+        let source = crate::events::probe("p0")?;
+        let armed = fault
+            .arm(&service, &source, crate::events::stream_cell()?, selection)
+            .await?;
+        Ok::<_, anyhow::Error>(serde_json::to_value(armed)?)
+    };
+    match armed.await {
+        Ok(armed) => (StatusCode::OK, Json(armed)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
+}
+
+/// `GET /event-append-fault`: this voter's witness of the armed cut.
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn event_append_fault(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(fault) = &ingress.event_fault else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    match fault
+        .evidence()
+        .and_then(|evidence| Ok(serde_json::to_value(evidence)?))
+    {
+        Ok(evidence) => (StatusCode::OK, Json(evidence)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
+}
+
+async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    match ingress
+        .effects
+        .as_ref()
+        .map(|effects| effects.observation())
+    {
+        Some(Ok(observed)) => (StatusCode::OK, Json(observed)),
+        Some(Err(error)) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+        None => failure(StatusCode::NOT_FOUND, "events target required", false),
+    }
 }
 
 async fn facet_state(
@@ -383,7 +504,7 @@ async fn probe_query(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(operation)?;
         let id = header(&headers, "x-query-id").context("x-query-id")?;
         let invocation = ProposalId::new(crate::configuration::id(id)?)?;
@@ -451,7 +572,7 @@ async fn enroll(
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             },
-            &format!("{:?}", error.cause),
+            &dispatch_failure(&error.cause),
             error.ambiguous,
         ),
     }
@@ -487,8 +608,8 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
             "slot": ingress.slot,
             "standby": ingress.standby,
             "deployment": ingress.deployment,
-            "node": hex::encode(service.identity().node.bytes()),
-            "process": hex::encode(service.identity().process.bytes()),
+            "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+            "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             "groups": groups,
         })),
     )
@@ -496,7 +617,10 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
 
 async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Result<Value> {
     let history = namespace.group()?;
-    let observed = service.group(history)?.observe(TIMEOUT).await?;
+    let observed = RaftCellsOperator::new(service)
+        .group(history)?
+        .observe(TIMEOUT)
+        .await?;
     Ok(json!({
         "namespace": namespace.name(),
         "class": namespace.class(),
@@ -571,7 +695,7 @@ async fn transfer(
             .ok_or_else(|| anyhow::anyhow!("unknown deployment namespace"))?;
         anyhow::ensure!(request.term != 0, "term must be nonzero");
         Ok((
-            service.group(selected.group()?)?,
+            RaftCellsOperator::new(&service).group(selected.group()?)?,
             MemberId::new(request.member)?,
         ))
     })();
@@ -674,7 +798,7 @@ async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderM
             "case30/clock/native",
             "case30/clock/axum",
         ];
-        let witness = cellar::application::consensus::verification::cell_groups::kv_expiry_witness(
+        let witness = cellar::raft::verification::cell_groups::kv_expiry_witness(
             &service,
             Namespace::Kv.group()?,
             &scope,
@@ -774,11 +898,11 @@ async fn capacity_observation(
         if matches!(operation.as_str(), "cut" | "source-cut") {
             let mut sample = json!({
                 "checkpoint": cut.observation()?,
-                "node": hex::encode(service.identity().node.bytes()),
-                "process": hex::encode(service.identity().process.bytes()),
+                "node": hex::encode(RaftCellsOperator::new(&service).identity().node.bytes()),
+                "process": hex::encode(RaftCellsOperator::new(&service).identity().process.bytes()),
             });
             if operation == "source-cut" {
-                let performance = service.performance();
+                let performance = RaftCellsOperator::new(&service).performance();
                 anyhow::ensure!(
                     performance.available && !performance.saturated,
                     "capacity fixture performance sample unavailable"
@@ -863,6 +987,18 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         router = router.route(
             "/fixture/binding-capacity/{operation}",
             get(capacity_observation),
+        );
+    }
+    if ingress.effects.is_some() {
+        router = router
+            .route("/sdk/{cell}/effects-state", get(effects_state))
+            .route("/observe-effects", get(observe_effects));
+    }
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    if ingress.event_fault.is_some() {
+        router = router.route(
+            "/event-append-fault",
+            get(event_append_fault).post(arm_event_append_fault),
         );
     }
     router

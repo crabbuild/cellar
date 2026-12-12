@@ -3,6 +3,7 @@
 //! Learner startup belongs to the node's retained provisioning owner.
 use super::startup::{admission_error, catalog_error};
 use super::*;
+use crate::raft::cell_groups::{DispatchFailure, DispatchFault};
 use crate::raft::{
     catalog::CatalogError,
     cell_groups::checkpoint::UnmanagedRepairSeed,
@@ -12,7 +13,7 @@ use crate::raft::{
 };
 use cellar_logic::consensus::LogIndex;
 
-impl RaftCells {
+impl RaftCellsOperator<'_> {
     /// Install and attach one catalog-selected physical learner. Success is a
     /// local durable receipt; it cannot promote the learner or grant serving.
     /// Once submitted, cancellation retains preparation and joins entered I/O.
@@ -23,39 +24,41 @@ impl RaftCells {
         activation: LearnerActivation,
     ) -> impl Future<Output = Result<FleetMembershipStatus, CellGroupStartupError>> + Send + 'static
     {
-        let admitted = (|| {
-            let (deadline, memory) = self
-                .metadata_admission(activation.timeout, 4 * 1024 * 1024)
-                .map_err(admission_error)?;
-            let host = self
-                .handle
-                .core
-                .managed
-                .clone()
-                .ok_or(CellGroupControllerError::Invalid("managed learner owner"))?;
-            let history = group
-                .binding()
-                .scope()
-                .map_err(|e| catalog_error(CatalogError::Log(e)))?;
-            if group.binding() != authorization.permit().binding()
-                || group.binding().fleet() != host.fleet()
-            {
-                return Err(CellGroupControllerError::Invalid(
-                    "managed learner capability",
-                ));
-            }
-            let directory =
-                self.handle
+        let admitted =
+            (|| {
+                let (deadline, memory) = self
+                    .cells
+                    .metadata_admission(activation.timeout, 4 * 1024 * 1024)
+                    .map_err(admission_error)?;
+                let host = self
+                    .cells
+                    .handle
                     .core
-                    .host
-                    .directory(history)
-                    .map_err(|error| match error {
-                        CellDispatchError::Runtime(error) => error.into(),
+                    .managed
+                    .clone()
+                    .ok_or(CellGroupControllerError::Invalid("managed learner owner"))?;
+                let history = group
+                    .binding()
+                    .scope()
+                    .map_err(|e| catalog_error(CatalogError::Log(e)))?;
+                if group.binding() != authorization.permit().binding()
+                    || group.binding().fleet() != host.fleet()
+                {
+                    return Err(CellGroupControllerError::Invalid(
+                        "managed learner capability",
+                    ));
+                }
+                let directory = self.cells.handle.core.host.directory(history).map_err(
+                    |error| match error {
+                        CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(
+                            error,
+                        ))) => error.into(),
                         _ => CellGroupControllerError::Invalid("learner namespace capability"),
-                    })?;
-            Ok((deadline, memory, host, history, directory))
-        })();
-        let owner = self.internal_observer();
+                    },
+                )?;
+                Ok((deadline, memory, host, history, directory))
+            })();
+        let owner = self.cells.internal_observer();
         async move {
             use CellGroupStartupError::{Refused, Unconfirmed};
             let (deadline, _memory, host, history, directory) = admitted.map_err(Refused)?;
@@ -228,9 +231,10 @@ impl RaftCells {
         };
         let admitted = (|| {
             let (deadline, memory) = self
+                .cells
                 .metadata_admission(activation.timeout, 4 * 1024 * 1024)
                 .map_err(admission_error)?;
-            let core = &self.handle.core;
+            let core = &self.cells.handle.core;
             if core.managed.is_some() || core.node != seed.standby || core.engine != seed.engine {
                 return Err(CellGroupControllerError::Invalid("unmanaged learner owner"));
             }
@@ -238,12 +242,14 @@ impl RaftCells {
                 .host
                 .directory(route.history)
                 .map_err(|error| match error {
-                    CellDispatchError::Runtime(error) => error.into(),
+                    CellDispatchError::Failed(DispatchFailure(DispatchFault::Runtime(error))) => {
+                        error.into()
+                    }
                     _ => CellGroupControllerError::Invalid("learner namespace capability"),
                 })?;
             Ok((deadline, memory, directory))
         })();
-        let owner = self.internal_observer();
+        let owner = self.cells.internal_observer();
         async move {
             use CellGroupStartupError::{Refused, Unconfirmed};
             let (deadline, _memory, directory) = admitted.map_err(Refused)?;

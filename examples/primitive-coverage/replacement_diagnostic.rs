@@ -9,10 +9,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::{
-    consensus::{verification::cell_groups::RangeDirectory, *},
-    ExecutionDomain,
+use cellar::raft::hosting::{
+    Catalog, DirectoryLimits, FleetCatalog, FleetCatalogError, FleetMovementExecutionRequest,
+    FleetMovementRequest, FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds,
+    FleetResourceRequest, JoiningMember, RaftCellsOperator, RaftNamespaceRegistration,
+    RaftPeerNode, RepairPlan,
 };
+use cellar::raft::verification::cell_groups::RangeDirectory;
+use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -178,8 +182,7 @@ async fn membership(
     };
     let observed = async {
         Ok::<_, anyhow::Error>(
-            operator
-                .observer
+            RaftCellsOperator::new(&operator.observer)
                 .group(namespace.group()?)?
                 .quorum_membership(TIMEOUT)
                 .await?,

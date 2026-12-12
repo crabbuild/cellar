@@ -535,7 +535,7 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual((len(executions), cells), (3200, 6560))
+        self.assertEqual((len(executions), cells), (3276, 6636))
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_guest_storage_probes_select_one_diagnostic_configuration(self):
@@ -639,7 +639,8 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 1)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
-                                                  guest_storage_retry=True, sql_child_reply=False)
+                                                  guest_storage_retry=True, sql_child_reply=False,
+                                                  event_append_reply=False)
                 package.assert_called_once()
                 binaries.assert_called_once()
                 visited = plans[:1] if live else plans
@@ -692,7 +693,10 @@ class PlanningTests(unittest.TestCase):
     def test_guest_named_retry_selects_the_inventory_case_with_a_qualification_image(self):
         self.assert_guest_binding_retry_driver("named", "named-cell-bindings", runner.guest_named_retry)
 
-    def assert_guest_binding_retry_driver(self, binding, entry_suffix, select):
+    def test_guest_queue_retry_selects_the_inventory_case_without_a_qualification_image(self):
+        self.assert_guest_binding_retry_driver("queue", "queue", runner.guest_queue_retry, sql_child_reply=False)
+
+    def assert_guest_binding_retry_driver(self, binding, entry_suffix, select, *, sql_child_reply=True):
         plan_key = f"guest_{binding}_retry"
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
@@ -703,7 +707,9 @@ class PlanningTests(unittest.TestCase):
                 with self.subTest(runtime=runtime, plan=plan["name"]):
                     compiled = select(plan, runtime)
                     self.assertEqual(compiled, {**plan, plan_key: runtime})
-                    self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
+                    deployment = runner.voter_deployment(compiled)
+                    self.assertTrue(deployment[f"guest_{binding}_binding"])
+                    self.assertEqual(deployment["target"], "queue" if binding == "queue" else "sql")
                     self.assertNotIn("diagnostic", compiled)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -728,7 +734,8 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(runner.main(), 0)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
-                                                  guest_storage_retry=True, sql_child_reply=True)
+                                                  guest_storage_retry=True, sql_child_reply=sql_child_reply,
+                                                  event_append_reply=False)
                 package.assert_called_once()
                 stage.assert_called_once()
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
@@ -742,6 +749,22 @@ class PlanningTests(unittest.TestCase):
 
     def test_guest_named_retry_evidence_requires_independent_verification_and_joined_voters(self):
         self.assert_guest_binding_retry_evidence("javascript-named-cell-bindings", runner.guest_named_retry)
+
+    def test_guest_queue_retry_evidence_requires_independent_verification_and_joined_voters(self):
+        self.assert_guest_binding_retry_evidence("javascript-queue", runner.guest_queue_retry)
+
+    def test_guest_queue_retry_refuses_other_queue_cells(self):
+        plan = runner.plan(self.inventory, ["javascript-queue"], ["retry"])[0]
+        cell, = plan["cells"]
+        leader = runner.plan(self.inventory, ["javascript-queue"], ["leader"])[0]
+        native = next(plan for plan in runner.plan(self.inventory, ["queue"], ["retry"])
+                      if plan["cells"][0]["configuration"]["path"] == "sdk")
+        for invalid, runtime in ((plan, "CPython"), (leader, "Node"), (native, "Node"),
+                                 ({**plan, "cells": [cell, cell]}, "Node"),
+                                 ({**plan, "case": "primitives_http_rpc_and_cross_cell_effects"}, "Node")):
+            with self.subTest(name=invalid["name"], runtime=runtime):
+                with self.assertRaisesRegex(lab.RunnerError, "guest Queue retry cell"):
+                    runner.guest_queue_retry(invalid, runtime)
 
     def assert_guest_binding_retry_evidence(self, entry, select):
         plans = runner.plan(self.inventory, [entry], ["retry"])
@@ -886,6 +909,18 @@ class PlanningTests(unittest.TestCase):
             self.assertTrue(deployment["physical_controls"])
             self.assertTrue(deployment["operator_credentials"])
             self.assertNotIn("clock_control", deployment)
+
+    def test_case5_retry_deploys_the_events_target(self):
+        for entry, redeploys, operator in (("outbox-inbox", False, False), ("event-stream", True, False),
+                                           ("event-catalog", False, True)):
+            executions = runner.plan(self.inventory, [entry], ["retry"])
+            self.assertEqual(len(executions), 16)
+            for execution in executions:
+                deployment = runner.voter_deployment(execution)
+                with self.subTest(entry):
+                    self.assertEqual(deployment["target"], "events")
+                    self.assertEqual(deployment.get("physical_controls", False), redeploys)
+                    self.assertEqual(deployment.get("operator_credentials", False), operator)
 
     def test_identified_kv_retry_has_two_stateless_paths(self):
         executions = runner.plan(self.inventory, ["kv-stateless-identity"], ["retry"])
@@ -1450,6 +1485,70 @@ class FaultControlTests(unittest.TestCase):
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "within one day"):
                 control.request_fields(encoded({**request, "offset_ms": offset}), 1)
 
+    def test_only_a_redeploy_selects_a_known_deployment(self):
+        request = {"sequence": 1, "action": "redeploy", "slot": 0, "process": "c" * 64}
+        encoded = lambda value: json.dumps(value).encode()
+        self.assertEqual(control.request_fields(encoded({**request, "selection": "successor"}), 1),
+                         ("redeploy", 0, "c" * 64, None, "successor"))
+        for selection in ("initial", None, ["successor"]):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, "Unknown deployment"):
+                control.request_fields(encoded({**request, "selection": selection}), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded(request), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded({**request, "action": "stop", "selection": "successor"}), 1)
+
+    def test_development_redeploy_stops_every_voter_before_any_starts(self):
+        events = []
+
+        class Child:
+            def __init__(self, slot):
+                self.slot, self.code = slot, None
+
+            def poll(self):
+                return self.code
+
+            def send_signal(self, number):
+                events.append(("signal", self.slot, number))
+                self.code = 0
+
+            def wait(self, timeout):
+                return self.code
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = lab.Development(Path(directory) / "private", {}, None, "managed", {"target": "events"})
+            voters = []
+            for slot in range(3):
+                config = platform.private / f"slot-{slot}.json"
+                lab.write_json(config, {"slot": slot, "target": "events"})
+                voters.append({"slot": slot, "plan": {"id": f"{slot}" * 64}, "config": config,
+                               "process": Child(slot)})
+            platform.voters = voters
+            def started(voter):
+                selection = json.loads(voter["config"].read_text())["selection"]
+                events.append(("start", voter["slot"], selection))
+                voter["process"] = Child(voter["slot"])
+
+            def waited(voter, deadline, ready, restart_exits):
+                events.append(("wait", voter["slot"], ready, restart_exits))
+            with patch.object(platform, "start", side_effect=started), \
+                    patch.object(platform, "wait", side_effect=waited):
+                with self.assertRaisesRegex(lab.RunnerError, "slot 0 of an events deployment"):
+                    platform.control_voter("redeploy", 1, "1" * 64, None, "successor")
+                with self.assertRaisesRegex(lab.RunnerError, "Only a redeploy selects"):
+                    platform.control_voter("stop", 0, "0" * 64, None, "successor")
+                self.assertEqual(events, [])
+                result = platform.control_voter("redeploy", 0, "0" * 64, None, "successor")
+        stops = [("signal", slot, signal.SIGTERM) for slot in range(3)]
+        starts = [("start", slot, "successor") for slot in range(3)]
+        waits = [("wait", slot, True, False) for slot in range(3)]
+        self.assertEqual(events, stops + starts + waits)
+        self.assertEqual(result["process"], "0" * 64)
+        timing = result["redeploy"]
+        self.assertEqual(timing["selection"], "successor")
+        self.assertLessEqual(timing["stopped_ns"], timing["started_ns"])
+        self.assertLessEqual(timing["started_ns"], timing["ready_ns"])
+
     def test_guest_mailbox_consumes_an_atomic_request_and_refuses_symlinks(self):
         class Lab:
             def run(self, script, data=None, timeout=10):
@@ -1482,8 +1581,47 @@ class DockerContractTests(unittest.TestCase):
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
 
+    def test_outbox_cells_run_alone_on_the_reply_loss_build(self):
+        outbox, sql = {"entry": "outbox-inbox"}, {"entry": "sql-binding"}
+        self.assertTrue(runner.outbox_reply_build([outbox, outbox]))
+        self.assertFalse(runner.outbox_reply_build([sql]))
+        with self.assertRaisesRegex(lab.RunnerError, "run alone on the reply-loss build"):
+            runner.outbox_reply_build([outbox, sql])
+
+    def test_native_image_build_mode_matches_the_outbox_reply_cut(self):
+        sources = {"tools/multi-raft/primitive_runner.py": "c" * 64}
+        digests = {"voter": "a" * 64, "cli": "b" * 64, "test": "d" * 64}
+        revision, qualification = "f" * 40, "0"
+
+        def image(*args):
+            if args[0] == "info":
+                return f"linux 2 8 {16 * 1024 ** 3}"
+            if args[0] == "ps":
+                return ""
+            if args[0] == "image":
+                return qualification if docker.SQL_REPLY_LOSS_LABEL in args[-2] else revision
+            path = args[-1]
+            if path.endswith(docker.MANIFEST):
+                return "\n".join(f"{digest}  {name}" for name, digest in sources.items())
+            role = next(role for role, name in docker.BINARIES.items() if path.endswith("/" + name))
+            return f"{digests[role]}  {path}"
+
+        instance = mock.Mock()
+        instance.docker.side_effect = image
+        options = (instance, "sha256:" + "1" * 64, revision, sources)
+        self.assertEqual(docker.preflight(*options), digests)
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options, event_append_reply=True)
+        qualification = "1"
+        self.assertEqual(docker.preflight(*options, event_append_reply=True), digests)
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options)
+        with self.assertRaisesRegex(lab.RunnerError, "native voter image"):
+            docker.preflight(*options, event_append_reply=True, voter_only=True)
+
     def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
         flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                 "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
                  "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
         for runtime, feature in docker.GUEST_FEATURES.items():
             for probe in (None, *flags):
@@ -1511,15 +1649,16 @@ class DockerContractTests(unittest.TestCase):
 
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
         profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2),
-                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding"), (3, 4))
+                           ("guest_storage_retry", "guest_named_binding", "guest_sql_binding", "guest_queue_binding"),
+                           (3, 4))
         for (runtime, feature), image, minimum, occupancy, probe, slots in profiles:
             with (
                 self.subTest(runtime=runtime, image=image, minimum=minimum, occupancy=occupancy,
                              probe=probe, slots=slots),
                 tempfile.TemporaryDirectory() as temporary,
             ):
-                deployment = {"feature": feature, "target": "sql", probe: True,
-                              "image": image, "minimum": minimum, "occupancy": occupancy}
+                deployment = {"feature": feature, "target": "queue" if probe == "guest_queue_binding" else "sql",
+                              probe: True, "image": image, "minimum": minimum, "occupancy": occupancy}
                 package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
                 platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
                                          "managed", deployment, "guest", package_files=package, runtime=runtime)
@@ -1537,7 +1676,8 @@ class DockerContractTests(unittest.TestCase):
                     return {"id": voter["container"], "cgroup": f"slot-{voter['slot']}"}
 
                 def operator(nodes, capacity, target):
-                    self.assertEqual((nodes, capacity, target), (["0", "1", "2"], platform.capacity, "sql"))
+                    self.assertEqual((nodes, capacity, target),
+                                     (["0", "1", "2"], platform.capacity, deployment["target"]))
                     self.assertEqual([voter["process"]["id"] for voter in platform.voters[:3]], nodes)
                     calls.append(("operator", None))
 
@@ -1691,6 +1831,52 @@ class DockerContractTests(unittest.TestCase):
         docker.require_lab_capacity(Lab(), 3)
         with self.assertRaisesRegex(lab.RunnerError, "6 CPUs and 14.5 GiB for 4 voters"):
             docker.require_lab_capacity(Lab(), 4)
+
+    def test_docker_redeploy_stops_every_voter_before_pushing_the_selection(self):
+        commands, pushed = [], []
+        containers = [char * 64 for char in "abc"]
+        states = dict.fromkeys(containers, "running")
+
+        class Lab:
+            def docker(self, *args, timeout):
+                commands.append(args)
+                if args[0] == "inspect":
+                    return "\n".join(
+                        f"{name} {states[name]} "
+                        + json.dumps({docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: str(slot)})
+                        for slot, name in enumerate(args[-3:]))
+                return "0" if args[0] == "wait" else ""
+
+            def push(self, root, files):
+                commands.append(("push",))
+                pushed.append((root, {name: json.loads(data) for name, (data, _) in files.items()}))
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "unused", "/guest", Path(directory) / "private",
+                                     "managed", {"target": "events"}, "owned")
+            platform.voters = [{"slot": slot, "container": name, "configuration": {"slot": slot},
+                                "plan": {"id": name, "voter_sha256": "v"}}
+                               for slot, name in enumerate(containers)]
+            waits = []
+            identity = lambda voter, digest: voter["plan"]
+            with patch.object(platform, "wait", side_effect=lambda voter, *args, **kwargs: waits.append(
+                    (voter["slot"], args, kwargs))), patch.object(platform, "identity", side_effect=identity):
+                states[containers[2]] = "exited"
+                with self.assertRaisesRegex(lab.RunnerError, "Slot 2 is not an owned running voter"):
+                    platform.control_voter("redeploy", 0, containers[0], None, "successor")
+                self.assertEqual([args[0] for args in commands], ["inspect"])
+                states[containers[2]] = "running"
+                commands.clear()
+                result = platform.control_voter("redeploy", 0, containers[0], None, "successor")
+        stops = [(command, name) for name in containers for command in ("stop", "wait")]
+        self.assertEqual([(args[0], args[-1]) for args in commands[1:7]], stops)
+        self.assertEqual(commands[7], ("push",))
+        self.assertEqual([args for args in commands[8:]], [("start", name) for name in containers])
+        self.assertEqual(pushed, [(platform.root, {f"slot-{slot}/config.json": {"slot": slot, "selection": "successor"}
+                                                   for slot in range(3)})])
+        self.assertEqual(waits, [(slot, (120,), {"ready": True, "restart_exits": False}) for slot in range(3)])
+        self.assertEqual(result["process"], containers[0])
+        self.assertEqual(result["redeploy"]["selection"], "successor")
 
     def test_control_checks_the_plan_container_and_network_before_acting(self):
         commands = []
@@ -2075,6 +2261,67 @@ class DockerContractTests(unittest.TestCase):
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_two_native_images_from_one_revision_keep_their_own_executables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            revision = "a" * 40
+            inventory = runner.load_inventory()
+            attempts = []
+            expected = {}
+            for entry, variant in (("sql-binding", "b" * 64), ("outbox-inbox", "c" * 64)):
+                planned = runner.plan(inventory, [entry], ["retry"])[0]
+                binary_dir = Path("binaries/native") / variant
+                files = {name: f"{entry} {role}".encode() if role != "test" else b"shared test"
+                         for role, name in docker.BINARIES.items()}
+                digests = {role: coverage.sha(files[name]) for role, name in docker.BINARIES.items()}
+
+                def copy_from_image(command, *args):
+                    if command == "cp":
+                        Path(args[1]).write_bytes(files[Path(args[0]).name])
+                    return "staging"
+
+                instance = mock.Mock()
+                instance.docker.side_effect = copy_from_image
+                instance.run.side_effect = ["", "\n".join(f"{digest}  {role}" for role, digest in digests.items())]
+                digests = docker.stage_image(instance, f"sha256:{variant}", report, "/guest/report", digests,
+                                             binary_dir=binary_dir)
+                self.assertIn(f"/guest/report/{binary_dir}", instance.run.call_args.args[0])
+                execution = Path("executions") / entry
+                prefix = execution / "artifacts"
+                (report / prefix).mkdir(parents=True)
+                for name in ("observations.json", "ledger.json"):
+                    (report / prefix / name).write_text("{}")
+                for name in ("output.log", "journal.jsonl"):
+                    (report / execution / name).write_text("fixture\n")
+                cell = planned["cells"][0]
+                case = planned["case"]
+                context = {"cell": cell["cell"], "case": case, "configuration": cell["configuration"],
+                           "binaries": digests, "artifact_prefix": str(prefix)}
+                context_path = execution / "context.json"
+                (report / context_path).write_text(json.dumps(context))
+                argv = [str(binary_dir / "test"), case, "--exact", "--test-threads=1", "--nocapture"]
+                attempts.append({"execution": entry, "cells": [cell["cell"]], "passed": True, "evidence": True,
+                                 "source_revision": revision, "exit_code": 0, "argv": argv,
+                                 "checks": {str(context_path): {"passed": True}}})
+                expected[cell["cell"]] = argv, digests
+            (report / "attempts.json").write_text(json.dumps(attempts))
+            with mock.patch.object(runner, "source_manifest", return_value={}):
+                summary = runner.assemble(report)
+            self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 2))
+            result = json.loads((report / "report.json").read_text())
+            manifests = {manifest["id"]: manifest for manifest in result["binaries"]}
+            self.assertEqual(len(manifests), 8)
+            for run in result["runs"]:
+                argv, digests = expected[run["cell"]]
+                self.assertEqual(run["command"]["argv"], argv)
+                self.assertEqual(manifests[run["binaries"]["test"]]["artifact"]["path"], argv[0])
+                self.assertEqual({role: manifests[ident]["artifact"]["sha256"]
+                                  for role, ident in run["binaries"].items()}, digests)
+            attempts[1]["argv"][0] = attempts[0]["argv"][0]
+            (report / "attempts.json").write_text(json.dumps(attempts))
+            with self.assertRaisesRegex(lab.RunnerError, "staged native binaries differ"):
+                runner.assemble(report)
+
     def test_the_report_cites_one_passing_docker_run_per_cell(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory)

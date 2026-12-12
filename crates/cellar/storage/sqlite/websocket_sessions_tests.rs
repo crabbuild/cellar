@@ -52,6 +52,45 @@ fn sessions_of_every_owner_are_listed_by_tag() -> Result<()> {
 }
 
 #[test]
+fn operator_pages_cover_every_session_without_tokens_or_attachments() -> Result<()> {
+    let db = database()?;
+    let empty = operator_page(&db, None, 2)?;
+    assert_eq!(empty["sessions"], serde_json::json!([]));
+    assert_eq!(empty["next"], serde_json::Value::Null);
+    for (id, owner) in [(9, 2), (3, 1), (5, 1)] {
+        open_in(&db, &row(id, owner, &["room"]))?;
+    }
+    set_attachment_in(&db, 5, Some(b"state"))?;
+    mark_lost_in(&db, &[9])?;
+    let first = operator_page(&db, None, 2)?;
+    assert_eq!(
+        (first["live"].as_u64(), first["lost"].as_u64()),
+        (Some(2), Some(1))
+    );
+    let sessions = first["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["3", "5"]
+    );
+    assert_eq!(sessions[1]["attachment_bytes"], 5);
+    assert_eq!(sessions[0]["owner_node"], hex::encode([1u8; 16]));
+    assert!(sessions
+        .iter()
+        .all(|s| s.get("token").is_none() && s.get("attachment").is_none()));
+    assert_eq!(first["next"], "5");
+    let second = operator_page(&db, Some(5), 2)?;
+    assert_eq!(second["sessions"][0]["id"], "9");
+    assert_eq!(second["sessions"][0]["lost"], true);
+    assert_eq!(second["next"], serde_json::Value::Null);
+    assert!(operator_page(&db, None, 0).is_err());
+    assert!(operator_page(&db, None, MAX_OPERATOR_PAGE + 1).is_err());
+    Ok(())
+}
+
+#[test]
 fn lost_sessions_leave_listings_and_refuse_updates() -> Result<()> {
     let db = database()?;
     open_in(&db, &row(5, 1, &[]))?;

@@ -2,6 +2,9 @@
 
 //! Removing a voter must not confuse joined shutdown with completed reclamation.
 use super::*;
+use cellar::raft::hosting::{
+    FleetMovementPhase, LeadershipTransfer, RaftCellsOperator, RuntimeError,
+};
 use managed_fixture::{leader, movement, seed_cells, ManagedCluster};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -82,7 +85,7 @@ async fn transfer(cluster: &ManagedCluster, target: usize) -> Result<()> {
     if source == target {
         return Ok(());
     }
-    let group = cluster.hosts[source].group(cluster.history)?;
+    let group = RaftCellsOperator::new(&cluster.hosts[source]).group(cluster.history)?;
     let member = MemberId::new(target as u64 + 1)?;
     let progress = tokio::time::timeout(TIMEOUT, async {
         loop {
@@ -127,7 +130,7 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
     let obsolete = 1;
     transfer(cluster, obsolete).await?;
     let service = cluster.hosts[obsolete].clone();
-    let group = service.group(cluster.history)?;
+    let group = RaftCellsOperator::new(&service).group(cluster.history)?;
     let cell = service.cell(seed.cells[0].clone())?;
     let store = cluster.fixtures[obsolete].store.clone();
     let _release = Release(store.clone());
@@ -192,7 +195,14 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
     })
     .await
     .context("removed runtime did not quiesce while its archive was held")??;
-    ensure!(service.resource_usage().host.controller.groups == 1);
+    ensure!(
+        RaftCellsOperator::new(&service)
+            .resource_usage()
+            .host
+            .controller
+            .groups
+            == 1
+    );
     ensure!(group
         .archive_status()?
         .is_some_and(|status| !status.stopped));
@@ -201,7 +211,7 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
     cluster.hosts.remove(obsolete);
     let mut stop = tokio::spawn(node.shutdown(ShutdownMode::Preserve));
     let sealed = tokio::time::timeout(TIMEOUT, async {
-        while !service.is_closed() {
+        while !RaftCellsOperator::new(&service).is_closed() {
             tokio::task::yield_now().await;
         }
     })
@@ -228,14 +238,14 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
     ensure!(
         closed.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers,
         "physically joined removed voter lacks producer proof: {closed:?}; resources={:?}",
-        service.resource_usage()
+        RaftCellsOperator::new(&service).resource_usage()
     );
     ensure!(closed.groups_total == 1 && closed.retained_calls_at_shutdown == 0);
     ensure!(closed
         .groups
         .iter()
         .all(|g| !g.failed && g.applied.index == g.committed));
-    ensure!(service.close().await? == closed);
+    ensure!(RaftCellsOperator::new(&service).close().await? == closed);
     ensure!(cluster.roots[obsolete].path().join("raft").is_dir());
     // Joining a removed replica neither erases its physical debt nor prevents
     // the fresh quorum from acknowledging new writes.

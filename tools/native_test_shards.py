@@ -52,7 +52,7 @@ SHARDS = (
     --bin=cellar-perf-storage --bin=cellar-primitive-coverage --bin=cellar-primitive-port-controller
     --bin=cellar-raft-counter --bin=cellar-raft-effects --bin=cellar-rpc-codegen
     --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
-    --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish
+    --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
     --test=cell_id --test=checkpoint_scheduling --test=child_execution --test=clone
     --test=committed_image --test=console --test=descriptor_admission --test=disposable_capture
@@ -99,13 +99,15 @@ SHARDS = (
     """,
     # Native host fixtures, actor to execution, and the remaining host tests.
     """
-    --test=allocator_startup --test=event_stream_policy --test=event_stream_tokens --test=native_actor
-    --test=native_artifacts --test=native_asset_hosts --test=native_assets_cache --test=native_blob
+    --test=allocator_startup --test=event_stream_policy --test=event_stream_tokens
+    --test=idle_object_requests --test=native_actor --test=native_artifacts --test=native_asset_hosts
+    --test=native_assets_cache --test=native_blob
     --test=native_body --test=native_bound_websocket --test=native_call_order --test=native_cell_limits
+    --test=native_cell_storage
     --test=native_cells --test=native_cli --test=native_concurrency --test=native_container_egress
     --test=native_container_packages --test=native_containers --test=native_counter --test=native_cron
     --test=native_daemon --test=native_dev --test=native_domains --test=native_egress
-    --test=native_event_stream --test=native_events --test=native_execution
+    --test=native_event_log --test=native_event_stream --test=native_events --test=native_execution
     --test=native_execution_controller --test=native_external_ingress --test=projection_recovery
     --test=raft_cell_group_payloads --test=supervise --test=typed_rpc_profile
     """,

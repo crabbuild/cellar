@@ -31,15 +31,16 @@ fn invocation_preference_wraps_in_manifest_routing_order() -> anyhow::Result<()>
 #[test]
 fn independent_work_keeps_discovery_behind_an_owned_callback() -> anyhow::Result<()> {
     let class = RaftClass::new("Counter", 1, [1; 32])?.durable_callbacks()?;
+    let now = 20;
     let callback = EffectSummary {
         next_alarm_unix_millis: Some(10),
         ..Default::default()
     };
-    assert!(native_callback_only(&class, callback));
+    assert!(native_callback_only(&class, callback, now));
     for independent in [
         EffectSummary::default(),
         EffectSummary {
-            next_call_unix_millis: Some(20),
+            next_call_unix_millis: Some(now),
             ..callback
         },
         EffectSummary {
@@ -59,8 +60,23 @@ fn independent_work_keeps_discovery_behind_an_owned_callback() -> anyhow::Result
             ..callback
         },
     ] {
-        assert!(!native_callback_only(&class, independent));
+        assert!(!native_callback_only(&class, independent, now));
     }
+    Ok(())
+}
+
+#[test]
+fn owned_invocation_deadline_keeps_discovery_only_once_due() -> anyhow::Result<()> {
+    let class = RaftClass::new("Counter", 1, [1; 32])?.durable_callbacks()?;
+    let owned = EffectSummary {
+        next_alarm_unix_millis: Some(10),
+        next_call_unix_millis: Some(20),
+        ..Default::default()
+    };
+    assert_eq!(
+        [19, 20].map(|now| native_callback_only(&class, owned, now)),
+        [true, false]
+    );
     Ok(())
 }
 
@@ -74,7 +90,8 @@ fn compiled_alarms_keep_discovery_behind_an_owned_callback() -> anyhow::Result<(
         EffectSummary {
             next_alarm_unix_millis: Some(10),
             ..Default::default()
-        }
+        },
+        0
     ));
     Ok(())
 }
@@ -109,10 +126,10 @@ fn kv_payload_capabilities_keep_retirement_discovery() -> anyhow::Result<()> {
         .options("callback-discovery-guard");
         application.validate_configuration(&options)?;
         let configured = application.resolve_raft_class("Counter")?;
-        assert_eq!(native_callback_only(&configured, callback), !kv);
+        assert_eq!(native_callback_only(&configured, callback, 0), !kv);
         if kv {
             let service = application.resolve_raft_class(crate::deploy::KV_CLASS)?;
-            assert!(!native_callback_only(&service, callback));
+            assert!(!native_callback_only(&service, callback, 0));
         }
     }
     Ok(())

@@ -53,8 +53,9 @@ create a packaging configuration with explicit application files:
 mkdir -p .cellar
 node --input-type=module -e '
 import {writeFileSync} from "node:fs";
+import {resolve} from "node:path";
 writeFileSync(".cellar/node-delivery.json", JSON.stringify({
-  host: process.env.CARGO_TARGET_DIR + "/debug/cellar-node-example",
+  host: resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug/cellar-node-example"),
   application: "../examples/node", entry: "dist/app.js",
   files: ["dist", "package.json", "package-lock.json", "node_modules"]
 }));'

@@ -4,6 +4,7 @@
 use super::*;
 pub(super) use crate::managed_fixture::archives::configure;
 use crate::managed_fixture::archives::{initialize, open_provisioning};
+use cellar::raft::hosting::{Catalog, CatalogOptions, RaftCellsOperator};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_dynamic_group_archives_and_joins_on_close() -> Result<()> {
@@ -76,7 +77,7 @@ async fn archived_group(rooted: bool) -> Result<()> {
         futures_util::future::try_join_all(nodes.into_iter().zip(hosts).map(
             |(node, host)| async move {
                 node.shutdown(ShutdownMode::Preserve).await?;
-                Ok::<_, anyhow::Error>(host.close().await?)
+                Ok::<_, anyhow::Error>(RaftCellsOperator::new(&host).close().await?)
             },
         ))
         .await
@@ -161,7 +162,8 @@ async fn managed_dynamic_group_requires_explicit_archive_initialization() -> Res
                     .catalog
                     .authorize_group(&cut, &cluster.history, TIMEOUT)
                     .await?;
-                host.activate_managed_initial_group(authorization, TIMEOUT)
+                RaftCellsOperator::new(host)
+                    .activate_managed_initial_group(authorization, TIMEOUT)
                     .await?;
             }
             seed_cells(&cluster.hosts, cluster.history).await?;
@@ -174,7 +176,7 @@ async fn managed_dynamic_group_requires_explicit_archive_initialization() -> Res
             .zip(&cluster.hosts)
         {
             node.shutdown(ShutdownMode::Preserve).await?;
-            host.close().await?;
+            RaftCellsOperator::new(host).close().await?;
         }
         f.domain.shutdown().await;
         work?;

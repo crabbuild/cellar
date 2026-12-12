@@ -5,12 +5,12 @@
 //! selection; the shared managed recovery stages then fence, restore, settle
 //! and retire it.
 use super::*;
-use cellar::application::consensus::verification::cell_groups::CellGroupArchiveIntent;
-use cellar::sdk::fleet_operations::{
-    FleetTransitionRecoveryIntent, RaftFleetFailure, RaftFleetStableRecoveryBasis,
-    RaftFleetStableRecoveryRequest, RaftFleetTransitionGroup as Group,
-    RaftFleetVerifiedTransitionRecovery,
+use cellar::fleet::management::{
+    RaftFleetFailure, RaftFleetStableRecoveryBasis, RaftFleetStableRecoveryRequest,
+    RaftFleetTransitionGroup as Group, RaftFleetVerifiedTransitionRecovery,
 };
+use cellar::raft::hosting::FleetTransitionRecoveryIntent;
+use cellar::raft::verification::cell_groups::CellGroupArchiveIntent;
 
 // The shared recovery driver attaches replacement voters as the managed
 // fixture principal, so the stable admission uses the same principal.
