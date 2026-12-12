@@ -240,42 +240,53 @@ async fn observe_cell_writer(
         .context("exact destination range")?
         .history;
     let expected = history::writable_group(phase, cluster.history, child);
-    let mut ready = Vec::new();
-    let mut writer = None;
-    // Run the local observations together at the same controller phase.
-    // Only the observed local leader contributes a writer for its history.
-    let observations = cluster.hosts.iter().enumerate().flat_map(|(index, host)| {
-        [cluster.history, child]
-            .into_iter()
-            .map(move |history| async move {
-                let group = match RaftCellsOperator::new(host).group(history) {
-                    Ok(group) => group,
-                    Err(RuntimeError::NotFound) => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                match group.status().await {
-                    Ok(status) if status.ready && status.leader == Some((index % 3 + 1) as u64) => {
-                        Ok(Some((history, host)))
-                    }
-                    Ok(_) | Err(RuntimeError::NotFound) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            })
-    });
-    for (group, host) in futures_util::future::try_join_all(observations)
-        .await?
-        .into_iter()
-        .flatten()
-    {
-        ready.push((group, RaftCellsOperator::new(host).identity()));
-        if Some(group) == expected {
-            writer = Some(host);
+    // Allow the expected writer to regain current-term readiness at this
+    // phase, and reject a wrong or overlapping writer at every observation.
+    let (ready, writer) = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let observations = cluster.hosts.iter().enumerate().flat_map(|(index, host)| {
+                [cluster.history, child]
+                    .into_iter()
+                    .map(move |history| async move {
+                        let group = match RaftCellsOperator::new(host).group(history) {
+                            Ok(group) => group,
+                            Err(RuntimeError::NotFound) => return Ok(None),
+                            Err(error) => return Err(error),
+                        };
+                        match group.status().await {
+                            Ok(status)
+                                if status.ready
+                                    && status.leader == Some((index % 3 + 1) as u64) =>
+                            {
+                                Ok(Some((history, host)))
+                            }
+                            Ok(_) | Err(RuntimeError::NotFound) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    })
+            });
+            let writers: Vec<_> = futures_util::future::try_join_all(observations)
+                .await?
+                .into_iter()
+                .flatten()
+                .collect();
+            if writers.is_empty() && expected.is_some() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            let ready: Vec<_> = writers
+                .iter()
+                .map(|(group, host)| (*group, RaftCellsOperator::new(host).identity()))
+                .collect();
+            ensure!(
+                ready.iter().map(|(group, _)| *group).eq(expected),
+                "writable histories after restart: {ready:?}, expected {expected:?}"
+            );
+            return Ok::<_, anyhow::Error>((ready, writers.first().map(|(_, host)| *host)));
         }
-    }
-    ensure!(
-        ready.iter().map(|(group, _)| *group).eq(expected),
-        "writable histories after restart: {ready:?}, expected {expected:?}"
-    );
+    })
+    .await
+    .with_context(|| format!("waiting for the expected writer {expected:?} after restart"))??;
     let mutation = if expected.is_some() {
         let writer = writer.context("no serving leader after controller restart")?;
         let handle = writer.cell(cell.clone())?;

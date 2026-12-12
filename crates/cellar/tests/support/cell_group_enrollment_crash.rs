@@ -219,6 +219,9 @@ async fn settled(fixture: &RuntimeCluster, route: &GroupRoute) -> Result<GroupMa
     })
     .await
     .context("voters apply the prior commit")?;
+    for runtime in &fixture.runtimes {
+        runtime.persist_root(history).await?;
+    }
     let mut roots = Vec::new();
     for voter in &fixture.cluster.voters {
         roots.push(
@@ -335,16 +338,51 @@ pub(crate) async fn enrollment_process_fixture() -> Result<()> {
             _pending.1 = Some(call);
         }
     }
-    if point != "acknowledged" {
-        tokio::time::timeout(TIMEOUT, entered).await??;
-    }
+    // Commands can apply in memory before a root publication is requested.
+    // Force that publication if the normal apply path has not reached the gate.
+    let mut publication = Box::pin(async {
+        controller::wait_for(async || {
+            Ok(fixture.runtimes[0]
+                .status(route.history)
+                .await?
+                .applied
+                .index
+                > oracle.before.position().index)
+        })
+        .await?;
+        fixture.runtimes[0].persist_root(route.history).await?;
+        Ok::<_, anyhow::Error>(())
+    });
     if point == "committed" {
+        tokio::time::timeout(TIMEOUT, async {
+            cellar::asyncrt::select! {
+                signal = entered => {
+                    signal?;
+                    Ok::<_, anyhow::Error>(())
+                },
+                result = &mut publication => {
+                    result?;
+                    anyhow::bail!("leader root publication completed before the crash gate");
+                }
+            }
+        })
+        .await
+        .context("waiting for the committed root publication cut")??;
         let status = fixture.runtimes[0].status(route.history).await?;
+        let selected = fixture.cluster.voters[0]
+            .log
+            .cell_group(&route.history)?
+            .group_manifest()?;
         ensure!(
-            status.committed > status.applied.index,
-            "the held leader publication follows the committed write"
+            status.committed > oracle.before.position().index
+                && selected.as_ref() == Some(&oracle.before),
+            "the held leader publication follows commit and preserves the previous durable root"
         );
         oracle.committed = Some(status.committed.get());
+    } else if point == "callback" {
+        tokio::time::timeout(TIMEOUT, entered)
+            .await
+            .context("waiting for the registered callback cut")??;
     }
     let expected = if stage == "creation" {
         vec!["creation:child"]
