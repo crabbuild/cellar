@@ -392,6 +392,17 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(plan.PlanError, "changed runtime inputs"):
             self.verify_evidence(self.evidence(), b"crates/unrecorded.rs\0")
 
+    def test_release_rejects_ambiguous_evidence(self):
+        self.manifest["tasks"][-1]["evidence"] = ["first.json", "second.json"]
+        with self.assertRaisesRegex(plan.PlanError, "one unambiguous"):
+            self.contract()
+
+    def test_exact_pass_rejects_concatenated_failed_or_ignored_runs(self):
+        log = "test selected ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        for extra in ("test other ... ignored\n", "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n", log):
+            with self.subTest(extra=extra), self.assertRaises(plan.PlanError):
+                plan.check_exact_pass(extra + log, "selected")
+
     def test_release_commands_repeat_every_exact_case(self):
         commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest, self.host_package)
         selected = {x[x.index("--exact") - 1] for x in commands if "--exact" in x}
@@ -435,6 +446,28 @@ class PlanTests(unittest.TestCase):
         with patch.object(plan, "git_bytes", side_effect=frozen_contract), \
                 self.assertRaisesRegex(plan.PlanError, "Primitive coverage refused: Primitive API inventory is incomplete"):
             plan.check_primitive_evidence(record, self.manifest, self.root)
+
+    def test_release_matrix_follows_frozen_inventory(self):
+        spec = importlib.util.spec_from_file_location("primitive_coverage",
+                                                      plan.ROOT / "tools/multi-raft/primitive_coverage.py")
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        contracts = {Path(path).name: (plan.ROOT / path).read_bytes() for path in plan.PRIMITIVE_CONTRACT_FILES}
+        inventory = verifier.load_contracts(contracts, plan.PRIMITIVE_CASES)
+        cells = dict(verifier.cells(inventory))
+        counts = {"entries": len(inventory["entries"]), "covered_cells": len(cells)}
+        result = plan.release_capabilities(verifier, contracts, plan.PRIMITIVE_CASES, counts)
+        self.assertEqual(set(result["contracts_sha256"]), set(contracts))
+        self.assertEqual({row["id"] for row in result["matrix"]}, set(cells))
+        for row in result["matrix"]:
+            entry, scenario, case, configuration, faults = cells[row["id"]]
+            self.assertEqual((row["entry"], row["family"], row["scenario"], row["case"],
+                              row["configuration"], row["faults"]),
+                             (entry["id"], entry["family"], scenario, case, configuration, sorted(faults)))
+        json.dumps(result, allow_nan=False)
+        for key in counts:
+            with self.assertRaisesRegex(plan.PlanError, "Incomplete primitive release matrix"):
+                plan.release_capabilities(verifier, contracts, plan.PRIMITIVE_CASES, {**counts, key: counts[key] - 1})
 
     def test_complete_profile_matrix_passes(self):
         self.verify_profile(*self.profile_fixture())
@@ -588,6 +621,9 @@ class PlanTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "Freeze qualification contract")
         self.revision = self.git("rev-parse", "HEAD")
+        executables = {role: self.put(f".cellar/bin/{role}", role) for role in
+                       ("release_test", "deployment", "primitive_test")}
+        self.executable = executables["deployment"]["sha256"]
         profile_items = {}
         for profile in self.profiles["profiles"]:
             pid = profile["id"]
@@ -603,6 +639,9 @@ class PlanTests(unittest.TestCase):
                 record["profiles"] = list(profile_items.values())
                 record["qualified_executable_sha256"] = self.executable
                 record["primitive_test_executable_sha256"] = "e" * 64
+            if task["id"] == "CG-16":
+                record.update(executables=executables, executable_sha256=executables["release_test"]["sha256"],
+                              primitive_test_executable_sha256=executables["primitive_test"]["sha256"])
             if task["id"] in {"CG-15", "CG-16", "CG-17"}:
                 record["primitive_coverage"] = primitive_report
             record_path = f'.cellar/task-{task["id"]}.json'
@@ -630,6 +669,8 @@ class PlanTests(unittest.TestCase):
             envelope = release()
             self.assertEqual(envelope["source_revision"], self.revision)
             self.assertEqual(envelope["accepted_tasks"], 17)
+            self.assertEqual(envelope["limitations"], release_record["limitations"])
+            self.assertEqual(envelope["test_executable_sha256"], executables["release_test"]["sha256"])
             self.assertEqual(envelope["task_record_sha256"], release_hash)
             self.assertEqual(envelope["qualified_executable_sha256"], self.executable)
             self.assertEqual(envelope["profiles_sha256"], self.profile_digest)
@@ -655,6 +696,10 @@ class PlanTests(unittest.TestCase):
                     printed.assert_called_once_with(
                         f"Release evidence verified for {self.revision}; only the recorded topology/load envelope is qualified.")
 
+            self.put(executables["deployment"]["path"], "changed binary")
+            with self.assertRaisesRegex(plan.PlanError, "Artifact hash mismatch"):
+                release()
+            self.put(executables["deployment"]["path"], "deployment")
             no_tests = copy.deepcopy(release_record)
             axum = next(run for run in no_tests["commands"] if run["argv"][2:5] == ["test", "-p", "cellar-axum"])
             observed = self.put(".cellar/no-axum-tests.log", "test result: ok. 0 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.00s\n")
