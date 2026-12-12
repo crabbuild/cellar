@@ -83,12 +83,7 @@ pub(crate) fn binding(index: usize) -> events::Binding {
         grant: "owner".into(),
         publish: true,
         read: true,
-        // One reader per public path, and the required reader revision 2 adds.
-        subscriptions: READERS
-            .iter()
-            .chain([&crate::streams::PINNED])
-            .map(|&name| name.into())
-            .collect(),
+        subscriptions: READERS.iter().map(|&name| name.into()).collect(),
         administer: true,
     }
 }
@@ -637,4 +632,42 @@ pub async fn invoke(context: &Context, method: &str, input: &str) -> Result<Valu
         "probe request names another events operation"
     );
     execute(context, request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar::protocol::validate_event_resources;
+
+    #[test]
+    fn stream_fixture_admits_only_declared_reader_grants() -> Result<()> {
+        for occupancy in [1, 2] {
+            let bindings = stream_bindings(occupancy);
+            for selection in [Selection::Initial, Selection::Successor] {
+                validate_event_resources(
+                    SCRIPT,
+                    &deployed(occupancy, selection),
+                    &bindings,
+                    &Default::default(),
+                    &Default::default(),
+                )?;
+            }
+        }
+        let binding = binding(0);
+        assert!(!binding
+            .subscriptions
+            .iter()
+            .any(|name| name == crate::streams::PINNED));
+        let revised = crate::streams::revised(&binding.resource);
+        assert!(revised
+            .subscriptions
+            .iter()
+            .any(|reader| reader.name == crate::streams::PINNED && reader.required));
+        assert_eq!(revised.grants.len(), 1);
+        assert!(revised.grants[0]
+            .subscriptions
+            .iter()
+            .any(|name| name == crate::streams::PINNED));
+        Ok(())
+    }
 }
