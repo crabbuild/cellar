@@ -52,7 +52,7 @@ SHARDS = (
     --bin=cellar-perf-storage --bin=cellar-primitive-coverage --bin=cellar-primitive-port-controller
     --bin=cellar-raft-counter --bin=cellar-raft-effects --bin=cellar-rpc-codegen
     --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
-    --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish
+    --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
     --test=cell_id --test=checkpoint_scheduling --test=child_execution --test=clone
     --test=committed_image --test=console --test=descriptor_admission --test=disposable_capture
