@@ -261,6 +261,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         false,
         WORKFLOW_DEFINITION,
         Some(Default::default()),
+        Arc::default(),
     )?;
     let class = cellar::deploy::workflow_class(contract::SCRIPT);
     let mut fixture = Fixture::with_application(extents, &class, application, store).await?;

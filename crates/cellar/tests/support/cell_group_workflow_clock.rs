@@ -15,6 +15,14 @@ const MAX_REWIND_MS: i64 = 5_500;
 const VOTER_CLOCK_PERIOD_MS: i64 = 10;
 const EVENT_WAIT_MS: i64 = 8_000;
 
+#[derive(Default)]
+pub(super) struct Observations {
+    absolute_sleep_deadline: AtomicI64,
+    absolute_sleep_sample: AtomicI64,
+    absolute_sleep_woke_ms: AtomicI64,
+    event_wait_started_ms: AtomicI64,
+}
+
 pub(super) struct Clock {
     wall_ms: i64,
     started: Instant,
@@ -62,10 +70,11 @@ impl Clock {
 pub(super) async fn workflow(
     steps: Step,
     signals: Arc<contract::Signals>,
+    observations: Arc<Observations>,
 ) -> Result<StructuredValue> {
     let sample = cellar::asyncrt::wall_ms();
     let candidate = sample + HORIZON_MS - 50;
-    let deadline = match signals.absolute_sleep_deadline.compare_exchange(
+    let deadline = match observations.absolute_sleep_deadline.compare_exchange(
         0,
         candidate,
         Ordering::SeqCst,
@@ -74,13 +83,13 @@ pub(super) async fn workflow(
         Ok(_) => candidate,
         Err(retained) => retained,
     };
-    signals
+    observations
         .absolute_sleep_sample
         .store(sample, Ordering::SeqCst);
     steps.sleep_until("wake", deadline as f64).await?;
     steps
         .run("after-wake", move |_| async move {
-            signals
+            observations
                 .absolute_sleep_woke_ms
                 .store(cellar::asyncrt::wall_ms(), Ordering::SeqCst);
             signals.first.fetch_add(1, Ordering::SeqCst);
@@ -92,9 +101,10 @@ pub(super) async fn workflow(
 pub(super) async fn event_workflow(
     steps: Step,
     signals: Arc<contract::Signals>,
+    observations: Arc<Observations>,
 ) -> Result<StructuredValue> {
     if signals.first.fetch_add(1, Ordering::SeqCst) == 0 {
-        signals
+        observations
             .event_wait_started_ms
             .store(cellar::asyncrt::wall_ms(), Ordering::SeqCst);
     } else {
@@ -127,13 +137,14 @@ pub(super) async fn exercise_event_wait(
     cluster: &ManagedCluster,
     group: GroupHistory,
     signals: &contract::Signals,
+    observations: &Observations,
     clock: &Clock,
 ) -> Result<()> {
     let owner = managed_fixture::leader(&cluster.hosts, group).await?;
     let follower = (owner + 1) % cluster.hosts.len();
     call_at(cluster, owner, "create", EVENT_INSTANCE).await?;
     state_at(cluster, owner, EVENT_INSTANCE, "waiting").await?;
-    let first_sample = signals.event_wait_started_ms.load(Ordering::SeqCst);
+    let first_sample = observations.event_wait_started_ms.load(Ordering::SeqCst);
     ensure!(first_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == owner as i64);
     let earliest_deadline = first_sample + EVENT_WAIT_MS;
     let latest_deadline = clock.now(owner) + EVENT_WAIT_MS;
@@ -228,13 +239,14 @@ pub(super) async fn exercise(
     cluster: &ManagedCluster,
     group: GroupHistory,
     signals: &contract::Signals,
+    observations: &Observations,
     clock: &Clock,
 ) -> Result<()> {
     call(cluster, "create", INSTANCE).await?;
     state(cluster, INSTANCE, "waiting").await?;
     let original = managed_fixture::leader(&cluster.hosts, group).await?;
-    let deadline = signals.absolute_sleep_deadline.load(Ordering::SeqCst);
-    let initial_sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+    let deadline = observations.absolute_sleep_deadline.load(Ordering::SeqCst);
+    let initial_sample = observations.absolute_sleep_sample.load(Ordering::SeqCst);
     ensure!(
         deadline > clock.now(original),
         "the initial sleep was not pending"
@@ -278,7 +290,7 @@ pub(super) async fn exercise(
     call_at(cluster, successor, "event", INSTANCE).await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
-            let sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+            let sample = observations.absolute_sleep_sample.load(Ordering::SeqCst);
             if sample >= rewound
                 && sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == successor as i64
                 && deadline - sample > HORIZON_MS
@@ -300,7 +312,7 @@ pub(super) async fn exercise(
     })
     .await
     .with_context(|| {
-        let sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+        let sample = observations.absolute_sleep_sample.load(Ordering::SeqCst);
         format!("commit the successor's replay of the pending sleep at {deadline}, last clock sample {sample}")
     })??;
     ensure!(signals.first.load(Ordering::SeqCst) == 0);
@@ -317,7 +329,7 @@ pub(super) async fn exercise(
     })
     .await
     .context("rediscover the original sleep without client traffic")?;
-    let woke_at = signals.absolute_sleep_woke_ms.load(Ordering::SeqCst);
+    let woke_at = observations.absolute_sleep_woke_ms.load(Ordering::SeqCst);
     ensure!(
         woke_at >= deadline,
         "Workflow woke at {woke_at} before {deadline}"
