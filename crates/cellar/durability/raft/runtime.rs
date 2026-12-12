@@ -79,6 +79,7 @@ const COMPLETION_SLOTS: usize = 8;
 // Reserve every physical completion slot for the complete bounded ledger.
 const SNAPSHOT_COMPLETION_BYTES: usize = 32 * 1024;
 const COMPLETION_BYTES: usize = COMPLETION_SLOTS * SNAPSHOT_COMPLETION_BYTES;
+
 // Mechanical snapshot tests inject pending peer work directly. Serving
 // traffic, including its admission budgets, belongs to CellGroupRuntime.
 #[cfg(not(test))]

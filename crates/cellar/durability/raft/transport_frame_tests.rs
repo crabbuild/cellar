@@ -2,7 +2,6 @@
 
 use super::*;
 use ::raft::prelude::Entry;
-use cellar_logic::consensus::*;
 
 fn replica(member: u64) -> ReplicaIdentity<GroupHistory> {
     ReplicaIdentity {
@@ -207,9 +206,8 @@ fn strict_header_identity_sequence_and_protocol() {
 
 #[test]
 fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
-    let physical = replica;
-    let route = Route::new_group(&physical(1), "node-1", &physical(2), "node-2", [5; 32]).unwrap();
-    assert_eq!(route.decode_group().unwrap(), (physical(1), physical(2)));
+    let route = Route::new_group(&replica(1), "node-1", &replica(2), "node-2", [5; 32]).unwrap();
+    assert_eq!(route.decode_group().unwrap(), (replica(1), replica(2)));
     let (mut request, body) = request();
     request.route = route.clone();
     let auth = PeerAuth::new([8; 32], "node-1").unwrap();
@@ -228,9 +226,9 @@ fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
     )
     .unwrap();
     let mut changed = request.clone();
-    let mut target = physical(2);
+    let mut target = replica(2);
     target.scope.incarnation = IncarnationId::new([77; 16]).unwrap();
-    let mut source = physical(1);
+    let mut source = replica(1);
     source.scope = target.scope;
     changed.route = Route::new_group(&source, "node-1", &target, "node-2", [5; 32]).unwrap();
     assert_eq!(
@@ -243,8 +241,11 @@ fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
     let mut old = serde_json::to_value(route).unwrap();
     let history = replica(1).scope;
     let legacy = serde_json::json!({
-        "cluster": history.cluster.bytes(), "namespace": history.namespace.bytes(),
-        "group": history.group.bytes(), "incarnation": history.incarnation.bytes(), "cell": "Counter:1",
+        "cluster": hex::encode(history.cluster.bytes()),
+        "namespace": hex::encode(history.namespace.bytes()),
+        "group": hex::encode(history.group.bytes()),
+        "incarnation": hex::encode(history.incarnation.bytes()),
+        "cell": "Counter:1",
     });
     old["scope"] = serde_json::json!({"kind":"Cell", "identity":legacy});
     assert!(serde_json::from_value::<Route>(old.clone()).is_err());
