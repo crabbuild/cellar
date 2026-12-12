@@ -23,6 +23,7 @@ releases the group's log write slot while its applied root settles. After the
 barriers complete, the next collected Ready can publish that exact root in
 its batch. An idle group or an ineligible Ready takes the standalone path.
 
+Native verification at `1d52fb1e6` passed all nine focused execution cases.
 The local RF3 execution fixture held a follower's manifest directory sync,
 persisted the next same-group entry on that follower, and verified both command
 receipts. Seven existing append and commit-publication controls passed, including
