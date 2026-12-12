@@ -39,3 +39,8 @@ async fn namespace_host_query_cancellation_retains_physical_join() -> anyhow::Re
 async fn namespace_host_bounds_identity_and_enrollment_deadline() -> anyhow::Result<()> {
     Box::pin(fixture::namespace_host_bounds_identity_and_enrollment_deadline()).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_primitives_survive_leader_transfer() -> anyhow::Result<()> {
+    Box::pin(fixture::local_primitives_survive_leader_transfer()).await
+}

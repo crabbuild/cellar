@@ -89,3 +89,10 @@ pub(crate) async fn reclaim_on_rustfs(rooted: bool) -> Result<()> {
     runtime_fixture::physical_log_reclamation(rooted, rustfs::store("faults-reclaim", rooted)?)
         .await
 }
+
+pub(crate) async fn local_primitives_survive_leader_transfer() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(runtime_fixture::host_local_primitives(rooted)).await?;
+    }
+    Ok(())
+}
