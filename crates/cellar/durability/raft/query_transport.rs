@@ -53,17 +53,11 @@ impl RaftTransport {
             return Err(TransportError::Overloaded);
         }
         if registry
-            .groups
-            .values()
-            .chain(registry.query_groups.values())
-            .flat_map(|route| &route.peers)
-            .any(|peer| peer.replica.node == grant.peer.node && !grant.peer.same_host(peer))
-            || registry
-                .origins
-                .iter()
-                .filter(|(other, _)| **other != key)
-                .filter_map(|(_, old)| old.peer.as_ref())
-                .any(|peer| peer.node == grant.peer.node && *peer != grant.peer)
+            .origins
+            .iter()
+            .filter(|(other, _)| **other != key)
+            .filter_map(|(_, old)| old.peer.as_ref())
+            .any(|peer| peer.node == grant.peer.node && *peer != grant.peer)
         {
             return Err(TransportError::StalePeer);
         }
@@ -129,88 +123,6 @@ impl RaftTransport {
         }
         registry.prune_pools();
         Ok(())
-    }
-
-    /// Discovery for a query-only origin. No local group or member is created.
-    /// Every destination still checks its own live membership and read proof.
-    pub fn install_query_group(&self, route: GroupRoute) -> Result<(), TransportError> {
-        let state = &self.handle.0;
-        route
-            .scope
-            .validate()
-            .map_err(|_| TransportError::Identity)?;
-        if route.revision == 0
-            || route.schema_digest == [0; 32]
-            || route.peers.is_empty()
-            || route.peers.len() > 128
-        {
-            return Err(TransportError::Identity);
-        }
-        if !matches!(
-            state.runtime.log().group(&route.scope),
-            Err(crate::raft::storage::LogError::NotFound)
-        ) {
-            return Err(TransportError::Identity);
-        }
-        let local = state.runtime.log().limits().node;
-        let mut members = BTreeSet::new();
-        let mut nodes = BTreeSet::new();
-        let physical: Vec<_> = route.peers.iter().map(RaftPeerNode::from).collect();
-        for (peer, physical) in route.peers.iter().zip(&physical) {
-            validate_peer(physical)?;
-            if peer.replica.scope != route.scope
-                || peer.replica.node == local
-                || !members.insert(peer.replica.member)
-                || !nodes.insert(peer.replica.node)
-            {
-                return Err(TransportError::Identity);
-            }
-        }
-        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
-        state.admit(&registry)?;
-        for peer in &physical {
-            registry.check_node_view(peer)?;
-            registry.check_physical_endpoint(peer)?;
-        }
-        if let Some(old) = registry.query_groups.get(&route.scope) {
-            if **old == route {
-                return Ok(());
-            }
-            if old.revision >= route.revision || old.schema_digest != route.schema_digest {
-                return Err(TransportError::StalePeer);
-            }
-        } else if registry.route_count() >= state.options.max_groups {
-            return Err(TransportError::Overloaded);
-        }
-        for peer in &physical {
-            if registry
-                .groups
-                .values()
-                .chain(
-                    registry
-                        .query_groups
-                        .iter()
-                        .filter(|(scope, _)| **scope != route.scope)
-                        .map(|(_, value)| value),
-                )
-                .flat_map(|view| &view.peers)
-                .any(|other| other.replica.node == peer.node && !peer.same_host(other))
-                || registry
-                    .origins
-                    .values()
-                    .filter_map(|grant| grant.peer.as_ref())
-                    .any(|other| other.node == peer.node && other != peer)
-            {
-                return Err(TransportError::StalePeer);
-            }
-        }
-        let starts = state.prepare_pools(&mut registry, &physical)?;
-        registry
-            .query_groups
-            .insert(route.scope.clone(), Arc::new(route));
-        registry.prune_pools();
-        drop(registry);
-        state.start_pools(starts)
     }
 }
 

@@ -91,6 +91,25 @@ pub(super) fn read_object_with_sync(
     result
 }
 
+impl State {
+    /// A root inventoried at open that recovery retired, and that no view,
+    /// reference, write or read of this owner selected since. Reclamation
+    /// could already delete it; it may hold an interrupted publication's bytes.
+    fn stale_root(&self, root: &ImageRoot) -> bool {
+        self.references_reconciled
+            && self.roots.get(root).is_some_and(|entry| {
+                !entry.retained
+                    && !entry.persisted
+                    && entry.data.is_none()
+                    && Arc::strong_count(&entry.token) == 1
+            })
+            && !self
+                .references
+                .values()
+                .any(|reference| reference.active && reference.reference.root == *root)
+    }
+}
+
 impl NodeExtentStore {
     /// Borrow an already admitted complete object without copying source chunks.
     /// Native providers write one at-most-4-MiB window; other providers retain
@@ -189,7 +208,7 @@ impl NodeExtentStore {
         write: impl FnOnce(&mut HostFile) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let exists = self.inner.state()?.objects.contains_key(&id);
-        if exists {
+        if exists && !self.discard_incomplete_object(id)? {
             return read_object_with_sync(&self.inner, id, sync, |_, _| Ok(()));
         }
         {
@@ -307,6 +326,58 @@ impl NodeExtentStore {
         Ok(error)
     }
 
+    /// A crash between exclusive creation and the file barrier can leave an
+    /// object shorter than the length its identity names. No root or reader can
+    /// accept those bytes, so delete them behind a directory barrier before
+    /// importing the same identity. Every other existing object is verified.
+    fn discard_incomplete_object(&self, id: ExtentId) -> Result<bool, StoreError> {
+        {
+            let state = self.inner.state()?;
+            let entry = state.objects.get(&id).ok_or(StoreError::Missing)?;
+            if entry.bytes >= u64::from(id.length()) || entry.read_proof.is_some() {
+                return Ok(false);
+            }
+        }
+        self.remove_synced(&self.inner.directory.join(object_name(id)))?;
+        let mut state = self.inner.state()?;
+        let entry = state.objects.remove(&id).ok_or(StoreError::Missing)?;
+        state.bytes -= entry.bytes;
+        Ok(true)
+    }
+
+    /// A crash can likewise leave an incomplete root under its content name.
+    /// Delete a stale root behind a directory barrier before staging the same
+    /// root, which then counts as newly created; verify every other root.
+    fn discard_stale_root(&self, reference: ExtentRootReference) -> Result<bool, StoreError> {
+        if !self.inner.state()?.stale_root(&reference.root) {
+            return Ok(false);
+        }
+        self.remove_synced(&self.inner.directory.join(root_name(reference.root)))?;
+        let mut state = self.inner.state()?;
+        let entry = state
+            .roots
+            .remove(&reference.root)
+            .ok_or(StoreError::Missing)?;
+        state.bytes -= entry.bytes;
+        state.root_extents -= entry.slots;
+        state.reclaim_scan_needed = true;
+        Ok(true)
+    }
+
+    /// An uncertain deletion barrier keeps the charge and quarantines the owner.
+    fn remove_synced(&self, path: &Path) -> Result<(), StoreError> {
+        if let Err(error) = self
+            .inner
+            .filesystem
+            .remove_file(path)
+            .and_then(|()| self.inner.filesystem.sync_all(&self.inner.directory))
+        {
+            self.inner.quarantine();
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Persist authenticated metadata without claiming that missing data is
     /// durable locally. Use the returned view for exact-root reads only.
     pub fn stage_root(&self, manifest: ExtentManifest) -> Result<RootView, StoreError> {
@@ -322,7 +393,11 @@ impl NodeExtentStore {
     pub fn stage_transient_root(&self, manifest: ExtentManifest) -> Result<RootView, StoreError> {
         let operation = self.begin()?;
         let result = (|| {
-            let existed = self.inner.state()?.roots.contains_key(&manifest.root());
+            let existed = {
+                let state = self.inner.state()?;
+                // Staging deletes a stale root and creates it again.
+                state.roots.contains_key(&manifest.root()) && !state.stale_root(&manifest.root())
+            };
             let view = self.stage_inner(manifest)?;
             if !existed {
                 self.inner
@@ -509,7 +584,8 @@ impl NodeExtentStore {
         let bytes = manifest.encode()?;
         let reference = ExtentRootReference::new(manifest.root(), bytes.len() as u32)?;
         let path = self.inner.directory.join(root_name(reference.root));
-        let exists = self.inner.state()?.roots.contains_key(&reference.root);
+        let exists = self.inner.state()?.roots.contains_key(&reference.root)
+            && !self.discard_stale_root(reference)?;
         if exists {
             let data = match sync {
                 DirectorySync::Immediate => self.read_root_synced(reference)?,

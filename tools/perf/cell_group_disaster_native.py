@@ -42,6 +42,7 @@ class NativePlatform:
         self.endpoint = f'http://127.0.0.1:{store_port}'
         self.store_port = store_port
         self.processes, self.volumes, self.peaks, self.store = {}, set(), {}, None
+        self.secrets = []
         (self.root / 'volumes').mkdir(parents=True, exist_ok=True)
 
     # -- addressing ------------------------------------------------------
@@ -53,6 +54,7 @@ class NativePlatform:
 
     # -- storage ---------------------------------------------------------
     def start_store(self, config):
+        self.secrets = [config[key] for key in ('access', 'secret', 'token') if key in config]
         data = self.root / 'rustfs'
         data.mkdir()
         env = {**os.environ, 'RUSTFS_ACCESS_KEY': config['access'], 'RUSTFS_SECRET_KEY': config['secret']}
@@ -151,6 +153,11 @@ class NativePlatform:
         return {'joined': code is not None, 'exit_code': -1 if code is None else code, 'oom_killed': False}
 
     # -- managed roles ---------------------------------------------------
+    def redact(self, text):
+        for secret in self.secrets:
+            text = text.replace(secret, '[REDACTED]')
+        return text
+
     def physical_host(self, generation):
         """A declared host per generation, as the managed fixture simulates nodes.
 
@@ -192,7 +199,14 @@ class NativePlatform:
         require(row['process'] is None or row['process'].poll() is not None, 'native voter already running')
         row['process'] = self.spawn_managed(row['name'], 'managed-node', row['volume'], config)
 
-    def managed_operator(self, mode, body):
+    def managed_volume(self, generation, name):
+        return self.volume(name)
+
+    def confirm_store(self, source, replacement):
+        # Both declared development hosts share the native RustFS service.
+        pass
+
+    def managed_operator(self, mode, body, generation=0):
         name = f'{mode}-{secrets.token_hex(4)}'
         process = self.spawn_managed(name, mode, self.volume(name), body)
         process.wait(600)

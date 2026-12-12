@@ -220,7 +220,6 @@ impl State {
     ) -> Result<Roster, TransportError> {
         let group = self
             .runtime
-            .shared()?
             .log()
             .cell_group(&history)
             .map_err(|_| TransportError::UnknownGroup)?;
@@ -283,7 +282,7 @@ impl State {
         cut: GroupParkCut,
         deadline: u64,
     ) -> Result<SelectedParkCertificate, TransportError> {
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         let history = roster.local.scope;
         let voters = roster.voters();
         let group = runtime
@@ -368,7 +367,7 @@ impl State {
         if body.len() > MAX_PARK_BODY {
             return Err(TransportError::Limit);
         }
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         let history = roster.local.scope;
         self.retry_park(deadline, || async {
             Ok(runtime.enter_park(history, certificate.clone()).await?)
@@ -605,12 +604,7 @@ impl State {
                         return Err(TransportError::StalePeer);
                     }
                     let cut = certificate.cut().clone();
-                    match self
-                        .runtime
-                        .shared()?
-                        .enter_park(voter.scope, certificate)
-                        .await
-                    {
+                    match self.runtime.enter_park(voter.scope, certificate).await {
                         Ok(())
                             if Arc::ptr_eq(
                                 &self.park_roster(voter.scope, &cut)?.registration,
@@ -626,7 +620,6 @@ impl State {
                 } else {
                     match self
                         .runtime
-                        .shared()?
                         .acknowledge_park(voter.scope, leader.member, request.cut.clone())
                         .await
                     {

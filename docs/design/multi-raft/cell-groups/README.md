@@ -111,9 +111,9 @@ CG-01 through CG-12 and CG-14 are DONE at their declared scoped boundaries.
 Read [progress](progress.md) and [handoff](handoff.md) for the active implementation,
 and `plan.py show CG-17` for the new full primitive compatibility brief.
 Keep complete group closure, logical cell
-identity, uncertainty, managed admission and physical ownership intact. The public
-cutover and the remaining CG-13/15/16/17 capabilities and release profiles remain
-required. No intermediate gate proves the final combined runtime.
+identity, uncertainty, managed admission and physical ownership intact. The shared transport and direct query observation cutover are implemented.
+[Release acceptance](qualification.md#runtime-cutover-checks) still depends on
+CG-13, CG-17, CG-15 and the single-source CG-16 evidence. No intermediate gate proves the final combined runtime.
 
 ### Historical implementation checkpoints
 

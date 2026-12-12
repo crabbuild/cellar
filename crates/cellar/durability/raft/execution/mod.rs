@@ -30,8 +30,8 @@ mod images;
 pub use cell::{CellCommittedReceipt, CellPrivateExecutor, CellReconciliation, CellStageOutcome};
 mod rooted_working;
 use crate::application::consensus::{
-    command_request_digest, CommandAdmission, CommittedVersion, OperationContract, OperationKind,
-    RaftClass, RegistrationError,
+    command_request_digest, CommandAdmission, OperationContract, OperationKind, RaftClass,
+    RegistrationError,
 };
 use crate::raft::hosting::{EnvelopeLimits, ProtocolError};
 use crate::storage::{CommandInputs, CommandTransaction};
@@ -159,67 +159,6 @@ impl fmt::Display for ExecutionError {
 }
 
 impl std::error::Error for ExecutionError {}
-
-/// A local committed-image read, with no linearizability or freshness claim.
-/// The node's query controller establishes the requested consistency before
-/// selecting the image. Never relabel this result with a newer sampled head.
-pub struct RegisteredQueryOutput {
-    pub result: Vec<u8>,
-    pub version: CommittedVersion,
-}
-
-pub fn query_registered(
-    published: &PublishedImage,
-    class: &RaftClass,
-    contract: &OperationContract,
-    input: &[u8],
-    services: ReadServices,
-    limits: ExecutionLimits,
-) -> Result<RegisteredQueryOutput, ExecutionError> {
-    validate_registered_query(
-        class,
-        contract,
-        input,
-        published.application_digest(),
-        limits,
-    )?;
-    let database = crate::storage::open_immutable_generation(
-        published.pin(),
-        crate::storage::ImmutableQueryOptions {
-            services,
-            sqlite_vec: false,
-        },
-    )
-    .map_err(storage)?;
-    let version = CommittedVersion {
-        scope: published.scope().clone(),
-        position: published.position(),
-    };
-    let result = class
-        .invoke_group_query(contract, &version, database, input)
-        .map_err(storage)?;
-    if result.len() > limits.max_result_bytes {
-        return Err(ExecutionError::Refused(CommandFailure::Overloaded));
-    }
-    Ok(RegisteredQueryOutput { result, version })
-}
-
-pub(super) fn validate_registered_query(
-    class: &RaftClass,
-    contract: &OperationContract,
-    input: &[u8],
-    application_digest: [u8; 32],
-    limits: ExecutionLimits,
-) -> Result<(), ExecutionError> {
-    validate_admitted_query(
-        class,
-        contract,
-        input,
-        application_digest,
-        limits,
-        crate::application::consensus::QueryAdmission::Public,
-    )
-}
 
 pub(super) fn validate_admitted_query(
     class: &RaftClass,

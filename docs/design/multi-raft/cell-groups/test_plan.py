@@ -31,7 +31,7 @@ class PlanTests(unittest.TestCase):
         self.revision = "a" * 40
         self.executable = "b" * 64
         self.profile_digest = "c" * 64
-        self.host_package = "cellar"
+        self.host_package = plan.read_host_package((plan.ROOT / plan.HOST_MANIFEST).read_bytes())
 
     def contract(self):
         return plan.validate_contract(self.manifest, self.baseline, self.profiles, plan.ROOT)
@@ -41,6 +41,11 @@ class PlanTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value if isinstance(value, str) else json.dumps(value))
         return {"path": name, "sha256": plan.digest(path)}
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                                        "-c", "user.name=Plan Validator Test", "-c", "user.email=plan-test@example.invalid",
+                                        *args], cwd=self.root, text=True, stderr=subprocess.DEVNULL).strip()
 
     def evidence(self, task=None):
         task = task or self.manifest["tasks"][0]
@@ -61,7 +66,9 @@ class PlanTests(unittest.TestCase):
             elif "--exact" in command:
                 name = command[command.index("--exact") - 1]
                 output = f"running 1 test\ntest {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 3 filtered out; finished in 0.01s\n"
-            item = self.put(f"commands/{index}.log", output)
+            elif command[0] == "cargo" and command[2] == "test":
+                output = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s\n"
+            item = self.put(f".cellar/commands/{task['id']}/{index}.log", output)
             record["commands"].append({"argv": command, "exit_code": 0, "output": item["path"], "sha256": item["sha256"]})
         return record
 
@@ -77,12 +84,39 @@ class PlanTests(unittest.TestCase):
             return plan.check_evidence(self.manifest["tasks"][0], record, self.manifest, self.baseline,
                                        self.profiles, self.profile_digest, self.root)
 
+    def managed_disaster_fixture(self, profile):
+        deployments = []
+        for cohort in range(profile["repetitions"] * len(profile["image_modes"])):
+            for scenario in ("managed-reclaimed", "managed-unpublished", "managed-published"):
+                directory = f"cohort-{cohort:03}/scenario-{scenario}"
+                prefix = f'.cellar/profiles/{profile["id"]}/managed-topology/{directory}'
+                observations, voters = [], {}
+                for generation in (0, 1):
+                    for slot in range(profile["nodes"]):
+                        container = hashlib.sha256(f"{directory}/{generation}/{slot}".encode()).hexdigest()
+                        references = []
+                        for epoch in range(1, 2 + generation):
+                            body = json.dumps({"validator_fixture_only": True, "container": container, "epoch": epoch})
+                            capacity = f"capacity-{hashlib.sha256(body.encode()).hexdigest()}.json"
+                            observations.append(self.put(f"{prefix}/{capacity}", body))
+                            references.append(capacity)
+                        voters[container] = {"generation": generation, "slot": slot, "capacity": references,
+                                             "name": f"node-{generation}-{slot}", "volume": f"disk-{generation}-{slot}"}
+                placement = {"format": 1, "owner": directory, "voters": voters, "validator_fixture_only": True}
+                journal = {"format": 1, "run_id": directory, "revoked": [0], "nodes": [
+                    {"container_id": container, **{key: row[key] for key in ("generation", "name", "volume")}}
+                    for container, row in voters.items()]}
+                observations.append(self.put(f"{prefix}/managed-launcher.json", journal))
+                observations.append(self.put(f"{prefix}/managed-docker.json", placement))
+                deployments.append({"directory": directory, "observations": observations})
+        return deployments
+
     def profile_fixture(self, pid="mixed_quorum"):
         profile = next(p for p in self.profiles["profiles"] if p["id"] == pid)
         metrics = {name: next(iter(bounds.values())) for name, bounds in profile["checks"].items()}
         for name in profile["ratios"]:
-            metrics[name] = 1.0
-        ledger = self.put("ledger.jsonl", '{"validator_fixture_only": true}\n')
+            metrics[name] = min(1.0, profile["checks"][name].get("max", 1.0))
+        ledger = self.put(f".cellar/profiles/{pid}/ledger.jsonl", '{"validator_fixture_only": true}\n')
         rows = []
         for variant, occupancies in [("replacement", profile["occupancies"]), ("historical", [1] if profile["historical_control"] else [])]:
             for occupancy in occupancies:
@@ -93,24 +127,28 @@ class PlanTests(unittest.TestCase):
                                "executable_sha256": self.executable, "ledger_sha256": ledger["sha256"],
                                "measured_seconds": profile["duration_seconds"], "metrics": copy.deepcopy(metrics)}
                         row.update({k: profile[k] for k in ("cells", "nodes", "voters", "offered_requests_per_second")})
-                        for ratio in profile["ratios"].values():
+                        for name, ratio in profile["ratios"].items():
                             row["metrics"].setdefault(ratio["numerator"], 100)
                             row["metrics"].setdefault(ratio["denominator"], 100)
+                            if variant == "replacement" and occupancy in profile["gate_occupancies"] and metrics[name] < 1:
+                                row["metrics"][ratio["numerator"]] = row["metrics"][ratio["denominator"]] * metrics[name]
                         rows.append(row)
         measured = {"metrics": metrics, "cohorts": rows}
-        measurements = self.put("measurements.json", measured)
+        measurements = self.put(f".cellar/profiles/{pid}/measurements.json", measured)
         topology = {"kind": profile["topology"], "nodes": [
             {"id": str(n), "physical_host": f"host{n}", "failure_domain": f"domain{n % 3}"}
             for n in range(profile["nodes"])]}
+        if pid == "rustfs_disaster":
+            topology["managed_deployments"] = self.managed_disaster_fixture(profile)
         verification = {"source_revision": self.revision, "complete": True, "ledger_sha256": ledger["sha256"],
                         "measurements_sha256": measurements["sha256"]}
         report = {"format": 1, "profile_id": pid, "source_revision": self.revision,
                   "profiles_sha256": self.profile_digest, "executable_sha256": self.executable,
                   "environment": "Synthetic validator fixture only", "topology": profile["topology"],
                   "metrics": metrics, "artifacts": {"ledger": ledger, "measurements": measurements,
-                      "topology": self.put("topology.json", topology),
-                      "fault_schedule": self.put("faults.json", {"fixture": True}),
-                      "verification": self.put("verification.json", verification)}}
+                      "topology": self.put(f".cellar/profiles/{pid}/topology.json", topology),
+                      "fault_schedule": self.put(f".cellar/profiles/{pid}/faults.json", {"fixture": True}),
+                      "verification": self.put(f".cellar/profiles/{pid}/verification.json", verification)}}
         return profile, report
 
     def edit_artifact(self, report, role, change):
@@ -165,6 +203,18 @@ class PlanTests(unittest.TestCase):
             task["depends_on"].remove("CG-17")
             with self.subTest(task=tid), self.assertRaisesRegex(plan.PlanError, "must gate qualification and cutover"):
                 self.contract()
+
+    def test_release_cases_and_fault_qualification_dependency_cannot_be_removed(self):
+        release = next(task for task in self.manifest["tasks"] if task["id"] == "CG-16")
+        release["depends_on"].remove("CG-15")
+        with self.assertRaisesRegex(plan.PlanError, "CG-15 must gate release qualification"):
+            self.contract()
+        release["depends_on"].append("CG-15")
+        name = "release_evidence_single_source"
+        release["test_cases"] = [case for case in release["test_cases"] if case["name"] != name]
+        release["steps"] = [step for step in release["steps"] if name not in step["tests"]]
+        with self.assertRaisesRegex(plan.PlanError, "incomplete required release qualification cases"):
+            self.contract()
 
     def test_primitive_lifecycle_dependencies_cannot_be_removed(self):
         saved = copy.deepcopy(self.manifest)
@@ -284,14 +334,16 @@ class PlanTests(unittest.TestCase):
             plan.preflight(baseline, self.root)
 
     def test_evidence_accepts_complete_exact_test_records(self):
-        self.assertEqual(self.verify_evidence(self.evidence()), self.revision)
+        self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
     def test_evidence_package_selector_is_bound_to_revision(self):
+        self.host_package = "cellar"
         before_rename = self.evidence()
+        self.assertEqual(self.verify_evidence(before_rename)["source_revision"], self.revision)
         self.host_package = "cellar-main"
         with self.assertRaisesRegex(plan.PlanError, "Missing required command evidence"):
             self.verify_evidence(before_rename)
-        self.assertEqual(self.verify_evidence(self.evidence()), self.revision)
+        self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
     def test_missing_command_evidence_refuses(self):
         record = self.evidence()
@@ -340,12 +392,27 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(plan.PlanError, "changed runtime inputs"):
             self.verify_evidence(self.evidence(), b"crates/unrecorded.rs\0")
 
+    def test_release_rejects_ambiguous_evidence(self):
+        self.manifest["tasks"][-1]["evidence"] = ["first.json", "second.json"]
+        with self.assertRaisesRegex(plan.PlanError, "one unambiguous"):
+            self.contract()
+
+    def test_exact_pass_rejects_concatenated_failed_or_ignored_runs(self):
+        log = "test selected ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        for extra in ("test other ... ignored\n", "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n", log):
+            with self.subTest(extra=extra), self.assertRaises(plan.PlanError):
+                plan.check_exact_pass(extra + log, "selected")
+
     def test_release_commands_repeat_every_exact_case(self):
         commands = plan.commands_for(self.manifest["tasks"][-1], self.manifest, self.host_package)
         selected = {x[x.index("--exact") - 1] for x in commands if "--exact" in x}
         expected = {c["name"] for task in self.manifest["tasks"] for c in task["test_cases"]}
         self.assertEqual(selected, expected)
         self.assertIn(["python3", "tools/docs/check.py"], commands)
+        self.assertIn(["cargo", f"+{self.manifest['toolchain']}", "check", "-p", "cellar-main",
+                       "-p", "cellar-python", "--no-default-features", "--lib", "--locked"], commands)
+        self.assertIn(["cargo", f"+{self.manifest['toolchain']}", "test", "-p", "cellar-axum",
+                       "--no-default-features", "--locked"], commands)
         self.assertIn(["python3", "tools/multi-raft/primitive_coverage.py", "check-catalog"], commands)
         self.assertIn(["python3", "tools/multi-raft/primitive_coverage.py", "audit-exports"], commands)
 
@@ -362,7 +429,7 @@ class PlanTests(unittest.TestCase):
             with self.subTest(task=tid), \
                     patch.object(plan, "git_bytes", side_effect=self.source_bytes), \
                     patch.object(plan.subprocess, "check_output", return_value=b""), \
-                    patch.object(plan, "check_profile"), \
+                    patch.object(plan, "check_profile", return_value={}), \
                     self.assertRaisesRegex(plan.PlanError, "Missing primitive coverage report"):
                 plan.check_evidence(task, record, self.manifest, self.baseline,
                                     self.profiles, self.profile_digest, self.root)
@@ -379,6 +446,28 @@ class PlanTests(unittest.TestCase):
         with patch.object(plan, "git_bytes", side_effect=frozen_contract), \
                 self.assertRaisesRegex(plan.PlanError, "Primitive coverage refused: Primitive API inventory is incomplete"):
             plan.check_primitive_evidence(record, self.manifest, self.root)
+
+    def test_release_matrix_follows_frozen_inventory(self):
+        spec = importlib.util.spec_from_file_location("primitive_coverage",
+                                                      plan.ROOT / "tools/multi-raft/primitive_coverage.py")
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        contracts = {Path(path).name: (plan.ROOT / path).read_bytes() for path in plan.PRIMITIVE_CONTRACT_FILES}
+        inventory = verifier.load_contracts(contracts, plan.PRIMITIVE_CASES)
+        cells = dict(verifier.cells(inventory))
+        counts = {"entries": len(inventory["entries"]), "covered_cells": len(cells)}
+        result = plan.release_capabilities(verifier, contracts, plan.PRIMITIVE_CASES, counts)
+        self.assertEqual(set(result["contracts_sha256"]), set(contracts))
+        self.assertEqual({row["id"] for row in result["matrix"]}, set(cells))
+        for row in result["matrix"]:
+            entry, scenario, case, configuration, faults = cells[row["id"]]
+            self.assertEqual((row["entry"], row["family"], row["scenario"], row["case"],
+                              row["configuration"], row["faults"]),
+                             (entry["id"], entry["family"], scenario, case, configuration, sorted(faults)))
+        json.dumps(result, allow_nan=False)
+        for key in counts:
+            with self.assertRaisesRegex(plan.PlanError, "Incomplete primitive release matrix"):
+                plan.release_capabilities(verifier, contracts, plan.PRIMITIVE_CASES, {**counts, key: counts[key] - 1})
 
     def test_complete_profile_matrix_passes(self):
         self.verify_profile(*self.profile_fixture())
@@ -465,28 +554,29 @@ class PlanTests(unittest.TestCase):
         self.assertIn("A plan-only result is not DONE", text)
 
     def test_release_covers_all_executable_paths_and_plan_only_commits(self):
-        def git(*args):
-            return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
-                                            "-c", "user.name=Plan Validator Test", "-c", "user.email=plan-test@example.invalid",
-                                            *args], cwd=self.root, text=True, stderr=subprocess.DEVNULL)
-        git("init", "--quiet")
+        self.git("init", "--quiet")
         inputs = ["crates/lib.rs", "examples/main.rs", "vendor/lib.rs", ".cargo/config.toml", "build.rs",
                   "rust-toolchain.toml", "docs/api.md", "future-runtime-input.txt"]
-        for name in inputs + plan.PRIMITIVE_CONTRACT_FILES + ["plans/status.json", "docs/design/status.json"]:
+        for name in inputs + plan.PRIMITIVE_CONTRACT_FILES + plan.RELEASE_VALIDATION_FILES + ["plans/status.json", "docs/design/status.json"]:
             self.put(name, "original\n")
-        git("add", ".")
-        git("commit", "--quiet", "-m", "Synthetic validator fixture")
-        revision = git("rev-parse", "HEAD").strip()
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Synthetic validator fixture")
+        revision = self.git("rev-parse", "HEAD")
         plan.require_release_inputs(self.root, revision)
         self.put("plans/status.json", "updated plan\n")
         self.put("docs/design/status.json", "updated plan\n")
         plan.require_release_inputs(self.root, revision)
-        git("add", "plans", "docs/design")
-        git("commit", "--quiet", "-m", "Plan-only status")
+        self.git("add", "plans", "docs/design")
+        self.git("commit", "--quiet", "-m", "Plan-only status")
         plan.require_release_inputs(self.root, revision)
         for name in inputs:
             self.put(name, "changed\n")
             with self.assertRaisesRegex(plan.PlanError, "dirty"):
+                plan.require_release_inputs(self.root, revision)
+            self.put(name, "original\n")
+        for name in plan.RELEASE_VALIDATION_FILES:
+            self.put(name, "changed release validation input\n")
+            with self.assertRaisesRegex(plan.PlanError, "release validation inputs are dirty"):
                 plan.require_release_inputs(self.root, revision)
             self.put(name, "original\n")
         contract = plan.PRIMITIVE_CONTRACT_FILES[0]
@@ -495,10 +585,147 @@ class PlanTests(unittest.TestCase):
             plan.require_release_inputs(self.root, revision)
         self.put(contract, "original\n")
         self.put("examples/main.rs", "changed\n")
-        git("add", "examples")
-        git("commit", "--quiet", "-m", "Changed executable")
+        self.git("add", "examples")
+        self.git("commit", "--quiet", "-m", "Changed executable")
         with self.assertRaisesRegex(plan.PlanError, "differ from qualified"):
             plan.require_release_inputs(self.root, revision)
+
+
+    def test_release_envelope_uses_validated_task_and_profile_evidence_at_one_source(self):
+        package = self.root / plan.PACKAGE_PATH
+        self.git("init", "--quiet")
+        self.put(".gitignore", ".cellar/\n")
+        paths = {anchor["path"] for anchor in self.baseline["anchors"].values()}
+        paths.update(f'crates/cellar/tests/{task["test_target"]}.rs' for task in self.manifest["tasks"])
+        for task in self.manifest["tasks"]:
+            for path in task["scope"]:
+                if path.endswith("/"):
+                    (self.root / path).mkdir(parents=True, exist_ok=True)
+                else:
+                    paths.add(path)
+        paths.update(plan.PRIMITIVE_CONTRACT_FILES)
+        for path in paths:
+            self.put(path, path)
+        self.put(plan.HOST_MANIFEST, '[package]\nname = "cellar-main"\n')
+        self.put((plan.PACKAGE_PATH / "baseline.json").as_posix(), self.baseline)
+        self.put((plan.PACKAGE_PATH / "plan.py").as_posix(), "validator test fixture\n")
+        self.put((plan.PACKAGE_PATH / "remaining-work.md").as_posix(),
+                 "# Open case audit\n\n# Primitive delivery priority\n")
+        for name in ("progress.md", "design.md", "protocols.md", "qualification.md"):
+            self.put((plan.PACKAGE_PATH / name).as_posix(), "# Fixture\n")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Runtime inputs")
+        self.manifest["planned_at"] = self.git("rev-parse", "HEAD")
+        self.put(plan.TASK_MANIFEST, self.manifest)
+        self.profile_digest = self.put(plan.PROFILE_MANIFEST, self.profiles)["sha256"]
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Freeze qualification contract")
+        self.revision = self.git("rev-parse", "HEAD")
+        executables = {role: self.put(f".cellar/bin/{role}", role) for role in
+                       ("release_test", "deployment", "primitive_test")}
+        self.executable = executables["deployment"]["sha256"]
+        profile_items = {}
+        for profile in self.profiles["profiles"]:
+            pid = profile["id"]
+            _, report = self.profile_fixture(pid)
+            profile_items[pid] = self.put(f".cellar/profiles/{pid}.json", report)
+        primitive_report = self.put(".cellar/primitive-report.json", {"validator_fixture_only": True})
+        for task in self.manifest["tasks"]:
+            record = self.evidence(task)
+            if task["id"] == "CG-13":
+                record["profiles"] = [profile_items["rustfs_disaster"]]
+                record["qualified_executable_sha256"] = self.executable
+            if task["id"] in {"CG-15", "CG-16"}:
+                record["profiles"] = list(profile_items.values())
+                record["qualified_executable_sha256"] = self.executable
+                record["primitive_test_executable_sha256"] = "e" * 64
+            if task["id"] == "CG-16":
+                record.update(executables=executables, executable_sha256=executables["release_test"]["sha256"],
+                              primitive_test_executable_sha256=executables["primitive_test"]["sha256"])
+            if task["id"] in {"CG-15", "CG-16", "CG-17"}:
+                record["primitive_coverage"] = primitive_report
+            record_path = f'.cellar/task-{task["id"]}.json'
+            item = self.put(record_path, record)
+            task.update(status="DONE", evidence=[record_path])
+            if task["id"] == "CG-16":
+                release_path, release_record, release_hash = record_path, record, item["sha256"]
+
+        self.put(plan.TASK_MANIFEST, self.manifest)
+        self.put((plan.PACKAGE_PATH / "implementation-plan.md").as_posix(), plan.index_text(self.manifest))
+
+        def verify_primitive(record, manifest, root):
+            # The primitive verifier has its own full acceptance/negative suite.
+            # This fixture isolates the verifier boundary from runtime evidence.
+            self.assertEqual(record["source_revision"], self.revision)
+            self.assertEqual(manifest, self.manifest)
+            plan.artifact(root, record["primitive_coverage"])
+            return {"entries": 38, "covered_cells": 6560}
+
+        def release():
+            manifest, _, _, stats, evidence = plan.validate(package, self.root)
+            return plan.release_envelope(self.root, manifest, stats, evidence)
+
+        with patch.object(plan, "check_primitive_evidence", side_effect=verify_primitive):
+            envelope = release()
+            self.assertEqual(envelope["source_revision"], self.revision)
+            self.assertEqual(envelope["accepted_tasks"], 17)
+            self.assertEqual(envelope["limitations"], release_record["limitations"])
+            self.assertEqual(envelope["test_executable_sha256"], executables["release_test"]["sha256"])
+            self.assertEqual(envelope["task_record_sha256"], release_hash)
+            self.assertEqual(envelope["qualified_executable_sha256"], self.executable)
+            self.assertEqual(envelope["profiles_sha256"], self.profile_digest)
+            self.assertEqual(envelope["primitive_coverage"]["report_sha256"], primitive_report["sha256"])
+            self.assertEqual(envelope["primitive_coverage"]["covered_cells"], 6560)
+            self.assertEqual(set(envelope["profiles"]), plan.PROFILE_IDS)
+            self.assertEqual(envelope["profiles"]["rustfs_disaster"]["report_sha256"],
+                             profile_items["rustfs_disaster"]["sha256"])
+            independent = envelope["profiles"]["independent_domain_loss"]
+            self.assertEqual(independent["topology"], {"kind": "independent_hosts", "nodes": 5,
+                                                       "physical_hosts": 5, "failure_domains": 3})
+            self.assertEqual(independent["report_sha256"], profile_items["independent_domain_loss"]["sha256"])
+            self.assertEqual(envelope["profiles"]["soak_24h"]["minimum_candidate_duration_seconds"], 86400)
+            self.assertNotIn(".cellar", json.dumps(envelope))
+
+            validated = plan.validate(package, self.root)
+            with patch.object(plan, "ROOT", self.root), patch.object(plan, "validate", return_value=validated):
+                with patch.object(plan.sys, "argv", ["plan.py", "release", "--json"]), patch("builtins.print") as printed:
+                    self.assertEqual(plan.main(), 0)
+                    self.assertEqual(json.loads(printed.call_args.args[0]), envelope)
+                with patch.object(plan.sys, "argv", ["plan.py", "release"]), patch("builtins.print") as printed:
+                    self.assertEqual(plan.main(), 0)
+                    printed.assert_called_once_with(
+                        f"Release evidence verified for {self.revision}; only the recorded topology/load envelope is qualified.")
+
+            self.put(executables["deployment"]["path"], "changed binary")
+            with self.assertRaisesRegex(plan.PlanError, "Artifact hash mismatch"):
+                release()
+            self.put(executables["deployment"]["path"], "deployment")
+            no_tests = copy.deepcopy(release_record)
+            axum = next(run for run in no_tests["commands"] if run["argv"][2:5] == ["test", "-p", "cellar-axum"])
+            observed = self.put(".cellar/no-axum-tests.log", "test result: ok. 0 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.00s\n")
+            axum.update(output=observed["path"], sha256=observed["sha256"])
+            self.put(release_path, no_tests)
+            with self.assertRaisesRegex(plan.PlanError, "Release regression did not pass tests"):
+                release()
+
+            incomplete = copy.deepcopy(release_record)
+            incomplete["profiles"].remove(profile_items["independent_domain_loss"])
+            self.put(release_path, incomplete)
+            with self.assertRaisesRegex(plan.PlanError, "Missing required profile evidence"):
+                release()
+
+            foreign = plan.read_json(self.root / profile_items["independent_domain_loss"]["path"])
+            foreign["source_revision"] = "f" * 40
+            incomplete["profiles"].append(self.put(".cellar/foreign-profile.json", foreign))
+            self.put(release_path, incomplete)
+            with self.assertRaisesRegex(plan.PlanError, "Profile source differs from release source"):
+                release()
+
+            self.put(release_path, release_record)
+            self.manifest["tasks"][-1]["test_cases"][0]["oracle"] = "A weaker release requirement"
+            self.put(plan.TASK_MANIFEST, self.manifest)
+            with self.assertRaisesRegex(plan.PlanError, "task contracts differ from qualified source"):
+                release()
 
 
 if __name__ == "__main__":

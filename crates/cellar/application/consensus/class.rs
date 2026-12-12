@@ -4,7 +4,7 @@
 
 use super::{
     native_cell::{CellRpcActivation, CellRpcFactory, CellRpcMethod, NativeCellFactory},
-    CommandId, CommittedVersion, Durability,
+    CommandId, Durability,
 };
 use crate::application::HandlerFuture;
 use crate::raft::version::CellVersionObservation;
@@ -279,21 +279,10 @@ impl CommandContext<'_> {
     }
 }
 
-/// Exact observation supplied by the owning query path. A group cut carries no
-/// cell mutation sequence and must never be relabeled as a cell version.
-#[derive(Clone, Copy, Debug)]
-pub enum QueryVersion<'a> {
-    Cell(&'a CellVersionObservation),
-    /// Temporary single-cell host boundary, removed with that host in CG-16.
-    /// This is an in-memory observation, not an old-format recovery reader.
-    GroupCut(&'a CommittedVersion),
-}
-
 /// A pinned, read-only committed image. The host establishes consistency before
 /// constructing this context. Query code cannot open or migrate writable state.
 pub struct QueryContext<'a> {
-    identity: &'a CellHistory,
-    version: QueryVersion<'a>,
+    observation: &'a CellVersionObservation,
     frame: &'a QueryFrame,
     blobs: Option<super::RaftBlobLimits>,
     outbox: Option<&'a super::RaftOutbox>,
@@ -313,7 +302,7 @@ impl QueryContext<'_> {
         );
         crate::storage::sandbox_shared::query_parent(
             self.frame.database().connection(),
-            self.identity,
+            self.identity(),
         )
     }
 
@@ -326,7 +315,7 @@ impl QueryContext<'_> {
         );
         crate::storage::sandbox_shared::query_cleanup_pending(
             self.frame.database().connection(),
-            self.identity,
+            self.identity(),
         )
     }
 
@@ -341,7 +330,7 @@ impl QueryContext<'_> {
         );
         crate::storage::sandbox_shared::query_allocation(
             self.frame.database().connection(),
-            self.identity,
+            self.identity(),
             name,
         )
     }
@@ -351,12 +340,9 @@ impl QueryContext<'_> {
     }
 
     pub(super) fn sql_ingress_sequence(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let QueryVersion::Cell(observation) = self.version else {
-            anyhow::bail!(super::CommandFailure::UnsupportedCapability);
-        };
         super::sql_ingress_identity::observe(
             self.frame.database().connection(),
-            observation.version.sequence.get(),
+            self.observation.version.sequence.get(),
             input,
         )
     }
@@ -366,18 +352,19 @@ impl QueryContext<'_> {
             self.frame.database().connection(),
             self.outbox
                 .ok_or(super::CommandFailure::UnsupportedCapability)?,
-            self.identity,
+            self.identity(),
             self.schema,
             lane,
         )
     }
 
     pub fn identity(&self) -> &CellHistory {
-        self.identity
+        &self.observation.version.history
     }
 
-    pub fn version(&self) -> QueryVersion<'_> {
-        self.version
+    /// Logical version and original commit witness of the selected immutable image.
+    pub fn version(&self) -> &CellVersionObservation {
+        self.observation
     }
 
     /// Read SQL and KV from the same committed image as this query's version.
@@ -2701,24 +2688,6 @@ impl RaftClass {
         )
     }
 
-    pub(crate) fn invoke_group_query(
-        &self,
-        contract: &OperationContract,
-        version: &CommittedVersion,
-        database: ImmutableQuery,
-        input: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
-        let identity = CellHistory::try_from(&version.scope)?;
-        self.invoke_query(
-            contract,
-            &identity,
-            QueryVersion::GroupCut(version),
-            database,
-            input,
-            QueryAdmission::Public,
-        )
-    }
-
     pub(crate) fn invoke_cell_query(
         &self,
         contract: &OperationContract,
@@ -2727,25 +2696,7 @@ impl RaftClass {
         input: &[u8],
         admission: QueryAdmission,
     ) -> anyhow::Result<Vec<u8>> {
-        self.invoke_query(
-            contract,
-            &observation.version.history,
-            QueryVersion::Cell(observation),
-            database,
-            input,
-            admission,
-        )
-    }
-
-    fn invoke_query(
-        &self,
-        contract: &OperationContract,
-        identity: &CellHistory,
-        version: QueryVersion<'_>,
-        database: ImmutableQuery,
-        input: &[u8],
-        admission: QueryAdmission,
-    ) -> anyhow::Result<Vec<u8>> {
+        let identity = &observation.version.history;
         self.validate_query_admission(contract, admission)?;
         anyhow::ensure!(
             contract.kind == OperationKind::Query,
@@ -2758,8 +2709,7 @@ impl RaftClass {
                     self.configure_local_storage(&frame.storage(), identity, true);
                 }
                 let context = QueryContext {
-                    identity,
-                    version,
+                    observation,
                     frame,
                     blobs: self.blobs,
                     outbox: self.outbox.as_deref(),

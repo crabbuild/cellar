@@ -2,24 +2,23 @@
 
 //! Real TLS peers hold admission replies to exercise the shared control lane.
 use super::*;
-use crate::raft::storage::GroupBootstrap;
+use crate::raft::storage::CellGroupBootstrap;
 use std::time::Duration;
 
 const WINDOW: usize = 16;
 
-async fn setup() -> anyhow::Result<(Fixture, TcpListener, Vec<GroupScope>)> {
+async fn setup() -> anyhow::Result<(Fixture, TcpListener, Vec<GroupHistory>)> {
     setup_with_options(TransportOptions::default()).await
 }
 
 async fn setup_with_options(
     options: TransportOptions,
-) -> anyhow::Result<(Fixture, TcpListener, Vec<GroupScope>)> {
+) -> anyhow::Result<(Fixture, TcpListener, Vec<GroupHistory>)> {
     let scopes = (1..=2)
         .map(|id| {
-            Ok(GroupScope {
+            Ok(GroupHistory {
                 cluster: ClusterId::new([1; 16])?,
                 namespace: NamespaceId::new([2; 16])?,
-                cell: format!("Counter:pipeline-{id}"),
                 group: GroupId::new([id; 16])?,
                 incarnation: IncarnationId::new([4; 16])?,
             })
@@ -28,10 +27,9 @@ async fn setup_with_options(
     let groups = scopes
         .iter()
         .map(|scope| {
-            Ok(GroupBootstrap {
-                scope: scope.clone(),
+            Ok(CellGroupBootstrap {
+                route: group_route(*scope)?,
                 member: MemberId::new(1)?,
-                birth_digest: [10; 32],
                 voters: (1..=3).map(MemberId::new).collect::<Result<Vec<_>, _>>()?,
                 learners: vec![],
             })
@@ -43,15 +41,15 @@ async fn setup_with_options(
     let data = TcpListener::bind("127.0.0.1:0").await?;
     let query = TcpListener::bind("127.0.0.1:0").await?;
     for scope in &scopes {
-        fixture.transport.install_group(GroupRoute {
-            scope: scope.clone(),
+        fixture.transport.install_physical_group(GroupRoute {
+            scope: *scope,
             schema_digest: [9; 32],
             revision: 1,
             peers: (1..=2)
                 .map(|member| {
                     Ok(RaftPeer {
                         replica: ReplicaIdentity {
-                            scope: scope.clone(),
+                            scope: *scope,
                             member: MemberId::new(member)?,
                             node: NodeId::new([member as u8; 16])?,
                             disk: DiskLineage::new([member as u8 + 1; 16])?,
@@ -82,7 +80,7 @@ async fn setup_with_options(
     Ok((fixture, listener, scopes))
 }
 
-fn submit(fixture: &Fixture, scope: &GroupScope, id: u8) -> anyhow::Result<Delivery> {
+fn submit(fixture: &Fixture, scope: &GroupHistory, id: u8) -> anyhow::Result<Delivery> {
     let mut message = Message {
         from: 1,
         to: 2,
@@ -91,7 +89,7 @@ fn submit(fixture: &Fixture, scope: &GroupScope, id: u8) -> anyhow::Result<Deliv
         ..Default::default()
     };
     message.set_msg_type(MessageType::MsgHeartbeat);
-    Ok(fixture.transport.submit(scope, message)?)
+    Ok(fixture.transport.submit_physical(scope, message)?)
 }
 
 type Stream = tokio_rustls::server::TlsStream<TcpStream>;
@@ -166,8 +164,18 @@ async fn control_window_sends_independent_groups_before_first_ack() -> anyhow::R
         .domain
         .run(crate::asyncrt::timeout(Duration::from_secs(3), async {
             let initial_commit = [
-                fixture.runtime.status(&scopes[0]).await?.committed,
-                fixture.runtime.status(&scopes[1]).await?.committed,
+                fixture
+                    .log
+                    .cell_group(&scopes[0])?
+                    .read()?
+                    .hard_state
+                    .commit,
+                fixture
+                    .log
+                    .cell_group(&scopes[1])?
+                    .read()?
+                    .hard_state
+                    .commit,
             ];
             let server = async {
                 let (mut stream, exporter) = accept(&fixture, &listener).await?;
@@ -246,7 +254,7 @@ async fn control_window_sends_independent_groups_before_first_ack() -> anyhow::R
                 assert_eq!(timing(&fixture, "transport_data_queue").started, 0);
                 for (scope, expected) in scopes.iter().zip(&initial_commit) {
                     anyhow::ensure!(
-                        fixture.runtime.status(scope).await?.committed == *expected,
+                        fixture.log.cell_group(scope)?.read()?.hard_state.commit == *expected,
                         "frame admission advanced commit"
                     );
                 }
@@ -372,8 +380,18 @@ async fn failed_window(failure: Failure) -> anyhow::Result<()> {
         .domain
         .run(crate::asyncrt::timeout(Duration::from_secs(8), async {
             let initial_commit = [
-                fixture.runtime.status(&scopes[0]).await?.committed,
-                fixture.runtime.status(&scopes[1]).await?.committed,
+                fixture
+                    .log
+                    .cell_group(&scopes[0])?
+                    .read()?
+                    .hard_state
+                    .commit,
+                fixture
+                    .log
+                    .cell_group(&scopes[1])?
+                    .read()?
+                    .hard_state
+                    .commit,
             ];
             let server = async {
                 let (mut stream, exporter) = accept(&fixture, &listener).await?;
@@ -419,11 +437,17 @@ async fn failed_window(failure: Failure) -> anyhow::Result<()> {
                 anyhow::ensure!(fixture.transport.usage().control_items == WINDOW);
                 if matches!(failure, Failure::Revoked) {
                     for scope in &scopes {
-                        let mut route =
-                            (*fixture.transport.handle.0.registry.lock().unwrap().groups[scope])
-                                .clone();
+                        let mut route = (*fixture
+                            .transport
+                            .handle
+                            .0
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .physical_groups[scope])
+                            .clone();
                         route.revision += 1;
-                        fixture.transport.install_group(route)?;
+                        fixture.transport.install_physical_group(route)?;
                     }
                 }
                 resume.send(()).unwrap();
@@ -515,7 +539,9 @@ async fn failed_window(failure: Failure) -> anyhow::Result<()> {
                     }
                 );
                 for (scope, expected) in scopes.iter().zip(&initial_commit) {
-                    anyhow::ensure!(fixture.runtime.status(scope).await?.committed == *expected);
+                    anyhow::ensure!(
+                        fixture.log.cell_group(scope)?.read()?.hard_state.commit == *expected
+                    );
                 }
                 let _ = completed.send(());
                 Ok::<_, anyhow::Error>(())
@@ -561,8 +587,8 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
     let state = &fixture.transport.handle.0;
     let mut requests = Vec::new();
     for id in 1..=WINDOW {
-        let scope = scopes[id % 2].clone();
-        let route = state.registry.lock().unwrap().groups[&scope].clone();
+        let scope = scopes[id % 2];
+        let route = state.registry.lock().unwrap().physical_groups[&scope].clone();
         let peer = route
             .peers
             .iter()
@@ -570,7 +596,7 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
             .unwrap()
             .clone();
         let pool = state.registry.lock().unwrap().pools[&peer.replica.node].clone();
-        let local = fixture.log.group(&scope)?.identity().clone();
+        let local = fixture.log.cell_group(&scope)?.identity().clone();
         let mut message = Message {
             from: 1,
             to: 2,
@@ -581,7 +607,7 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
         message.set_msg_type(MessageType::MsgHeartbeat);
         let body = message.write_to_bytes()?;
         let header = RequestHeader::new(
-            Route::new(
+            Route::new_group(
                 &local,
                 "node-1",
                 &peer.replica,
@@ -595,15 +621,13 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
         let charge = body.len() + state.options.max_header_bytes + frame::PREFIX + frame::TAG;
         requests.push(SendRequest {
             _source: None,
-            route: SendRoute::Legacy {
-                scope,
+            route: SendRoute {
                 route,
                 peer: peer.clone(),
             },
             member: peer.replica.member,
             header,
             body,
-            snapshot: false,
             result: None,
             queued: None,
             _node: state.outgoing.control.acquire(charge).unwrap(),
@@ -617,7 +641,7 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
             let exporter = [7; 32];
             let (sender, mut inbox) = mailbox::channel(WINDOW);
             let pool = state.registry.lock().unwrap().pools
-                [&requests[0].header.route.decode()?.1.node]
+                [&requests[0].header.route.decode_group()?.1.node]
                 .clone();
             for request in requests.drain(..) {
                 sender

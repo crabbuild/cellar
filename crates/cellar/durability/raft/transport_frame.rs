@@ -5,7 +5,6 @@
 
 use super::transport::{Lane, TransportError};
 use super::transport_options::TransportOptions;
-use crate::application::consensus::protocol::WireScope;
 use crate::peer_auth::PeerAuth;
 use ::raft::prelude::{Message, MessageType};
 use cellar_logic::cell_group::GroupHistory;
@@ -33,12 +32,9 @@ struct WirePeer {
     label: String,
 }
 
-// Both temporary cell adapters and physical groups use this marker-1 typed
-// envelope. There is no reader for the old untagged scope layout.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "identity", deny_unknown_fields)]
 enum History {
-    Cell(WireScope),
     Group([[u8; 16]; 4]),
 }
 
@@ -52,43 +48,6 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    pub fn new(
-        source: &ReplicaIdentity,
-        source_label: &str,
-        target: &ReplicaIdentity,
-        target_label: &str,
-        schema: [u8; 32],
-    ) -> Result<Self, TransportError> {
-        source
-            .scope
-            .validate()
-            .map_err(|_| TransportError::Identity)?;
-        if source.scope != target.scope {
-            return Err(TransportError::Identity);
-        }
-        Ok(Self {
-            scope: History::Cell(WireScope::from(&source.scope)),
-            schema,
-            source: WirePeer::new(source, source_label),
-            target: WirePeer::new(target, target_label),
-        })
-    }
-
-    pub fn decode(&self) -> Result<(ReplicaIdentity, ReplicaIdentity), TransportError> {
-        let History::Cell(scope) = &self.scope else {
-            return Err(TransportError::Identity);
-        };
-        let scope = scope
-            .clone()
-            .decode()
-            .map_err(|_| TransportError::Identity)?;
-        scope.validate().map_err(|_| TransportError::Identity)?;
-        Ok((
-            self.source.decode(scope.clone())?,
-            self.target.decode(scope)?,
-        ))
-    }
-
     pub fn new_group(
         source: &ReplicaIdentity<GroupHistory>,
         source_label: &str,
@@ -113,17 +72,11 @@ impl Route {
         })
     }
 
-    pub fn is_group(&self) -> bool {
-        matches!(self.scope, History::Group(_))
-    }
-
     pub fn decode_group(
         &self,
     ) -> Result<(ReplicaIdentity<GroupHistory>, ReplicaIdentity<GroupHistory>), TransportError>
     {
-        let History::Group(ids) = self.scope else {
-            return Err(TransportError::Identity);
-        };
+        let History::Group(ids) = self.scope;
         let scope = GroupHistory {
             cluster: ClusterId::new(ids[0]).map_err(|_| TransportError::Identity)?,
             namespace: NamespaceId::new(ids[1]).map_err(|_| TransportError::Identity)?,
@@ -134,11 +87,7 @@ impl Route {
     }
 
     fn validate(&self) -> Result<(), TransportError> {
-        if self.is_group() {
-            self.decode_group()?;
-        } else {
-            self.decode()?;
-        }
+        self.decode_group()?;
         Ok(())
     }
 

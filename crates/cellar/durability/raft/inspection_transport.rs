@@ -119,23 +119,17 @@ impl RaftTransport {
             return Err(TransportError::Overloaded);
         }
         if registry
-            .groups
+            .origins
             .values()
-            .chain(registry.query_groups.values())
-            .flat_map(|route| &route.peers)
-            .any(|peer| peer.replica.node == grant.peer.node && !grant.peer.same_host(peer))
-            || registry
-                .origins
-                .values()
-                .filter_map(|old| old.peer.as_ref())
-                .chain(
-                    registry
-                        .inspection_origins
-                        .iter()
-                        .filter(|(other, _)| **other != key)
-                        .filter_map(|(_, old)| old.peer.as_ref()),
-                )
-                .any(|peer| peer.node == grant.peer.node && peer != &grant.peer)
+            .filter_map(|old| old.peer.as_ref())
+            .chain(
+                registry
+                    .inspection_origins
+                    .iter()
+                    .filter(|(other, _)| **other != key)
+                    .filter_map(|(_, old)| old.peer.as_ref()),
+            )
+            .any(|peer| peer.node == grant.peer.node && peer != &grant.peer)
         {
             return Err(TransportError::Identity);
         }

@@ -155,9 +155,9 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
         let namespace = args.next().ok_or_else(|| invalid("missing namespace ID"))?;
         (format!("transition_{verb}"), Some(namespace))
     } else if command == "group" {
-        let verb = args
-            .next()
-            .ok_or_else(|| invalid("missing group park command"))?;
+        let verb = args.next().ok_or_else(|| {
+            invalid("expected group park, park-status or wake followed by a namespace ID")
+        })?;
         let namespace = args.next().ok_or_else(|| invalid("missing namespace ID"))?;
         (format!("group_{verb}"), Some(namespace))
     } else if command == "operation" {

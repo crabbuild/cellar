@@ -76,6 +76,11 @@ Send the command to any ready native or Axum listener. The SDK can forward it
 to the current leader. If the response is `Ambiguous`, retry with the same
 command ID, delta and retry deadline. Read using an authenticated
 `GET /counters/one` after its first committed image is published.
+The registered `Get` callback reads `context.version()` directly. Its
+`version.history` identifies the counter and its `witness` identifies the
+original commit. Another counter can advance the shared log without changing
+the selected counter's mutation sequence.
+
 Every successful command and query response includes `version_token`, an opaque
 authenticated observation bound to its exact cell history. Queries also report
 `served_by`, the actual serving Raft member ID; commands return `null` there.

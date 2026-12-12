@@ -72,7 +72,7 @@ impl State {
         deadline: u64,
     ) -> Result<super::super::query_replies::Reply, TransportError> {
         let (_, target, candidate) = wire.decode_shared()?;
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         self.authorize_cell_query(wire)?;
         self.check_cell_name_gateway(&candidate)?;
         let result = async {

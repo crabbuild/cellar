@@ -5,7 +5,7 @@
 #[path = "support/raft_network.rs"]
 mod network;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use cellar::raft::verification::*;
 use cellar_logic::consensus::{GroupId, IncarnationId, ProcessGeneration};
 use network::*;
@@ -61,341 +61,6 @@ fn addresses(
     ]
 }
 
-/// This deliberately withholds a mechanical snapshot completion. It tests
-/// transport scheduling and engine ordering, not physical SQLite installation.
-async fn hold_snapshot(source: &Host, target: &mut Host, group: u8) -> Result<ApplyTicket> {
-    let mut message = heartbeat();
-    message.from = source.log.group(&scope(group))?.identity().member.get();
-    message.to = target.log.group(&scope(group))?.identity().member.get();
-    message.term = 2;
-    message.set_msg_type(MessageType::MsgSnapshot);
-    let snapshot = message.mut_snapshot();
-    snapshot.mut_metadata().index = 5;
-    snapshot.mut_metadata().term = 2;
-    snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
-    snapshot.data = b"held mechanical snapshot".to_vec().into();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        source.transport.submit(&scope(group), message)?.accepted(),
-    )
-    .await??;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(event) = target.events.as_mut().unwrap().recv().await {
-            match event.kind {
-                RuntimeEventKind::Snapshot { ticket, .. } => return Ok(ticket),
-                RuntimeEventKind::Message { .. } | RuntimeEventKind::SnapshotInstalled { .. } => {
-                    bail!("dependent response preceded the withheld snapshot install")
-                }
-                RuntimeEventKind::Failed { error, .. } => bail!("snapshot failed: {error}"),
-                _ => (),
-            }
-        }
-        bail!("snapshot event stream closed")
-    })
-    .await?
-}
-
-async fn wait_durable_term(target: &Host, group: u8, term: u64) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if target
-                .log
-                .group(&scope(group))?
-                .initial_state()?
-                .hard_state
-                .term
-                == term
-            {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?
-}
-
-async fn snapshot_hosts(root: &std::path::Path) -> Result<(Host, Host)> {
-    let groups = [scope(10), scope(11)];
-    let a = Host::new(&root.join("a"), 1, &groups, TransportOptions::default()).await?;
-    let b = Host::new(&root.join("b"), 2, &groups, TransportOptions::default()).await?;
-    let peers = addresses(&a, &b);
-    for group in &groups {
-        a.transport.install_group(route(group, &peers))?;
-        b.transport.install_group(route(group, &peers))?;
-    }
-    Ok((a, b))
-}
-
-async fn pending_snapshot_isolation(payload_bytes: Option<usize>) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (a, mut b) = snapshot_hosts(dir.path()).await?;
-    let ticket = hold_snapshot(&a, &mut b, 10).await?;
-    let mut accepted = 0;
-    for _ in 0..40 {
-        let mut message = payload_bytes.map_or_else(heartbeat, append);
-        message.term = 2;
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            a.transport.submit(&scope(10), message)?.accepted(),
-        )
-        .await?
-        {
-            Ok(()) => accepted += 1,
-            Err(TransportError::Overloaded) => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    assert_eq!(accepted, if payload_bytes.is_some() { 9 } else { 32 });
-    // This uses the same pooled control lane after a stalled group's heartbeat
-    // (or after its bounded data queue fills). Frame acceptance must not await
-    // that group's physical producer, even when its per-group budget is full.
-    let mut message = heartbeat();
-    message.term = 3;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        a.transport.submit(&scope(11), message)?.accepted(),
-    )
-    .await??;
-    wait_durable_term(&b, 11, 3).await?;
-    let waiting = b.log.group(&scope(10))?;
-    assert_eq!(waiting.snapshot(0, 2)?.get_metadata().index, 1);
-    assert_eq!(waiting.initial_state()?.hard_state.commit, 1);
-    assert_eq!(waiting.applied()?.position.index.get(), 1);
-    while let Ok(event) = b.events.as_mut().unwrap().try_recv() {
-        match event.kind {
-            RuntimeEventKind::Message { replica, .. } if replica.scope == scope(10) => {
-                bail!("frame admission released a snapshot-dependent response")
-            }
-            RuntimeEventKind::SnapshotInstalled { .. } => bail!("snapshot installed without bytes"),
-            RuntimeEventKind::Failed { error, .. } => bail!("runtime failed: {error}"),
-            _ => (),
-        }
-    }
-    b.runtime
-        .complete_snapshot(SnapshotCompletion {
-            ticket: ticket.clone(),
-            applied: DurableApply {
-                position: ticket.position(),
-                image: None,
-            },
-            reference: None,
-        })
-        .await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(event) = b.events.as_mut().unwrap().recv().await {
-            match event.kind {
-                RuntimeEventKind::SnapshotInstalled {
-                    ticket: installed, ..
-                } => {
-                    ensure!(installed == ticket);
-                    return Ok(());
-                }
-                RuntimeEventKind::Failed { error, .. } => bail!("runtime failed: {error}"),
-                _ => (),
-            }
-        }
-        bail!("snapshot installation stream closed")
-    })
-    .await??;
-    // Running the queued messages must refund both reservations. A higher-term
-    // heartbeat is eventually admitted and its Raft persistence completes.
-    let mut message = heartbeat();
-    message.term = 4;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match a
-                .transport
-                .submit(&scope(10), message.clone())?
-                .accepted()
-                .await
-            {
-                Ok(()) => return Ok::<_, anyhow::Error>(()),
-                Err(TransportError::Overloaded) => tokio::task::yield_now().await,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    })
-    .await??;
-    wait_durable_term(&b, 10, 4).await?;
-    assert_eq!(waiting.snapshot(0, 2)?.get_metadata().index, 5);
-    a.close().await?;
-    b.close().await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn control_progress_while_snapshot_pending() -> Result<()> {
-    pending_snapshot_isolation(None).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inbound_byte_budget_survives_frame_acknowledgement() -> Result<()> {
-    pending_snapshot_isolation(Some(2 * 1024 * 1024)).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inbound_snapshot_shutdown_preserves_durable_prefix() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (a, mut b) = snapshot_hosts(dir.path()).await?;
-    let before = b.log.group(&scope(10))?.initial_state()?.hard_state;
-    let ticket = hold_snapshot(&a, &mut b, 10).await?;
-    for _ in 0..32 {
-        let mut message = heartbeat();
-        message.term = 2;
-        a.transport.submit(&scope(10), message)?.accepted().await?;
-    }
-    tokio::time::timeout(Duration::from_secs(2), a.close()).await??;
-    tokio::time::timeout(Duration::from_secs(2), b.close()).await??;
-    drop(ticket);
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let replica = identity(&scope(10), 2);
-    let log = domain
-        .run(ReplicaLog::open(
-            ReplicaLogOptions::new(
-                dir.path().join("b/log"),
-                replica.node,
-                replica.disk,
-                ProcessGeneration::new([10; 16])?,
-                LogOpenMode::Resume,
-            ),
-            std::sync::Arc::new(cellar_ltx::DirectFileSystem),
-        ))
-        .await??;
-    let group = log.group(&scope(10))?;
-    assert_eq!(group.initial_state()?.hard_state, before);
-    assert_eq!(group.applied()?.position.index.get(), 1);
-    assert_eq!(group.snapshot(0, 2)?.get_metadata().index, 1);
-    drop(group);
-    log.close().await?;
-    domain.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_completion_has_reserved_admission() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let groups = (10..18).map(scope).collect::<Vec<_>>();
-    let a = Host::new(
-        &dir.path().join("a"),
-        1,
-        &groups,
-        TransportOptions::default(),
-    )
-    .await?;
-    let mut b = Host::new(
-        &dir.path().join("b"),
-        2,
-        &groups,
-        TransportOptions::default(),
-    )
-    .await?;
-    let peers = addresses(&a, &b);
-    for group in &groups {
-        a.transport.install_group(route(group, &peers))?;
-        b.transport.install_group(route(group, &peers))?;
-    }
-    let mut tickets = Vec::new();
-    for group in 10..18 {
-        tickets.push(hold_snapshot(&a, &mut b, group).await?);
-        for _ in 0..32 {
-            let mut message = heartbeat();
-            message.term = 2;
-            a.transport
-                .submit(&scope(group), message)?
-                .accepted()
-                .await?;
-        }
-    }
-    assert_eq!(
-        b.runtime.status(&scope(10)).await,
-        Err(RuntimeError::Overloaded),
-        "the ordinary node request budget must actually be full"
-    );
-    let ticket = tickets.remove(0);
-    b.runtime
-        .complete_snapshot(SnapshotCompletion {
-            ticket: ticket.clone(),
-            applied: DurableApply {
-                position: ticket.position(),
-                image: None,
-            },
-            reference: None,
-        })
-        .await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(event) = b.events.as_mut().unwrap().recv().await {
-            match event.kind {
-                RuntimeEventKind::SnapshotInstalled {
-                    ticket: installed, ..
-                } => {
-                    ensure!(installed == ticket);
-                    return Ok(());
-                }
-                RuntimeEventKind::Failed { error, .. } => bail!("runtime failed: {error}"),
-                _ => (),
-            }
-        }
-        bail!("snapshot installation stream closed")
-    })
-    .await??;
-    let mut message = heartbeat();
-    message.term = 3;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match a
-                .transport
-                .submit(&scope(10), message.clone())?
-                .accepted()
-                .await
-            {
-                Ok(()) => return Ok::<_, anyhow::Error>(()),
-                Err(TransportError::Overloaded) => tokio::task::yield_now().await,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    })
-    .await??;
-    wait_durable_term(&b, 10, 3).await?;
-    tokio::time::timeout(Duration::from_secs(2), a.close()).await??;
-    tokio::time::timeout(Duration::from_secs(2), b.close()).await??;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sender_hints_do_not_block_other_groups() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut a, mut b) = snapshot_hosts(dir.path()).await?;
-    let _left = hold_snapshot(&b, &mut a, 10).await?;
-    // A is itself waiting for installation. Its outbound snapshot must report
-    // Finish by bounded admission, not hold the data worker until A executes it.
-    let _right = hold_snapshot(&a, &mut b, 10).await?;
-    b.transport.remove_group(&scope(10))?;
-    let mut message = heartbeat();
-    message.term = 2;
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            a.transport.submit(&scope(10), message)?.accepted(),
-        )
-        .await?,
-        Err(TransportError::UnknownGroup)
-    );
-    // The failed delivery also reports Unreachable against A's held group.
-    // That hint must not stall the shared control worker's next group.
-    let mut message = heartbeat();
-    message.term = 3;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        a.transport.submit(&scope(11), message)?.accepted(),
-    )
-    .await??;
-    wait_durable_term(&b, 11, 3).await?;
-    assert_eq!(a.log.group(&scope(10))?.applied()?.position.index.get(), 1);
-    assert_eq!(b.log.group(&scope(10))?.applied()?.position.index.get(), 1);
-    tokio::time::timeout(Duration::from_secs(2), a.close()).await??;
-    tokio::time::timeout(Duration::from_secs(2), b.close()).await??;
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_response_authenticated() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -436,17 +101,18 @@ async fn peer_response_authenticated() -> Result<()> {
             "127.0.0.1:6".parse()?,
         ),
     ];
-    a.transport.install_group(route(&scope(10), &peers))?;
-    let before = a.log.group(&scope(10))?.initial_state()?.hard_state;
+    a.transport
+        .install_physical_group(route(&scope(10), &peers))?;
+    let before = a.log.cell_group(&scope(10))?.initial_state()?.hard_state;
     assert_eq!(
         a.transport
-            .submit(&scope(10), heartbeat())?
+            .submit_physical(&scope(10), heartbeat())?
             .accepted()
             .await,
         Err(TransportError::Authentication)
     );
     attack.await??;
-    let after = a.log.group(&scope(10))?.initial_state()?.hard_state;
+    let after = a.log.cell_group(&scope(10))?.initial_state()?.hard_state;
     assert_eq!(
         before, after,
         "forged transport acceptance cannot become Raft progress"
@@ -467,21 +133,21 @@ async fn unknown_group_no_allocation() -> Result<()> {
     .await?;
     let b = Host::new(&dir.path().join("b"), 2, &[], TransportOptions::default()).await?;
     a.transport
-        .install_group(route(&scope(10), &addresses(&a, &b)))?;
+        .install_physical_group(route(&scope(10), &addresses(&a, &b)))?;
     assert_eq!(
         a.transport
-            .submit(&scope(10), heartbeat())?
+            .submit_physical(&scope(10), heartbeat())?
             .accepted()
             .await,
         Err(TransportError::UnknownGroup)
     );
-    assert!(b.log.groups()?.is_empty());
+    assert!(b.log.cell_groups()?.is_empty());
     assert_eq!(b.transport.usage().groups, 0);
     assert_eq!(b.transport.usage().peers, 0);
     assert_eq!(b.transport.usage().data_bytes, 0);
     assert!(b
         .transport
-        .install_group(route(&scope(10), &addresses(&a, &b)))
+        .install_physical_group(route(&scope(10), &addresses(&a, &b)))
         .is_err());
     a.close().await?;
     b.close().await
@@ -491,42 +157,52 @@ async fn unknown_group_no_allocation() -> Result<()> {
 async fn stale_incarnation_message() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let old = scope(10);
-    let mut current = old.clone();
+    let mut current = old;
     current.group = GroupId::new([20; 16])?;
     current.incarnation = IncarnationId::new([44; 16])?;
     let a = Host::new(
         &dir.path().join("a"),
         1,
-        &[old.clone(), current.clone()],
+        &[old, current],
         TransportOptions::default(),
     )
     .await?;
     let b = Host::new(
         &dir.path().join("b"),
         2,
-        &[current.clone()],
+        &[current],
         TransportOptions::default(),
     )
     .await?;
     let peers = addresses(&a, &b);
-    a.transport.install_group(route(&old, &peers))?;
-    b.transport.install_group(route(&current, &peers))?;
-    let before = b.log.group(&current)?.initial_state()?.hard_state;
+    a.transport.install_physical_group(route(&old, &peers))?;
+    b.transport
+        .install_physical_group(route(&current, &peers))?;
+    let before = b.log.cell_group(&current)?.initial_state()?.hard_state;
     assert_eq!(
-        a.transport.submit(&old, heartbeat())?.accepted().await,
+        a.transport
+            .submit_physical(&old, heartbeat())?
+            .accepted()
+            .await,
         Err(TransportError::UnknownGroup)
     );
     // Remove the old view before installing a conflicting process descriptor.
-    a.transport.remove_group(&old)?;
+    a.transport.remove_physical_group(&old)?;
     let mut stale = route(&current, &peers);
     stale.peers[1].replica.process = ProcessGeneration::new([8; 16])?;
-    a.transport.install_group(stale)?;
+    a.transport.install_physical_group(stale)?;
     assert_eq!(
-        a.transport.submit(&current, heartbeat())?.accepted().await,
+        a.transport
+            .submit_physical(&current, heartbeat())?
+            .accepted()
+            .await,
         Err(TransportError::StalePeer)
     );
-    assert_eq!(b.log.groups()?.len(), 1);
-    assert_eq!(b.log.group(&current)?.initial_state()?.hard_state, before);
+    assert_eq!(b.log.cell_groups()?.len(), 1);
+    assert_eq!(
+        b.log.cell_group(&current)?.initial_state()?.hard_state,
+        before
+    );
     assert_eq!(b.transport.usage().accepted, 0);
     a.close().await?;
     b.close().await
@@ -548,9 +224,10 @@ async fn control_traffic_reserved() -> Result<()> {
     let data_stall = TcpListener::bind("127.0.0.1:0").await?;
     let mut peers = addresses(&a, &b);
     peers[1].1 = data_stall.local_addr()?;
-    a.transport.install_group(route(&scope(10), &peers))?;
+    a.transport
+        .install_physical_group(route(&scope(10), &peers))?;
     b.transport
-        .install_group(route(&scope(10), &addresses(&a, &b)))?;
+        .install_physical_group(route(&scope(10), &addresses(&a, &b)))?;
     let (entered, wait) = tokio::sync::oneshot::channel();
     let stall = tokio::spawn(async move {
         let (tcp, _) = data_stall.accept().await?;
@@ -561,10 +238,10 @@ async fn control_traffic_reserved() -> Result<()> {
         std::future::pending::<()>().await;
         Ok::<_, anyhow::Error>(())
     });
-    let pending = a.transport.submit(&scope(10), append(60 * 1024))?;
+    let pending = a.transport.submit_physical(&scope(10), append(60 * 1024))?;
     tokio::time::timeout(Duration::from_secs(5), wait).await??;
     assert!(matches!(
-        a.transport.submit(&scope(10), append(60 * 1024)),
+        a.transport.submit_physical(&scope(10), append(60 * 1024)),
         Err(TransportError::Overloaded)
     ));
     let usage = a.transport.peer_usage(identity(&scope(10), 2).node)?;
@@ -572,7 +249,9 @@ async fn control_traffic_reserved() -> Result<()> {
     assert_eq!(usage.data_items, 1);
     tokio::time::timeout(
         Duration::from_secs(2),
-        a.transport.submit(&scope(10), heartbeat())?.accepted(),
+        a.transport
+            .submit_physical(&scope(10), heartbeat())?
+            .accepted(),
     )
     .await??;
     assert_eq!(
@@ -611,7 +290,7 @@ async fn transport_byte_limits() -> Result<()> {
     };
     let a = Host::new(&dir.path().join("a"), 1, &[scope(10)], options).await?;
     assert!(matches!(
-        a.transport.submit(&scope(10), append(65 * 1024)),
+        a.transport.submit_physical(&scope(10), append(65 * 1024)),
         Err(TransportError::Limit)
     ));
     for header_length in [8193_u32, u32::MAX] {
@@ -630,7 +309,7 @@ async fn transport_byte_limits() -> Result<()> {
     }
     assert_eq!(a.transport.usage().data_bytes, 0);
     assert_eq!(a.transport.usage().control_bytes, 0);
-    assert_eq!(a.log.groups()?.len(), 1);
+    assert_eq!(a.log.cell_groups()?.len(), 1);
     a.close().await
 }
 
@@ -723,7 +402,7 @@ async fn transport_owner_and_domain_shutdown() -> Result<()> {
     use std::sync::Arc;
     let dir = tempfile::tempdir()?;
     let a = Host::new(&dir.path().join("a"), 1, &[], TransportOptions::default()).await?;
-    let duplicate = RaftTransport::start(
+    let duplicate = RaftTransport::start_shared(
         a.runtime.clone(),
         Arc::new(PeerAuth::new([17; 32], "node-1")?),
         tls()?,
@@ -739,7 +418,7 @@ async fn transport_owner_and_domain_shutdown() -> Result<()> {
     ));
     a.transport.close().await;
     // Retaining a closed handle must not retain the runtime's transport claim.
-    let replacement = RaftTransport::start(
+    let replacement = RaftTransport::start_shared(
         a.runtime.clone(),
         Arc::new(PeerAuth::new([17; 32], "node-1")?),
         tls()?,
@@ -761,7 +440,7 @@ async fn transport_owner_and_domain_shutdown() -> Result<()> {
     // Listeners were released before close's task count reached zero.
     let _control = TcpListener::bind(control).await?;
     let _data = TcpListener::bind(data).await?;
-    assert!(matches!(a.log.groups(), Err(LogError::Closed)));
+    assert!(matches!(a.log.cell_groups(), Err(LogError::Closed)));
     Ok(())
 }
 
@@ -785,11 +464,12 @@ async fn protected_transport_refuses_wrong_hostname_and_plaintext() -> Result<()
     let peers = addresses(&a, &b);
     let mut wrong_server = route(&scope(10), &peers);
     wrong_server.peers[1].server_name = "wrong.example".into();
-    a.transport.install_group(wrong_server)?;
-    b.transport.install_group(route(&scope(10), &peers))?;
+    a.transport.install_physical_group(wrong_server)?;
+    b.transport
+        .install_physical_group(route(&scope(10), &peers))?;
     assert!(matches!(
         a.transport
-            .submit(&scope(10), heartbeat())?
+            .submit_physical(&scope(10), heartbeat())?
             .accepted()
             .await,
         Err(TransportError::Tls(_))
@@ -811,7 +491,11 @@ async fn protected_transport_refuses_wrong_hostname_and_plaintext() -> Result<()
     }
     assert_eq!(b.transport.usage().accepted, 0);
     assert_eq!(
-        b.log.group(&scope(10))?.initial_state()?.hard_state.commit,
+        b.log
+            .cell_group(&scope(10))?
+            .initial_state()?
+            .hard_state
+            .commit,
         1
     );
     a.close().await?;
@@ -836,13 +520,15 @@ async fn concurrent_senders_preserve_connection_sequence() -> Result<()> {
     )
     .await?;
     let peers = addresses(&a, &b);
-    a.transport.install_group(route(&scope(10), &peers))?;
-    b.transport.install_group(route(&scope(10), &peers))?;
+    a.transport
+        .install_physical_group(route(&scope(10), &peers))?;
+    b.transport
+        .install_physical_group(route(&scope(10), &peers))?;
     let deliveries = std::thread::scope(|threads| {
         let senders: Vec<_> = (0..32)
             .map(|_| {
                 let transport = a.transport.clone();
-                threads.spawn(move || transport.submit(&scope(10), heartbeat()))
+                threads.spawn(move || transport.submit_physical(&scope(10), heartbeat()))
             })
             .collect();
         senders

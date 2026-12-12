@@ -129,7 +129,7 @@ impl RaftTransport {
         storage: CellGroupNamespaceStorage,
     ) -> Result<CellQueryGateway, TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         if !dispatcher.uses_domain(&state.domain) || !controller.belongs_to(runtime) {
             return Err(TransportError::Identity);
         }
@@ -182,7 +182,6 @@ impl RaftTransport {
     ) -> Result<CellRemoteQueryReply, TransportError> {
         let state = &self.handle.0;
         // Discovery never creates a local replica or grants voting authority.
-        state.runtime.shared()?;
         let (view, peer, pool, leader_generation, routing_lifetime) = {
             let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
             state.admit(&registry)?;
@@ -298,7 +297,7 @@ impl State {
         &self,
         wire: &QueryRoute,
     ) -> Result<(Arc<Pool>, Option<watch::Receiver<bool>>), TransportError> {
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         let (source, target, _) = wire.decode_shared()?;
         let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
         self.admit(&registry)?;
@@ -598,7 +597,6 @@ impl IncomingCall {
                     let leader_hint = if queued.is_ok() {
                         state
                             .runtime
-                            .shared()?
                             .leader_advice(target.scope, deadline)
                             .await
                             .ok()

@@ -212,29 +212,12 @@ impl State {
                 let _ = self
                     .bounded(Some(pool), async {
                         self.runtime
-                            .delivery_hint(
-                                &request.route,
-                                request.member.get(),
-                                false,
-                                request.snapshot,
-                            )
+                            .admit_unreachable(request.route.route.scope, request.member.get())
                             .await?;
                         Ok(())
                     })
                     .await;
             }
-        }
-        if result.is_ok() && request.snapshot && self.current(&request) {
-            // Finish describes transport only; installation still requires the
-            // receiver's persisted Raft response.
-            let _ = self
-                .bounded(Some(pool), async {
-                    self.runtime
-                        .delivery_hint(&request.route, request.member.get(), true, true)
-                        .await?;
-                    Ok(())
-                })
-                .await;
         }
         // Drop payload and both permits before waking the completion observer.
         let reply = request.result.take();

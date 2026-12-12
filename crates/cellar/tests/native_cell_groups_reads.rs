@@ -1360,9 +1360,7 @@ async fn stale_is_committed_prefix() -> Result<()> {
     let fixture = Fixture::start(Arc::new(move |context, input| {
         let mut value = get(context, input)?;
         if input == b"hold" {
-            let QueryVersion::Cell(observed) = context.version() else {
-                anyhow::bail!("missing logical cell observation");
-            };
+            let observed = context.version();
             let index = observed.witness.position.index.get();
             gate.wait()?;
             assert_eq!(get(context, input)?, value);

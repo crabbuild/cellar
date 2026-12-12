@@ -122,7 +122,7 @@ impl RaftTransport {
             SeedProfile::Unmanaged(expected) => (None, None, None, Some(expected)),
         };
         let state = self.handle.0.clone();
-        let log = state.runtime.shared()?.log().clone();
+        let log = state.runtime.log().clone();
         let options = log.limits();
         if local.node != options.node
             || local.disk != options.disk

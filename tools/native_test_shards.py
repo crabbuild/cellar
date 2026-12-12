@@ -77,13 +77,13 @@ SHARDS = (
     --test=native_cell_groups_archive_controller --test=native_cell_groups_catalog
     --test=native_cell_groups_contracts --test=native_cell_groups_disaster
     --test=native_cell_groups_docker --test=native_cell_groups_effects
-    --test=native_cell_groups_execution --test=native_cell_groups_harness
-    --test=native_cell_groups_hibernate
+    --test=native_cell_groups_execution --test=native_cell_groups_faults
+    --test=native_cell_groups_harness --test=native_cell_groups_hibernate
     """,
     # Cell-group fixtures, host to transitions.
     """
     --test=native_cell_groups_host --test=native_cell_groups_managed --test=native_cell_groups_public
-    --test=native_cell_groups_reads --test=native_cell_groups_routing_optimization
+    --test=native_cell_groups_reads --test=native_cell_groups_release --test=native_cell_groups_routing_optimization
     --test=native_cell_groups_scheduler --test=native_cell_groups_snapshot
     --test=native_cell_groups_split_merge --test=native_cell_groups_storage
     --test=native_cell_groups_transition_service --test=native_cell_groups_transitions

@@ -162,7 +162,14 @@ bytes against the extent identity even when the destination already exists.
 Existing objects are independently reverified rather than overwritten. Peer and
 archive receives share this path, as does an image update whose changed extent
 already occupies its admitted workspace. Streaming source callbacks retain the
-separate 64 KiB contract.
+separate 64 KiB contract. A crash between exclusive creation and the file barrier
+can leave an object shorter than the length its identity names, or an incomplete
+root manifest. No root or reader can accept such an object, so an import of the
+same identity deletes it behind a directory barrier and creates it again. A root
+is deleted and staged again only after recovery retired it and while no view,
+reference or earlier write or read of this owner selected it. It then counts as
+newly created, so a transient receive root stays reclaimable once its view
+closes. Any other root is verified.
 
 `RootView::image` caches read-only handles to its pinned local extents. Full
 independent verification derives bounded block hashes that the inventory retains
@@ -362,7 +369,13 @@ handle, syncs the file, then syncs the directory. It does not create a staging
 file or rename over a placeholder. The in-progress entry stays busy: adoption
 cannot expose it before both barriers complete. A final filename alone grants
 no authority, including after a crash; recovery still requires an exact durable
-marker and verifies its image. Directory creation also syncs ancestor entries,
+marker and verifies its image. A crash can therefore leave a partial image under
+the name that replay of the same committed input prepares again. Once recovery
+has retired that never-adopted name, and no pin, reference or operation holds
+it, preparation deletes it behind the ordinary reclamation barrier, then creates
+the name exclusively again. Any other existing name still refuses with `Exists`.
+
+Directory creation also syncs ancestor entries,
 each once, up to the filesystem's durable root or `/`. A node establishes that
 root with `RootedFileSystem::acquire_root`, one full walk of its data directory.
 Unsupported operations fail. Failed creation with uncertain ownership or failed

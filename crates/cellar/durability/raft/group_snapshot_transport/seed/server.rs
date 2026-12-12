@@ -69,7 +69,6 @@ impl State {
             .seed_until(deadline, async {
                 Ok(self
                     .runtime
-                    .shared()?
                     .seed_authority(target.clone(), deadline)
                     .await?)
             })
