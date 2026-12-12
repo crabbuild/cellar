@@ -342,6 +342,24 @@ class ComparisonEvidenceTests(unittest.TestCase):
             self.assertEqual(serving_leaders(topology(family),family, layout(family)),[1,2,3])
             self.assertEqual(serving_leaders(topology(family,(1,1,2)),family, layout(family)),[1,1,2])
 
+    def test_archive_interval_must_match_on_every_voter(self):
+        family = 'workflow'
+        shape = layout(family)
+        states = topology(family)
+        for state in states:
+            state['profile']['archiveBackgroundIntervalMs'] = 30_000
+        self.assertEqual(serving_leaders(states, family, shape, 30_000), [1, 2, 3])
+
+        for wrong_interval in (2_000, None, '30000'):
+            with self.subTest(wrong_interval=wrong_interval):
+                differing = copy.deepcopy(states)
+                differing[1]['profile']['archiveBackgroundIntervalMs'] = wrong_interval
+                with self.assertRaisesRegex(ValueError, 'requested archive background interval'):
+                    serving_leaders(differing, family, shape, 30_000)
+
+        with self.assertRaisesRegex(ValueError, 'requested archive background interval'):
+            serving_leaders(states, family, shape, 2_000)
+
     def test_sampler_accepts_only_successful_owned_load_exit_race(self):
         initial={'id':'load','owner':'mine','cpus':10**9,'memory':2*GIB,'swap':2*GIB,
                  'cpuset':'4','image':'sha256:one','restarts':0,

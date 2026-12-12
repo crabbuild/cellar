@@ -275,6 +275,21 @@ pub async fn run() -> Result<()> {
         archive.max_reused_bytes = bytes;
     }
     let (reuse_bytes, object_reuses) = (archive.max_reused_bytes, archive.max_object_reuses);
+    match std::env::var("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS") {
+        Ok(value) => {
+            let interval = value
+                .parse()
+                .context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS")?;
+            ensure!(
+                (10..=60_000).contains(&interval),
+                "archive background interval must be 10-60000 ms"
+            );
+            archive.background_interval_ms = interval;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(error).context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS"),
+    }
+    let archive_background_interval = archive.background_interval_ms;
     // Matched overload experiments may shorten the actor operation deadline,
     // which bounds each public request and its binding calls.
     let operation_ms = match std::env::var("CELLAR_PERF_OPERATION_DEADLINE_MS") {
@@ -301,7 +316,8 @@ pub async fn run() -> Result<()> {
         "extentWriterWorkspaces":inventory.max_workspaces,
         "maxCallbacks":shared.controller.max_callbacks,
         "maxParallelApply":shared.controller.max_parallel_apply,
-        "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,"layout":layout.json(placement)});
+        "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,
+        "archiveBackgroundIntervalMs":archive_background_interval,"layout":layout.json(placement)});
     let initialize = std::env::var("RAFT_INITIALIZE").as_deref() == Ok("1");
     ensure!(!initialize || i == 1, "initialization owner");
     raft_setup::prepare(

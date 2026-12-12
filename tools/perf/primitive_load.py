@@ -1217,6 +1217,7 @@ def run(args):
         for concurrency in order:
             for phase in phases(args.family):
                 prefix = f'{args.case}.{repeat}.{concurrency}.{phase}'
+                started_unix_ms = time.time_ns() // 1_000_000
                 if phase == 'alarm':
                     row = alarm_batch(args.hosts, token, args.entities, prefix, concurrency)
                 elif phase == 'workflow':
@@ -1227,7 +1228,8 @@ def run(args):
                 else:
                     row = window(args.hosts, token, args.family, args.entities, prefix, phase, concurrency,
                                  args.warmup if phase == 'warmup' else args.seconds, args.admin_hosts)
-                row.update(family=args.family, repeat=repeat)
+                row.update(family=args.family, repeat=repeat, started_unix_ms=started_unix_ms,
+                           finished_unix_ms=time.time_ns() // 1_000_000)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
                 if not row['verified']:
                     # A diagnostic run keeps measuring the remaining windows;
