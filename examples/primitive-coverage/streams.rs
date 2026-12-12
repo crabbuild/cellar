@@ -75,6 +75,9 @@ pub fn revised(resource: &stream::Resource) -> stream::Definition {
     definition.revision = 2;
     definition.retention = stream::Retention::Required;
     definition.max_age_ms = REVISED_AGE_MS;
+    // The initial binding administers the resource. Its broker grant can
+    // consume the new reader once this revision declares it.
+    definition.grants[0].subscriptions.push(PINNED.into());
     definition
         .subscriptions
         .push(stream::SubscriptionDefinition {
