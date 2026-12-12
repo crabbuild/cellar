@@ -3,6 +3,7 @@
 """Exercise the native shard plan's refusals, test shares and commands."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -63,10 +64,29 @@ class Plan(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def test_daemon_shard_runs_with_its_built_operator_cli(self):
+        commands = []
+
+        def execute(argv, timings=None, capture=False, env=None):
+            commands.append((argv, env))
+            return 0, "a: test\n" if capture else None
+
+        with tempfile.TemporaryDirectory() as scratch, \
+                mock.patch.object(shards, "plan", return_value=[["--test=native_raft_daemon"]]), \
+                mock.patch.object(shards, "execute", execute), contextlib.redirect_stdout(io.StringIO()):
+            target = Path(scratch) / "target"
+            cli = target / "debug" / ("cellar.exe" if os.name == "nt" else "cellar")
+            cli.parent.mkdir(parents=True)
+            cli.touch()
+            failed = shards.run(1, {"target_directory": str(target)}, Path(scratch) / "durations.json")
+        self.assertFalse(failed)
+        self.assertEqual(commands[1][1]["CELLAR_RAFT_OPERATOR_CLI"], str(cli))
+        self.assertTrue(all(env is None for _, env in commands[:1] + commands[2:]))
+
     def run_shard(self, number, listing):
         commands = []
 
-        def execute(argv, timings=None, capture=False):
+        def execute(argv, timings=None, capture=False, env=None):
             commands.append(argv)
             return 0, listing if capture else None
 

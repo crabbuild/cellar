@@ -13,7 +13,7 @@
 [package]
 edition = "2021"
 name = "cellar-raft"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["The TiKV Project Developers"]
 description = "Cellar fork of raft-rs with host-seeded election randomness"
 homepage = "https://github.com/tikv/raft-rs"

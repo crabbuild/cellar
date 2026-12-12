@@ -19,13 +19,13 @@ Depend on the published `cellar-main` package under the `cellar` alias:
 
 ```toml
 [dependencies]
-cellar = { package = "cellar-main", version = "0.1.1" }
+cellar = { package = "cellar-main", version = "0.2.0" }
 ```
 
 Application imports remain `cellar::sdk`. Install the command-line tool with:
 
 ```sh
-cargo install cellar-main --version 0.1.1 --locked --bin cellar
+cargo install cellar-main --version 0.2.0 --locked --bin cellar
 ```
 
 The installed command is `cellar`.

@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.75.0"
 name = "cellar-raft-engine"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["The TiKV Project Developers"]
 description = "Cellar fork of raft-engine with injected storage and fail-closed sync errors"
 readme = "README.md"

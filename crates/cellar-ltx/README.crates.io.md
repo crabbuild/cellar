@@ -5,37 +5,58 @@
 Capture committed SQLite write-ahead log (WAL) data as LTX replication segments.
 `cellar-ltx` writes and reads replicas, restores databases, compacts history and
 supports page-on-demand access. It is an in-process library used by the
-[`cellar` host](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar/README.md).
+[`cellar` host](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar/README.md).
 
-![SQLite WAL capture produces L0 LTX segments; replica storage supports restoration or page-on-demand access.](https://raw.githubusercontent.com/crabbuild/cellar/v0.1.1/docs/diagrams/ltx-replication.svg)
+![SQLite WAL capture produces L0 LTX segments; replica storage supports restoration or page-on-demand access.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.0/docs/diagrams/ltx-replication.svg)
 
 Read the top row from source commits to captured segments, then follow storage
 and restoration on the lower row. Capturing LTX alone does not prove a fleet
 write. The host adds ownership, epoch fencing, replicated logs and output gates;
-see [write durability](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/06-storage-transactions.md#durability-and-external-side-effects).
+see [write durability](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/06-storage-transactions.md#durability-and-external-side-effects).
 
 ## Find the replication API
 
 | Task | Entry point | Source |
 | --- | --- | --- |
-| Capture WAL commits | `Db` | [Database capture](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/db/mod.rs) |
-| Drive replication | `Replica` | [Replication loop](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/replica.rs) |
-| Implement a storage backend | `ReplicaClient` | [Client trait](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/client/mod.rs) |
-| Store local replicas | `FileReplicaClient` | [Filesystem client](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/client/file.rs) |
-| Restore a database | `restore` | [Restore implementation](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/replica.rs) |
-| Read bundled L0 segments | `BundleOverlayClient` | [Bundle client](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/client/bundle.rs) |
-| Read pages on demand | `paged`, `paged_vfs` | [Page map](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/paged.rs), [SQLite virtual filesystem](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/paged_vfs.rs) |
-| Verify bounded consensus LTX | `ltx::decode_file_bounded` | [Strict decoder](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/bounded_ltx.rs) |
-| Materialize and retain immutable images | `GenerationStore` | [Apply contracts](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/apply.rs), [Generation owner](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/generation.rs) |
-| Query an immutable image | `generation::open_immutable` | [Read-only virtual filesystem](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/generation_vfs.rs) |
-| Supply host tasks and files | `LtxHost`, `FileSystem` | [Host contract](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/host.rs) |
+| Capture WAL commits | `Db` | [Database capture](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/db/mod.rs) |
+| Drive replication | `Replica` | [Replication loop](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/replica.rs) |
+| Implement a storage backend | `ReplicaClient` | [Client trait](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/client/mod.rs) |
+| Store local replicas | `FileReplicaClient` | [Filesystem client](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/client/file.rs) |
+| Restore a database | `restore` | [Restore implementation](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/replica.rs) |
+| Read bundled L0 segments | `BundleOverlayClient` | [Bundle client](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/client/bundle.rs) |
+| Read pages on demand | `paged`, `paged_vfs` | [Page map](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/paged.rs), [SQLite virtual filesystem](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/paged_vfs.rs) |
+| Verify bounded consensus LTX | `ltx::decode_file_bounded` | [Strict decoder](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/bounded_ltx.rs) |
+| Materialize and retain immutable images | `GenerationStore` | [Apply contracts](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/apply.rs), [Generation owner](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/generation.rs) |
+| Query an immutable image | `generation::open_immutable` | [Read-only virtual filesystem](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/generation_vfs.rs) |
+| Supply host tasks and files | `LtxHost`, `FileSystem` | [Host contract](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/host.rs) |
 
 The database implementation lives in `src/db/`: lifecycle and capture in
 `mod.rs`, committed image/extent observations in `image.rs` and `extents.rs`,
 and WAL inspection in `overlay.rs` and `wal_index.rs`. Immutable extent
 identities, files, cached images and persistent storage live together in
-[`src/extent/`](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/src/extent/mod.rs), with the node inventory in `store/`.
+[`src/extent/`](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/src/extent/mod.rs), with the node inventory in `store/`.
 Public `Db`/`db` paths and the `internal` verification facade remain unchanged.
+
+`GenerationStore::recheck_owned` rereads a materialized image completely while
+reusing the file and directory barriers completed by that exact open inventory.
+Only the live local prepared-apply handoff uses this optimization. Read or sync
+failures invalidate the observation; subsequent reuse must sync again. Cold
+adoption and independent `GenerationPin::verify_and_sync` retain both barriers.
+Root publication, archive proof and consensus authority remain separate.
+
+`GenerationStore::pin_prepared` reopens an exactly identified materialized image
+for a preparation retry. It verifies cold image bytes and persistence barriers,
+preserves the existing host retention flag, and refuses missing or mismatched
+images. Its pin prevents reclamation while borrowed; it supplies no apply,
+publication or serving authority. The caller must obtain the expected state from
+its committed input and publish the resulting complete manifest separately.
+
+`GenerationReceive` independently checks the incoming anonymous spool without
+syncing it. The spool is never adopted or renamed into an immutable image. A new
+destination is copied, independently checked and synced with its directory;
+reusing an existing destination still rereads it and completes both barriers.
+Cancellation or spool loss cannot produce a pin, and a failed destination
+barrier still refuses the receive.
 
 `RootView::read_extent` supplies one complete dependency to an admitted blocking
 transfer owner. The caller reserves its at-most-4-MiB output. It refuses objects
@@ -46,15 +67,102 @@ reads. This does not create a recovery or native admission capability.
 image seal. An identical root from another directory cannot substitute for that
 local physical capability.
 
+`NodeExtentStore::has_current_image_seal` checks the known persistence
+observations behind an existing local `SealedImageRoot` without I/O. It creates
+no seal and verifies no new bytes. Foreign inventory owners are ineligible;
+quarantine refuses reuse, and a known failed dependency read requires full
+verification before eligibility returns. Callers must separately bind any reuse
+to their exact verified input and current publication authority. Ordinary image
+preparation and untrusted archive replay retain their independent byte checks.
+
+`NodeExtentStore::prepare_transient_image_root` runs the same bounded LTX,
+geometry, closure and persistence checks as `prepare_image_root`, but a fresh
+root does not keep an additional permanent host reference. Its returned image
+pin protects the complete closure; an existing root keeps its prior retention.
+The shared-group host transfers that pin into its complete manifest graph,
+whose current, checkpoint and uncertain publication roots stay pinned. Startup
+recovers every local group's selected graphs before releasing conservative
+filename retention. Collection still requires a reconciled node inventory,
+respects reader/archive pins, and refunds capacity only after synced deletion.
+`NodeExtentStore::needs_reclaim` provides a metadata-only scheduling hint after
+reference reconciliation. It notices the last reader's release without requiring
+another write; an idle, already marked inventory needs no file scan. It supplies
+no collection authority. `reclaim_working_bytes` computes checked temporary-memory
+admission for a bounded physical turn. Marking includes only locally present
+objects, preserving dependencies imported under a pinned, incomplete receive.
+The shared-group host schedules one node-owned collector for the serving and
+independent verifier stores. Its existing control admission and shutdown registry
+retain inventory handles and working memory through physical completion. This
+does not authorize manifest-page collection, Raft log truncation or S3 coverage,
+and does not qualify sustained load.
+
+Image preparation shares one final inventory-directory barrier across the bounded
+LTX chain's changed extents and exact result-root file. Every new file still
+completes its file sync and independent destination verification. File-only
+observations remain distinct from complete local persistence; no closure seal
+escapes before the shared barrier succeeds and all dependency observations are
+rechecked. Existing unchanged files retain their completed barriers, while full
+byte verification still runs when reused by preparation. Ordinary imports and
+readers retain their own barriers. A failed shared directory sync quarantines
+mutation and preserves all charges until recovery; reopening clears volatile
+proofs and requires ordinary verification. Fresh transient root metadata adds no
+permanent host reference, including when final sealing fails. This batching adds
+neither an asynchronous wait nor a new quota, and supplies no Raft acknowledgement
+or archive authority by itself.
+
+When the host file accepts a writeback hint (Linux
+`sync_file_range(SYNC_FILE_RANGE_WRITE)` on the native provider), a new extent
+defers its file sync to the publication's seal. It keeps its original
+descriptor open, so a later sync observes any writeback error. The seal syncs
+the result root first and then each deferred extent that the root references,
+so a single journal commit can cover every file the publication created. Only
+then does it run the shared directory barrier. Deferred extents read back
+during preparation are not synced early. Superseded intermediate extents and
+any extent left unsynced when preparation fails return to unverified. A failed
+deferred sync quarantines the inventory like a failed barrier: the written
+pages may already be lost, so no reopened descriptor may re-establish the
+proof in this process. A failed hint removes its new file like a failed sync.
+Providers without the hint keep the immediate file sync.
+
+A deferred publication (`prepare_deferred_image_root`,
+`prepare_deferred_transient_image_root`, `recheck_image_root`) skips even the
+seal's syncs. It registers its descriptors, its new root file and the
+directory barrier with the inventory's owed set under a new generation, and
+returns a verified root that is not yet durable. `NodeExtentStore::barrier`
+captures the current generation; settling an `ExtentBarrier` syncs every file
+registered at or before it, then the directory once, and only then marks
+those files durable. The host must settle the barrier before any durable
+record selects the root. A seal that promises durability and reclamation
+settle the owed set first, and a cached read of an owed extent rechecks its
+block proof without syncing it. The owed set holds at most 1,024 descriptors;
+a publication that fills it settles inline. A failed settle quarantines the
+inventory.
+
+Each committed LTX cut independently checks its physical SQLite header and
+lock-page geometry. The last cut supplies the final geometry check before the
+exact result binding and commitment are sealed. Empty chains are refused, and a
+later valid cut cannot hide invalid intermediate geometry. Destination byte
+verification and the existing file and directory barriers remain required.
+
+Root metadata keeps a volatile observation of completed file and directory
+barriers on its exact open inventory owner. A repeated seal still reads and
+checks the entire root file and SQLite image bytes, while reusing those completed
+barriers for unchanged immutable files. Reopening clears the observation; a failed
+root read also invalidates it. A metadata-only read supplies no persistence proof,
+and an incomplete or failed barrier cannot be reused. This observation supplies
+neither a SQLite image seal by itself nor remote archive coverage.
+
 `NodeExtentStore::put_extent_bytes` borrows a complete, already admitted extent
 through the existing at-most-4-MiB positional write window. Native providers
 avoid splitting it into allocated 64 KiB source chunks; injected providers keep
 their bounded positional-write fallback. Capacity admission, exclusive creation,
 source identity, file sync, independent destination verification and directory
-sync still precede a reusable local proof. Existing objects are independently
-reverified rather than overwritten. Peer and archive receives share this path,
-as does an image update whose changed extent already occupies its admitted
-workspace. Streaming source callbacks retain the separate 64 KiB contract.
+sync still precede a reusable local proof. Buffered imports check their supplied
+bytes against the extent identity even when the destination already exists.
+Existing objects are independently reverified rather than overwritten. Peer and
+archive receives share this path, as does an image update whose changed extent
+already occupies its admitted workspace. Streaming source callbacks retain the
+separate 64 KiB contract.
 
 `RootView::image` caches read-only handles to its pinned local extents. Full
 independent verification derives bounded block hashes that the inventory retains
@@ -80,7 +188,7 @@ verification with the normal persistence barriers.
 L0 segments capture commits before higher-level compaction. The paged SQLite
 virtual filesystem loads each page on first use through indexes in retained
 segments. A paged epoch continues the history from which it was opened.
-Read the [LTX format notes](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/reference/ltx-format.md) before changing the codec.
+Read the [LTX format notes](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/reference/ltx-format.md) before changing the codec.
 
 The fleet host uses `Db::capture` for proof-bound work and schedules
 `Db::checkpoint_if_due` separately, visiting one resident every 10 ms with one
@@ -100,6 +208,22 @@ restart must discard that workspace; captured bytes need a separate durability
 proof before acknowledgement. Ordinary `Db` constructors retain durable capture.
 The Raft host uses this mode only for private command execution: its verified
 preview, committed immutable image and Raft log keep their persistence barriers.
+
+`NodeWorkspace` is created under an exclusively locked extent inventory whose
+open already completed the ancestor barriers. `NodeExtentStore::create_workspace`
+syncs the new child directory and its parent before returning its owner.
+`create_disposable_workspace` reserves the same complete working image/WAL/capture
+bound but omits creation syncs: the path and its contents may disappear after a
+crash. Rooted private SQL uses this separate API and retains its exact owner;
+captured bytes still require independently persisted images and Raft proof before
+acknowledgement. Arbitrary materialized paths establish their own barriers.
+Both APIs retain the node lock and reservation until every physical user closes.
+Last-pin cleanup removes files and syncs deletion before refunding capacity.
+Failed creation or cleanup quarantines the inventory and keeps the complete
+reservation. Reopen discards leftover private directories before new admission.
+Anonymous read-cache directories use ordinary creation because they are rebuilt
+after a crash. Neither those files nor the directory owner supplies an immutable
+image seal, a Raft acknowledgement or recovery authority.
 
 `Db::require_incremental_capture` restricts disposable capture to incremental
 updates after its initial or seeded TXID. A lost WAL continuation or checkpoint
@@ -210,6 +334,11 @@ two matching, checksum-verified headers fix the committed frame boundary,
 geometry, salts and last-frame checksum. Corrupt or missing committed bytes
 refuse observation instead of selecting an older transaction with the same
 database length. Uncommitted spilled frames remain outside that boundary.
+WAL verification streams through 64 KiB read windows and reuses its frame
+buffers. Frames crossing a window, including 64 KiB SQLite pages, retain their
+ordinary checksum, salt and committed-boundary checks. Extent observations
+still hash the entire actual committed prefix on every call; no verified WAL
+bytes are cached across observations. Short reads refuse the observation.
 The metadata sample borrows the WAL write lock for its 96-byte copy and refuses
 contention; it does not checkpoint. Unsupported WAL-index formats also refuse
 observation.
@@ -233,7 +362,9 @@ handle, syncs the file, then syncs the directory. It does not create a staging
 file or rename over a placeholder. The in-progress entry stays busy: adoption
 cannot expose it before both barriers complete. A final filename alone grants
 no authority, including after a crash; recovery still requires an exact durable
-marker and verifies its image. Directory creation also syncs ancestor entries.
+marker and verifies its image. Directory creation also syncs ancestor entries,
+each once, up to the filesystem's durable root or `/`. A node establishes that
+root with `RootedFileSystem::acquire_root`, one full walk of its data directory.
 Unsupported operations fail. Failed creation with uncertain ownership or failed
 cleanup quarantines the store until it is closed and recovered; it does not
 refund unknown disk usage or overwrite an unexpected image.
@@ -323,8 +454,13 @@ unchanged extents are shared. `ExtentWorkspace` creates a disposable writable
 sparse main file from that exact base. `ExtentWorkspace::from_source` accepts
 an authenticated manifest and an `ExtentSource` whose owner retains its complete
 dependency closure, allowing private writes before the base is fully local.
-Both constructors fault extents through the same admitted, independently verified
-cache and track actual main-file changes across checkpoints. Open SQLite handles
+Local and source-backed constructors fault extents through the same admitted,
+independently verified cache and track actual main-file changes across checkpoints.
+`ExtentWorkspace::empty` validates a transaction-zero binding and opens an
+initializer without allocating or sealing a durable empty root. It retains the
+caller's private-file admission through every open SQLite/VFS handle. The
+initialized result still requires its independent publication and image proofs.
+Open SQLite handles
 retain the source even after the workspace registration closes; this includes an
 empty base. The source contract does not persist a remote reference or grant a
 durable image seal. Its caller must separately establish and maintain those proofs.
@@ -345,18 +481,18 @@ This standalone view remains a data-access component; the native host adds
 authenticated selection, complete-local installation and command/archive
 integration. Verified remote retention and admission before complete hydration
 remain open. See the
-[extent image contract](https://github.com/crabbuild/cellar/blob/v0.1.1/docs/design/multi-raft/extent-root-contract.md).
+[extent image contract](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/multi-raft/extent-root-contract.md).
 
 Run `cargo test -p cellar-main --test native_raft_ltx --locked -- --test-threads=1`
 for real SQLite images, checksum/chain corruption, retained readers, injected
 I/O failures and process-kill publication cuts. Those cuts use a fixture marker;
 engine marker atomicity and private command capture are exercised separately
-by the host's [Raft command/apply integration](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar/durability/raft/README.md).
+by the host's [Raft command/apply integration](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar/durability/raft/README.md).
 
 ## Select backend features
 
 The default feature is `s3`. The manifest also exposes `gcs` and `azure` backend
-features; see [Cargo.toml](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/Cargo.toml) for their dependency mappings.
+features; see [Cargo.toml](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/Cargo.toml) for their dependency mappings.
 `ObjectStoreClient` and its configuration exports are gated by `s3` in the
 current API. Feature selection alone does not configure credentials or qualify
 a provider's durability behavior.
@@ -375,8 +511,7 @@ The Python interpreter's SQLite version does not establish the Rust host's
 version. WAL capture, checkpointing, immutable readers and crash recovery must
 be qualified when this dependency changes.
 
-Use the checkout-specific target directory in
-[build guidance](https://github.com/crabbuild/cellar/blob/v0.1.1/AGENTS.md#build-and-validation). The ordinary library test
+Follow [build guidance](https://github.com/crabbuild/cellar/blob/v0.2.0/AGENTS.md#build-and-validation). The ordinary library test
 target is disabled; replication changes also need the owning host's integration
 and recovery tests. Internal tests require their external harness.
 
@@ -408,9 +543,9 @@ on 2026-08-06. Cellar instead uses a conditional ownership record carrying an
 epoch and stamps that epoch into the LTX prefix. A separate replica lease would
 introduce a competing ownership mechanism.
 
-The full Apache License, Version 2.0 text is in [LICENSE](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/LICENSE). The full
+The full Apache License, Version 2.0 text is in [LICENSE](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/LICENSE). The full
 BSD 3-Clause License text is in
-[LICENSE.pierrec-lz4](https://github.com/crabbuild/cellar/blob/v0.1.1/crates/cellar-ltx/LICENSE.pierrec-lz4).
+[LICENSE.pierrec-lz4](https://github.com/crabbuild/cellar/blob/v0.2.0/crates/cellar-ltx/LICENSE.pierrec-lz4).
 
 ## File compatibility
 
