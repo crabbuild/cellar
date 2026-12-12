@@ -105,6 +105,47 @@ checkpoints are checked before dispatch and again before returning a child reply
 A child stores its parent incarnation, generation and configuration digest before
 provider I/O. Its durable deletion intent and external retirement barrier reject delayed starts.
 
+## Host-managed native commands
+
+For a dedicated native class, register `ChildExecutor::native_with_executions(configuration_sha256)?`.
+Include this permission, image, runtime and isolation profile in the configuration
+digest on every host. The ordinary constructor, remote providers and shared
+consensus classes do not enable these operations. Check the child's
+`container.capabilities` list before submitting.
+
+Use `SandboxCatalog::execute_child` with the current ready checkpoint. Every
+request includes an `execution_id` using sandbox name syntax and a
+`manifest_digest` of 64 lowercase hex characters identifying the immutable
+command manifest. Use one execution per child generation. Pass the same pair on
+retries. The host separately hashes the exact argument vector.
+
+| Operation | Additional input | Result |
+| --- | --- | --- |
+| `container.execution.submit` | `cmd` as a nonempty array of strings | Saves intent, creates the Engine exec, saves the immutable target and starts it once. Duplicate submission returns status. |
+| `container.execution.observe` | None | Status without starting compute. Absence returns `unknown` at revision zero. |
+| `container.execution.read` | `cursor` equal to the acknowledged sequence, initially zero | One frame with `sequence`, `channel` (stdout or stderr), base64 `data` and SHA-256 `chunk_digest`, or null when caught up. |
+| `container.execution.ack` | Frame `sequence` and `chunk_digest`, plus a lowercase SHA-256 `commit_digest` | Saves the receipt before reclaiming the frame. Replaying the latest identical receipt returns it again. |
+| `container.execution.cancel` | None | Saves cancellation before signalling the dedicated container. Cancellation before submission permanently blocks launch. |
+
+Status includes the execution identity, revision, target container and exec IDs
+when assigned, `cancel_requested`, `position` (last collected sequence), `cursor`
+and any proven `exit_code`. A preempted launch remains `pending` with cancellation
+requested. A live collector reports `running` until it drains both channels and
+proves termination with an Engine inspection. Require `terminated`, no cancellation,
+a successful exit and `cursor == position` before declaring command success.
+Always use `destroy_child` to confirm retirement separately.
+
+The host retains at most 4,096 frames and 8 MiB of ciphertext including tags
+per execution in memory. Each frame holds at most 64 KiB before encryption.
+The trusted parent must redact output and commit an immutable entry before
+acknowledging. Its `commit_digest` attests to that entry. Cellar checks the raw
+frame digest and receipt identity, without contacting application storage.
+Cancel on sink failure. Collection failure or a full spool triggers a stop of
+the exact container. Lost evidence or unread output yields `unknown`. Retire
+that generation and report an infrastructure failure. The host never recreates
+a command to recover output. A saved exit and fully acknowledged cursor survive
+a restart until the ordinary child erasure barrier takes over.
+
 ## Python, JavaScript and TypeScript
 
 The Rust host registers the native executor with

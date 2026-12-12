@@ -64,6 +64,7 @@ async fn simultaneous_cells_share_atomic_admission_and_include_helper_memory() -
                         }),
                         state: Mutex::new(CellState::default()),
                         processes: Mutex::new(Vec::new()),
+                        managed: Default::default(),
                         process_registry: Arc::downgrade(&service.processes),
                         exits: Mutex::new(RunExits::default()),
                     });

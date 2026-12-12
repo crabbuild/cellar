@@ -68,6 +68,67 @@ impl Cell for Root {
             let catalog = SandboxCatalog::open(&context)?;
             let path = request.url.rsplit('/').next().unwrap();
             let value = match path {
+                "managed" => {
+                    let mut parts = request.url.rsplit('/');
+                    let action = parts.nth(1).unwrap();
+                    let name = parts.next().unwrap();
+                    let child = if action == "open" {
+                        catalog
+                            .start_child(&context, name, "SANDBOXES", json!({"options":{}}))
+                            .await?
+                    } else {
+                        catalog.get(&context, name)?.unwrap()
+                    };
+                    if action == "retire" {
+                        ensure!(
+                            catalog.destroy_child(&context, &child).await?.state
+                                == SandboxAllocationState::Deleted
+                        );
+                        json!(true)
+                    } else {
+                        let mut input =
+                            json!({"execution_id":"step", "manifest_digest":"a".repeat(64)});
+                        let op = match action {
+                            "open" => "container.capabilities".to_string(),
+                            "submit" | "conflict" => {
+                                input["cmd"] = json!(["echo", action]);
+                                "container.execution.submit".into()
+                            }
+                            "foreign" => {
+                                input["manifest_digest"] = json!("b".repeat(64));
+                                "container.execution.cancel".into()
+                            }
+                            "read" | "skip" => {
+                                input["cursor"] = json!(u64::from(action == "skip"));
+                                "container.execution.read".into()
+                            }
+                            "ack" | "bad-ack" => {
+                                input["sequence"] = json!(1);
+                                input["chunk_digest"] = json!("7e6b710b765404cccbad9eedcff7615fc37b269d6db12cd81a58be541d93083c");
+                                input["commit_digest"] = json!(if action == "ack" {
+                                    "c".repeat(64)
+                                } else {
+                                    "bad".into()
+                                });
+                                "container.execution.ack".into()
+                            }
+                            _ => format!("container.execution.{action}"),
+                        };
+                        if action == "open" {
+                            input = json!({});
+                        }
+                        let result = catalog.execute_child(&context, &child, &op, input).await;
+                        if matches!(action, "conflict" | "skip" | "bad-ack" | "foreign") {
+                            ensure!(result
+                                .unwrap_err()
+                                .downcast_ref::<SandboxFailure>()
+                                .is_some_and(|e| e.kind == SandboxFailureKind::Refused));
+                            json!(true)
+                        } else {
+                            result?
+                        }
+                    }
+                }
                 "start" | "duplicate" => {
                     let first = catalog
                         .start_child(&context, "build", "SANDBOXES", json!({"options":{}}))
@@ -83,6 +144,12 @@ impl Cell for Root {
                         capabilities["max_body_bytes"] == 65536
                             && capabilities["max_resources"] == 0
                     );
+                    ensure!(!capabilities["operations"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("container.execution.submit")));
+                    ensure!(catalog.execute_child(&context, &first, "container.execution.submit",
+                        json!({"execution_id":"step","manifest_digest":"a".repeat(64),"cmd":["true"]})).await.is_err());
                     ensure!(catalog
                         .execute_child(
                             &context,
@@ -679,4 +746,116 @@ fn removed_deployment_retires_children_without_guest_callbacks() -> Result<()> {
             peer.stop().await?;
             result
         })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_child_keeps_one_process_across_calls_and_never_replays_after_loss() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let peer = peer::Peer::start().await?;
+    let app = Arc::new(App {
+        executor: Arc::new(ChildExecutor::native_with_executions("d".repeat(64))?),
+        factories: Arc::new(AtomicUsize::new(0)),
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    for recovered in [false, true] {
+        let (node, address) = native::start_with_configuration(
+            directory.path(),
+            app.clone(),
+            vec!["Parent".into(), "Sandbox".into()],
+            vec![
+                ("PARENTS".into(), "Parent".into()),
+                ("SANDBOXES".into(), "Sandbox".into()),
+            ],
+            |config, services, graph| peer.configure(config, services, graph),
+        )
+        .await?;
+        let result = async {
+            let call =
+                async |path: &str| request(&client, &address, &format!("{path}/managed")).await;
+            if !recovered {
+                let (gate, waiting) = tokio::sync::watch::channel(false);
+                *peer.engine.exec_gate.lock().unwrap() = Some(waiting);
+                for name in ["run", "lost", "cancel", "late"] {
+                    let caps = call(&format!("{name}/open")).await?;
+                    ensure!(caps["operations"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("container.execution.submit")));
+                }
+                ensure!(call("run/observe").await?["state"] == "unknown");
+                let first = call("run/submit").await?;
+                ensure!(first["state"] == "running");
+                ensure!(call("run/submit").await?["target"] == first["target"]);
+                call("run/conflict").await?;
+                call("run/foreign").await?;
+                call("run/skip").await?;
+                let frame = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let page = call("run/read").await?;
+                        if !page.is_null() {
+                            return Ok::<_, anyhow::Error>(page);
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await??;
+                ensure!(
+                    frame["channel"] == "stderr"
+                        && frame["data"] == "c3RkZXJy"
+                        && frame["sequence"] == 1
+                );
+                call("run/bad-ack").await?;
+                ensure!(call("run/read").await? == frame);
+                ensure!(call("run/ack").await? == call("run/ack").await?);
+                call("lost/submit").await?;
+                call("late/cancel").await?;
+                ensure!(call("late/submit").await?["cancel_requested"] == true);
+                call("cancel/submit").await?;
+                let cancel = call("cancel/cancel").await?;
+                ensure!(cancel["cancel_requested"] == true && cancel["exit_code"].is_null());
+                ensure!(peer
+                    .engine
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, path, _)| path.ends_with("/kill?signal=9")));
+                gate.send_replace(true);
+                for name in ["run", "lost"] {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let status = call(&format!("{name}/observe")).await?;
+                            if status["state"] == "terminated" {
+                                ensure!(status["exit_code"] == 7 && status["position"] == 1);
+                                break Ok::<_, anyhow::Error>(());
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await??;
+                }
+            } else {
+                let completed = call("run/submit").await?;
+                ensure!(
+                    completed["state"] == "terminated"
+                        && completed["exit_code"] == 7
+                        && completed["cursor"] == 1
+                );
+                ensure!(call("run/ack").await?["sequence"] == 1);
+                ensure!(call("lost/submit").await?["state"] == "unknown");
+                ensure!(call("late/submit").await?["cancel_requested"] == true);
+                for name in ["run", "lost", "cancel", "late"] {
+                    call(&format!("{name}/retire")).await?;
+                }
+            }
+            ensure!(peer.engine.execs.lock().unwrap().len() == 3);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let _ = node.shutdown(ShutdownMode::Preserve).await?;
+        result?;
+    }
+    peer.stop().await
 }

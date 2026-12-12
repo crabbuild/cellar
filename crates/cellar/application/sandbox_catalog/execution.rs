@@ -26,6 +26,12 @@ pub trait SandboxExecutor: Send + Sync + 'static {
         false
     }
 
+    /// Opt in to host-managed noninteractive commands for dedicated native children.
+    /// Include this permission in the registered configuration digest.
+    fn managed_executions(&self) -> bool {
+        false
+    }
+
     fn execute(
         self: Arc<Self>,
         context: Context,

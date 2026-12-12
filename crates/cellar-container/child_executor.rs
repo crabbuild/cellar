@@ -20,9 +20,18 @@ pub struct ChildExecutor {
     adapter: Adapter,
     configuration: String,
     limits: Limits,
+    managed: bool,
 }
 
 impl ChildExecutor {
+    /// Enable one host-managed execution per native child generation.
+    /// The configuration digest must cover this permission and the native profile.
+    pub fn native_with_executions(configuration_digest: String) -> Result<Self> {
+        let mut executor = Self::new(Arc::new(crate::Native), configuration_digest)?;
+        executor.managed = true;
+        Ok(executor)
+    }
+
     pub fn new(provider: Arc<dyn Provider>, configuration_digest: String) -> Result<Self> {
         ensure!(
             configuration_digest.len() == 64
@@ -47,6 +56,7 @@ impl ChildExecutor {
         Ok(Self {
             adapter: Adapter::new(provider),
             configuration: configuration_digest,
+            managed: false,
             limits: Limits {
                 max_body_bytes: 64 * 1024,
             },
@@ -75,6 +85,10 @@ fn bounded(operation: Operation) -> bool {
 impl SandboxExecutor for ChildExecutor {
     fn requires_native_capacity(&self) -> bool {
         self.adapter.provider().fencing() == Fencing::NativeCell
+    }
+
+    fn managed_executions(&self) -> bool {
+        self.managed
     }
 
     fn configuration_digest(&self) -> &str {

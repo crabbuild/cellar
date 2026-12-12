@@ -343,6 +343,32 @@ impl Container {
     }
 }
 
+impl Context {
+    pub(crate) async fn create_execution(&self, cmd: Vec<String>) -> Result<host::managed::Target> {
+        Container::open(self)?
+            .effect(self, move |engine, cell| async move {
+                engine.create_execution(&cell, cmd).await
+            })
+            .await
+    }
+
+    pub(crate) async fn start_execution(&self, target: host::managed::Target) -> Result<()> {
+        Container::open(self)?
+            .effect(self, move |engine, cell| async move {
+                engine.start_execution(&cell, target).await
+            })
+            .await
+    }
+
+    pub(crate) async fn cancel_execution(&self, target: host::managed::Target) -> Result<()> {
+        Container::open(self)?
+            .effect(self, move |engine, cell| async move {
+                engine.cancel_execution(&cell, &target).await
+            })
+            .await
+    }
+}
+
 /// Direct access to a cell-owned port, independent of global egress policy.
 #[derive(Clone)]
 pub(super) struct Port {

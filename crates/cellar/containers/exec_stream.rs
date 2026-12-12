@@ -16,8 +16,8 @@ pub(super) async fn pump(
     combined: bool,
     terminal: bool,
 ) -> Result<()> {
-    let mut chunk = vec![0; 64 * 1024];
     if terminal {
+        let mut chunk = vec![0; 64 * 1024];
         drop(stderr);
         loop {
             let length = read.read(&mut chunk).await.context("read exec terminal")?;
@@ -29,6 +29,25 @@ pub(super) async fn pump(
             let _ = stdout.send(Bytes::copy_from_slice(&chunk[..length])).await;
         }
     }
+    frames(read, |channel, bytes| {
+        let target = if channel == 2 && !combined {
+            &stderr
+        } else {
+            &stdout
+        };
+        async move {
+            let _ = target.send(bytes).await;
+            Ok(())
+        }
+    })
+    .await
+}
+
+pub(super) async fn frames<F: std::future::Future<Output = Result<()>>>(
+    mut read: impl AsyncRead + Unpin,
+    mut emit: impl FnMut(u8, Bytes) -> F,
+) -> Result<()> {
+    let mut chunk = vec![0; 64 * 1024];
     loop {
         let mut header = [0; 8];
         if read.read(&mut header[..1]).await? == 0 {
@@ -42,18 +61,13 @@ pub(super) async fn pump(
             "invalid exec output frame"
         );
         let (_, length) = super::frame_header(&header);
-        let target = if header[0] == 2 && !combined {
-            &stderr
-        } else {
-            &stdout
-        };
         let mut remaining = length;
         while remaining > 0 {
             let length = remaining.min(chunk.len());
             read.read_exact(&mut chunk[..length])
                 .await
                 .context("truncated exec frame body")?;
-            let _ = target.send(Bytes::copy_from_slice(&chunk[..length])).await;
+            emit(header[0], Bytes::copy_from_slice(&chunk[..length])).await?;
             remaining -= length;
         }
     }
