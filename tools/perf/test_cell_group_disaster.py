@@ -762,12 +762,14 @@ class Report(unittest.TestCase):
         shutil.copytree(self.base, run)
         journal = run / 'cohort-000/scenario-managed-reclaimed/managed-launcher.json'
         record = read_json(journal)
-        record['revoked'] = []
-        campaign.save(journal, record)
-        campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
-        with self.assertRaisesRegex(ValueError, 'did not revoke the source generation'):
-            disaster.export(run, self.root / 'evidence', self.root)
-        self.assertFalse((self.root / 'evidence').exists())
+        for revoked in ([], [False]):
+            with self.subTest(revoked=revoked):
+                record['revoked'] = revoked
+                campaign.save(journal, record)
+                campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
+                with self.assertRaisesRegex(ValueError, 'did not revoke the source generation'):
+                    disaster.export(run, self.root / 'evidence', self.root)
+                self.assertFalse((self.root / 'evidence').exists())
 
     def test_managed_rss_limit_must_match_independent_boot_evidence(self):
         run = self.root / 'data' / RUN

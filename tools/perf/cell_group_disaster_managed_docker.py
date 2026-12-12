@@ -332,7 +332,8 @@ def verify_launcher(directory, placement, fenced_histories, restored_histories):
                      'format run_id revoked nodes deployments requests revoked_histories',
                      'managed launcher journal')
     require(type(journal['format']) is int and journal['format'] == 1
-            and journal['run_id'] == placement['owner'] and journal['revoked'] == [0],
+            and journal['run_id'] == placement['owner']
+            and journal['revoked'] == [0] and type(journal['revoked'][0]) is int,
             'managed launch journal did not revoke the source generation')
     deployments = fields(journal['deployments'], '0 1', 'managed launch declarations')
     for histories in deployments.values():
@@ -348,7 +349,8 @@ def verify_launcher(directory, placement, fenced_histories, restored_histories):
     for node in journal['nodes']:
         fields(node, 'generation name volume container_id identity', 'managed launch row')
         voter = voters.pop(node['container_id'], None)
-        require(voter is not None and all(node[key] == voter[key] for key in ('generation', 'name', 'volume')),
+        require(voter is not None and type(node['generation']) is int
+                and all(node[key] == voter[key] for key in ('generation', 'name', 'volume')),
                 'durable launch inventory differs from observed placement')
         identity = physical_identity(node['identity'])
         engine = placement['source' if node['generation'] == 0 else 'replacement']
@@ -369,7 +371,8 @@ def verify_launcher(directory, placement, fenced_histories, restored_histories):
         identifier(request['intent_digest'], 32)
         identifier(request['directory_digest'], 32)
         histories, writers = request['histories'], request['writers']
-        require(request['generations'] == [0] and isinstance(histories, list) and histories
+        require(request['generations'] == [0] and type(request['generations'][0]) is int
+                and isinstance(histories, list) and histories
                 and all(isinstance(history, str) and history in deployments['0']
                         and history not in deployments['1'] for history in histories)
                 and isinstance(writers, list) and writers

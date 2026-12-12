@@ -360,6 +360,7 @@ def check_managed_docker_witness(root, topology_path, topology, profile):
         journal = read_json(base / "managed-launcher.json")
         require(isinstance(journal, dict) and type(journal.get("format")) is int and journal["format"] == 1
                 and journal.get("run_id") == placement.get("owner") and journal.get("revoked") == [0]
+                and type(journal["revoked"][0]) is int
                 and isinstance(journal.get("nodes"), list), "Invalid managed launcher journal")
         launched = {}
         for node in journal["nodes"]:
@@ -375,7 +376,8 @@ def check_managed_docker_witness(root, topology_path, topology, profile):
             require(type(generation) is int and type(slot) is int and (generation, slot) in missing_slots,
                     "Invalid/duplicate managed Docker voter slot")
             missing_slots.remove((generation, slot))
-            require(all(launched[container].get(key) == voter.get(key) for key in ("generation", "name", "volume")),
+            require(type(launched[container].get("generation")) is int
+                    and all(launched[container].get(key) == voter.get(key) for key in ("generation", "name", "volume")),
                     "Durable launch row differs from placement")
             references = voter.get("capacity")
             require(isinstance(references, list) and len(references) >= 1 + generation,
