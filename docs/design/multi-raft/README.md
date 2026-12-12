@@ -14,11 +14,12 @@ Leaders execute private commands; replicas publish committed SQLite/LTX images. 
 
 The [density decision](density-decision.md) selects multiple independent SQLite
 cells per Raft group. The [cell-group package](cell-groups/README.md) specifies
-16 dependent tasks for complete manifests, shared execution, split/merge,
-hibernation and fenced recovery. Contracts/storage/routing gates have passed;
-shared execution is in progress. Production SDK cutover and final qualification
-remain required. A dedicated hot cell uses the same machinery at occupancy one.
-The MR evidence below retains the earlier one-cell implementation's scope.
+17 tasks. Shared execution, routing, archive, split/merge, wake and public
+SQL have historical native passes. A dedicated hot cell uses the same
+machinery at occupancy one. The [qualification backlog](cell-groups/remaining-work.md#qualification-order)
+separates the remaining recovery, primitive, fault and cutover gates from
+the [fleet operations](fleet-operations/README.md) gates. The MR evidence
+below retains the earlier one-cell implementation's scope.
 
 ## Delivery status
 

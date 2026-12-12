@@ -8,6 +8,107 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
+## Qualification order
+
+The merged 0.2.0 baseline is `ad55cf497`. The matrix below includes the
+qualification follow-up from #388. Publishing the SDK did not
+qualify the shared runtime. The dated audits below keep the original scopes
+and failures. Use the [task graph](tasks.json) for dependencies and the
+[driver map](primitive-runner.md#case-driver-map) for current coverage.
+
+| Boundary | Evidence required for closure |
+| --- | --- |
+| CG-01–12 and CG-14 | Reproduce the 147 named gates, source hashes, test binaries and shared checks on a clean revision. Historical DONE records are absent locally. Restore verifiable records before trusting downstream readiness. |
+| CG-13 | Run the six recovery cases against both image modes on RustFS and all 36 disaster deployments. Verify managed and unmanaged recovery of topology, pending transitions, fenced writers, fresh histories and retained receipts in both image modes. |
+| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. Only 640 of 12,464 cells have drivers. Deliver the remaining 11,824, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
+| CG-15 after CG-17 | Run the required density, mixed Quorum, mixed S3, hot/cold, split/merge, hibernate/wake, disaster, independent-domain loss and 24-hour soak profiles. Preserve the physical journals, resource bounds, histories, and independent state checks. Local processes cannot establish host independence. |
+| CG-16 after CG-15 | Verify the same revision's release, primitive and deployment executables, CLI, console, Axum, feature combinations and Fleet/bucket regressions. Require the release verifier before cutover. |
+| [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
+| [Parent package](../README.md#delivery-status) | Review source drift before reusing the MR baseline. Finish MR-13 resource and lifecycle bounds, MR-14 batching and throughput, then MR-15 failure histories. Measure [large-cell recovery](../010-large-cell-recovery-time.md), MR-16 capacity tiers and MR-17 federation separately. Earlier single-cell results do not establish any shared-group capacity. |
+| [Large-cell recovery](../010-large-cell-recovery-time.md) | Preserve the [10 GB correctness drills](../10gb-implementation.md#current-qualification). RT-01–05 cover stage timing, bounded transfer, archive freshness, extent recovery and incremental activation. RT-06 still needs concurrent hard failures and controlled percentiles. Check p95 at 120 s for complete peer and RustFS recovery separately and at 30 s for incremental activation. |
+| [Routing and capacity](tikv-informed-optimization.md) | Reconcile OPT-01–03 routing and read proofs with the latest runtime. Prove actual disk release, repeat placement under reserves, measure fairness and exercise interrupted wake and recovery for OPT-04–07. OPT-08 requires combined SDK, Axum, daemon, RustFS and load evidence including the primitive matrix. |
+
+The nine [profiles](profiles.json) require 142 measured cohorts including
+historical controls. At their minimum durations, serial measurement alone
+takes 70 hours. That includes two 24-hour soaks, one per image mode. Allow
+extra time for provisioning, failures and the separate primitive campaign.
+
+At `ad55cf497`, all 85 parent source hashes differ. Of 120 fleet files,
+90 differ and 15 have moved or disappeared. Review the changed contracts and
+follow the moved owners before updating either baseline. The 24 cell-group
+anchors pass their independent source check. The full cell-group and fleet
+validators still require the original completion artifacts or reviewed
+replacement evidence.
+
+The [cross-family schedules](primitive-runner.md#cross-family-schedules)
+close the eight missing case assignments. Their 4,928 cells cover deployment
+bounds, callbacks, payload recovery, nested transactions, external fences,
+due work, receipt horizons and redeployment. Matrix expansion alone earns
+zero acceptance credit. Check it with `python3 tools/multi-raft/primitive_coverage.py check-catalog`.
+
+### Runtime changes in the qualification follow-up
+
+- **CG-13 recovery retries.** A directory operation identifies its routes.
+  Recovery additionally binds the archive hold and any sealed split.
+  [Publication](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/publication.rs)
+  checks the original genesis binding and either the matching lock or the
+  activation receipt. A historical receipt grants no current serving rights.
+  A failed transport read after creating the first directory head returns
+  `Unconfirmed`. Retry the original initialization bytes.
+- **CG-15 directory reads.** A latest-operation lookup reuses the journal
+  and transfer proof checked against the same directory head. A later
+  observation still verifies the head, and historical operations still
+  require their own index lookup and proof.
+- **Fleet movement.** The [serial planner](../../../../crates/cellar-logic/raft_fleet/topology/schedule.rs)
+  skips moves whose source has already left or whose target already joined.
+  Backtracking restores the parent search. A blocked failure domain can
+  become available after another move. The 500-group evacuation regression
+  budgets 11,000 search steps including four single-node loss scenarios.
+  This budget measures planner work only. Fleet admission still requires
+  current reservations and a verified configuration.
+- **Managed maintenance.** Restart and paused resume rank eligible survivor
+  voters by projected utilization. [Fleet operations](../fleet-operations/README.md)
+  tracks the remaining workload balancing and desired-capacity work.
+
+### Shared-host regression scope
+
+The host regression added in `781fd3ed0` reuses one command identity across
+two cells with distinct payloads in one RF3 group. It aborts a savepoint,
+commits KV, SQL, a workflow checkpoint and one event, transfers leadership,
+and verifies receipt replay and token-constrained reads through all three
+hosts. Materialized and extent-backed images both passed. This covers a
+graceful transfer inside one process. The Docker fault cases still require
+physical leader loss and independent ledger reconciliation.
+
+```sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
+```
+
+### Native development results at `e5a550fd4`
+
+The four CG-10 split and merge cases passed across two serial nextest runs.
+The first run passed the whole-cell split and partial merge checks. A child
+launch failed with a malformed Mach-O error in the adjacency case. The
+precopy case received empty CLI output. Both passed with a private, byte-for-byte
+copy of the checkout's verified operator CLI. Reproduce all four under the
+[native recorder](README.md#reproducing-native-records) before accepting CG-10.
+
+The Fleet workflow test, the formal entry-point check and four in-process
+RF3 checks passed on the default stack. They cover clock rewind, a committed
+event across a deadline, pending compensation after restart and compensation
+during live transfer. Starting the replacement cluster in a joined domain
+task resolved the observed stack overflow in the restart fixture.
+
+The loopback RustFS development run passed the sealed-source archive and
+clock-rewind checks. Both compensation cases and the event case initially
+stopped at catalog confirmation. With separate fresh servers, live transfer
+passed, restart returned `Unconfirmed` while starting retained voter 0, and
+the event case hit an ambiguous enrollment deadline before the command.
+These runs shared the host with other builds. Repeat without concurrent
+builds and capture catalog and enrollment timing before attributing either
+failure. Preserve the original proposal for any reconciliation. Neither the
+local backend nor a successful retry establishes deployment acceptance.
+
 ## Audit on main `4135487d6` — 2026-12-01
 
 Main `4135487d6` adds the runner contract (#251) to `2b52606d6`. CG-01–12 and

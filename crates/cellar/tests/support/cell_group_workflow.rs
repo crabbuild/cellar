@@ -27,6 +27,7 @@ fn application_with_sink(
     include_sink: bool,
     code_digest: [u8; 32],
     binding: Option<cellar::application::workflow::BindingSettings>,
+    observations: Arc<clock::Observations>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
     let compensation_provider = signals.compensation_provider;
@@ -61,12 +62,18 @@ fn application_with_sink(
     if compensation_provider {
         options.blob_bindings.push((
             contract::COMPENSATION_BINDING.into(),
-            contract::COMPENSATION_BUCKET.into(),
+            compensation::BUCKET.into(),
         ));
     }
     if let Some(settings) = binding {
         app = app.raft_workflow("Orders", code_digest, move |ctx, event, step| {
-            Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
+            Box::pin(workflow(
+                ctx,
+                event,
+                step,
+                workflow_signals.clone(),
+                observations.clone(),
+            ))
         })?;
         options
             .do_classes
@@ -246,15 +253,16 @@ async fn workflow(
     event: Event,
     steps: Step,
     signals: Arc<contract::Signals>,
+    observations: Arc<clock::Observations>,
 ) -> Result<StructuredValue> {
     if event.instance_id == "lifecycle" {
         return lifecycle::workflow(ctx, steps, signals).await;
     }
     if event.instance_id == clock::INSTANCE {
-        return clock::workflow(steps, signals).await;
+        return clock::workflow(steps, signals, observations).await;
     }
     if event.instance_id == clock::EVENT_INSTANCE {
-        return clock::event_workflow(steps, signals).await;
+        return clock::event_workflow(steps, signals, observations).await;
     }
     if let Some(schedule) = event.schedule {
         let scheduled = signals.clone();
@@ -769,11 +777,13 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     if scheduled {
         settings.schedules.push("* * * * *".into());
     }
+    let observations = Arc::new(clock::Observations::default());
     let (app, config) = application_with_sink(
         signals.clone(),
         !scheduled,
         WORKFLOW_DEFINITION,
         Some(settings),
+        observations.clone(),
     )?;
     let mut fixture = Fixture::with_namespaces(
         extents,
@@ -845,11 +855,13 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 .context("Workflow initial quorum leader")?;
             if let Some(clock) = &clock {
                 let result = if matches!(scenario, Scenario::EventDeadline) {
-                    let result = clock::exercise_event_wait(&cluster, group, &signals, clock).await;
+                    let result =
+                        clock::exercise_event_wait(&cluster, group, &signals, &observations, clock)
+                            .await;
                     signals.release_timeout.notify_one();
                     result
                 } else {
-                    clock::exercise(&cluster, group, &signals, clock).await
+                    clock::exercise(&cluster, group, &signals, &observations, clock).await
                 };
                 clock.restore();
                 return result;

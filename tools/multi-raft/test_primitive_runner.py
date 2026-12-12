@@ -535,7 +535,12 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual((len(executions), cells), (3276, 6636))
+        self.assertEqual((len(executions), cells), (5984, 12464))
+        for execution in executions:
+            scenario = execution["scenario"]
+            if scenario in coverage.SCOPED_SCENARIOS:
+                for cell in execution["cells"]:
+                    self.assertEqual(tuple(cell["faults"]), coverage.SCOPED_SCENARIOS[scenario][1])
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_guest_storage_probes_select_one_diagnostic_configuration(self):
@@ -867,13 +872,12 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(compiled, {**diagnostic, "test": runner.TEST})
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
-        expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,
-                             "sql-binding": 48, "kv-binding": 48, "queue": 48, "http-rpc": 48,
-                             "named-cell-bindings": 48}
+        expected_by_entry = {"alarms-cron": 160, "cell-storage": 160, "filesystem": 192, "http-rpc": 80, "kv-binding": 80, "named-cell-bindings": 112,
+                             "queue": 128, "sql-binding": 128, "websocket": 80}
         for language in ("javascript", "python"):
             entries = [f"{language}-{entry}" for entry in expected_by_entry]
             executions = runner.plan(self.inventory, entries=entries)
-            self.assertEqual(len(executions), 592)
+            self.assertEqual(len(executions), 1120)
             counts = dict.fromkeys(expected_by_entry, 0)
             for execution in executions:
                 self.assertEqual(execution["deployment"]["feature"], language)
@@ -882,7 +886,9 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(execution["cells"][0]["configuration"]["path"], "sdk")
                 base = execution["entry"].removeprefix(f"{language}-")
                 counts[base] += 1
-                self.assertIn(execution["scenario"], coverage.LANGUAGE_SCENARIOS[base])
+                allowed = set(coverage.LANGUAGE_SCENARIOS[base])
+                allowed.update(key for key, (_, _, targets) in coverage.SCOPED_SCENARIOS.items() if base in targets)
+                self.assertIn(execution["scenario"], allowed)
             self.assertEqual(counts, expected_by_entry)
 
     def test_first_sql_slice_is_sixteen_executions_managed_first(self):

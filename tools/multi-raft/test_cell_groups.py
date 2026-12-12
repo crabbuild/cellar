@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import socket
@@ -43,6 +44,8 @@ class SqlCampaignTests(unittest.TestCase):
             cli = binaries / "debug/cellar"
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"SQL CLI fixture")
+            if suite == "cg13-recovery":
+                (cli.parent / "cellar-perf-cell-group").write_bytes(b"cold operator fixture")
             output = root / "evidence"
             executed = []
             observed_prefixes = []
@@ -155,7 +158,17 @@ class SqlCampaignTests(unittest.TestCase):
             self.assertEqual(record["target_directory"], str(binaries))
             self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
                              str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))
-            if suite in ("native-docker", "binding-capacity", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
+            if suite in ("cg13-recovery", "cg15-reclaim"):
+                plan = runpy.run_path(str(cell_groups.ROOT / "docs/design/multi-raft/cell-groups/plan.py"))
+                disaster = suite == "cg13-recovery"
+                self.assertEqual(set(cases), set(plan["DISASTER_STORES"]) if disaster else {plan["RECLAIM_CASE"]})
+                self.assertEqual("managed_recovery_operator" in record, disaster)
+                for entry, case in zip(record["commands"][1:], cases):
+                    argv = entry["argv"]
+                    self.assertEqual(argv[argv.index("--")+1:], plan["exact_arguments"](
+                        {"id": "CG-13" if disaster else "CG-15"}, case))
+            if suite in ("cg13-recovery", "cg15-reclaim", "native-docker", "binding-capacity",
+                         "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
@@ -219,6 +232,11 @@ class SqlCampaignTests(unittest.TestCase):
                     elif suite == "ordinary-alarms":
                         self.assertIn("Quorum/S3 namespace minima", record["limitations"])
                         self.assertIn("No operator CLI", record["limitations"])
+
+    def test_formal_recovery_suites_match_plan_and_refuse_empty_selection(self):
+        for suite in ("cg13-recovery", "cg15-reclaim"):
+            self.campaign(suite=suite)
+            self.campaign("zero", suite=suite)
 
     def test_sql_uses_the_frozen_cli_for_every_case(self):
         self.campaign()

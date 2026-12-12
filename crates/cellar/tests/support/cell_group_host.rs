@@ -313,6 +313,162 @@ pub(crate) async fn many_cells(rooted: bool) -> Result<()> {
     Ok(())
 }
 
+/// Reuse the same command ID and storage keys in two cells of one group.
+/// After a real leadership handoff each retry must find its own committed image.
+pub(crate) async fn local_primitives(rooted: bool) -> Result<()> {
+    use cellar::sdk::{cell_storage::Capabilities, cell_workflow, event_log};
+    use serde_json::json;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executions = calls.clone();
+    let class = Arc::new(
+        RaftClass::new("Counter", 1, [81; 32])?
+            .initializer([83; 32], |_, tx| {
+                tx.execute_batch("CREATE TABLE owned (v INTEGER)")?;
+                Ok(())
+            })?
+            .cell_storage(Capabilities {
+                kv: true,
+                sql: true,
+                workflow: Some(cell_workflow::Policy::default()),
+            })?
+            .event_log(event_log::Policy {
+                retained_records: 2,
+                max_record_bytes: 16,
+            })?
+            .command("Add", [82; 32], move |ctx, input| {
+                executions.fetch_add(1, Ordering::SeqCst);
+                let storage = ctx.storage()?;
+                let rolled_back = storage.tx(|tx| -> Result<()> {
+                    tx.kv()?.put_json("discarded", &json!(true))?;
+                    tx.sql()?.execute("INSERT INTO owned VALUES (0)", vec![])?;
+                    tx.workflow()?.create("task", b"discarded", Some(1))?;
+                    tx.event_log()?.append(b"discarded")?;
+                    anyhow::bail!("abort savepoint")
+                });
+                assert_eq!(rolled_back.unwrap_err().to_string(), "abort savepoint");
+                storage.tx(|tx| {
+                    let value = json!(*input.first().context("amount")?);
+                    tx.kv()?.put_json("key", &value)?;
+                    let sql = tx.sql()?;
+                    sql.execute("INSERT INTO owned VALUES (?1)", vec![value])?;
+                    let revision = tx.workflow()?.create("task", input, Some(50))?;
+                    assert_eq!(tx.event_log()?.append(input)?, 1);
+                    Ok(serde_json::to_vec(&revision)?)
+                })
+            })?
+            .query("Get", [84; 32], |ctx, _| {
+                let storage = ctx.storage();
+                let events = storage.event_log()?.read(None, 2)?;
+                assert_eq!(events.records.len(), 1);
+                let record = &events.records[0];
+                assert_eq!(record.sequence, 1);
+                let value = json!(*record.payload.first().context("payload")?);
+                let kv = storage.cell_kv()?;
+                assert_eq!(kv.get_json("discarded")?, None);
+                assert_eq!(kv.get_json("key")?, Some(value.clone()));
+                let sql = storage.cell_sql()?;
+                assert_eq!(
+                    sql.query("SELECT v FROM owned", vec![])?.rows,
+                    vec![vec![value]]
+                );
+                let workflows = storage.cell_workflows()?;
+                assert!(workflows.due(49, 1)?.is_empty());
+                let due = workflows.due(50, 1)?;
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].id, "task");
+                assert_eq!(due[0].payload, record.payload);
+                Ok(serde_json::to_vec(&(&record.payload, due[0].revision))?)
+            })?,
+    );
+    let (f, controllers, route) = Box::pin(setup(rooted, &class)).await?;
+    let mut hosts = Vec::new();
+    for node in 0..3 {
+        hosts.push(bind(&f, &controllers, &class, node).await?);
+    }
+    let retry_until = f
+        .cluster
+        .domain
+        .run(async { cellar::asyncrt::wall_ms().max(0) as u64 + 60_000 })
+        .await?;
+    let mut committed = Vec::new();
+    for value in [11, 22] {
+        let cell = history(&route, &format!("owner-{value}"))?;
+        let handle = hosts[0].cell(cell.clone())?;
+        handle
+            .enroll(
+                CellEnrollmentRequest {
+                    creation: ProposalId::new([value; 16])?,
+                    durability: Durability::Quorum,
+                },
+                routing(),
+            )
+            .await?;
+        idle(&hosts[0]).await?;
+        let response = handle
+            .command(command(&class, value, retry_until)?, routing())?
+            .response()
+            .await?;
+        let receipt = response.local_receipt().context("initial receipt")?;
+        let revision: cell_workflow::Revision = serde_json::from_slice(receipt.receipt.result())?;
+        committed.push((
+            cell,
+            value,
+            revision,
+            receipt.observation(),
+            response.token().clone(),
+        ));
+        drop(response);
+        idle(&hosts[0]).await?;
+    }
+    let old_term = f.runtimes[0].status(route.history).await?.term;
+    let mut transferred = false;
+    controller::wait_for(async || {
+        if !transferred {
+            match f.runtimes[0].transfer_leader(route.history, 2).await {
+                Ok(()) => transferred = true,
+                Err(RuntimeError::NotReady) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let status = f.runtimes[1].status(route.history).await?;
+        Ok(status.ready && status.term > old_term)
+    })
+    .await?;
+    for (cell, value, revision, observation, token) in committed {
+        let retry = hosts[1]
+            .cell(cell.clone())?
+            .command(command(&class, value, retry_until)?, routing())?
+            .response()
+            .await?;
+        let receipt = retry.local_receipt().context("replayed receipt")?;
+        assert_eq!(receipt.observation(), observation);
+        assert_eq!(receipt.receipt.result(), serde_json::to_vec(&revision)?);
+        drop(retry);
+        idle(&hosts[1]).await?;
+        for host in &hosts {
+            let read = host
+                .cell(cell.clone())?
+                .query(
+                    query(&class, CellQueryConsistency::AtLeast(token.clone()))?,
+                    routing(),
+                )?
+                .response()
+                .await?;
+            assert_eq!(read.result(), serde_json::to_vec(&([value], revision))?);
+            drop(read);
+            idle(host).await?;
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for host in &hosts {
+        host.close().await?;
+    }
+    drop((hosts, controllers));
+    f.close().await?;
+    Ok(())
+}
+
 pub(crate) async fn query_shutdown(rooted: bool) -> Result<()> {
     for expired in [false, true] {
         held_query_shutdown(rooted, expired).await?;

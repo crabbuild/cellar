@@ -147,6 +147,38 @@ fn replay(view: &TopologyView, targets: &[TopologyTarget], moves: &[ReplicaMove]
 }
 
 #[test]
+fn serial_evacuation_and_each_survivor_loss_fit_linear_search_budget() {
+    const GROUPS: usize = 500;
+    let (mut view, mut targets) = fixture(5, &[[0, 1, 2]; GROUPS]);
+    view.nodes[2].keep = false;
+    for target in &mut targets {
+        target.voters = [node(0), node(1), node(3)];
+    }
+    // One direct move per group plus three RF3 repair searches, each
+    // scanning five candidates and choosing and scheduling one spare.
+    let mut bounded = policy();
+    bounded.max_work = 22 * GROUPS as u64;
+    let plan = preview_topology(&view, bounded, &targets, 100).unwrap();
+    replay(&view, &targets, &plan.moves);
+    assert_eq!(plan.moves.len(), GROUPS);
+    assert_eq!(plan.recovery.len(), 4);
+    for loss in &plan.recovery {
+        let failed = loss.failed.node.node;
+        let expected = if failed == node(4) { 0 } else { GROUPS };
+        assert_eq!(loss.moves.len(), expected);
+        assert!(loss
+            .moves
+            .iter()
+            .all(|m| m.source.node.node == failed && m.target.node.node == node(4)));
+    }
+    bounded.max_work = plan.search_work - 1;
+    assert_eq!(
+        preview_topology(&view, bounded, &targets, 100),
+        Err(TopologyError::SearchExhausted)
+    );
+}
+
+#[test]
 fn five_to_six_verifies_250_replacements_and_all_loss_scenarios() {
     let (view, mut targets) = fixture(6, &symmetric());
     // The ten triples in lexicographic order, each with fifty histories.
@@ -325,6 +357,21 @@ fn retained_binding_and_excluded_destinations_are_refused() {
         preview_topology(&view, policy(), &targets, 100),
         Err(TopologyError::ExcludedTarget)
     );
+}
+
+#[test]
+fn earlier_moves_are_reconsidered_after_a_later_source_vacates_its_domains() {
+    let (mut view, mut targets) = fixture(6, &[[0, 1, 2]]);
+    targets[0].voters = [node(3), node(4), node(2)];
+    // Moving source 0 first would collide with source 1 in either its
+    // zone or its host. Once source 1 leaves, both constraints are clear.
+    view.nodes[3].zone = view.nodes[1].zone.clone();
+    view.nodes[4].host = view.nodes[1].host.clone();
+    let plan = preview_topology(&view, policy(), &targets, 100).unwrap();
+    replay(&view, &targets, &plan.moves);
+    assert_eq!(plan.moves.len(), 2);
+    assert_eq!(plan.moves[0].source.node.node, node(1));
+    assert_eq!(plan.moves[1].source.node.node, node(0));
 }
 
 #[test]

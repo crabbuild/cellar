@@ -92,6 +92,157 @@
       "refusals": {}
     },
     {
+      "id": "cell-event-log",
+      "family": "event-stream",
+      "symbols": [
+        "cellar::sdk::Application::event_log_policy",
+        "cellar::sdk::Context::event_log",
+        "cellar::sdk::RaftClass::event_log",
+        "cellar::sdk::Registry::event_log",
+        "cellar::sdk::Storage::event_log",
+        "cellar::sdk::event_log",
+        "cellar::sdk::event_log::Cursor",
+        "cellar::sdk::event_log::Cursor::decode",
+        "cellar::sdk::event_log::Cursor::encode",
+        "cellar::sdk::event_log::Error",
+        "cellar::sdk::event_log::EventLog",
+        "cellar::sdk::event_log::EventLog::append",
+        "cellar::sdk::event_log::EventLog::read",
+        "cellar::sdk::event_log::MAX_PAGE_RECORDS",
+        "cellar::sdk::event_log::MAX_RECORD_BYTES",
+        "cellar::sdk::event_log::MAX_RETAINED_RECORDS",
+        "cellar::sdk::event_log::Page",
+        "cellar::sdk::event_log::Policy",
+        "cellar::sdk::event_log::Record",
+        "cellar::sdk::event_log::Result"
+      ],
+      "owners": [
+        "crates/cellar/application/event_log.rs",
+        "crates/cellar/storage/sqlite/event_log.rs"
+      ],
+      "schemas": [
+        "Retained activity records, sequence and cursor floor"
+      ],
+      "bindings": [],
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk",
+        "native",
+        "axum"
+      ],
+      "permission": "Per-class registration, active invocation and exact transaction",
+      "proof": "Applied cell receipt or verified S3 coverage at the requested minimum",
+      "ordering": "Append with the business write and reject expired cursors after trimming",
+      "recovery": "Restore the cell SQLite image and receipt together under the selected history",
+      "case": "primitives_event_stream_outbox_inbox_replay",
+      "refusals": {}
+    },
+    {
+      "id": "cell-workflow",
+      "family": "workflow",
+      "symbols": [
+        "cellar::sdk::Context::cell_workflows",
+        "cellar::sdk::Storage::cell_workflows",
+        "cellar::sdk::TransactionStorage::workflow",
+        "cellar::sdk::cell_workflow",
+        "cellar::sdk::cell_workflow::Error",
+        "cellar::sdk::cell_workflow::Instance",
+        "cellar::sdk::cell_workflow::Policy",
+        "cellar::sdk::cell_workflow::Result",
+        "cellar::sdk::cell_workflow::Revision",
+        "cellar::sdk::cell_workflow::Status",
+        "cellar::sdk::cell_workflow::Status::is_terminal",
+        "cellar::sdk::cell_workflow::Workflows",
+        "cellar::sdk::cell_workflow::Workflows::create",
+        "cellar::sdk::cell_workflow::Workflows::due",
+        "cellar::sdk::cell_workflow::Workflows::get",
+        "cellar::sdk::cell_workflow::Workflows::next_deadline",
+        "cellar::sdk::cell_workflow::Workflows::remove",
+        "cellar::sdk::cell_workflow::Workflows::transition"
+      ],
+      "owners": [
+        "crates/cellar/application/cell_workflow.rs",
+        "crates/cellar/application/cell_storage.rs",
+        "crates/cellar/storage/sqlite/cell_workflow.rs"
+      ],
+      "schemas": [
+        "SQLite instance, revision and indexed deadline"
+      ],
+      "bindings": [],
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk",
+        "native",
+        "axum"
+      ],
+      "permission": "Per-class registration, active invocation and exact transaction",
+      "proof": "Applied cell receipt or verified S3 coverage at the requested minimum",
+      "ordering": "Compare the instance revision and commit the transition and deadline atomically",
+      "recovery": "Restore the cell SQLite image and receipt together under the selected history",
+      "case": "primitives_workflow_steps_waits_retries_and_cancel",
+      "refusals": {}
+    },
+    {
+      "id": "cell-kv-sql",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "cellar::sdk::Application::cell_storage_capabilities",
+        "cellar::sdk::Context::cell_kv",
+        "cellar::sdk::Context::cell_sql",
+        "cellar::sdk::RaftClass::cell_storage",
+        "cellar::sdk::Registry::cell_storage",
+        "cellar::sdk::Storage::cell_kv",
+        "cellar::sdk::Storage::cell_sql",
+        "cellar::sdk::TransactionStorage",
+        "cellar::sdk::TransactionStorage::fs",
+        "cellar::sdk::TransactionStorage::kv",
+        "cellar::sdk::TransactionStorage::sql",
+        "cellar::sdk::TransactionStorage::storage",
+        "cellar::sdk::cell_storage",
+        "cellar::sdk::cell_storage::Capabilities",
+        "cellar::sdk::cell_storage::Error",
+        "cellar::sdk::cell_storage::Kv",
+        "cellar::sdk::cell_storage::Kv::delete",
+        "cellar::sdk::cell_storage::Kv::get_clone",
+        "cellar::sdk::cell_storage::Kv::get_json",
+        "cellar::sdk::cell_storage::Kv::list",
+        "cellar::sdk::cell_storage::Kv::put_clone",
+        "cellar::sdk::cell_storage::Kv::put_json",
+        "cellar::sdk::cell_storage::MAX_PAGE_ROWS",
+        "cellar::sdk::cell_storage::Result",
+        "cellar::sdk::cell_storage::Sql",
+        "cellar::sdk::cell_storage::Sql::execute",
+        "cellar::sdk::cell_storage::Sql::query",
+        "cellar::sdk::cell_storage::SqlPreparedResult",
+        "cellar::sdk::cell_storage::SqlReadResult",
+        "cellar::sdk::storage::TransactionStorage"
+      ],
+      "owners": [
+        "crates/cellar/application/cell_storage.rs",
+        "crates/cellar/application/storage/transaction.rs",
+        "crates/cellar/storage/sqlite/mod.rs"
+      ],
+      "schemas": [
+        "Class capabilities, invocation views and exact transaction SQL/KV"
+      ],
+      "bindings": [],
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk",
+        "native",
+        "axum"
+      ],
+      "permission": "Per-class registration, active invocation and exact transaction",
+      "proof": "Applied cell receipt or verified S3 coverage at the requested minimum",
+      "ordering": "One writer, one command transaction and the original committed result",
+      "recovery": "Restore the cell SQLite image and receipt together under the selected history",
+      "case": "primitives_storage_sql_kv_atomicity",
+      "refusals": {}
+    },
+    {
       "id": "sql-binding",
       "family": "storage-sql-kv",
       "symbols": [
@@ -267,11 +418,17 @@
         "crates/cellar/node/kv_operator.rs",
         "crates/cellar/fleet/management/kv.rs"
       ],
-      "schemas": ["KV revision and expiration conditions"],
-      "bindings": ["Authenticated KV operator"],
+      "schemas": [
+        "KV revision and expiration conditions"
+      ],
+      "bindings": [
+        "Authenticated KV operator"
+      ],
       "state": "replicated",
       "provider": "none",
-      "paths": ["admin"],
+      "paths": [
+        "admin"
+      ],
       "permission": "Peer-authenticated operator with the exact namespace",
       "proof": "Evaluate the conditional edit at the current namespace owner under its configured minimum",
       "ordering": "Raft revisions and signed edit identities carry the full history. Fleet accepts decimal conditions",
@@ -294,11 +451,18 @@
         "crates/cellar/application/kv/options.rs",
         "crates/cellar/application/consensus/group_client/sql_ingress.rs"
       ],
-      "schemas": ["Exact KV command receipts"],
-      "bindings": ["Named KV namespace"],
+      "schemas": [
+        "Exact KV command receipts"
+      ],
+      "bindings": [
+        "Named KV namespace"
+      ],
       "state": "replicated",
       "provider": "none",
-      "paths": ["native", "axum"],
+      "paths": [
+        "native",
+        "axum"
+      ],
       "permission": "Declared stateless Raft binding and enrolled target history",
       "proof": "Original command receipt under the target namespace durability minimum",
       "ordering": "Application client sequence, immutable input and retry horizon",
@@ -4705,74 +4869,5 @@
       "case": "primitives_http_rpc_and_cross_cell_effects"
     }
   ],
-  "unclassified": [
-    "cellar::sdk::Application::cell_storage_capabilities",
-    "cellar::sdk::Application::event_log_policy",
-    "cellar::sdk::Context::cell_kv",
-    "cellar::sdk::Context::cell_sql",
-    "cellar::sdk::Context::cell_workflows",
-    "cellar::sdk::Context::event_log",
-    "cellar::sdk::RaftClass::cell_storage",
-    "cellar::sdk::RaftClass::event_log",
-    "cellar::sdk::Registry::cell_storage",
-    "cellar::sdk::Registry::event_log",
-    "cellar::sdk::Storage::cell_kv",
-    "cellar::sdk::Storage::cell_sql",
-    "cellar::sdk::Storage::cell_workflows",
-    "cellar::sdk::Storage::event_log",
-    "cellar::sdk::TransactionStorage",
-    "cellar::sdk::TransactionStorage::fs",
-    "cellar::sdk::TransactionStorage::kv",
-    "cellar::sdk::TransactionStorage::sql",
-    "cellar::sdk::TransactionStorage::storage",
-    "cellar::sdk::TransactionStorage::workflow",
-    "cellar::sdk::cell_storage",
-    "cellar::sdk::cell_storage::Capabilities",
-    "cellar::sdk::cell_storage::Error",
-    "cellar::sdk::cell_storage::Kv",
-    "cellar::sdk::cell_storage::Kv::delete",
-    "cellar::sdk::cell_storage::Kv::get_clone",
-    "cellar::sdk::cell_storage::Kv::get_json",
-    "cellar::sdk::cell_storage::Kv::list",
-    "cellar::sdk::cell_storage::Kv::put_clone",
-    "cellar::sdk::cell_storage::Kv::put_json",
-    "cellar::sdk::cell_storage::MAX_PAGE_ROWS",
-    "cellar::sdk::cell_storage::Result",
-    "cellar::sdk::cell_storage::Sql",
-    "cellar::sdk::cell_storage::Sql::execute",
-    "cellar::sdk::cell_storage::Sql::query",
-    "cellar::sdk::cell_storage::SqlPreparedResult",
-    "cellar::sdk::cell_storage::SqlReadResult",
-    "cellar::sdk::cell_workflow",
-    "cellar::sdk::cell_workflow::Error",
-    "cellar::sdk::cell_workflow::Instance",
-    "cellar::sdk::cell_workflow::Policy",
-    "cellar::sdk::cell_workflow::Result",
-    "cellar::sdk::cell_workflow::Revision",
-    "cellar::sdk::cell_workflow::Status",
-    "cellar::sdk::cell_workflow::Status::is_terminal",
-    "cellar::sdk::cell_workflow::Workflows",
-    "cellar::sdk::cell_workflow::Workflows::create",
-    "cellar::sdk::cell_workflow::Workflows::due",
-    "cellar::sdk::cell_workflow::Workflows::get",
-    "cellar::sdk::cell_workflow::Workflows::next_deadline",
-    "cellar::sdk::cell_workflow::Workflows::remove",
-    "cellar::sdk::cell_workflow::Workflows::transition",
-    "cellar::sdk::event_log",
-    "cellar::sdk::event_log::Cursor",
-    "cellar::sdk::event_log::Cursor::decode",
-    "cellar::sdk::event_log::Cursor::encode",
-    "cellar::sdk::event_log::Error",
-    "cellar::sdk::event_log::EventLog",
-    "cellar::sdk::event_log::EventLog::append",
-    "cellar::sdk::event_log::EventLog::read",
-    "cellar::sdk::event_log::MAX_PAGE_RECORDS",
-    "cellar::sdk::event_log::MAX_RECORD_BYTES",
-    "cellar::sdk::event_log::MAX_RETAINED_RECORDS",
-    "cellar::sdk::event_log::Page",
-    "cellar::sdk::event_log::Policy",
-    "cellar::sdk::event_log::Record",
-    "cellar::sdk::event_log::Result",
-    "cellar::sdk::storage::TransactionStorage"
-  ]
+  "unclassified": []
 }

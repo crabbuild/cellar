@@ -21,7 +21,6 @@ use tokio::sync::Notify;
 
 pub(crate) const SCRIPT: &str = "native-workflow-cell";
 pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
-pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
 pub(crate) const UTF16_INSTANCE: &str = "utf16-step-identity";
 pub(crate) const UTF16_NAMES: [u16; 3] = [0xd800, 0xd801, 0xfffd];
 pub(crate) const EXPIRING_STREAM_INSTANCE: &str = "expiring-stream";
@@ -69,10 +68,6 @@ pub(crate) struct Signals {
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
     pub(crate) utf16_steps: Mutex<Vec<(Vec<u16>, String)>>,
-    pub(crate) absolute_sleep_deadline: std::sync::atomic::AtomicI64,
-    pub(crate) absolute_sleep_sample: std::sync::atomic::AtomicI64,
-    pub(crate) absolute_sleep_woke_ms: std::sync::atomic::AtomicI64,
-    pub(crate) event_wait_started_ms: std::sync::atomic::AtomicI64,
 }
 
 async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {

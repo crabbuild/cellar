@@ -14,6 +14,7 @@ pub use ledger::{
     CapacityScope, LedgerError, LedgerPolicy, LedgerSnapshot, Materialization, PhysicalSample,
     Reservation, ResourceCharge, ResourceKind, ResourceLedger, Resources, SampleAttribution,
 };
+pub(crate) use repair::rank_group;
 pub use repair::{select_isolated_repair, GroupRepairPlacement, IsolatedRepairView};
 pub use topology::{
     balance_topology, preview_topology, NodeRecovery, ReplicaMove, TopologyError, TopologyGroup,

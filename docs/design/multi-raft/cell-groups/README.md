@@ -105,6 +105,30 @@ containers apart from read-only Git source inspection. Commands displayed in
 executor briefs are explicitly run by the implementation agent. Destructive
 qualification belongs only to the harness's recorded, owned disposable resources.
 
+### Reproducing native records
+
+The separate [native recorder](../../../../tools/multi-raft/record_native_gates.py)
+uses the task graph, reviewed source anchors and exact commands even when
+old artifacts are missing. Preview one task or record a clean checkout
+under a new name. Omit `--task` to select CG-01–12 and CG-14 in dependency
+order. A filtered run records only the selected tasks.
+
+```sh
+python3 tools/multi-raft/record_native_gates.py --task CG-01
+python3 tools/multi-raft/record_native_gates.py --task CG-01 --record native-rerun-01
+```
+
+The recorder retains private logs, test executables and independently
+verified records in `.cellar/cell-groups-evidence/<run>/`. Each new record
+identifies its retained test binary so the validator can recheck the bytes
+against the executable digest after an archive restore. Managed tests use a
+private copy of the operator CLI built by the test listing. The recorder checks
+its hash before each invocation and rejects changes between targets. It shares
+identical commands within one run. It stops at the first failed command or changed
+executable and preserves the run directory. Review and retain the records
+before updating evidence references. The recorder never edits task status,
+replaces prior records or qualifies external profiles.
+
 ### Current executor handoff
 
 CG-01 through CG-12 and CG-14 are DONE at their declared scoped boundaries.

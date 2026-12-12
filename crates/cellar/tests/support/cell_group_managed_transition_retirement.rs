@@ -3,7 +3,7 @@
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
 use cellar::raft::hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft, RaftCellsOperator,
+    FleetCatalogError, FleetRequestIdentity, LogOpenMode, RaftCellsOperator,
     ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft::verification::{cell_groups::TransitionJournal, FleetHistoryState};
@@ -424,31 +424,13 @@ async fn restart_source(cluster: &mut ManagedCluster, index: usize, generation: 
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers,
         "sealed source shutdown inventory: {report:?}"
     );
-    let node = start_node(
-        cluster.roots[index].path(),
-        fixture.application.clone(),
-        &fixture.spec.label,
+    let (_, node, host, peer) = boot_archived_voter(
+        fixture,
+        cluster.roots[index].path().to_owned(),
+        LogOpenMode::Resume,
+        generation,
     )
     .await?;
-    let startup = async {
-        let (mut config, services) = fixture
-            .config(&node, LogOpenMode::Resume, generation)
-            .await?;
-        crate::managed_fixture::archives::configure(&mut config);
-        let peer = config.peers[0].clone();
-        NodeRaft::new(&node)
-            .start_raft_cells(config, services)
-            .await
-            .map(|host| (host, peer))
-    }
-    .await;
-    let (host, peer) = match startup {
-        Ok(started) => started,
-        Err(error) => {
-            let stopped = node.shutdown(ShutdownMode::Preserve).await;
-            return Err(error.context(format!("retained source startup, shutdown={stopped:?}")));
-        }
-    };
     ensure!(RaftCellsOperator::new(&host).identity().process != identity.process);
     cluster.nodes.insert(index, node);
     cluster.peers[index] = peer;

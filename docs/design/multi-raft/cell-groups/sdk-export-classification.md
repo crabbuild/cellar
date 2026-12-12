@@ -348,6 +348,17 @@ cells (60 symbols join it and 3 leave), 12,648 in the 204 `auxiliary` cells,
 `cell-storage`, `sql-binding` and `outbox-inbox` cells, and 76 in the 76
 `event-catalog` cells.
 
+## Per-cell SDK exports after #283
+
+The three-mode audit covers 2,889 required exports. The 68 previously
+unclassified symbols now belong to `cell-event-log` (20), `cell-workflow`
+(18) and `cell-kv-sql` (30). The last entry owns registration and the
+shared transaction view, including the accessor for the existing filesystem.
+Filesystem behavior remains in its own entry. All three use the cell's
+SQLite image, receipt and durability proof. Global services cannot provide
+the observations for these entries. The inventory has 42 entries and 3,087
+symbols across all languages.
+
 ## Continuing
 
 New exports go into an entry, and the `unclassified` list stays empty. An

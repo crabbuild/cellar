@@ -6,6 +6,7 @@ use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
 use cellar::raft::hosting::{LogOpenMode, NodeRaft, RaftCellsOperator};
 use futures_util::TryStreamExt as _;
 
+pub(super) const BUCKET: &str = "workflow-compensation-effects";
 const INSTANCE: &str = "cancel-restart";
 const WAITING: &str = "cutover-waiting";
 const DEFINITION_VERSION: &str = "cancel-restart-v1";
@@ -73,7 +74,7 @@ async fn qualify_redeployment(
         );
         let removed = binding.is_none();
         let (application, configuration) =
-            application_with_sink(probes.clone(), true, digest, binding)?;
+            application_with_sink(probes.clone(), true, digest, binding, Arc::default())?;
         match (removed, application.resolve_raft_class(&class)) {
             (false, Ok(class)) => ensure!(class.schema_digest() != assigned.schema_digest),
             (true, Err(RegistrationError::UnknownClass(_))) => (),
@@ -123,6 +124,7 @@ async fn qualify_redeployment(
             definition: Some(original_definition()),
             ..Default::default()
         }),
+        Arc::default(),
     )?;
     for fixture in &mut cluster.fixtures {
         fixture.application = application.clone();
@@ -146,6 +148,7 @@ async fn qualify_fresh_root(rooted: bool, real_rustfs: bool) -> Result<()> {
             definition: Some(replacement.clone()),
             ..Default::default()
         }),
+        Arc::default(),
     )?;
     let mut fixture = Fixture::with_namespaces(
         rooted,
@@ -325,7 +328,7 @@ async fn provider_receipt(
     provider: &Bucket,
     identity: &str,
 ) -> Result<(String, Option<String>, i64)> {
-    let key = format!("blob/{}/{identity}", contract::COMPENSATION_BUCKET);
+    let key = format!("blob/{BUCKET}/{identity}");
     let BlobRead::Hit(receipt) = provider
         .get_blob(&key, BlobRange::Whole, &BlobConditions::default())
         .await?
@@ -360,7 +363,12 @@ pub(super) async fn exercise(
         // Qualify the replacement while the old root still owns a waiting
         // step. Provisioning a fresh group must not consume an already
         // claimed compensation attempt's recovery budget.
-        Box::pin(qualify_fresh_root(profile.0, profile.1)).await?;
+        // Poll the second RF3 startup on its own task so the two clusters'
+        // startup and workload frames do not share one debug-build stack.
+        cluster.fixtures[0]
+            .domain
+            .spawn(Box::pin(qualify_fresh_root(profile.0, profile.1)))?
+            .await??;
         state(cluster, WAITING, "waiting").await?;
     }
     call(cluster, "create", INSTANCE).await?;

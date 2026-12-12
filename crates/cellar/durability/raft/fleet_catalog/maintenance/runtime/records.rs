@@ -3,6 +3,7 @@
 //! Historical paged evidence. No decoder can mint a runtime verification.
 use super::*;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 pub(super) const ENTRY_KIND: u8 = 82;
 pub(super) const CANDIDATE_KIND: u8 = 83;
@@ -54,6 +55,37 @@ pub(in crate::raft::fleet_catalog::maintenance) struct Voting {
     pub voters: [Voter; 3],
     pub leader: u64,
     pub term: u64,
+}
+
+impl Voting {
+    pub(in crate::raft::fleet_catalog::maintenance) fn handoff_target(
+        &self,
+        history: &FleetHistory,
+        voters: &BTreeMap<NodeId, MemberId>,
+        source: NodeId,
+    ) -> Result<(NodeId, MemberId)> {
+        use cellar_logic::raft_leadership::{select_handoff, HandoffCandidate};
+        let scope = history
+            .binding()
+            .scope()
+            .map_err(|_| FleetCatalogError::Corrupt("handoff scope"))?;
+        let candidates = voters.iter().filter_map(|(&node, &member)| {
+            let [leaders, capacity] = self
+                .voters
+                .iter()
+                .find(|v| v.node == node.bytes() && v.member == member.get())?
+                .leader_load?;
+            Some(HandoffCandidate {
+                node,
+                member,
+                leaders,
+                capacity,
+            })
+        });
+        let target =
+            select_handoff(&scope, source, candidates).ok_or(FleetCatalogError::Overloaded)?;
+        Ok((target.node, target.member))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

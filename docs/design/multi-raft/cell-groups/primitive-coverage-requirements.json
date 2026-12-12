@@ -153,5 +153,208 @@
       "leader",
       "shutdown"
     ]
+  },
+  "scoped_scenarios": {
+    "bounds": {
+      "case": "primitives_capability_inventory_and_deployment_bounds",
+      "faults": [
+        "bounds-refused",
+        "fallback-absent",
+        "bounds-admitted",
+        "provenance-refused"
+      ],
+      "entries": [
+        "alarms-cron",
+        "auxiliary",
+        "blob",
+        "cell-event-log",
+        "cell-kv-sql",
+        "cell-storage",
+        "cell-workflow",
+        "codecs",
+        "container",
+        "event-catalog",
+        "event-stream",
+        "filesystem",
+        "http-rpc",
+        "kv-binding",
+        "kv-operator-revisions",
+        "kv-stateless-identity",
+        "named-cell-bindings",
+        "outbox-inbox",
+        "public-ingress",
+        "queue",
+        "raft-sql-effects",
+        "sql-binding",
+        "websocket",
+        "workflow"
+      ]
+    },
+    "callback": {
+      "case": "primitives_async_callbacks_commit_and_retry",
+      "faults": [
+        "callback-held",
+        "await-unlocked",
+        "callback-reentered",
+        "callback-cancelled",
+        "commit-reply-lost",
+        "leader-killed",
+        "same-id-reconciled"
+      ],
+      "entries": [
+        "alarms-cron",
+        "blob",
+        "cell-event-log",
+        "cell-kv-sql",
+        "cell-storage",
+        "cell-workflow",
+        "container",
+        "event-stream",
+        "filesystem",
+        "kv-binding",
+        "kv-stateless-identity",
+        "named-cell-bindings",
+        "outbox-inbox",
+        "queue",
+        "raft-sql-effects",
+        "sql-binding",
+        "workflow"
+      ]
+    },
+    "closure": {
+      "case": "primitives_blob_filesystem_recovery_closure",
+      "faults": [
+        "payload-acknowledged",
+        "log-reclaimed",
+        "payload-missing",
+        "admission-refused",
+        "old-writers-fenced",
+        "voter-disk-erased",
+        "fresh-incarnation",
+        "closure-restored"
+      ],
+      "entries": [
+        "blob",
+        "filesystem"
+      ]
+    },
+    "nested": {
+      "case": "primitives_async_nested_transactions_and_output_gates",
+      "faults": [
+        "transaction-held",
+        "leader-killed",
+        "continuation-released",
+        "stale-settlement-refused",
+        "output-gated",
+        "commit-reply-lost",
+        "submitted-ambiguous",
+        "rejection-proven",
+        "same-id-reconciled"
+      ],
+      "entries": [
+        "cell-event-log",
+        "cell-kv-sql",
+        "cell-storage",
+        "cell-workflow",
+        "filesystem",
+        "raft-sql-effects",
+        "sql-binding"
+      ]
+    },
+    "fence": {
+      "case": "primitives_external_execution_fence_and_reconciliation",
+      "faults": [
+        "intent-committed",
+        "callback-held",
+        "leader-killed",
+        "split",
+        "merge",
+        "stale-result-refused",
+        "generation-fenced",
+        "provider-unavailable-refused",
+        "commit-reply-lost",
+        "same-id-reconciled"
+      ],
+      "entries": [
+        "container",
+        "http-rpc",
+        "workflow"
+      ]
+    },
+    "due-work": {
+      "case": "primitives_due_work_recovery_without_requests",
+      "faults": [
+        "work-due",
+        "leader-killed",
+        "parked",
+        "woken",
+        "work-resumed",
+        "generation-isolated",
+        "undeployed"
+      ],
+      "entries": [
+        "alarms-cron",
+        "container",
+        "event-stream",
+        "filesystem",
+        "outbox-inbox",
+        "queue",
+        "workflow"
+      ]
+    },
+    "horizon": {
+      "case": "primitives_receipt_retention_pruning_and_recreation",
+      "faults": [
+        "receipt-retained",
+        "receipt-pruned",
+        "retention-expired",
+        "stale-refused",
+        "purged",
+        "recreated",
+        "cell-moved",
+        "archive-restored",
+        "partial-transfer-settled"
+      ],
+      "entries": [
+        "cell-event-log",
+        "event-stream",
+        "kv-stateless-identity",
+        "named-cell-bindings",
+        "outbox-inbox",
+        "queue",
+        "sql-binding",
+        "workflow"
+      ]
+    },
+    "redeploy": {
+      "case": "primitives_schema_definition_and_deployment_changes",
+      "faults": [
+        "obligations-pending",
+        "schema-changed",
+        "change-refused",
+        "mixed-refused",
+        "stale-executor-refused",
+        "undeployed",
+        "redeployed",
+        "obligations-resumed"
+      ],
+      "entries": [
+        "alarms-cron",
+        "blob",
+        "cell-event-log",
+        "cell-kv-sql",
+        "cell-storage",
+        "cell-workflow",
+        "container",
+        "event-stream",
+        "filesystem",
+        "named-cell-bindings",
+        "outbox-inbox",
+        "queue",
+        "raft-sql-effects",
+        "sql-binding",
+        "workflow"
+      ]
+    }
   }
 }

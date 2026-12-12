@@ -540,8 +540,11 @@ impl Scenario {
     }
 }
 
-pub(crate) async fn cancel_import(rooted: bool) -> Result<()> {
-    let s = Box::new(Scenario::new(rooted, Arc::new(object_store::memory::InMemory::new())).await?);
+pub(crate) async fn cancel_import(
+    rooted: bool,
+    store: Arc<dyn object_store::ObjectStore>,
+) -> Result<()> {
+    let s = Box::new(Scenario::new(rooted, store).await?);
     let gate = fault::Gate::new(None);
     let target = destination_at(
         &s.cluster,

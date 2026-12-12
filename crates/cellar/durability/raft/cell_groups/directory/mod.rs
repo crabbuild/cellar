@@ -583,6 +583,13 @@ impl RangeDirectory {
     }
 
     async fn current(&self) -> Result<(DirectoryView, UpdateVersion), CatalogError> {
+        let (view, version, _) = self.current_with_journal().await?;
+        Ok((view, version))
+    }
+
+    async fn current_with_journal(
+        &self,
+    ) -> Result<(DirectoryView, UpdateVersion, wire::Journal), CatalogError> {
         let pin: wire::Pin = record::decode(
             wire::PIN,
             &self
@@ -611,7 +618,22 @@ impl RangeDirectory {
         }
         self.check_confirmed_transfer(&view.head, &journal, view.head.journal)
             .await?;
-        Ok((view, version))
+        Ok((view, version, journal))
+    }
+
+    /// The latest journal, operation index and transfer proof were checked
+    /// together against this head. Only older operations need a second lookup.
+    async fn current_publication(
+        &self,
+        mutation: &DirectoryMutation,
+    ) -> Result<(DirectoryView, Option<DirectoryPublication>), CatalogError> {
+        let (view, _, journal) = self.current_with_journal().await?;
+        let publication = if journal.operation == mutation.request.operation {
+            Some(Self::receipt(mutation, &journal, view.head.journal)?)
+        } else {
+            self.confirmed(&view.head, mutation).await?
+        };
+        Ok((view, publication))
     }
 
     fn bounded<T>(
@@ -666,17 +688,26 @@ impl RangeDirectory {
         if journal.operation != mutation.request.operation || journal.revision > head.revision {
             return Err(CatalogError::Corrupt("directory journal identity"));
         }
+        let receipt = Self::receipt(mutation, &journal, id)?;
+        self.check_confirmed_transfer(head, &journal, id).await?;
+        Ok(Some(receipt))
+    }
+
+    fn receipt(
+        mutation: &DirectoryMutation,
+        journal: &wire::Journal,
+        id: [u8; 32],
+    ) -> Result<DirectoryPublication, CatalogError> {
         if journal.request != mutation.digest {
             return Err(CatalogError::Conflict("directory operation reused"));
         }
-        self.check_confirmed_transfer(head, &journal, id).await?;
-        Ok(Some(DirectoryPublication {
+        Ok(DirectoryPublication {
             operation: mutation.operation,
             revision: journal.revision,
             tree: journal.tree.as_ref().map(|tree| tree.digest),
             journal: id,
             transfer_archive: journal.transfer_archive,
-        }))
+        })
     }
 
     async fn journal(&self, id: [u8; 32]) -> Result<wire::Journal, CatalogError> {
@@ -711,11 +742,8 @@ impl RangeDirectory {
         mutation: &DirectoryMutation,
     ) -> Result<Option<DirectoryPublication>, CatalogError> {
         self.check_request(&mutation.request)?;
-        self.bounded(async {
-            self.confirmed(&self.current().await?.0.head, mutation)
-                .await
-        })
-        .await
+        self.bounded(async { Ok(self.current_publication(mutation).await?.1) })
+            .await
     }
 
     pub async fn publish(
@@ -743,15 +771,14 @@ impl RangeDirectory {
         let current = if request.expected.is_some() {
             Some(self.current().await?)
         } else {
-            let pin = self.read("pin").await?;
-            let head = self.head().await?;
-            if pin.is_some() {
-                let (view, _) = self.current().await?;
+            if self.read("pin").await?.is_some() {
                 return self
-                    .confirmed(&view.head, mutation)
+                    .current_publication(mutation)
                     .await?
+                    .1
                     .ok_or(CatalogError::Conflict("directory already initialized"));
             }
+            let head = self.head().await?;
             if head.as_ref().is_some_and(|(v, _)| v.head.revision != 1) {
                 return Err(CatalogError::Corrupt("missing active directory pin"));
             }
@@ -945,15 +972,20 @@ impl RangeDirectory {
                     PutOptions::from(PutMode::Create),
                 )
                 .await;
-            let (observed, _) = self.head().await?.ok_or(CatalogError::Unconfirmed)?;
+            let (observed, _) = self
+                .head()
+                .await
+                .map_err(after_submission)?
+                .ok_or(CatalogError::Unconfirmed)?;
             if observed.head != head {
                 if observed.head.genesis != head.genesis {
                     return Err(CatalogError::Conflict("directory genesis winner"));
                 }
-                let (selected, _) = self.current().await?;
                 return self
-                    .confirmed(&selected.head, mutation)
-                    .await?
+                    .current_publication(mutation)
+                    .await
+                    .map_err(after_submission)?
+                    .1
                     .ok_or(CatalogError::Corrupt("missing genesis operation"));
             }
             let pin = record::encode(
@@ -968,7 +1000,8 @@ impl RangeDirectory {
                 .namespace
                 .inner
                 .create_and_observe_bounded(&self.key("pin"), &pin, wire::LIMIT)
-                .await?
+                .await
+                .map_err(after_submission)?
                 != pin
             {
                 return Err(CatalogError::Corrupt("directory pin collision"));
@@ -988,28 +1021,39 @@ impl RangeDirectory {
                 )
                 .await;
         }
-        let (after, _) = self
-            .current()
+        let (after, publication) = self
+            .current_publication(mutation)
             .await
-            .map_err(|_| CatalogError::Unconfirmed)?;
-        match self.confirmed(&after.head, mutation).await {
-            Ok(Some(publication))
+            .map_err(after_submission)?;
+        match publication {
+            Some(publication)
                 if transfer_archive.is_none()
                     || publication.transfer_archive() == transfer_archive =>
             {
                 if let Some(recovery) = managed_recovery {
-                    recovery.check_published(self, &after, &publication).await?;
+                    recovery
+                        .check_selected(self, &after, &publication)
+                        .await
+                        .map_err(after_submission)?;
                 }
                 Ok(publication)
             }
-            Ok(Some(_)) => Err(CatalogError::Fenced),
-            Ok(None)
-                if transfer_archive.is_none()
-                    && request.expected.is_some_and(|base| base != after.digest) =>
+            Some(_) => Err(CatalogError::Fenced),
+            None if transfer_archive.is_none()
+                && request.expected.is_some_and(|base| base != after.digest) =>
             {
                 Err(CatalogError::Conflict("directory CAS lost"))
             }
-            _ => Err(CatalogError::Unconfirmed),
+            None => Err(CatalogError::Unconfirmed),
         }
+    }
+}
+
+/// A failed read after a conditional write leaves its outcome unknown. Keep
+/// definitive integrity failures and conflicting operation identities visible.
+fn after_submission(error: CatalogError) -> CatalogError {
+    match error {
+        CatalogError::Storage(_) => CatalogError::Unconfirmed,
+        other => other,
     }
 }

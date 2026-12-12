@@ -12,6 +12,15 @@ struct Action {
     target: usize,
 }
 
+/// A direct replacement never brings a removed source back or moves a
+/// selected target away. Descendants can skip that prefix, while siblings
+/// must recover the parent's cursor on backtrack.
+#[derive(Default)]
+struct Frame {
+    first_possible: usize,
+    next: usize,
+}
+
 pub(super) struct Scheduled {
     pub moves: Vec<ReplicaMove>,
     pub peaks: Vec<TopologyPeak>,
@@ -73,15 +82,16 @@ pub(super) fn find(
     // Explicit frames keep the stack bounded independently of the cell count.
     let mut current = initial.to_vec();
     let mut growth = vec![Resources::default(); base.len()];
-    let mut next = vec![0_usize];
+    let mut frames = vec![Frame::default()];
     let mut chosen = Vec::new();
     loop {
         if chosen.len() == required {
             return Ok(Some(materialize(model, base, &actions, &chosen)?));
         }
         let depth = chosen.len();
-        if next[depth] == actions.len() {
-            next.pop();
+        let frame = &mut frames[depth];
+        if frame.next == actions.len() {
+            frames.pop();
             let Some(index) = chosen.pop() else {
                 return Ok(None);
             };
@@ -91,12 +101,15 @@ pub(super) fn find(
                 growth[action.target].subtract(model.groups[action.group].resident);
             continue;
         }
-        let index = next[depth];
-        next[depth] += 1;
+        let index = frame.next;
+        frame.next += 1;
         work.step()?;
         let a = actions[index];
         let old = current[a.group];
         if !old.contains(&a.source) || old.contains(&a.target) {
+            if index == frame.first_possible {
+                frame.first_possible += 1;
+            }
             continue;
         }
         let mut new = old;
@@ -117,7 +130,17 @@ pub(super) fn find(
         growth[a.target] = add(growth[a.target], model.groups[a.group].resident)?;
         current[a.group] = new;
         chosen.push(index);
-        next.push(0);
+        // A previously blocked move may become legal after this change
+        // (e.g. a zone is vacated). Preserve it for the next decision.
+        let first_possible = if frame.first_possible == index {
+            index + 1
+        } else {
+            frame.first_possible
+        };
+        frames.push(Frame {
+            first_possible,
+            next: first_possible,
+        });
     }
 }
 

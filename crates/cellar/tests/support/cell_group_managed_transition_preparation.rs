@@ -9,8 +9,8 @@ use cellar::fleet::management::{
     RaftFleetTransitionPublishRequest,
 };
 use cellar::raft::hosting::{
-    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode, NodeRaft,
-    RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
+    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode, RaftCellsOperator,
+    ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellar::raft::verification::cell_groups::{
     CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveRegistry,
@@ -708,16 +708,14 @@ async fn verify_managed_archive_decision(
             .await,
         Err(FleetCatalogError::Conflict)
     ));
-    fixture
-        .store
-        .fail_head_confirmation
-        .store(true, Ordering::Release);
-    ensure!(matches!(
-        fleet
-            .verify_managed_transfer_archive(transition, directory, inputs, TIMEOUT)
-            .await,
-        Err(FleetCatalogError::Unconfirmed)
-    ));
+    // Other archive heads advance concurrently. Only the confirmation read
+    // after this operation's directory CAS proves a lost archive decision.
+    let work = fleet.verify_managed_transfer_archive(transition, directory, inputs, TIMEOUT);
+    let (recorded, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
+    ensure!(
+        delivered && matches!(recorded, Err(FleetCatalogError::Unconfirmed)),
+        "transfer archive CAS confirmation lost={delivered}, result={recorded:?}"
+    );
     let reopened = fleet
         .reopen_managed_transition(directory, transition.plan.operation(), TIMEOUT)
         .await?
@@ -1385,7 +1383,7 @@ pub(super) async fn verify_child_archive_coverage(
     let (recorded, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
     ensure!(
         delivered && matches!(recorded, Err(FleetCatalogError::Unconfirmed)),
-        "child archive CAS result: {recorded:?}"
+        "child archive CAS confirmation lost={delivered}, result={recorded:?}"
     );
     let reopened = fleet
         .reopen_managed_transition(directory, transition.plan.operation(), TIMEOUT)
@@ -1933,31 +1931,13 @@ async fn reopen_transfer_destination(
     let previous = RaftCellsOperator::new(&old_host).identity();
     stop_transfer_destination(old, &old_host, 2, pending_quorums, activated).await?;
     let fixture = &cluster.fixtures[DESTINATION];
-    let node = start_node(
-        cluster.roots[DESTINATION].path(),
-        fixture.application.clone(),
-        &fixture.spec.label,
+    let (_, node, host, peer) = boot_archived_voter(
+        fixture,
+        cluster.roots[DESTINATION].path().to_owned(),
+        LogOpenMode::Resume,
+        generation,
     )
     .await?;
-    let startup = async {
-        let (mut config, services) = fixture
-            .config(&node, LogOpenMode::Resume, generation)
-            .await?;
-        crate::managed_fixture::archives::configure(&mut config);
-        let peer = config.peers[0].clone();
-        let host = NodeRaft::new(&node)
-            .start_raft_cells(config, services)
-            .await?;
-        Ok::<_, anyhow::Error>((peer, host))
-    }
-    .await;
-    let (peer, host) = match startup {
-        Ok(started) => started,
-        Err(error) => {
-            let stopped = node.shutdown(ShutdownMode::Preserve).await;
-            return Err(error.context(format!("retained transfer startup, shutdown={stopped:?}")));
-        }
-    };
     cluster.peers[DESTINATION] = peer;
     cluster.nodes.insert(DESTINATION, node);
     cluster.hosts.insert(DESTINATION, host);
