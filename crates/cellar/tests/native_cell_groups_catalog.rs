@@ -45,6 +45,11 @@ async fn unknown_transition_authorization_is_irreversible() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn directory_recovers_lost_genesis_confirmation() -> anyhow::Result<()> {
+    directory::lost_genesis_confirmation().await
+}
+
+#[tokio::test]
 async fn standby_directory_is_explicit_durable_and_non_serving() -> anyhow::Result<()> {
     directory::standby_initialization().await
 }

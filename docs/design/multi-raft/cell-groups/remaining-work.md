@@ -46,6 +46,30 @@ bounds, callbacks, payload recovery, nested transactions, external fences,
 due work, receipt horizons and redeployment. Matrix expansion alone earns
 zero acceptance credit. Check it with `python3 tools/multi-raft/primitive_coverage.py check-catalog`.
 
+### Runtime changes in the qualification follow-up
+
+- **CG-13 recovery retries.** A directory operation identifies its routes.
+  Recovery additionally binds the archive hold and any sealed split.
+  [Publication](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/publication.rs)
+  checks the original genesis binding and either the matching lock or the
+  activation receipt. A historical receipt grants no current serving rights.
+  A failed transport read after creating the first directory head returns
+  `Unconfirmed`. Retry the original initialization bytes.
+- **CG-15 directory reads.** A latest-operation lookup reuses the journal
+  and transfer proof checked against the same directory head. A later
+  observation still verifies the head, and historical operations still
+  require their own index lookup and proof.
+- **Fleet movement.** The [serial planner](../../../../crates/cellar-logic/raft_fleet/topology/schedule.rs)
+  skips moves whose source has already left or whose target already joined.
+  Backtracking restores the parent search. A blocked failure domain can
+  become available after another move. The 500-group evacuation regression
+  budgets 11,000 search steps including four single-node loss scenarios.
+  This budget measures planner work only. Fleet admission still requires
+  current reservations and a verified configuration.
+- **Managed maintenance.** Restart and paused resume rank eligible survivor
+  voters by projected utilization. [Fleet operations](../fleet-operations/README.md)
+  tracks the remaining workload balancing and desired-capacity work.
+
 ### Shared-host regression scope
 
 The host regression added in `781fd3ed0` reuses one command identity across

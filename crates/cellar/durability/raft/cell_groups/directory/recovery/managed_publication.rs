@@ -138,8 +138,7 @@ impl RangeDirectory {
         input: &ManagedRecoveryPublicationInput<'_>,
     ) -> Result<Option<DirectoryPublication>, CatalogError> {
         self.bounded(async {
-            let (view, _) = self.current().await?;
-            let publication = self.confirmed(&view.head, input.mutation).await?;
+            let (view, publication) = self.current_publication(input.mutation).await?;
             if let Some(publication) = &publication {
                 ManagedRecoveryPublication::new(input)
                     .check_published(self, &view, publication)
@@ -155,8 +154,7 @@ impl RangeDirectory {
         input: &ManagedRecoveryPublicationInput<'_>,
     ) -> Result<Option<DirectoryPublication>, CatalogError> {
         self.bounded(async {
-            let (view, _) = self.current().await?;
-            let publication = self.confirmed(&view.head, input.mutation).await?;
+            let (view, publication) = self.current_publication(input.mutation).await?;
             if let Some(publication) = &publication {
                 ManagedRecoveryPublication::new(input)
                     .check_selected(self, &view, publication)
@@ -175,11 +173,8 @@ impl RangeDirectory {
         batch: std::ops::Range<usize>,
     ) -> Result<(), CatalogError> {
         self.bounded(async {
-            let (view, _) = self.current().await?;
-            let publication = self
-                .confirmed(&view.head, input.mutation)
-                .await?
-                .ok_or(CatalogError::Fenced)?;
+            let (view, publication) = self.current_publication(input.mutation).await?;
+            let publication = publication.ok_or(CatalogError::Fenced)?;
             let permit = ManagedRecoveryPublication { input };
             permit.check_published(self, &view, &publication).await?;
             let births = input.births.get(batch).ok_or(CatalogError::Limit)?;

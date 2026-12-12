@@ -141,6 +141,62 @@ pub(crate) async fn sealed_split_activation(
     Box::pin(activate(rooted, store, true)).await
 }
 
+/// Keep the exact directory operation, base and routes. Change only the
+/// archive allocation, or omit the sealed split when one owns the parent.
+async fn conflicting_intent(s: &Scenario) -> Result<CellGroupRecoveryRequest> {
+    let cluster = &s.cluster;
+    let view = cluster.domain.run(cluster.directory.observe()).await??;
+    let hold = if s.request.transition().is_some() {
+        s.request.hold().clone()
+    } else {
+        let registry = cluster
+            .directory
+            .open_group_archive(&cluster.domain, &s.archives, &cluster.birth)
+            .await?;
+        let acquire = registry.prepare_acquire(&cluster.domain).await?;
+        let other = registry.acquire(&cluster.domain, &acquire).await?;
+        assert_eq!(other.marker(), s.request.hold().marker());
+        registry.release(&cluster.domain, &other).await?;
+        other
+    };
+    let conflicting = cluster.directory.prepare_group_recovery(
+        &view,
+        s.request.operation(),
+        &cluster.birth,
+        s.request.replacement(),
+        hold,
+    )?;
+    assert_ne!(s.request.digest(), conflicting.digest());
+    Ok(conflicting)
+}
+
+async fn check_publication_replay(
+    s: &Scenario,
+    conflicting: &CellGroupRecoveryRequest,
+    publication: &DirectoryPublication,
+) -> Result<()> {
+    let before = s.authority.fences.load(Ordering::Acquire);
+    let publish = |request| {
+        s.cluster
+            .directory
+            .publish_group_recovery(request, &s.authority)
+    };
+    assert!(matches!(
+        s.cluster.domain.run(publish(conflicting)).await?,
+        Err(CatalogError::Fenced)
+    ));
+    assert_eq!(
+        s.cluster
+            .domain
+            .run(publish(&s.request))
+            .await??
+            .journal_digest(),
+        publication.journal_digest()
+    );
+    assert_eq!(s.authority.fences.load(Ordering::Acquire), before);
+    Ok(())
+}
+
 async fn activate(rooted: bool, store: Arc<dyn ObjectStore>, split: bool) -> Result<()> {
     let mut plan = None;
     let mut s = Box::new(
@@ -153,6 +209,7 @@ async fn activate(rooted: bool, store: Arc<dyn ObjectStore>, split: bool) -> Res
         .await?,
     );
     assert_eq!(plan.is_some(), split);
+    let conflicting = Box::new(Box::pin(conflicting_intent(&s)).await?);
     let seeds = seed_voters(&mut s, rooted).await?;
     if let Some(plan) = &plan {
         let resumed = s.fence(&s.cluster.directory, &s.request).await?;
@@ -162,10 +219,12 @@ async fn activate(rooted: bool, store: Arc<dyn ObjectStore>, split: bool) -> Res
         s.split_locked(plan).await?;
     }
     let mut quorum = publish_voters(&mut s, seeds).await?;
+    check_publication_replay(&s, &conflicting, &quorum.publication).await?;
     if let Some(plan) = &plan {
         s.split_locked(plan).await?;
     }
     activate_voters(&s, &mut quorum).await?;
+    check_publication_replay(&s, &conflicting, &quorum.publication).await?;
     if let Some(plan) = &plan {
         s.split_superseded(plan).await?;
     }

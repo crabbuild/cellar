@@ -28,6 +28,35 @@ use fixture::{assigned, birth_spec, operation, split, Fixture};
 mod birth_validation;
 pub(super) use birth_validation::current_birth_reads_overlap;
 
+pub(super) async fn lost_genesis_confirmation() -> Result<()> {
+    let f = Fixture::new(DirectoryLimits::default()).await?;
+    let intent = f
+        .directory
+        .prepare_standby_initialization(operation(72001))?;
+    // The initial create committed but neither its response nor the head
+    // read-back arrived. Only this exact genesis can finish installing its pin.
+    f.store.fail_head_after.store(true, Ordering::Release);
+    f.store
+        .fail_head_confirmation
+        .store(true, Ordering::Release);
+    assert!(matches!(
+        f.run(f.directory.publish(&intent)).await,
+        Err(CatalogError::Unconfirmed)
+    ));
+    let reopened = f.reopen().await?;
+    let competing = reopened.prepare_standby_initialization(operation(72002))?;
+    assert!(matches!(
+        f.run(reopened.publish(&competing)).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    let retry = reopened.decode_mutation(intent.encode())?;
+    let receipt = f.run(reopened.publish(&retry)).await?;
+    assert_eq!(receipt.revision(), 1);
+    assert_eq!(f.run(reopened.publication(&retry)).await?, Some(receipt));
+    f.domain.shutdown().await;
+    Ok(())
+}
+
 pub(super) async fn standby_initialization() -> Result<()> {
     let f = Fixture::new(DirectoryLimits::default()).await?;
     anyhow::ensure!(f.run(f.directory.observe()).await.is_err());
@@ -581,6 +610,19 @@ pub async fn recovery() -> Result<()> {
     let journal_key = f.key(&format!(
         "journal/{}",
         hex::encode(latest_publication.journal_digest())
+    ));
+    let (result, reads) = fault::count_reads(f.run(restarted.publication(&second))).await;
+    assert_eq!(result?, Some(latest_publication));
+    assert_eq!(reads.get(journal_key.as_ref()), Some(&1));
+    let conflicting = restarted.prepare_replacement(
+        &selected,
+        operation(3),
+        &children[1..],
+        &split(&children[1], 300),
+    )?;
+    assert!(matches!(
+        f.run(restarted.publication(&conflicting)).await,
+        Err(CatalogError::Conflict(_))
     ));
     assert!(
         fault::missing_read(journal_key.to_string(), f.run(restarted.observe()))

@@ -173,10 +173,15 @@ impl RangeDirectory {
         Box::pin(async move {
             let request = Arc::new(self.decode_group_recovery(request.encode())?);
             self.bounded(async {
-                if let Some(publication) = self.publication(request.mutation()).await? {
+                let (view, publication) = self.current_publication(request.mutation()).await?;
+                if let Some(publication) = publication {
+                    // A route mutation alone does not identify the archive hold
+                    // or superseded split. Historical retries need the same
+                    // intent even after the route has since been replaced.
+                    self.published_binding(&view, &request, &publication)
+                        .await?;
                     return Ok(publication);
                 }
-                let (view, _) = self.current().await?;
                 self.check_recovery_view(&view, &request)?;
                 if view.head.recovery.is_none() {
                     return Err(CatalogError::Fenced);
@@ -212,33 +217,45 @@ impl RangeDirectory {
         &self,
         request: &CellGroupRecoveryRequest,
     ) -> Result<(DirectoryPublication, seed::Binding, [u8; 32]), CatalogError> {
-        let (view, _) = self.current().await?;
-        let publication = self
-            .confirmed(&view.head, request.mutation())
-            .await?
-            .ok_or(CatalogError::Fenced)?;
+        let (view, publication) = self.current_publication(request.mutation()).await?;
+        let publication = publication.ok_or(CatalogError::Fenced)?;
         self.selected_route_in(&view, request.replacement().route())
             .await?;
+        let (binding, digest) = self.published_binding(&view, request, &publication).await?;
+        Ok((publication, binding, digest))
+    }
+
+    async fn published_binding(
+        &self,
+        view: &DirectoryView,
+        request: &CellGroupRecoveryRequest,
+        publication: &DirectoryPublication,
+    ) -> Result<(seed::Binding, [u8; 32]), CatalogError> {
         let (binding, digest) = self.recovery_binding(request).await?;
         match view.head.recovery.as_deref() {
-            Some(lock)
-                if lock.request == request.digest()
-                    && Some(lock.base) == request.mutation().request.expected
-                    && lock.source_route(self)? == *request.source().route()
-                    && lock.phase
-                        == (RecoveryPhase::Published {
-                            publication: publication.journal_digest(),
-                            manifest: binding.commitment,
-                        }) => {}
+            Some(lock) if lock.request == request.digest() => {
+                // An activation receipt may predate the unlock CAS. It must
+                // never override a contradictory lock for the same request.
+                let published = RecoveryPhase::Published {
+                    publication: publication.journal_digest(),
+                    manifest: binding.commitment,
+                };
+                if Some(lock.base) != request.mutation().request.expected
+                    || lock.source_route(self)? != *request.source().route()
+                    || lock.transition != self.locked_transition(request)?
+                    || lock.phase != published
+                {
+                    return Err(CatalogError::Corrupt("published recovery lock"));
+                }
+            }
             // An unrelated recovery can own the topology lock after this
-            // group completed. Its exact activation receipt and selected route
-            // must still verify; pending groups cannot use this lane.
+            // group completed. Its exact activation receipt must still verify.
             Some(_) | None => {
-                self.require_recovery_activation(request, &publication, binding.commitment)
+                self.require_recovery_activation(request, publication, binding.commitment)
                     .await?
             }
         }
-        Ok((publication, binding, digest))
+        Ok((binding, digest))
     }
 
     /// Read-only status for this exact published intent. False requires its
