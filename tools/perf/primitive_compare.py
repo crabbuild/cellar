@@ -728,7 +728,7 @@ def record_load_evidence(case_dir, record):
     return rows
 
 
-def serving_leaders(observations, family, layout):
+def serving_leaders(observations, family, layout, archive_background_interval_ms=None):
     """Ready grants serving leadership; healthy followers do not report ready."""
     total, count = layout['cells'], layout['groups']
     require(len(observations) == 3, 'three node observations required')
@@ -741,6 +741,10 @@ def serving_leaders(observations, family, layout):
                 and profile.get('entities') == layout['entities']
                 and profile.get('groups') == count and profile.get('votersPerGroup') == 3
                 and profile.get('cellsPerGroup') == layout['cells_per_group'], 'wrong declared Raft population')
+        if archive_background_interval_ms is not None:
+            observed_interval = profile.get('archiveBackgroundIntervalMs')
+            require(type(observed_interval) is int and observed_interval == archive_background_interval_ms,
+                    'node did not apply the requested archive background interval')
         declared = profile.get('layout', {}).get('groups', [])
         require([group.get('cells') for group in declared] == layout['group_cells'], 'wrong declared group partition')
         require(profile == observations[0]['profile'], 'node profiles differ')
@@ -835,6 +839,8 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
         if args.archive_reuse_bytes is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
+        if args.archive_background_interval_ms is not None:
+            common += ['-e', f'CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
         if mode.startswith('raft-'):
             init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *engine.limits.arguments(0),
                                *mounts[0], *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
@@ -874,7 +880,7 @@ def case(args, engine, report, family, mode, config, token):
             try:
                 if bases:
                     observations = [request(base + '/state', token) for base in bases]
-                    leaders = serving_leaders(observations, family, layout)
+                    leaders = serving_leaders(observations, family, layout, args.archive_background_interval_ms)
                     balanced = True
                     for ordinal, leader in enumerate(leaders):
                         if leader != ordinal % 3 + 1:
@@ -916,7 +922,9 @@ def case(args, engine, report, family, mode, config, token):
                                                                                     + (4 * CONVERGENCE_SECONDS if bases else 0))
         while engine.owned(load, run_id, 4, args.image)['state']['Running']:
             require(time.monotonic() - started < max_seconds, 'bounded load controller expired')
-            sample = {'elapsed_seconds':time.monotonic()-started,'containers':{},'terminal':{}}
+            sample = {'elapsed_seconds': time.monotonic() - started,
+                      'observed_unix_ms': time.time_ns() // 1_000_000,
+                      'containers': {}, 'terminal': {}}
             for container, cpu, image in owned:
                 cgroup, terminal = sample_container(engine, container, run_id, cpu, image, load)
                 if cgroup is not None:
@@ -997,6 +1005,9 @@ def run(args):
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
     require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
     require(args.archive_reuse_bytes is None or 0 <= args.archive_reuse_bytes <= GIB, 'invalid archive reuse bank')
+    if args.archive_background_interval_ms is not None:
+        require(10 <= args.archive_background_interval_ms <= 60_000, 'archive background interval must be 10-60000 ms')
+        require(all(mode.startswith('raft-') for mode in args.modes), 'archive background interval requires only Raft modes')
     require_family_modes(args.families, args.modes)
     if args.data_mounts is not None:
         require(len(args.families) == len(args.modes) == 1, 'use a single case for explicit data mounts')
@@ -1048,12 +1059,14 @@ def run(args):
                          'cells_per_group':args.cells_per_group,
                          'payload_bytes':256,'queue_batch_messages':8,'actor_operation_ms':5000,'actor_lease_ms':5000,
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
+                         'trace_targets':args.trace,
                          'raft_write_metrics':args.raft_write_metrics,
                          'raft_max_callbacks':args.max_callbacks,
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
                          'raft_archive_reuse_bytes':args.archive_reuse_bytes,
+                         'raft_archive_background_interval_ms':args.archive_background_interval_ms,
                          'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
@@ -1112,6 +1125,9 @@ if __name__ == '__main__':
     parser.add_argument('--archive-reuse-bytes', type=int,
                         help='size the Raft nodes\' verified archive object reuse bank in bytes, at most 1 GiB; '
                              '0 downloads every object for every verification (default: the node default)')
+    parser.add_argument('--archive-background-interval-ms', type=int,
+                        help='minimum interval between quiet archive turns for the same Raft group, 10-60000 ms '
+                             '(default: 2000). A new S3 cohort can bypass one delay.')
     parser.add_argument('--continue-after-failure', action='store_true',
                         help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')

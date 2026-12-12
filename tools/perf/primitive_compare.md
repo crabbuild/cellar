@@ -378,6 +378,49 @@ initialization profile records the bank and its reuse limit as
 `archiveReuseBytes` and `archiveObjectReuses`. See
 [archive verification reuse](../../docs/design/multi-raft/cell-groups/archive-verification-reuse.md).
 
+`--archive-background-interval-ms N` (10–60000) controls how soon the same Raft
+group can start another quiet background archive turn. The primitive harness
+defaults to 2000 ms. A new foreground S3 cohort can bypass one coalescing
+delay. Other groups can keep the background lane occupied. The runner
+requires every voter to report an explicit override and records it as
+`raft_archive_background_interval_ms` in the run profile.
+
+To test lease renewal under background archive load, run the same immutable
+image twice on the same otherwise idle VM with fresh per-run volumes. Use the
+following arguments with `INTERVAL=2000` and `INTERVAL=60000`, using a fresh
+output directory for each. Repeat in the reverse arm order when comparing
+performance.
+
+```sh
+python3 tools/perf/primitive_compare.py \
+  --context "$CONTEXT" --image "$IMAGE" --output "$OUTPUT" \
+  --families workflow --modes raft-quorum --entities 1024 --cells-per-group 64 \
+  --concurrency 1 4 16 --repetitions 1 --seconds 30 --warmup 5 \
+  --archive-background-interval-ms "$INTERVAL" \
+  --archive-reuse-bytes 134217728 --lease-trace --trace cellar::raft::group_archive \
+  --continue-after-failure
+```
+
+Compare matching windows by setup and completed population. Use each load
+window's wall-clock timestamps and the resource samples' observation times to
+align guest logs and host samples, allowing for clock skew. Compare renewal
+latency, deadline overrun, headroom, ambiguous or rejected renewals and fences
+on every voter. Compare RustFS I/O pressure, CPU pressure and block I/O. Archive
+launches with zero waiters and archive GET bytes per committed entry show
+whether the interval reduced work. Check the final observed archive debt,
+including lag entries and retained bytes, beside the exact Workflow outcome
+ledger. Treat changed phase coverage, missing pressure counters and a later
+failing window as limits on the comparison.
+
+The Workflow workload uses quorum acknowledgements. Run
+`native_cell_groups_archive_controller::s3_commands_require_exact_archived_results`
+and `s3_foreground_progresses_during_background_publication` for the foreground
+S3 contract. The separate native-node
+`filesystem_s3_socket_stalls_fence_unproven_writes_and_refuse_failed_recovery`
+control requires a private loopback S3 bucket and credentials. It checks that
+a real transport stall still fences the owner with an unproven write and a
+failed recovery refuses admission.
+
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock
 sample when time validation fails. It identifies whether the failure occurred
