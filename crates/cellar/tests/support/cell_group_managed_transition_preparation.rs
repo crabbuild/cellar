@@ -708,16 +708,14 @@ async fn verify_managed_archive_decision(
             .await,
         Err(FleetCatalogError::Conflict)
     ));
-    fixture
-        .store
-        .fail_head_confirmation
-        .store(true, Ordering::Release);
-    ensure!(matches!(
-        fleet
-            .verify_managed_transfer_archive(transition, directory, inputs, TIMEOUT)
-            .await,
-        Err(FleetCatalogError::Unconfirmed)
-    ));
+    // Other archive heads advance concurrently. Only the confirmation read
+    // after this operation's directory CAS proves a lost archive decision.
+    let work = fleet.verify_managed_transfer_archive(transition, directory, inputs, TIMEOUT);
+    let (recorded, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
+    ensure!(
+        delivered && matches!(recorded, Err(FleetCatalogError::Unconfirmed)),
+        "transfer archive CAS confirmation lost={delivered}, result={recorded:?}"
+    );
     let reopened = fleet
         .reopen_managed_transition(directory, transition.plan.operation(), TIMEOUT)
         .await?
@@ -1385,7 +1383,7 @@ pub(super) async fn verify_child_archive_coverage(
     let (recorded, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
     ensure!(
         delivered && matches!(recorded, Err(FleetCatalogError::Unconfirmed)),
-        "child archive CAS result: {recorded:?}"
+        "child archive CAS confirmation lost={delivered}, result={recorded:?}"
     );
     let reopened = fleet
         .reopen_managed_transition(directory, transition.plan.operation(), TIMEOUT)
