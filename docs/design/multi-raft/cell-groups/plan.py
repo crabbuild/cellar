@@ -737,6 +737,10 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
     revision = record.get("source_revision", "")
     require(REVISION.fullmatch(revision), "Missing evidence source revision")
     require(SHA256.fullmatch(record.get("executable_sha256", "")), "Missing evidence executable digest")
+    # Historical records predate the native recorder. Recheck its retained
+    # executable on every validation, including after moving an evidence set.
+    if "retained_test_binary" in record:
+        artifact(root, {"path": record["retained_test_binary"], "sha256": record["executable_sha256"]})
     require(nonempty(record.get("environment")) and nonempty(record.get("limitations")), "Missing evidence scope")
     cohort = manifest["tasks"] if tid == "CG-16" else [task]
     required_paths = {baseline["anchors"][a]["path"] for t in cohort for a in t["anchors"]}

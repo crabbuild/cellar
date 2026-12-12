@@ -25,6 +25,8 @@ and failures. Use the [task graph](tasks.json) for dependencies and the
 | CG-16 after CG-15 | Verify the same revision's release, primitive and deployment executables, CLI, console, Axum, feature combinations and Fleet/bucket regressions. Require the release verifier before cutover. |
 | [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
 | [Parent package](../README.md#delivery-status) | Review source drift before reusing the MR baseline. Finish MR-13 resource and lifecycle bounds, MR-14 batching and throughput, then MR-15 failure histories. Measure [large-cell recovery](../010-large-cell-recovery-time.md), MR-16 capacity tiers and MR-17 federation separately. Earlier single-cell results do not establish any shared-group capacity. |
+| [Large-cell recovery](../010-large-cell-recovery-time.md) | Preserve the [10 GB correctness drills](../10gb-implementation.md#current-qualification). RT-01–05 cover stage timing, bounded transfer, archive freshness, extent recovery and incremental activation. RT-06 still needs concurrent hard failures and controlled percentiles. Check p95 at 120 s for complete peer and RustFS recovery separately and at 30 s for incremental activation. |
+| [Routing and capacity](tikv-informed-optimization.md) | Reconcile OPT-01–03 routing and read proofs with the latest runtime. Prove actual disk release, repeat placement under reserves, measure fairness and exercise interrupted wake and recovery for OPT-04–07. OPT-08 requires combined SDK, Axum, daemon, RustFS and load evidence including the primitive matrix. |
 
 The nine [profiles](profiles.json) require 142 measured cohorts including
 historical controls. At their minimum durations, serial measurement alone
@@ -43,6 +45,20 @@ close the eight missing case assignments. Their 4,928 cells cover deployment
 bounds, callbacks, payload recovery, nested transactions, external fences,
 due work, receipt horizons and redeployment. Matrix expansion alone earns
 zero acceptance credit. Check it with `python3 tools/multi-raft/primitive_coverage.py check-catalog`.
+
+### Shared-host regression scope
+
+The host regression added in `781fd3ed0` reuses one command identity across
+two cells with distinct payloads in one RF3 group. It aborts a savepoint,
+commits KV, SQL, a workflow checkpoint and one event, transfers leadership,
+and verifies receipt replay and token-constrained reads through all three
+hosts. Materialized and extent-backed images both passed. This covers a
+graceful transfer inside one process. The Docker fault cases still require
+physical leader loss and independent ledger reconciliation.
+
+```sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
+```
 
 ## Audit on main `4135487d6` — 2026-12-01
 

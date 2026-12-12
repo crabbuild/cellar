@@ -106,7 +106,14 @@ class NativeRecords(unittest.TestCase):
                     record = root / ".cellar/cell-groups-evidence/run/CG-01-record.json"
                     if mode == "verified":
                         gates.run(*args)
-                        self.assertEqual(gates.plan.read_json(record)["source_revision"], revision)
+                        verified = gates.plan.read_json(record)
+                        self.assertEqual(verified["source_revision"], revision)
+                        retained = root / verified["retained_test_binary"]
+                        self.assertEqual(retained, record.parent / binary.name)
+                        retained.write_bytes(b"corrupt after recording")
+                        with self.assertRaisesRegex(gates.plan.PlanError, "Artifact hash mismatch"):
+                            gates.plan.check_evidence(task, verified, self.manifest, self.baseline,
+                                                      self.profiles, "", root)
                     else:
                         with self.assertRaisesRegex(gates.plan.PlanError, "executable changed|Case did not pass"):
                             gates.run(*args)

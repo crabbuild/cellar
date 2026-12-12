@@ -107,6 +107,7 @@ def run(tasks, manifest, baseline, profiles, host, name):
         plan.require(binary is not None and plan.digest(binary) == executable, f"Missing retained {target}")
         plan.require(clean_revision() == revision, "Source revision changed while recording")
         record = {"format": 1, "task_id": task["id"], "source_revision": revision,
+                  "retained_test_binary": binary.relative_to(ROOT).as_posix(),
                   "executable_sha256": executable, "environment": environment, "source_inputs": inputs,
                   "commands": records, "limitations": "Scoped native checks only. No deployment or release evidence."}
         plan.check_evidence(task, record, manifest, baseline, profiles, plan.digest(plan.PACKAGE / "profiles.json"), ROOT)
