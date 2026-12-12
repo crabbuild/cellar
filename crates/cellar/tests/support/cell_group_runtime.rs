@@ -1011,9 +1011,9 @@ pub(super) async fn attachment_reserves_before_owner() -> Result<()> {
 #[path = "cell_group_sql.rs"]
 mod sql;
 pub(super) use sql::commit_metadata_checkpoint;
-pub(super) use sql::commit_metadata_publication;
 pub(super) use sql::follower_commit_metadata_publication;
 pub(super) use sql::foreign_commit_ticket;
+pub(super) use sql::{append_during_settlement, commit_metadata_publication};
 
 pub(super) async fn checkpoint_retirement_progress(
     store: Arc<object_store::memory::InMemory>,
@@ -1243,6 +1243,7 @@ pub(super) use sql::seed_receiver_faults;
 
 pub(super) use sql::{seed_persistence, seed_transfer_revocation};
 
+pub(super) use sql::{root_settlement_crash, root_settlement_crash_child};
 pub(super) use sql::{seed_crash, seed_process_fixture};
 
 pub(super) use sql::{membership_crash, membership_process_fixture};

@@ -46,6 +46,21 @@ fresh RustFS process, data volume and bucket. The runner waits for
 [storage/IAM readiness](https://docs.rustfs.com/en/operations/status-check) at
 `/health/ready` before issuing S3 mutations. Failed resources remain retained.
 
+For a matched same-group append experiment, use one `kv` case in
+`raft-quorum`, place all test cells in one group, and pass
+`--concurrency 1 4 16 --raft-write-metrics`. Build each arm with the same
+runner and instrumentation. The runner samples all three voters immediately
+before and after each write window. It retains engine file syncs per
+acknowledged write, settlement and append-wait histograms, acknowledgement
+p99, and retained entries per group at both boundaries.
+
+Pass `--data-mounts VOTER1 VOTER2 VOTER3 RUSTFS` with four fresh, empty directories
+on the Docker host. The runner verifies that each is on a distinct block device
+and records the device and filesystem. Use fresh directories for each arm.
+Guest loop devices backed by the same physical disk support a local diagnostic.
+For a physical-disk comparison, provision separate physical devices for the
+voters and RustFS and keep other jobs off those devices.
+
 The explicit comparison policy uses one host executor thread and one core
 executor thread per node, a five-second actor operation deadline and a
 five-second frontend lease. Raft SQLite work uses one worker. Raft image storage

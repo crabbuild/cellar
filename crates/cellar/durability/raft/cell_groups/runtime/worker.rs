@@ -3,7 +3,9 @@
 //! Fair group turns, node-wide persistence batches and joined shutdown.
 
 use super::{park_deadlines::ParkDeadlines, *};
+use crate::raft::cell_groups::root::RootBarriers;
 use crate::raft::execution::{CellPreparedCommand, CellSubmissionOutcome};
+use crate::raft::performance::{Operation, Timer};
 use crate::raft::storage::{LogError, SyncReceipt};
 use cellar_logic::consensus::OperationId;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt as _};
@@ -34,6 +36,37 @@ fn wakes_parked_group(command: &Command, term: u64) -> bool {
     }
 }
 
+fn append_demand(command: &Command) -> bool {
+    match command {
+        Command::Submit(..) | Command::Propose(_) | Command::ProposeAtTerm(..) => true,
+        Command::Step(message) => {
+            message.get_msg_type() == ::raft::prelude::MessageType::MsgAppend
+                && !message.entries.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn admits_during_root_settlement(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Step(_)
+            | Command::Submit(..)
+            | Command::Propose(_)
+            | Command::ProposeAtTerm(..)
+            | Command::Execution(_)
+            | Command::IndependentCell(_)
+            | Command::Read(_)
+            | Command::ReadIndex(_)
+            | Command::Unreachable(_)
+    )
+}
+
+struct RootSettlement {
+    settle: Timer,
+    append_wait: Option<Timer>,
+}
+
 struct Group {
     owner: Box<CellGroupOwner>,
     queued: bool,
@@ -55,6 +88,7 @@ struct Group {
     wake_due: bool,
     write: Option<Box<CellGroupPersist>>,
     write_bytes: usize,
+    root_settlement: Option<RootSettlement>,
     pending: Option<Result<CellGroupEffect, RuntimeError>>,
     settled: Option<CellGroupEffect>,
     failed: Option<RuntimeError>,
@@ -62,6 +96,34 @@ struct Group {
 }
 
 impl Group {
+    fn push_deferred(&mut self, request: Request, log: &ReplicaLog) {
+        self.deferred.push_back(request);
+        self.observe_settlement_wait(log);
+    }
+
+    fn can_admit_front(&self) -> bool {
+        self.deferred.front().is_some_and(|request| {
+            !self.owner.has_root_settlement() || admits_during_root_settlement(&request.command)
+        })
+    }
+
+    fn observe_settlement_wait(&mut self, log: &ReplicaLog) {
+        if self.root_settlement.is_none() || self.can_admit_front() {
+            return;
+        }
+        if let Some(settlement) = self.root_settlement.as_mut() {
+            if settlement.append_wait.is_none()
+                && self
+                    .deferred
+                    .iter()
+                    .any(|request| append_demand(&request.command))
+            {
+                settlement.append_wait =
+                    Some(log.performance().timer(Operation::CellRootSettleAppendWait));
+            }
+        }
+    }
+
     fn pop_deferred(&mut self) -> Option<Request> {
         let request = self.deferred.pop_front()?;
         self.read_collection_remaining = self.read_collection_remaining.saturating_sub(1);
@@ -159,6 +221,7 @@ impl Group {
         self.settled = None;
         self.write = None;
         self.write_bytes = 0;
+        self.root_settlement = None;
         self.tick = false;
         self.wake_due = false;
         self.snapshot_hints.clear();
@@ -219,6 +282,14 @@ type Batch = (
     Result<SyncReceipt<GroupHistory>, LogError>,
 );
 
+#[derive(Clone, Copy)]
+enum SettleKind {
+    QueuedWrite,
+    AppliedRoot,
+}
+
+type SettlementOutcome = (GroupHistory, SettleKind, Result<(), RuntimeError>);
+
 pub(super) struct Worker {
     log: ReplicaLog,
     options: RaftRuntimeOptions,
@@ -237,9 +308,9 @@ pub(super) struct Worker {
     proposals: Arc<Budget>,
     inflight: Option<BoxFuture<'static, Batch>>,
     inflight_bytes: usize,
-    // Root writes whose deferred apply syncs settle before they may join a
-    // batch, so one group's slow sync never holds another group's log write.
-    settles: FuturesUnordered<BoxFuture<'static, (GroupHistory, Result<(), RuntimeError>)>>,
+    // Deferred apply syncs run outside the shared log batch. A standalone
+    // applied root can settle without owning its group's log write slot.
+    settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
@@ -378,6 +449,7 @@ impl Worker {
                 wake_due: false,
                 write: None,
                 write_bytes: 0,
+                root_settlement: None,
                 pending: None,
                 settled: None,
                 failed: None,
@@ -485,6 +557,7 @@ impl Worker {
                 || group.pending.is_some()
                 || group.settled.is_some()
                 || group.write.is_some()
+                || group.owner.has_root_settlement()
                 || self.cell_reads.busy(history)
             {
                 reply(request, Err(RuntimeError::NotReady));
@@ -682,14 +755,17 @@ impl Worker {
                 hint => hint,
             };
             let (reply, _) = oneshot::channel();
-            group.deferred.push_back(Request {
-                group: Some(history),
-                command,
-                reply,
-                bytes,
-                _permit,
-                inbound: Some(inbound),
-            });
+            group.push_deferred(
+                Request {
+                    group: Some(history),
+                    command,
+                    reply,
+                    bytes,
+                    _permit,
+                    inbound: Some(inbound),
+                },
+                &self.log,
+            );
             group.wake(history, &mut self.order);
             let _ = answer.send(Ok(Response::Unit));
             return;
@@ -713,7 +789,7 @@ impl Worker {
                 return;
             };
             request.inbound = Some(permit);
-            group.deferred.push_back(request);
+            group.push_deferred(request, &self.log);
         }
         group.wake(history, &mut self.order);
     }
@@ -836,6 +912,7 @@ impl Worker {
             let collect = self.ready.saturating_add(self.inflight_bytes)
                 < self.options.max_ready_bytes
                 && self.apply < self.options.max_apply_bytes;
+            let mut settle_root = None;
             let group = self
                 .groups
                 .get_mut(&history)
@@ -918,7 +995,8 @@ impl Worker {
                             }
                             Err(error) => group.fail(error),
                         }
-                    } else if let Some(request) = group.pop_deferred() {
+                    } else if group.can_admit_front() {
+                        let request = group.pop_deferred().expect("admissible deferred request");
                         let Request {
                             command,
                             reply: answer,
@@ -1118,21 +1196,37 @@ impl Worker {
                     let emit = group.pending.is_none() && group.settled.is_none();
                     let control = group.owner.control_pending();
                     match group.owner.poll_budget(collect && emit, emit) {
-                        Ok(Some(CellGroupEffect::Persist(work))) => {
+                        Ok((None, Some(barriers))) => {
+                            group.root_settlement = Some(RootSettlement {
+                                settle: self.log.performance().timer(Operation::CellRootSettle),
+                                append_wait: None,
+                            });
+                            settle_root = Some(barriers);
+                            made = true;
+                        }
+                        Ok((_, Some(_))) => {
+                            return Err(RuntimeError::Protocol(
+                                "root settlement with another effect".into(),
+                            ));
+                        }
+                        Ok((Some(CellGroupEffect::Persist(work)), None)) => {
                             group.write_bytes = work.write.estimated_bytes()?;
                             group.write = Some(work);
                             self.writes.push_back(history);
                             made = true;
                         }
-                        Ok(Some(CellGroupEffect::ReadIndex {
-                            term,
-                            index,
-                            context,
-                        })) if reads::reserved_context(&context) => {
+                        Ok((
+                            Some(CellGroupEffect::ReadIndex {
+                                term,
+                                index,
+                                context,
+                            }),
+                            None,
+                        )) if reads::reserved_context(&context) => {
                             self.cell_reads.observe(history, term, index, &context);
                             made = true;
                         }
-                        Ok(Some(effect)) => {
+                        Ok((Some(effect), None)) => {
                             if group.pending.is_none() {
                                 group.pending = Some(Ok(effect));
                             } else {
@@ -1151,7 +1245,7 @@ impl Worker {
                             }
                             made = true;
                         }
-                        Ok(None) => (),
+                        Ok((None, None)) => (),
                         Err(RuntimeError::Closed) => return Err(RuntimeError::Closed),
                         Err(error) => group.fail(error),
                     }
@@ -1195,6 +1289,10 @@ impl Worker {
             {
                 group.wake(history, &mut self.order);
             }
+            group.observe_settlement_wait(&self.log);
+            if let Some(barriers) = settle_root {
+                self.start_settle(history, SettleKind::AppliedRoot, barriers)?;
+            }
             self.refresh(history);
         }
         Ok(made)
@@ -1228,44 +1326,66 @@ impl Worker {
             };
             self.writes.remove(index);
             made = true;
-            if !self.settling.insert(history) {
-                continue;
-            }
-            let task = self
-                .domain
-                .blocking(move || barriers.settle())
-                .map_err(|_| RuntimeError::Closed)?;
-            self.settles.push(Box::pin(async move {
-                let result = match task.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(RuntimeError::Invalid(format!(
-                        "deferred apply sync: {error}"
-                    ))),
-                    Err(error) => Err(RuntimeError::Invalid(format!(
-                        "deferred apply sync: {error:?}"
-                    ))),
-                };
-                (history, result)
-            }));
+            self.start_settle(history, SettleKind::QueuedWrite, barriers)?;
         }
         Ok(made)
     }
 
-    fn finish_settle(&mut self, history: GroupHistory, result: Result<(), RuntimeError>) {
+    fn start_settle(
+        &mut self,
+        history: GroupHistory,
+        kind: SettleKind,
+        barriers: RootBarriers,
+    ) -> Result<(), RuntimeError> {
+        if !self.settling.insert(history) {
+            return Err(RuntimeError::Protocol("duplicate root settlement".into()));
+        }
+        let task = self
+            .domain
+            .blocking(move || barriers.settle())
+            .map_err(|_| RuntimeError::Closed)?;
+        self.settles.push(Box::pin(async move {
+            let result = match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(RuntimeError::Invalid(format!(
+                    "deferred apply sync: {error}"
+                ))),
+                Err(error) => Err(RuntimeError::Invalid(format!(
+                    "deferred apply sync: {error:?}"
+                ))),
+            };
+            (history, kind, result)
+        }));
+        Ok(())
+    }
+
+    fn finish_settle(&mut self, (history, kind, result): SettlementOutcome) {
         self.settling.remove(&history);
         let Some(group) = self.groups.get_mut(&history) else {
             return;
         };
-        if group.failed.is_some() || group.write.is_none() {
-            return;
-        }
-        match result {
-            Ok(()) => self.writes.push_back(history),
-            Err(error) => {
-                group.fail(error);
-                group.wake(history, &mut self.order);
+        if let Some(settlement) = group.root_settlement.take() {
+            settlement.settle.finish(result.is_ok());
+            if let Some(wait) = settlement.append_wait {
+                wait.finish(result.is_ok());
             }
         }
+        if group.failed.is_some() {
+            return;
+        }
+        let result = result.and_then(|()| match kind {
+            SettleKind::QueuedWrite => {
+                if group.write.is_some() {
+                    self.writes.push_back(history);
+                }
+                Ok(())
+            }
+            SettleKind::AppliedRoot => group.owner.complete_root_settlement(),
+        });
+        if let Err(error) = result {
+            group.fail(error);
+        }
+        group.wake(history, &mut self.order);
         self.refresh(history);
     }
 
@@ -1657,7 +1777,7 @@ impl Worker {
                 }
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
-                Some((history, result)) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(history, result),
+                Some(outcome) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(outcome),
                 _ = timer => { let now=self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?; if now>=tick_at { if self.options.tick_interval_ms.is_some() { self.tick(); } tick_at=now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000)); } }
                 _ = events.closed() => return Ok(()),
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }
@@ -1677,6 +1797,9 @@ impl Worker {
             let batch = io.await;
             batch.2.as_ref().map_err(Clone::clone)?;
             self.finish_batch(batch)?;
+        }
+        while let Some(outcome) = self.settles.next().await {
+            self.finish_settle(outcome);
         }
         // A closing root that cannot be written leaves its entries to replay;
         // the final fence below still reports a failed log.
