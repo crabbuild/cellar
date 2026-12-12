@@ -26,6 +26,9 @@ to accepted CG-11/12 status is claimed.
 CG-16 remains pending CG-17 compatibility and the combined release gate.
 Follow the [primitive delivery priorities](remaining-work.md#primitive-delivery-priority)
 for the next delivery.
+At `067c9bc4c`, the managed case 14 Queue and SQL runs independently verify
+24 [Quorum](#cg-17-case-14-managed-quorum-queue-and-sql--2026-12-11) and
+24 [S3](#cg-17-case-14-managed-s3-queue-and-sql--2026-12-11) cells.
 The [Queue transfer identity audit](#cg-17-queue-transfer-payload-identity) and
 [Workflow deletion checkpoint](#cg-17-workflow-committed-delete-settlement) retain
 their earlier delivery, causal controls and qualification boundaries.
@@ -28945,3 +28948,298 @@ showed a same-ID replay mismatch, so the 12-09 failure stays unreproduced.
   mid-read, so the source stays pinned at the check and while the group
   advances. No existing gate can hold the producer's own reads, which come
   from local checkpoint files.
+
+## CG-17 case 14 managed Quorum Queue and SQL — 2026-12-11
+
+The eight managed Quorum executions passed at
+`067c9bc4cb2b2d175670669d168a0df365259d19` on the same native image
+`sha256:c0adbdbef2423ddfb03fef05d2b7b0cd78eae5d99c2bf36df7a0d3de699256ba`.
+The first image build stopped during a host restart. The rebuilt image
+passed the runner's source and executable checks. All eight executions
+passed on their first attempt with independent Docker voters and RustFS.
+
+| Image mode | Cells per group | Queue | SQL binding |
+| --- | ---: | ---: | ---: |
+| Extents | 1 | 409.8 s | 92.2 s |
+| Extents | 2 | 397.0 s | 95.9 s |
+| Materialized | 1 | 391.7 s | 103.4 s |
+| Materialized | 2 | 390.1 s | 102.2 s |
+
+Each execution contributed three cells, one each for SDK, native HTTP and
+Axum. An independent recheck verified all 24 cells against the exact Rust
+test output, source and binary digests, Docker event journals and result
+ledgers. It confirmed the leader kill, minority refusal, follower catch-up,
+voter replacement and retained restart. Queue observed three RF3 group
+histories per cell and SQL observed two. All voter slots exited zero at
+teardown.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-case14-iyXVUa`. The assembled
+`report/report.json` has SHA-256
+`46d20f2ee72947d514eefd04333bd6993ac92ee969d061f814166f68e8410992`.
+The independent `verified-case14.json` has SHA-256
+`f70d2f0634d453b3bd438687a987d8508f3e732ca3f4ccc6ae37e3dc3ed87fb6`.
+These are elapsed fault-schedule times. The report has diagnostic status
+and full case 14 acceptance remains open.
+
+## CG-17 case 14 managed S3 Queue and SQL — 2026-12-11
+
+The eight matching managed S3 profiles used the same source and native image
+as the Quorum campaign above. The assembled report cites 24 independently
+verified cells across SDK, native HTTP and Axum. Six profiles passed on their
+first attempt. Both failed profiles passed a fresh execution with their
+original deadlines.
+
+| Image mode | Cells per group | Queue passing time | SQL binding passing time |
+| --- | ---: | ---: | ---: |
+| Extents | 1 | 464.8 s | 173.8 s (rerun) |
+| Extents | 2 | 464.2 s | 218.6 s |
+| Materialized | 1 | 450.7 s | 205.8 s |
+| Materialized | 2 | 500.0 s (rerun) | 285.0 s |
+
+The first materialized two-cell Queue run timed out waiting for the successor
+to enter the held second delivery. On the rerun, a read-only observer sampled
+both surviving voters. The successor applied and settled both original
+messages at attempt two, then the exact test completed minority refusal,
+replacement and retained restart. The observer establishes the retry's
+sequence. The cause of the first timeout remains open.
+
+The first extent one-cell SQL run returned an ambiguous SDK write refusal.
+Reusing the same command identity eventually returned a typed interruption
+after one committed checkpoint. The run stopped before its fault schedule.
+The rerun completed the original lifecycle checks under the S3 minimum.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-case14-s3-do9ZDa`. The assembled
+`report/report.json` has SHA-256
+`79ce3e287d75d68fee71e48404672fe0597a9f815589317de19a8cdee8d16cf2`.
+The independent `verified-case14.json` has SHA-256
+`a82073102bfc1187e1fb7958e4d16dadcf79908c78859c43e6019fa28bbb6e7c`.
+The failed attempts are retained in `report/attempts.json` and their execution
+directories. The Quorum and S3 campaigns together verify 48 managed Queue
+and SQL cells at one revision. Full case 14 acceptance remains open.
+
+## CG-17 case 30 managed KV clock recheck — 2026-12-11
+
+Three occupancy-one KV clock profiles ran from
+`067c9bc4cb2b2d175670669d168a0df365259d19` on the same native Docker image
+as the case 14 campaigns above. The original clock offsets, request
+deadlines and expiry witness budget were used.
+
+| Image mode | Minimum | Elapsed | Result |
+| --- | --- | ---: | --- |
+| Extents | Quorum | 181.9 s | Passed SDK, native HTTP and Axum. |
+| Extents | S3 | 162.0 s | The group identity and term guard failed during idle expiry, before the coordinated rewind. |
+| Materialized | Quorum | 54.7 s | The first SDK KV write returned an ambiguous 504 with `Refused(Unavailable)`, before clock control began. |
+
+All three voter slots shut down with exit zero in every profile. The extent
+Quorum control completed both coordinated clock changes and the verifier
+checked expiry and rearm against the original key identities. The extent/S3
+run recorded the transfer and the successor's forward offset. The retained
+log identifies the failed guard. The changed field in the group observation
+remains unknown. Materialized Quorum failed in baseline setup.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/clock`.
+The assembled `report/report.json` has SHA-256
+`5e567e1bfc08842d02006ccc1c77320cf92269ffedbee9f20102304e64c437cd`
+and cites three of nine attempted cells. The independent `verified.json`
+has SHA-256
+`0b79563fcbd93c41dc9f4a6ca7817af8981ae94e32e2f315e0d23257c3a6b376`.
+The two first-attempt failures are retained. See the
+[rerun](#cg-17-case-30-managed-kv-clock-reruns--2026-12-11) below.
+
+## CG-17 case 14 managed KV leader matrix — 2026-12-11
+
+All 24 planned native managed KV leader profiles ran at
+`067c9bc4cb2b2d175670669d168a0df365259d19`. Each family used both image
+modes, both durability minima and occupancies one and two. An independent
+recheck accepted 22 cells from the 11 passing executions.
+
+| Entry | Passing executions | Verified public-path cells | First-attempt failures |
+| --- | ---: | ---: | ---: |
+| Ordinary KV binding | 4 of 8 | 12 | 4 |
+| Signed operator revision edits | 4 of 8 | 4 | 4 |
+| Identified stateless KV | 3 of 8 | 6 | 5 |
+
+The four ordinary KV failures occurred before the physical cut. An
+extent/S3 two-cell deployment exceeded the warm-up write's deadline. The
+other three failed on materialized SDK reads. The four signed-operator S3
+profiles passed. The Quorum profiles stopped at the pre-kill guard with a
+self-reported leader and `ready: false` after independent readback of the
+edit.
+
+Five identified KV attempts got an unresolved minority response, then
+observed the written value after recovery. A read-only observer sampled two
+materialized Quorum attempts. Committed indexes stayed constant in both
+groups across 21 samples during each single-voter interval, over 15.6 and
+16.0 seconds. Indexes advanced after another voter returned. Those samples
+establish the observed intervals. The command's exact commit point and
+original-identity recovery still need a dedicated witness. The five
+attempts retain their failures under the existing post-recovery oracle.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/leader`.
+The report SHA-256 is
+`d0f9cae7e0dc815711d8ebbf8e79d8811da68edadf39112ef106bb5ff56120f6`.
+The independent verification SHA-256 is
+`bb560ba9de2b25752a5510a16aa839537691a2f24460ec8da0c4cb6b13a35c36`.
+The report keeps all 13 failed attempts and their original deadlines.
+
+The combined source-pinned report at
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/combined/report.json`
+cites 73 of 105 attempted cells across the Queue, SQL, KV leader and KV
+clock campaigns. Its SHA-256 is
+`ae5a42253a994257100761dad95c8d864f4e4b7d16af5efacd6539c867e29197`.
+The independent `combined-verified.json` has SHA-256
+`6171d5f113fcfbd2e57846428fe73e2db7da3670c97620dc8ce0b95657f2ad2b`.
+Missing cells keep the combined report in failed status. Formal CG-17 case
+acceptance remains open.
+
+## CG-17 case 31 pinned evidence gate — 2026-12-11
+
+The exact `primitives_coverage_manifest_and_rejection` entry point passed at
+`067c9bc4cb2b2d175670669d168a0df365259d19` (one selected, zero skipped).
+It ran the catalog and Python rejection oracles from the clean checkout
+with the same verified Linux test executable as the Queue, SQL and KV
+campaigns. The catalog still identifies itself as partial. It lists 39
+entries, 3,020 symbols and 6,636 required cells. Cases 1, 3, 8, 22, 23, 24, 28
+and 29 still need required cells.
+
+The exact invocation and exit status are in
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/case31`.
+Its `output.log` has SHA-256
+`54dd90c6e6226d8ac1b0cb0dfa1236bb95864abfbfac6e9f4db3d5e405a4ad21`.
+The compiled export audit also passed on the same revision in `native`,
+`native-no-default` and `mixed` modes on aarch64-apple-darwin with Rust
+1.98.1. Each mode had 5,018 compiled symbols, with all 2,822 required Rust
+exports classified. The retained `export-audit.log` has SHA-256
+`065c6412400061a92647c7a8e4c834947497096f256861153d4bd9eb516e695d`.
+
+Full plan validation still refuses the missing historical
+`CG-01-06-gates-e32115aa-02/CG-01-record.json` custody artifact. The exact
+test pass qualifies the evidence gate's behavior. Case 31 acceptance still
+requires a reviewed inventory.
+
+## CG-17 case 14 signed KV leader readiness — 2026-12-11
+
+`6e07653d5836d93b297572b8f081a0bb4d7ba22a` makes the signed KV operator
+driver wait for the aligned leader to regain readiness after an
+independent read proved the edit. The shared pre-kill guard still checks
+the original term and group history. The change is limited to the driver.
+
+All eight managed signed-operator cells passed and were independently
+verified, covering both image modes, both durability minima and occupancies
+one and two. The four Quorum profiles that previously stopped before the cut
+passed on the first attempt. The first materialized S3 one-cell control
+returned an ambiguous operator read deadline before the physical fault.
+It passed a fresh execution with the original deadlines. The other three
+S3 controls passed on the first attempt.
+
+This run used the separately built image
+`sha256:2cf787b367ef19013e1aa0ed0e1583b4c771ebe082908381b3b9d7279905b02e`.
+Evidence at `/Volumes/Workspace/crabbuild-target/cg17-kv-operator-check-BANeCG`
+includes nine attempts. The diagnostic `report/report.json` has SHA-256
+`6f6374ce5efe240fc6342c3ee4b843aa034a5016704c4b6f07d759246741a277`.
+The independent `verified-final.json` has SHA-256
+`a51ecdb4ab99ed0820e9a34926d34d3a732623412a1d0868796d2184e2a0409a`.
+The `067c9bc4c` evidence remains a separate source-pinned report.
+
+## CG-17 case 30 managed KV clock reruns — 2026-12-11
+
+The two failed occupancy-one profiles were rerun at `067c9bc4c` with the
+original image, clock offsets, request deadlines and expiry witness budget.
+Extent/S3 passed in 204.7 s and materialized Quorum passed in 165.9 s. The
+continuation report independently verifies nine cells across those two
+profiles and the original extent/Quorum control. It retains the two failed
+first attempts.
+
+On the extent/S3 rerun, 165 read-only status samples captured the leadership
+transfer from term 2 to term 3. All 129 samples after the transfer observed
+the same successor, term and group history. The test completed expiry,
+coordinated rewind and timer rearm. The samples describe this rerun. The
+first attempt's changed group field remains unknown.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/clock-continuation`.
+The diagnostic `report/report.json` has SHA-256
+`6d3651e7524e738195c1edf21c46630d5d2f1fec0e27e36492e4ac2c3507ef4c`.
+The independent `verified-continuation.json` has SHA-256
+`9e782f40fcf01757f0b6e9ab064b933f6e0a4f7787beddbf5ff3b7779a0893fe`.
+Full case 30 still requires the remaining KV and Queue configurations and
+the Alarm, cron and Workflow drivers.
+
+## CG-17 case 5 EventStream and catalog admission — 2026-12-11
+
+All 16 managed EventStream and catalog retry profiles at `067c9bc4c`
+stopped before the Rust case command. The first voter consistently failed
+deployment validation with `event binding consumes an undeclared
+subscription`. The fixture requested `pinned` in the initial binding,
+although revision 2 is the first definition that declares that reader.
+
+`5f76a903886758b59b8053865583057680b1c284` limits the initial binding to
+its declared readers and adds the required reader and the broker's matching
+grant together in revision 2. A fixture test calls the same deployment
+validator for both occupancies and both resource selections. That exact
+test passed on the pinned fix with `cargo nextest`. The log
+`/Volumes/Workspace/crabbuild-target/cg17-event-check-DxRAFc/admission-test-retry.log`
+has SHA-256
+`9fd8f4e9763663aee5e59e347872e330a0f1b8ca98f74b3358dfa14aa3d4ec3d`.
+
+Six catalog profiles on the fixed image reached the physical test. Five
+passed and were independently verified. The extent/S3 two-cell profile
+reached retirement and the SDK returned a typed `Unavailable` refusal.
+The runner stopped after those six attempts because free space on
+`/Volumes/Workspace` had fallen below 4 GiB. Two catalog and eight
+EventStream profiles have no completed execution at this source.
+
+The built image is
+`sha256:9ffbb8babdf3e9352f8e7d97439059ea4096da62aaa0b9ac67c7bd79a7c268d5`.
+Evidence remains under
+`/Volumes/Workspace/crabbuild-target/cg17-event-check-DxRAFc`.
+The partial `report/report.json` has SHA-256
+`2dd597c8915e19b62ba1d8aac951d72c4302a1fee5420dcc1a01291e3a04ea8d`.
+The independent `verified.json` has SHA-256
+`5825dde2a6ee6cadf5fb063fc3ca17a4c32501e0eb774458cba35741f9f2c5d6`.
+
+## CG-17 managed Queue, EventStream and SQL retry matrix — 2026-12-11
+
+All 32 selected profiles ran through the pinned Docker runner at
+`067c9bc4cb2b2d175670669d168a0df365259d19`. The SQL and Queue passes were
+independently rechecked against the exact command, physical journal and
+ledgers on SDK, native HTTP and Axum.
+
+| Case and entry | Passing profiles | Verified cells |
+| --- | ---: | ---: |
+| 4, Queue | 3 of 8 | 9 |
+| 5, EventStream and catalog | 0 of 16 | 0 |
+| 26, SQL binding | 8 of 8 | 24 |
+
+The Queue passes were extent/Quorum at occupancies one and two and
+materialized/S3 at occupancy two. In extent/S3 at occupancy one, the
+scheduled leader kill completed. During recovery, the two live voters
+self-fenced within 189 ms of each other after lease renewals exceeded
+their 2.5-second bound. The observation endpoint then refused the connection.
+The source of the lease-renewal delay remains open. The other four failures
+were a missing reply cut, a `VersionUnavailable` metrics read, an ambiguous
+baseline send refusal and a baseline drain deadline. The EventStream and
+catalog profiles stopped at the admission error above.
+
+Evidence is under
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/retry`.
+The assembled `report/report.json` has SHA-256
+`61a844fd3fdee9eb6a30454c52179ae98007b9342770a05e8756fdb7b6ca9c1b`.
+The independent `verified-continuation.json` has SHA-256
+`7c9d882b4e9d47e81958f3471bb7f8532a7c6540384242c7eea4b3aa2f4ec66f`.
+
+The extended combined report for `067c9bc4c` independently verifies 112
+of 185 attempted cells across 41 of 75 profiles. It retains 79 attempts,
+including the first failures of profiles that later passed. Its status
+is failed because 34 selected profiles have no passing attempt on this
+source. The report is
+`/Volumes/Workspace/crabbuild-target/cg17-kv-qualification-Kvw0oA/extended/report/report.json`,
+SHA-256
+`cec589af05903f33167b129ca227aadb056effc9663ec968af58bed5bc8dce54`.
+The independent verification is `extended/verified.json`, SHA-256
+`40fe2922947dda38853c2c8409895f0426172a254ece54fc993fe33dadc35fa1`.
+Throughput and latency qualification requires the measured CG-15 profiles.
