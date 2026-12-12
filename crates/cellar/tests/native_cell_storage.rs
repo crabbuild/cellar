@@ -209,6 +209,7 @@ fn reply(ctx: &Context) -> Result<Output> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_cell_storage_permissions_atomicity_and_alarm() -> Result<()> {
+    cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
     let fired = Arc::new(Notify::new());
     let factory = {
         let fired = fired.clone();
@@ -273,7 +274,7 @@ async fn native_cell_storage_permissions_atomicity_and_alarm() -> Result<()> {
             .build()?;
         for path in ["/stateless", "/disabled", "/update", "/schedule", "/result"] {
             if path == "/result" {
-                tokio::time::timeout(Duration::from_secs(10), fired.notified()).await?;
+                cellar::asyncrt::timeout(Duration::from_secs(10), fired.notified()).await?;
             }
             let response = client.get(format!("{base}{path}")).send().await?;
             let status = response.status();
