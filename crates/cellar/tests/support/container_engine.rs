@@ -47,6 +47,7 @@ pub struct Engine {
     pub(super) processes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub labels: Mutex<HashMap<String, Value>>,
     pub networks: Mutex<HashMap<String, Value>>,
+    pub exec_gate: Mutex<Option<watch::Receiver<bool>>>,
     pub execs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(super) terminal_execs: Mutex<HashSet<String>>,
     pub calls: Mutex<Vec<(String, String, Value)>>,
@@ -431,6 +432,7 @@ impl Engine {
             let id = path.trim_start_matches("/exec/").trim_end_matches("/start");
             let ended = self.execs.lock().unwrap().get(id).unwrap().clone();
             let upgrade = hyper::upgrade::on(&mut request);
+            let gate = self.exec_gate.lock().unwrap().clone();
             let terminal = body["Tty"] == true;
             let process = tokio::spawn(async move {
                 let mut stream = TokioIo::new(upgrade.await.unwrap());
@@ -451,6 +453,13 @@ impl Engine {
                         || stream.write_all(bytes).await.is_err()
                     {
                         break;
+                    }
+                }
+                if let Some(mut gate) = gate {
+                    while !*gate.borrow_and_update() {
+                        if gate.changed().await.is_err() {
+                            break;
+                        }
                     }
                 }
                 ended.store(true, Ordering::SeqCst);

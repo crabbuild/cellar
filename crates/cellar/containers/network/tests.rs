@@ -206,6 +206,7 @@ fn fixture(directory: &std::path::Path) -> Result<(Arc<ContainerEngine>, Arc<Cel
         }),
         state: Mutex::new(CellState::default()),
         processes: Mutex::new(Vec::new()),
+        managed: Default::default(),
         process_registry: Arc::downgrade(&service.processes),
         exits: Mutex::new(RunExits::default()),
     });

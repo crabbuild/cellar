@@ -44,6 +44,7 @@ mod exec_stream;
 pub use exec_options::{ExecParams, TerminalSize};
 mod files;
 mod idle;
+pub(crate) mod managed;
 mod network;
 mod network_options;
 mod ports;
@@ -348,6 +349,7 @@ pub struct CellContainer {
     /// Processes `exec()` started in this container. An object drops one
     /// after `output()`; the rest go with the container.
     processes: Mutex<Vec<u64>>,
+    managed: parking_lot::Mutex<Option<managed::Collector>>,
     process_registry: Weak<ProcessRegistry>,
     exits: Mutex<RunExits>,
 }
@@ -1011,6 +1013,7 @@ impl ContainerEngine {
             }
             let run = state.run;
             drop(state);
+            cell.managed.lock().take();
             cell.publish_exit(run, Err("container host is closed".into()));
         }
     }
@@ -1380,6 +1383,7 @@ impl ContainerEngine {
                     spec,
                     state: Mutex::new(CellState::default()),
                     processes: Mutex::new(Vec::new()),
+                    managed: Default::default(),
                     process_registry: Arc::downgrade(&service.processes),
                     exits: Default::default(),
                 })
@@ -2252,6 +2256,7 @@ impl ContainerEngine {
             return Ok(());
         }
         self.destroy(cell).await?;
+        cell.stop_collector().await?;
         let ids = std::mem::take(&mut *cell.processes.lock().unwrap());
         if let Some(registry) = cell.process_registry.upgrade() {
             for id in ids {
@@ -2266,6 +2271,47 @@ impl ContainerEngine {
             cells.remove(&cell.scope);
         }
         Ok(())
+    }
+
+    async fn create_exec(&self, container: &ContainerId, body: Value) -> anyhow::Result<String> {
+        let created = self
+            .docker
+            .expect(
+                "POST",
+                &format!("/containers/{container}/exec"),
+                Some(body),
+                "create exec",
+            )
+            .await?
+            .json()?;
+        let exec_id = created
+            .get("Id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("exec create answered without an id"))?
+            .to_string();
+        anyhow::ensure!(
+            !exec_id.is_empty()
+                && exec_id.len() <= 128
+                && exec_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid Engine exec id"
+        );
+        Ok(exec_id)
+    }
+
+    async fn start_exec(
+        &self,
+        exec_id: &str,
+        pty: Option<TerminalSize>,
+    ) -> anyhow::Result<Box<dyn Stream>> {
+        let mut start = json!({ "Detach": false, "Tty": pty.is_some() });
+        if let Some(size) = pty {
+            start["ConsoleSize"] = json!([size.rows(), size.cols()]);
+        }
+        self.docker
+            .hijack(&format!("/exec/{exec_id}/start"), start)
+            .await
     }
 
     pub async fn exec(
@@ -2331,29 +2377,8 @@ impl ContainerEngine {
         if let Some(user) = &params.user {
             body["User"] = json!(user);
         }
-        let created = self
-            .docker
-            .expect(
-                "POST",
-                &format!("/containers/{container}/exec"),
-                Some(body),
-                "create exec",
-            )
-            .await?
-            .json()?;
-        let exec_id = created
-            .get("Id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("exec create answered without an id"))?
-            .to_string();
-        let mut start = json!({ "Detach": false, "Tty": params.pty.is_some() });
-        if let Some(size) = params.pty {
-            start["ConsoleSize"] = json!([size.rows(), size.cols()]);
-        }
-        let stream = self
-            .docker
-            .hijack(&format!("/exec/{exec_id}/start"), start)
-            .await?;
+        let exec_id = self.create_exec(&container, body).await?;
+        let stream = self.start_exec(&exec_id, params.pty).await?;
         let (mut read, write) = tokio::io::split(stream);
         let identity = if tracked {
             Some(if params.pty.is_some() {
@@ -2420,6 +2445,28 @@ impl ContainerEngine {
         cell.processes.lock().unwrap().push(process.id);
         Ok(process)
     }
+}
+
+// The daemon can publish exit after stream EOF. Neither EOF nor a
+// missing Running flag establishes that a process has terminated.
+async fn exec_exit(docker: &Docker, exec_id: &str) -> anyhow::Result<i64> {
+    let path = format!("/exec/{exec_id}/json");
+    for _ in 0..40 {
+        let info = docker
+            .expect("GET", &path, None, "inspect exec")
+            .await?
+            .json()?;
+        match info["Running"].as_bool() {
+            Some(false) => {
+                return info["ExitCode"]
+                    .as_i64()
+                    .context("the process did not report an exit code")
+            }
+            Some(true) => asyncrt::sleep(Duration::from_millis(50)).await,
+            None => return Err(anyhow!("the process did not report its running state")),
+        }
+    }
+    Err(anyhow!("the process did not report an exit code"))
 }
 
 type WriteHalf = tokio::io::WriteHalf<Box<dyn Stream>>;
@@ -2648,29 +2695,7 @@ impl ExecProcess {
         // The stream closes when the process exits, but the daemon records
         // the exit code a moment later.
         self.check_output()?;
-        let mut code = None;
-        for _ in 0..40 {
-            let info = self
-                .docker
-                .expect(
-                    "GET",
-                    &format!("/exec/{}/json", self.exec_id),
-                    None,
-                    "inspect exec",
-                )
-                .await?
-                .json()?;
-            if !info
-                .get("Running")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                code = info.get("ExitCode").and_then(Value::as_i64);
-                break;
-            }
-            asyncrt::sleep(Duration::from_millis(50)).await;
-        }
-        let code = code.ok_or_else(|| anyhow!("the process did not report an exit code"))?;
+        let code = exec_exit(&self.docker, &self.exec_id).await?;
         *exit = Some(code);
         Ok(code)
     }
@@ -2866,6 +2891,7 @@ mod exit_tests {
             }),
             state: Mutex::new(CellState::default()),
             processes: Mutex::new(Vec::new()),
+            managed: Default::default(),
             process_registry: Weak::new(),
             exits: Default::default(),
         };

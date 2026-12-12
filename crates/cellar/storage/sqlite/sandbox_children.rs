@@ -21,6 +21,9 @@ pub(super) fn read(connection: &Connection) -> anyhow::Result<Option<Record>> {
     let encoded = encoded.ok_or_else(|| anyhow::anyhow!("invalid sandbox child record"))?;
     let record: Record = serde_json::from_str(&encoded)?;
     record.identity.validate()?;
+    if let Some(command) = &record.command {
+        command.validate()?;
+    }
     if let Some(spec) = &record.container_spec {
         anyhow::ensure!(
             record
@@ -69,7 +72,19 @@ pub(super) fn save_in(
     record: &Record,
     encoded: &str,
 ) -> anyhow::Result<()> {
+    if let Some(command) = &record.command {
+        command.validate()?;
+    }
     if let Some(prior) = read(connection)? {
+        if let Some(command) = &prior.command {
+            anyhow::ensure!(
+                record
+                    .command
+                    .as_ref()
+                    .is_some_and(|next| next.advances(command)),
+                "sandbox command changed or regressed"
+            );
+        }
         anyhow::ensure!(
             prior.identity == record.identity && prior.container_spec == record.container_spec,
             "sandbox child identity changed"

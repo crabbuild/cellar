@@ -22,7 +22,7 @@ impl Peer {
     pub async fn start() -> Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("cellar-child-engine-")
-            .tempdir_in("/tmp")?;
+            .tempdir()?;
         let socket = directory.path().join("engine.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
         let engine = Arc::new(engine::Engine::default());

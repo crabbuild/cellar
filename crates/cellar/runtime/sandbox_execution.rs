@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Private, peer-authenticated child execution; ordinary RPC cannot mint authority.
+use super::sandbox_command;
 use crate::application::{containers::*, Context, Invocation, Output};
 use crate::storage::sandbox_children as children;
 use anyhow::{ensure, Context as _, Result};
@@ -102,18 +103,19 @@ impl Action {
     pub(crate) fn validate(&self) -> Result<()> {
         if let Self::Call { operation } = self {
             ensure!(
-                matches!(
-                    operation.as_str(),
-                    "container.capabilities"
-                        | "container.running"
-                        | "container.exec_output"
-                        | "container.file.read"
-                        | "container.file.write"
-                        | "container.file.stat"
-                        | "container.file.list"
-                        | "container.port.wait_ready"
-                        | "container.port.fetch"
-                ),
+                sandbox_command::supports(operation)
+                    || matches!(
+                        operation.as_str(),
+                        "container.capabilities"
+                            | "container.running"
+                            | "container.exec_output"
+                            | "container.file.read"
+                            | "container.file.write"
+                            | "container.file.stat"
+                            | "container.file.list"
+                            | "container.port.wait_ready"
+                            | "container.port.fetch"
+                    ),
                 "unsupported bounded sandbox operation"
             );
         }
@@ -151,6 +153,12 @@ impl Authority {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.identity.validate()?;
+        if let Action::Call { operation } = &self.action {
+            ensure!(
+                self.native_capacity || !sandbox_command::supports(operation),
+                "managed executions require a native child"
+            );
+        }
         self.action.validate()
     }
 
@@ -220,10 +228,12 @@ pub(crate) enum Phase {
 pub(crate) struct Record {
     pub identity: Identity,
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<sandbox_command::Command>,
     pub container_spec: Option<crate::container::ContainerSpec>,
 }
 
-async fn save(context: &Context, record: &Record) -> Result<()> {
+pub(super) async fn save(context: &Context, record: &Record) -> Result<()> {
     let scope = &context
         .identity()
         .context("sandbox child has no identity")?
@@ -305,6 +315,7 @@ async fn run(context: &Context, authority: Authority, input: Value) -> Result<Va
             .iter()
             .find(|spec| scope.starts_with(&format!("{}:", spec.class_name)))
             .cloned(),
+        command: None,
         identity: authority.identity,
         phase: Phase::Unstarted,
     });
@@ -421,7 +432,27 @@ async fn run(context: &Context, authority: Authority, input: Value) -> Result<Va
                 record.phase == Phase::Ready,
                 "sandbox is not ready for commands"
             );
-            executor.execute(context.clone(), operation, input).await
+            let managed = context.raft_storage.is_none()
+                && executor.requires_native_capacity()
+                && executor.managed_executions();
+            if sandbox_command::supports(&operation) {
+                ensure!(
+                    managed,
+                    SandboxFailure {
+                        kind: SandboxFailureKind::Refused
+                    }
+                );
+                return sandbox_command::run(context, &mut record, &operation, input).await;
+            }
+            let capabilities = managed && operation == "container.capabilities";
+            let mut value = executor.execute(context.clone(), operation, input).await?;
+            if capabilities {
+                value["operations"]
+                    .as_array_mut()
+                    .context("missing child operations")?
+                    .extend(sandbox_command::OPERATIONS.map(Value::from));
+            }
+            Ok(value)
         }
     }
 }
