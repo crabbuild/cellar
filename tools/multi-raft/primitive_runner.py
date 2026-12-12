@@ -174,7 +174,8 @@ def plan(inventory, entries=None, scenarios=None, namespaces=None):
         execution = executions.setdefault(key, {
             "name": execution_name(entry["id"], scenario, config), "case": case, "entry": entry["id"],
             "scenario": scenario, "deployment": {axis: config[axis] for axis in SHARED}, "cells": []})
-        execution["cells"].append({"cell": cell, "configuration": config, "faults": sorted(faults)})
+        schedule = list(coverage.SCOPED_SCENARIOS[scenario][1]) if scenario in coverage.SCOPED_SCENARIOS else sorted(faults)
+        execution["cells"].append({"cell": cell, "configuration": config, "faults": schedule})
     ordered = sorted(executions.values(), key=lambda execution: (
         execution["deployment"]["namespace"] != "managed", execution["deployment"]["namespace"],
         execution["entry"], execution["scenario"],

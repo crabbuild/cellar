@@ -25,7 +25,7 @@ cell's entry. The producer has the following components.
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
   occupancy across all of that entry's public paths. The plan has 5,984
-  executions for 12,464 listed cells, including 2,336 guest executions.
+  executions for 12,464 listed cells, including 2,240 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -523,9 +523,9 @@ plans. It also re-pinned the SDK roots that case 31's catalog check reads.
 Case 14's 24 Queue cells have passing Docker runs in the
 [Queue managed leader matrix](#queue-managed-leader-matrix).
 
-### Cells for cases without cells
+### Cross-family schedules
 
-Cases 1, 3, 8, 22, 23, 24, 28 and 29 now have required cells.
+Cases 1, 3, 8, 22, 23, 24, 28 and 29 require 4,928 cells in 2,384 executions.
 The verifier checks the entry sets and ordered faults in
 `primitive-coverage-requirements.json` against its own specification.
 A missing, repeated or out-of-order cut fails verification. Every scenario below keeps the full RF3
@@ -536,6 +536,19 @@ rows keep the current contract: symbol, original identity, expected and
 observed outcome, durability proof and duplicate commits counted from
 independent state. Each fault kind is an observed event whose subjects
 the verifier binds, as it does for the leader and Queue crash events.
+
+The runner passes faults in contract order. For these eight schedules, use
+ledger identities as the subjects of refusal, reconciliation and completion
+events. A refusal must have a matching typed error. Resumed work, resumed
+obligations and restored payloads need committed rows. An ambiguous submission
+and its reconciliation must name the same operation. Process faults still
+name actual voter processes.
+
+Each closure payload includes a unique `identity` matching an acknowledged
+and restored operation, a `payload_proof` of `s3` or `provider`, and hashed
+`restored` and `metadata` artifacts. The verifier checks their respective
+`expected_sha256` and `expected_metadata_sha256` against the actual files.
+This payload proof supplements the row's requested durability proof.
 
 The per-cell KV and SQL, workflow and event log entries all participate
 in bounds, callbacks, nested transactions and redeployment. Event logs

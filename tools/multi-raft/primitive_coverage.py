@@ -863,6 +863,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             if "work-due" in faults:
                 require("client-request" not in kinds[kinds.index("work-due"):kinds.index("work-resumed")],
                         "Client traffic drove idle work recovery")
+            check_case_subjects(events, order)
     require(not suspended, "Observed process suspension has no matching resume")
     if has_replacement:
         witnessed = {check_replacement(group, voters, replacements, restarts) for group in groups}
@@ -874,6 +875,45 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     if "voter-disk-erased" in faults:
         require(source_voters <= erased and source_voters <= fenced,
                 "Disaster observation omits source voter fence/disk erasure")
+
+
+def check_case_subjects(events, order):
+    cuts = [event for event in events if event["kind"] in order]
+    subjects = {event["kind"]: set(event["subjects"]) for event in cuts}
+    for first, last in (("bounds-refused", "fallback-absent"), ("callback-held", "callback-reentered"),
+                        ("payload-missing", "admission-refused"), ("payload-acknowledged", "closure-restored"),
+                        ("transaction-held", "stale-settlement-refused"), ("transaction-held", "continuation-released"),
+                        ("intent-committed", "stale-result-refused"), ("work-due", "work-resumed"),
+                        ("receipt-retained", "receipt-pruned"), ("obligations-pending", "obligations-resumed")):
+        if first in subjects and last in subjects:
+            require(subjects[first] == subjects[last], f"{last} must name the subjects of {first}")
+    if "submitted-ambiguous" in subjects:
+        require(subjects["submitted-ambiguous"] == subjects["same-id-reconciled"],
+                "Nested reconciliation substituted an ambiguous operation")
+
+
+def check_case_ledger(ledger, observations, scenario):
+    """Bind the scenario's decisive event to independent state under the original identity."""
+    if scenario not in SCOPED_SCENARIOS:
+        return
+    records = {row["identity"]: row["observed"]["outcome"] for row in ledger["records"]}
+    subjects = {event["kind"]: set(event["subjects"]) for event in observations["events"]
+                if event["kind"] in SCOPED_SCENARIOS[scenario][1]}
+    for kind in ("bounds-refused", "provenance-refused", "admission-refused", "stale-settlement-refused",
+                 "stale-result-refused", "provider-unavailable-refused", "stale-refused", "change-refused",
+                 "mixed-refused", "stale-executor-refused"):
+        if kind in subjects:
+            require(all(records.get(identity) == "refused" for identity in subjects[kind]),
+                    f"{kind} lacks a typed refusal for the same identity")
+    for kind in ("work-resumed", "obligations-resumed", "closure-restored", "same-id-reconciled"):
+        if kind in subjects:
+            allowed = {"committed"} if kind != "same-id-reconciled" else {"committed", "observed", "refused"}
+            require(all(records.get(identity) in allowed for identity in subjects[kind]),
+                    f"{kind} lacks a reconciled ledger result for the same identity")
+    if scenario == "closure":
+        restored = [item["identity"] for item in ledger["payloads"]]
+        require(len(restored) == len(set(restored)) and set(restored) == subjects["closure-restored"],
+                "Restored payloads differ from acknowledged identities")
 
 
 def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
@@ -933,7 +973,14 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
     if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster", "closure"):
         require(payloads, "Payload recovery requires restored bytes")
     for payload in payloads:
-        fields(payload, "expected_sha256 restored", "payload reconciliation")
+        extra = " identity payload_proof expected_metadata_sha256 metadata" if scenario == "closure" else ""
+        fields(payload, "expected_sha256 restored" + extra, "payload reconciliation")
+        if scenario == "closure":
+            require(text(payload["identity"]) and payload["payload_proof"] in ("s3", "provider"),
+                    "Closure payload lacks an S3 or provider proof")
+            artifacts.path(payload["metadata"])
+            require(payload["metadata"]["sha256"] == payload["expected_metadata_sha256"],
+                    "Restored payload metadata differs")
         artifacts.path(payload["restored"], allow_empty=True)
         require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
 
@@ -1858,6 +1905,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
                            guest_sql_child=guest_sql, guest_named_child=guest_named, guest_queue=guest_queue)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+        check_case_ledger(ledger, observations, scenario)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_guest_named_child_retry(ledger, observations, entry, scenario, config)
         check_guest_queue_retry(ledger, observations, entry, scenario, config)
@@ -2060,6 +2108,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     require(context["entry"] == entry["id"] and context["scenario"] == scenario and context["case"] == case
             and same_config(context["configuration"], config) and isinstance(context["faults"], list)
             and sorted(context["faults"]) == sorted(faults), "Run context mislabels its primitive coverage cell")
+    if scenario in SCOPED_SCENARIOS:
+        require(tuple(context["faults"]) == SCOPED_SCENARIOS[scenario][1], "Misordered cross-family run context")
     revision = context["source_revision"]
     require(matches(revision, REVISION), "Invalid qualified source revision")
     require(isinstance(context["binaries"], dict) and set(context["binaries"]) == ROLES
@@ -2081,6 +2131,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    check_case_ledger(ledger, observations, scenario)
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_guest_named_child_retry(ledger, observations, entry, scenario, config)
     check_guest_queue_retry(ledger, observations, entry, scenario, config)

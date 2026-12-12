@@ -536,6 +536,11 @@ class PlanningTests(unittest.TestCase):
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
         self.assertEqual((len(executions), cells), (5984, 12464))
+        for execution in executions:
+            scenario = execution["scenario"]
+            if scenario in coverage.SCOPED_SCENARIOS:
+                for cell in execution["cells"]:
+                    self.assertEqual(tuple(cell["faults"]), coverage.SCOPED_SCENARIOS[scenario][1])
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_guest_storage_probes_select_one_diagnostic_configuration(self):

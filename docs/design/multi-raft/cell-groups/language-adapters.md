@@ -1089,10 +1089,12 @@ cells have the same gap. This driver has not yet run on the Docker platform.
   form and minimum. Case 10 also needs the CG17-08 lifecycle matrix and a
   complete ledger.
 - **Python parity.** The same scenarios with a Python `Room` and counter.
-- **Coverage ledger.** The inventory and verifier schedule 592 Raft cells each
-  for `javascript` and `python`. For each language, cell storage, alarms and
-  cron, and filesystem each require 96 cells. WebSockets require 64. SQL, KV,
-  Queue, HTTP and RPC, and named calls each require 48. Each run must reconcile
+- **Coverage ledger.** The inventory and verifier schedule 1,120 Raft cells
+  per language. The original 592 are joined by 528
+  [cross-family cells](primitive-runner.md#cross-family-schedules).
+  Filesystem needs 192 cells, storage and alarms/cron 160 each, SQL and
+  Queue 128 each, named calls 112, and WebSockets, KV and HTTP/RPC 80 each.
+  Each run must reconcile
   the declared guest-facing symbols on the `sdk` path, with evidence from the
   matching feature package. The catalog pins the SDK declaration and facade
   hashes to the report's source inputs. The runner can plan these deployments.

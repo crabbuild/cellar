@@ -880,6 +880,7 @@ class CoverageTests(unittest.TestCase):
         cls.test_sha = cls.binaries["native"]["test"]["artifact"]["sha256"]
         cls.runs = []
         cls.payload = cls.put("payload.bin", b"known restored bytes")
+        cls.metadata = cls.put("metadata.json", b'{"content-type":"text/plain"}')
         for index, (cell, (entry, scenario, case, config, faults)) in enumerate(cls.expected.items()):
             binaries = cls.binaries[config["feature"]]
             process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
@@ -1115,6 +1116,31 @@ class CoverageTests(unittest.TestCase):
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster", "closure")
                       else []}
+            if scenario in coverage.SCOPED_SCENARIOS:
+                # Use operation IDs for business cuts, keeping container IDs for physical cuts.
+                original = records[0]["identity"]
+                rejected = {**records[0]["observed"], "outcome": "refused", "error_code": "Denied"}
+                for event in observations["events"]:
+                    kind = event["kind"]
+                    if kind in ("leader-killed", "old-writers-fenced", "voter-disk-erased"):
+                        continue
+                    if kind.endswith("-refused"):
+                        identity = f"{kind}-{index}"
+                        records.append({**records[0], "identity": identity, "observed": rejected, "expected": rejected,
+                                        "proof": "none"})
+                    else:
+                        identity = original
+                    event["subjects"] = [identity]
+                cuts = {event["kind"]: event for event in observations["events"]}
+                for a, b in (("fallback-absent", "bounds-refused"), ("payload-missing", "admission-refused"),
+                             ("transaction-held", "stale-settlement-refused"),
+                             ("continuation-released", "stale-settlement-refused"),
+                             ("intent-committed", "stale-result-refused")):
+                    if a in cuts:
+                        cuts[a]["subjects"] = cuts[b]["subjects"]
+                if scenario == "closure":
+                    ledger["payloads"][0].update(identity=original, payload_proof="s3",
+                                                expected_metadata_sha256=cls.metadata["sha256"], metadata=cls.metadata)
             test = binaries["test"]["artifact"]["path"]
             events = [docker_event("container", "create", process_ids[0],
                                    **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
@@ -1376,6 +1402,46 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "omits source voter"):
             self.verify(report)
 
+    def test_cross_family_event_identity(self):
+        for scenario, (_, order, _) in coverage.SCOPED_SCENARIOS.items():
+            events = [{"kind": kind, "subjects": ["original"], "sequence": i}
+                      for i, kind in enumerate(order, 1)]
+            with self.subTest(scenario), self.assertRaisesRegex(coverage.CoverageError, "must name"):
+                events[0]["subjects"] = ["substitute"]
+                coverage.check_case_subjects(events, order)
+
+    def test_closure_needs_independent_restored_bytes(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: row["cell"].startswith("python-filesystem/closure/"))
+        self.mutate_artifact(run, "ledger", lambda value: value.update(payloads=[]))
+        with self.assertRaisesRegex(coverage.CoverageError, "restored bytes"):
+            self.verify(report)
+
+    def test_closure_refuses_weaker_proof_or_substituted_metadata_or_identity(self):
+        for change, error in (({"payload_proof": "quorum"}, "S3 or provider"),
+                              ({"metadata": self.payload}, "metadata differs"),
+                              ({"identity": "other"}, "acknowledged identities")):
+            report = self.report()
+            run = self.edit_run(report, lambda row: row["cell"].startswith("blob/closure/"))
+            self.mutate_artifact(run, "ledger", lambda value: value["payloads"][0].update(change))
+            with self.subTest(change), self.assertRaisesRegex(coverage.CoverageError, error):
+                self.verify(report)
+
+    def test_refusal_and_reconciliation_must_match_ledger_identities(self):
+        for kind in ("provenance-refused", "same-id-reconciled"):
+            scenario = "bounds" if kind == "provenance-refused" else "nested"
+            report = self.report()
+            run = self.edit_run(report, lambda row: f"/{scenario}/" in row["cell"])
+
+            def substitute(value):
+                for event in value["events"]:
+                    if event["kind"] in (kind, "submitted-ambiguous", "commit-reply-lost"):
+                        event["subjects"] = ["substituted"]
+
+            self.mutate_artifact(run, "observations", substitute)
+            with self.subTest(kind), self.assertRaisesRegex(coverage.CoverageError, "same identity"):
+                self.verify(report)
+
     def test_development_observations_cannot_qualify(self):
         report = self.report()
         run = self.edit_run(report, lambda row: "/leader/" in row["cell"])
@@ -1521,7 +1587,8 @@ class CoverageTests(unittest.TestCase):
                 ((order[1], order[0], *order[2:]), "scoped fault order"),
                 ((order[0], *order), "repeated observation"),
                 ((order[0], "client-request", *order[1:]), "Client traffic")):
-            events = [dict(observation["events"][0], kind=kind, sequence=i)
+            events = [dict(next(event for event in observation["events"] if event["kind"] == "leader-killed"),
+                           kind=kind, sequence=i)
                       for i, kind in enumerate(kinds, 1)]
             with self.subTest(kinds=kinds), self.assertRaisesRegex(coverage.CoverageError, reason):
                 coverage.check_observations(dict(observation, events=events), config, binaries,
