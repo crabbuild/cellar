@@ -386,8 +386,14 @@ impl CellGroupRuntime {
                     return;
                 }
                 let result = worker.run(requests, &closing, &stop).await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "cell group consensus worker failed");
+                }
                 closing.store(true, Ordering::Release);
                 let fence = worker.finish().await;
+                if let Err(error) = &fence {
+                    tracing::error!(%error, "cell group consensus shutdown fence failed");
+                }
                 let result = result.and(fence);
                 drop(worker);
                 if result.is_ok() {
@@ -1556,6 +1562,10 @@ impl CellGroupRuntime {
     pub async fn close(&self) -> Result<(), RuntimeError> {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.stop.notify_one();
+        self.wait_closed().await
+    }
+
+    pub(super) async fn wait_closed(&self) -> Result<(), RuntimeError> {
         self.inner.terminal.wait().await
     }
 }

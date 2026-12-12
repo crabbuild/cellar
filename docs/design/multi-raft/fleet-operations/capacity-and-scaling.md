@@ -127,6 +127,16 @@ physical_used
 
 `physical_used` includes retained histories and pinned images. Once an admitted action materializes bytes, its reservation is reduced only using an observation that identifies that same action/process, so bytes are not counted twice or released early. If attribution is unavailable, double-count conservatively until reconciled. Never subtract a source copy before its storage is actually reclaimed.
 
+Enable removed-member cleanup on every node that can source a replica move.
+Use `RaftHostOptions.member_cleanup` on peers without a movement worker, and
+enable `FleetMovementServiceOptions.reclaim_removed_members` on the combined
+topology worker. A completed replacement queues local cleanup against the
+removed member's exact history and disk lineage. The planner continues to
+charge its occupancy until the physical proof and cleanup receipt settle.
+A four-node RF3 keep set needs the fourth node as a restoration target for
+each group. A retained binding can occupy that target even when the node has
+spare aggregate capacity.
+
 Account for these dimensions independently:
 
 - Live voting/learner groups, dormant registrations and retained engine histories.

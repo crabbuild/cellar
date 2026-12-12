@@ -391,6 +391,7 @@ pub(super) async fn drive(
         .map_err(CellGroupArchiveBindingError::from)?;
     let mut record = load(context, execution).await?;
     let mut retirement = retire(context, execution, &mut record).await?;
+    tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "predecessor-checked");
     let allocation_ready = retirement != Retirement::Retained;
     if let Some(head) = record.head.as_ref().filter(|head| {
         demand.outputs
@@ -707,6 +708,7 @@ pub(super) async fn drive(
         intent: publication.intent().clone(),
     };
     store(context, execution, &record).await?;
+    tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "publication-intent-stored");
     let coverage = publication.commit(execution).await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "published");
     select(

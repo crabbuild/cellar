@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 pub fn definition() -> Result<RaftClass> {
@@ -120,6 +121,8 @@ impl Api {
                 sequence.parse()?,
             )?;
             let mut options = CommandOptions::new(command, field("x-retry-until-ms")?.parse()?);
+            options.timeout =
+                command_timeout(headers.get("x-command-timeout-ms"), options.timeout)?;
             options.durability = self.durability;
             return match cell
                 .command(&self.command, serde_json::to_vec(&change)?, options)
@@ -212,6 +215,21 @@ impl Api {
     }
 }
 
+fn command_timeout(
+    header: Option<&axum::http::HeaderValue>,
+    default: Duration,
+) -> Result<Duration> {
+    let Some(header) = header else {
+        return Ok(default);
+    };
+    let timeout = Duration::from_millis(header.to_str()?.parse()?);
+    ensure!(
+        !timeout.is_zero() && timeout <= default,
+        "invalid command timeout"
+    );
+    Ok(timeout)
+}
+
 pub fn application(class: RaftClass) -> Result<Arc<dyn Application>> {
     Ok(Arc::new(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(class)?,
@@ -244,4 +262,26 @@ pub fn router(api: Arc<Api>) -> axum::Router {
             ),
         )
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn command_timeout_can_only_shorten_the_default() {
+        let default = Duration::from_secs(5);
+        assert_eq!(command_timeout(None, default).unwrap(), default);
+        for value in [1, 250, 5000] {
+            let header = HeaderValue::from(value);
+            assert_eq!(
+                command_timeout(Some(&header), default).unwrap(),
+                Duration::from_millis(value)
+            );
+        }
+        for value in ["0", "5001", "-1", "invalid", "18446744073709551616"] {
+            assert!(command_timeout(Some(&HeaderValue::from_static(value)), default).is_err());
+        }
+    }
 }

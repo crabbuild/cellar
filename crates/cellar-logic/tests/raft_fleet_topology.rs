@@ -543,6 +543,84 @@ fn automatic_five_to_four_empties_departing_node_and_reserves_recovery() {
 }
 
 #[test]
+fn six_to_four_requires_cleanup_of_previous_scale_out_sources() {
+    // Current voters and former sources from the 24-group Colima deployment.
+    let triples = [
+        [1, 2, 5],
+        [2, 3, 5],
+        [3, 4, 5],
+        [3, 4, 5],
+        [0, 4, 5],
+        [0, 1, 5],
+        [1, 3, 5],
+        [2, 4, 5],
+        [0, 4, 5],
+        [0, 1, 5],
+        [0, 1, 2],
+        [1, 2, 5],
+        [2, 3, 5],
+        [0, 3, 4],
+        [0, 1, 4],
+        [0, 1, 2],
+        [1, 2, 3],
+        [2, 3, 4],
+        [0, 3, 4],
+        [0, 1, 4],
+        [0, 1, 2],
+        [1, 2, 3],
+        [2, 3, 4],
+        [0, 3, 4],
+    ];
+    let sources = [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 0),
+        (4, 1),
+        (5, 2),
+        (6, 2),
+        (7, 3),
+        (8, 3),
+        (9, 4),
+        (11, 3),
+        (12, 4),
+    ];
+    let (mut cleaned, _) = fixture(6, &triples);
+    for (i, current) in cleaned.nodes.iter_mut().enumerate() {
+        current.keep = i < 4;
+        current.ledger.policy.capacity.engine_slots = 36;
+    }
+    let mut retained = cleaned.clone();
+    for (group, source) in sources {
+        retained.groups[group].occupied.push(node(source));
+        let usage = &mut retained.nodes[source].ledger.sample.physical;
+        usage.engine_slots += 1;
+        usage.durable_bytes += 10;
+        usage.memory_bytes += 10;
+    }
+    let policy = TopologyPolicy {
+        max_work: 5_000_000,
+        ..policy()
+    };
+    assert!(matches!(
+        balance_topology(&retained, policy, 100),
+        Err(TopologyError::BalanceUnproven | TopologyError::SearchExhausted)
+    ));
+    let plan = balance_topology(&cleaned, policy, 100).unwrap();
+    assert_eq!(plan.moves.len(), 24);
+    assert!(plan.moves.iter().all(|movement| {
+        movement.source.node.node == node(4) || movement.source.node.node == node(5)
+    }));
+    assert_eq!(
+        live_counts(&plan).into_values().collect::<Vec<_>>(),
+        [18; 4]
+    );
+    assert_eq!(plan.recovery.len(), 4);
+    assert!(plan.recovery.iter().all(|loss| loss.moves.len() == 18));
+    replay(&cleaned, &plan.assignments, &plan.moves);
+}
+
+#[test]
 fn automatic_balance_is_stable_and_deterministic_for_reordered_inputs() {
     let (mut view, _) = fixture(5, &[[0, 1, 2], [0, 1, 2]]);
     let plan = balance_topology(&view, policy(), 100).unwrap();

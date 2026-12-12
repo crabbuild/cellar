@@ -8,7 +8,7 @@ import unittest
 from raft_metrics import (
     APPLY_PHASE_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
     COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
-    SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
+    SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
 )
 
 
@@ -163,6 +163,20 @@ class Measurements(unittest.TestCase):
         bad[0]['sample']['performance']['source'] = '4' * 32
         with self.assertRaises(ValueError):
             periodic([bad], sources)
+
+    def test_window_delta_requires_exact_noncontiguous_cohort_and_same_boots(self):
+        keep = [1, 3, 4, 6]
+        before, after = [[row for row in rows(stamp, 6) if row['node'] in keep] for stamp in (1, 2)]
+        start = node_samples(before, keep)
+        end = node_samples(after, keep)
+        self.assertEqual([row['node'] for row in window_delta(start, end)], keep)
+        with self.assertRaisesRegex(ValueError, 'cohort changed'):
+            window_delta(start, node_samples(rows(2, 6), range(1, 7)))
+        with self.assertRaisesRegex(ValueError, 'overlapping phase'):
+            window_delta(end, start)
+        after[-1]['sample']['performance']['source'] = '7' * 32
+        with self.assertRaisesRegex(ValueError, 'source changed'):
+            window_delta(start, end)
 
     def test_overlapping_boundaries_or_missing_phase_refuse(self):
         for raw in ({}, {'measurement': {'before': rows(2), 'after': rows(1)}},

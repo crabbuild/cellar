@@ -80,8 +80,8 @@ struct Placement {
 impl Placement {
     fn new(nodes: u8) -> Result<Self> {
         ensure!(
-            (3..=5).contains(&nodes),
-            "local topology requires three to five nodes"
+            (3..=6).contains(&nodes),
+            "local topology requires three to six nodes"
         );
         Ok(Self { nodes })
     }
@@ -853,7 +853,7 @@ mod placement_tests {
 
     #[test]
     fn three_voters_are_balanced_without_registering_other_nodes() -> Result<()> {
-        for nodes in 3..=5 {
+        for nodes in 3..=6 {
             let placement = Placement::new(nodes)?;
             for total in [1, 3, 5, 17, 4096, 6825] {
                 let mut actual = vec![0; usize::from(nodes)];
@@ -882,7 +882,9 @@ mod placement_tests {
         assert!(five.local_count(15, 0).is_err());
         assert!(five.local_count(15, 6).is_err());
         assert!(Placement::new(2).is_err());
-        assert!(Placement::new(6).is_err());
+        assert!(Placement::new(7).is_err());
+        assert_eq!(raft_disaster::node_id(6, 0)?.bytes(), [6; 16]);
+        assert!(raft_disaster::node_id(7, 0).is_err());
         Ok(())
     }
 }
