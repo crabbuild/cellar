@@ -9,6 +9,7 @@ use super::crash_fixture::{save, stop_at};
 use super::retained_cluster::{disk_name, owned_disk, RetainedCluster};
 use super::*;
 use anyhow::ensure;
+use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
 use serde::{Deserialize, Serialize};
 use std::{io::Write as _, path::Path, sync::Mutex};
 
