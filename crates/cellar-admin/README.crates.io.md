@@ -82,7 +82,31 @@ for payload scope, grants, reconciliation and current limits.
 The SDK, admin API and dedicated `cellar raft fleet` CLI expose durable
 keep-set rebalancing, operation status, paginated movement admissions, wait and
 cancellation. Enable this interface explicitly; ordinary dashboard fleets have
-no Raft mutation adapter. The browser does not yet provide placement controls.
+no Raft mutation adapter. The console's **Cell groups** pages appear only when
+`/raft/status` succeeds and submit the same JSON request bodies as the CLI.
+
+`GET /api/v1/fleets/{fleet}/raft/inventory?limit=N` requires `metadata_read`.
+It returns the catalog's namespaces, nodes and up to `N` group histories
+(default 256, at most 1,024), with `truncated` set when more remain. An embedded
+server with a node observer adds bounded live samples for the groups its node
+hosts; replicas elsewhere appear only through catalog membership. The response
+is an observation, not a readiness or placement proof.
+
+`GET /api/v1/fleets/{fleet}/raft/groups/{group}/cells?start=R&limit=N` requires
+`metadata_read`. It lists up to `N` applied cells (default 100, at most 256) of
+one live group from manifest rank `R`, with each cell's manifest sequence,
+logical size and last mutating log position, plus `next` when more remain. The
+serving node's own replica answers at its applied index, so a follower may lag
+the leader; a group the node does not host is `unavailable`, not empty.
+
+Raft cell groups compile their application rather than adopting a published
+package, so the bucket holds no deployment pointer. An embedding host declares
+the inventory with `FleetClient::with_declared_applications`; the application
+pages then serve those manifests at revision `declared`, and cron schedules are
+read-only. Point the client's bucket at the nodes' `--bucket` scope, whose node
+leases and peer secret route SQL, KV, Queue, workflow and cron calls to the
+voters. Workflow instances are listed from the groups that host the workflow
+class, through the same serving-replica view as the cells route.
 
 For an existing managed fleet, add `raft` to its private dashboard configuration:
 
@@ -232,6 +256,51 @@ they never become an empty filesystem. Replies are capped at 16 KiB. Unlinked
 allocation can remain pinned by open handles, and lowered quotas can be below
 persisted usage. These content-chunk counters do not include SQLite/WAL/LTX
 overhead or promise that all retained bytes can be reclaimed immediately.
+
+### Cell filesystem browsing
+
+`POST /api/v1/fleets/{fleet}/cells/{scope}/filesystem/browse` requires
+`data_read` and reads one bounded, read-only view of a cell's files. The body
+is `{"op":"usage"}`, `{"op":"list","path":"/dir","after":CURSOR}` or
+`{"op":"read","path":"/file","offset":"0","length":N}`. A listing returns the
+path's metadata and, for a directory, up to 256 entries with an opaque cursor;
+a read returns up to 64 KiB as base64 with an `eof` flag. Both carry the
+filesystem revision. A missing path, a non-directory prefix or an unreadable
+mode returns `{"op":"refused","errno":...}` rather than an HTTP error. Names
+that are not UTF-8 are listed with their exact bytes in `name_base64` and are
+not addressable by path. Requests never initialize, open or change the
+filesystem, and use the same work budget as usage sampling.
+
+A Raft-hosted class answers from a quorum-confirmed image of its group without
+appending a command; browsing an unknown cell is not found and never enrolls it.
+Its class must register a filesystem policy. Other cells answer from their
+current owner. `cellar::fleet::management::FleetClient::filesystem_browse`
+exposes the same route. `GET /api/v1/fleets/{fleet}/filesystem/cells?class=`
+requires `metadata_read` and pages a class's cells from Raft group replicas or
+bucket ownership records.
+
+### Cell WebSocket sessions
+
+`GET /api/v1/fleets/{fleet}/cells/{scope}/websockets?limit=N&after=CURSOR`
+requires `data_read` and pages a shared-group cell's hibernatable sessions in
+id order, up to 100 at a time. Each session reports its id, owner node,
+protocol, tags, open time, attachment size and whether it was lost; event
+tokens and attachment bytes never leave the cell. The page also counts live and
+lost sessions and shows the automatic response pair. The read comes from a
+quorum-confirmed image without appending a command. Cells owned through bucket
+leases keep sessions in their owner process and return 400.
+`cellar::fleet::management::FleetClient::websocket_sessions` exposes the same
+route.
+
+### Blob buckets
+
+`POST /api/v1/fleets/{fleet}/resources/action` accepts `blob_list`
+(`prefix`, `cursor`, `delimiter`), `blob_head` and `blob_get` (`key`) with
+`data_read`, and `blob_delete` (`key`) with `data_write`. The binding names a
+deployed `blob_bucket`; keys use the binding's own key space in the fleet
+bucket, as Worker bindings do. Listings return 100 objects with their records.
+`blob_get` returns at most 4 MiB as base64 and sets `truncated` for a longer
+object. Deletes are audited operations; deleting a missing key succeeds.
 
 ### SQL and schema inspection
 
@@ -386,6 +455,14 @@ identity and require a reason. Retirement pins the observed configuration
 revision; source lifecycle pins the observed producer incarnation. Native receipts use a principal-bound operator identity and reconcile only the exact locally recorded request. The Operations
 page links to receipt lookup after navigation or reload; lookup never replays a
 mutation. Cold inspection can activate a cell and progress existing work.
+
+Raft-hosted cells answer outbox status, audit, event-state gauges and source
+metadata from a quorum-confirmed image of their group without appending a
+command; inspecting an unknown cell is not found and never enrolls it. Outbox
+retry commits through the owning group. Source destruction and recreation are
+refused for shared-group cells, and their resource and producer pages are
+unavailable. The fleet inspection walks Raft-hosted business classes before the
+bucket's root directory.
 
 See [console scope and verification](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/design/006-event-console.md) and the
 [SDK event-delivery contract](https://github.com/crabbuild/cellar/blob/v0.2.0/docs/26-event-delivery.md).
