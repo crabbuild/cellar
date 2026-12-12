@@ -326,7 +326,7 @@ async fn cycle(
         ensure!(load.capacity == 2 && load.leaders == u32::from(i == target_index));
     }
     eprintln!("maintenance: complete target inventory, start survivor verification");
-    let mut handoffs = 0;
+    let mut handoff_target = None;
     let mut verified = 0;
     let mut waiting = false;
     let lost = Arc::new(fault::RegistryGate::default());
@@ -343,8 +343,16 @@ async fn cycle(
                         ..
                     })) => {
                         ensure!(group == cluster.history && from == member && to != from);
-                        handoffs += 1;
-                        eprintln!("maintenance: survivor handoff requested");
+                        ensure!(handoff_target.is_none(), "duplicate leadership handoff");
+                        let index = (0..cluster.hosts.len())
+                            .find(|&i| i as u64 + 1 == to.get())
+                            .context("unknown maintenance handoff member")?;
+                        ensure!(index != obsolete && index != target_index);
+                        handoff_target = Some(index);
+                        eprintln!(
+                            "maintenance: survivor handoff requested to member {}",
+                            to.get()
+                        );
                         if lose_observation && !armed {
                             // The next foreground local-member observation loses
                             // its catalog reply. It is never resumed by the test.
@@ -407,7 +415,7 @@ async fn cycle(
     } else {
         renew.await?;
     }
-    ensure!(handoffs == 1);
+    let handoff_target = handoff_target.context("missing leadership handoff")?;
     if lose_observation {
         // This regression ends at its owning renewal boundary. Full
         // stop/return/resume remains required by the original lifecycle case.
@@ -435,10 +443,6 @@ async fn cycle(
     paused_write_refuses(&cluster.hosts[target_index], seed)
         .await
         .context("quiesced business admission")?;
-    // Preserve the nested-RPC regression: this stop originates at the actual
-    // survivor leader. Its fresh matched proof inspects the stopping node while
-    // the stopping node owns the stop-renewal action back to that leader.
-    target_leader(cluster, observer_index).await?;
     let stop = FleetRestartStopRequest {
         identity: intent(224, cut.revision()),
         ready: ready.identity,
@@ -461,13 +465,18 @@ async fn cycle(
     ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
     discover(cluster).await?;
     let cut = catalog.read(TIMEOUT).await?;
+    // The observer collecting evidence need not win the capacity-ranked
+    // handoff. Preserve the nested RPC by issuing the stop from the actual
+    // elected survivor and requiring it to match the requested destination.
+    target_leader(cluster, handoff_target).await?;
+    let stop_origin = cluster.hosts[handoff_target].clone();
     // Overload before submission may be retried. Once proof work is queued,
     // Unconfirmed is reconciled by actual join and signed closure below, not
     // by flooding the same bounded metadata bank with more stop submissions.
     let result = tokio::time::timeout(TIMEOUT, async {
         loop {
             match catalog
-                .stop_restart_maintenance(&cut, &stop, &observer, TIMEOUT)
+                .stop_restart_maintenance(&cut, &stop, &stop_origin, TIMEOUT)
                 .await
             {
                 Err(FleetCatalogError::Overloaded) => {
@@ -620,7 +629,7 @@ async fn cycle(
         .await
         .context("returned paused business admission")?;
     ensure!(matches!(
-        RaftCellsOperator::new(&observer)
+        RaftCellsOperator::new(&stop_origin)
             .request_peer_fleet_stop(stop_admission.stop_request()?, cut.revision(), TIMEOUT)
             .await,
         Err(FleetCatalogError::Conflict)
