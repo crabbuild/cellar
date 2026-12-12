@@ -12,9 +12,7 @@ pub(crate) async fn run(rooted: bool, group_limited: bool) -> Result<()> {
         [53; 32],
         move |context, _| {
             counted.fetch_add(1, Ordering::AcqRel);
-            let QueryVersion::Cell(observation) = context.version() else {
-                anyhow::bail!("cell query received group observation");
-            };
+            let observation = context.version();
             let value: i64 = context.query_row("SELECT n FROM value", [], |row| row.get(0))?;
             let mut result = value.to_le_bytes().to_vec();
             result.extend_from_slice(&observation.version.sequence.get().to_le_bytes());

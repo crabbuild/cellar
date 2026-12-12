@@ -33,6 +33,10 @@ mod restart_leadership_tests;
 #[path = "runtime_persistence_tests.rs"]
 mod persistence_tests;
 
+#[cfg(test)]
+#[path = "runtime_snapshot_admission_tests.rs"]
+mod snapshot_admission_tests;
+
 pub(crate) enum GroupAction {
     Campaign,
     ReplicationStatus,
@@ -75,7 +79,13 @@ const COMPLETION_SLOTS: usize = 8;
 // Reserve every physical completion slot for the complete bounded ledger.
 const SNAPSHOT_COMPLETION_BYTES: usize = 32 * 1024;
 const COMPLETION_BYTES: usize = COMPLETION_SLOTS * SNAPSHOT_COMPLETION_BYTES;
+// Mechanical snapshot tests inject pending peer work directly. Serving
+// traffic, including its admission budgets, belongs to CellGroupRuntime.
+#[cfg(not(test))]
+const HINT_SLOTS: usize = 0;
+#[cfg(test)]
 const HINT_SLOTS: usize = 256;
+#[cfg(test)]
 const HINT_BYTES: usize = HINT_SLOTS * 4096;
 
 // Coalesce already queued groups before collecting Ready and starting a sync.
@@ -87,10 +97,12 @@ enum Command {
         scope: GroupScope,
         action: GroupAction,
     },
+    #[cfg(test)]
     AdmitStep {
         scope: GroupScope,
         message: Message,
     },
+    #[cfg(test)]
     Hint {
         scope: GroupScope,
         member: u64,
@@ -123,11 +135,11 @@ struct RuntimeHandle {
     domain: crate::asyncrt::DomainToken,
     budget: Arc<Budget>,
     completions: Arc<Budget>,
+    #[cfg(test)]
     hints: Arc<Budget>,
     options: RaftRuntimeOptions,
     closed: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
-    transport_claimed: AtomicBool,
     terminal: Arc<Terminal>,
     stop: Arc<Notify>,
 }
@@ -188,14 +200,6 @@ pub struct RuntimeEvents {
     receiver: mpsc::Receiver<RuntimeEvent>,
 }
 
-pub(crate) struct TransportClaim(Arc<RuntimeHandle>);
-
-impl Drop for TransportClaim {
-    fn drop(&mut self) {
-        self.0.transport_claimed.store(false, Ordering::Release);
-    }
-}
-
 impl RuntimeEvents {
     pub async fn recv(&mut self) -> Option<RuntimeEvent> {
         self.receiver.recv().await
@@ -207,15 +211,6 @@ impl RuntimeEvents {
 }
 
 impl RaftRuntime {
-    pub(crate) fn claim_transport(&self) -> Result<TransportClaim, RuntimeError> {
-        self.admit()?;
-        self.inner
-            .transport_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| RuntimeError::AlreadyAttached)?;
-        Ok(TransportClaim(self.inner.clone()))
-    }
-
     pub(crate) fn log(&self) -> &ReplicaLog {
         &self.inner.log
     }
@@ -263,11 +258,11 @@ impl RaftRuntime {
                 domain: domain.clone(),
                 budget: Budget::new(options.max_request_bytes, options.max_requests),
                 completions: Budget::new(COMPLETION_BYTES, COMPLETION_SLOTS),
+                #[cfg(test)]
                 hints: Budget::new(HINT_BYTES, HINT_SLOTS),
                 options: options.clone(),
                 closed: closed.clone(),
                 closing: closing.clone(),
-                transport_claimed: AtomicBool::new(false),
                 terminal: terminal.clone(),
                 stop: stop.clone(),
             }),
@@ -329,11 +324,11 @@ impl RaftRuntime {
     async fn call(&self, bytes: usize, command: Command) -> Result<Response, RuntimeError> {
         self.admit()?;
         match &command {
-            Command::Group { scope, .. }
-            | Command::AdmitStep { scope, .. }
-            | Command::Hint { scope, .. }
-            | Command::Status(scope)
-            | Command::Attach(scope) => scope
+            #[cfg(test)]
+            Command::AdmitStep { scope, .. } | Command::Hint { scope, .. } => scope
+                .validate()
+                .map_err(|e| RuntimeError::Invalid(e.to_string()))?,
+            Command::Group { scope, .. } | Command::Status(scope) | Command::Attach(scope) => scope
                 .validate()
                 .map_err(|e| RuntimeError::Invalid(e.to_string()))?,
             _ => (),
@@ -342,12 +337,11 @@ impl RaftRuntime {
             &command,
             Command::Apply(_) | Command::Snapshot(_) | Command::AbortSnapshot(_)
         );
-        let budget = if completion {
-            &self.inner.completions
-        } else if matches!(&command, Command::Hint { .. }) {
-            &self.inner.hints
-        } else {
-            &self.inner.budget
+        let budget = match &command {
+            #[cfg(test)]
+            Command::Hint { .. } => &self.inner.hints,
+            _ if completion => &self.inner.completions,
+            _ => &self.inner.budget,
         };
         let permit = if completion {
             // These callers own physical work already issued by this runtime.
@@ -425,14 +419,11 @@ impl RaftRuntime {
             .map(|_| ())
     }
 
-    /// Admit authenticated peer traffic without waiting behind this group's
+    /// Inject mechanical peer work without waiting behind this group's
     /// Ready/install work. Both node and group reservations remain charged until
     /// execution or discard. This is no protocol, persistence or install proof.
-    pub(crate) async fn admit_step(
-        &self,
-        scope: &GroupScope,
-        message: Message,
-    ) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    async fn admit_step(&self, scope: &GroupScope, message: Message) -> Result<(), RuntimeError> {
         let bytes = message.compute_size() as usize;
         if bytes > self.inner.options.max_message_bytes {
             return Err(RuntimeError::Overloaded);
@@ -448,15 +439,13 @@ impl RaftRuntime {
         .map(|_| ())
     }
 
-    pub(crate) async fn admit_unreachable(
-        &self,
-        scope: &GroupScope,
-        member: u64,
-    ) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    async fn admit_unreachable(&self, scope: &GroupScope, member: u64) -> Result<(), RuntimeError> {
         self.admit_hint(scope, member, None).await
     }
 
-    pub(crate) async fn admit_snapshot_status(
+    #[cfg(test)]
+    async fn admit_snapshot_status(
         &self,
         scope: &GroupScope,
         member: u64,
@@ -465,6 +454,7 @@ impl RaftRuntime {
         self.admit_hint(scope, member, Some(success)).await
     }
 
+    #[cfg(test)]
     async fn admit_hint(
         &self,
         scope: &GroupScope,
@@ -748,6 +738,7 @@ struct Group {
     scheduled: bool,
     write_scheduled: bool,
     deferred: VecDeque<Request>,
+    #[cfg(test)]
     inbound: Arc<Budget>,
     hints: BTreeMap<u64, PeerHint>,
     tick: bool,
@@ -868,6 +859,7 @@ impl Worker {
                 scheduled: true,
                 write_scheduled: false,
                 deferred: VecDeque::new(),
+                #[cfg(test)]
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
                     (self.options.max_requests / 8).clamp(1, 32),
@@ -898,9 +890,9 @@ impl Worker {
         // Status is observational. Other scoped requests may reactivate a
         // parked replica, but never enqueue a second slot for the same group.
         let scope = match &request.command {
-            Command::Group { scope, .. }
-            | Command::AdmitStep { scope, .. }
-            | Command::Hint { scope, .. } => Some(scope),
+            Command::Group { scope, .. } => Some(scope),
+            #[cfg(test)]
+            Command::AdmitStep { scope, .. } | Command::Hint { scope, .. } => Some(scope),
             Command::Apply(completed) => Some(&completed.ticket.replica().scope),
             Command::Snapshot(completed) => Some(&completed.ticket.replica().scope),
             Command::AbortSnapshot(ticket) => Some(&ticket.replica().scope),
@@ -932,8 +924,11 @@ impl Worker {
             }
             return;
         }
-        let mut permit = request._permit;
+        let permit = request._permit;
+        #[cfg(test)]
+        let mut permit = permit;
         let result = match request.command {
+            #[cfg(test)]
             Command::Hint {
                 scope,
                 member,
@@ -964,6 +959,7 @@ impl Worker {
                     }
                     Ok(Response::Unit)
                 }),
+            #[cfg(test)]
             Command::AdmitStep { scope, message } => self
                 .groups
                 .get_mut(&scope)

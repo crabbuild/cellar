@@ -160,8 +160,8 @@ pub use crate::application::cell_bindings::{
     EnrollmentReconciliationError as CellBindingEnrollmentReconciliationError,
 };
 pub use crate::application::consensus::{
-    CommandContext, OperationContract, OperationKind, QueryContext, QueryVersion, RaftClass,
-    RegistrationError,
+    CellVersionObservation, CommandContext, OperationContract, OperationKind, QueryContext,
+    RaftClass, RegistrationError,
 };
 pub use crate::application::filesystem::FilesystemLimits;
 pub use crate::application::limits::{

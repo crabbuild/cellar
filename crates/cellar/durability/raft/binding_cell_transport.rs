@@ -69,8 +69,6 @@ impl State {
         let result = async {
             let cut = self
                 .runtime
-                .shared()
-                .map_err(|_| CommandFailure::Unavailable)?
                 .quorum_membership(target.scope, deadline)
                 .await
                 .map_err(|_| CommandFailure::Unavailable)?;

@@ -644,6 +644,65 @@ fn prepared(outcome: StageOutcome) -> Result<PreparedCommand> {
     }
 }
 
+struct FixtureQuery {
+    result: Vec<u8>,
+    observation: cell_groups::CellVersionObservation,
+}
+
+// Each fixture commits exactly one mutation. Elections and retries can advance
+// the physical log but never change this sequence or its original decision.
+fn query_registered(
+    selected: (&PublishedImage, &CommittedReceipt, ProposalId),
+    class: &cellar::sdk::RaftClass,
+    contract: &cellar::sdk::OperationContract,
+    input: &[u8],
+    services: cellar_ltx::generation::ReadServices,
+    limits: ExecutionLimits,
+) -> Result<FixtureQuery, ExecutionError> {
+    use cell_groups::*;
+    let (published, receipt, proposal) = selected;
+    let pin = published.pin();
+    let state = pin.state();
+    let observation = CellVersionObservation {
+        version: CellVersion {
+            history: CellHistory::try_from(published.scope()).unwrap(),
+            sequence: MutationSequence::new(1).unwrap(),
+            image: CellImage {
+                epoch: state.epoch,
+                txid: state.txid.0,
+                checksum: state.checksum,
+                commitment: CellImageCommitment::Materialized(state.digest),
+            },
+        },
+        witness: CommitWitness {
+            group: GroupHistory::from(published.scope()),
+            position: receipt.position(),
+            proposal,
+        },
+    };
+    let database = cellar::storage::open_immutable_generation(
+        pin,
+        cellar::storage::ImmutableQueryOptions {
+            services,
+            sqlite_vec: false,
+        },
+    )
+    .map_err(ExecutionError::Storage)?;
+    let result = verify_cell_query(
+        class,
+        contract,
+        input,
+        published.application_digest(),
+        &observation,
+        database,
+        limits,
+    )?;
+    Ok(FixtureQuery {
+        result,
+        observation,
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_event_log_commits_with_receipt_and_recovers() -> Result<()> {
     use cellar::sdk::consensus::command_request_digest;
@@ -736,6 +795,7 @@ async fn raft_event_log_commits_with_receipt_and_recovers() -> Result<()> {
     let staged =
         prepared(executor.stage_registered(request(1, 2, b"committed")?, &class, b"committed")?)?;
     assert!(host.applier.current().is_none());
+    let proposal = staged.proposal();
     let AppliedExecution::Command(receipt) = host.commit_private(&mut executor, staged, 1).await?
     else {
         bail!("expected durable event log command receipt");
@@ -751,7 +811,7 @@ async fn raft_event_log_commits_with_receipt_and_recovers() -> Result<()> {
         .current()
         .context("missing recovered event log image")?;
     let query = query_registered(
-        &published,
+        (&published, &receipt, proposal),
         &class,
         &class.contract("Read").unwrap(),
         &[],
@@ -890,6 +950,7 @@ async fn raft_cell_storage_recovers_one_committed_image() -> Result<()> {
     assert!(host.applier.current().is_none());
     executor.rebuild(host.applier.current(), host.authority().await?)?;
     let staged = prepared(executor.stage_registered(request(2, b"stored")?, &class, b"stored")?)?;
+    let proposal = staged.proposal();
     let AppliedExecution::Command(receipt) = host.commit_private(&mut executor, staged, 1).await?
     else {
         bail!("missing durable workflow receipt");
@@ -905,7 +966,7 @@ async fn raft_cell_storage_recovers_one_committed_image() -> Result<()> {
         .current()
         .context("missing recovered cell storage")?;
     let query = query_registered(
-        &published,
+        (&published, &receipt, proposal),
         &class,
         &class.contract("View").unwrap(),
         &[],
@@ -954,8 +1015,8 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
         })?
         .query("Get", [24; 32], |context, _| {
             assert_eq!(context.identity(), &cellar_logic::cell_group::CellHistory::try_from(&scope())?);
-            let cellar::sdk::consensus::QueryVersion::GroupCut(version) = context.version() else { anyhow::bail!("single-cell adapter observation") };
-            assert!(version.position.index.get() > 0);
+            assert_eq!(context.version().version.sequence.get(), 1);
+            assert!(context.version().witness.position.index.get() > 0);
             for sql in [
                 "UPDATE counter SET value=999 RETURNING value",
                 "PRAGMA user_version=8",
@@ -1095,8 +1156,9 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
         now_unix_millis: Arc::new(|| 10),
         fill_random: Arc::new(|bytes| bytes.fill(17)),
     };
+    let proposal = identity.proposal;
     let result = query_registered(
-        &published,
+        (&published, &receipt, proposal),
         &class,
         &get,
         &[],
@@ -1104,13 +1166,24 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
         ExecutionLimits::default(),
     )?;
     assert_eq!(result.result, input);
-    assert_eq!(result.version, *permit.version());
+    assert_eq!(
+        result.observation.witness.position,
+        permit.version().position
+    );
+    assert_eq!(
+        result.observation.witness.group,
+        cell_groups::GroupHistory::from(&permit.version().scope)
+    );
+    assert_eq!(
+        result.observation.version.history,
+        cell_groups::CellHistory::try_from(&permit.version().scope)?
+    );
     assert_eq!(published.application_digest(), class.schema_digest());
     let incompatible = RaftClass::new("Other", 1, [22; 32])?
         .query("Get", [24; 32], |_, _| bail!("incompatible query code ran"))?;
     assert!(matches!(
         query_registered(
-            &published,
+            (&published, &receipt, proposal),
             &incompatible,
             &get,
             &[],
@@ -1125,7 +1198,7 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
     wrong.kind = OperationKind::Command;
     assert!(matches!(
         query_registered(
-            &published,
+            (&published, &receipt, proposal),
             &class,
             &wrong,
             &[],
@@ -1140,7 +1213,7 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
     wrong.digest = [25; 32];
     assert!(matches!(
         query_registered(
-            &published,
+            (&published, &receipt, proposal),
             &class,
             &wrong,
             &[],
@@ -1238,7 +1311,7 @@ async fn registered_command_uses_exact_image_receipt_and_read_only_query() -> Re
     assert!(reconciled.version().position.term < current.term);
     assert_eq!(
         query_registered(
-            &recovered.applier.current().unwrap(),
+            (&recovered.applier.current().unwrap(), &receipt, proposal),
             &class,
             &get,
             &[],

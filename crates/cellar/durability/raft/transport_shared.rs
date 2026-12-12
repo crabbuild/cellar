@@ -68,16 +68,9 @@ fn endpoint_request(
     Ok((client, key))
 }
 
-pub(super) enum SendRoute {
-    Legacy {
-        scope: GroupScope,
-        route: Arc<GroupRoute>,
-        peer: RaftPeer,
-    },
-    Physical {
-        route: Arc<PhysicalRoute>,
-        peer: PhysicalPeer,
-    },
+pub(super) struct SendRoute {
+    pub(super) route: Arc<PhysicalRoute>,
+    pub(super) peer: PhysicalPeer,
 }
 
 pub(super) fn permitted(
@@ -332,11 +325,7 @@ impl RaftTransport {
     }
 
     pub(crate) fn uses_shared_runtime(&self, runtime: &CellGroupRuntime) -> bool {
-        self.handle
-            .0
-            .runtime
-            .shared()
-            .is_ok_and(|owner| owner.same_owner(runtime))
+        self.handle.0.runtime.same_owner(runtime)
     }
 
     pub(crate) fn bind_router_refresh(
@@ -493,7 +482,7 @@ impl RaftTransport {
         retired: &crate::raft::cell_groups::RetiredSource,
     ) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        let log = state.runtime.shared()?.log();
+        let log = state.runtime.log();
         retired.check(log).map_err(|_| TransportError::Refused)?;
         let history = retired.history();
         let group = log
@@ -537,7 +526,7 @@ impl RaftTransport {
         refresh: Option<Arc<()>>,
     ) -> Result<(Arc<PhysicalRoute>, Arc<()>), TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         let group = runtime
             .log()
             .cell_group(&route.scope)
@@ -637,12 +626,6 @@ impl RaftTransport {
                 .flat_map(|view| &view.peers)
                 .any(|other| other.replica.node == peer.node && !peer.same_host(other))
                 || registry
-                    .groups
-                    .values()
-                    .chain(registry.query_groups.values())
-                    .flat_map(|view| &view.peers)
-                    .any(|other| other.replica.node == peer.node && !peer.same_host(other))
-                || registry
                     .origins
                     .values()
                     .chain(registry.inspection_origins.values())
@@ -689,7 +672,7 @@ impl RaftTransport {
         history: &GroupHistory,
     ) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         let (old, owner, has_isolated_peer) = {
             let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
             state.admit(&registry)?;
@@ -840,7 +823,6 @@ impl RaftTransport {
 
     pub fn remove_physical_group(&self, history: &GroupHistory) -> Result<(), TransportError> {
         let state = &self.handle.0;
-        state.runtime.shared()?;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
         group_snapshots::revoke(&mut registry, history);
@@ -888,7 +870,7 @@ impl RaftTransport {
         source: Option<Arc<Permit>>,
     ) -> Result<Delivery, TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         if message.get_msg_type() == MessageType::MsgSnapshot {
             self.reconcile_physical_roster(history)?;
             return self.submit_group_checkpoint(history, message, source);
@@ -984,10 +966,9 @@ impl RaftTransport {
         let request = SendRequest {
             _source: source,
             member: peer.replica.member,
-            route: SendRoute::Physical { route, peer },
+            route: SendRoute { route, peer },
             header,
             body,
-            snapshot: false,
             result: Some(result),
             queued: Some(state.performance.timer(match lane {
                 Lane::Control => Operation::ControlQueue,
@@ -1020,16 +1001,18 @@ impl State {
                 && r.pools
                     .get(&peer.replica.node)
                     .is_some_and(|pool| pool.peer.same_host(peer))
-                && self.runtime.shared().is_ok_and(|runtime| {
-                    runtime.log().cell_group(&route.scope).is_ok_and(|group| {
+                && self
+                    .runtime
+                    .log()
+                    .cell_group(&route.scope)
+                    .is_ok_and(|group| {
                         permitted(&group, &[group.identity(), &peer.replica]).is_ok()
                     })
-                })
         })
     }
 
     pub(super) fn authorize_physical(&self, wire: &Route) -> Result<Arc<Pool>, TransportError> {
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         let (source, target) = wire.decode_group()?;
         let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
         self.admit(&registry)?;

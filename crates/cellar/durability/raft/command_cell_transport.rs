@@ -290,7 +290,7 @@ impl RaftTransport {
         storage: CellGroupNamespaceStorage,
     ) -> Result<CellCommandGateway, TransportError> {
         let state = &self.handle.0;
-        let runtime = state.runtime.shared()?;
+        let runtime = &state.runtime;
         if !dispatcher.uses_domain(&state.domain) || !controller.belongs_to(runtime) {
             return Err(TransportError::Identity);
         }
@@ -520,7 +520,6 @@ impl State {
     ) -> Result<QueuedCellWrite, TransportError> {
         let state = self;
         // Discovery never creates a local replica or grants voting authority.
-        state.runtime.shared()?;
         let (view, peer, pool, leader_generation, routing_lifetime) = {
             let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
             state.admit(&registry)?;
@@ -607,7 +606,7 @@ impl State {
         &self,
         wire: &QueryRoute,
     ) -> Result<(Arc<Pool>, Option<watch::Receiver<bool>>), TransportError> {
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         let (source, target, _) = wire.decode_shared()?;
         let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
         self.admit(&registry)?;
@@ -1091,7 +1090,7 @@ impl State {
             .get(&(cell.cluster, cell.namespace))
             .and_then(|g| g.upgrade())
             .ok_or(TransportError::Refused)?;
-        let runtime = self.runtime.shared()?;
+        let runtime = &self.runtime;
         self.authorize_cell_command(route)?;
         if !gateway.accepting.load(Ordering::Acquire) {
             return Err(TransportError::Refused);
@@ -1184,8 +1183,6 @@ impl State {
                 .map_err(|_| CommandFailure::Unavailable)?;
             let (status, observed) = self
                 .runtime
-                .shared()
-                .map_err(|_| CommandFailure::Unavailable)?
                 .routing_observation(target.scope, deadline)
                 .await
                 .map_err(|_| CommandFailure::Unavailable)?;

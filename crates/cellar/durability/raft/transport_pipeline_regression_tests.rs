@@ -2,7 +2,7 @@
 
 //! Real TLS regression for independent groups queued on one physical peer lane.
 use super::*;
-use crate::raft::storage::GroupBootstrap;
+use crate::raft::storage::CellGroupBootstrap;
 
 #[tokio::test]
 async fn queued_groups_send_before_first_admission_reply() -> anyhow::Result<()> {
@@ -35,23 +35,20 @@ async fn data_frame_larger_than_window_travels_alone() -> anyhow::Result<()> {
 }
 
 async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> anyhow::Result<()> {
-    let first = GroupScope {
+    let first = GroupHistory {
         cluster: ClusterId::new([1; 16])?,
         namespace: NamespaceId::new([2; 16])?,
-        cell: "Counter:first".into(),
         group: GroupId::new([3; 16])?,
         incarnation: IncarnationId::new([4; 16])?,
     };
-    let mut second = first.clone();
-    second.cell = "Counter:second".into();
+    let mut second = first;
     second.group = GroupId::new([5; 16])?;
     let groups = [&first, &second]
         .into_iter()
         .map(|scope| {
-            Ok(GroupBootstrap {
-                scope: scope.clone(),
+            Ok(CellGroupBootstrap {
+                route: group_route(*scope)?,
                 member: MemberId::new(1)?,
-                birth_digest: [10; 32],
                 voters: vec![MemberId::new(1)?, MemberId::new(2)?],
                 learners: vec![],
             })
@@ -66,13 +63,13 @@ async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> an
         .domain
         .run(async {
             for scope in [&first, &second] {
-                fixture.transport.install_group(GroupRoute {
-                    scope: scope.clone(),
+                fixture.transport.install_physical_group(GroupRoute {
+                    scope: *scope,
                     schema_digest: [9; 32],
                     revision: 1,
                     peers: vec![
                         RaftPeer {
-                            replica: fixture.log.group(scope)?.identity().clone(),
+                            replica: fixture.log.cell_group(scope)?.identity().clone(),
                             label: "node-1".into(),
                             server_name: "localhost".into(),
                             control_address: fixture.transport.control_address(),
@@ -81,7 +78,7 @@ async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> an
                         },
                         RaftPeer {
                             replica: ReplicaIdentity {
-                                scope: scope.clone(),
+                                scope: *scope,
                                 member: MemberId::new(2)?,
                                 node: NodeId::new([2; 16])?,
                                 disk: DiskLineage::new([3; 16])?,
@@ -122,8 +119,8 @@ async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> an
             }
             // The current-thread executor cannot run the sender between these two
             // synchronous admissions. Both groups are queued before the first send.
-            let one = fixture.transport.submit(&first, message.clone())?;
-            let two = fixture.transport.submit(&second, message)?;
+            let one = fixture.transport.submit_physical(&first, message.clone())?;
+            let two = fixture.transport.submit_physical(&second, message)?;
             let state = &fixture.transport.handle.0;
             let server = async {
                 let (tcp, _) = listener.accept().await?;
@@ -145,7 +142,7 @@ async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> an
                     )
                     .await??;
                     let header = head.request(&state.auth, &exporter)?;
-                    assert_eq!(header.route.decode()?.0.scope, *scope);
+                    assert_eq!(header.route.decode_group()?.0.scope, *scope);
                     let mut body = vec![0; head.payload_len];
                     stream.read_exact(&mut body).await?;
                     header.verify_body(&body, &state.options)?;

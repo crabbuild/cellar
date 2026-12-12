@@ -1,11 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Real TLS/engine/RawNode fixtures. Application images below are opaque test
-//! bytes, not SQLite/LTX apply qualification. Faults affect emitted peer traffic.
+//! Real TLS, engine and shared RF3 owners. Enrollments use canonical empty
+//! images. Faults affect emitted peer traffic.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{bail, ensure, Context, Result};
 use cellar::peer_auth::PeerAuth;
+use cellar::raft::hosting::LtxImage;
+use cellar::raft::verification::cell_groups::{self as cg, GroupHistory};
 use cellar::raft::verification::*;
 use cellar::sdk::ExecutionDomain;
 use cellar_logic::consensus::*;
@@ -14,6 +16,7 @@ use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use raft::prelude::Message;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -25,19 +28,18 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 pub const IDS: [u8; 2] = [10, 11];
 
-pub fn scope(id: u8) -> GroupScope {
-    GroupScope {
+pub fn scope(id: u8) -> GroupHistory {
+    GroupHistory {
         cluster: ClusterId::new([1; 16]).unwrap(),
         namespace: NamespaceId::new([2; 16]).unwrap(),
-        cell: format!("Counter:{id}"),
         group: GroupId::new([id; 16]).unwrap(),
         incarnation: IncarnationId::new([3; 16]).unwrap(),
     }
 }
 
-pub fn identity(scope: &GroupScope, member: usize) -> ReplicaIdentity {
+pub fn identity(scope: &GroupHistory, member: usize) -> ReplicaIdentity<GroupHistory> {
     ReplicaIdentity {
-        scope: scope.clone(),
+        scope: *scope,
         member: MemberId::new(member as u64).unwrap(),
         node: NodeId::new([member as u8; 16]).unwrap(),
         disk: DiskLineage::new([100 + member as u8; 16]).unwrap(),
@@ -94,9 +96,12 @@ pub fn client_tls() -> Result<tokio_rustls::TlsConnector> {
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
-pub fn route(scope: &GroupScope, addresses: &[(SocketAddr, SocketAddr, SocketAddr)]) -> GroupRoute {
+pub fn route(
+    scope: &GroupHistory,
+    addresses: &[(SocketAddr, SocketAddr, SocketAddr)],
+) -> GroupRoute {
     GroupRoute {
-        scope: scope.clone(),
+        scope: *scope,
         schema_digest: [4; 32],
         revision: 1,
         peers: addresses
@@ -117,17 +122,17 @@ pub fn route(scope: &GroupScope, addresses: &[(SocketAddr, SocketAddr, SocketAdd
 pub struct Host {
     pub domain: ExecutionDomain,
     pub log: ReplicaLog,
-    pub runtime: RaftRuntime,
+    pub runtime: cg::CellGroupRuntime,
     pub transport: RaftTransport,
-    pub events: Option<RuntimeEvents>,
-    pub path: PathBuf,
+    pub events: Option<cg::CellGroupRuntimeEvents>,
+    groups: BTreeMap<GroupHistory, Images>,
 }
 
 impl Host {
     pub async fn new(
         path: &Path,
         member: usize,
-        scopes: &[GroupScope],
+        scopes: &[GroupHistory],
         options: TransportOptions,
     ) -> Result<Self> {
         std::fs::create_dir_all(path)?;
@@ -145,17 +150,7 @@ impl Host {
                 Arc::new(DirectFileSystem),
             ))
             .await??;
-        for scope in scopes {
-            log.create_group(GroupBootstrap {
-                scope: scope.clone(),
-                member: replica.member,
-                birth_digest: [4; 32],
-                voters: (1..=3).map(|id| MemberId::new(id).unwrap()).collect(),
-                learners: Vec::new(),
-            })
-            .await?;
-        }
-        let (runtime, events) = RaftRuntime::start(
+        let (runtime, events) = cg::CellGroupRuntime::start(
             log.clone(),
             RaftRuntimeOptions {
                 tick_interval_ms: None,
@@ -164,7 +159,12 @@ impl Host {
             },
         )
         .await?;
-        let transport = RaftTransport::start(
+        let mut groups = BTreeMap::new();
+        for history in scopes {
+            let images = Box::pin(Images::attach(path, *history, &domain, &log, &runtime)).await?;
+            groups.insert(*history, images);
+        }
+        let transport = RaftTransport::start_shared(
             runtime.clone(),
             Arc::new(PeerAuth::new([17; 32], format!("node-{member}"))?),
             tls()?,
@@ -180,7 +180,7 @@ impl Host {
             runtime,
             transport,
             events: Some(events),
-            path: path.into(),
+            groups,
         })
     }
 
@@ -208,7 +208,7 @@ impl Host {
         let mut events = self.events.take().context("dispatcher already started")?;
         let runtime = self.runtime.clone();
         let transport = self.transport.clone();
-        let path = self.path.clone();
+        let mut groups = std::mem::take(&mut self.groups);
         self.domain.spawn(async move {
             let mut deliveries = FuturesUnordered::new();
             loop {
@@ -216,30 +216,31 @@ impl Host {
                     result = deliveries.next(), if !deliveries.is_empty() => { let _ = result; },
                     event = events.recv(), if deliveries.len() < 256 => {
                         let Some(event) = event else { return Ok::<(), anyhow::Error>(()); };
-                        match event.kind {
-                            RuntimeEventKind::Message { replica, message } => {
+                        let history = event.group();
+                        match event.effect().map_err(|e| anyhow::anyhow!("{e}"))? {
+                            cg::CellGroupEffect::Message(message) => {
                                 let duplicate = {
                                     let mut faults = faults.lock().unwrap();
                                     if faults.blocked.contains(&message.to) { continue; }
                                     if faults.hold {
                                         ensure!(faults.held.len() < 128, "fixture hold budget");
-                                        faults.held.push((replica.scope, message)); continue;
+                                        faults.held.push((history, message.clone())); continue;
                                     }
                                     faults.duplicate
                                 };
                                 for _ in 0..if duplicate {2} else {1} {
-                                    match transport.submit(&replica.scope, message.clone()) {
+                                    match transport.submit_physical(&history, message.clone()) {
                                         Ok(delivery) => deliveries.push(delivery.accepted().boxed()),
-                                        Err(_) => { let _ = runtime.report_unreachable(&replica.scope,message.to).await; }
+                                        Err(e) => bail!("submit failed: {e}"),
                                     }
                                 }
                             }
-                            RuntimeEventKind::Apply { ticket, .. } => {
-                                let image = fixture_image(&path,&ticket)?;
-                                runtime.complete_apply(ApplyCompletion { ticket, image }).await?;
+                            cg::CellGroupEffect::Apply(_) => {
+                                let work = event.retain_apply().context("missing apply")?;
+                                let images = groups.get_mut(&history).context("unknown group")?;
+                                let next = images.prepare(&work)?;
+                                runtime.complete_apply(history, work, next).await?;
                             }
-                            RuntimeEventKind::Failed { error, .. } => bail!("runtime failed: {error}"),
-                            RuntimeEventKind::Snapshot { .. } => bail!("unexpected snapshot in retained-log fixture"),
                             _ => (),
                         }
                     }
@@ -250,37 +251,147 @@ impl Host {
     }
 }
 
-fn fixture_image(path: &Path, ticket: &ApplyTicket) -> Result<CommittedImage> {
-    let name = format!(
-        "{}-{}.fixture",
-        hex::encode(ticket.replica().scope.group.bytes()),
-        ticket.position().index.get()
-    );
-    let bytes = format!(
-        "fixture:{}:{}",
-        ticket.position().term.get(),
-        ticket.position().index.get()
-    )
-    .into_bytes();
-    std::fs::write(path.join(&name), &bytes)?;
-    std::fs::File::open(path.join(&name))?.sync_all()?;
-    std::fs::File::open(path)?.sync_all()?;
-    Ok(CommittedImage {
-        name,
-        commitment: <[u8; 32]>::from(Sha256::digest(&bytes)).into(),
-        length: bytes.len() as u64,
-        ltx_epoch: 1,
-        txid: ticket.position().index.get(),
-        page_size: 512,
-        checksum: 0,
-    })
+struct Images {
+    pages: cg::ManifestPageStore,
+    tree: cg::ManifestTree,
+}
+
+impl Images {
+    async fn attach(
+        path: &Path,
+        history: GroupHistory,
+        domain: &ExecutionDomain,
+        log: &ReplicaLog,
+        runtime: &cg::CellGroupRuntime,
+    ) -> Result<Self> {
+        let catalog = Catalog::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )?;
+        let config = NamespaceConfig::new(
+            history.cluster,
+            history.namespace,
+            cellar_logic::NamespaceMode::Raft,
+            [4; 32],
+        );
+        let namespace = domain.run(catalog.open_namespace(config)).await??;
+        let directory = cg::RangeDirectory::new(namespace, cg::DirectoryLimits::default())?;
+        let request = directory.prepare_group_birth(cg::CellGroupBirthSpec {
+            history,
+            range: cg::CellRange::all(),
+            epoch: cg::RouteEpoch::new(1)?,
+            creation: ProposalId::new([5; 16])?,
+            voters: (1..=3)
+                .map(|n| InitialMember {
+                    member: MemberId::new(n).unwrap(),
+                    node: NodeId::new([n as u8; 16]).unwrap(),
+                })
+                .collect(),
+            learners: vec![],
+        })?;
+        domain
+            .run(directory.reserve_group_birth(&request))
+            .await??;
+        let init = directory
+            .prepare_initialization(ProposalId::new([7; 16])?, &[request.route().clone()])?;
+        domain.run(directory.publish(&init)).await??;
+        let birth = domain
+            .run(directory.materialize_group_birth(&request))
+            .await??;
+        let permit = domain
+            .run(directory.bootstrap_group_member(&birth, log))
+            .await??;
+        let tree = cg::ManifestTree::new(birth.route().clone(), cg::ManifestLimits::default())?;
+        let mut pages = cg::ManifestPageStore::open(
+            &path.join(hex::encode(history.group.bytes())),
+            Arc::new(DirectFileSystem),
+            1024,
+            16 * 1024 * 1024,
+            16,
+        )?;
+        let marker = permit.group().group_manifest()?.context("genesis")?;
+        let root = tree.prepare_complete(
+            permit.group(),
+            &mut pages,
+            marker.root(),
+            marker.position(),
+            marker.membership_revision(),
+            |_| panic!("nonempty genesis"),
+        )?;
+        runtime.attach(permit, root).await?;
+        Ok(Self { pages, tree })
+    }
+
+    fn prepare(&mut self, work: &cg::CellGroupApply) -> Result<cg::PreparedGroupManifest> {
+        let position = work.ticket.position();
+        if work.entry.data.is_empty() {
+            return Ok(self
+                .tree
+                .prepare_unchanged(&self.pages, &work.base, position)?);
+        }
+        let (next, _) = self.tree.prepare_enrollment(
+            &mut self.pages,
+            &work.base,
+            cg::EnrollmentApply {
+                position,
+                phase: cg::EnrollmentPhase::Active,
+                entry: &work.entry.data,
+                limits: cg::GroupEntryLimits::default(),
+            },
+            |_| {
+                Ok(cg::EnrollmentImage {
+                    pin: cg::CellImagePin::Empty,
+                    geometry: cg::CellImageGeometry {
+                        length: 0,
+                        page_size: 512,
+                    },
+                    effects: cg::EffectSummary::default(),
+                })
+            },
+        )?;
+        Ok(next)
+    }
+}
+
+fn enrollment(host: &Host, history: GroupHistory, name: &str) -> Result<Vec<u8>> {
+    let root = host
+        .log
+        .cell_group(&history)?
+        .group_manifest()?
+        .context("missing group manifest")?;
+    let route = root.route();
+    Ok(cg::CellGroupEntry {
+        binding: cg::GroupEntryBinding {
+            group: history,
+            route_epoch: route.epoch,
+            birth_digest: route.birth_digest,
+            schema_digest: route.schema_digest,
+            proposal: ProposalId::new([8; 16])?,
+        },
+        command: cg::GroupCommand::Enroll {
+            cell: cg::CellHistory {
+                cluster: history.cluster,
+                namespace: history.namespace,
+                cell: cg::CellId::new(name)?,
+                incarnation: IncarnationId::new([11; 16])?,
+            },
+            image: LtxImage {
+                epoch: 1,
+                txid: 0,
+                checksum: 0,
+                commitment: <[u8; 32]>::from(Sha256::digest([])).into(),
+            },
+            files: vec![],
+        },
+    }
+    .encode(route, cg::GroupEntryLimits::default())?)
 }
 
 #[derive(Default)]
 struct Faults {
     blocked: BTreeSet<u64>,
     hold: bool,
-    held: Vec<(GroupScope, Message)>,
+    held: Vec<(GroupHistory, Message)>,
     duplicate: bool,
 }
 
@@ -311,18 +422,18 @@ pub async fn process_main() -> Result<()> {
             Ok(match command["op"].as_str().context("op")? {
                 "install" => {
                     let addresses: Vec<(SocketAddr,SocketAddr,SocketAddr)> = command["addresses"].as_array().context("addresses")?.iter().map(|p| Ok((p[0].as_str().context("control")?.parse()?,p[1].as_str().context("data")?.parse()?,p[2].as_str().context("query")?.parse()?))).collect::<Result<_>>()?;
-                    for id in IDS { host.transport.install_group(route(&scope(id), &addresses))?; }
+                    for id in IDS { host.transport.install_physical_group(route(&scope(id), &addresses))?; }
                     json!({"ok":true})
                 }
-                "campaign" => { host.runtime.campaign(&scope(id)).await?; json!({"ok":true}) }
+                "campaign" => { host.runtime.campaign(scope(id)).await?; json!({"ok":true}) }
                 "tick" => { host.runtime.tick().await?; json!({"ok":true}) }
                 "status" => {
-                    let s = host.runtime.status(&scope(id)).await?;
+                    let s = host.runtime.status(scope(id)).await?;
                     let u = host.transport.usage();
-                    json!({"leader":s.is_leader,"ready":s.protocol_ready,"term":s.term.get(),"committed":s.committed.get(),"applied":s.applied.index.get(),"failed":u.failed,"groups":u.groups,"peers":u.peers})
+                    json!({"leader":s.leader == Some(member as u64),"ready":s.ready,"term":s.term.get(),"committed":s.committed.get(),"applied":s.applied.index.get(),"failed":u.failed,"groups":u.groups,"peers":u.peers})
                 }
                 "propose" => {
-                    let p = host.runtime.propose(&scope(id),vec![],command["data"].as_str().unwrap_or("command").as_bytes().to_vec()).await?;
+                    let p = host.runtime.propose(scope(id),enrollment(&host,scope(id),command["data"].as_str().context("cell name")?)?).await?;
                     json!({"index":p.position.index.get(),"term":p.position.term.get()})
                 }
                 "fault" => {
@@ -340,7 +451,7 @@ pub async fn process_main() -> Result<()> {
                     let responses = held.iter().filter(|(_,m)| matches!(m.get_msg_type(), raft::prelude::MessageType::MsgAppendResponse | raft::prelude::MessageType::MsgHeartbeatResponse)).count();
                     held.reverse();
                     for (scope,message) in held {
-                        let _ = host.transport.submit(&scope,message)?.accepted().await;
+                        let _ = host.transport.submit_physical(&scope,message)?.accepted().await;
                     }
                     json!({"released":count,"responses":responses})
                 }

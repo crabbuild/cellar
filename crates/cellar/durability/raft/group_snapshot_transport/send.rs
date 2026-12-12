@@ -12,7 +12,6 @@ impl RaftTransport {
         let (endpoint, checkpoints) = state.checkpoint_endpoint(history)?;
         let group = state
             .runtime
-            .shared()?
             .log()
             .cell_group(history)
             .map_err(|_| TransportError::UnknownGroup)?;
@@ -95,10 +94,6 @@ impl RaftTransport {
                 state.failed.fetch_add(1, Ordering::Relaxed);
             }
             let _ = result.send(outcome);
-            let hint = SendRoute::Physical {
-                route: endpoint.route.clone(),
-                peer: peer.clone(),
-            };
             // Failure feedback is required for Raft to leave Snapshot state.
             // Retain this admitted transfer through reserved hint admission;
             // only transport shutdown may cancel it, not an I/O reply timeout.
@@ -106,7 +101,7 @@ impl RaftTransport {
             if !*stop.borrow() {
                 crate::asyncrt::select! {
                     _ = stop.changed() => (),
-                    _ = state.runtime.delivery_hint(&hint, peer.replica.member.get(), delivered, true) => (),
+                    _ = state.runtime.report_snapshot(endpoint.route.scope, peer.replica.member.get(), delivered) => (),
                 }
             }
         })?;

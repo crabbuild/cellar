@@ -193,7 +193,15 @@ pub(crate) fn definition_with_callbacks(
             Ok(value.to_be_bytes().to_vec())
         })?
         .query("Get", [23; 32], move |context, _| {
-            on_query(context.identity());
+            // A group may have advanced through writes to other counters.
+            // Use the selected cell's witness even after a placement change.
+            let selected: &CellVersionObservation = context.version();
+            ensure!(
+                &selected.version.history == context.identity(),
+                "wrong counter history"
+            );
+            selected.witness.validate(context.identity())?;
+            on_query(&selected.version.history);
             let value: i64 =
                 context.query_row("SELECT value FROM counter", [], |row| row.get(0))?;
             Ok(value.to_be_bytes().to_vec())

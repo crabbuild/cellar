@@ -82,7 +82,7 @@ SHARDS = (
     # Cell-group fixtures, host to transitions.
     """
     --test=native_cell_groups_host --test=native_cell_groups_managed --test=native_cell_groups_public
-    --test=native_cell_groups_reads --test=native_cell_groups_routing_optimization
+    --test=native_cell_groups_reads --test=native_cell_groups_release --test=native_cell_groups_routing_optimization
     --test=native_cell_groups_scheduler --test=native_cell_groups_snapshot
     --test=native_cell_groups_split_merge --test=native_cell_groups_storage
     --test=native_cell_groups_transition_service --test=native_cell_groups_transitions

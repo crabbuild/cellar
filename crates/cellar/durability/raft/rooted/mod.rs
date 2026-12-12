@@ -5,9 +5,6 @@
 //! groups' roots. SDK working copies and remote root transfer are separate.
 
 pub(super) mod marker;
-mod query;
-
-pub use query::{query_registered_rooted, RootQueryOptions};
 
 use super::{
     apply::{validate_committed_update, ImageApplyError},

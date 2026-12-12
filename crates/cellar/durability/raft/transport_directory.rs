@@ -112,17 +112,6 @@ impl RaftTransport {
         // Validate every scope before replacing any pool, route or permission.
         // The physical registration is global even across different clusters.
         for old in registry
-            .groups
-            .values()
-            .chain(registry.query_groups.values())
-            .flat_map(|route| &route.peers)
-            .filter(|old| old.replica.node == peer.node)
-        {
-            if !same_registration(&RaftPeerNode::from(old), peer) {
-                return Err(TransportError::Identity);
-            }
-        }
-        for old in registry
             .physical_groups
             .values()
             .chain(registry.cell_query_groups.values())
@@ -157,15 +146,10 @@ impl RaftTransport {
         // must not acquire business pools merely through directory discovery.
         let routed = peer.node != local.node
             && (registry
-                .groups
+                .physical_groups
                 .values()
-                .chain(registry.query_groups.values())
+                .chain(registry.cell_query_groups.values())
                 .any(|route| route.peers.iter().any(|old| old.replica.node == peer.node))
-                || registry
-                    .physical_groups
-                    .values()
-                    .chain(registry.cell_query_groups.values())
-                    .any(|route| route.peers.iter().any(|old| old.replica.node == peer.node))
                 || registry
                     .origins
                     .values()
@@ -190,8 +174,6 @@ impl RaftTransport {
             } = &mut *registry;
             leaders.refresh_endpoint(cell_query_groups, peer.node);
         }
-        refresh_routes(&mut registry.groups, peer);
-        refresh_routes(&mut registry.query_groups, peer);
         let Registry {
             origins,
             inspection_origins,
