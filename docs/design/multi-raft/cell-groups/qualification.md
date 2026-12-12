@@ -1031,13 +1031,34 @@ verification must appear with exit zero. Earlier failed runs stay in the run
 directory and are described in the final report; do not aggregate passes across
 different binaries into one task record.
 
-For CG-16, one record must contain all new tasks' verification commands at the same
+For CG-16, retain the exact binaries as well as their digests. The release
+record's `executables` object has three members, each a repository-relative
+`{"path": "...", "sha256": "..."}` artifact. The validator hashes each file
+and checks it against the corresponding field.
+
+| Artifact | Digest field |
+| --- | --- |
+| `release_test` | `executable_sha256` |
+| `primitive_test` | `primitive_test_executable_sha256` |
+| `deployment` | `qualified_executable_sha256` |
+
+Write `limitations` for publication. Keep private paths, host identifiers and
+credentials out of this field. The envelope includes it verbatim. The verified
+primitive matrix lists the entry, scenario, exact case and configuration for
+every accepted combination. Publish the source-pinned primitive inventory
+and requirements with the envelope so consumers can resolve the entry IDs.
+
+One CG-16 record must contain all new tasks' verification commands at the same
 release revision, plus the repository checks listed below and all required profile
 reports. Dependencies' earlier passes alone cannot qualify a changed release.
-The task record must not claim it verified different executable inputs. Later
-plan-only status/evidence commits are permitted; the release command compares all
-other repository inputs against the qualified source and rejects dirty files,
-including examples, vendor code, build configuration and newly added input paths.
+The task record must match the executable inputs it verified. The release command
+checks current executable inputs, primitive contracts, reviewed source anchors,
+plan verifier code and the frozen profile catalog against the qualified source.
+It rejects dirty inputs, including examples, vendor code and build configuration.
+Task status and evidence paths may advance after qualification. Task cases,
+invariants, dependencies and their other contract fields stay bound to the source.
+Exact Cargo test commands use the package name at the evidence revision. The
+library import remains `cellar` while the current package is `cellar-main`.
 
 Profile reports bind `profile_id`, `source_revision`, `executable_sha256`, the
 SHA-256 of the entire frozen `profiles.json`, actual environment observations,
@@ -1089,15 +1110,69 @@ not just these mandatory header fields. The fault schedule records requested and
 observed events, timing, exact owned resource IDs and phase boundaries for every
 cohort. Infrastructure evidence must still be reviewed before advertising a tier.
 
+## CG-16 release envelope and cutover
+
+After all task and profile evidence passes, run the normal release check and
+publish its verified JSON beside the release artifacts. Keep the output outside
+the checkout so it does not enter the executable input inventory.
+
+```sh
+python3 docs/design/multi-raft/cell-groups/plan.py release
+python3 docs/design/multi-raft/cell-groups/plan.py release --json > /absolute/release/envelope.json
+```
+
+The envelope names the verified Git revision, accepted task and case counts and
+the hashes of the CG-16 task record, release test executable, deployed executable,
+primitive report and test executable, task contract and frozen profile catalog.
+Each profile reports the topology, occupancy and image matrix, gated occupancies,
+candidate duration, worst eligible metrics, and hashes of the report and retained
+artifacts. Independent-domain summaries include counts of physical hosts and
+failure domains. Keep detailed logs and node identities in the evidence record.
+
+### Runtime cutover checks
+
+The [release target](../../../../crates/cellar/tests/native_cell_groups_release.rs)
+runs the RF3 counter at occupancy one and two, checks managed ingress and
+split routing, exercises joined replacement and shutdown, and runs positive
+and negative release validator controls. These are regressions. The outer
+validator independently requires every exact task case, all nine deployment
+profiles and the reviewed CG-17 report. A successful validator fixture cannot
+supply any of that evidence.
+
+| Boundary | Check before admitting traffic |
+| --- | --- |
+| Startup | [Embedded startup](../../../../crates/cellar/node/embedded.rs) attaches assigned groups through the [node owner](../../../../crates/cellar/node/raft_startup.rs). Compare observed group histories and logical occupancy on every voter, including groups holding one cell. |
+| Query | [Shared SQL](../../../../crates/cellar/durability/raft/host_sql/cell_groups/query.rs) supplies the selected cell version and original witness. Call `context.version()` directly. A sibling write must leave the selected cell's sequence unchanged. |
+| Transport | Bind the three listeners to `RaftTransport::start_shared` with a `CellGroupRuntime`. Use physical group routes and the checkpoint stream. Rebuild every peer together. Cell-scoped frames are rejected. |
+| Operations | Check native and Axum ingress against the same principal and history, then exercise [placement, transitions and hibernation](../../../23-cli-reference.md#managed-raft-replica-placement). Retain the original request IDs through recovery. |
+
+Plan the deployment against fresh compatible node and archive roots. Preserve
+the previous disks, object store, binary and configuration as evidence and as a
+recovery source. Complete and verify any supported import or restoration under
+the selected group and cell identities before routing application traffic.
+Confirm one writable owner, current-token acceptance, old-token refusal,
+original receipts and settled pending work before admitting writes. If admission
+fails, decide whether rollback is possible from the retained data and verified
+fence state. Once the new histories accept writes, treat a return to the
+previous roots as a recovery operation requiring a verified cut and fencing.
+Maintain one writable authority per cell. See [fenced recovery](protocols.md#zero-quorum-recovery-and-transition-closure).
+
 ## Repository release checks
 
-Run from the repository root with its own writable workspace target directory:
+Run from the repository root with the pinned toolchain and configured build directory.
 
 ```sh
 cargo +1.98.1 format --check
 cargo +1.98.1 check-layout
+python3 tools/native_test_shards.py check
+python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
 python3 tools/check_native_dependencies.py
 python3 tools/docs/check.py
+cargo +1.98.1 check -p cellar-main -p cellar-python --no-default-features --lib --locked
+cargo +1.98.1 test -p cellar-main --no-default-features --test native_cell_groups_public --locked -- feature_off_fleet_contract_unchanged --exact --test-threads=1
+cargo +1.98.1 test -p cellar-main --test native_cli --locked -- --test-threads=1
+cargo +1.98.1 test -p cellar-admin --test console --locked -- --test-threads=1
+cargo +1.98.1 test -p cellar-axum --no-default-features --locked
 cargo +1.98.1 check --workspace --all-targets --all-features --locked
 cargo +1.98.1 test --workspace --all-features --lib --tests --locked -- --test-threads=1
 cargo +1.98.1 test --workspace --all-features --doc --locked
@@ -1105,8 +1180,9 @@ cargo +1.98.1 clippy --workspace --all-targets --all-features --locked -- -D war
 python3 -m unittest discover -s tools/perf -p 'test_*.py'
 ```
 
-Feature-specific and external consumer checks in the SDK CI workflow remain
-required. The new package runner supplements CI; it is not a substitute for it.
+Each separate Cargo test mode must report actual passing tests in its retained
+log. Feature-specific and external consumer checks in the SDK CI workflow
+remain required. Run both the package validator and the SDK CI workflow.
 
 ### Durable callback and Queue implementation
 

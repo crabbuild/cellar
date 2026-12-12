@@ -162,7 +162,6 @@ impl State {
         // into the bounded runtime request and its exact persistence completion.
         self.snapshot_io(&pool, deadline, async {
             self.runtime
-                .shared()?
                 .step_checkpoint(target.scope, message, prepared)
                 .await?;
             Ok(())

@@ -1889,19 +1889,13 @@ opening the selected immutable image. The same owner retains deadline, SQL
 interruption, cancellation, panic containment and joined shutdown behavior.
 A cancelled receiver cannot release a still-running callback or its image pins.
 
-`QueryContext::identity()` exposes logical `CellHistory`. On this shared path,
-`version()` yields `QueryVersion::Cell` containing the exact selected
-`CellVersionObservation`: mutation sequence, image commitment and decision witness.
-The returned `CellSqlQueryResult` retains that same observation for token issuance.
-Advancing another cell's group log position cannot relabel the selected version.
-A previously pinned image may remain a coherent historical read after publication.
-
-The temporary old host invokes `invoke_group_query` and supplies an explicit
-`QueryVersion::GroupCut`. It cannot supply or infer a logical mutation sequence.
-This in-memory staging observation is not a persisted-format reader or a final
-runtime choice. CG-16 must remove that variant and constructor with the old host,
-leaving the selected cell observation directly exposed by the final query context.
-Catalog/SDK dispatch into these workers remains required before public cutover.
+`QueryContext::identity()` borrows the logical history from the selected
+`CellVersionObservation`. `version()` returns that observation directly.
+It includes the mutation sequence, image commitment and original decision
+witness. The returned `CellSqlQueryResult` retains the same observation for
+token issuance. A sibling's write can advance the physical log while the
+selected version stays unchanged. A pinned image remains a coherent historical
+read after publication.
 
 ### Catalog-bound query dispatch
 
@@ -1993,10 +1987,8 @@ Marker-1 peer frames now carry an explicitly typed history under a new protocol
 digest. Physical frames contain group history without a cell key. Old untagged
 scope frames refuse; there is no compatibility reader. Both directions bind full
 history, member, node, disk, process, schema, sequence, payload digest and TLS
-exporter through the existing authenticated frame machinery. The temporary
-`TransportRuntime::Legacy` and typed cell-history frame arm support the old host
-only during integration; CG-16 must remove them with that host. They are not a
-configuration switch or an alternate final serving architecture.
+exporter. The transport accepts only physical group routes. Cell-scoped
+frames fail decoding. A snapshot uses the complete group checkpoint stream.
 
 The transport retains its exclusive runtime claim until physical workers and
 sockets exit, including cancelled close waiters. A replacement may start only

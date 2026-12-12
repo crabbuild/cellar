@@ -236,9 +236,7 @@ pub(crate) async fn remote_queries() -> Result<()> {
             [82; 32],
             move |context, _| {
                 count.fetch_add(1, Ordering::SeqCst);
-                let QueryVersion::Cell(observation) = context.version() else {
-                    anyhow::bail!("physical group cut");
-                };
+                let observation = context.version();
                 assert_eq!(context.identity(), &observation.version.history);
                 assert_eq!(
                     context.query_row("SELECT n FROM value", [], |r| r.get::<_, i64>(0))?,
@@ -749,9 +747,7 @@ pub(crate) async fn remote_follower_reads(rooted: bool) -> Result<()> {
             })?
             .query("Get", [82; 32], move |context, input| {
                 count.fetch_add(1, Ordering::SeqCst);
-                let QueryVersion::Cell(observation) = context.version() else {
-                    anyhow::bail!("physical group observation");
-                };
+                let observation = context.version();
                 assert_eq!(context.identity(), &observation.version.history);
                 let value: i64 = context.query_row("SELECT n FROM value", [], |row| row.get(0))?;
                 let mut output = value.to_le_bytes().to_vec();

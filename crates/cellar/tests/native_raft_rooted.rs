@@ -493,13 +493,86 @@ fn commitment_kinds_cannot_alias_or_change_inside_a_data_transition() -> Result<
     Ok(())
 }
 
+struct RootQueryOptions {
+    services: ReadServices,
+    execution: ExecutionLimits,
+    cache_directory: std::path::PathBuf,
+    scratch: ScratchPool,
+    cache: CacheLimits,
+}
+
+fn query_registered_rooted(
+    published: &RootPublishedImage,
+    class: &cellar::sdk::RaftClass,
+    contract: &cellar::sdk::OperationContract,
+    input: &[u8],
+    options: RootQueryOptions,
+) -> Result<Vec<u8>, ExecutionError> {
+    use cell_groups::*;
+    let pin = published.image();
+    let binding = pin.manifest().binding();
+    let reference = pin.reference();
+    let observation = CellVersionObservation {
+        version: CellVersion {
+            history: CellHistory::try_from(published.scope()).unwrap(),
+            // This fixture queries the first and only committed mutation.
+            sequence: MutationSequence::new(1).unwrap(),
+            image: CellImage {
+                epoch: binding.epoch,
+                txid: binding.txid,
+                checksum: binding.checksum,
+                commitment: CellImageCommitment::Extents {
+                    root: reference.root().bytes(),
+                    manifest_bytes: reference.encoded_length(),
+                },
+            },
+        },
+        witness: CommitWitness {
+            group: GroupHistory::from(published.scope()),
+            position: published.position(),
+            proposal: published.proposal().unwrap(),
+        },
+    };
+    let image = pin
+        .view()
+        .image(options.cache_directory, options.scratch, options.cache)
+        .map_err(|error| ExecutionError::Storage(error.into()))?;
+    let database = cellar::storage::open_immutable_extent_image(
+        image,
+        cellar::storage::ImmutableQueryOptions {
+            services: options.services,
+            sqlite_vec: false,
+        },
+    )
+    .map_err(ExecutionError::Storage)?;
+    verify_cell_query(
+        class,
+        contract,
+        input,
+        published.application_digest(),
+        &observation,
+        database,
+        options.execution,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_extent_queries_keep_schema_version_sql_guards_and_output_bounds() -> Result<()>
 {
     use cellar::sdk::consensus::RaftClass;
     let directory = tempfile::tempdir()?;
+    let selected = Arc::new(std::sync::OnceLock::new());
+    let expected = selected.clone();
     let class = RaftClass::new("Counter", 1, [30; 32])?
-        .query("Read", [31; 32], |context, _| {
+        .query("Read", [31; 32], move |context, _| {
+            assert_eq!(
+                expected.get(),
+                Some(&(
+                    context.version().witness.position,
+                    context.version().witness.group,
+                    context.identity().clone()
+                ))
+            );
             let value: u64 =
                 context.query_row("SELECT value FROM counter", [], |row| row.get(0))?;
             Ok(value.to_be_bytes().to_vec())
@@ -546,10 +619,15 @@ async fn registered_extent_queries_keep_schema_version_sql_guards_and_output_bou
         })
     };
     let contract = class.contract("Read").unwrap();
+    selected
+        .set((
+            published.position(),
+            cell_groups::GroupHistory::from(published.scope()),
+            cell_groups::CellHistory::try_from(published.scope())?,
+        ))
+        .unwrap();
     let output = query_registered_rooted(&published, &class, &contract, &[], options(1024)?)?;
-    assert_eq!(output.result, 7_u64.to_be_bytes());
-    assert_eq!(output.version.position, published.position());
-    assert_eq!(&output.version.scope, published.scope());
+    assert_eq!(output, 7_u64.to_be_bytes());
     assert!(matches!(
         query_registered_rooted(&published, &class, &contract, &[], options(1)?),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
@@ -583,7 +661,7 @@ async fn registered_extent_queries_keep_schema_version_sql_guards_and_output_bou
         Err(ExecutionError::Registration(_))
     ));
     assert_eq!(
-        query_registered_rooted(&published, &class, &contract, &[], options(1024)?)?.result,
+        query_registered_rooted(&published, &class, &contract, &[], options(1024)?)?,
         7_u64.to_be_bytes()
     );
     drop(published);

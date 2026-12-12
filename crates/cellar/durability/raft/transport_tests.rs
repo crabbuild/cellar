@@ -13,7 +13,7 @@ mod pipeline_regressions;
 mod queries;
 #[path = "transport_query_concurrency_tests.rs"]
 mod query_concurrency;
-use crate::raft::options::{LogOpenMode, RaftRuntimeOptions, ReplicaLogOptions};
+use crate::raft::options::{LogOpenMode, ReplicaLogOptions};
 use crate::raft::storage::ReplicaLog;
 use cellar_logic::consensus::{DiskLineage, ProcessGeneration};
 use cellar_logic::consensus::{GroupId, IncarnationId, MemberId, NodeIdentity};
@@ -173,78 +173,17 @@ async fn partial_frame_writes_preserve_header_and_body_boundaries() -> anyhow::R
     Ok(())
 }
 
-pub(super) struct Fixture {
-    pub(super) domain: crate::asyncrt::ExecutionDomain,
-    log: ReplicaLog,
-    runtime: RaftRuntime,
-    pub(super) transport: RaftTransport,
-    _events: crate::raft::runtime::RuntimeEvents,
-    _directory: tempfile::TempDir,
-}
+use super::shared_fixture::Fixture;
 
-impl Fixture {
-    pub(super) async fn start(
-        options: TransportOptions,
-        groups: Vec<crate::raft::storage::GroupBootstrap>,
-    ) -> anyhow::Result<Self> {
-        let directory = tempfile::tempdir()?;
-        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
-        let log = domain
-            .run(ReplicaLog::open(
-                ReplicaLogOptions::new(
-                    directory.path().join("log"),
-                    NodeId::new([1; 16])?,
-                    DiskLineage::new([2; 16])?,
-                    ProcessGeneration::new([3; 16])?,
-                    LogOpenMode::Create,
-                ),
-                Arc::new(cellar_ltx::DirectFileSystem),
-            ))
-            .await??;
-        for group in groups {
-            log.create_group(group).await?;
-        }
-        let (runtime, events) =
-            RaftRuntime::start(log.clone(), RaftRuntimeOptions::default()).await?;
-        let tls = RaftTls::new(
-            vec![include_bytes!("../../transport/tcp/fixtures/ca.der")
-                .to_vec()
-                .into()],
-            vec![include_bytes!("../../transport/tcp/fixtures/server.der")
-                .to_vec()
-                .into()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(
-                include_bytes!("../../transport/tcp/fixtures/key.der").to_vec(),
-            )
-            .into(),
-        )?;
-        let transport = RaftTransport::start(
-            runtime.clone(),
-            Arc::new(PeerAuth::new([8; 32], "node-1")?),
-            tls,
-            TcpListener::bind("127.0.0.1:0").await?,
-            TcpListener::bind("127.0.0.1:0").await?,
-            TcpListener::bind("127.0.0.1:0").await?,
-            options,
-        )
-        .await?;
-        Ok(Self {
-            domain,
-            log,
-            runtime,
-            transport,
-            _events: events,
-            _directory: directory,
-        })
-    }
-
-    pub(super) async fn close(self) -> anyhow::Result<()> {
-        self.transport.close().await;
-        self.runtime.close().await?;
-        self.log.close().await?;
-        self.domain.shutdown().await;
-        Ok(())
-    }
+fn group_route(history: GroupHistory) -> anyhow::Result<cellar_logic::cell_group::GroupRoute> {
+    use cellar_logic::cell_group::{CellRange, RouteEpoch};
+    Ok(cellar_logic::cell_group::GroupRoute {
+        history,
+        range: CellRange::all(),
+        epoch: RouteEpoch::new(1)?,
+        birth_digest: [10; 32],
+        schema_digest: [9; 32],
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -441,7 +380,7 @@ async fn command_grants_bound_tombstones_without_changing_read_permission() -> a
             assert_eq!(transport.usage().peers, 1); // Independent read grant retains its pool.
             transport.revoke_query_origin(grant.cluster, grant.namespace, peer.node, 2)?;
             assert_eq!(transport.usage().peers, 0);
-            assert!(fixture.log.groups()?.is_empty());
+            assert!(fixture.log.cell_groups()?.is_empty());
             Ok::<_, anyhow::Error>(())
         })
         .await??;

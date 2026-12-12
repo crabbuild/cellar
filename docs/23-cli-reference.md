@@ -85,7 +85,27 @@ for complete syntax, response phases, permissions and exact retry rules. These
 commands operate on an already enrolled fleet with an explicitly started
 node-owned topology controller. Admission, historical placement convergence and
 cancelled partial work have distinct results. Wait expiry leaves work running.
-Node add/activate/maintenance/resize/remove commands remain unfinished.
+
+A logical cell ID selects business state. Placement, split, merge, park and
+wake operate on the physical group history. Keep the namespace, group ID,
+incarnation and catalog ID with each reviewed request. Use the authenticated
+fleet flags above on every command.
+
+| Operation | Command after `cellar raft fleet` | Confirmation |
+| --- | --- | --- |
+| Inspect source ranges | `transition basis NAMESPACE_HEX` | Check current routes and revision before preparing a split or adjacent merge. |
+| Follow a transition | `transition status NAMESPACE_HEX --operation-id OP_HEX` | Verify source seals, the published routes and active children before retirement. |
+| Park | `group park NAMESPACE_HEX --plan REQUEST.json` | Use distinct admission and settlement request IDs for the same operation. |
+| Inspect park | `group park-status NAMESPACE_HEX --plan REQUEST.json` | Read the recorded generation. A pending negotiation still needs settlement. |
+| Wake | `group wake NAMESPACE_HEX --plan REQUEST.json` | Wait for a fresh quorum read at or beyond that generation. |
+
+Park status requires metadata read permission. Park and wake require fleet topology
+permission. After an unknown outcome, retain the original plan and principal.
+Follow the [split and merge protocol](design/multi-raft/cell-groups/protocols.md#split-and-merge)
+for the individual transition requests. After complete voter disk loss, follow
+[fenced S3 recovery](design/multi-raft/cell-groups/protocols.md#zero-quorum-recovery-and-transition-closure)
+before bringing up replacements. The [release runbook](design/multi-raft/cell-groups/qualification.md#runtime-cutover-checks)
+covers fresh roots, retained disks and rollback after new writes.
 
 ## Offline typed RPC checks
 

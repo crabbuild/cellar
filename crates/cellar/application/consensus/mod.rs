@@ -70,7 +70,7 @@ pub use crate::raft::version::VersionError;
 pub use crate::storage::{CommandInputs, CommandTransaction, FacetDatabase};
 pub use class::{
     command_request_digest, CommandContext, OperationContract, OperationKind, QueryContext,
-    QueryVersion, RaftClass, RegistrationError,
+    RaftClass, RegistrationError,
 };
 
 pub use crate::raft::cell_groups::{

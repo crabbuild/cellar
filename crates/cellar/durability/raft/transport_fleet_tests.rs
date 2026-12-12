@@ -398,10 +398,9 @@ async fn rooted_removal_cancels_pools_origins_and_seed_owners() -> anyhow::Resul
     let scope = scope(2)?;
     let fixture = Fixture::start(
         TransportOptions::default(),
-        vec![crate::raft::storage::GroupBootstrap {
-            scope: scope.clone(),
+        vec![crate::raft::storage::CellGroupBootstrap {
+            route: group_route(scope)?,
             member: MemberId::new(1)?,
-            birth_digest: [10; 32],
             voters: (1..=3).map(MemberId::new).collect::<Result<_, _>>()?,
             learners: vec![],
         }],
@@ -426,7 +425,7 @@ async fn rooted_removal_cancels_pools_origins_and_seed_owners() -> anyhow::Resul
         .transport
         .accept_node_view(view.clone(), &publisher.peer)?;
     let route = route(&fixture, &scope, false)?;
-    fixture.transport.install_group(route.clone())?;
+    fixture.transport.install_physical_group(route.clone())?;
     let query = NamespaceQueryOrigin {
         cluster: scope.cluster,
         namespace: scope.namespace,
@@ -509,7 +508,7 @@ async fn rooted_removal_cancels_pools_origins_and_seed_owners() -> anyhow::Resul
         Err(TransportError::Refused)
     );
     assert_eq!(
-        fixture.transport.install_group(route),
+        fixture.transport.install_physical_group(route),
         Err(TransportError::Refused)
     );
     assert_eq!(
@@ -557,10 +556,9 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
     let scope = scope(2)?;
     let fixture = Fixture::start(
         TransportOptions::default(),
-        vec![crate::raft::storage::GroupBootstrap {
-            scope: scope.clone(),
+        vec![crate::raft::storage::CellGroupBootstrap {
+            route: group_route(scope)?,
             member: MemberId::new(1)?,
-            birth_digest: [10; 32],
             voters: (1..=3).map(MemberId::new).collect::<Result<_, _>>()?,
             learners: vec![],
         }],
@@ -605,7 +603,7 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
         .contains_key(&publisher.peer.node));
     fixture
         .transport
-        .install_group(route(&fixture, &scope, false)?)?;
+        .install_physical_group(route(&fixture, &scope, false)?)?;
     fixture.transport.grant_query_origin(NamespaceQueryOrigin {
         cluster: scope.cluster,
         namespace: scope.namespace,
@@ -659,7 +657,7 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
         assert!(!Arc::ptr_eq(grant, &old_grant) && !*grant.stop.borrow());
         assert_eq!(grant.peer.as_ref(), Some(&publisher.peer));
         assert_eq!(grant.revision, old_grant.revision);
-        let group = &registry.groups[&scope];
+        let group = &registry.physical_groups[&scope];
         assert_eq!(group.revision, 1);
         assert_eq!(
             group
