@@ -227,8 +227,46 @@ original leader to report the eventual replacement learner in the same
 term. A separate seed change permits two retries of a definitively expired
 reservation under the existing deadline. It reconciles the prior journal
 before allocating and does not retry an ambiguous result or an upload.
-Neither change was present in this deployment. A new isolated run is
-required before drawing performance conclusions.
+Neither change was present in this deployment.
+
+#### Witnessed leader removal on baa01299c
+
+**Automatic retirement passed. Strict foreground continuity failed.**
+A fresh five-node Colima run kept nodes 1, 3, 4 and 5. It used the same
+capacity profile and closed-loop workload. Before scale-in, one group
+activation returned an unconfirmed outcome. Repeating the retained seed
+request completed setup. No scale-in or counter request was resumed.
+
+| Observation | Result |
+| --- | --- |
+| Placement | Movement admissions at 1.27 s and 12.18 s, placement complete at 35.95 s, all removal receipts at 55.12 s |
+| Checkpoints | One invalid durable cut, no source refusal logged as busy or expired. Internal retries are not counted by these transport logs. |
+| Management | 86 scale-in requests, all HTTP 200, including seven nonterminal archive waits |
+| Leadership | Node 2 led group 1 in term 2 with voters 2, 3, 4 and learner 5. Voter 3 then observed leader 5 in term 3. The final quorum placed member 5 on node 1. |
+| Traffic | 126 write/read pairs, 110 during reconciliation. On group 1, 13 completed pairs preceded the observation window and 14 followed it. |
+| Integrity | Three placement windows at revision 43, all 24 pinned reads, eight final exact command replays and all 126 version floors passed. The removed container exited with code 0. |
+
+Counter 4's eighth increment spanned the change. Seven attempts returned
+`Unavailable` and one returned `NotLeader` without a leader hint, all
+HTTP 503. The same command ID succeeded on attempt nine, 6.442 seconds
+after the first attempt. All other writes and all linearizable reads
+succeeded on their first attempts. The witness samples bracketed a term
+change in 511 ms. They do not measure unavailability. The write began
+about 3.66 seconds before the last old-term observation, so the election
+alone does not explain the full delay.
+
+After further increments, two other ingress nodes returned the original
+result of 8 for the same command. Its [covering receipt version](../../../../crates/cellar/application/consensus/group_client/mod.rs)
+had advanced from sequence 9 and index 24 to sequence 17 and index 40.
+The final value remained 16. The audit repeated all 24 pinned reads and
+confirmed the identical removal receipt. No duplicate increment was seen.
+
+Other builds ran on the same physical host during both trials. The shorter
+admission interval and fewer HTTP errors are observations from one run.
+They establish neither a performance bound nor causation. Before expanding
+movement concurrency, trace admission, routing and retries across joint
+consensus and leader change. Require first-attempt continuity under a
+declared arrival rate and deadline on independent hosts.
 
 ## Starting point
 
