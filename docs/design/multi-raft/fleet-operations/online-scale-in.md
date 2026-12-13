@@ -196,6 +196,40 @@ then moved the target. The controller now reports a read-only
 count stays unchanged until actual retention and replay succeed. Conflict,
 unknown journal writes and ambiguous hold outcomes remain errors.
 
+#### Departing node 2 on 33161a519
+
+**Failed the 15-minute and first-attempt gates.** The same Colima profile
+ran with other compilation workloads on the physical Mac. This is a
+contention sample, with no controlled throughput comparison. Node 4 was
+a follower. That preflight issued eight warm-up writes and no movement
+request. A separate driver invocation retained those exact counter IDs,
+confirmed node 2 led group 1 in term 2 and requested keep set 1, 3, 4, 5.
+
+| Observation | Result |
+| --- | --- |
+| Replacement progress | First admission at 3.66 s, second at 785.48 s, placement complete at 848.30 s. These bound observed phases, not individual Raft commits. |
+| Archive seed refusals | 23 busy checkpoints, 20 expired archive attempts and two invalid durable cuts across the source logs |
+| Management | 1,385 calls, four HTTP 503s (two overloads and two changed-input responses), one transport timeout. The longest failure streak was two. Twenty explicit archive waits did not advance their history. |
+| Traffic | 483 pairs wholly inside the management interval. 24 writes encountered 45 HTTP 503s. The slowest write took 15.52 s including retries. No linearizable read retry was observed. |
+| Handoff | Node 4 led group 1 in term 4 while the first group was still moving. The original group 1 voters were still present. Active-leader removal remains unproven. |
+
+The timed run reached post-stop verification. After stopping the writer,
+the driver reconciled one pending counter ID and resubmitted the same
+scale-in request. Five further calls confirmed removal and four checked
+histories. Node 2 exited cleanly. Three placement windows agreed at
+revision 43. The 24 pinned reads matched all 500 increments. After eight
+more writes, all eight final exact replays, 508 minimum-version reads and
+24 further pinned reads passed. This recovery audit cannot turn the timed
+run into a continuity pass.
+
+The subsequent driver checks leadership before warm-up and requires the
+original leader to report the eventual replacement learner in the same
+term. A separate seed change permits two retries of a definitively expired
+reservation under the existing deadline. It reconciles the prior journal
+before allocating and does not retry an ambiguous result or an upload.
+Neither change was present in this deployment. A new isolated run is
+required before drawing performance conclusions.
+
 ## Starting point
 
 The following boundaries were inspected at `ad55cf497`.
