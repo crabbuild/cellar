@@ -83,6 +83,24 @@ Finally the runner checks every replica against the expected counter value,
 logical version, cell identity and group history. Budget time for one
 additional read per recorded write inside the 15-minute run deadline.
 
+For a separate departing-leader trial, choose the keep set so an original
+leader leaves. On a fresh five-node deployment where node 4 leads a group,
+use the following command in place of the final command above.
+
+```sh
+python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 1 2 3 5 --require-departing-leader
+```
+
+The driver requires a ready original leader before requesting movement.
+A retained voter samples the old and new terms while the writer continues.
+The report requires completed pairs on that group before and after the
+observed change during reconciliation. It verifies the successor against
+the final quorum membership, including replacement member IDs. The
+observation interval and surrounding traffic gap are sampling bounds.
+Neither measures exact election downtime. The management report counts
+typed waits separately from consecutive failed RPCs. Its milestones are
+receipt times observed by the driver.
+
 Retain the run directory privately. The completion report includes the
 catalog receipts, observed successful exits, stable voter windows, management
 failures and final counter reads pinned to all three voters of each cell.

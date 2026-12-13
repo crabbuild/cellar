@@ -500,7 +500,11 @@ def main():
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--keep', type=int, nargs='+')
     parser.add_argument('--interrupt-controller', action='store_true')
+    parser.add_argument('--require-departing-leader', action='store_true',
+                        help='require observed handoff under traffic in a fresh five-node run')
     args = parser.parse_args()
+    if args.require_departing_leader and args.mode != 'online-scale-in':
+        parser.error('--require-departing-leader applies only to online-scale-in')
     if (args.mode in ('scale-in', 'online-scale-in')) != (args.keep is not None):
         parser.error('--keep is required for scale-in only')
     if args.interrupt_controller and args.mode != 'scale-out':
@@ -508,7 +512,7 @@ def main():
     run = Run(args.run)
     if args.mode == 'online-scale-in':
         from raft_fleet_scale_in import execute
-        execute(run, scale_in_keep(args.keep))
+        execute(run, scale_in_keep(args.keep), require_leader=args.require_departing_leader)
     elif args.mode == 'scale-in':
         run.scale_in(args.keep)
     elif args.mode == 'scale-out':

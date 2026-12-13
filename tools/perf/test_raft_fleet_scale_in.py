@@ -10,11 +10,30 @@ import unittest
 from unittest.mock import Mock, patch
 
 from raft_fleet_scale_in import (check_receipts, command_id, confirm_exit, counter, exercise, foreground,
-                                 node_id, overlap_report, reconcile, retry_report, verify_replicas, verify_versions)
+                                 management_report, node_id, overlap_report, reconcile, retry_report,
+                                 verify_replicas, verify_versions)
 from raft_fleet_storage import lab_profile
 
 
 class ScaleInTests(unittest.TestCase):
+    def test_management_report_separates_archive_wait_from_unknown_outcomes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            turns = []
+            success = {'placement': {'phase': 'complete', 'admitted_movements': 1}, 'removed': [],
+                       'child': {'phase': 'verifying_before_stop', 'checked_histories': 0,
+                                 'blocker': {'stage': 'archive_coverage', 'reason': 'archive_behind'}}}
+            for i, status in enumerate([503, 503, 503, 200, 503, 200]):
+                turns.append((i * 2, i * 2 + 1))
+                (root / f'run-turn-{i}.json').write_text(json.dumps({
+                    'started_ns': i * 2, 'finished_ns': i * 2 + 1, 'status': status,
+                    'response': success if status == 200 else {}}))
+            report = management_report(root, 'run', turns[1:])
+            self.assertEqual(report['max_consecutive_failures'], 2)
+            self.assertEqual(report['waiting'], {'archive_coverage/archive_behind': 2})
+            self.assertEqual(len(report['milestones']), 1)
+            self.assertEqual(report['milestones'][0]['checked'], 0)
+
     def test_exact_replay_and_every_original_floor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

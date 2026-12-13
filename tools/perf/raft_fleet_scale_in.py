@@ -11,6 +11,7 @@ import json
 from threading import Event
 import time
 
+import raft_fleet_handoff as handoff
 from raft_fleet import save_new, sync_existing
 from raft_run import read_json, request, require
 
@@ -266,7 +267,40 @@ def retry_report(root, key, counters):
             'management_turns': len(statuses), 'management_failures': [s for s in statuses if s != 200]}
 
 
-def execute(run, keep):
+def management_report(root, key, turns):
+    """Observed milestones, never inferred movement commit timestamps."""
+    events = []
+    waits = {}
+    burst = longest = 0
+    previous = None
+    started = turns[0][0]
+    invocation = set(turns)
+    samples = [read_json(path) for path in root.glob(f'{key}-turn-*.json')]
+    for sample in sorted(samples, key=lambda s: s['started_ns']):
+        if (sample['started_ns'], sample['finished_ns']) not in invocation:
+            continue
+        if sample['status'] != 200:
+            burst += 1
+            longest = max(longest, burst)
+            continue
+        burst = 0
+        result = sample['response']
+        placement, child = result['placement'], result['child'] or {}
+        blocker = child.get('blocker')
+        if blocker:
+            reason = blocker['stage'] + '/' + blocker['reason']
+            waits[reason] = waits.get(reason, 0) + 1
+        state = (placement['phase'], placement['admitted_movements'], child.get('phase'),
+                 child.get('checked_histories'), len(result['removed']))
+        if state != previous:
+            events.append({'elapsed_ms': (sample['finished_ns'] - started) / 1e6,
+                           'placement': state[0], 'admitted': state[1], 'phase': state[2],
+                           'checked': state[3], 'removed': state[4]})
+            previous = state
+    return {'milestones': events, 'waiting': waits, 'max_consecutive_failures': longest}
+
+
+def execute(run, keep, *, require_leader=False):
     count = run.policy['nodes']
     nodes = list(range(1, count + 1))
     require(count in (5, 6) and set(keep) < set(nodes) and not run.report.get('workload_profile'),
@@ -276,6 +310,8 @@ def execute(run, keep):
     path = run.root / f'{key}.json'
     deadline = time.monotonic() + 900
     resumed = path.exists()
+    require(not require_leader or (count == 5 and len(victims) == 1 and not resumed),
+            'handoff requires one departure from a fresh five-node run')
     if count == 5 and not resumed:
         run.install_origins(nodes)
     run.command(1, key + '-start', lambda: {'action': 'StartTopology'})
@@ -305,7 +341,12 @@ def execute(run, keep):
     initial = [exercise(run, keep, key, cell, deadline) for cell in cells]
     done = Event()
     turns = []
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    old = handoff.departing_leader(run, victims[0], deadline) if require_leader else None
+    if old:
+        save_new(run.root / f'{key}-leader.json', old)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if old:
+            witness = pool.submit(handoff.watch, run, old, deadline, done)
         probe = pool.submit(foreground, run, keep, key, initial, deadline, done)
         try:
             result = reconcile(run, key, body, victims, deadline, turns, probe)
@@ -316,12 +357,23 @@ def execute(run, keep):
     load = overlap_report(run.root, key, initial, final, turns)
     boots = {n: intent['boots'][str(n)] for n in keep}
     windows = run.verify_placement(result['placement'], keep, deadline, required_boots=boots)
+    leadership = None
+    if old:
+        observed = witness.result()
+        layout = run.report['layout']
+        members = windows[-1]['memberships'][layout['cell_groups'][old['cell']]]
+        new = handoff.final_leader(run, old, members, deadline)
+        leadership = {'original': old, 'witness': observed, 'final': new,
+                      'coverage': handoff.coverage(run.root, key, layout, old, observed, new, initial, final, turns)}
     counters = [exercise(run, keep, key, cell, deadline, previous=final[cell]) for cell in cells]
     versions = verify_versions(run, keep, key, counters, deadline)
     reads = verify_replicas(run, windows[-1], boots, counters, deadline)
     attempts = retry_report(run.root, key, counters)
+    management = management_report(run.root, key, turns)
     report = run.root / f'{key}-complete-{time.time_ns()}.json'
     failures = []
+    if leadership and not leadership['coverage']:
+        failures.append('leadership change under load not established')
     if attempts['foreground_retries']:
         failures.append('foreground retries observed')
     if resumed or attempts['resumed']:
@@ -331,7 +383,7 @@ def execute(run, keep):
         failures.append('insufficient foreground coverage during reconciliation')
     save_new(report, {'progress': result, 'exits': exits, 'windows': windows, 'counters': counters,
                       'versions': versions, 'replica_reads': reads, 'attempts': attempts, 'load': load,
-                      'continuity_failures': failures})
+                      'leadership': leadership, 'management': management, 'continuity_failures': failures})
     print(f'RF3 retirement and final values verified in {report}', flush=True)
     require(not failures, 'strict continuity failed, ' + ', '.join(failures))
 
