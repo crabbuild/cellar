@@ -137,8 +137,8 @@ pub fn image_key(image: &str) -> String {
     format!("deploy/images/{key}.tar")
 }
 
-/// The resources an instance type reserves. Cloudflare's published table;
-/// a name outside it is refused at deploy.
+/// CPU and memory reserved by each instance type, including Cellar's
+/// compute-2 class. Unknown names are refused at deploy.
 pub fn instance_resources(instance_type: &str) -> Option<(f64, u64)> {
     let gib = 1024 * 1024 * 1024;
     Some(match instance_type {
@@ -146,6 +146,7 @@ pub fn instance_resources(instance_type: &str) -> Option<(f64, u64)> {
         "basic" => (0.25, gib),
         "standard-1" | "standard" => (0.5, 4 * gib),
         "standard-2" => (1.0, 6 * gib),
+        "compute-2" => (2.0, 4 * gib),
         "standard-3" => (2.0, 8 * gib),
         "standard-4" => (4.0, 12 * gib),
         _ => return None,
@@ -474,6 +475,7 @@ pub struct ContainerEngine {
     dns: Vec<String>,
     network_helper: Option<NetworkHelperOptions>,
     capacity: Option<CapacityLimits>,
+    output_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// The absolute path of the container resolv.conf this engine wrote and
     /// bind-mounts; `None` when it could not be written.
     resolv_conf: Option<PathBuf>,
@@ -901,6 +903,7 @@ impl ContainerEngine {
             dns,
             network_helper,
             capacity,
+            output_slots: managed::output_slots(capacity),
             resolv_conf,
             images: Mutex::new(HashMap::new()),
             cells: Mutex::new(HashMap::new()),
@@ -2124,6 +2127,14 @@ impl ContainerEngine {
     }
 
     pub async fn destroy(&self, cell: &Arc<CellContainer>) -> anyhow::Result<()> {
+        self.destroy_resources(cell).await?;
+        // Explicit retirement can leave the cell resident. Close the collector
+        // after proven removal instead of waiting for eviction. Readers keep
+        // their own spool reservation until they release the final reference.
+        cell.stop_collector().await
+    }
+
+    async fn destroy_resources(&self, cell: &Arc<CellContainer>) -> anyhow::Result<()> {
         self.check_cell(cell)?;
         let (network, pending) = {
             let mut state = cell.state.lock().unwrap();
@@ -2256,7 +2267,6 @@ impl ContainerEngine {
             return Ok(());
         }
         self.destroy(cell).await?;
-        cell.stop_collector().await?;
         let ids = std::mem::take(&mut *cell.processes.lock().unwrap());
         if let Some(registry) = cell.process_registry.upgrade() {
             for id in ids {

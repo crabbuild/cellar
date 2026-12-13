@@ -183,6 +183,7 @@ fn fixture(directory: &std::path::Path) -> Result<(Arc<ContainerEngine>, Arc<Cel
             "127.0.0.11:53".parse()?,
         )),
         capacity: None,
+        output_slots: None,
         resolv_conf: None,
         docker: Docker::new(directory.join("unused.sock")),
         node: "unit".into(),

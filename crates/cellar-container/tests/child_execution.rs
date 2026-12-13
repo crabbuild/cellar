@@ -72,10 +72,21 @@ impl Cell for Root {
                     let mut parts = request.url.rsplit('/');
                     let action = parts.nth(1).unwrap();
                     let name = parts.next().unwrap();
-                    let child = if action == "open" {
-                        catalog
+                    let child = if action == "open" || action == "try-open" {
+                        let result = catalog
                             .start_child(&context, name, "SANDBOXES", json!({"options":{}}))
-                            .await?
+                            .await;
+                        if action == "try-open"
+                            && result.as_ref().is_err_and(|e| {
+                                e.downcast_ref::<SandboxFailure>()
+                                    .is_some_and(|e| e.kind == SandboxFailureKind::Capacity)
+                            })
+                        {
+                            return Ok(Output::Http(
+                                http::Response::from_json(&false)?.into_http(&context)?,
+                            ));
+                        }
+                        result?
                     } else {
                         catalog.get(&context, name)?.unwrap()
                     };
@@ -89,9 +100,14 @@ impl Cell for Root {
                         let mut input =
                             json!({"execution_id":"step", "manifest_digest":"a".repeat(64)});
                         let op = match action {
-                            "open" => "container.capabilities".to_string(),
-                            "submit" | "conflict" => {
-                                input["cmd"] = json!(["echo", action]);
+                            "open" | "try-open" => "container.capabilities".to_string(),
+                            "submit" | "try-submit" | "conflict" => {
+                                let command = if action == "try-submit" {
+                                    "submit"
+                                } else {
+                                    action
+                                };
+                                input["cmd"] = json!(["echo", command]);
                                 "container.execution.submit".into()
                             }
                             "foreign" => {
@@ -114,11 +130,18 @@ impl Cell for Root {
                             }
                             _ => format!("container.execution.{action}"),
                         };
-                        if action == "open" {
+                        if matches!(action, "open" | "try-open") {
                             input = json!({});
                         }
                         let result = catalog.execute_child(&context, &child, &op, input).await;
-                        if matches!(action, "conflict" | "skip" | "bad-ack" | "foreign") {
+                        if action == "try-submit"
+                            && result.as_ref().is_err_and(|e| {
+                                e.downcast_ref::<SandboxFailure>()
+                                    .is_some_and(|e| e.kind == SandboxFailureKind::Capacity)
+                            })
+                        {
+                            json!("capacity")
+                        } else if matches!(action, "conflict" | "skip" | "bad-ack" | "foreign") {
                             ensure!(result
                                 .unwrap_err()
                                 .downcast_ref::<SandboxFailure>()
@@ -858,4 +881,79 @@ async fn managed_child_keeps_one_process_across_calls_and_never_replays_after_lo
         result?;
     }
     peer.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exited_child_with_unread_output_blocks_new_exec_until_retirement() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let peer = peer::Peer::start().await?;
+    let app = Arc::new(App {
+        executor: Arc::new(ChildExecutor::native_with_executions("d".repeat(64))?),
+        factories: Arc::new(AtomicUsize::new(0)),
+    });
+    let (node, address) = native::start_with_configuration(
+        directory.path(),
+        app,
+        vec!["Parent".into(), "Sandbox".into()],
+        vec![
+            ("PARENTS".into(), "Parent".into()),
+            ("SANDBOXES".into(), "Sandbox".into()),
+        ],
+        |config, services, graph| {
+            peer.configure(config, services, graph);
+            graph.primary.containers[0].instance_type = Some("compute-2".into());
+            services.containers.as_mut().unwrap().capacity =
+                Some(cellar::container::CapacityLimits::new(1, 4 << 30).unwrap());
+        },
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let result = async {
+        let call = async |path: &str| request(&client, &address, &format!("{path}/managed")).await;
+        call("old/open").await?;
+        let first = call("old/submit").await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let view = call("old/observe").await?;
+                if view["state"] == "terminated" {
+                    ensure!(view["position"] == 1 && view["cursor"] == 0);
+                    break Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        // Only the container exits. The child still owns its unread ciphertext.
+        {
+            let containers = peer.engine.containers.lock().unwrap();
+            let (_, exit) = containers
+                .iter()
+                .find(|(name, _)| peer.engine.resource_id(name) == first["target"]["container_id"])
+                .unwrap();
+            exit.send_replace(Some(0));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while call("next/try-open").await? == false {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        ensure!(call("next/try-submit").await? == "capacity");
+        ensure!(call("next/observe").await?["revision"] == 0);
+        ensure!(peer.engine.execs.lock().unwrap().len() == 1);
+        ensure!(call("old/submit").await?["target"] == first["target"]);
+        ensure!(call("old/read").await?["sequence"] == 1);
+        call("old/retire").await?;
+        let next = call("next/submit").await?;
+        ensure!(next["target"]["exec_id"].is_string() && next["target"] != first["target"]);
+        ensure!(peer.engine.execs.lock().unwrap().len() == 2);
+        call("next/retire").await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let stopped = node.shutdown(ShutdownMode::Preserve).await;
+    peer.stop().await?;
+    stopped?;
+    result
 }

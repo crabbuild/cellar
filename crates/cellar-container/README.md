@@ -352,6 +352,15 @@ Choose the budget from the actual Docker/Podman daemon or VM allocation, leaving
 space for Cellar, the daemon, image loading and the shared firewall helper. Hosts
 sharing a daemon need disjoint budgets; Cellar does not reserve other hosts' work.
 
+For managed executions, also allow up to 8 MiB of encrypted output per host
+slot plus metadata and working buffers. An exited container can release its
+compute slot while a reader still holds its output slot. Submit can therefore
+return a capacity refusal on an otherwise idle host.
+
+The Cellar instance type `compute-2` requests 2 vCPUs and 4 GiB of container
+memory. Configure storage quotas separately on the runtime. Deploy this type
+only to hosts supporting it. Existing instance sizes are unchanged.
+
 ```mermaid
 flowchart LR
     Start[Start request] --> Admit{Instance and memory budget}
