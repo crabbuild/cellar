@@ -127,12 +127,14 @@ async fn capacity_retry() -> Result<()> {
     let api = Api {
         managed: managed.clone(),
         cells: cells.clone(),
-        isolation,
-        resources,
         node: id,
-        container: ContainerId::new(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )?,
+        container: Some(Container {
+            isolation,
+            resources,
+            id: ContainerId::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )?,
+        }),
         turn: Mutex::new(()),
         retirement: tokio::sync::OnceCell::new(),
         recovery: std::sync::Mutex::new(None),

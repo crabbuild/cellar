@@ -43,6 +43,16 @@ pub struct Managed {
 }
 
 impl Managed {
+    fn movement_options(&self) -> FleetMovementServiceOptions {
+        let mut options = FleetMovementServiceOptions::default();
+        // An EC2 planning turn includes serial, authenticated S3 catalog reads
+        // across all hosts and histories. This is separate from request latency.
+        if self.config.ec2.is_some() {
+            options.turn_timeout = Duration::from_secs(45);
+        }
+        options
+    }
+
     pub async fn open(
         bucket: Bucket,
         config: Config,
@@ -61,7 +71,7 @@ impl Managed {
                 PREFIX,
             )?;
             if initialize {
-                // Every container shares one physical VM. Never advertise host separation.
+                // Separate virtual machines do not prove distinct physical hosts.
                 catalog
                     .initialize_with_replica_separation(FleetReplicaSeparation::Nodes, TIMEOUT)
                     .await?;
@@ -198,6 +208,11 @@ impl Managed {
         );
         config.catalog = Self::catalog_options();
         let host = &mut config.host;
+        // Keep room for the retained ten-node plan, live physical inventories,
+        // discovery, membership observations and foreground control requests.
+        if self.config.ec2.is_some() {
+            host.max_control_bytes = 32 * 1024 * 1024;
+        }
         host.max_groups = self.config.group_capacity as usize;
         host.close_report.max_groups = host.max_groups;
         let group_bytes = self.config.image_bytes * 8 * u64::from(self.config.cells_per_group);
@@ -206,8 +221,18 @@ impl Managed {
         host.images.max_bytes = group_bytes;
         host.node_profile = Some(RaftNodeProfile {
             pool: "managed-lab".into(),
-            region: "local".into(),
-            zone: "shared-colima".into(),
+            region: if self.config.ec2.is_some() {
+                "us-west-2"
+            } else {
+                "local"
+            }
+            .into(),
+            zone: self
+                .config
+                .ec2
+                .as_ref()
+                .map_or("shared-colima", |ec2| ec2.zone.as_str())
+                .into(),
             group_capacity: self.config.group_capacity,
             byte_capacity: self.config.durable_bytes,
             bytes_per_group: group_bytes,
@@ -218,7 +243,7 @@ impl Managed {
         if self.config.nodes >= 5 && node.bytes() != TOPOLOGY_NODE {
             // A removed member can only be collected by the owner of its
             // original local disk. The topology owner uses its combined worker.
-            host.member_cleanup = Some(FleetMovementServiceOptions::default());
+            host.member_cleanup = Some(self.movement_options());
         }
         host.managed = Some(RaftManagedHostOptions {
             authorization,
@@ -305,13 +330,17 @@ impl History {
     }
 }
 
+struct Container {
+    isolation: FleetDockerIsolation,
+    resources: FleetDockerResources,
+    id: ContainerId,
+}
+
 struct Api {
     managed: Arc<Managed>,
     cells: RaftCells,
-    isolation: FleetDockerIsolation,
-    resources: FleetDockerResources,
     node: NodeId,
-    container: ContainerId,
+    container: Option<Container>,
     turn: Mutex<()>,
     retirement: tokio::sync::OnceCell<RaftFleetControl>,
     recovery: std::sync::Mutex<Option<FleetMovementService>>,
@@ -323,7 +352,7 @@ impl Api {
         let managed = &self.managed;
         ensure!(
             managed.config.nodes >= 5,
-            "origin policy requires a five- or six-node lab"
+            "origin policy requires a managed lab"
         );
         let catalog = &managed.catalog;
         let own = catalog.authorize_host(cut, self.node, TIMEOUT).await?;
@@ -384,7 +413,7 @@ impl Api {
     fn require_topology_owner(&self) -> Result<()> {
         ensure!(
             self.managed.config.nodes >= 5 && self.node.bytes() == TOPOLOGY_NODE,
-            "topology control belongs to node one of a five- or six-node lab"
+            "topology control belongs to node one of a managed lab"
         );
         Ok(())
     }
@@ -434,7 +463,7 @@ impl Api {
                     reserve: resources.reserve,
                     movement: FleetMovementServiceOptions {
                         reclaim_removed_members: true,
-                        ..Default::default()
+                        ..managed.movement_options()
                     },
                     collection: Default::default(),
                     recovery: None,
@@ -512,7 +541,7 @@ impl Api {
                     m.config.nodes != 6
                         && !self.topology_running()?
                         && self.retirement.get().is_none(),
-                    "a five- or six-node lab uses the topology controller"
+                    "a managed lab uses the topology controller"
                 );
                 self.start_recovery().await
             }
@@ -568,15 +597,26 @@ impl Api {
                     request.attestation.boot.node == self.node.bytes(),
                     "capacity request must name this node"
                 );
+                if let Some(host) = &m.config.ec2 {
+                    host.check(&request.attestation)?;
+                } else {
+                    ensure!(
+                        self.container.is_some(),
+                        "missing container resource binding"
+                    );
+                }
                 if request.action == FleetCapacityAction::Activate
                     && request.identity.expected_revision == cut.revision()
                 {
                     // Ready -> exact immutable container binding -> live resource
                     // measurement -> Active. Failure never admits placement.
-                    self.isolation
-                        .bind_node(self.node, &self.container, TIMEOUT)
-                        .await?;
-                    self.resources.observe(self.node, TIMEOUT).await?;
+                    if let Some(container) = &self.container {
+                        container
+                            .isolation
+                            .bind_node(self.node, &container.id, TIMEOUT)
+                            .await?;
+                        container.resources.observe(self.node, TIMEOUT).await?;
+                    }
                 }
                 // An older revision can only reconcile its committed receipt:
                 // native admission refuses a new mutation at any other root.
@@ -620,9 +660,7 @@ impl Api {
                     "unknown initial voter"
                 );
                 ensure!(
-                    voters
-                        == Placement::new(m.config.initial_nodes())?
-                            .voters(history.ordinal as usize),
+                    voters == m.config.placement()?.voters(history.ordinal as usize),
                     "initial voters differ from frozen placement"
                 );
                 let selected = m
@@ -710,6 +748,30 @@ impl Api {
         } else {
             None
         };
+        let worker = self
+            .topology
+            .lock()
+            .map_err(|_| anyhow::anyhow!("topology handle poisoned"))?
+            .as_ref()
+            .map(FleetMovementService::status);
+        let progress = worker.as_ref().map(|status| {
+            json!({
+                "rounds": status.poll_rounds,
+                "consecutive_failures": status.consecutive_round_failures,
+                "last_failure": status.last_round_failure.map(|failure| format!("{failure:?}")),
+                "checked": status.topology.as_ref().map(|s| s.histories_checked),
+                "planned": status.topology.as_ref().and_then(|s| s.planned_movements),
+                "attempts": status.execution_attempts,
+                "settled": status.settled_movements,
+                // A successful polling round can still contain a failing move.
+                "work": status.work.iter().map(|entry| json!({
+                    "phase": entry.phase.map(|phase| format!("{phase:?}")),
+                    "consecutive_failures": entry.consecutive_failures,
+                    "last_failure": entry.last_failure.map(|failure| format!("{failure:?}")),
+                    "needs_operator": entry.needs_operator,
+                })).collect::<Vec<_>>(),
+            })
+        });
         Ok(
             json!({"revision":cut.revision(), "state":format!("{:?}",auth.state()),
             "boot":view.fleet_boot, "profile_digest":fleet_capacity_profile_digest(&view.node.profile)?,
@@ -718,7 +780,7 @@ impl Api {
             "registered_histories":view.registered_histories, "trust_revision":view.fleet_trust_revision,
             "group_capacity":view.node.profile.group_capacity, "durable_bytes":view.node.profile.byte_capacity,
             "recovery":self.recovery_status()?, "topology":topology,
-            "topology_running":self.topology_running()?}),
+            "topology_worker":progress, "topology_running":worker.is_some_and(|s| s.running)}),
         )
     }
 }
@@ -728,24 +790,33 @@ pub fn router(
     cells: RaftCells,
     node: NodeId,
     secret: String,
-    container: ContainerId,
 ) -> Result<axum::Router> {
-    let isolation = FleetDockerIsolation::new(
-        managed.catalog.clone(),
-        Docker::new("/var/run/docker.sock"),
-        &managed.config.owner,
-        vec![managed.directory.clone()],
-    )?;
-    let resources = FleetDockerResources::new(
-        isolation.clone(),
-        cells.clone(),
-        managed.config.resources.clone(),
-    )?;
+    let container = if managed.config.ec2.is_some() {
+        None
+    } else {
+        let id = ContainerId::new(
+            std::fs::read_to_string(format!("/config/container{}", node.bytes()[0]))?.trim(),
+        )?;
+        let isolation = FleetDockerIsolation::new(
+            managed.catalog.clone(),
+            Docker::new("/var/run/docker.sock"),
+            &managed.config.owner,
+            vec![managed.directory.clone()],
+        )?;
+        let resources = FleetDockerResources::new(
+            isolation.clone(),
+            cells.clone(),
+            managed.config.resources.clone(),
+        )?;
+        Some(Container {
+            isolation,
+            resources,
+            id,
+        })
+    };
     let api = Arc::new(Api {
         managed,
         cells,
-        isolation,
-        resources,
         node,
         container,
         turn: Mutex::new(()),

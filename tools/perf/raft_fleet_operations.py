@@ -196,8 +196,9 @@ class Run:
                         'capacity transition did not settle')
             print(f'Node {node}: measured capacity Active', flush=True)
 
-    def seed(self):
-        initial = initial_nodes(self.policy)
+    def seed(self, *, initial=None):
+        if initial is None:
+            initial = initial_nodes(self.policy)
         require(all(self.status(n)['state'] == 'Active' for n in range(1, initial + 1)),
                 'all intended initial voters must have Active capacity')
         if self.policy['nodes'] == 6:
