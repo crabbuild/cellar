@@ -170,8 +170,14 @@ impl Verification {
                     Ok(fixed) => fixed,
                     Err(error) => return waiting(session, &history, error),
                 };
+                // Keep the physical replay future off the nested management
+                // and execution-domain stacks, including in debug builds.
                 let registry = turn
-                    .run(self.archive.open(&control.domain, namespace, &history))
+                    .run(Box::pin(self.archive.open(
+                        &control.domain,
+                        namespace,
+                        &history,
+                    )))
                     .await??;
                 let hold = session
                     .walk

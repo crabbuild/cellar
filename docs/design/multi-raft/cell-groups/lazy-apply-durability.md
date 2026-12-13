@@ -2,6 +2,8 @@
 
 # Raft log as the apply write-ahead log
 
+Purpose: Apply committed cell-group entries without per-entry syncs, persist durable roots lazily and rebuild applied state from the Raft log after a crash.
+
 Status: proposed design, 2026-12-05. Implementation tracking belongs in
 [optimization progress](optimization-progress.md).
 

@@ -351,21 +351,25 @@ impl State {
             connected_at,
             self.domain.mono_ms().map_err(|_| TransportError::Closed)?,
         )?;
-        let authorized =
-            self.authorize_node_inspection(&request.route)
-                .and_then(|(peer, budget)| {
-                    let permit = budget
-                        .acquire(META_BYTES)
-                        .ok_or(TransportError::Overloaded)?;
-                    Ok((peer, permit))
-                });
+        // A departing spare may have no group traffic to refresh its view
+        // between the previous removal and this fence. Resolve the minimum
+        // revision from the trusted directory, then check again after I/O.
+        let authorized = self
+            .authorize_current_node_inspection(&request.route, deadline)
+            .await
+            .and_then(|(peer, budget)| {
+                let permit = budget
+                    .acquire(META_BYTES)
+                    .ok_or(TransportError::Overloaded)?;
+                Ok((peer, permit))
+            });
         let (peer, _peer) = match authorized {
             Ok(value) => value,
             Err(error) => {
-                let status = if error == TransportError::Overloaded {
-                    Status::Overloaded
-                } else {
-                    Status::Refused
+                let status = match error {
+                    TransportError::Overloaded => Status::Overloaded,
+                    TransportError::StalePeer | TransportError::Timeout => Status::Unconfirmed,
+                    _ => Status::Refused,
                 };
                 let reply = ReplyHead {
                     route: request.route,

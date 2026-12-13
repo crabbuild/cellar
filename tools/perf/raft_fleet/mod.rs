@@ -215,7 +215,7 @@ impl Managed {
             draining: false,
         });
         host.node_directory = Some(RaftNodeDirectoryOptions::default());
-        if self.config.nodes == 6 && node.bytes() != TOPOLOGY_NODE {
+        if self.config.nodes >= 5 && node.bytes() != TOPOLOGY_NODE {
             // A removed member can only be collected by the owner of its
             // original local disk. The topology owner uses its combined worker.
             host.member_cleanup = Some(FleetMovementServiceOptions::default());
@@ -265,6 +265,9 @@ enum Command {
     StartTopology,
     StopTopology,
     InstallOrigins,
+    AdvanceScaleIn {
+        request: Box<RaftFleetBegin>,
+    },
     BeginTopology {
         request: Box<RaftFleetBegin>,
     },
@@ -310,6 +313,7 @@ struct Api {
     node: NodeId,
     container: ContainerId,
     turn: Mutex<()>,
+    retirement: tokio::sync::OnceCell<RaftFleetControl>,
     recovery: std::sync::Mutex<Option<FleetMovementService>>,
     topology: std::sync::Mutex<Option<FleetMovementService>>,
 }
@@ -318,8 +322,8 @@ impl Api {
     async fn install_origins(&self, cut: &FleetSnapshot) -> Result<Value> {
         let managed = &self.managed;
         ensure!(
-            managed.config.nodes == 6,
-            "origin policy requires the six-node lab"
+            managed.config.nodes >= 5,
+            "origin policy requires a five- or six-node lab"
         );
         let catalog = &managed.catalog;
         let own = catalog.authorize_host(cut, self.node, TIMEOUT).await?;
@@ -379,8 +383,8 @@ impl Api {
 
     fn require_topology_owner(&self) -> Result<()> {
         ensure!(
-            self.managed.config.nodes == 6 && self.node.bytes() == TOPOLOGY_NODE,
-            "topology control belongs to node one of the six-node lab"
+            self.managed.config.nodes >= 5 && self.node.bytes() == TOPOLOGY_NODE,
+            "topology control belongs to node one of a five- or six-node lab"
         );
         Ok(())
     }
@@ -505,8 +509,10 @@ impl Api {
         match command {
             Command::StartRecovery => {
                 ensure!(
-                    m.config.nodes != 6,
-                    "the six-node lab uses the topology controller"
+                    m.config.nodes != 6
+                        && !self.topology_running()?
+                        && self.retirement.get().is_none(),
+                    "a five- or six-node lab uses the topology controller"
                 );
                 self.start_recovery().await
             }
@@ -523,6 +529,25 @@ impl Api {
                     service.shutdown().await;
                 }
                 Ok(json!({"running":false}))
+            }
+            Command::AdvanceScaleIn { request } => {
+                self.require_topology_owner()?;
+                ensure!(self.topology_running()?, "topology controller is stopped");
+                let control = self
+                    .retirement
+                    .get_or_try_init(|| async {
+                        Ok::<_, anyhow::Error>(
+                            self.fleet_control()?
+                                .with_node_observer(self.cells.clone())
+                                .with_removal_verifier(self.archive_verifier().await?)?,
+                        )
+                    })
+                    .await?;
+                Ok(serde_json::to_value(
+                    control
+                        .advance_scale_in(&m.config.owner, *request, Duration::from_secs(25))
+                        .await?,
+                )?)
             }
             Command::BeginTopology { request } => {
                 self.require_topology_owner()?;
@@ -675,7 +700,7 @@ impl Api {
             .inspect_peer_node(self.node, cut.revision(), TIMEOUT)
             .await?
             .view;
-        let topology = if self.managed.config.nodes == 6 {
+        let topology = if self.managed.config.nodes >= 5 {
             let status = self.fleet_control()?.status(TIMEOUT).await?;
             ensure!(
                 status.observed_revision == cut.revision(),
@@ -724,6 +749,7 @@ pub fn router(
         node,
         container,
         turn: Mutex::new(()),
+        retirement: tokio::sync::OnceCell::new(),
         recovery: std::sync::Mutex::new(None),
         topology: std::sync::Mutex::new(None),
     });

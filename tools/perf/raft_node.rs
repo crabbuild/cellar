@@ -806,12 +806,25 @@ async fn main() -> Result<()> {
         sql_worker_queue,
         durability
     );
+    let closing_service = service.clone();
+    let closing_domain = probe_domain.clone();
     let served = axum::serve(listener, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .expect("signal");
-            cellar::asyncrt::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+            // A managed peer stop closes Raft admission. Join the HTTP owner
+            // and native services too so the container cannot keep serving.
+            let closing = closing_domain.run(async {
+                while !RaftCellsOperator::new(&closing_service).is_closed() {
+                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            cellar::asyncrt::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = term.recv() => {},
+                _ = closing, if is_managed => {}
+            }
         })
         .await;
     probe_domain.shutdown().await;

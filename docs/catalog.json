@@ -650,6 +650,54 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/archive-verification-reuse.md",
+      "title": "Archive verification without re-downloading verified objects",
+      "summary": "Let a node verify each group archive cut without downloading again the immutable objects that its own previous verification of the group already read, while keeping every guarantee of independent verification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/auxiliary-apis.md",
+      "title": "Auxiliary APIs on shared groups",
+      "summary": "Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/container-port-sessions.md",
+      "title": "Long-lived container port sessions on shared groups",
+      "summary": "Define an owner that keeps a container port WebSocket open beyond its opening invocation and across leader moves, and how dialed WebSockets and TCP connections share its provider path.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/container-sessions.md",
+      "title": "Container sessions on shared groups",
+      "summary": "Define provider-owned process, port and egress sessions for shared-group containers.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/design.md",
       "title": "Cell group design",
       "summary": "Physical group consensus over independent SQLite cells, identities and hard cutover.",
@@ -698,6 +746,30 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/facets.md",
+      "title": "Facet images on shared groups",
+      "summary": "Define compound cell images, execution ownership and recovery for nested facet databases.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/filesystem-qualification.md",
+      "title": "Shared-group filesystem and payload qualification",
+      "summary": "Define the shared-group filesystem conformance and payload recovery gates for CG17-05.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/handoff.md",
       "title": "Cell-group implementation handoff",
       "summary": "Current implementation checkpoint, evidence transfer and next executor steps.",
@@ -725,6 +797,30 @@
       "path": "design/multi-raft/cell-groups/initial-range-pages.md",
       "title": "Paged initial range maps",
       "summary": "Let a Raft namespace select its first range map with up to its directory's `max_groups` groups.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/language-adapters.md",
+      "title": "JavaScript and Python cells on shared groups",
+      "summary": "Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/lazy-apply-durability.md",
+      "title": "Raft log as the apply write-ahead log",
+      "summary": "Apply committed cell-group entries without per-entry syncs, persist durable roots lazily and rebuild applied state from the Raft log after a crash.",
       "roles": [
         "builder",
         "platform",
@@ -772,7 +868,7 @@
     {
       "path": "design/multi-raft/cell-groups/optimization-progress.md",
       "title": "TiKV-informed optimization implementation",
-      "summary": "Track implementation and validation against the",
+      "summary": "Track implementation and validation against the optimization design, independently of historical CG acceptance and release qualification.",
       "roles": [
         "builder",
         "platform",
@@ -818,18 +914,6 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/filesystem-qualification.md",
-      "title": "Shared-group filesystem and payload qualification",
-      "summary": "Define the shared-group filesystem conformance and payload recovery gates for CG17-05.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
       "path": "design/multi-raft/cell-groups/primitive-runner.md",
       "title": "CG-17 primitive runner",
       "summary": "Define how CG-17 turns primitive coverage cells into exact test executions against constrained voter processes, and how their evidence becomes an acceptance report.",
@@ -842,21 +926,9 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/language-adapters.md",
-      "title": "JavaScript and Python cells on shared groups",
-      "summary": "Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/unfinished-invocations.md",
-      "title": "Unfinished invocations on shared groups",
-      "summary": "Define the durable owner that drives every unfinished cell invocation to a settled outcome, and what a same-identity resend returns at each stage.",
+      "path": "design/multi-raft/cell-groups/production-qualification.md",
+      "title": "Production qualification plan",
+      "summary": "Phase the correctness, resilience, performance and operational work that qualifies cell groups for a team's production use.",
       "roles": [
         "builder",
         "platform",
@@ -881,6 +953,18 @@
       "path": "design/multi-raft/cell-groups/protocols.md",
       "title": "Durable protocols and crash cuts",
       "summary": "Durable enrollment, apply, topology, hibernation and disaster-recovery protocols.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/provider-volume-recovery.md",
+      "title": "Provider-volume recovery on shared groups",
+      "summary": "Define provider-owned volume checkpoints, complete archive closure and recovery of an exact container volume cut.",
       "roles": [
         "builder",
         "platform",
@@ -926,19 +1010,33 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/lazy-apply-durability.md",
-      "title": "Raft log as the apply write-ahead log",
-      "summary": "Apply committed cell-group entries without per-entry syncs, persist durable roots lazily and rebuild applied state from the Raft log after a crash.",
+      "path": "design/multi-raft/cell-groups/rustfs-disaster-drivers.md",
+      "title": "`rustfs_disaster` scenario drivers",
+      "summary": "Define the six CG-13 scenario drivers, their Docker steps and the campaign run that produces the `rustfs_disaster` profile evidence.",
       "roles": [
         "builder",
-        "platform"
+        "platform",
+        "operations",
+        "team"
       ],
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/production-qualification.md",
-      "title": "Production qualification plan",
-      "summary": "Phase the correctness, resilience, performance and operational work that qualifies cell groups for a team's production use.",
+      "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
+      "title": "SDK export classification",
+      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the owner decisions that moved the others out of `cellar::sdk`.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/stable-managed-recovery.md",
+      "title": "Stable managed-group recovery",
+      "summary": "Define zero-quorum recovery of stable managed groups under the fleet recovery slot.",
       "roles": [
         "builder",
         "platform",
@@ -1056,83 +1154,9 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/websocket-sessions.md",
-      "title": "WebSocket sessions on shared groups",
-      "summary": "Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/container-sessions.md",
-      "title": "Container sessions on shared groups",
-      "summary": "Define provider-owned process, port and egress sessions for shared-group containers, and why admission refuses them today.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/container-port-sessions.md",
-      "title": "Long-lived container port sessions on shared groups",
-      "summary": "Define an owner that keeps a container port WebSocket open beyond its opening invocation and across leader moves, and how dialed WebSockets and TCP connections share its provider path.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/provider-volume-recovery.md",
-      "title": "Provider-volume recovery on shared groups",
-      "summary": "Propose provider-owned volume checkpoints, complete archive closure and recovery of an exact container volume cut.",
-      "roles": ["platform", "operations", "team"],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/facets.md",
-      "title": "Facet images on shared groups",
-      "summary": "Propose compound cell images, execution ownership and recovery for nested facet databases.",
-      "roles": ["builder", "platform", "team"],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
-      "title": "SDK export classification",
-      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the owner decisions that moved the others out of `cellar::sdk`.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/stable-managed-recovery.md",
-      "title": "Stable managed-group recovery",
-      "summary": "Define zero-quorum recovery of stable managed groups, which no transition owns, under the Fleet Recovery slot.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations",
-        "team"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/rustfs-disaster-drivers.md",
-      "title": "rustfs_disaster scenario drivers",
-      "summary": "Define the six CG-13 scenario drivers, their Docker steps and the campaign run that produces the rustfs_disaster profile evidence.",
+      "path": "design/multi-raft/cell-groups/unfinished-invocations.md",
+      "title": "Unfinished invocations on shared groups",
+      "summary": "Define the durable owner that drives every unfinished cell invocation to a settled outcome, and what a same-identity resend returns at each stage.",
       "roles": [
         "builder",
         "platform",
@@ -1144,7 +1168,7 @@
     {
       "path": "design/multi-raft/cell-groups/unmanaged-sealed-split-recovery.md",
       "title": "Unmanaged sealed-split recovery",
-      "summary": "Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split.",
+      "summary": "Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished split in an unmanaged namespace.",
       "roles": [
         "builder",
         "platform",
@@ -1154,20 +1178,9 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/archive-verification-reuse.md",
-      "title": "Archive verification without re-downloading verified objects",
-      "summary": "Let a node verify each group archive cut without downloading again the immutable objects its own previous verification read, keeping every guarantee of independent verification.",
-      "roles": [
-        "builder",
-        "platform",
-        "operations"
-      ],
-      "category": "Design and evidence"
-    },
-    {
-      "path": "design/multi-raft/cell-groups/auxiliary-apis.md",
-      "title": "Auxiliary APIs on shared groups",
-      "summary": "Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.",
+      "path": "design/multi-raft/cell-groups/websocket-sessions.md",
+      "title": "WebSocket sessions on shared groups",
+      "summary": "Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.",
       "roles": [
         "builder",
         "platform",
@@ -1336,6 +1349,18 @@
       "path": "design/multi-raft/fleet-operations/maintenance-and-rebalancing.md",
       "title": "Maintenance and rebalancing execution protocols",
       "summary": "Specify restart preparation, incoming-action settlement, evacuation, balancing, and irreversible maintenance boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/fleet-operations/online-scale-in.md",
+      "title": "Online scale-in for managed cell groups",
+      "summary": "Design automatic planned host removal with uninterrupted business service, quorum-safe movement and bounded verification from 100 to 10,000 hosts.",
       "roles": [
         "builder",
         "platform",

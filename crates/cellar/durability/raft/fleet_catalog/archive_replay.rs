@@ -112,7 +112,7 @@ impl FleetGroupArchiveVerifier {
         history: &FleetHistory,
     ) -> Result<CellGroupArchiveRegistry> {
         domain
-            .run(async {
+            .run(Box::pin(async {
                 let scope = history
                     .binding()
                     .scope()
@@ -131,7 +131,7 @@ impl FleetGroupArchiveVerifier {
                         CellGroupArchiveBindingError::Catalog(e) => FleetCatalogError::from(e),
                         CellGroupArchiveBindingError::Archive(e) => FleetCatalogError::from(e),
                     })
-            })
+            }))
             .await
             .map_err(|_| FleetCatalogError::Closed)?
     }

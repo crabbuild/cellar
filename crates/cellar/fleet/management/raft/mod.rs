@@ -39,6 +39,8 @@ pub use partition_service::{
 mod records;
 mod recovery_selection;
 mod recovery_sources;
+mod scale_in;
+pub use scale_in::RaftFleetScaleInProgress;
 mod stable_recovery;
 mod transition;
 mod transition_admission;

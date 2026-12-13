@@ -3,7 +3,7 @@
 # Managed multi-Raft deployment harness
 
 `raft_fleet.py` provisions three to six fresh native containers and RustFS on
-the dedicated `colima-cellar-raft-perf` context. Each node has 1 CPU, 3 GiB memory,
+a dedicated `colima-cellar-raft-perf` or `colima-cellar-si<hex>` context. Each node has 1 CPU, 3 GiB memory,
 swap disabled and automatic restart disabled. All nodes report the **same physical
 host**, and the fleet explicitly uses node separation. This is a container
 failure lab, not independent-host availability qualification.
@@ -17,7 +17,7 @@ and activates it. The lab installs explicit read and write ingress permissions
 for its authenticated Active boots before seeding or moving replicas. The
 topology controller runs on node 1.
 
-In the six-node profile, each node runs guarded removed-member cleanup. Node 1
+In five- and six-node profiles, each node runs guarded removed-member cleanup. Node 1
 collects its local replicas through the topology worker. The other nodes run
 their own cleanup workers. A completed move queues cleanup on its original
 source. The placement planner still charges the old binding until physical
@@ -49,6 +49,42 @@ changes the catalog revision mid-observation, the runner discards that sample
 and starts a new three-window verification under the same operation. Departing
 processes and their storage remain available for the
 [guarded removal workflow](../../docs/design/multi-raft/fleet-operations/operator-workflows.md#evacuate-and-permanently-remove-a-node).
+
+### Exercise online scale-in through shutdown
+
+Use a fresh isolated five-node Counter deployment with at least four groups
+and spare capacity for movement and repair. For a separate Colima profile,
+append four to eight lowercase hexadecimal digits to `cellar-si`. Use its
+`COLIMA_HOME` throughout the run. Pass the matching `--context` and explicit
+`--backing-disk` to provision. The runner checks the SSH and Docker Engine
+identities before allocating storage. Keep all containers protected from
+outside lifecycle actions. Only the driver may send traffic in this profile.
+
+```sh
+python3 tools/perf/raft_fleet_operations.py admit --run "$RUN"
+python3 tools/perf/raft_fleet_operations.py seed --run "$RUN"
+python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 1 2 3 4
+```
+
+This last command consents to stopping the original boots outside the keep
+set. Run it once in place of the placement-only `scale-in` command. On six
+nodes, first complete scale-out. A second invocation with identical arguments
+resumes the saved parent. The command writes and reads counters through
+surviving ingress before, between and after turns. It verifies the three
+placement windows after removal. Each command has a durable intent and a
+bounded retry horizon. An unresolved expired command blocks this run.
+
+Retain the run directory privately. The completion report includes the
+catalog receipts, observed successful exits, stable voter windows, management
+failures and final counter reads pinned to all three voters of each cell.
+The runner records the report before failing the strict continuity gate if
+any completed command receipt contains a foreground retry. An interrupted
+request can lack a receipt, so also retain the ingress logs for the whole run.
+The runner retains exited containers and data volumes, and never
+issues a forced stop. A successful run demonstrates functional reconciliation
+under intermittent foreground probes. It cannot establish continuous
+availability, a latency bound, independent host failure tolerance or EC2
+termination safety.
 
 ### Measure the scale-out
 

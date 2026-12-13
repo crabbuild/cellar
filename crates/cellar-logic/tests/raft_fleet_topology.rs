@@ -897,3 +897,153 @@ fn topology_binds_opaque_group_ids_to_their_namespace() {
         view.groups.iter().map(|g| g.scope).collect::<BTreeSet<_>>()
     );
 }
+
+#[test]
+fn scale_in_batches_are_disjoint_and_preserve_every_prefix() {
+    let triples = [[0, 1, 2], [3, 4, 5], [0, 6, 7], [8, 9, 10]];
+    let (mut view, _) = fixture(12, &triples);
+    for n in &mut view.nodes[..6] {
+        n.keep = false;
+    }
+    let plan = preview_scale_in(&view, policy(), 101, 4).unwrap();
+    verify_scale_in(&view, policy(), 101, 4, &plan).unwrap();
+    for fault in 0..6 {
+        let mut forged = plan.clone();
+        match fault {
+            0 => {
+                forged.repairs.pop();
+            }
+            1 => {
+                forged.batches.remove(0);
+            }
+            2 => forged.peaks[0].resources.memory_bytes -= 1,
+            3 => forged.batches[0].moves[0].target.boot = [1; 16],
+            4 => forged.repairs[0].replacement = forged.repairs[0].failed,
+            _ => forged.revision = [1; 32],
+        }
+        assert!(verify_scale_in(&view, policy(), 101, 4, &forged).is_err());
+    }
+    let mut current: BTreeMap<_, _> = view.groups.iter().map(|g| (g.scope, g.voters)).collect();
+    let mut paths = vec![current.clone()];
+    for batch in &plan.batches {
+        assert!(!batch.moves.is_empty() && batch.moves.len() <= 4);
+        let mut touched = BTreeSet::new();
+        for m in &batch.moves {
+            let voters = current.get_mut(&m.group).unwrap();
+            for n in *voters {
+                assert!(touched.insert(n));
+            }
+            let target = m.target.node.node;
+            assert!(touched.insert(target));
+            assert!(view
+                .nodes
+                .iter()
+                .any(|n| n.ledger.scope == m.target && n.keep));
+            *voters
+                .iter_mut()
+                .find(|v| **v == m.source.node.node)
+                .unwrap() = target;
+        }
+        paths.push(current.clone());
+    }
+    for target in &plan.assignments {
+        assert_eq!(current[&target.group], target.voters);
+    }
+    for path in paths {
+        for (group, voters) in path {
+            for failed in voters {
+                let repair = plan
+                    .repairs
+                    .iter()
+                    .find(|r| r.group == group && r.failed == failed)
+                    .unwrap();
+                assert!(!voters.contains(&repair.replacement));
+                assert!(!current[&group].contains(&repair.replacement));
+            }
+        }
+    }
+    let mut old = view.clone();
+    old.complete = false;
+    assert_eq!(
+        preview_scale_in(&old, policy(), 101, 4),
+        Err(TopologyError::Incomplete)
+    );
+    let mut small = policy();
+    small.max_work = 1;
+    assert_eq!(
+        preview_scale_in(&view, small, 101, 4),
+        Err(TopologyError::SearchExhausted)
+    );
+    view.nodes.reverse();
+    view.groups.reverse();
+    assert_eq!(preview_scale_in(&view, policy(), 101, 4).unwrap(), plan);
+}
+
+#[test]
+fn concurrent_repair_charges_are_summed_per_failed_host() {
+    let (mut view, _) = fixture(5, &[[0, 1, 2], [0, 1, 2]]);
+    view.nodes[4].keep = false;
+    // One spare. Either repair fits in isolation, both together exceed the
+    // remaining memory after the ledger's fixed reserve.
+    view.nodes[3].ledger.policy.capacity.memory_bytes = 40;
+    assert!(matches!(
+        preview_scale_in(&view, policy(), 101, 2),
+        Err(TopologyError::RecoveryUnproven(_))
+    ));
+    view.nodes[3].ledger.policy.capacity.memory_bytes = 41;
+    let plan = preview_scale_in(&view, policy(), 101, 2).unwrap();
+    assert_eq!(plan.peaks[3].resources.memory_bytes, 41);
+}
+
+#[test]
+fn sparse_scale_in_large_fleets() {
+    let (template, _) = fixture(5, &[[0, 1, 2]]);
+    for (total, keep) in [
+        (10, 5),
+        (20, 10),
+        (50, 25),
+        (100, 50),
+        (200, 100),
+        (500, 250),
+        (10_000, 8_000),
+        (10_000, 5_000),
+    ] {
+        let id = |n: usize| ((n + 1) as u128).to_be_bytes();
+        let mut view = template.clone();
+        view.nodes = (0..total)
+            .map(|n| {
+                let mut host = template.nodes[0].clone();
+                let mut scope = host.ledger.scope;
+                scope.node.node = NodeId::new(id(n)).unwrap();
+                scope.node.disk = DiskLineage::new(id(n)).unwrap();
+                scope.engine = EngineInstanceId::new(id(n)).unwrap();
+                host.ledger.scope = scope;
+                host.ledger.sample.scope = scope;
+                host.ledger.sample.physical = resources(3, 30, 30);
+                host.host = format!("host-{n}");
+                host.zone = format!("zone-{}", n % 5);
+                host.keep = n < keep;
+                host
+            })
+            .collect();
+        view.groups = (0..total)
+            .map(|n| {
+                let mut group = template.groups[0].clone();
+                group.scope.group = GroupId::new(id(n)).unwrap();
+                group.voters =
+                    [n, (n + 1) % total, (n + 2) % total].map(|i| NodeId::new(id(i)).unwrap());
+                group.occupied = group.voters.to_vec();
+                group
+            })
+            .collect();
+        let plan = preview_scale_in(&view, policy(), 101, 32).unwrap();
+        verify_scale_in(&view, policy(), 101, 32, &plan).unwrap();
+        let moves: usize = plan.batches.iter().map(|b| b.moves.len()).sum();
+        assert_eq!(moves, 3 * (total - keep));
+        assert_eq!(plan.repairs.len(), 3 * total + moves);
+        assert_eq!(plan.assignments.len(), total);
+        assert!(plan.search_work <= 50 * total as u64);
+        assert!(plan.batches.iter().all(|b| b.moves.len() <= 32));
+        assert!(plan.batches.iter().any(|b| b.moves.len() > 1) || total <= 20);
+    }
+}

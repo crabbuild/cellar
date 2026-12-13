@@ -21,7 +21,7 @@ import time
 from raft_run import ROOT, RUSTFS, read_json, request, require, validate_profile, verify_image
 from run import create_bucket
 from raft_groups import Layout, MAX_OCCUPANCY
-from raft_fleet_storage import Storage, TMPFS_BYTES, validate_storage
+from raft_fleet_storage import Storage, TMPFS_BYTES, lab_profile, validate_storage
 
 LABEL = 'io.cellar.fleet.lab'
 
@@ -49,7 +49,7 @@ def sync_existing(path):
 
 
 def engine(context, failure_directory=None):
-    require(context == 'colima-cellar-raft-perf', 'use the dedicated cellar-raft-perf profile')
+    lab_profile(context)
 
     def docker(*args):
         result = subprocess.run(['docker', '--context', context, *args],
@@ -152,7 +152,8 @@ def provision(args):
     docker = engine(args.context, root)
     try:
         storage = Storage(docker, save_new, root, prefix, label, args.image, policy,
-                          args.backing_disk, args.host_backing, nodes_on_vm_root=args.nodes_on_vm_root)
+                          args.backing_disk, args.host_backing, nodes_on_vm_root=args.nodes_on_vm_root,
+                          context=args.context)
         storage.prepare()
         # Docker copies bytes from the client host. A host bind mount would
         # instead resolve inside Colima, where external workspace volumes may

@@ -2,6 +2,8 @@
 
 # Facet images on shared groups
 
+Purpose: Define compound cell images, execution ownership and recovery for nested facet databases.
+
 Registered commands, committed queries and native shared-group
 [`Context::facets`](primitive-acceptance-cases.md#12-primitives_stateless_bindings_and_ephemeral_resources)
 use the same durable child databases.

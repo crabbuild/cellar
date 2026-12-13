@@ -146,9 +146,10 @@ class Run:
                     and volume['Options'] == {'type': 'ext4', 'device': record['device'], 'o': 'rw,nodiscard'},
                     'storage volume binding changed')
             binding = json.loads(Storage.guest(None, 'sudo', 'losetup', '--list', '--json',
-                                 '--output', 'NAME,BACK-FILE', record['device']))
+                                 '--output', 'NAME,BACK-FILE', record['device'], context=self.report['context']))
             loop_binding(binding, record['device'], record['backing'])
-            require(Storage.guest(None, 'sudo', 'blkid', '-s', 'UUID', '-o', 'value', record['device'])
+            require(Storage.guest(None, 'sudo', 'blkid', '-s', 'UUID', '-o', 'value', record['device'],
+                                  context=self.report['context'])
                     == record['uuid'], 'storage filesystem identity changed')
             block, total, available = [int(n) for n in self.docker('exec', cid, 'stat', '-f',
                                         '-c', '%S %b %a', destination).split()]
@@ -495,17 +496,20 @@ class Run:
         return result
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('admit', 'seed', 'scale-out', 'scale-in'))
+    parser.add_argument('mode', choices=('admit', 'seed', 'scale-out', 'scale-in', 'online-scale-in'))
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--keep', type=int, nargs='+')
     parser.add_argument('--interrupt-controller', action='store_true')
     args = parser.parse_args()
-    if (args.mode == 'scale-in') != (args.keep is not None):
+    if (args.mode in ('scale-in', 'online-scale-in')) != (args.keep is not None):
         parser.error('--keep is required for scale-in only')
     if args.interrupt_controller and args.mode != 'scale-out':
         parser.error('--interrupt-controller applies only to scale-out')
     run = Run(args.run)
-    if args.mode == 'scale-in':
+    if args.mode == 'online-scale-in':
+        from raft_fleet_scale_in import execute
+        execute(run, scale_in_keep(args.keep))
+    elif args.mode == 'scale-in':
         run.scale_in(args.keep)
     elif args.mode == 'scale-out':
         run.scale_out(args.interrupt_controller)
