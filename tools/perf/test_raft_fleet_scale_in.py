@@ -9,13 +9,23 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_fleet_scale_in import (check_receipts, command_id, confirm_exit, counter, exercise, foreground,
+from raft_fleet_scale_in import (check_receipts, command_id, confirm_exit, counter, execute, exercise, foreground,
                                  management_report, node_id, overlap_report, reconcile, retry_report,
                                  verify_replicas, verify_versions)
 from raft_fleet_storage import lab_profile
 
 
 class ScaleInTests(unittest.TestCase):
+    def test_leader_preflight_rejects_follower_before_any_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Mock(root=Path(directory), report={}, policy={'nodes': 5})
+            with patch('raft_fleet_handoff.departing_leader', side_effect=ValueError('no leader')), \
+                    self.assertRaisesRegex(ValueError, 'no leader'):
+                execute(run, [1, 2, 3, 5], require_leader=True)
+            run.command.assert_not_called()
+            run.install_origins.assert_not_called()
+            self.assertEqual(list(run.root.iterdir()), [])
+
     def test_management_report_separates_archive_wait_from_unknown_outcomes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

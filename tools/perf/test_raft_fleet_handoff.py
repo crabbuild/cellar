@@ -45,16 +45,19 @@ class HandoffTests(unittest.TestCase):
     def test_witness_ignores_unavailable_and_leaderless_samples(self):
         done = Mock(spec=Event)
         done.is_set.return_value = False
+        seeding = {**self.old, 'learners': [6]}
         with patch('raft_fleet_handoff.sample', side_effect=[
-                self.old, None, {'leader': None, 'term': 4}, self.new]) as sample:
+                self.old, seeding, None, {'leader': None, 'term': 4}, self.new]) as sample:
             observed = handoff.watch(self.run_lab, self.old, self.deadline, done)
-            self.assertTrue(all(call.args[1] == 1 for call in sample.call_args_list))
-            self.assertEqual(observed, {'before': self.old, 'after': self.new, 'missed': 1})
+            self.assertEqual([call.args[1] for call in sample.call_args_list], [1, 4, 1, 1, 1])
+            self.assertEqual(observed, {'seeding': seeding, 'before': self.old, 'after': self.new, 'missed': 1})
 
     def test_only_pairs_on_the_moving_group_bracket_the_change(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            observed = {'before': {'started_ns': 40}, 'after': {**self.new, 'finished_ns': 60}}
+            observed = {'before': {'started_ns': 40}, 'seeding': {**self.old, 'learners': [6],
+                                                                    'started_ns': 36, 'finished_ns': 38},
+                        'after': {**self.new, 'started_ns': 55, 'finished_ns': 60}}
 
             def coverage():
                 return handoff.coverage(root, 'k', self.layout, self.old, observed, self.new,
@@ -70,6 +73,12 @@ class HandoffTests(unittest.TestCase):
             self.assertIsNone(coverage())
             pair(0, 3, 70, 80)
             self.assertEqual(coverage()['pairs_after'], 1)
+            seeding = observed['seeding']
+            observed['seeding'] = {**seeding, 'learners': [7]}
+            self.assertIsNone(coverage())
+            observed['seeding'] = None
+            self.assertIsNone(coverage())
+            observed['seeding'] = seeding
             observed['after']['leader'] = 5
             with self.assertRaises(ValueError):
                 coverage()
