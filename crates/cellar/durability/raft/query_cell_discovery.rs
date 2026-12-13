@@ -6,6 +6,14 @@ use crate::raft::storage::LogError;
 use cellar_logic::consensus::{MemberId, NodeId};
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+pub(crate) struct CellQueryCandidates {
+    pub members: Vec<MemberId>,
+    pub leader: Option<MemberId>,
+    /// A weak identity keeps observations from pinning or crossing a route replacement.
+    pub view: std::sync::Weak<GroupRoute>,
+}
+
 impl RaftTransport {
     pub(crate) fn cell_query_route_limit(&self) -> usize {
         self.handle.0.options.max_groups
@@ -63,7 +71,7 @@ impl RaftTransport {
         local: Option<MemberId>,
         observed_leader: Option<MemberId>,
         prefer_leader: bool,
-    ) -> Result<Vec<MemberId>, TransportError> {
+    ) -> Result<CellQueryCandidates, TransportError> {
         let state = &self.handle.0;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
@@ -119,7 +127,11 @@ impl RaftTransport {
         for peer in &view.peers {
             push(peer.replica.member);
         }
-        Ok(members)
+        Ok(CellQueryCandidates {
+            members,
+            leader,
+            view: Arc::downgrade(&view),
+        })
     }
 
     /// Install trusted read destinations for a group without a local consensus

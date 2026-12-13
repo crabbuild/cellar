@@ -60,6 +60,12 @@ pub(super) async fn check(
         ],
         &[("x-query-timeout-ms", "0")],
         &[("x-query-timeout-ms", "5001")],
+        &[("x-query-routing", "unknown")],
+        &[("x-query-routing", "adaptive"), ("x-query-members", "1")],
+        &[
+            ("x-query-routing", "adaptive"),
+            ("x-leader-fallback", "true"),
+        ],
         &[("x-query-members", "1,1")],
         &[("x-query-members", "0")],
         &[("x-query-members", "01")],
@@ -139,6 +145,21 @@ pub(super) async fn check(
                 )?;
             }
         }
+        let adaptive = http::Web::send(
+            client
+                .get(&url)
+                .header("x-query-routing", "adaptive")
+                .header("x-read-consistency", "at-least")
+                .header("x-min-version", token),
+            format!("adaptive query axum={axum}"),
+        )
+        .await?
+        .success()?;
+        http::value(&adaptive, "one", 0)?;
+        ensure!(
+            adaptive["index"].as_u64().context("adaptive index")?
+                >= original.witness.position.index.get()
+        );
         let stale = http::Web::send(
             client
                 .get(&url)

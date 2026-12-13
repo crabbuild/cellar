@@ -295,7 +295,11 @@ impl Resolution {
                     let member = group.identity().member;
                     let current_member = match group.read() {
                         Ok(cache) => {
-                            if new_route && matches!(self.options.routing, QueryRouting::Automatic)
+                            if new_route
+                                && matches!(
+                                    self.options.routing,
+                                    QueryRouting::Automatic | QueryRouting::Adaptive
+                                )
                             {
                                 let vote = cache.hard_state.vote;
                                 if cache.conf_state.voters.contains(&vote)
@@ -368,8 +372,10 @@ impl Resolution {
             // A local replica that knows no leader is the retained-restart
             // case, where the routing hint may name a member that will not
             // campaign. Only a group status read decides this; it grants nothing.
-            let leaderless = matches!(self.options.routing, QueryRouting::Automatic)
-                && local.is_some()
+            let leaderless = matches!(
+                self.options.routing,
+                QueryRouting::Automatic | QueryRouting::Adaptive
+            ) && local.is_some()
                 && self
                     .owner
                     .handle
@@ -457,7 +463,7 @@ impl Resolution {
         match &self.options.routing {
             QueryRouting::Local => Ok(local.into_iter().collect()),
             QueryRouting::Replicas { members, .. } => Ok(members.clone()),
-            QueryRouting::Automatic => {
+            QueryRouting::Automatic | QueryRouting::Adaptive => {
                 let transport = &self.owner.handle.core.transport;
                 let mut members =
                     match transport.cell_query_candidates(route, 8, local, None, false) {
@@ -470,12 +476,15 @@ impl Resolution {
                                 .map_err(CellDispatchError::runtime)?;
                             transport
                                 .cell_query_candidates(route, 8, local, None, false)
+                                .map(|plan| plan.members)
                                 .map_err(CellDispatchError::transport)
                         }
                         Err(crate::raft::transport::TransportError::UnknownGroup) => {
                             Ok(local.into_iter().collect())
                         }
-                        result => result.map_err(CellDispatchError::transport),
+                        result => result
+                            .map(|plan| plan.members)
+                            .map_err(CellDispatchError::transport),
                     }?;
                 // The last durable vote is only a liveness hint. On retained
                 // startup its candidate can start the ordinary election before
@@ -533,7 +542,7 @@ fn attempt_slice(
         QueryRouting::Replicas {
             attempt_timeout, ..
         } => (attempt_timeout.as_millis() as u64).min(remaining),
-        QueryRouting::Automatic => {
+        QueryRouting::Automatic | QueryRouting::Adaptive => {
             let share = remaining
                 / u64::from(max_attempts.saturating_sub(ordinal).saturating_add(1)).max(1);
             if leaderless && ordinal < max_attempts {

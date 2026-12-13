@@ -13,11 +13,16 @@ use std::time::Duration;
 pub enum CellQueryRouting {
     #[default]
     Local,
-    /// Prefer the active local replica, then try trusted group destinations.
+    /// Prefer the observed leader for linearizable reads and the active local
+    /// replica for other reads, then try trusted group destinations.
     /// The first reader keeps the original deadline while a serial fallback
     /// lane can rescue a stalled replica. At most two waiters run concurrently;
     /// both consume the original attempt budget and destination admission.
     Automatic,
+    /// Prefer responsive followers and spread concurrent reads over trusted
+    /// replicas. Preserves the original consistency, deadline and retry budget.
+    /// Name discovery retains automatic routing.
+    Adaptive,
     /// One to eight distinct members; attempt_timeout is positive and no larger
     /// than the original timeout. Missing leader advice never grants authority.
     Replicas {
@@ -55,6 +60,7 @@ impl CellQueryRouting {
         match self {
             Self::Local => hash.update([0]),
             Self::Automatic => hash.update([2]),
+            Self::Adaptive => hash.update([3]),
             Self::Replicas {
                 members,
                 attempt_timeout,

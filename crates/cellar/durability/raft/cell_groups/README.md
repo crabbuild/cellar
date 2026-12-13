@@ -8,6 +8,51 @@ these owners. A stored root or local attachment is not fresh quorum authority.
 See the [delivery status](../../../../../docs/design/multi-raft/cell-groups/remaining-work.md)
 for the remaining public fleet and backend qualification gates.
 
+## Adaptive query routing
+
+Use `QueryRouting::Adaptive` for registered read-only queries. The SDK default
+remains `Automatic`. Compare both with the same consistency and workload.
+The [RF3 and RF5 benchmark](../../../../../docs/design/multi-raft/cell-groups/adaptive-reads.md)
+includes point reads, CPU-intensive SQL and concurrent quorum writes.
+
+```rust
+let options = QueryOptions {
+    routing: QueryRouting::Adaptive,
+    ..QueryOptions::default()
+};
+let read = cell.query(invocation, &contract, input, options).await?;
+```
+
+The default consistency is linearizable. A follower obtains its own fresh
+ReadIndex proof, waits for local apply and runs SQL on the selected image.
+For read-your-writes, set `consistency` to
+`QueryConsistency::AtLeast(receipt.version_token.clone())`. The version floor,
+stale-read policy, original invocation deadline and attempt limit apply at
+every destination. Commands still require leader authority. Name resolution
+uses ordinary automatic discovery.
+
+Each ingress ranks the trusted group members by measured first-attempt latency
+and its own outstanding first attempts. It counts the observed leader as having
+one extra request to reserve capacity for commands. Unsampled idle replicas get
+a turn, with followers first. A fast leader can still win. Separate histories
+for quorum and non-quorum reads expire latency estimates after five seconds.
+A retryable refusal or a fallback beating a stalled attempt deprioritizes the
+first destination for 250 ms. These are local observations. There is no extra
+cluster telemetry exchange. A replaced transport view starts cold.
+
+The existing serial fallback lane can start earlier for a slow first attempt,
+after four times its smoothed latency (10 ms floor, 100 ms before sampling)
+or the ordinary deadline share, whichever comes first. This can duplicate read
+work. Cheap, uncontended reads can be faster with automatic routing, particularly
+when the leader is local. Monitor `served_by`, read tail latency and command
+latency before enabling it broadly.
+
+For a fixed standalone five-voter Raft group, set the namespace's
+`voters` to `VoterPolicy::FiveVoters` at creation and supply five distinct
+voters. A majority is three. The immutable catalog root distinguishes that
+policy from RF3. Existing RF3 namespaces keep their original encoding. Managed
+placement, repair and fleet lifecycle operations still require RF3.
+
 ## SDK routing, reads and receipt inspection
 
 Command, query and leader-probe responses include bounded optional advice sampled

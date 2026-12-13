@@ -101,7 +101,8 @@ portable proof. A token does not grant access without the bearer credential.
 | `x-min-version` | A returned `version_token`; required for `at-least`, rejected for other modes |
 | `x-read-policy` | Stale reads only: `recent-source` (default) or explicitly `disconnected-historical`, which has no age bound |
 | `x-query-timeout-ms` | Total query budget, 1–5000 ms; default 5000 |
-| `x-query-members` | Up to eight distinct nonzero member IDs in priority order, comma separated without spaces. Omission uses SDK routing, which prefers an observed leader for linearizable reads and a local replica for other modes |
+| `x-query-routing` | `adaptive` chooses a responsive replica with a preference for followers. Omit this header when specifying members, per-attempt timeouts or leader fallback. |
+| `x-query-members` | Up to eight distinct nonzero member IDs in priority order, comma separated without spaces. With neither routing header, the SDK prefers an observed leader for linearizable reads and a local replica for other modes. |
 | `x-query-attempt-ms` | Requires members; 1–total budget, default the smaller of 250 ms and the total budget |
 | `x-leader-fallback` | Requires members; `true` to try one untried leader hint after candidates, or `false` (default) |
 
@@ -119,6 +120,12 @@ version_token=$(printf '%s\n' "$receipt" | jq -er '.version_token')
 curl -fsS 'http://127.0.0.1:9912/counters/one' -H "Authorization: Bearer $token" \
   -H 'x-read-consistency: at-least' -H "x-min-version: $version_token"
 ```
+
+Add `-H 'x-query-routing: adaptive'` to the GET to opt into adaptive routing.
+Inspect `served_by` to see where the query executed. Keep `x-min-version` for
+read-your-writes. For a fresh quorum read, omit both consistency and minimum
+headers. The [routing guide](../../crates/cellar/durability/raft/cell_groups/README.md#adaptive-query-routing)
+describes the trade-offs.
 
 The Axum query waits for the receipt's version or returns an error. A
 `linearizable` read requires a fresh ReadIndex proof and a live majority.

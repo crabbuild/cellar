@@ -36,12 +36,13 @@ enum Operation {
     Query(QueryOptions, Option<ProposalId>),
 }
 
-const READ_HEADERS: [&str; 8] = [
+const READ_HEADERS: [&str; 9] = [
     "x-query-id",
     "x-read-consistency",
     "x-min-version",
     "x-read-policy",
     "x-query-timeout-ms",
+    "x-query-routing",
     "x-query-members",
     "x-query-attempt-ms",
     "x-leader-fallback",
@@ -89,7 +90,13 @@ pub(crate) fn read_options(headers: &[(String, String)]) -> Result<QueryOptions>
     let members = header(headers, "x-query-members")?;
     let attempt = header(headers, "x-query-attempt-ms")?;
     let fallback = header(headers, "x-leader-fallback")?;
-    let routing = if let Some(members) = members {
+    let routing = if let Some(policy) = header(headers, "x-query-routing")? {
+        ensure!(
+            policy == "adaptive" && members.is_none() && attempt.is_none() && fallback.is_none(),
+            "adaptive routing cannot be combined with a member plan"
+        );
+        QueryRouting::Adaptive
+    } else if let Some(members) = members {
         let mut selected = Vec::new();
         let mut unique = BTreeSet::new();
         for value in members.split(',').take(9) {
@@ -133,7 +140,7 @@ pub(crate) fn read_options(headers: &[(String, String)]) -> Result<QueryOptions>
         stale_policy,
         max_attempts: match &routing {
             QueryRouting::Local => 1,
-            QueryRouting::Automatic => defaults.max_attempts,
+            QueryRouting::Automatic | QueryRouting::Adaptive => defaults.max_attempts,
             QueryRouting::Replicas {
                 members,
                 leader_fallback,

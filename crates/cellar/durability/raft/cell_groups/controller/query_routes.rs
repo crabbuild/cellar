@@ -9,7 +9,7 @@ use crate::raft::cell_groups::{
 };
 use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::raft::storage::LogError;
-use crate::raft::transport::TransportError;
+use crate::raft::transport::{CellQueryCandidates, TransportError};
 use cellar_logic::consensus::{CommandFailure, MemberId};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -26,6 +26,7 @@ enum QueryWinner {
 /// by its fallback. Keep its existing response/admission until that same future
 /// confirms a route, then validate the original ticket before returning it.
 struct QueryHandoff {
+    adaptive_primary: Option<MemberId>,
     routing: AtomicBool,
     response: Mutex<Option<CellQueryResponse>>,
     attempt: crate::raft::cell_groups::CellRouteAttempt,
@@ -109,7 +110,7 @@ pub(super) async fn execute(
     invocation.validate_minimum().await?;
     let (members, attempt_timeout, leader_fallback) = match invocation.routing() {
         CellQueryRouting::Local => return destination.local(invocation, options, permit).await,
-        CellQueryRouting::Automatic => {
+        CellQueryRouting::Automatic | CellQueryRouting::Adaptive => {
             return destination.automatic(invocation, options, permit).await;
         }
         CellQueryRouting::Replicas {
@@ -208,7 +209,7 @@ impl Destination<'_> {
         maximum: usize,
         deadline: u64,
         prefer_leader: bool,
-    ) -> Result<Option<Vec<MemberId>>, Error> {
+    ) -> Result<Option<CellQueryCandidates>, Error> {
         match self
             .transport
             .cell_query_candidates(route, maximum, None, None, prefer_leader)
@@ -230,6 +231,21 @@ impl Destination<'_> {
         }
     }
 
+    fn observe(
+        &self,
+        sample: Option<adaptive::Sample<'_>>,
+        result: &Result<CellQueryResponse, Error>,
+    ) {
+        if result.as_ref().is_err_and(|error| !retryable(error)) {
+            return;
+        }
+        if let Some(sample) = sample {
+            if let Ok(now) = self.shared.domain.mono_us() {
+                sample.finish(now, result.is_ok());
+            }
+        }
+    }
+
     async fn automatic(
         &self,
         invocation: &mut CellQueryInvocation,
@@ -241,7 +257,8 @@ impl Destination<'_> {
             .ok_or(Error::Invalid("missing route"))?;
         let route = attempt.route().clone();
         let ordinal = usize::from(attempt.ordinal());
-        let members = match self
+        let adaptive = matches!(invocation.routing(), CellQueryRouting::Adaptive);
+        let mut plan = match self
             .members(
                 invocation,
                 &route,
@@ -256,11 +273,11 @@ impl Destination<'_> {
             // original deadline, as the park fence requires of a read.
             Err(error) if retryable(&error) => {
                 trace_failed_attempt("primary", None, ordinal, &error);
-                Vec::new()
+                CellQueryCandidates::default()
             }
             Err(error) => return Err(error),
         };
-        if members.len() < 2 || ordinal >= invocation.maximum_attempts() {
+        if plan.members.len() < 2 || (!adaptive && ordinal >= invocation.maximum_attempts()) {
             return self
                 .automatic_from(invocation, options, permit, None, 0, None)
                 .await;
@@ -270,8 +287,35 @@ impl Destination<'_> {
             .domain
             .mono_ms()
             .map_err(|_| Error::runtime(RuntimeError::Closed))?;
-        let tickets = (invocation.maximum_attempts() - ordinal + 1).min(members.len());
+        let mut sample = if adaptive {
+            let start = self
+                .shared
+                .domain
+                .mono_us()
+                .map_err(|_| Error::runtime(RuntimeError::Closed))?;
+            self.shared.adaptive.select(
+                route.history,
+                invocation.prefers_leader(),
+                &mut plan,
+                start,
+            )
+        } else {
+            None
+        };
+        let primary_member = plan.members[0];
+        if ordinal >= invocation.maximum_attempts() {
+            let result = self
+                .attempt(invocation, primary_member, options, permit)
+                .await
+                .and_then(|response| response.ok_or_else(superseded));
+            self.observe(sample, &result);
+            return result;
+        }
+        let tickets = (invocation.maximum_attempts() - ordinal + 1).min(plan.members.len());
         let delay = (invocation.deadline_ms().saturating_sub(now) / tickets as u64).max(1);
+        let delay = sample
+            .as_ref()
+            .map_or(delay, |sample| delay.min(sample.hedge_ms()));
         let timer = self
             .shared
             .domain
@@ -282,16 +326,17 @@ impl Destination<'_> {
         // while a bounded serial fallback lane can rescue a stalled replica.
         let execution = invocation.take_execution()?;
         let handoff = QueryHandoff {
+            adaptive_primary: adaptive.then_some(primary_member),
             routing: AtomicBool::new(false),
             response: Mutex::new(None),
             attempt: execution.attempt().clone(),
         };
-        let primary_member = members[0];
         let (primary_options, primary_permit) = (options.clone(), permit.clone());
-        let mut primary = Box::pin(async move {
+        let mut primary = Box::pin(async {
             let result = self
                 .execute_snapshot(execution, primary_member, primary_options, primary_permit)
                 .await;
+            self.observe(sample.take(), &result);
             if let Err(error) = &result {
                 trace_failed_attempt("primary", Some(primary_member), ordinal, error);
             }
@@ -314,7 +359,7 @@ impl Destination<'_> {
                     options,
                     permit,
                     Some(route.history),
-                    1,
+                    usize::from(!adaptive),
                     Some(&handoff),
                 )
                 .await
@@ -339,7 +384,7 @@ impl Destination<'_> {
                     }
                     result = fallback.as_mut() => {
                         if result.as_ref().err().is_some_and(wait_for_primary) {
-                            QueryWinner::Primary(primary.await)
+                            QueryWinner::Primary(primary.as_mut().await)
                         } else {
                             QueryWinner::Fallback(result)
                         }
@@ -347,6 +392,14 @@ impl Destination<'_> {
                 },
             }
         };
+        drop(primary);
+        // A fallback that beats a still-pending primary is also a latency
+        // signal. Dropping the whole invocation carries no such observation.
+        if let Some(sample) = sample {
+            if let Ok(now) = self.shared.domain.mono_us() {
+                sample.finish(now, false);
+            }
+        }
         match outcome {
             QueryWinner::Primary(result) => {
                 let response = result?;
@@ -366,7 +419,7 @@ impl Destination<'_> {
         route: &cellar_logic::cell_group::GroupRoute,
         maximum: usize,
         deadline: u64,
-    ) -> Result<Option<Vec<MemberId>>, Error> {
+    ) -> Result<Option<CellQueryCandidates>, Error> {
         // Retained obsolete logs are physical debt, not serving replicas.
         let local = match self.runtime.log().cell_group(&route.history) {
             Ok(group)
@@ -381,13 +434,22 @@ impl Destination<'_> {
             Ok(_) | Err(LogError::NotFound) => None,
             Err(error) => return Err(Error::runtime(RuntimeError::Storage(error))),
         };
+        // Rank the whole placement even with a one-ticket budget. Discovery
+        // does not spend attempts; execution still consumes the original bank.
+        let adaptive = matches!(invocation.routing(), CellQueryRouting::Adaptive);
+        let maximum = if adaptive { 32 } else { maximum };
         if let Some(local) = local {
-            self.local_members(invocation, route, local, false)
+            self.local_members(invocation, route, local, maximum)
                 .await
                 .map(Some)
         } else {
-            self.router_members(route, maximum, deadline, invocation.prefers_leader())
-                .await
+            self.router_members(
+                route,
+                maximum,
+                deadline,
+                adaptive || invocation.prefers_leader(),
+            )
+            .await
         }
     }
 
@@ -396,11 +458,13 @@ impl Destination<'_> {
         invocation: &CellQueryInvocation,
         route: &cellar_logic::cell_group::GroupRoute,
         local: MemberId,
-        tried_locality: bool,
-    ) -> Result<Vec<MemberId>, Error> {
+        maximum: usize,
+    ) -> Result<CellQueryCandidates, Error> {
         // Ordinary caught-up local reads need neither a leader observation nor
         // consensus work. Status is advisory and does not wake parked groups.
-        let leader = if invocation.prefers_leader() || tried_locality {
+        let leader = if invocation.prefers_leader()
+            || matches!(invocation.routing(), CellQueryRouting::Adaptive)
+        {
             let timer = self
                 .shared
                 .domain
@@ -420,16 +484,20 @@ impl Destination<'_> {
         };
         match self.transport.cell_query_candidates(
             route,
-            invocation.maximum_attempts(),
+            maximum,
             Some(local),
             leader,
             invocation.prefers_leader(),
         ) {
             // A local proof remains available while no physical send view is
             // installed. Missing routing metadata never grants remote access.
-            Err(TransportError::UnknownGroup) => Ok(vec![local]),
+            Err(TransportError::UnknownGroup) => Ok(CellQueryCandidates {
+                members: vec![local],
+                ..Default::default()
+            }),
             result => {
-                let mut members = result.map_err(Error::transport)?;
+                let mut plan = result.map_err(Error::transport)?;
+                let members = &mut plan.members;
                 // A linearizable read prefers the current leader (RO-10): the
                 // candidate plan leads with it, and trusted followers remain
                 // fallbacks within the same deadline and attempt bank. Other
@@ -439,7 +507,7 @@ impl Destination<'_> {
                         members.swap(0, position);
                     }
                 }
-                Ok(members)
+                Ok(plan)
             }
         }
     }
@@ -509,7 +577,7 @@ impl Destination<'_> {
                 previous = Some(history);
             }
             let result = async {
-                let Some(members) = self
+                let Some(plan) = self
                     .members(
                         invocation,
                         &route,
@@ -521,6 +589,17 @@ impl Destination<'_> {
                     superseded_route = true;
                     return Err(superseded());
                 };
+                let mut members = plan.members;
+                // Re-discover before fallback, but never spend its first ticket
+                // on the same busy primary. A successor starts a new plan.
+                if let Some(first) = handoff
+                    .filter(|h| h.attempt.route().history == history)
+                    .and_then(|h| h.adaptive_primary)
+                {
+                    if members.len() > 1 {
+                        members.retain(|member| *member != first);
+                    }
+                }
                 if !members.is_empty() {
                     let index = next_member % members.len();
                     let member = members[index];
