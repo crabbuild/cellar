@@ -416,12 +416,19 @@ impl RaftCellsOperator<'_> {
         &self,
         history: GroupHistory,
     ) -> Result<RaftGroupHandle, crate::raft::completion::RuntimeError> {
+        use crate::raft::completion::RuntimeError;
+        // Discovery skips unassigned voters. A stopped log cannot establish
+        // absence, even when its last in-memory inventory is still retained.
         self.cells
             .handle
             .core
             .log
             .cell_group(&history)
-            .map_err(|_| crate::raft::completion::RuntimeError::NotFound)?;
+            .map_err(|error| match error {
+                LogError::NotFound => RuntimeError::NotFound,
+                LogError::Closed => RuntimeError::Closed,
+                other => RuntimeError::Storage(other),
+            })?;
         Ok(RaftGroupHandle {
             owner: self.cells.clone(),
             history,

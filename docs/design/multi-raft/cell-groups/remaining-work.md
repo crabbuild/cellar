@@ -46,6 +46,35 @@ bounds, callbacks, payload recovery, nested transactions, external fences,
 due work, receipt horizons and redeployment. Matrix expansion alone earns
 zero acceptance credit. Check it with `python3 tools/multi-raft/primitive_coverage.py check-catalog`.
 
+### Lifecycle checks based on `caeb17b5c`
+
+These are local nextest runs with real RF3 voters and fixture storage. They
+do not replace the single-revision gate records.
+
+- **CG-09 and CG-10.** A closed replica log now reports `Closed`. Only an
+  absent physical group reports `NotFound` at operator lookup. Seal admission
+  can repeat an unavailable inventory read twice against the same revision
+  within the original deadline. It retains the original sample ages and
+  rechecks the Fleet token before selection. The merge, capacity refusal,
+  trust catch-up and seal/cancel checks passed. The earlier group quarantine
+  and missing-group failures did not reproduce. An extent-backed run timed
+  out after a receiver reply while waiting for the sender to settle. The
+  fixture now waits for that reply before polling for linearizable settlement
+  within the same five seconds. Three of four untraced repetitions then
+  passed both modes, including two consecutive runs at normal priority.
+  One low-priority run timed out in CLI preparation before delivery. All
+  six nodes answered inspection with zero quarantines. The outcome of that
+  preparation request remains unconfirmed.
+- **CG-11.** Fanout exceeded the batch deadline after cell 51 on the base
+  revision. Each worker now reuses the confirmed operation and commit in one
+  catalog turn. Discovery drops fenced router hints once idle. The 15-node
+  run completed 64 cells per image mode with the original 60-second batch
+  deadline, two slots per node and three reserved recovery slots.
+- **CG-12.** Managed voter fixtures prepare Fleet authorization and listeners
+  before starting the node. A blocked Fleet read leaves the disk unopened.
+  Park admission, interrupted park, restart, leader loss, alarm and peer wake,
+  and fresh quorum checks passed in both image modes.
+
 ### Runtime changes in the qualification follow-up
 
 - **CG-13 recovery retries.** A directory operation identifies its routes.

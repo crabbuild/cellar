@@ -377,6 +377,35 @@ impl Fixture {
         generation: u8,
         candidate: Option<tokio::net::TcpListener>,
     ) -> Result<(RaftCellsConfig, RaftCellsServices)> {
+        self.config_for_root(&node.info().data_dir, mode, generation, candidate)
+            .await
+    }
+
+    /// Finish catalog reads, peer binding and TLS setup before starting the
+    /// lease-bearing actor. NodeRaft still verifies the actual locked root and
+    /// current Fleet authorization when the caller installs the host.
+    pub async fn start_voter(
+        &self,
+        directory: &Path,
+        mode: LogOpenMode,
+        generation: u8,
+    ) -> Result<(Node, RaftCellsConfig, RaftCellsServices)> {
+        let root = directory.canonicalize()?;
+        let (config, services) = self
+            .config_for_root(&root, mode, generation, None)
+            .await
+            .context("prepare Raft voter")?;
+        let node = self.start_node(&root).await?;
+        Ok((node, config, services))
+    }
+
+    async fn config_for_root(
+        &self,
+        directory: &Path,
+        mode: LogOpenMode,
+        generation: u8,
+        candidate: Option<tokio::net::TcpListener>,
+    ) -> Result<(RaftCellsConfig, RaftCellsServices)> {
         let cut = self
             .catalog
             .read(TIMEOUT)
@@ -460,13 +489,8 @@ impl Fixture {
         if self.declaration.namespace.image_storage == RaftImageStorage::Extents {
             host.extents = Some(Default::default());
         }
-        let mut log = ReplicaLogOptions::new(
-            node.info().data_dir.join("raft"),
-            peer.node,
-            peer.disk,
-            process,
-            mode,
-        );
+        let mut log =
+            ReplicaLogOptions::new(directory.join("raft"), peer.node, peer.disk, process, mode);
         log.max_groups = groups;
         if self.small_segments {
             log.target_file_bytes = 4096;

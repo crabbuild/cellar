@@ -19,6 +19,12 @@ pub(crate) struct ManagedTransitionExecution {
     pub(crate) identity: FleetRequestIdentity,
 }
 
+pub(crate) struct ActiveTransition<'a> {
+    pub(crate) consent: ManagedTransitionExecution,
+    pub(crate) directory: &'a RangeDirectory,
+    pub(crate) transition: ReopenedManagedCellGroupTransition,
+}
+
 fn key(operation: [u8; 16]) -> String {
     format!("transition-execution/{}", hex::encode(operation))
 }
@@ -113,11 +119,13 @@ impl FleetCatalog {
         .await
     }
 
-    /// One exact disruption-slot lookup, with no history or namespace scan.
-    pub(crate) async fn active_transition_execution(
+    /// Bind consent and the directory decision to one confirmed disruption
+    /// slot. Each voter polls this path even while waiting on other voters.
+    pub(crate) async fn active_transition_execution<'a>(
         &self,
+        directories: &'a [RangeDirectory],
         timeout: Duration,
-    ) -> Result<Option<ManagedTransitionExecution>> {
+    ) -> Result<Option<ActiveTransition<'a>>> {
         self.run(
             timeout,
             Box::pin(async {
@@ -142,7 +150,18 @@ impl FleetCatalog {
                 {
                     return Err(FleetCatalogError::Corrupt("transition execution consent"));
                 }
-                Ok(Some(record))
+                let Some(directory) = directories
+                    .iter()
+                    .find(|directory| directory.namespace().root_digest() == record.namespace)
+                else {
+                    return Ok(None);
+                };
+                let transition = self.reopen_confirmed_transition(directory, active).await?;
+                Ok(Some(ActiveTransition {
+                    consent: record,
+                    directory,
+                    transition,
+                }))
             }),
         )
         .await

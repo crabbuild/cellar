@@ -263,11 +263,19 @@ async fn stop_transfer_destination(
     pending_quorums: usize,
     active: bool,
 ) -> Result<()> {
+    let controller = RaftCellsOperator::new(host)
+        .resource_usage()
+        .host
+        .controller;
     ensure!(matches!(
         node.shutdown(ShutdownMode::Preserve).await?,
         NodeOutcome::Stopped(_)
     ));
     let report = RaftCellsOperator::new(host).close().await?;
+    ensure!(
+        controller.quarantined_groups == 0,
+        "transfer destination had a quarantined group before shutdown"
+    );
     ensure!(
         report.groups_total == expected
             && report.groups.len() == expected
@@ -302,14 +310,10 @@ async fn boot_archived_voter<R: AsRef<std::path::Path> + Send + 'static>(
     let domain = fixture.domain.clone();
     // Keep retained boot off the transition scenario's polling stack.
     let boot = domain.spawn(Box::pin(async move {
-        let node = start_node(
-            root.as_ref(),
-            fixture.application.clone(),
-            &fixture.spec.label,
-        )
-        .await?;
+        let (node, mut config, services) = fixture
+            .start_voter(root.as_ref(), mode, generation)
+            .await?;
         let result = Box::pin(async {
-            let (mut config, services) = fixture.config(&node, mode, generation).await?;
             crate::managed_fixture::archives::configure(&mut config);
             let peer = config.peers[0].clone();
             Box::pin(NodeRaft::new(&node).start_raft_cells(config, services))

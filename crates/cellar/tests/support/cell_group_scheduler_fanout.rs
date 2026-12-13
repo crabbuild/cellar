@@ -123,8 +123,19 @@ async fn diagnose(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
         );
         for route in &current {
             if let Ok(group) = RaftCellsOperator::new(host).group(route.history) {
+                let archive = group.archive_status().map(|status| {
+                    status.map(|s| {
+                        (
+                            s.attempts,
+                            s.stopped,
+                            s.error.is_some(),
+                            s.published
+                                .map(|marker| (marker.is_active(), marker.position())),
+                        )
+                    })
+                });
                 eprintln!(
-                    "fanout failure node={index} group={:?} status={:?}",
+                    "fanout failure node={index} group={:?} archive={archive:?} status={:?}",
                     route.history,
                     tokio::time::timeout(TIMEOUT, group.status()).await,
                 );
@@ -148,6 +159,28 @@ async fn diagnose(cluster: &ManagedCluster, rooted: bool) -> Result<()> {
             fixture.store.clone(),
             cluster.history.cluster,
         )?;
+        let Some(journal) = catalog
+            .reopen_managed_transition(&cluster.directory, operation, TIMEOUT)
+            .await?
+            .and_then(|transition| transition.journal)
+        else {
+            return Ok(());
+        };
+        eprintln!(
+            "fanout journal phase={:?} child_archives_selected={}",
+            journal.phase(),
+            journal.child_archives().is_some(),
+        );
+        if !matches!(
+            journal.phase(),
+            TransitionPhase::SealAuthorized
+                | TransitionPhase::Sealed
+                | TransitionPhase::Installed
+                | TransitionPhase::Archived
+        ) {
+            // Independent sealed replay is fenced after publication.
+            return Ok(());
+        }
         let root = tempfile::tempdir()?.keep();
         eprintln!(
             "retained failed fanout replay inventory: {}",

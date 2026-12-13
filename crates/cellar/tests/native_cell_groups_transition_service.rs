@@ -39,7 +39,7 @@ use cellar::fleet::management::{
 };
 use cellar::raft::hosting::{
     CellGroupRecoveryPool, CellRange, LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin,
-    NodeRaft, RaftCellsOperator,
+    NodeRaft, RaftCellsOperator, RuntimeError,
 };
 use cellar::raft::verification::cell_groups::{cell_routing_key, GroupHistory, TransitionPhase};
 use cellar::sdk::{consensus::*, *};
@@ -499,13 +499,26 @@ async fn exercise(
         }
     })
     .await?;
-    ensure!(
-        coordinator
-            .transition_status(&namespace, &request.operation_id, TIMEOUT)
-            .await?
-            .phase
-            == Some(TransitionPhase::Planned)
-    );
+    // The confirmed disruption slot already authenticates the operation
+    // and commit. A status poll must not walk those same index paths again.
+    let (status, reads) = catalog_fault::count_reads(coordinator.transition_status(
+        &namespace,
+        &request.operation_id,
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(status?.phase == Some(TransitionPhase::Planned));
+    ensure!(reads
+        .iter()
+        .any(|(key, n)| key.ends_with("/fleet/head") && *n == 1));
+    let mut pages = reads
+        .iter()
+        .filter(|(key, _)| key.contains("/fleet/objects/"));
+    ensure!(pages.clone().next().is_some() && pages.all(|(_, n)| *n == 1));
+    ensure!(matches!(
+        RaftCellsOperator::new(&cluster.hosts[3]).group(cluster.history),
+        Err(RuntimeError::NotFound)
+    ));
     ensure!(cluster.hosts[3..]
         .iter()
         .all(|host| RaftCellsOperator::new(host)
@@ -913,7 +926,7 @@ async fn exercise(
                     .group(cluster.history)?
                     .status()
                     .await,
-                Err(cellar::raft::hosting::RuntimeError::NotFound)
+                Err(RuntimeError::NotFound)
             ));
             ensure!(!RaftCellsOperator::new(host).is_closed());
         }
