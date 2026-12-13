@@ -223,6 +223,22 @@ outside the data bucket. AWS infrastructure is billed separately.
    and deleting only the run's volumes, bucket contents, roles and network
    rules. Never reuse a removed boot for another test.
 
+## Unresolved benchmark requests
+
+When a request exhausts its six attempts, the driver stops scheduling new
+increment/read pairs. It lets workers finish pairs already in progress,
+then writes `<phase>.unresolved` in the private run directory and raises
+the original error. This applies to both warm-up and timed phases.
+The failed phase produces no successful metrics file.
+
+The record includes the last acknowledged value per counter and the
+ordered node numbers and outcomes for each exhausted request. For writes
+it also retains the command ID and original retry deadline. Keep this file
+private alongside the start marker. A missing acknowledgment leaves the
+commit outcome unknown. Reconcile that identity before considering any
+further writes. A crash before the workers join may leave only the start
+marker, which still blocks replay.
+
 ## Diagnostic runs
 
 If the controller stalls, retain its last observed revision, target, failure
