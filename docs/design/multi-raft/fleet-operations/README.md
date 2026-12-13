@@ -17,16 +17,19 @@ The [task inventory](tasks.json) records these package boundaries:
 | Packages | Status | Delivery boundary |
 | --- | --- | --- |
 | FO-01–FO-03 | DONE | Conditional intent, membership permits, trusted enrollment |
-| FO-04, FO-06–FO-08, FO-10 | IN_PROGRESS | Redistribution, reconciliation, maintenance, operator controls, and qualification |
-| FO-05, FO-09 | TODO | Workload-aware leader balancing and safe desired capacity |
+| FO-04–FO-08, FO-10 | IN_PROGRESS | Redistribution, workload-aware leader balancing, reconciliation, maintenance, operator controls, and qualification |
+| FO-09 | TODO | Safe desired capacity |
 
 Keep the capability default-off until FO-10 passes. Delivered intact maintenance and local fault checks do not complete the full fleet contract.
 
 Managed restart and paused resume share the
 [handoff planner](../../../../crates/cellar-logic/raft_leadership.rs).
 It ranks eligible survivor voters by projected leader utilization for
-one required transfer. FO-05 still needs the autonomous balancing loop,
-including cooldown, workload-based decisions and fleet-wide budgets.
+one required transfer. The [workload planner](../../../../crates/cellar-logic/raft_leader_load.rs)
+supplies FO-05's pure decisions: role-cost windows, hysteresis, attempt
+budgets and post-settlement suppression. Its host telemetry, controller loop
+and `native_raft_fleet_load` target remain open; see
+[progress](progress.md#workload-leader-balancing-decision-core).
 
 ## Read the owning contract
 

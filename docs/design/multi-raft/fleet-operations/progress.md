@@ -22,12 +22,56 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Workload leader balancing decision core](#workload-leader-balancing-decision-core)
 - [Fleet integration with archive recovery and log reclamation](#fleet-integration-with-archive-recovery-and-log-reclamation)
 - [Deployed single-node recovery restores RF3 under writes](#deployed-single-node-recovery-restores-rf3-under-writes)
 - [Deliver failed connection observations before outer cancellation](#deliver-failed-connection-observations-before-outer-cancellation)
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Workload leader balancing decision core
+
+- FO-05 moves to `IN_PROGRESS` with its pure planner in
+  [`raft_leader_load.rs`](../../../../crates/cellar-logic/raft_leader_load.rs),
+  on top of `main` at `caeb17b`. FO-04 remains in progress, so FO-05 cannot
+  complete until it does.
+- Node windows carry fixed, follower-equivalent, incremental leader and
+  background work in CPU microseconds, with capacity, history counts, profile
+  revision, archive backlog, throttling and explicit `Idle` or measured traffic.
+  A window missing a node or a required history, with the wrong length or past
+  its age limit is incomplete: it clears the trigger streak and resume progress.
+- A transfer moves only incremental leader work. Follower apply cost stays on
+  both nodes. Optional moves need a five-point source-target gap in three
+  contiguous complete windows. The `(P, E)` potential must fall without raising
+  `P`, and the predicted relief must exceed the uncertainty margin. All
+  comparisons use exact integer cross-multiplication.
+- Targets pass the same eligibility check as `select_leader`, now shared from
+  `raft_leadership.rs`: fresh, healthy, compatible, not draining, with spare
+  leader capacity and matched and applied through the committed index.
+- Each admitted attempt consumes a five-second interval on both its source and
+  target node. A failed attempt consumes it too. The group cooldown counts
+  from the view's last attempt. One optional action is outstanding at a time.
+  An ambiguous outcome stays outstanding until it is reconciled.
+- Optional movement pauses above the p99 ceiling, under throttling, or after
+  three windows of growing archive backlog. It resumes only after three
+  measured windows below 80% of the ceiling. Idle windows neither advance nor
+  reset that count.
+- The first complete window that starts after settlement compares observed
+  source relief with the prediction. Rejected traffic or relief below half of
+  the prediction suppresses the group for ten minutes.
+- `raft_leader_load_tests.rs` covers six of the seven named oracles at the
+  decision boundary: `fleet_load_hot_leader`, `fleet_load_lagging_target`,
+  `fleet_load_partial_sample`, `fleet_load_attempt_budget`,
+  `fleet_load_follower_cost` and `fleet_load_hysteresis_recovery`. It also
+  covers the input bounds of `fleet_load_telemetry_bounds`.
+- **Unverified.** This change was written in a session without a permitted
+  build. Only `rustfmt` parsing ran. Before merge, run `cargo check`, Clippy and
+  `cargo test --locked -p cellar-logic --lib -- --test-threads=1 raft_lead`.
+- Open: bounded per-node and per-cell window collection in `inspection.rs`,
+  `host_inspection.rs` and `performance.rs`, joined at shutdown; the owned,
+  default-off controller loop; the `native_raft_fleet_load` target; and the
+  FO-10 skew-gain gate. Load balancing stays optional until that gate passes.
 
 ## Fleet integration with archive recovery and log reclamation
 

@@ -3091,7 +3091,7 @@
     {
       "id": "FO-05",
       "title": "Balance leadership using fresh workload observations",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FO-04"
       ],
@@ -3104,6 +3104,7 @@
         "crates/cellar/application/consensus/resources.rs"
       ],
       "creates": [
+        "crates/cellar-logic/raft_leader_load.rs",
         "crates/cellar/tests/native_raft_fleet_load.rs"
       ],
       "steps": [

@@ -28,7 +28,7 @@ Object-store compare-and-swap (CAS) serializes desired state and admission of me
 | Stable node identity and routes | `crates/cellar/durability/raft/node_directory.rs`, `host_directory.rs` | Trusted dynamic node-set revision and revocation, retaining immutable storage pins |
 | Repair | `host_controller.rs`, `controller_action.rs`, `host_membership.rs` | Durable fleet admission binding around ordinary begin/advance/activate operations |
 | Placement | `crates/cellar-logic/raft_placement.rs` | Healthy-replica movement, projected reservations and whole-fleet capacity checks |
-| Leader balancing | `crates/cellar-logic/raft_leadership.rs` | Fresh workload measurements in addition to leader counts |
+| Leader balancing | `crates/cellar-logic/raft_leadership.rs`, `raft_leader_load.rs` | Fresh workload measurements in addition to leader counts |
 | Local registration | `host.rs`, `application/consensus/client.rs` | Bounded dynamic history registration and inventory accounting |
 | Shutdown | `host_drain.rs`, `operations.rs` | Fleet evacuation proof distinct from best-effort leadership handoff |
 | Management | `crates/cellar/fleet/management/`, `crates/cellar-admin/`, `crates/cellar/cli/` | Explicit Raft fleet operation API, authorization and CLI |
