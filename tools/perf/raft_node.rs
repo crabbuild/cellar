@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
             !workload && !primary_only && nodes <= 10,
             "invalid EC2 counter mode"
         );
-        host.store()
+        host.store()?
     } else {
         AmazonS3Builder::new()
             .with_bucket_name("raft-perf")

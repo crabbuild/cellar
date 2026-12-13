@@ -7,7 +7,7 @@ This example runs the [Rust counter](../raft-counter/counter.rs) in one
 The application registers its SQLite command and query callbacks, starts
 `NodeRaft`, and binds its authenticated Axum routes to the running cells.
 The [EC2 adapter](host.rs) uses private addresses, per-run keys, instance
-profile credentials, and S3 conditional writes in `us-west-2`. The fleet
+profile credentials, and S3 conditional writes in the EC2 region. The fleet
 directory supplies the peer endpoints after boot. The deployment asks
 for distinct **nodes**. EC2 virtual machines can share physical servers.
 
@@ -167,7 +167,8 @@ Allow peer TCP ports 9100–9102 and service TCP ports 8081–8082 only inside
 the group. The test HTTP endpoint uses bearer authentication on the private
 network. Keep it off the public internet. Use a separate load instance.
 Provide a fresh private S3 bucket named `cellar-scale-<unique suffix>` in
-`us-west-2`. Permit the nodes to list that bucket and read, write and delete
+the same region as the hosts (`us-west-2` or `us-east-1`).
+Permit the nodes to list that bucket and read, write and delete
 only its objects. Require IMDSv2. Keep build artifacts and configuration
 outside the data bucket. AWS infrastructure is billed separately.
 
@@ -218,7 +219,13 @@ outside the data bucket. AWS infrastructure is billed separately.
    Only after success, shut down those five processes and remove their
    instances. Then run the measurement and audit on nodes 1–5.
    Evacuation in this disposable fleet does not retire catalog identities.
-   Run `python3 "$EXAMPLE/report.py"` to
+7. After `verify.py in`, run `python3 "$EXAMPLE/soak.py"` for an additional
+   six-minute survivor window. It starts from the verified survivor ledger
+   and checks every voter before and after load. Each writer starts at most
+   one pair per 400 ms, with no catch-up after a slow pair. This caps the
+   aggregate at 50 writes and 50 reads per second. The five-minute retry
+   horizon stays unchanged. The three original windows remain unpaced.
+   Collect `soak.public` after success and run `python3 "$EXAMPLE/report.py"` to
    export aggregate data. Keep the results before terminating test instances
    and deleting only the run's volumes, bucket contents, roles and network
    rules. Never reuse a removed boot for another test.

@@ -23,7 +23,9 @@ def summarize(samples, seconds):
                    for p in [50, 95, 99]})
 
 
-def run(fleet, phase, seconds, expected, memberships, ingress=None, *, read_only=False, failure_path=None):
+def run(fleet, phase, seconds, expected, memberships, ingress=None, *,
+        read_only=False, failure_path=None, pair_interval_s=0):
+    require(math.isfinite(pair_interval_s) and pair_interval_s >= 0, 'invalid pacing')
     total = fleet.layout.total
     gate = threading.Barrier(total+1)
     deadline = threading.Event()
@@ -114,11 +116,17 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None, *, read_only
         require(deadline.wait(timeout=5), 'missing synchronized start')
         seq = 0
         while not stop.is_set() and time.perf_counter() < start + seconds:
+            if pair_interval_s:
+                next_pair = min(start + seconds, time.perf_counter() + pair_interval_s)
             seq += 1
             if not read_only:
                 samples['mutate'].append(operation(True, seq))
                 acknowledged[cell] += 1
             samples['read'].append(operation(False, seq))
+            if pair_interval_s:
+                # No catch-up burst after a slow pair. Waiting counts against
+                # throughput but stays outside individual operation latencies.
+                stop.wait(max(0, next_pair-time.perf_counter()))
         finished = time.perf_counter()
         return samples, counts, finished, requests
 

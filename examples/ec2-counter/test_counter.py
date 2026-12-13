@@ -9,6 +9,7 @@ from unittest.mock import patch
 from fleet import Fleet, node_id
 from measure import benchmark, run, summarize
 from report import report
+from soak import soak
 from verify import verify
 
 
@@ -55,6 +56,35 @@ class CounterTests(unittest.TestCase):
         self.assertNotIn('mutate', result)
         self.assertEqual(result['values'], [7])
         self.assertEqual([call.args[0] for call in conn.return_value.request.call_args_list], ['GET', 'GET'])
+
+    def test_soak_checks_all_cells_and_keeps_the_unpaced_ledger(self):
+        self.put('in.placement', dict(windows=[dict(memberships=self.members)],
+                                      operation=dict(converged=True)))
+        self.put('in.metrics', dict(values=[3]*20))
+        self.put('in.verified', [{}]*60)
+        with patch('soak.check_values') as check, patch('soak.run') as load:
+            load.return_value = dict(values=[4]*20, mutate=dict(count=20),
+                                     read=dict(count=20), elapsed_s=360)
+            soak(self.root)
+            self.assertEqual(load.call_args.args[1:4], ('soak', 360, [3]*20))
+            self.assertEqual(load.call_args.kwargs['pair_interval_s'], .4)
+            self.assertEqual([c.args[2] for c in check.call_args_list], [[3]*20, [4]*20])
+            self.assertEqual(json.loads((self.root/'soak.public').read_text())['total_after'], 80)
+            with self.assertRaises(FileExistsError):
+                soak(self.root)
+            load.assert_called_once()
+
+    def test_soak_rejects_stalled_cell_even_if_total_matches(self):
+        self.put('in.placement', dict(windows=[dict(memberships=self.members)],
+                                      operation=dict(converged=True)))
+        self.put('in.metrics', dict(values=[3]*20))
+        self.put('in.verified', [{}]*60)
+        with patch('soak.check_values'), patch('soak.run') as load:
+            load.return_value = dict(values=[3, 5]+[4]*18, mutate=dict(count=20),
+                                     read=dict(count=20), elapsed_s=360)
+            with self.assertRaisesRegex(ValueError, 'incomplete endurance'):
+                soak(self.root)
+        self.assertFalse((self.root/'soak.public').exists())
 
     def test_ingress_cannot_substitute_for_voters(self):
         placement = dict(windows=[dict(revision=4, memberships=self.members)]*3, diagnostic=True)

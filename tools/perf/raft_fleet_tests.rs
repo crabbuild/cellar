@@ -334,6 +334,12 @@ fn ec2_extension_keeps_the_original_five_node_placement() -> Result<()> {
     input.validate()?;
     ensure!(input.initial_nodes() == 5);
     let host = input.ec2.as_ref().unwrap();
+    ensure!(host.region()? == "us-west-2");
+    let mut east = host.clone();
+    east.zone = "us-east-1a".into();
+    ensure!(east.region()? == "us-east-1");
+    east.zone = "us-east-1-invalid".into();
+    ensure!(east.store().is_err());
     ensure!(host.peer(1, 10).is_err());
     ensure!(host.peer(10, 5).is_err());
     input.ec2.as_mut().unwrap().start_balanced = true;

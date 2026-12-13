@@ -238,12 +238,14 @@ impl Managed {
         host.images.max_bytes = group_bytes;
         host.node_profile = Some(RaftNodeProfile {
             pool: "managed-lab".into(),
-            region: if self.config.ec2.is_some() {
-                "us-west-2"
-            } else {
-                "local"
-            }
-            .into(),
+            region: self
+                .config
+                .ec2
+                .as_ref()
+                .map(crate::ec2::Host::region)
+                .transpose()?
+                .unwrap_or("local")
+                .into(),
             zone: self
                 .config
                 .ec2
