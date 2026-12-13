@@ -3,7 +3,7 @@
 # Node Raft effects
 
 Published dependencies retain the Cellar adaptations through `cellar-raft`,
-`cellar-raft-engine` at version `0.2.0` and `cellar-raft-proto` at version
+`cellar-raft-engine` at version `0.2.2` and `cellar-raft-proto` at version
 `0.1.1`. Their Rust library names are `raft`, `raft_proto` and `raft_engine`.
 The original upstream versions and modifications are recorded in
 `vendor/*/UPSTREAM.json`.

@@ -119,7 +119,7 @@ gh release create "$tag" --draft --target "$(cat source.txt)" --title "$tag" \
 
 Publishing the draft starts the AMD64 and ARM64 GHCR builds from the release tag.
 
-Publish Rust crates in dependency order. For 0.2.0, the first group is
+Publish Rust crates in dependency order. For 0.2.2, the first group is
 `cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
 and `cellar-raft-engine`. Then publish `cellar-main`, followed by `cellar-axum`,
 `cellar-admin`, and `cellar-container`. Publish `cellar-guest` before
