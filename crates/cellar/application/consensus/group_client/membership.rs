@@ -130,7 +130,7 @@ impl Change {
                 configuration,
                 authorization,
             )?,
-            Self::Repair(change) => change.prepare(observed)?,
+            Self::Repair(change) => change.prepare(observed, deadline)?,
             Self::UnmanagedRepair(change) => change.prepare(observed, transport, deadline)?,
         })
     }

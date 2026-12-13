@@ -95,7 +95,9 @@ The driver requires a ready original leader before any writes and checks
 again after warm-up. A retained voter samples the old and new terms while
 the writer continues. The departing leader must report the eventual
 replacement as a learner in its original term before losing leadership.
-An election during movement of a different group cannot pass this check.
+The first observed successor must be a retained original voter. Its own
+ready-leader sample in the new term must still show the original voters
+and the same learner. An election after promotion cannot pass this check.
 The report requires completed pairs on that group before and after the
 observed change during reconciliation. It verifies the successor against
 the final quorum membership, including replacement member IDs. The

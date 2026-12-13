@@ -46,13 +46,13 @@ def departing_leader(run, victim, deadline):
 def watch(run, old, deadline, done):
     """An original surviving voter witnesses the change independently of ingress."""
     witness = next(node for node in old['voters'] if node != old['node'])
-    last = seeding = None
+    last = seeding = after = successor = None
     missed = 0
     while not done.is_set():
         view = sample(run, witness, old['cell'], deadline)
         if view is None:
             missed += 1
-        elif view['leader'] == old['leader'] and view['term'] == old['term']:
+        elif after is None and view['leader'] == old['leader'] and view['term'] == old['term']:
             last = view
             # An unrelated election while another group moves cannot qualify
             # the removal of an active leader. Require a learner on this group.
@@ -63,9 +63,21 @@ def watch(run, old, deadline, done):
                         and current['term'] == old['term'] and current.get('learners')):
                     seeding = current
         elif view['leader'] and view['leader'] != old['leader'] and view['term'] > old['term']:
-            return {'seeding': seeding, 'before': last, 'after': view, 'missed': missed}
-        done.wait(.25)
-    return {'seeding': seeding, 'before': last, 'after': None, 'missed': missed}
+            # Preserve the first observed election. A later leader change
+            # cannot retroactively prove a handoff before joint consensus.
+            if after is None:
+                after = view
+            if (not seeding or after['leader'] not in old['voters']
+                    or view['term'] != after['term'] or view['leader'] != after['leader']):
+                break
+            # The initial RF3 fleet has one member per node with matching IDs.
+            # The new learner does not use that mapping.
+            candidate = view if witness == view['leader'] else sample(run, view['leader'], old['cell'], deadline)
+            if candidate and candidate['ready'] and candidate['role'] == 'Leader':
+                successor = candidate
+                break
+        done.wait(.1 if seeding else .25)
+    return {'seeding': seeding, 'before': last, 'after': after, 'successor': successor, 'missed': missed}
 
 
 def final_leader(run, old, members, deadline):
@@ -97,6 +109,13 @@ def coverage(root, key, layout, old, observed, final, initial, counters, turns):
     require(after['term'] <= final['term'] and
             (after['term'] != final['term'] or after['leader'] == final['leader']),
             'inconsistent successor observations')
+    successor = observed['successor']
+    if (not successor or after['leader'] not in set(old['voters']) & set(final['voters'])
+            or successor['node'] != after['leader'] or successor['leader'] != after['leader']
+            or successor['term'] != after['term'] or not successor['ready'] or successor['role'] != 'Leader'
+            or set(successor['voters']) != set(old['voters']) or successor['learners'] != seeding['learners']
+            or successor['applied'] < seeding['applied']):
+        return None
     pairs = []
     for cell, group in enumerate(layout['cell_groups']):
         if group != layout['cell_groups'][old['cell']]:

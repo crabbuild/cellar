@@ -245,7 +245,16 @@ impl CellCommandInvocation {
                             // non-submission proof permits another destination.
                             // Inputs, ID, deadline and attempt bank stay owned by
                             // this invocation. An earlier unknown result wins.
-                            if matches!(error.cause.refusal(), Some(CommandFailure::Overloaded)) {
+                            // A leaderless authenticated refusal has no new route.
+                            // Space these tickets across the same deadline instead
+                            // of exhausting them all in the same election turn.
+                            if matches!(
+                                error.cause.refusal(),
+                                Some(
+                                    CommandFailure::Overloaded
+                                        | CommandFailure::NotLeader { leader: None }
+                                )
+                            ) {
                                 routing
                                     .backoff(
                                         &self.dispatcher.domain,

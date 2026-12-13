@@ -159,7 +159,7 @@ async fn run(cluster: &ManagedCluster, departing: &[usize], remove_leader: bool)
             .group(cluster.history)?
             .status()
             .await?;
-        ensure!(status.term.get() > term && status.leader.is_some_and(|id| id != 3));
+        ensure!(status.term.get() > term && matches!(status.leader, Some(1 | 2)));
     }
     Box::pin(verify_cells(origin, &seed)).await
 }

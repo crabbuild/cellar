@@ -2338,6 +2338,67 @@ impl CellGroupOwner {
                 return Err(RuntimeError::NotReady);
             }
         }
+        if let Some((term, deadline)) = change.movement_promotion {
+            // The canonical transition above already checked the exact permit,
+            // route, consumed plan and revision. Never let its outgoing-only
+            // leader enter Joint: it could finish configuration but could no
+            // longer execute the group's business commands.
+            if term.get() != self.node.raft.term
+                || next.unmanaged_repair
+                || cache.membership.fleet_status().is_none()
+                || !cache.conf_state.voters_outgoing.is_empty()
+                || next.conf.voters_outgoing.is_empty()
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            if self
+                .log
+                .domain()
+                .mono_ms()
+                .map_err(|_| RuntimeError::Closed)?
+                >= deadline
+            {
+                return Err(RuntimeError::DeadlineExceeded);
+            }
+            let local = self.node.raft.id;
+            if !next.conf.voters.contains(&local) {
+                // Drain existing execution pins, read barriers and proposals.
+                // The owner serializes this check with transfer and revocation.
+                if !self.status_at(&cache).ready
+                    || self.current.marker().position().index.get() != before
+                    || self.node.raft.read_only.pending_read_count() != 0
+                    || Arc::strong_count(&self.leader_term) != 1
+                    || self.configuration_fence.is_some()
+                {
+                    return Err(RuntimeError::NotReady);
+                }
+                let target = retained_handoff_target(
+                    local,
+                    &cache.conf_state.voters,
+                    &next.conf.voters,
+                    |id| {
+                        self.node
+                            .raft
+                            .prs()
+                            .get(id)
+                            .is_some_and(|p| p.recent_active && p.matched >= before)
+                    },
+                )
+                .ok_or(RuntimeError::NotReady)?;
+                drop(cache);
+                self.node.transfer_leader(target);
+                self.refresh_execution_fence();
+                tracing::info!(
+                    local,
+                    target,
+                    term = term.get(),
+                    "requested Raft handoff before fleet promotion"
+                );
+                // No entry was appended. Admission is not election completion.
+                // A later movement turn must prove leadership and catch-up anew.
+                return Err(RuntimeError::NotReady);
+            }
+        }
         let revision = cache.membership.revision();
         drop(cache);
         let expected = entry.data.clone();
@@ -4540,4 +4601,41 @@ impl Drop for CellGroupOwner {
         self.leader_term.store(0, Ordering::Release);
         self.source_epoch.store(0, Ordering::Release);
     }
+}
+
+/// Only an existing voter that remains a voter can lead across both cuts.
+/// In particular a caught-up learner is still ineligible before promotion.
+fn retained_handoff_target(
+    local: u64,
+    current: &[u64],
+    incoming: &[u64],
+    mut caught_up: impl FnMut(u64) -> bool,
+) -> Option<u64> {
+    current
+        .iter()
+        .copied()
+        .filter(|&member| member != local && incoming.contains(&member) && caught_up(member))
+        .min()
+}
+
+#[cfg(test)]
+#[test]
+fn retained_handoff_requires_a_caught_up_voter_on_both_sides() {
+    // The new learner is fully caught up, but still cannot lead. Neither
+    // the outgoing leader nor an outgoing-only peer may be selected.
+    let current = [4, 2, 3, 1];
+    let incoming = [1, 3, 5];
+    assert_eq!(
+        retained_handoff_target(2, &current, &incoming, |_| true),
+        Some(1)
+    );
+    assert_eq!(
+        retained_handoff_target(2, &current, &incoming, |id| id != 1),
+        Some(3)
+    );
+    assert_eq!(
+        retained_handoff_target(2, &current, &incoming, |id| matches!(id, 2 | 4 | 5)),
+        None
+    );
+    assert_eq!(retained_handoff_target(2, &[2], &[2], |_| true), None);
 }

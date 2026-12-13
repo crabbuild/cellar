@@ -51,6 +51,8 @@ fn binding(route: &GroupRoute) -> Result<[u8; 32], LogError> {
 pub struct CellGroupMembershipChange {
     pub(super) change: ConfChangeV2,
     pub(super) unmanaged: Option<Box<UnmanagedRepairAppend>>,
+    // Local admission only. No handoff request is encoded into the Raft log.
+    pub(super) movement_promotion: Option<(Term, u64)>,
 }
 
 /// Process-local admission data. Only the canonical membership change is
@@ -120,6 +122,10 @@ impl UnmanagedRepairAppend {
 }
 
 impl CellGroupMembershipChange {
+    pub(crate) fn require_retained_leader(&mut self, term: Term, deadline: u64) {
+        self.movement_promotion = Some((term, deadline));
+    }
+
     fn wrap(route: &GroupRoute, mut change: ConfChangeV2) -> Result<Self, LogError> {
         let intent = Intent {
             domain: "cellar-cell-group-membership-1".into(),
@@ -131,6 +137,7 @@ impl CellGroupMembershipChange {
         Ok(Self {
             change,
             unmanaged: None,
+            movement_promotion: None,
         })
     }
 
