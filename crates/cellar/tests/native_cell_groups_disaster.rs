@@ -408,7 +408,12 @@ async fn qualify_failure_observations(extra_nodes: &[u8]) -> Result<()> {
         let physical = report["physical"]
             .as_array()
             .context("physical observations")?;
-        ensure!(nodes.len() == expected_nodes && nodes.iter().all(|row| row["available"] == true));
+        ensure!(
+            nodes.len() == expected_nodes
+                && nodes.iter().all(|row| row["available"] == true
+                    && row["closed"] == false
+                    && row["quarantined_groups"] == 0)
+        );
         ensure!(
             physical.len() == expected_nodes
                 && physical.iter().all(|row| row["available"] == true

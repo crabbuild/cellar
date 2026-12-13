@@ -413,10 +413,13 @@ pub(super) async fn verify_sealed_cut(
     ));
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            for host in &cluster.hosts[..3] {
-                let group = RaftCellsOperator::new(host).group(parent.route().history)?;
+            for (index, host) in cluster.hosts[..3].iter().enumerate() {
+                let group = RaftCellsOperator::new(host)
+                    .group(parent.route().history)
+                    .with_context(|| format!("open sealed source on voter {index}"))?;
                 if group
-                    .archive_status()?
+                    .archive_status()
+                    .with_context(|| format!("observe sealed archive on voter {index}"))?
                     .and_then(|status| status.published)
                     .is_some_and(|marker| marker.source_seal() == Some(seal))
                 {
@@ -604,7 +607,8 @@ pub(super) async fn verify_sealed_cut(
             }
             ensure!(matches!(
                 RaftCellsOperator::new(host)
-                    .group(route.history)?
+                    .group(route.history)
+                    .with_context(|| format!("open installed child on voter {index}"))?
                     .status()
                     .await,
                 Err(RuntimeError::NotFound)
@@ -620,7 +624,8 @@ pub(super) async fn verify_sealed_cut(
         recovery,
         retained.context("first destination receipt")?,
     ))
-    .await?;
+    .await
+    .context("restart the destination from its installed child")?;
     let voters = &cluster.hosts[DESTINATION..];
     let mut proofs = Vec::with_capacity(replay.children().len());
     for route in replay.children() {
@@ -1973,8 +1978,13 @@ pub(super) async fn wait_pending_child_witness(
             let mut applied = true;
             let mut witness = None;
             for (index, voter) in voters.iter().enumerate() {
-                let group = RaftCellsOperator::new(voter).group(child)?;
-                let status = group.status().await?;
+                let group = RaftCellsOperator::new(voter)
+                    .group(child)
+                    .with_context(|| format!("open pending child on voter {index}"))?;
+                let status = group
+                    .status()
+                    .await
+                    .with_context(|| format!("observe pending child on voter {index}"))?;
                 ensure!(!status.ready, "a pending child served before publication");
                 applied &= status.applied.index.get() > 1;
                 last[index] = Some((status, false));

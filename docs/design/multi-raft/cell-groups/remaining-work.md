@@ -11,7 +11,7 @@ preserve their source, scope and unresolved failures.
 ## Qualification order
 
 The merged 0.2.0 baseline is `ad55cf497`. The matrix below includes the
-qualification follow-up from #388. Publishing the SDK did not
+qualification follow-ups through `3e8b5db6b` (#388, #390 and #391). Publishing the SDK did not
 qualify the shared runtime. The dated audits below keep the original scopes
 and failures. Use the [task graph](tasks.json) for dependencies and the
 [driver map](primitive-runner.md#case-driver-map) for current coverage.
@@ -84,6 +84,18 @@ physical leader loss and independent ledger reconciliation.
 cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
 ```
 
+### Online scale-in after #391
+
+The [opt-in controller](../fleet-operations/online-scale-in.md#implementation-status)
+uses an explicit survivor set, serial movement and verified retirement.
+The sparse planner is an offline preview. The first five-to-four run
+required two foreground retries. A later concurrent sample completed 631
+write and read pairs without business retries but returned 108 management
+HTTP 503 responses. The controller now retains a fixed archive cut when
+coverage lags. Recheck that change with a departing leader, constant-rate
+traffic and separate hosts. Keep automatic scaling disabled by default.
+The bounded failure models do not establish deployed continuity.
+
 ### Native checks and activity replay after #388
 
 The clean `c52fc205e` run verified CG-01 with ten command logs, the retained
@@ -104,11 +116,39 @@ two retained startup restarts, and a fresh concurrent launch passed without
 restarts. Other attempts stopped at catalog confirmation, activation or
 enrollment. The command listener can answer before public activation finishes.
 Both runners now check public health on events voters before starting a case.
-On clean `b97158efc`, both drivers reached the workload and passed with
-an S3 minimum on loopback RustFS. This includes an unmanaged two-cell
-KV and SQL run with one retained restart per voter. Retain failed attempts
-and any synced archive initialization intents. Constrained deployment
-evidence remains open.
+
+The development runner rechecked all three path ledgers per successful
+deployment and checked that each voter exited cleanly. Each entry covers
+16 RF3 deployments across both namespace modes, both image modes, both
+durability minima and both occupancies.
+
+| Clean revision | Entries | Distinct deployments | Path ledgers | Deployments with retained restarts |
+| --- | --- | ---: | ---: | ---: |
+| `b97158efc` | Event log and scoped KV and SQL | 32 | 96 | 11 |
+| `df5998f5d` | Native Storage | 16 | 48 | 3 |
+
+Nine event or scoped storage attempts stopped before the test. Native
+Storage also had one unconfirmed catalog setup and an ambiguous native HTTP
+seed deadline on separate single-cell extent deployments. Each missing
+configuration passed on a fresh deployment. A fresh deployment cannot
+settle an earlier ambiguous command. Retain the failed attempts and any
+synced archive initialization intents. These two development runs cannot
+supply the constrained single-revision campaign.
+
+The recorder verified CG-01 through CG-08 on `b97158efc`. The retained
+records each bind 2,417 source inputs. CG-09 stopped during effect transfer
+with `GroupQuarantined` on materialized storage. A separate run reached
+the extent-backed case and returned `NotFound` after the seal request.
+An isolated run timed out during CLI publication. A diagnostic run with
+controller tracing passed both image modes. CG-10 passed the whole-cell
+split and then returned an unknown outcome for seal authorization during
+the adjacency case. Keep these results distinct from verified records.
+The transition fixtures now identify the affected phase and sample local
+closure and quarantine counts even if a node cannot answer inspection.
+Two diagnostic reruns reached the CLI deadlines for publication and
+read-only preparation. In each post-failure sample, all six nodes answered
+inspection and reported zero quarantined groups. Neither sample establishes
+the cause of the earlier quarantine.
 
 ### Native development results at `e5a550fd4`
 
