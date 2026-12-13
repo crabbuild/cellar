@@ -82,6 +82,15 @@ separately checks exact container exits and foreground results. Keep at least
 four eligible nodes for RF3 plus recovery headroom. No path can reconstruct
 an unavailable majority from spare capacity.
 
+Before fleet promotion, the [group owner](../../../../crates/cellar/durability/raft/cell_groups/owner.rs)
+checks whether the current leader will leave the incoming voter set. If so,
+it requires a drained execution fence and a recently active voter caught up
+through the local log tip that will remain a voter. It requests Raft transfer
+without proposing a configuration entry. The controller must observe a fresh
+quorum and revalidate the authorized promotion on a later turn. Without a
+safe transfer opportunity the move waits. Sustained saturation can delay it.
+This path does not relax manual transfer or joint-consensus admission rules.
+
 The [sparse planner](../../../../crates/cellar-logic/raft_fleet/topology/sparse.rs)
 and [independent verifier](../../../../crates/cellar-logic/raft_fleet/topology/sparse_verify.rs)
 operate on authenticated inputs supplied by the caller. They assume one node
@@ -267,6 +276,44 @@ They establish neither a performance bound nor causation. Before expanding
 movement concurrency, trace admission, routing and retries across joint
 consensus and leader change. Require first-attempt continuity under a
 declared arrival rate and deadline on independent hosts.
+
+#### Handoff before promotion on 0c0d3a1dc
+
+**The five-node first-attempt gate passed.** The earlier failure exposed
+a gap between membership authority and execution authority. During joint
+consensus an outgoing-only leader could still drive configuration while
+the incoming-voter fence correctly blocked business execution. Routes
+could still point at that leader. A leaderless refusal could also consume
+the remaining dispatch attempts in one election turn. The original samples
+cannot attribute each of the eight responses to a specific internal event.
+
+The fleet now transfers before promotion as described above. The
+[command dispatcher](../../../../crates/cellar/durability/raft/cell_groups/dispatch/command/owned.rs)
+also backs off after a retryable, authenticated leaderless refusal within
+the original deadline and attempt budget. An unknown outcome remains
+ambiguous. The test still rejects any foreground HTTP retry.
+
+The fresh Colima run removed node 2 again. This time it led group 0,
+whereas the previous witness covered group 1. Eight counters shared four
+RF3 groups. A closed-loop writer rotated through all four survivors,
+waiting 100 ms after each quorum write and linearizable read pair.
+
+| Observation | Result |
+| --- | --- |
+| Leadership | Node 2 led voters 1, 2, 3 with learner 4 in term 2. Node 1 was ready in term 3 at applied index 11 with the same voters and learner, then led final voters 1, 3, 4. |
+| Overlap | Counter 5's third write spanned both leader samples and succeeded in 410 ms. The 110 ms observation interval does not measure downtime. |
+| Management | All 56 requests returned HTTP 200, including nine archive waits. Movement admissions at 1.22 s and 7.44 s, placement complete at 17.87 s and removal confirmed at 32.27 s. |
+| Traffic | All 195 pairs passed on their first HTTP attempts. 179 pairs ran in the background loop, 177 entirely within the management interval. Maximum loop latencies were 565 ms for writes and 40 ms for reads. |
+| Integrity | Three placement windows agreed at revision 43. All 195 version floors, eight final command replays and 24 pinned replica reads passed. The departing container exited with code 0. |
+
+Four additional exact replays through alternate ingress returned their
+original results, including Counter 4's eighth increment and the overlapping
+write. All 24 pinned reads passed again and the removal receipt was unchanged.
+The first post-verification write took 3.68 s on its first attempt. The
+run did not trace the cause of that latency. Other builds shared the Mac.
+This sample establishes first-attempt success for this workload only.
+Independent-host tests still need a declared arrival rate, latency budget
+and coverage of sustained contention.
 
 ## Starting point
 

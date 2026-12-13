@@ -182,24 +182,27 @@ impl FleetHostAuthorization {
                     .await
                     .map(|_| ())
                     .map_err(control_failure),
-                MovementAction::Promote { revision } | MovementAction::Finish { revision } => {
-                    let step = if matches!(command.action, MovementAction::Promote { .. }) {
-                        RepairStep::PromoteAndRemove
-                    } else {
-                        RepairStep::FinishJoint
-                    };
-                    group
-                        .advance_managed_repair(
-                            history,
-                            authorization,
-                            step,
-                            LogIndex::new(revision),
-                            deadline.remaining()?,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(control_failure)
-                }
+                MovementAction::Promote { revision } => group
+                    .promote_movement(
+                        history,
+                        authorization,
+                        LogIndex::new(revision),
+                        deadline.remaining()?,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(control_failure),
+                MovementAction::Finish { revision } => group
+                    .advance_managed_repair(
+                        history,
+                        authorization,
+                        RepairStep::FinishJoint,
+                        LogIndex::new(revision),
+                        deadline.remaining()?,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(control_failure),
                 MovementAction::Activate { .. } => Err(invalid()),
             };
         }

@@ -22,6 +22,7 @@ pub(super) enum Change {
         authorization: FleetPermitAuthorization,
         step: RepairStep,
         expected: LogIndex,
+        movement: bool,
     },
 }
 
@@ -114,6 +115,7 @@ impl Change {
     pub(super) fn prepare(
         &self,
         observed: &CellGroupQuorumMembership,
+        deadline: u64,
     ) -> Result<CellGroupMembershipChange, RuntimeError> {
         let (group, authorization) = self.authority();
         if !group.matches_scope(&observed.replica().scope)
@@ -129,18 +131,27 @@ impl Change {
                 plan,
                 authorization,
             )?,
-            Self::Advance { step, expected, .. } => {
+            Self::Advance {
+                step,
+                expected,
+                movement,
+                ..
+            } => {
                 if observed.membership().revision() != *expected {
                     return Err(RuntimeError::StaleCompletion);
                 }
-                CellGroupMembershipChange::managed_repair_step(
+                let mut change = CellGroupMembershipChange::managed_repair_step(
                     observed.root().route(),
                     observed.membership(),
                     observed.configuration(),
                     authorization.permit().repair_id()?,
                     *step,
                     authorization,
-                )?
+                )?;
+                if *movement && *step == RepairStep::PromoteAndRemove {
+                    change.require_retained_leader(observed.barrier().term, deadline);
+                }
+                change
             }
         })
     }
@@ -225,6 +236,29 @@ impl RaftGroupHandle {
                 authorization,
                 step,
                 expected,
+                movement: false,
+            },
+            timeout,
+        )
+    }
+
+    /// Only the reconciler can re-observe the leader and reconstruct the
+    /// exact promotion on a different host after a handoff.
+    pub(crate) fn promote_movement(
+        &self,
+        group: FleetGroupAuthorization,
+        authorization: FleetPermitAuthorization,
+        expected: LogIndex,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<CellGroupQuorumMembership, CellGroupControlError>> + Send + 'static
+    {
+        self.repair_change(
+            Change::Advance {
+                group,
+                authorization,
+                step: RepairStep::PromoteAndRemove,
+                expected,
+                movement: true,
             },
             timeout,
         )
