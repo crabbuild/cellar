@@ -541,21 +541,10 @@ async fn prepare(
     );
     let owner = (journal.clone(), registry.clone());
     let transfer = async {
-        retire(&journal, &registry, execution).await?;
-        authority.check().map_err(Error::Runtime)?;
-        let intent = registry.prepare_upload(execution).await?;
-        let saved = intent.clone();
-        let j = journal.clone();
-        execution
-            .blocking(move || {
-                j.store(&journal::Record {
-                    pending: journal::Pending::Reserve(saved),
-                    ..Default::default()
-                })
-            })?
-            .await
-            .map_err(Error::Worker)??;
-        let ticket = registry.reserve(execution, &intent).await?;
+        let ticket = Box::pin(reserve_seed(
+            &journal, &registry, execution, &authority, stopping,
+        ))
+        .await?;
         let j = journal.clone();
         execution
             .blocking(move || {
@@ -589,6 +578,45 @@ async fn prepare(
     result
         .map(|descriptor| (authority, snapshot, descriptor, journal, registry))
         .map_err(|e| failed(e, Some(owner)))
+}
+
+// A reserve intent owns exactly one registry revision. Another publisher
+// can consume it while the intent is being synced. Only a proven expiry
+// before upload permits reselection. Retire the exact previous intent first,
+// including on restart. Unknown outcomes leave reconciliation to cleanup.
+async fn reserve_seed(
+    journal: &Arc<journal::Journal>,
+    registry: &CellGroupArchiveRegistry,
+    execution: &ControllerExecution,
+    authority: &CellGroupSeedAuthority,
+    stopping: &AtomicBool,
+) -> Result<CellGroupArchiveUploadTicket> {
+    let mut retries = 2;
+    loop {
+        retire(journal, registry, execution).await?;
+        if stopping.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+        authority.check().map_err(Error::Runtime)?;
+        let intent = registry.prepare_upload(execution).await?;
+        let saved = intent.clone();
+        let j = journal.clone();
+        execution
+            .blocking(move || {
+                j.store(&journal::Record {
+                    pending: journal::Pending::Reserve(saved),
+                    ..Default::default()
+                })
+            })?
+            .await
+            .map_err(Error::Worker)??;
+        authority.check().map_err(Error::Runtime)?;
+        match registry.reserve(execution, &intent).await {
+            Ok(ticket) => return Ok(ticket),
+            Err(CellGroupArchiveError::Expired) if retries > 0 => retries -= 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn retire(
