@@ -292,3 +292,38 @@ fn cancelling_a_superseded_acquire_preserves_the_same_revision_winner() {
     assert_eq!(state.holds, vec![*other]);
     state.check(&state.identity).unwrap();
 }
+
+#[test]
+fn reserve_expiry_fences_delayed_attempt_and_replays_the_new_ticket() {
+    let (mut state, competing) = selected();
+    let expired = CellGroupArchiveIntent {
+        nonce: [51; 32],
+        action: Action::Reserve {
+            parent: state.selected.clone(),
+        },
+        ..competing.clone()
+    };
+    state.allocate(&competing).unwrap();
+    assert!(matches!(
+        state.allocate(&expired),
+        Err(CellGroupArchiveError::Expired)
+    ));
+    let next = CellGroupArchiveIntent {
+        revision: state.revision + 1,
+        nonce: [52; 32],
+        ..expired.clone()
+    };
+    let Allocation::Upload(ticket) = state.allocate(&next).unwrap() else {
+        panic!("expected a fresh upload ticket");
+    };
+    assert!(matches!(
+        state.allocate(&expired),
+        Err(CellGroupArchiveError::Expired)
+    ));
+    let Allocation::Upload(replayed) = state.allocate(&next).unwrap() else {
+        panic!("expected the retained upload ticket");
+    };
+    assert_eq!(ticket, replayed);
+    assert_eq!(state.pending.len(), 1);
+    state.check(&state.identity).unwrap();
+}

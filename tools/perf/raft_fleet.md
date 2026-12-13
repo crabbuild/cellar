@@ -91,8 +91,11 @@ use the following command in place of the final command above.
 python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 1 2 3 5 --require-departing-leader
 ```
 
-The driver requires a ready original leader before requesting movement.
-A retained voter samples the old and new terms while the writer continues.
+The driver requires a ready original leader before any writes and checks
+again after warm-up. A retained voter samples the old and new terms while
+the writer continues. The departing leader must report the eventual
+replacement as a learner in its original term before losing leadership.
+An election during movement of a different group cannot pass this check.
 The report requires completed pairs on that group before and after the
 observed change during reconciliation. It verifies the successor against
 the final quorum membership, including replacement member IDs. The

@@ -300,6 +300,12 @@ def management_report(root, key, turns):
     return {'milestones': events, 'waiting': waits, 'max_consecutive_failures': longest}
 
 
+def record_handoff(run, key, old, deadline, done):
+    observation = handoff.watch(run, old, deadline, done)
+    save_new(run.root / f'{key}-witness.json', observation)
+    return observation
+
+
 def execute(run, keep, *, require_leader=False):
     count = run.policy['nodes']
     nodes = list(range(1, count + 1))
@@ -312,6 +318,10 @@ def execute(run, keep, *, require_leader=False):
     resumed = path.exists()
     require(not require_leader or (count == 5 and len(victims) == 1 and not resumed),
             'handoff requires one departure from a fresh five-node run')
+    if require_leader:
+        # Refuse the wrong target before installing origins, persisting a plan
+        # or writing any counters. Check again after warm-up before movement.
+        handoff.departing_leader(run, victims[0], deadline)
     if count == 5 and not resumed:
         run.install_origins(nodes)
     run.command(1, key + '-start', lambda: {'action': 'StartTopology'})
@@ -346,7 +356,7 @@ def execute(run, keep, *, require_leader=False):
         save_new(run.root / f'{key}-leader.json', old)
     with ThreadPoolExecutor(max_workers=2) as pool:
         if old:
-            witness = pool.submit(handoff.watch, run, old, deadline, done)
+            witness = pool.submit(record_handoff, run, key, old, deadline, done)
         probe = pool.submit(foreground, run, keep, key, initial, deadline, done)
         try:
             result = reconcile(run, key, body, victims, deadline, turns, probe)

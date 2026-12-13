@@ -23,9 +23,11 @@ def sample(run, node, cell, deadline):
             'unexpected handoff observation identity')
     if not view['registered']:
         return None
+    replication = view.get('replication') or {}
+    learners = [m['member'] for m in replication.get('members', []) if not m['voter']]
     return {**{k: view[k] for k in ('node', 'cell', 'group', 'group_incarnation', 'role', 'leader',
                                      'ready', 'term', 'applied', 'committed', 'voters')},
-            'started_ns': start, 'finished_ns': time.monotonic_ns()}
+            'learners': learners, 'started_ns': start, 'finished_ns': time.monotonic_ns()}
 
 
 def departing_leader(run, victim, deadline):
@@ -44,7 +46,7 @@ def departing_leader(run, victim, deadline):
 def watch(run, old, deadline, done):
     """An original surviving voter witnesses the change independently of ingress."""
     witness = next(node for node in old['voters'] if node != old['node'])
-    last = None
+    last = seeding = None
     missed = 0
     while not done.is_set():
         view = sample(run, witness, old['cell'], deadline)
@@ -52,10 +54,18 @@ def watch(run, old, deadline, done):
             missed += 1
         elif view['leader'] == old['leader'] and view['term'] == old['term']:
             last = view
+            # An unrelated election while another group moves cannot qualify
+            # the removal of an active leader. Require a learner on this group.
+            if seeding is None:
+                current = sample(run, old['node'], old['cell'], deadline)
+                if (current and current['ready'] and current['role'] == 'Leader'
+                        and current['leader'] == old['leader']
+                        and current['term'] == old['term'] and current.get('learners')):
+                    seeding = current
         elif view['leader'] and view['leader'] != old['leader'] and view['term'] > old['term']:
-            return {'before': last, 'after': view, 'missed': missed}
+            return {'seeding': seeding, 'before': last, 'after': view, 'missed': missed}
         done.wait(.25)
-    return {'before': last, 'after': None, 'missed': missed}
+    return {'seeding': seeding, 'before': last, 'after': None, 'missed': missed}
 
 
 def final_leader(run, old, members, deadline):
@@ -76,7 +86,13 @@ def final_leader(run, old, members, deadline):
 def coverage(root, key, layout, old, observed, final, initial, counters, turns):
     """Bracket the election with completed write/read pairs on the moving group."""
     before, after = observed['before'], observed['after']
-    if not before or not after or before['started_ns'] < turns[0][0] or after['finished_ns'] > turns[-1][1]:
+    seeding = observed['seeding']
+    if (not seeding or not before or not after or before['started_ns'] < turns[0][0]
+            or seeding['started_ns'] < turns[0][0] or seeding['finished_ns'] > after['started_ns']
+            or after['finished_ns'] > turns[-1][1]):
+        return None
+    if set(seeding['voters']) != set(old['voters']) or len(seeding['learners']) != 1 or (
+            set(seeding['learners']) != set(final['voters']) - set(old['voters'])):
         return None
     require(after['term'] <= final['term'] and
             (after['term'] != final['term'] or after['leader'] == final['leader']),
