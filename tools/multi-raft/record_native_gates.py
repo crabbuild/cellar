@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from cell_groups import cargo_target_directory
 
@@ -85,12 +86,20 @@ def retain_operator(directory, prior):
 def execute(command, directory, index, operator=None):
     print(shlex.join(command), flush=True)
     output = directory / f"command-{index:03}.log"
-    with output.open("xb") as log:
+    # Cargo writes its executable path and the fixtures write crash diagnostics
+    # to stderr. Keep them out of libtest's unfinished "test NAME ... ok" line.
+    # Retain both streams, including on failure, without parsing or editing either.
+    with output.open("xb") as log, tempfile.TemporaryFile(dir=directory) as stdout:
         env = os.environ.copy()
         env.pop("CELLAR_RAFT_OPERATOR_CLI", None)
         if operator is not None:
             env["CELLAR_RAFT_OPERATOR_CLI"] = str(plan.artifact(ROOT, operator))
-        result = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            result = subprocess.run(command, cwd=ROOT, env=env, stdout=stdout, stderr=log)
+        finally:
+            stdout.seek(0)
+            log.write(b"\n")
+            shutil.copyfileobj(stdout, log)
     plan.require(result.returncode == 0, f"Command exited {result.returncode}, retained output at {output}")
     return {"argv": command, "exit_code": result.returncode, "output": output.relative_to(ROOT).as_posix(),
             "sha256": plan.digest(output)}

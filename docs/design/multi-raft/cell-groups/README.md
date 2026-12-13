@@ -121,8 +121,11 @@ python3 tools/multi-raft/record_native_gates.py --task CG-01 --record native-rer
 The recorder retains private logs, test executables and independently
 verified records in `.cellar/cell-groups-evidence/<run>/`. Each new record
 identifies its retained test binary so the validator can recheck the bytes
-against the executable digest after an archive restore. Managed tests use a
-private copy of the operator CLI built by the test listing. The recorder checks
+against the executable digest after an archive restore. Each command log
+contains stderr followed by stdout. This keeps crash reports from splitting
+libtest's verdict line. The log does not preserve the order across streams.
+Managed tests use a private copy of the operator CLI built by the test
+listing. The recorder checks
 its hash before each invocation and rejects changes between targets. It shares
 identical commands within one run. It stops at the first failed command or changed
 executable and preserves the run directory. Review and retain the records

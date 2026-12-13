@@ -4,6 +4,7 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,29 @@ class NativeRecords(unittest.TestCase):
                     gates.execute(["cargo", "check"], Path(tmp), 0)
                 with self.assertRaises(FileExistsError):
                     gates.execute(["cargo", "check"], Path(tmp), 0)
+
+    def test_fixture_progress_cannot_split_or_substitute_the_libtest_verdict(self):
+        script = """
+import sys
+print("Running tests/storage.rs (target/storage-abc)", file=sys.stderr, flush=True)
+print("test cuts ... ", end="", flush=True)
+print("manifest crash boundary extents=true cut=image-write: PASS", file=sys.stderr, flush=True)
+print(sys.argv[1])
+print("test result: ok. 1 passed; 0 failed; 0 ignored;")
+"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gates, "ROOT", Path(tmp)):
+            for index, status in enumerate(("ok", "ignored", "FAILED")):
+                run = gates.execute([sys.executable, "-c", script, status], Path(tmp), index)
+                log = Path(tmp) / run["output"]
+                self.assertEqual(gates.plan.digest(log), run["sha256"])
+                output = log.read_text()
+                self.assertIn("manifest crash boundary extents=true cut=image-write: PASS\n", output)
+                self.assertEqual(gates.test_binary(output, "storage"), Path(tmp) / "target/storage-abc")
+                if status == "ok":
+                    gates.plan.check_exact_pass(output, "cuts")
+                else:
+                    with self.assertRaisesRegex(gates.plan.PlanError, "Case did not pass"):
+                        gates.plan.check_exact_pass(output, "cuts")
 
     def test_managed_cases_use_only_the_verified_operator(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gates, "ROOT", Path(tmp)), \
