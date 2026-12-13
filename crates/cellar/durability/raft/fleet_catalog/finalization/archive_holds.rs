@@ -103,6 +103,19 @@ impl FleetEvacuationVerification {
         registry: &CellGroupArchiveRegistry,
         timeout: Duration,
     ) -> Result<CellGroupArchiveHold> {
+        self.try_acquire_archive_hold(registry, timeout)
+            .await?
+            .ok_or(FleetCatalogError::Unconfirmed)
+    }
+
+    /// None means a fresh, read-only candidate is behind the frozen cut.
+    /// Preserve the original target while publication catches up. A stored
+    /// intent, failed mutation or unknown outcome can never take this path.
+    pub(crate) async fn try_acquire_archive_hold(
+        &mut self,
+        registry: &CellGroupArchiveRegistry,
+        timeout: Duration,
+    ) -> Result<Option<CellGroupArchiveHold>> {
         let catalog = &self.catalog;
         let deadline = Deadline::new(catalog, timeout)?;
         let fixed = &self
@@ -122,7 +135,12 @@ impl FleetEvacuationVerification {
                     match catalog.inner.read::<Record>(&key, KIND, PAGE_LIMIT).await? {
                         Some(stored) => stored,
                         None => {
-                            let candidate = prepare(catalog, registry, basis, fixed, 0).await?;
+                            let Some(candidate) =
+                                prepare(catalog, registry, basis, fixed, 0).await?
+                            else {
+                                basis.check_current(catalog).await?;
+                                return Ok(None);
+                            };
                             persist(catalog, &key, &candidate, None).await?
                         }
                     };
@@ -132,7 +150,7 @@ impl FleetEvacuationVerification {
                     .acquire(&catalog.inner.domain, &record.intent)
                     .await
                 {
-                    Ok(hold) => Ok(hold),
+                    Ok(hold) => Ok(Some(hold)),
                     Err(
                         error @ (CellGroupArchiveError::Expired | CellGroupArchiveError::Conflict),
                     ) => {
@@ -140,7 +158,7 @@ impl FleetEvacuationVerification {
                             .acquire_outcome(&catalog.inner.domain, &record.intent)
                             .await?
                         {
-                            CellGroupArchiveAcquireOutcome::Held(hold) => Ok(*hold),
+                            CellGroupArchiveAcquireOutcome::Held(hold) => Ok(Some(*hold)),
                             CellGroupArchiveAcquireOutcome::Pending => Err(error.into()),
                             CellGroupArchiveAcquireOutcome::Superseded => {
                                 // A fresh consistent registry read proved that the
@@ -150,8 +168,9 @@ impl FleetEvacuationVerification {
                                     .attempt
                                     .checked_add(1)
                                     .ok_or(FleetCatalogError::Limit)?;
-                                let candidate =
-                                    prepare(catalog, registry, basis, fixed, next).await?;
+                                let candidate = prepare(catalog, registry, basis, fixed, next)
+                                    .await?
+                                    .ok_or(FleetCatalogError::Unconfirmed)?;
                                 basis.check_current(catalog).await?;
                                 let (winner, _) =
                                     persist(catalog, &key, &candidate, Some(&token)).await?;
@@ -167,7 +186,8 @@ impl FleetEvacuationVerification {
             })
             .await;
         let hold = match result {
-            Ok(hold) => hold,
+            Ok(Some(hold)) => hold,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 // Another controller may have persisted an earlier fixed cut
                 // since this one's quorum capture. Re-enter fresh quorum proof
@@ -181,7 +201,7 @@ impl FleetEvacuationVerification {
             .run(deadline.remaining()?, basis.check_current(catalog))
             .await?;
         deadline.remaining()?;
-        Ok(hold)
+        Ok(Some(hold))
     }
 }
 
@@ -191,8 +211,13 @@ async fn prepare(
     basis: &Basis,
     fixed: &FleetPublishedCut,
     attempt: u64,
-) -> Result<Record> {
+) -> Result<Option<Record>> {
     let intent = registry.prepare_acquire(&catalog.inner.domain).await?;
+    if !crate::raft::host::group_prefix(intent.acquire_marker()?, fixed.root())
+        .map_err(|_| FleetCatalogError::Conflict)?
+    {
+        return Ok(None);
+    }
     let record = Record {
         basis: basis.clone(),
         fixed: fixed.into(),
@@ -201,7 +226,7 @@ async fn prepare(
         intent,
     };
     record.check(basis, fixed, registry)?;
-    Ok(record)
+    Ok(Some(record))
 }
 
 /// Conditional journal storage chooses one candidate even when simultaneous

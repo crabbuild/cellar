@@ -179,10 +179,23 @@ impl Verification {
                         &history,
                     )))
                     .await??;
-                let hold = session
+                let Some(hold) = session
                     .walk
-                    .acquire_archive_hold(&registry, turn.remaining()?)
-                    .await?;
+                    .try_acquire_archive_hold(&registry, turn.remaining()?)
+                    .await?
+                else {
+                    session.waiting = Some(RaftFleetVerificationBlocker {
+                        stage: RaftFleetVerificationStage::ArchiveCoverage,
+                        history: Some(
+                            history
+                                .binding()
+                                .key()
+                                .map_err(|_| FleetCatalogError::Corrupt("waiting history key"))?,
+                        ),
+                        reason: RaftFleetVerificationReason::ArchiveBehind,
+                    });
+                    return Ok(Advance::Waiting);
+                };
                 let receiver = turn
                     .run(self.archive.receiver(
                         &control.domain,

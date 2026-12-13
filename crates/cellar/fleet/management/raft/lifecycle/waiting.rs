@@ -13,6 +13,7 @@ mod tests;
 #[serde(rename_all = "snake_case")]
 pub enum RaftFleetVerificationStage {
     HistoryQuorum,
+    ArchiveCoverage,
     TerminalQuorum,
 }
 
@@ -23,6 +24,7 @@ pub enum RaftFleetVerificationReason {
     Unreachable,
     Overloaded,
     StalePeer,
+    ArchiveBehind,
 }
 
 /// Ephemeral diagnostic information. This grants no receipt, stop or release.
@@ -77,8 +79,14 @@ impl RaftFleetVerificationBlocker {
                 "waiting proof is not an admission",
             ));
         }
+        if (self.stage == RaftFleetVerificationStage::ArchiveCoverage)
+            != (self.reason == RaftFleetVerificationReason::ArchiveBehind)
+        {
+            return Err(RaftFleetFailure::invalid("inconsistent archive blocker"));
+        }
         match self.stage {
-            RaftFleetVerificationStage::HistoryQuorum => {
+            RaftFleetVerificationStage::HistoryQuorum
+            | RaftFleetVerificationStage::ArchiveCoverage => {
                 let history = self
                     .history
                     .as_deref()

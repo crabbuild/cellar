@@ -178,6 +178,24 @@ voter. Measure checkpoint admission and the age of the selected root under
 concurrent publication before raising movement concurrency. Keep the exact
 root and fresh quorum checks on every attempt.
 
+#### Contention and verification changes
+
+The archive seed source can retry a busy checkpoint admission or an apply
+that overtook its sealed root before capture. It drops the failed selection
+before waiting on the pool. Capacity waits share a 750 ms budget, with up
+to three fresh selections under the original request deadline. Each needs
+a new ReadIndex for the same learner, route, membership revision and term.
+The barrier cannot regress. This loop ends before catalog I/O, journal
+creation or upload. A wake gives no reservation and no authority to vote.
+
+The earlier 108 management failures included a streak of 47. Their generic
+error responses do not identify a cause. One path could discard a frozen
+cut each time a newly read archive marker lagged the cut. Continuing writes
+then moved the target. The controller now reports a read-only
+`archive_coverage` blocker and retains that cut across turns. The history
+count stays unchanged until actual retention and replay succeed. Conflict,
+unknown journal writes and ambiguous hold outcomes remain errors.
+
 ## Starting point
 
 The following boundaries were inspected at `ad55cf497`.
