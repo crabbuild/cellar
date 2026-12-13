@@ -64,6 +64,11 @@ that can own several groups. New nodes register without an initial assignment.
 The automatic topology worker runs on node 1. The EC2 worker has a 45-second
 turn budget for planning and movement over S3. This setting does not change
 business request deadlines. A worker status sample is diagnostic only.
+The status endpoint opens a separate catalog handle on the same durable
+root. Cloning the worker's handle would share its nonblocking execution
+slot, so a slow status read could deny a learner's host authorization.
+The EC2 driver polls every 20 seconds. Allow up to 20 minutes for the
+baseline and one hour per resize including verification.
 
 The [operator](fleet.py) retains exact request payloads and successful
 receipts on the private load host. It requires the committed keep set and
@@ -77,7 +82,8 @@ against its independent running total. A transport retry keeps the same
 command identity and retry horizon. Latencies include retries. The
 [final audit](verify.py) reads each of the twenty counters on all three
 current voters and compares the sum with all successful increments,
-including warm-ups.
+including warm-ups. After each resize it also compares every voter with
+the previous phase's per-counter ledger before starting any new writes.
 
 Each phase has a ten-second warm-up and a sixty-second measurement. Rates
 include draining work started inside the window. Percentiles use the nearest
@@ -121,8 +127,10 @@ outside the data bucket. AWS infrastructure is billed separately.
    boot changes the Fleet root. Never discard a retained disk to resolve
    an unknown registration outcome.
 5. In the run directory, set `EXAMPLE` to this example's absolute path.
-   Run the commands below with `PHASE=base`. Then start nodes 6–10
-   serially and run with `PHASE=out`. Finally run with `PHASE=in`.
+   Run the commands below with `PHASE=base`. Pause the worker with
+   `StopTopology` on node 1 before starting nodes 6–10 serially.
+   Run with `PHASE=out`. Leave the worker running for `PHASE=in` so
+   the operator can submit the five-node keep set on the settled fleet.
    Keep the originating five nodes and all data directories throughout.
 
    ~~~sh
@@ -133,8 +141,12 @@ outside the data bucket. AWS infrastructure is billed separately.
 
 6. Stop on any failed or ambiguous result. A recorded start marker
    prevents silently repeating a timed workload. Retain failed observations
-   separately. After confirmed evacuation, stop the five departing instances
-   and repeat the survivor reads. Run `python3 "$EXAMPLE/report.py"` to
+   separately. To measure only the five survivors, pause between
+   `fleet.py in` and `measure.py in`. Confirm convergence, no pending
+   moves and zero groups and registered histories on nodes 6–10.
+   Stop the worker, shut down those five processes and remove their
+   instances. Then run the measurement and audit on nodes 1–5.
+   Run `python3 "$EXAMPLE/report.py"` to
    export aggregate data. Keep the results before terminating test instances
    and deleting only the run's volumes, bucket contents, roles and network
    rules. Never reuse a removed boot for another test.

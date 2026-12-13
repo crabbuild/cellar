@@ -92,6 +92,45 @@ fn namespace() -> Result<NamespaceConfig> {
 }
 
 #[tokio::test]
+async fn pending_status_read_does_not_block_host_authorization() -> Result<()> {
+    use cellar::raft::hosting::FleetCatalogError;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let store = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let bucket = Bucket::from_clients(
+        store.clone(),
+        store.clone(),
+        Arc::new(NoListing),
+        StorageBackend::S3,
+        "managed-lab".into(),
+        String::new(),
+    )?;
+    let fleet = Managed::open(bucket, config(), namespace()?, "Counter", true).await?;
+    let journal = tempfile::tempdir()?;
+    fleet.bootstrap(journal.path()).await?;
+    let cut = fleet.catalog.read(TIMEOUT).await?;
+    // Suspend one status read inside object I/O. Keep its future alive so
+    // that the observation turn stays occupied throughout authorization.
+    store.config_mut(|config| config.wait_get_per_call = TIMEOUT);
+    let mut slow = Box::pin(fleet.status_catalog.read(TIMEOUT));
+    ensure!(futures_util::poll!(slow.as_mut()).is_pending());
+    store.config_mut(|config| config.wait_get_per_call = Duration::ZERO);
+    ensure!(matches!(
+        fleet.status_catalog.read(TIMEOUT).await,
+        Err(FleetCatalogError::Overloaded)
+    ));
+    let node = NodeId::new([1; 16])?;
+    fleet.catalog.authorize_host(&cut, node, TIMEOUT).await?;
+    drop(slow);
+    ensure!(fleet.status_catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    fleet.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn managed_bootstrap_reopens_exact_requests_without_activating_capacity() -> Result<()> {
     let bucket = bucket()?;
     let mut staged = config();

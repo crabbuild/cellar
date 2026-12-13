@@ -35,6 +35,7 @@ const TOPOLOGY_NODE: [u8; 16] = [1; 16];
 pub struct Managed {
     pub domain: ExecutionDomain,
     pub catalog: FleetCatalog,
+    status_catalog: FleetCatalog,
     pub namespace: NamespaceCatalog,
     pub directory: RangeDirectory,
     pub layout: Arc<crate::raft_groups::Layout>,
@@ -63,13 +64,21 @@ impl Managed {
         config.validate()?;
         let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
         let result = async {
-            let catalog = FleetCatalog::new(
-                &domain,
-                bucket.clone(),
-                namespace.cluster,
-                IncarnationId::new(config.incarnation)?,
-                PREFIX,
-            )?;
+            let incarnation = IncarnationId::new(config.incarnation)?;
+            let open_catalog = || {
+                FleetCatalog::new(
+                    &domain,
+                    bucket.clone(),
+                    namespace.cluster,
+                    incarnation,
+                    PREFIX,
+                )
+            };
+            let catalog = open_catalog()?;
+            // A clone shares the catalog's single nonblocking turn. A slow GET
+            // would then compete with local learner activation and settlement.
+            // Keep one bounded observer on the same domain and durable root.
+            let status_catalog = open_catalog()?;
             if initialize {
                 // Separate virtual machines do not prove distinct physical hosts.
                 catalog
@@ -114,13 +123,21 @@ impl Managed {
                     ..Default::default()
                 },
             )?;
-            Ok::<_, anyhow::Error>((catalog, namespace, directory, layout, declaration))
+            Ok::<_, anyhow::Error>((
+                catalog,
+                status_catalog,
+                namespace,
+                directory,
+                layout,
+                declaration,
+            ))
         }
         .await;
         match result {
-            Ok((catalog, namespace, directory, layout, declaration)) => Ok(Self {
+            Ok((catalog, status_catalog, namespace, directory, layout, declaration)) => Ok(Self {
                 domain,
                 catalog,
+                status_catalog,
                 namespace,
                 directory,
                 layout,
@@ -401,11 +418,11 @@ impl Api {
         Ok(json!({"origins": installed, "revision":cut.revision()}))
     }
 
-    fn fleet_control(&self) -> Result<RaftFleetControl> {
+    fn fleet_control(&self, catalog: &FleetCatalog) -> Result<RaftFleetControl> {
         let managed = &self.managed;
         Ok(RaftFleetControl::new(
             &managed.domain,
-            managed.catalog.clone(),
+            catalog.clone(),
             vec![managed.directory.clone()],
         )?)
     }
@@ -566,7 +583,7 @@ impl Api {
                     .retirement
                     .get_or_try_init(|| async {
                         Ok::<_, anyhow::Error>(
-                            self.fleet_control()?
+                            self.fleet_control(&m.catalog)?
                                 .with_node_observer(self.cells.clone())
                                 .with_removal_verifier(self.archive_verifier().await?)?,
                         )
@@ -586,7 +603,7 @@ impl Api {
                     "keep set must retain the lab controller"
                 );
                 Ok(serde_json::to_value(
-                    self.fleet_control()?
+                    self.fleet_control(&m.catalog)?
                         .begin(&m.config.owner, *request, TIMEOUT)
                         .await?,
                 )?)
@@ -728,18 +745,15 @@ impl Api {
     }
 
     async fn status(&self) -> Result<Value> {
-        let cut = self.managed.catalog.read(TIMEOUT).await?;
-        let auth = self
-            .managed
-            .catalog
-            .authorize_host(&cut, self.node, TIMEOUT)
-            .await?;
+        let catalog = &self.managed.status_catalog;
+        let cut = catalog.read(TIMEOUT).await?;
+        let auth = catalog.authorize_host(&cut, self.node, TIMEOUT).await?;
         let view = RaftCellsOperator::new(&self.cells)
             .inspect_peer_node(self.node, cut.revision(), TIMEOUT)
             .await?
             .view;
         let topology = if self.managed.config.nodes >= 5 {
-            let status = self.fleet_control()?.status(TIMEOUT).await?;
+            let status = self.fleet_control(catalog)?.status(TIMEOUT).await?;
             ensure!(
                 status.observed_revision == cut.revision(),
                 "fleet status changed during observation"

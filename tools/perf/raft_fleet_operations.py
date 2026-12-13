@@ -274,7 +274,8 @@ class Run:
                               body=body, timeout=min(remaining, 6))
         return reply if code == 200 else None
 
-    def placement(self, deadline, keep=None, operation=None, previous=None, moving=False):
+    def placement(self, deadline, keep=None, operation=None, previous=None, moving=False,
+                  *, poll_interval=.25):
         expected = None if keep is None else [node_id(n) for n in keep]
         snapshot = None
         while time.monotonic() < deadline:
@@ -292,7 +293,7 @@ class Run:
                 require(not completed or completed['operation_id'] == previous
                         or completed['keep'] != expected or not completed['converged'],
                         'placement completed before the controller interruption')
-            time.sleep(.25)
+            time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
         evidence = self.root / f'placement-timeout-{time.time_ns()}.json'
         save_new(evidence, {'expected_keep': expected, 'operation': operation, 'previous': previous,
                             'awaiting_movement': moving, 'last_rooted_status': snapshot})

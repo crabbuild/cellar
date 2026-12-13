@@ -15,8 +15,13 @@ def verify(root, phase):
     warm = read_json(root/f'{phase}-warm.metrics')
     require(sum(metrics['values']) == sum(prior)+warm['mutate']['count']+metrics['mutate']['count'],
             'observed total differs from the acknowledged increment ledger')
+    check_values(fleet, members, metrics['values'], root/f'{phase}.verified')
+
+
+def check_values(fleet, members, values, output):
+    require(len(values) == fleet.layout.total, 'incomplete ledger')
     checked = []
-    for cell, expected in enumerate(metrics['values']):
+    for cell, expected in enumerate(values):
         group = fleet.layout.group(cell)
         for node, member in members[group['ordinal']].items():
             owner = int(node[:2], 16)
@@ -32,8 +37,8 @@ def verify(root, phase):
             checked.append(dict(node=owner, member=member, cell=cell, value=expected,
                                 sequence=result['sequence']))
     require(len(checked) == 3*fleet.layout.total, 'incomplete voter audit')
-    save_new(root/f'{phase}.verified', checked)
-    print('verified', len(checked), 'voter reads and', sum(metrics['values']), 'increments')
+    save_new(output, checked)
+    print('verified', len(checked), 'voter reads and', sum(values), 'increments')
 
 
 if __name__ == '__main__':

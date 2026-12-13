@@ -28,7 +28,20 @@ def report(root, phase):
         require(set(map(int, requests)) == set(range(1, nodes+1))
                 and sum(requests.values()) == metrics['read']['count'] + metrics['mutate']['count'],
                 'incomplete ingress counts')
-    return dict(nodes=nodes, diagnostic=diagnostic, revision=last['revision'], copies=copies, voters=voters, verification_reads=len(checks),
+    if not diagnostic:
+        op = placement['operation']
+        require(op['converged'] and op['phase'] == 'complete',
+                'missing rooted placement proof')
+        metrics['movements'] = op['admitted_movements']
+        metrics['placement_seconds'] = round(placement['seconds'], 3)
+        if phase in ('out', 'in'):
+            previous = read_json(root/('base.metrics' if phase == 'out' else 'out.metrics'))
+            prior = read_json(root/f'{phase}.before')
+            require(len(prior) == 60 and all(row['value'] == previous['values'][row['cell']]
+                                            for row in prior), 'incorrect pre-load ledger')
+            metrics['pre_load_reads'] = len(prior)
+    return dict(nodes=nodes, diagnostic=diagnostic, revision=last['revision'],
+                copies=copies, voters=voters, verification_reads=len(checks),
                 stable_windows=len(windows), warmup_mutations=warm['mutate']['count'],
                 total_after=sum(metrics.pop('values')), **metrics)
 

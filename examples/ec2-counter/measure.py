@@ -12,6 +12,7 @@ import threading
 import time
 
 from fleet import Fleet, read_json, require, save_new
+from verify import check_values
 
 
 def summarize(samples, seconds):
@@ -133,6 +134,10 @@ def benchmark(root, fleet, phase, prior, ingress=None):
     expected = read_json(root/f'{prior}.metrics')['values'] if prior else [0]*fleet.layout.total
     placement = read_json(root/f'{phase}.placement')
     members = placement['windows'][-1]['memberships']
+    if phase in ('out', 'in'):
+        require(not placement.get('diagnostic') and placement['operation']['converged'],
+                'redistribution requires a completed placement')
+        check_values(fleet, members, expected, root/f'{phase}.before')
     for label, duration in [(phase+'-warm', 10), (phase, 60)]:
         save_new(root/f'{label}.started', dict(expected=expected, seconds=duration))
         report = run(fleet, label, duration, expected, members, ingress)

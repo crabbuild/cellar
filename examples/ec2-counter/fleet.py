@@ -63,7 +63,7 @@ class Fleet(Run):
         goal = 10 if phase == 'out' else 5
         keep = list(range(1, goal+1))
         start = time.monotonic()
-        stop = start + 1200
+        stop = start + (1200 if phase == "base" else 3600)
         operation = None
         if phase == 'base':
             self.admit(keep)
@@ -88,7 +88,9 @@ class Fleet(Run):
             raise ValueError('expected base, out or in')
         self.post(1, dict(action='StartTopology'))
         print('waiting for placement', goal, flush=True)
-        done = self.placement(stop, keep=keep, operation=operation)
+        # A managed movement takes multiple authenticated S3 turns. Avoid a
+        # tight loop of fresh root and host reads during learner startup.
+        done = self.placement(stop, keep=keep, operation=operation, poll_interval=20)
         settled = time.monotonic() - start
         print('converged', goal, round(settled, 2), flush=True)
         windows = self.verify_placement(done, keep, stop)

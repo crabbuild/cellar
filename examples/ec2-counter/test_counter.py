@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from fleet import Fleet
-from measure import summarize
+from measure import benchmark, summarize
 from report import report
 from verify import verify
 
@@ -25,7 +25,9 @@ class CounterTests(unittest.TestCase):
             self.members.append({bytes([n]*16).hex(): n for n in voters})
         for n in range(1, 6):
             self.put(f'node-{n}.json', dict(ec2=dict(node=n, ip=f'10.0.0.{n}')))
-        self.put('base.placement', dict(windows=[dict(revision=3, memberships=self.members)]*3))
+        self.put('base.placement', dict(windows=[dict(revision=3, memberships=self.members)]*3,
+                                        operation=dict(converged=True, phase='complete',
+                                                       admitted_movements=0), seconds=10))
         self.put('base-warm.started', dict(expected=[0]*20))
         self.put('base-warm.metrics', dict(mutate=dict(count=20)))
         self.put('base.metrics', dict(values=[3]*20, mutate=dict(count=40)))
@@ -51,6 +53,15 @@ class CounterTests(unittest.TestCase):
             report(self.root, 'balanced')
         with self.assertRaisesRegex(ValueError, 'qualification mode'):
             report(self.root, 'out')
+
+    def test_missing_value_after_move_blocks_mutations(self):
+        self.put('out.placement', dict(windows=[dict(memberships=self.members)],
+                                       operation=dict(converged=True)))
+        with patch('verify.request', return_value=(503, {})), patch('measure.run') as load:
+            with self.assertRaisesRegex(ValueError, 'voter check'):
+                benchmark(self.root, Fleet(self.root), 'out', 'base')
+            load.assert_not_called()
+        self.assertFalse((self.root/'out-warm.started').exists())
 
     def test_pending_request_keeps_original_payload(self):
         fleet = Fleet(self.root)
