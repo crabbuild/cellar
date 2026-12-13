@@ -66,8 +66,9 @@ do not replace the single-revision gate records.
   six nodes answered inspection with zero quarantines. The outcome of that
   preparation request remains unconfirmed. The fixture had applied the
   five-second probe timeout to the owner CLI, which can wait 30 seconds
-  for HTTP. Owner preparation now uses the same 32-second process limit
-  as archive capture, verification and child setup. The pre-copy test
+  for HTTP. Basis and publication also hit that cutoff. Authorized transition
+  calls now share the existing archive CLI's 32-second process limit.
+  Permission probes and operation deadlines are unchanged. The pre-copy test
   held the operator's Fleet read for 5.1 seconds in each mode and received
   the original `Prepared` response before testing explicit replay.
 - **CG-11.** Fanout exceeded the batch deadline after cell 51 on the base
@@ -79,6 +80,26 @@ do not replace the single-revision gate records.
   before starting the node. A blocked Fleet read leaves the disk unopened.
   Park admission, interrupted park, restart, leader loss, alarm and peer wake,
   and fresh quorum checks passed in both image modes.
+- **CG-13.** The first loopback RustFS run passed disk loss, old-writer
+  fencing and old-lifecycle refusal in both modes. The outbox, seeded retry
+  and transition closure cases passed in memory. RustFS attempts included
+  an ambiguous S3 write, unconfirmed Fleet operations, first-group startup
+  and voter installation failures. One attempt stopped before the intended
+  directory confirmation fault. An invalid test prefix also prevented a
+  cold operator run. Subsequent runs used isolated `cell-groups/` prefixes.
+  The outbox test now waits for a verified receiver reply before checking
+  both lanes through a linearizable read. Its S3 barrier repeats only an
+  explicitly refused overload with the same command ID, payload and deadline.
+  The revised test passed both modes in memory and on loopback RustFS.
+  Two RustFS runs stopped at `capture-source` with an unknown outcome.
+  For an unavailable, unknown capture the fixture now reopens the same
+  parent slot once within the original CLI budget. It checks the returned
+  request, seal and retained hold. The seeded retry and old-token case
+  exercised this path and passed both modes. Transition closure passed
+  both materialized cuts, then an S3 write after unpublished-parent
+  recovery in extents mode exceeded its deadline with an ambiguous outcome.
+  These separate attempts cannot establish a clean six-case run or replace
+  the 36 disaster deployments.
 
 ### Runtime changes in the qualification follow-up
 
