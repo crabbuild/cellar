@@ -775,9 +775,13 @@ async fn exercise_split(
             &source_request,
         ))
         .await?;
-        let source = RaftCellsOperator::new(voter).group(scope)?;
-        let CellGroupSealOutcome::Applied(seal) =
-            source.seal_managed_source(&recovered, TIMEOUT).await?
+        let source = RaftCellsOperator::new(voter)
+            .group(scope)
+            .context("open the sealed source on the operator voter")?;
+        let CellGroupSealOutcome::Applied(seal) = source
+            .seal_managed_source(&recovered, TIMEOUT)
+            .await
+            .context("replay the operator source seal")?
         else {
             anyhow::bail!("operator seal lacks its durable source receipt");
         };
@@ -785,7 +789,11 @@ async fn exercise_split(
             cut.index == seal.position().index.get()
                 && cut.term == seal.position().term.get()
                 && cut.authorization_digest == hex::encode(seal.authorization())
-                && !source.status().await?.ready
+                && !source
+                    .status()
+                    .await
+                    .context("read source status after sealing")?
+                    .ready
         );
         Box::pin(preparation::verify_sealed_cut(
             cluster,
@@ -796,7 +804,8 @@ async fn exercise_split(
             held.clone(),
             &seal,
         ))
-        .await?;
+        .await
+        .context("verify the source cut and publish the managed children")?;
         if matches!(decision, Decision::Publication) {
             return Ok(None);
         }
@@ -810,13 +819,15 @@ async fn exercise_split(
             seeded,
             cached_source.as_ref(),
         ))
-        .await?;
+        .await
+        .context("verify SQL and receipts on published children")?;
         drop(cached_source);
         restart::checkpoint(cluster, directory, &recovered, TransitionPhase::Active).await?;
         let tombstone = Box::pin(retirement::reopen_and_retire(
             cluster, directory, &recovered,
         ))
-        .await?;
+        .await
+        .context("reopen and retire the sealed parent")?;
         Box::pin(preparation::verify_child_archive_coverage(
             cluster,
             directory,
@@ -824,9 +835,12 @@ async fn exercise_split(
             tombstone,
             cells.clone(),
         ))
-        .await?;
+        .await
+        .context("verify the child archive after retirement")?;
         restart::checkpoint(cluster, directory, &recovered, TransitionPhase::Retired).await?;
-        effects::resume_children(cluster, directory).await?;
+        effects::resume_children(cluster, directory)
+            .await
+            .context("resume pending deliveries on the children")?;
         if matches!(decision, Decision::Retirement) {
             Box::pin(retirement::qualify_parent_cleanup(
                 cluster, directory, &recovered, &registry, &held, &cells, archived,
@@ -842,7 +856,9 @@ async fn exercise_split(
             cluster, directory, plan, &registry, held,
         ))
         .await?;
-        effects::after_cleanup(cluster, directory).await?;
+        effects::after_cleanup(cluster, directory)
+            .await
+            .context("check transferred receipts after parent cleanup")?;
         return match decision {
             Decision::SplitMerge {
                 recovery_barrier,

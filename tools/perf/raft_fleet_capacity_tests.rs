@@ -134,6 +134,7 @@ async fn capacity_retry() -> Result<()> {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )?,
         turn: Mutex::new(()),
+        retirement: tokio::sync::OnceCell::new(),
         recovery: std::sync::Mutex::new(None),
         topology: std::sync::Mutex::new(None),
     };

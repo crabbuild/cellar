@@ -16,7 +16,13 @@ pub(crate) async fn observations(cluster: &ManagedCluster) -> Result<()> {
     let catalog = cluster.fixtures[0].catalog.read(timeout).await;
     let nodes = futures_util::future::join_all(cluster.hosts.iter().enumerate().map(
         |(ordinal, host)| async move {
-            match RaftCellsOperator::new(host).observe_node(timeout).await {
+            // Sample the local controller even if the worker can no longer
+            // answer a node observation. A failed request alone cannot tell
+            // us whether the group was quarantined or the host shut down.
+            let operator = RaftCellsOperator::new(host);
+            let closed = operator.is_closed();
+            let controller = operator.resource_usage().host.controller;
+            let mut sample = match operator.observe_node(timeout).await {
                 Ok(view) => serde_json::json!({
                     "ordinal": ordinal,
                     "available": true,
@@ -31,7 +37,10 @@ pub(crate) async fn observations(cluster: &ManagedCluster) -> Result<()> {
                     "seed_workers": view.seed_workers,
                 }),
                 Err(_) => serde_json::json!({"ordinal": ordinal, "available": false}),
-            }
+            };
+            sample["closed"] = serde_json::json!(closed);
+            sample["quarantined_groups"] = serde_json::json!(controller.quarantined_groups);
+            sample
         },
     ))
     .await;

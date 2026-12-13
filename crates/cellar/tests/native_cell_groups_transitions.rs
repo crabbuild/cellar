@@ -107,6 +107,12 @@ async fn rustfs_transition_restart_retains_single_writer() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_preserves_tokens_receipts_effects() -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     for rooted in [false, true] {
         Box::pin(bootstrap::transition::effects::qualify(
             rooted,
