@@ -1459,6 +1459,55 @@ class OperatorTests(unittest.TestCase):
 
 
 class FaultControlTests(unittest.TestCase):
+    def test_only_unmanaged_events_start_all_voters_before_waiting(self):
+        for mode, target in (("unmanaged", "events"), ("managed", "events"), ("unmanaged", "sql")):
+            with self.subTest(mode=mode, target=target), tempfile.TemporaryDirectory() as directory:
+                platform = lab.Development(Path(directory) / "private", {}, None, mode, {"target": target})
+                platform.voters = [{"slot": i, "admin": 8000 + i, "identity": {"node": str(i)}}
+                                   for i in range(3)]
+                calls = []
+
+                def poll(voter, ready, restart_exits):
+                    calls.append(("ready" if ready else "boot", voter["slot"]))
+                    if ready and voter["slot"] == 2:
+                        raise lab.RunnerError("last voter not ready")
+                    return True
+
+                with patch.object(platform, "start_rustfs"), patch.object(platform, "configure"), \
+                        patch.object(platform, "provision"), patch.object(lab, "Operator") as operator, \
+                        patch.object(platform, "start", side_effect=lambda v: calls.append(("start", v["slot"]))), \
+                        patch.object(platform, "poll_voter", side_effect=poll), \
+                        self.assertRaisesRegex(lab.RunnerError, "last voter not ready"):
+                    platform.deploy(3, "a" * 64, "test")
+                steps = ("start",) if (mode, target) == ("unmanaged", "events") else ("start", "boot")
+                self.assertEqual(calls, [(step, i) for i in range(3) for step in steps]
+                                 + [("ready", i) for i in range(3)])
+                self.assertEqual(operator.return_value.provision.called, mode == "managed")
+
+    def test_events_observation_precedes_public_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            platform = lab.Development(Path(directory) / "private", {}, None, "managed", {"target": "events"})
+            voter = {"slot": 0, "ingress": 9000, "public": 8000, "process": SimpleNamespace(poll=lambda: None)}
+            with patch.object(lab, "request", return_value=(503, None)) as request:
+                self.assertTrue(platform.poll_voter(voter, ready=False, restart_exits=False))
+                self.assertEqual(request.call_count, 1)
+            for response in ((503, None), (None, None), (200, {"ok": False}), (200, {"ok": 1}), (200, {"ok": True})):
+                with self.subTest(response=response), patch.object(lab, "request", side_effect=[(200, {}), response]) as request:
+                    ready = platform.poll_voter(voter, ready=True, restart_exits=False)
+                    self.assertEqual(ready, response[1] is not None and response[1]["ok"] is True)
+                    self.assertEqual([call.args[0] for call in request.call_args_list],
+                                     ["http://127.0.0.1:9000/observe", "http://127.0.0.1:8000/.well-known/cellar/health"])
+
+    def test_events_recheck_the_whole_cohort_and_stop_at_the_original_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            platform = lab.Development(Path(directory) / "private", {}, None, "unmanaged", {"target": "events"})
+            voters = [{"slot": i, "process": SimpleNamespace(poll=lambda: None)} for i in range(3)]
+            with patch.object(lab.time, "sleep"), patch.object(lab.time, "monotonic", side_effect=[1, 2]), \
+                    patch.object(platform, "poll_voter", side_effect=[False, True, False, True, True, False]) as poll:
+                with self.assertRaisesRegex(lab.RunnerError, r"did not become ready: \[2\]"):
+                    platform.wait_events(voters, deadline=2)
+            self.assertEqual([call.args[0]["slot"] for call in poll.call_args_list], [0, 1, 2, 0, 1, 2])
+
     def test_three_voter_clock_run_starts_its_control_mailbox(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1631,6 +1680,33 @@ class DockerContractTests(unittest.TestCase):
             docker.preflight(*options)
         with self.assertRaisesRegex(lab.RunnerError, "native voter image"):
             docker.preflight(*options, event_append_reply=True, voter_only=True)
+
+    def test_events_docker_readiness_requires_command_and_public_ingress(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            instance = mock.Mock()
+            instance.run.return_value = "200"
+            platform = docker.Docker(instance, "image", "/guest", Path(temporary) / "private",
+                                     "managed", {"target": "events"}, "events")
+            platform.prefix = "10.231.12"
+            platform.secrets["token"] = "test"
+            voter = {"slot": 0, "container": self.CONTAINER}
+            platform.wait(voter, 0, ready=False)
+            self.assertNotIn("/health", instance.run.call_args.args[0])
+            platform.wait(voter, 0, ready=True)
+            script = instance.run.call_args.args[0]
+            # Exercise the actual guest loop with synthetic listener statuses.
+            for observe, public, expected in ((200, 503, "timeout"), (503, 200, "timeout"), (200, 200, "200")):
+                stub = f"""docker() {{ echo true; }}
+curl() {{
+  case "$*" in
+    *:8090/observe) echo {observe} ;;
+    *:8080/.well-known/cellar/health) echo {public} ;;
+    *) exit 1 ;;
+  esac
+}}
+"""
+                result = subprocess.check_output(["sh", "-s"], input=stub + script, text=True, timeout=5)
+                self.assertEqual(result.strip(), expected)
 
     def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
         flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",

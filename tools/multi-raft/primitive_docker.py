@@ -452,10 +452,20 @@ class Docker:
         else:
             url = f"http://{self.address(voter['slot'], 'ingress')}/observe"
             curl_limit = "--noproxy '*' --max-time 2 " if standby else ""
+        activation = ""
+        if ready and self.deployment.get("target") == "events":
+            # /observe can answer while the public listener is still gated on
+            # initial activation. A failed activation closes the Raft service.
+            health = f"http://{self.address(voter['slot'], 'public')}/.well-known/cellar/health"
+            curl_limit = "--noproxy '*' --max-time 2 "
+            activation = f'''if [ "$code" = 200 ]; then
+    code=$(curl {curl_limit}-s -o /dev/null -w '%{{http_code}}' {health} || true)
+  fi'''
         script = f'''deadline=$(( $(date +%s) + {int(timeout)} ))
 while :; do
   [ "$(docker inspect -f '{{{{.State.Running}}}}' {voter["container"]})" = true ] || {{ echo exited; exit 0; }}
   code=$(curl {curl_limit}-s -o /dev/null -w '%{{http_code}}' -H "authorization: Bearer $TOKEN" {url} || true)
+  {activation}
   if [ "$code" = 200 ] || {{ [ "$code" != 000 ] && [ -z "$READY" ]; }}; then echo "$code"; exit 0; fi
   [ "$(date +%s)" -lt "$deadline" ] || {{ echo timeout; exit 0; }}
   sleep 0.25

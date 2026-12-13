@@ -84,6 +84,29 @@ physical leader loss and independent ledger reconciliation.
 cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
 ```
 
+### Native checks and activity replay after #388
+
+The clean `c52fc205e` run verified CG-01 with ten command logs, the retained
+binary and 2,415 source hashes. The first CG-02 run stopped at
+`manifest_marker_crash_cuts`. Its single test passed, but progress on stderr
+split the libtest verdict on stdout. The recorder now preserves both streams
+in separate sections. The interrupted run provides no CG-02 record.
+
+With the activity binaries from `6f854ba58`, loopback RustFS development runs
+passed all three public paths on five distinct Quorum deployments. The log
+case covered managed and unmanaged materialized pairs and a managed extent
+singleton. Scoped KV and SQL covered a managed materialized pair and an
+unmanaged materialized singleton. The runs spanned changes to the development
+launcher. They establish driver behavior only.
+
+The first unmanaged pair lost voter 0 during activation. A later run used
+two retained startup restarts, and a fresh concurrent launch passed without
+restarts. Other attempts stopped at catalog confirmation, activation or
+enrollment. The command listener can answer before public activation finishes.
+Both runners now check public health on events voters before starting a case.
+Keep S3-minimum replay open until it reaches the workload. Retain failed
+attempts and any synced archive initialization intents.
+
 ### Native development results at `e5a550fd4`
 
 The four CG-10 split and merge cases passed across two serial nextest runs.

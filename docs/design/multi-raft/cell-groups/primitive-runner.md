@@ -531,8 +531,8 @@ python3 tools/multi-raft/primitive_runner.py plan --entry cell-event-log --entry
 
 Cases 2 and 5 each run the activity transaction on three public paths in 16
 RF3 deployments. Case 2 records the scoped KV and SQL inventory. Case 5
-records the per-cell log inventory. The driver
-saves one cursor per path on the same probe cell. Each subsequent command
+records the per-cell log inventory. The driver saves one cursor per path
+on the same probe cell. Each subsequent command
 aborts a savepoint containing KV, SQL and log writes, then commits a KV
 marker, a structured index entry, a SQL row and an append together. The
 probe verifies a stale conditional update changes no rows, reads the KV
@@ -543,14 +543,20 @@ checks the window after each loss.
 All three losses precede replay. With two cells in the group, the sibling
 first commits the same command IDs with different payloads. Independent
 reads of both cells must preserve their respective results. With two
-records retained, the SDK record
-at sequence 4 has already been trimmed. Replaying each original command ID
+records retained, the SDK record at sequence 4 has already been trimmed.
+Replaying each original command ID
 and deadline through a different voter must return its original sequence
 and payload with the requested durability. The verifier reconstructs the
 receipt and state digests for each path. It requires sequences 5 and 6,
 `CursorExpired` reporting 5 for all three saved cursors and no discarded
 business marker. A development run checks the driver and evidence format.
 Acceptance requires the constrained campaign.
+
+For the events target, the command port can answer before activation ends.
+The runner checks both `/observe` and the public `/.well-known/cellar/health`
+before launching the case. The development runner polls all three peers in
+each round so one peer waiting for quorum cannot prevent a retained startup
+restart of another peer. The normal restart limit and deadline still apply.
 
 ### Cross-family schedules
 
@@ -926,9 +932,11 @@ The second increment delivers the slice in development form:
 
 Development runs differ from the Docker design in these ways:
 
-- **Voters.** Native processes start one at a time, because a managed voter
-  roots its cold boot with a fleet compare-and-swap. Nothing constrains them:
-  each records `unconstrained:<pid>` as its cgroup, with the requested limits.
+- **Voters.** Managed voters start one at a time because each roots its cold
+  boot with a fleet compare-and-swap. Unmanaged events voters start together
+  so all peers can participate in initial activation. Other unmanaged targets
+  keep the serial start. The development processes run without resource limits.
+  Each records `unconstrained:<pid>` as its cgroup, with the requested limits.
 - **Provisioning.** The voter's `provision` mode creates the namespaces. In
   managed mode the first voter then admits capacity and creates both first
   groups through `RaftFleetControl`. The plan binds the compiled CLI, but only
