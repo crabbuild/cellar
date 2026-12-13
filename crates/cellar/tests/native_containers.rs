@@ -947,6 +947,21 @@ async fn owned_container_domains() -> Result<()> {
         None,
     )
     .await?;
+    first.run(cellar::container::prewarm()).await?;
+    {
+        let calls = peer.calls.lock().unwrap();
+        let fence = cellar::container::image_reference(&"b".repeat(64));
+        for image in [&first_image, &fence] {
+            let inspect = format!("/images/{image}/json");
+            assert!(calls.iter().any(|(_, path, _)| path.starts_with(&inspect)));
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, path, _)| path.starts_with("/containers/create")),
+            "a host that only prewarms must not create a fence helper"
+        );
+    }
     assert_eq!(
         first
             .run(call(&first_host, "Sandbox:same-business-id", "/start"))
