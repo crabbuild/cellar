@@ -159,8 +159,29 @@ impl CellGroupSeedAuthority {
         self,
         pool: &CellGroupCheckpointPool,
     ) -> Result<CellGroupSeedSource, CellGroupCheckpointError> {
+        self.capture_with(pool, CellGroupCheckpointPool::capture)
+    }
+
+    // Only the sealed selection may classify an intervening apply as NotReady.
+    // The public capture contract still rejects all stale preparations.
+    pub(super) fn capture_for_archive(
+        self,
+        pool: &CellGroupCheckpointPool,
+    ) -> Result<CellGroupSeedSource, CellGroupCheckpointError> {
+        self.capture_with(pool, CellGroupCheckpointPool::capture_owner)
+    }
+
+    fn capture_with(
+        self,
+        pool: &CellGroupCheckpointPool,
+        capture: impl FnOnce(
+            &CellGroupCheckpointPool,
+            &GroupLog<GroupHistory>,
+            &PreparedGroupManifest,
+        ) -> Result<CellGroupCheckpoint, CellGroupCheckpointError>,
+    ) -> Result<CellGroupSeedSource, CellGroupCheckpointError> {
         self.check().map_err(CellGroupCheckpointError::Authority)?;
-        let checkpoint = pool.capture(&self.selection.group, &self.selection.root)?;
+        let checkpoint = capture(pool, &self.selection.group, &self.selection.root)?;
         self.check().map_err(CellGroupCheckpointError::Authority)?;
         Ok(CellGroupSeedSource {
             authority: self,

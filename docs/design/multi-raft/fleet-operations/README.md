@@ -34,6 +34,7 @@ including cooldown, workload-based decisions and fleet-wide budgets.
 | --- | --- |
 | [Technical design](design.md) | Authority, durable records, concurrency, admission, and recovery |
 | [Capacity and scaling](capacity-and-scaling.md) | Add/remove protocols, feasibility, vertical resizing, and retained state |
+| [Online scale-in for managed cell groups](online-scale-in.md) | Proposed automatic host removal, business continuity, partitioned verification and worked reductions up to 10,000 hosts |
 | [Planning details](planning-details.md) | Resource ledgers, movement order, failure spreading, and worked examples |
 | [Maintenance and rebalancing](maintenance-and-rebalancing.md) | Preparation, settlement, rolling restart, evacuation, and budgets |
 | [Lifecycle execution](lifecycle-execution.md) | Independent grants, joined stop, retained return, verified resume, and proof |

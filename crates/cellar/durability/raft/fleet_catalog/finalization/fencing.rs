@@ -804,3 +804,23 @@ impl FleetCatalog {
         .await
     }
 }
+
+impl FleetCatalog {
+    /// Recover the original consent revision after an ambiguous stop response.
+    /// admit_operator_stop still checks the complete record before dispatch.
+    pub(crate) async fn operator_stop_revision(
+        &self,
+        id: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Option<u64>> {
+        self.run(timeout, async {
+            let key = format!("operator-stops/{}", hex::encode(id));
+            Ok(self
+                .inner
+                .read::<OperatorStop>(&key, OPERATOR_STOP_KIND, 4096)
+                .await?
+                .map(|(prior, _)| prior.request.expected_revision))
+        })
+        .await
+    }
+}

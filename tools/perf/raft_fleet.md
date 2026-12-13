@@ -3,7 +3,7 @@
 # Managed multi-Raft deployment harness
 
 `raft_fleet.py` provisions three to six fresh native containers and RustFS on
-the dedicated `colima-cellar-raft-perf` context. Each node has 1 CPU, 3 GiB memory,
+a dedicated `colima-cellar-raft-perf` or `colima-cellar-si<hex>` context. Each node has 1 CPU, 3 GiB memory,
 swap disabled and automatic restart disabled. All nodes report the **same physical
 host**, and the fleet explicitly uses node separation. This is a container
 failure lab, not independent-host availability qualification.
@@ -17,7 +17,7 @@ and activates it. The lab installs explicit read and write ingress permissions
 for its authenticated Active boots before seeding or moving replicas. The
 topology controller runs on node 1.
 
-In the six-node profile, each node runs guarded removed-member cleanup. Node 1
+In five- and six-node profiles, each node runs guarded removed-member cleanup. Node 1
 collects its local replicas through the topology worker. The other nodes run
 their own cleanup workers. A completed move queues cleanup on its original
 source. The placement planner still charges the old binding until physical
@@ -49,6 +49,72 @@ changes the catalog revision mid-observation, the runner discards that sample
 and starts a new three-window verification under the same operation. Departing
 processes and their storage remain available for the
 [guarded removal workflow](../../docs/design/multi-raft/fleet-operations/operator-workflows.md#evacuate-and-permanently-remove-a-node).
+
+### Exercise online scale-in through shutdown
+
+Use a fresh isolated five-node Counter deployment with at least four groups
+and spare capacity for movement and repair. For a separate Colima profile,
+append four to eight lowercase hexadecimal digits to `cellar-si`. Use its
+`COLIMA_HOME` throughout the run. Pass the matching `--context` and explicit
+`--backing-disk` to provision. The runner checks the SSH and Docker Engine
+identities before allocating storage. Keep all containers protected from
+outside lifecycle actions. Only the driver may send traffic in this profile.
+
+```sh
+python3 tools/perf/raft_fleet_operations.py admit --run "$RUN"
+python3 tools/perf/raft_fleet_operations.py seed --run "$RUN"
+python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 1 2 3 4
+```
+
+This last command consents to stopping the original boots outside the keep
+set. Run it once in place of the placement-only `scale-in` command. On six
+nodes, first complete scale-out. A second invocation with identical arguments
+resumes the saved parent. The command establishes a baseline on every cell,
+then runs a single independent foreground writer through surviving ingress
+while management calls and exit checks are in flight. The writer rotates
+through the keep set, follows each Quorum increment with a linearizable
+read and waits 100 ms between pairs. Each command has a durable intent
+and a bounded retry horizon. An unresolved expired command blocks this run.
+After joining the writer, the runner verifies three placement windows and
+writes once more on each cell. It replays each final unexpired command
+through another ingress and checks the original result and commit index.
+Every saved write token must work as a minimum read version on a survivor.
+Finally the runner checks every replica against the expected counter value,
+logical version, cell identity and group history. Budget time for one
+additional read per recorded write inside the 15-minute run deadline.
+
+For a separate departing-leader trial, choose the keep set so an original
+leader leaves. On a fresh five-node deployment where node 4 leads a group,
+use the following command in place of the final command above.
+
+```sh
+python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 1 2 3 5 --require-departing-leader
+```
+
+The driver requires a ready original leader before requesting movement.
+A retained voter samples the old and new terms while the writer continues.
+The report requires completed pairs on that group before and after the
+observed change during reconciliation. It verifies the successor against
+the final quorum membership, including replacement member IDs. The
+observation interval and surrounding traffic gap are sampling bounds.
+Neither measures exact election downtime. The management report counts
+typed waits separately from consecutive failed RPCs. Its milestones are
+receipt times observed by the driver.
+
+Retain the run directory privately. The completion report includes the
+catalog receipts, observed successful exits, stable voter windows, management
+failures and final counter reads pinned to all three voters of each cell.
+The report includes maximum observed foreground latency, per-cell probe counts
+and the number of read and write calls overlapping management requests on
+the same monotonic clock. The continuity check fails on any foreground retry,
+an interrupted or repeated run, missing cell or ingress coverage, or no
+overlapping reads or writes. Recovery of an interrupted run can still
+verify safe completion. Retain the ingress logs for unresolved calls.
+The runner retains exited containers and data volumes, and never
+issues a forced stop. A successful run demonstrates functional reconciliation
+under intermittent foreground probes. It cannot establish continuous
+availability, a latency bound, independent host failure tolerance or EC2
+termination safety.
 
 ### Measure the scale-out
 

@@ -76,6 +76,10 @@ New groups require S3 birth records, so group-creation throughput is distinct fr
 
 ## Recovery and operational capacity
 
+The [managed scale-in proposal](fleet-operations/online-scale-in.md) covers
+planned reductions through 10,000 hosts. Its worked placements and proof
+budgets are design inputs. The qualification tiers above remain unchanged.
+
 Budget separately for leader election, committed apply catch-up, replica rebuild and full redundancy restoration. A leader can be elected quickly while its large SQLite image remains unavailable. Measure time to successful business reads/writes, not just time to a leader notification.
 
 Limit concurrent snapshot generation/transfers and archive backfill. Reserve storage and CPU for losing the largest qualified domain. Admission must reflect degraded capacity, so repairs do not amplify overload. Record recovery time and remaining redundancy per group; averages alone hide cells with missing history.

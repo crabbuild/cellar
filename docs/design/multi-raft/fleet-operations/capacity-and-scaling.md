@@ -258,6 +258,11 @@ For a dead node R4–R6 use surviving quorums. Observing zero responses from the
 
 ## Scale in without repeated or unsafe movements
 
+The [online scale-in proposal](online-scale-in.md) extends this sequence to
+physical cell groups, bounded parallel movement and coordinated retirement
+of multiple hosts. The current managed topology still requires at least four
+hosts in the target set.
+
 - Choose nodes using the complete feasibility plan: first exclude candidates with unsettled operations or indispensable failure domains, then minimize bytes to move, hot leaders to hand off and predicted foreground disruption.
 - Use stable node ID as the final tie break.
 - An operator may name explicit nodes; apply the same checks rather than substituting more convenient victims silently.

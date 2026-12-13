@@ -170,13 +170,32 @@ impl Verification {
                     Ok(fixed) => fixed,
                     Err(error) => return waiting(session, &history, error),
                 };
+                // Keep the physical replay future off the nested management
+                // and execution-domain stacks, including in debug builds.
                 let registry = turn
-                    .run(self.archive.open(&control.domain, namespace, &history))
+                    .run(Box::pin(self.archive.open(
+                        &control.domain,
+                        namespace,
+                        &history,
+                    )))
                     .await??;
-                let hold = session
+                let Some(hold) = session
                     .walk
-                    .acquire_archive_hold(&registry, turn.remaining()?)
-                    .await?;
+                    .try_acquire_archive_hold(&registry, turn.remaining()?)
+                    .await?
+                else {
+                    session.waiting = Some(RaftFleetVerificationBlocker {
+                        stage: RaftFleetVerificationStage::ArchiveCoverage,
+                        history: Some(
+                            history
+                                .binding()
+                                .key()
+                                .map_err(|_| FleetCatalogError::Corrupt("waiting history key"))?,
+                        ),
+                        reason: RaftFleetVerificationReason::ArchiveBehind,
+                    });
+                    return Ok(Advance::Waiting);
+                };
                 let receiver = turn
                     .run(self.archive.receiver(
                         &control.domain,

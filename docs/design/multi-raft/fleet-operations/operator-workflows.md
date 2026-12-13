@@ -704,6 +704,7 @@ cellar raft fleet nodes remove NODE --operation-id OP --request-id REMOVE --expe
 - Restarting it discards the local walk and repeats proofs; the CLI never treats its serialized counters as authority.
 - A read-only quorum attempt that reports `unavailable`, `unreachable`, `overloaded` or `stale_peer` can return nonterminal progress with a typed `blocker`.
 - The `history_quorum` stage includes the pending history key and does not consume it.
+- The `archive_coverage` stage with reason `archive_behind` means a fresh archive candidate has an earlier index on the same route and membership revision. The controller retains the fixed cut and pending history while publication catches up. No acquire intent has been written by this attempt.
 - After signed joined shutdown, `terminal_quorum` describes fresh survivor renewal over the completed inventory; its history is null and the disruption slot stays held.
 - Waiting carries no admission, process or release authority.
 - The controller rechecks the exact root and original deadline before acknowledging it.

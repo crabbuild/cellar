@@ -92,3 +92,18 @@ fn fleet_verification_waiting_status_refuses_mixed_root_and_terminal_state() -> 
     assert!(status.validate().is_err());
     Ok(())
 }
+
+#[test]
+fn archive_wait_requires_an_unconsumed_history_and_matching_reason() -> anyhow::Result<()> {
+    let mut progress: RaftFleetEvacuationProgress = serde_json::from_value(pending())?;
+    progress.blocker.as_mut().unwrap().stage = RaftFleetVerificationStage::ArchiveCoverage;
+    assert!(progress.validate().is_err());
+    progress.blocker.as_mut().unwrap().reason = RaftFleetVerificationReason::ArchiveBehind;
+    progress.validate()?;
+    let mut consumed = progress.clone();
+    consumed.checked_histories = 1;
+    assert!(consumed.validate().is_err());
+    progress.blocker.as_mut().unwrap().stage = RaftFleetVerificationStage::HistoryQuorum;
+    assert!(progress.validate().is_err());
+    Ok(())
+}

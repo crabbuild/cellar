@@ -6,6 +6,10 @@
 mod balance;
 mod recovery;
 mod schedule;
+mod sparse;
+mod sparse_verify;
+pub use sparse::{preview_scale_in, ScaleInBatch, ScaleInPreview, ScaleInRepair};
+pub use sparse_verify::verify_scale_in;
 
 pub use balance::balance_topology;
 
@@ -233,15 +237,26 @@ impl<'a> Model<'a> {
         targets: Option<&[TopologyTarget]>,
         now_ms: u64,
     ) -> Result<Self, TopologyError> {
+        Self::bounded(view, policy, targets, now_ms, 64, 10_000)
+    }
+
+    fn bounded(
+        view: &'a TopologyView,
+        policy: TopologyPolicy,
+        targets: Option<&[TopologyTarget]>,
+        now_ms: u64,
+        max_nodes: usize,
+        max_groups: usize,
+    ) -> Result<Self, TopologyError> {
         if policy.revision == 0 || policy.max_work == 0 || policy.max_work > 50_000_000 {
             return Err(TopologyError::InvalidPolicy);
         }
         if !view.complete {
             return Err(TopologyError::Incomplete);
         }
-        if view.nodes.len() > 64
-            || view.groups.len() > 10_000
-            || targets.is_some_and(|targets| targets.len() > 10_000)
+        if view.nodes.len() > max_nodes
+            || view.groups.len() > max_groups
+            || targets.is_some_and(|targets| targets.len() > max_groups)
         {
             return Err(TopologyError::Limit);
         }

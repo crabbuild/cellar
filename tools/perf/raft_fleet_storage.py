@@ -75,16 +75,24 @@ def loop_binding(value, device, backing):
             'loop device does not own the retained backing file')
 
 
+def lab_profile(context):
+    require(re.fullmatch(r'colima-cellar-(?:raft-perf|si[0-9a-f]{4,8})', context),
+            'use a dedicated Cellar Colima profile')
+    return context.removeprefix('colima-')
+
+
 class Storage:
     def __init__(self, docker, save, root, prefix, label, image, policy, backing_disk,
-                 host_backing=None, *, nodes_on_vm_root=False):
+                 host_backing=None, *, nodes_on_vm_root=False, context='colima-cellar-raft-perf'):
         self.docker, self.save, self.root = docker, save, root
         self.prefix, self.label, self.image, self.policy = prefix, label, image, policy
         require(re.fullmatch(r'cellar-fleet-[0-9a-f]{24}', prefix) is not None, 'invalid storage owner')
         self.total = validate_storage(policy)
         # The explicit active VM data disk pins which host filesystem supplies
         # thin backing capacity. The caller retains the VM/disk identity evidence.
-        expected_disk = Path.home() / '.colima/_lima/_disks/colima-cellar-raft-perf/datadisk'
+        self.profile = lab_profile(context)
+        lima = Path(os.environ.get('COLIMA_HOME', Path.home() / '.colima')) / '_lima'
+        expected_disk = lima / '_disks' / context / 'datadisk'
         require(backing_disk.resolve(strict=True) == expected_disk.resolve(strict=True),
                 'storage must use the dedicated Colima data disk')
         self.backing_disk = backing_disk.resolve(strict=True)
@@ -97,7 +105,7 @@ class Storage:
         self.store_bytes = policy['storage']['object_store_bytes']
         if nodes_on_vm_root:
             require(self.host_backing is None, 'VM-root node backing requires RustFS on the VM data disk')
-            root_disk = Path.home() / '.colima/_lima/colima-cellar-raft-perf/disk'
+            root_disk = lima / context / 'disk'
             self.node_backing_disk = root_disk.resolve(strict=True)
             require(self.node_backing_disk.is_file()
                     and self.node_backing_disk.stat().st_dev != self.backing_disk.stat().st_dev,
@@ -124,9 +132,10 @@ class Storage:
                     'insufficient physical VM root backing space')
         return available
 
-    def guest(self, *args, timeout=300):
+    def guest(self, *args, timeout=300, context='colima-cellar-raft-perf'):
         # Colima preserves argument boundaries. Do not add another shell layer.
-        result = subprocess.run(['colima', 'ssh', '--profile', 'cellar-raft-perf', '--',
+        result = subprocess.run(['colima', 'ssh', '--profile',
+                                 self.profile if self is not None else lab_profile(context), '--',
                                  *[str(arg) for arg in args]],
                                 capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0 and self is not None:

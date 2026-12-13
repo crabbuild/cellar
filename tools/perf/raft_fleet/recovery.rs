@@ -75,6 +75,33 @@ impl Api {
             .catalog
             .check_inventory(&cut, std::slice::from_ref(&self.managed.directory), TIMEOUT)
             .await?;
+        let verifier = self.archive_verifier().await?;
+        let resources = Arc::new(self.resources.clone());
+        let service = self
+            .managed
+            .catalog
+            .start_failure_recovery_service(
+                self.cells.clone(),
+                resources.clone(),
+                resources,
+                Arc::new(self.isolation.clone()),
+                FleetMovementServiceOptions::default(),
+                FleetFailureRecoveryOptions {
+                    detection: FleetFailureDetectionOptions::default(),
+                    archive: verifier,
+                },
+            )
+            .await?;
+        *self
+            .recovery
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recovery handle poisoned"))? = Some(service);
+        self.recovery_status()
+    }
+}
+
+impl Api {
+    pub(super) async fn archive_verifier(&self) -> Result<FleetGroupArchiveVerifier> {
         // Replay storage is deployment-owned and retained across controller
         // recreation. Its configured ceilings must be included in the supplied
         // durable overhead policy; opening it grants no archive coverage.
@@ -150,26 +177,6 @@ impl Api {
                 )?)
             })?
             .await??;
-        let resources = Arc::new(self.resources.clone());
-        let service = self
-            .managed
-            .catalog
-            .start_failure_recovery_service(
-                self.cells.clone(),
-                resources.clone(),
-                resources,
-                Arc::new(self.isolation.clone()),
-                FleetMovementServiceOptions::default(),
-                FleetFailureRecoveryOptions {
-                    detection: FleetFailureDetectionOptions::default(),
-                    archive: verifier,
-                },
-            )
-            .await?;
-        *self
-            .recovery
-            .lock()
-            .map_err(|_| anyhow::anyhow!("recovery handle poisoned"))? = Some(service);
-        self.recovery_status()
+        Ok(verifier)
     }
 }

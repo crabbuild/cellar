@@ -2,8 +2,7 @@
 
 # Container sessions on shared groups
 
-This design defines provider-owned process, port and egress sessions for
-shared-group containers.
+Purpose: Define provider-owned process, port and egress sessions for shared-group containers.
 
 Status: design for CG17-07 and
 [formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing),

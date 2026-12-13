@@ -324,11 +324,13 @@ def catalog():
     for path in sorted((DOCS / 'design').rglob('*.md')):
         source = path.read_text()
         title = re.search(r'^# (.+)$', source, re.M)
-        purpose = re.search(r'^Purpose: (.+)$', source, re.M)
+        # Some design summaries wrap across lines in the source paragraph.
+        purpose = re.search(r'^Purpose: (.+(?:\n.+)*)', source, re.M)
         if not title or not purpose:
             raise ValueError(f'{path}: design documents need a title and Purpose line')
+        summary = re.sub(r'\[([^]]+)\]\([^)]+\)', r'\1', ' '.join(purpose[1].splitlines()))
         entries.append(dict(path=str(path.relative_to(DOCS)), title=title[1],
-                            summary=purpose[1],
+                            summary=summary,
                             roles=['builder', 'platform', 'operations', 'team'],
                             category='Design and evidence'))
     return dict(schema_version=1, baseline=BASELINE, reviewed_date='2026-10-12',

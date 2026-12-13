@@ -7,6 +7,7 @@
 mod health;
 mod ledger;
 mod repair;
+pub mod scale_in;
 mod topology;
 
 pub use health::{HealthObservation, HealthPolicy, HealthTracker, NodeHealth};
@@ -17,6 +18,7 @@ pub use ledger::{
 pub(crate) use repair::rank_group;
 pub use repair::{select_isolated_repair, GroupRepairPlacement, IsolatedRepairView};
 pub use topology::{
-    balance_topology, preview_topology, NodeRecovery, ReplicaMove, TopologyError, TopologyGroup,
+    balance_topology, preview_scale_in, preview_topology, verify_scale_in, NodeRecovery,
+    ReplicaMove, ScaleInBatch, ScaleInPreview, ScaleInRepair, TopologyError, TopologyGroup,
     TopologyNode, TopologyPeak, TopologyPolicy, TopologyPreview, TopologyTarget, TopologyView,
 };

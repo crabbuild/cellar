@@ -75,6 +75,7 @@ mod permits;
 mod placement;
 mod records;
 mod resources;
+mod scale_in;
 mod topology_view;
 pub use topology_view::{
     FleetHistoryView, FleetMemberView, FleetNamespaceView, FleetNodeView, MAX_TOPOLOGY_HISTORIES,

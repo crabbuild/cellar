@@ -299,7 +299,14 @@ impl Client {
                 let _group = group.lock_owned().await;
                 let execution = ControllerExecution::new(runtime.log().domain());
                 let outcome = std::panic::AssertUnwindSafe(async {
-                    let result = Box::pin(prepare(&config, &runtime, authority, &execution)).await;
+                    let result = Box::pin(prepare(
+                        &config,
+                        &runtime,
+                        authority,
+                        &execution,
+                        &jobs.stopping,
+                    ))
+                    .await;
                     // A cancelled network waiter cannot release an entered producer or
                     // journal write. Join before reading its final intent for cleanup.
                     execution.join().await;
@@ -379,11 +386,98 @@ type Prepared = (
     CellGroupArchiveRegistry,
 );
 
+// Retry only before the first catalog read or upload. A refused attempt
+// releases its ReadIndex permits and image pins before waiting for capacity.
+// Bound both wake races and time spent waiting in the per-history lane.
+async fn capture_seed(
+    runtime: &CellGroupRuntime,
+    mut authority: CellGroupSeedAuthority,
+    execution: &ControllerExecution,
+    pool: &CellGroupCheckpointPool,
+    stopping: &AtomicBool,
+) -> Result<(
+    CellGroupSeedAuthority,
+    CellGroupCheckpoint,
+    ::raft::prelude::Snapshot,
+)> {
+    let target = authority.target().clone();
+    let route = authority.marker().route().clone();
+    let revision = authority.marker().membership_revision();
+    let deadline = authority.deadline();
+    let domain = runtime.log().domain();
+    let retry_until = deadline.min(
+        domain
+            .mono_ms()
+            .map_err(|_| Error::Stopped)?
+            .saturating_add(750),
+    );
+    let mut retries = 3;
+    loop {
+        if stopping.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+        let barrier = authority.barrier();
+        let capacity = CapacityCapture::new();
+        let mut attempt = pool.clone();
+        attempt.capture_capacity(capacity.clone());
+        let captured = execution
+            .blocking(move || {
+                let source = authority.capture_for_archive(&attempt)?;
+                let snapshot = source.snapshot()?;
+                let (authority, checkpoint) = source.into_archive_parts()?;
+                Ok::<_, CellGroupCheckpointError>((authority, checkpoint, snapshot))
+            })
+            .map_err(|_| Error::Stopped)?
+            .await
+            .map_err(Error::Worker)?;
+        let error = match captured {
+            Ok(source) => return Ok(source),
+            Err(error) => error,
+        };
+        if retries == 0 || domain.mono_ms().map_err(|_| Error::Stopped)? >= retry_until {
+            return Err(Error::Archive(error.into()));
+        }
+        match error {
+            CellGroupCheckpointError::Busy => {
+                let Some(wait) = capacity.take() else {
+                    return Err(Error::Archive(error.into()));
+                };
+                let timer = domain
+                    .sleep_until(retry_until)
+                    .map_err(|_| Error::Stopped)?;
+                crate::asyncrt::select! {
+                    _ = timer => return Err(Error::Archive(error.into())),
+                    _ = wait.released() => (),
+                }
+            }
+            CellGroupCheckpointError::NotReady => {}
+            _ => return Err(Error::Archive(error.into())),
+        }
+        retries -= 1;
+        if stopping.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+        authority = runtime
+            .seed_authority(target.clone(), deadline)
+            .await
+            .map_err(Error::Runtime)?;
+        if authority.target() != &target
+            || authority.marker().route() != &route
+            || authority.marker().membership_revision() != revision
+            || authority.barrier().term != barrier.term
+            || authority.barrier().index < barrier.index
+        {
+            return Err(Error::Runtime(RuntimeError::NotReady));
+        }
+    }
+}
+
 async fn prepare(
     config: &Config,
     runtime: &CellGroupRuntime,
     authority: CellGroupSeedAuthority,
     execution: &ControllerExecution,
+    stopping: &AtomicBool,
 ) -> std::result::Result<Prepared, PrepareFailure> {
     let archives = config
         .archives
@@ -391,21 +485,15 @@ async fn prepare(
         .ok_or_else(|| failed(Error::Stopped, None))?;
     let history = authority.target().scope;
     let deadline = authority.deadline();
-    let pool = archives.checkpoints.clone();
-    // Capture before catalog I/O. The original exact-root selection and all
-    // existing fresh-quorum/membership checks remain unchanged.
-    let captured = execution
-        .blocking(move || {
-            let source = authority.capture(&pool)?;
-            let snapshot = source.snapshot()?;
-            let (authority, checkpoint) = source.into_archive_parts()?;
-            Ok::<_, CellGroupCheckpointError>((authority, checkpoint, snapshot))
-        })
-        .map_err(|_| failed(Error::Stopped, None))?
-        .await
-        .map_err(|e| failed(Error::Worker(e), None))?
-        .map_err(|e| failed(Error::Archive(e.into()), None))?;
-    let (authority, checkpoint, snapshot) = captured;
+    let (authority, checkpoint, snapshot) = capture_seed(
+        runtime,
+        authority,
+        execution,
+        &archives.checkpoints,
+        stopping,
+    )
+    .await
+    .map_err(|error| failed(error, None))?;
     let profile = archives
         .namespaces
         .iter()

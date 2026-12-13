@@ -2,7 +2,7 @@
 
 # Stable managed-group recovery
 
-Purpose: Define zero-quorum recovery of stable managed groups, which today have no managed recovery entry point.
+Purpose: Define zero-quorum recovery of stable managed groups under the fleet recovery slot.
 
 Status: implemented for CG-13; see [Implementation](#implementation). It
 extends the

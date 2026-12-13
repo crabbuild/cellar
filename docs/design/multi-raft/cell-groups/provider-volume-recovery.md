@@ -2,6 +2,8 @@
 
 # Provider-volume recovery on shared groups
 
+Purpose: Define provider-owned volume checkpoints, complete archive closure and recovery of an exact container volume cut.
+
 Status: approved by the user on 2026-12-06 for
 [case 25](primitive-acceptance-cases.md#25-primitives_payload_reference_publication_and_gc).
 Approval accepts the policy, operation states and qualification below. It

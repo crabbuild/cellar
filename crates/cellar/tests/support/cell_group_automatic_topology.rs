@@ -14,6 +14,8 @@ use managed_fixture::SeededCells;
 
 #[path = "cell_group_automatic_topology_failure.rs"]
 mod failure;
+#[path = "cell_group_online_scale_in.rs"]
+mod scale_in;
 
 #[derive(Clone, Copy)]
 enum CapacityProfile {
