@@ -75,9 +75,13 @@ while management calls and exit checks are in flight. The writer rotates
 through the keep set, follows each Quorum increment with a linearizable
 read and waits 100 ms between pairs. Each command has a durable intent
 and a bounded retry horizon. An unresolved expired command blocks this run.
-After joining the writer, the runner verifies three placement windows,
-writes once more on each cell and checks every replica against the expected
-counter value, logical version, cell identity and group history.
+After joining the writer, the runner verifies three placement windows and
+writes once more on each cell. It replays each final unexpired command
+through another ingress and checks the original result and commit index.
+Every saved write token must work as a minimum read version on a survivor.
+Finally the runner checks every replica against the expected counter value,
+logical version, cell identity and group history. Budget time for one
+additional read per recorded write inside the 15-minute run deadline.
 
 Retain the run directory privately. The completion report includes the
 catalog receipts, observed successful exits, stable voter windows, management

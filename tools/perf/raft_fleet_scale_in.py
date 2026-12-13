@@ -96,6 +96,21 @@ def counter(run, keep, cell, deadline, headers=None):
     raise ValueError(f'foreground deadline for cell {cell}, attempts {attempts}')
 
 
+def command_id(run, key, cell, sequence):
+    client = hashlib.sha256(f"{run.report['run_id']}:{key}:{cell}".encode()).hexdigest()[:32]
+    return f'{client}:{sequence}'
+
+
+def exact_intent(run, key, cell, sequence, path):
+    sync_existing(path)
+    headers = read_json(path)
+    require(set(headers) == {'x-command-id', 'x-write-durability', 'x-retry-until-ms'}
+            and headers['x-command-id'] == command_id(run, key, cell, sequence)
+            and headers['x-write-durability'] == 'quorum',
+            'retained counter intent differs from this command')
+    return headers
+
+
 def exercise(run, keep, key, cell, deadline, *, previous=None):
     """Sync exact commands before sending. A crash replays only the pending ID."""
     prefix = run.root / f'{key}-cell-{cell}'
@@ -106,11 +121,9 @@ def exercise(run, keep, key, cell, deadline, *, previous=None):
     intent = prefix.with_suffix(f'.{sequence}.intent')
     resumed = intent.exists()
     if not resumed:
-        client = hashlib.sha256(f"{run.report['run_id']}:{key}:{cell}".encode()).hexdigest()[:32]
-        save_new(intent, {'x-command-id': f'{client}:{sequence}', 'x-write-durability': 'quorum',
+        save_new(intent, {'x-command-id': command_id(run, key, cell, sequence), 'x-write-durability': 'quorum',
                           'x-retry-until-ms': str(int(time.time() * 1000) + 300000)})
-    sync_existing(intent)
-    headers = read_json(intent)
+    headers = exact_intent(run, key, cell, sequence, intent)
     require(int(headers['x-retry-until-ms']) > time.time() * 1000, 'pending counter retry window expired')
     write = counter(run, keep, cell, deadline, headers)
     read = counter(run, keep, cell, deadline)
@@ -195,6 +208,43 @@ def verify_replicas(run, window, boots, counters, deadline):
     return reads
 
 
+def verify_versions(run, keep, key, counters, deadline):
+    """Replay each last command on another survivor, then check all original read floors."""
+    def timeout():
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'post-removal version verification deadline')
+        return min(6, remaining)
+
+    layout = run.report['layout']
+    proofs = []
+    for cell, count in enumerate(counters):
+        group = layout['groups'][layout['cell_groups'][cell]]
+        prefix = run.root / f'{key}-cell-{cell}'
+        last = read_json(prefix.with_suffix(f'.{count}.receipt'))['write']
+        intent = exact_intent(run, key, cell, count, prefix.with_suffix(f'.{count}.intent'))
+        node = keep[(keep.index(last['ingress']) + 1) % len(keep)]
+        require(int(intent['x-retry-until-ms']) > time.time() * 1000 + 6000,
+                'insufficient retry window for final exact replay')
+        code, replay = request(run.base(node), f'/counters/{cell}?delta=1', run.token, method='POST',
+                               headers=intent, timeout=timeout())
+        require(code == 200 and replay['durability'] == 'quorum' and replay['value'] == count
+                and replay['sequence'] == last['sequence'] and replay['index'] == last['index'],
+                f'original command result or commit index changed for cell {cell}')
+        check_history(replay, group, cell)
+        # Tokens are opaque. Exercise them as issued instead of comparing the
+        # bytes of independently encoded versions of the same logical result.
+        for sequence in range(1, count + 1):
+            receipt = read_json(prefix.with_suffix(f'.{sequence}.receipt'))['write']
+            node = keep[(cell + sequence) % len(keep)]
+            code, reply = request(run.base(node), f'/counters/{cell}', run.token, timeout=timeout(),
+                                  headers={'x-read-consistency': 'at-least', 'x-min-version': receipt['version']})
+            require(code == 200 and reply['value'] == count and reply['sequence'] >= receipt['sequence'],
+                    f'original version floor failed for cell {cell}, command {sequence}')
+            check_history(reply, group, cell)
+        proofs.append({'cell': cell, 'verified_floors': count, 'replayed_index': replay['index']})
+    return proofs
+
+
 def retry_report(root, key, counters):
     """Include failed attempts from completed commands across runner restarts."""
     failures = []
@@ -267,6 +317,7 @@ def execute(run, keep):
     boots = {n: intent['boots'][str(n)] for n in keep}
     windows = run.verify_placement(result['placement'], keep, deadline, required_boots=boots)
     counters = [exercise(run, keep, key, cell, deadline, previous=final[cell]) for cell in cells]
+    versions = verify_versions(run, keep, key, counters, deadline)
     reads = verify_replicas(run, windows[-1], boots, counters, deadline)
     attempts = retry_report(run.root, key, counters)
     report = run.root / f'{key}-complete-{time.time_ns()}.json'
@@ -279,7 +330,7 @@ def execute(run, keep):
             or load['ingress_nodes'] != sorted(keep)):
         failures.append('insufficient foreground coverage during reconciliation')
     save_new(report, {'progress': result, 'exits': exits, 'windows': windows, 'counters': counters,
-                      'replica_reads': reads, 'attempts': attempts, 'load': load,
+                      'versions': versions, 'replica_reads': reads, 'attempts': attempts, 'load': load,
                       'continuity_failures': failures})
     print(f'RF3 retirement and final values verified in {report}', flush=True)
     require(not failures, 'strict continuity failed, ' + ', '.join(failures))

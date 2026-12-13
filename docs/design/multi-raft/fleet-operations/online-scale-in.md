@@ -110,7 +110,7 @@ selection, provider protection and retirement, controller handoff on boot
 change, and the independent-host qualification below. The current controller
 does not automatically stop cloud instances.
 
-### Five-node functional result
+### Five-node functional results
 
 On 2026-12-12, five single-use Counter containers shared one Colima VM and
 one RustFS archive. Eight logical cells occupied four RF3 groups. A request
@@ -139,6 +139,44 @@ fix for lagging trust on a departing peer. The Colima image predates that fix.
 Neither the fleet controller nor the test implicitly grants application
 permissions through Raft membership. Provision the ingress policy on every
 possible destination before the first movement.
+
+#### Concurrent Counter run on 28b27840b
+
+A fresh Colima deployment used the same five-to-four shape, eight cells and
+four groups. The VM had seven CPUs and 20 GiB. Each node had one CPU and
+3 GiB. A separate RustFS container had two CPUs and 4 GiB. All processes
+shared a single physical host. The foreground driver rotated across all
+four surviving ingress nodes while the controller reconciled the request.
+
+| Observation | Result |
+| --- | --- |
+| Business traffic | 631 Quorum increments and 631 linearizable reads, no HTTP retries or resumed commands |
+| Overlap | 615 pairs during reconciliation, including 425 writes and 68 reads overlapping a management RPC |
+| Write latency | Median 395 ms, p99 2,988 ms, maximum 4,517 ms |
+| Read latency | Median 4 ms, p99 378 ms, maximum 1,243 ms |
+| Automatic retirement | Two replacements, four histories verified, node 5 exited with code 0, removal confirmed after 467.887 seconds |
+| Final placement | Three observations at revision 43, three replicas on each survivor and all 24 voter reads correct |
+| Control retries | 108 of 792 management requests returned HTTP 503 between exclusion and finalization. The original request completed without intervention. |
+
+After restarting the topology worker on the same boot, the original request
+returned the same receipt. All 24 voter reads still matched. The subsequent
+version audit replayed each cell's latest unexpired command through another
+ingress. Each returned the original result, sequence and commit index. All
+631 original write tokens worked as minimum read versions. The audit was
+run separately on this deployment and is now part of the driver.
+
+**This sample passed the foreground retry check.** It does not explain the
+two earlier business 503s. Both sampled leaders retained their terms during
+replacement. A departing leader and independent-host failures still need
+coverage. The driver sends the next pair only after the previous pair
+finishes, so it cannot bound queueing under a fixed arrival rate.
+
+Checkpoint availability also limited progress. The two source logs reported
+25 busy checkpoint refusals, four invalid durable cuts and three expired
+archive attempts. The first group took about four minutes to replace its
+voter. Measure checkpoint admission and the age of the selected root under
+concurrent publication before raising movement concurrency. Keep the exact
+root and fresh quorum checks on every attempt.
 
 ## Starting point
 

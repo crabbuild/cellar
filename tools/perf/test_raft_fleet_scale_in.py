@@ -9,12 +9,50 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_fleet_scale_in import (check_receipts, confirm_exit, counter, exercise, foreground,
-                                 node_id, overlap_report, reconcile, retry_report, verify_replicas)
+from raft_fleet_scale_in import (check_receipts, command_id, confirm_exit, counter, exercise, foreground,
+                                 node_id, overlap_report, reconcile, retry_report, verify_replicas, verify_versions)
 from raft_fleet_storage import lab_profile
 
 
 class ScaleInTests(unittest.TestCase):
+    def test_exact_replay_and_every_original_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = Mock(root=root, report={'run_id': 'r', 'layout': {
+                'cell_groups': [0], 'groups': [{'group': 'g', 'incarnation': 1}]}})
+            run.base.side_effect = lambda node: f'node-{node}'
+            for seq in (1, 2):
+                (root / f'run-cell-0.{seq}.receipt').write_text(json.dumps({'write': {
+                    'version': f'v{seq}', 'sequence': seq + 1, 'index': 10 + seq, 'ingress': 1}}))
+            intent = {'x-command-id': command_id(run, 'run', 0, 2), 'x-write-durability': 'quorum',
+                      'x-retry-until-ms': str(int(time.time() * 1000) + 60000)}
+            path = root / 'run-cell-0.2.intent'
+            path.write_text(json.dumps(intent))
+            reply = {'cell': 'Counter:0', 'incarnation': 1, 'group': 'g', 'group_incarnation': 1,
+                     'value': 2, 'sequence': 3, 'index': 12, 'durability': 'quorum'}
+
+            def verify():
+                return verify_versions(run, [1, 2], 'run', [2], time.monotonic() + 5)
+
+            with patch('raft_fleet_scale_in.request', return_value=(200, reply)) as send:
+                self.assertEqual(verify(), [{'cell': 0, 'verified_floors': 2, 'replayed_index': 12}])
+                replay, first, second = send.call_args_list
+                self.assertEqual(replay.args[0], 'node-2')
+                self.assertEqual(replay.kwargs['headers'], intent)
+                self.assertEqual([call.kwargs['headers']['x-min-version'] for call in (first, second)],
+                                 ['v1', 'v2'])
+            with patch('raft_fleet_scale_in.request', return_value=(200, {**reply, 'index': 13})):
+                with self.assertRaisesRegex(ValueError, 'commit index changed'):
+                    verify()
+            with patch('raft_fleet_scale_in.request', side_effect=[(200, reply), (503, {})]):
+                with self.assertRaisesRegex(ValueError, 'version floor failed'):
+                    verify()
+            for change in ({'x-command-id': 'other:2'}, {'x-retry-until-ms': '0'}):
+                path.write_text(json.dumps({**intent, **change}))
+                with patch('raft_fleet_scale_in.request') as send, self.assertRaises(ValueError):
+                    verify()
+                send.assert_not_called()
+
     def test_overlapping_calls_exclude_previous_invocation_and_touching_endpoints(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
