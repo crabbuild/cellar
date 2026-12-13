@@ -493,6 +493,10 @@ impl WeakCellGroupSqlPool {
 }
 
 impl CellGroupSqlPool {
+    pub(in crate::raft) fn read_pressure(&self) -> u8 {
+        self.inner.resources.pressure()
+    }
+
     pub(crate) fn retire_parked_for_handoff(&self) {
         self.inner.retire_parked.store(true, Ordering::Release);
         for worker in &self.inner.workers {

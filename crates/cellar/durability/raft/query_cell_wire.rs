@@ -5,7 +5,7 @@ use super::*;
 use crate::application::consensus::QueryAdmission;
 use crate::raft::cell_groups::{CellQueryConsistency, CellQueryRequest, CellQueryResponse};
 use crate::raft::execution::binding_seal::{MAX_PREPARE_READ, MAX_PREPARE_WAIT_MS};
-use crate::raft::leader_advice::LeaderAdvice;
+use crate::raft::leader_advice::{LeaderAdvice, ReadLoad};
 use crate::raft::version::{AuthenticatedCellVersion, CellVersionToken};
 use cellar_logic::{cell_group::CellHistory, consensus::ProposalId};
 
@@ -25,6 +25,7 @@ pub(in crate::raft) struct CellQueryCall {
     /// Issued by an admitted command for its proven source. The receiving
     /// controller admits it in its forwarded source-read lane.
     pub source_proven: bool,
+    pub sample_load: bool,
     pub timeout_ms: u64,
     pub route_epoch: u64,
     pub birth_digest: [u8; 32],
@@ -35,6 +36,7 @@ pub(in crate::raft) struct CellQueryValue {
     pub version: AuthenticatedCellVersion,
     pub token: CellVersionToken,
     pub served_by: MemberId,
+    pub load: Option<ReadLoad>,
 }
 
 impl CellQueryCall {
@@ -59,6 +61,7 @@ impl CellQueryCall {
             validate_prepare_read(self.timeout_ms, &request.consistency, request.input.len())?;
         }
         let mut body = match self.admission {
+            QueryAdmission::Public if self.sample_load => b"CLGCQH01".to_vec(),
             QueryAdmission::Public => b"CLGCQQ01".to_vec(),
             QueryAdmission::Event(_) => b"CLGCEY01".to_vec(),
             QueryAdmission::QueueOperator(_) => b"CLGCQY01".to_vec(),
@@ -152,7 +155,9 @@ impl CellQueryCall {
             Family::BindingPrepare => b"CLGBPQ01",
             Family::Operator => b"CLGOPQ01",
         };
-        if body.take(8)? != expected {
+        let marker = body.take(8)?;
+        let sample_load = matches!(family, Family::Public) && marker == b"CLGCQH01";
+        if !sample_load && marker != expected {
             return Err(TransportError::Protocol);
         }
         let admission = if matches!(family, Family::Public) {
@@ -230,6 +235,7 @@ impl CellQueryCall {
         Ok(Self {
             admission,
             source_proven,
+            sample_load,
             request: CellQueryRequest {
                 invocation,
                 contract,
@@ -293,6 +299,18 @@ pub(in crate::raft) fn encode_cell_result(
     Ok(body)
 }
 
+// Preserve the ordinary reply and the maximum result size when the optional
+// observation does not fit. Only successful public reads can carry hints.
+pub(in crate::raft) fn append_load(body: &mut Vec<u8>, load: ReadLoad, limit: usize) {
+    if limit.saturating_sub(body.len()) >= 12 {
+        body[..8].copy_from_slice(b"CLGCSH01");
+        body.push(load.sql);
+        body.push(load.writes);
+        body.extend_from_slice(&load.apply_lag.to_be_bytes());
+        body.extend_from_slice(&load.zone.to_be_bytes());
+    }
+}
+
 pub(in crate::raft) fn decode_cell_reply(
     bytes: &[u8],
     cell: &CellHistory,
@@ -306,10 +324,15 @@ pub(in crate::raft) fn decode_cell_reply(
         return Err(TransportError::Limit);
     }
     let mut body = Reader(bytes);
-    if body.take(8)? != b"CLGCQS01" {
+    let sampled = match body.take(8)? {
+        b"CLGCQS01" => false,
+        b"CLGCSH01" => true,
+        _ => return Err(TransportError::Protocol),
+    };
+    let status = body.byte()?;
+    if sampled && status != 0 {
         return Err(TransportError::Protocol);
     }
-    let status = body.byte()?;
     let leader_hint = super::advice::decode(&mut body)?;
     let result = if status == 0 {
         let token = CellVersionToken::from_encoded(&body.string(4096)?)
@@ -323,6 +346,16 @@ pub(in crate::raft) fn decode_cell_reply(
             version,
             token,
             served_by,
+            load: if sampled {
+                Some(ReadLoad {
+                    sql: body.byte()?,
+                    writes: body.byte()?,
+                    apply_lag: u16::from_be_bytes(body.array()?),
+                    zone: u64::from_be_bytes(body.array()?),
+                })
+            } else {
+                None
+            },
         })
     } else {
         Err(decode_failure(status)?)

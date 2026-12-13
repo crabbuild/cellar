@@ -19,9 +19,18 @@ pub enum CellQueryRouting {
     /// lane can rescue a stalled replica. At most two waiters run concurrently;
     /// both consume the original attempt budget and destination admission.
     Automatic,
+    /// Prefer the observed leader for every consistency, then other trusted replicas.
+    LeaderPreferred,
+    /// Prefer responsive non-leaders. Reserve a fallback for the observed leader.
+    FollowerPreferred,
+    /// Prefer the lowest observed query latency, with local execution on cold ties.
+    NearestReplica,
+    /// Spread first attempts by in-flight requests and recent SQL worker pressure.
+    LeastLoaded,
     /// Prefer responsive followers and spread concurrent reads over trusted
     /// replicas. Preserves the original consistency, deadline and retry budget.
-    /// Name discovery retains automatic routing.
+    /// Includes apply lag, write pressure and locality when observed.
+    /// Name discovery retains automatic routing for all of these preferences.
     Adaptive,
     /// One to eight distinct members; attempt_timeout is positive and no larger
     /// than the original timeout. Missing leader advice never grants authority.
@@ -33,6 +42,10 @@ pub enum CellQueryRouting {
 }
 
 impl CellQueryRouting {
+    pub(crate) fn uses_discovery(&self) -> bool {
+        !matches!(self, Self::Local | Self::Replicas { .. })
+    }
+
     pub(crate) fn validate(&mut self, limits: CellRoutingLimits) -> Result<(), CellDispatchError> {
         if let Self::Replicas {
             members,
@@ -61,6 +74,10 @@ impl CellQueryRouting {
             Self::Local => hash.update([0]),
             Self::Automatic => hash.update([2]),
             Self::Adaptive => hash.update([3]),
+            Self::LeaderPreferred => hash.update([4]),
+            Self::FollowerPreferred => hash.update([5]),
+            Self::NearestReplica => hash.update([6]),
+            Self::LeastLoaded => hash.update([7]),
             Self::Replicas {
                 members,
                 attempt_timeout,
@@ -114,8 +131,26 @@ impl CellQueryInvocation {
         self.routing.clone()
     }
 
-    pub(crate) fn prefers_leader(&self) -> bool {
+    pub(crate) fn linearizable(&self) -> bool {
         self.request.consistency.is_linearizable()
+    }
+
+    pub(crate) fn prefers_leader(&self) -> bool {
+        self.linearizable() || matches!(self.routing, CellQueryRouting::LeaderPreferred)
+    }
+
+    pub(crate) fn ranks_replicas(&self) -> bool {
+        matches!(
+            self.routing,
+            CellQueryRouting::FollowerPreferred
+                | CellQueryRouting::NearestReplica
+                | CellQueryRouting::LeastLoaded
+                | CellQueryRouting::Adaptive
+        )
+    }
+
+    pub(crate) fn operation_digest(&self) -> [u8; 32] {
+        self.request.contract.digest
     }
 
     pub(crate) fn leader_hint(&self) -> Option<MemberId> {

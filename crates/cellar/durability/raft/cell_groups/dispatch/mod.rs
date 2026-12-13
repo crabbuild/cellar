@@ -966,6 +966,13 @@ enum QuerySelection {
 }
 
 impl CellQueryResponse {
+    pub(in crate::raft) fn remote_load(&self) -> Option<crate::raft::leader_advice::ReadLoad> {
+        match &self.selected {
+            QuerySelection::Local(_) => None,
+            QuerySelection::Remote(selected) => selected.read_load(),
+        }
+    }
+
     pub fn result(&self) -> &[u8] {
         match &self.selected {
             QuerySelection::Local(selected) => selected.result(),

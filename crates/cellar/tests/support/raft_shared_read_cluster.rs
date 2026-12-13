@@ -5,8 +5,8 @@ use super::{public_node, Definition};
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupNodeLimits, CellRange, InitialMember, LogOpenMode,
-    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
-    RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    NamespaceCommandOrigin, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
     RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
     ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
@@ -72,6 +72,7 @@ impl Cluster {
         mut shared: CellGroupNodeLimits,
         mut host: RaftHostOptions,
         tick_ms: u64,
+        forward_commands: bool,
     ) -> Result<Self> {
         let (voter_count, policy) = match definitions.len() {
             3 | 4 => (3, VoterPolicy::ThreeVoters),
@@ -224,9 +225,18 @@ impl Cluster {
                                 history,
                                 placement: RaftGroupPlacement::Replica,
                             }],
+                            command_origins: routes
+                                .iter()
+                                .filter(|p| forward_commands && p.node != peer.node)
+                                .map(|p| NamespaceCommandOrigin {
+                                    cluster,
+                                    namespace,
+                                    revision: 1,
+                                    peer: p.clone(),
+                                })
+                                .collect(),
                             peers: routes,
                             query_origins: vec![],
-                            command_origins: vec![],
                             host: host.clone(),
                             shared,
                         },

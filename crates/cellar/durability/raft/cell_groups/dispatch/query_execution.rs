@@ -11,6 +11,7 @@ pub(in crate::raft::cell_groups) struct CellQueryExecution {
     request: Arc<CellQueryRequest>,
     admission: QueryAdmission,
     source_proven: bool,
+    sample_load: bool,
     local_registration_error: Option<RegistrationError>,
     attempt: CellRouteAttempt,
     leader_hint: Option<cellar_logic::consensus::MemberId>,
@@ -38,6 +39,11 @@ impl CellQueryInvocation {
             request: self.request.clone(),
             admission: self.admission,
             source_proven: self.lane.is_source_read(),
+            sample_load: matches!(self.admission, QueryAdmission::Public)
+                && matches!(
+                    self.routing,
+                    CellQueryRouting::LeastLoaded | CellQueryRouting::Adaptive
+                ),
             local_registration_error: self.local_registration_error.clone(),
             attempt: attempt.clone(),
             leader_hint: None,
@@ -116,6 +122,7 @@ impl CellQueryExecution {
             request: (*self.request).clone(),
             admission: self.admission,
             source_proven: self.source_proven,
+            sample_load: self.sample_load,
             timeout_ms,
             route_epoch: attempt.route().epoch.get(),
             birth_digest: attempt.route().birth_digest,

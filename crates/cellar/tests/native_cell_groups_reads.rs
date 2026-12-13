@@ -178,6 +178,7 @@ impl Fixture {
             shared,
             host,
             20,
+            false,
         )
         .await
     }
@@ -187,9 +188,11 @@ impl Fixture {
         shared: CellGroupNodeLimits,
         host: RaftHostOptions,
         tick_ms: u64,
+        forward_commands: bool,
     ) -> Result<Self> {
         let definition = definitions[0].clone();
-        let cluster = cluster::Cluster::start(&definitions, shared, host, tick_ms).await?;
+        let cluster =
+            cluster::Cluster::start(&definitions, shared, host, tick_ms, forward_commands).await?;
         let cell = CellHistory {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
@@ -614,6 +617,7 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
         public_node::limits(),
         RaftHostOptions::default(),
         20,
+        false,
     )
     .await?;
     let result = async {
@@ -1691,6 +1695,7 @@ async fn voter_without_query_code_can_route_to_a_compatible_replica() -> Result<
         public_node::limits(),
         RaftHostOptions::default(),
         20,
+        false,
     )
     .await?;
     let queryless = &fixture.handles[0];

@@ -36,9 +36,13 @@ impl Reply {
     pub(super) fn query(
         result: Result<CellQueryResponse, CommandFailure>,
         advice: Option<&LeaderAdvice>,
+        load: Option<crate::raft::leader_advice::ReadLoad>,
         limit: usize,
     ) -> Result<Self, TransportError> {
-        let bytes = wire::cell::encode_cell_result(&result, advice, limit)?;
+        let mut bytes = wire::cell::encode_cell_result(&result, advice, limit)?;
+        if let (Ok(_), Some(load)) = (&result, load) {
+            wire::cell::append_load(&mut bytes, load, limit);
+        }
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]

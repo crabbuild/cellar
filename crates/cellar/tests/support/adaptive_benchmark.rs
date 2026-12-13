@@ -15,6 +15,7 @@ enum Workload {
     Point,
     Aggregate,
     Mixed,
+    RoutedMixed,
 }
 
 fn query(context: &QueryContext<'_>, input: &[u8]) -> Result<Vec<u8>> {
@@ -105,13 +106,18 @@ async fn measure(
         }
     };
     let start = Instant::now();
-    if matches!(workload, Workload::Mixed) {
+    if matches!(workload, Workload::Mixed | Workload::RoutedMixed) {
         for batch in 0..batches {
             let readers =
                 futures_util::future::try_join_all((0..READERS).map(|i| read(batch * READERS + i)));
             let write = async {
                 let start = Instant::now();
-                let receipt = fixture.write(leader, current.id.sequence() + 1, 1).await?;
+                let source = if matches!(workload, Workload::RoutedMixed) {
+                    (leader + 1 + batch % (fixture.handles.len() - 1)) % fixture.handles.len()
+                } else {
+                    leader
+                };
+                let receipt = fixture.write(source, current.id.sequence() + 1, 1).await?;
                 Ok::<_, anyhow::Error>((start.elapsed().as_micros(), receipt))
             };
             let (results, (us, next)) = futures_util::future::try_join(readers, write).await?;
@@ -202,4 +208,58 @@ async fn compare<const N: usize>() -> Result<()> {
 async fn paired_routing() -> Result<()> {
     compare::<3>().await?;
     compare::<5>().await
+}
+
+// Each policy occupies each position once. This balanced order also varies
+// the preceding policy instead of always warming one with the same neighbor.
+async fn matrix<const N: usize>() -> Result<()> {
+    let tick = cellar::raft::hosting::RaftRuntimeOptions::default()
+        .tick_interval_ms
+        .unwrap();
+    let fixture = start_cluster::<N>(Arc::new(query), tick, true).await?;
+    let result = async {
+        let leader = fixture.cluster.leader(None).await?;
+        let term = fixture.group(leader)?.status().await?.term;
+        let mut current = fixture.initial.clone();
+        let choices = policies();
+        for workload in [Workload::Point, Workload::Aggregate, Workload::RoutedMixed] {
+            let mixed = matches!(workload, Workload::RoutedMixed);
+            for round in 0..=choices.len() {
+                for offset in [0, 1, 5, 2, 4, 3] {
+                    let routing = choices[(round + offset) % choices.len()].clone();
+                    let batches = match (round, mixed) {
+                        (0, true) => 2,
+                        (0, false) => 5,
+                        (_, true) => 10,
+                        (_, false) => BATCHES,
+                    };
+                    measure(
+                        &fixture,
+                        leader,
+                        &mut current,
+                        workload,
+                        routing,
+                        batches,
+                        round,
+                    )
+                    .await?;
+                    ensure!(
+                        fixture.group(leader)?.status().await?.term == term,
+                        "term changed"
+                    );
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.close().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "balanced RF3/RF5 comparison of all read policies and delegated writes"]
+async fn policy_matrix() -> Result<()> {
+    matrix::<3>().await?;
+    matrix::<5>().await
 }

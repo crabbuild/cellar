@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub(crate) struct CellQueryCandidates {
     pub members: Vec<MemberId>,
     pub leader: Option<MemberId>,
+    pub local: Option<MemberId>,
+    pub local_load: Option<crate::raft::leader_advice::ReadLoad>,
     /// A weak identity keeps observations from pinning or crossing a route replacement.
     pub view: std::sync::Weak<GroupRoute>,
 }
@@ -130,6 +132,8 @@ impl RaftTransport {
         Ok(CellQueryCandidates {
             members,
             leader,
+            local,
+            local_load: None,
             view: Arc::downgrade(&view),
         })
     }

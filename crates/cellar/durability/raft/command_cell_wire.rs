@@ -459,6 +459,7 @@ pub(in crate::raft) fn decode_reply(
                 durability,
                 retry_until_ms,
                 value: cell::CellQueryValue {
+                    load: None,
                     result: body.take(length)?.to_vec(),
                     version,
                     token,

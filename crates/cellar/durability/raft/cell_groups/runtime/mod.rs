@@ -1323,14 +1323,19 @@ impl CellGroupRuntime {
 
     /// Explicitly stale advice must not wake a parked group or start a retained
     /// election.
-    pub(crate) async fn leader_advice(
+    pub(crate) async fn query_observation(
         &self,
         history: GroupHistory,
         deadline: u64,
-    ) -> Result<Option<crate::raft::leader_advice::LeaderAdvice>, RuntimeError> {
+    ) -> Result<
+        (
+            CellGroupStatus,
+            Option<crate::raft::leader_advice::LeaderAdvice>,
+        ),
+        RuntimeError,
+    > {
         self.routing_observation_in(history, deadline, true, false)
             .await
-            .map(|(_, advice)| advice)
     }
 
     async fn routing_observation_in(

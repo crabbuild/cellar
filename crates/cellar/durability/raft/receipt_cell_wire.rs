@@ -218,6 +218,7 @@ pub(in crate::raft) fn decode_result(
                     durability,
                     retry_until_ms,
                     value: cell::CellQueryValue {
+                        load: None,
                         result,
                         version,
                         token,

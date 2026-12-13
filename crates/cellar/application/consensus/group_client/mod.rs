@@ -268,6 +268,9 @@ impl RaftCells {
         let engine = log
             .storage_instance()
             .map_err(|_| CellGroupControllerError::Invalid("SDK engine identity"))?;
+        if let Some(profile) = &options.node_profile {
+            controller.bind_read_zone(profile)?;
+        }
         controller.bind_public_admission(
             admission.clone(),
             crate::asyncrt::services().application_work_registry(),

@@ -26,7 +26,7 @@ enum QueryWinner {
 /// by its fallback. Keep its existing response/admission until that same future
 /// confirms a route, then validate the original ticket before returning it.
 struct QueryHandoff {
-    adaptive_primary: Option<MemberId>,
+    ranked_primary: Option<MemberId>,
     routing: AtomicBool,
     response: Mutex<Option<CellQueryResponse>>,
     attempt: crate::raft::cell_groups::CellRouteAttempt,
@@ -110,7 +110,12 @@ pub(super) async fn execute(
     invocation.validate_minimum().await?;
     let (members, attempt_timeout, leader_fallback) = match invocation.routing() {
         CellQueryRouting::Local => return destination.local(invocation, options, permit).await,
-        CellQueryRouting::Automatic | CellQueryRouting::Adaptive => {
+        CellQueryRouting::Automatic
+        | CellQueryRouting::Adaptive
+        | CellQueryRouting::LeaderPreferred
+        | CellQueryRouting::FollowerPreferred
+        | CellQueryRouting::NearestReplica
+        | CellQueryRouting::LeastLoaded => {
             return destination.automatic(invocation, options, permit).await;
         }
         CellQueryRouting::Replicas {
@@ -241,7 +246,7 @@ impl Destination<'_> {
         }
         if let Some(sample) = sample {
             if let Ok(now) = self.shared.domain.mono_us() {
-                sample.finish(now, result.is_ok());
+                sample.finish(now, result.as_ref().ok());
             }
         }
     }
@@ -257,7 +262,7 @@ impl Destination<'_> {
             .ok_or(Error::Invalid("missing route"))?;
         let route = attempt.route().clone();
         let ordinal = usize::from(attempt.ordinal());
-        let adaptive = matches!(invocation.routing(), CellQueryRouting::Adaptive);
+        let ranked = invocation.ranks_replicas();
         let mut plan = match self
             .members(
                 invocation,
@@ -277,7 +282,7 @@ impl Destination<'_> {
             }
             Err(error) => return Err(error),
         };
-        if plan.members.len() < 2 || (!adaptive && ordinal >= invocation.maximum_attempts()) {
+        if plan.members.len() < 2 || (!ranked && ordinal >= invocation.maximum_attempts()) {
             return self
                 .automatic_from(invocation, options, permit, None, 0, None)
                 .await;
@@ -287,18 +292,14 @@ impl Destination<'_> {
             .domain
             .mono_ms()
             .map_err(|_| Error::runtime(RuntimeError::Closed))?;
-        let mut sample = if adaptive {
+        let mut sample = if ranked {
             let start = self
                 .shared
                 .domain
                 .mono_us()
                 .map_err(|_| Error::runtime(RuntimeError::Closed))?;
-            self.shared.adaptive.select(
-                route.history,
-                invocation.prefers_leader(),
-                &mut plan,
-                start,
-            )
+            self.shared
+                .select_replica(route.history, invocation, &mut plan, start, &[], false)
         } else {
             None
         };
@@ -326,7 +327,7 @@ impl Destination<'_> {
         // while a bounded serial fallback lane can rescue a stalled replica.
         let execution = invocation.take_execution()?;
         let handoff = QueryHandoff {
-            adaptive_primary: adaptive.then_some(primary_member),
+            ranked_primary: ranked.then_some(primary_member),
             routing: AtomicBool::new(false),
             response: Mutex::new(None),
             attempt: execution.attempt().clone(),
@@ -359,7 +360,7 @@ impl Destination<'_> {
                     options,
                     permit,
                     Some(route.history),
-                    usize::from(!adaptive),
+                    usize::from(!ranked),
                     Some(&handoff),
                 )
                 .await
@@ -397,7 +398,7 @@ impl Destination<'_> {
         // signal. Dropping the whole invocation carries no such observation.
         if let Some(sample) = sample {
             if let Ok(now) = self.shared.domain.mono_us() {
-                sample.finish(now, false);
+                sample.finish(now, None);
             }
         }
         match outcome {
@@ -436,8 +437,8 @@ impl Destination<'_> {
         };
         // Rank the whole placement even with a one-ticket budget. Discovery
         // does not spend attempts; execution still consumes the original bank.
-        let adaptive = matches!(invocation.routing(), CellQueryRouting::Adaptive);
-        let maximum = if adaptive { 32 } else { maximum };
+        let ranked = invocation.ranks_replicas();
+        let maximum = if ranked { 32 } else { maximum };
         if let Some(local) = local {
             self.local_members(invocation, route, local, maximum)
                 .await
@@ -447,7 +448,7 @@ impl Destination<'_> {
                 route,
                 maximum,
                 deadline,
-                adaptive || invocation.prefers_leader(),
+                ranked || invocation.prefers_leader(),
             )
             .await
         }
@@ -462,9 +463,8 @@ impl Destination<'_> {
     ) -> Result<CellQueryCandidates, Error> {
         // Ordinary caught-up local reads need neither a leader observation nor
         // consensus work. Status is advisory and does not wake parked groups.
-        let leader = if invocation.prefers_leader()
-            || matches!(invocation.routing(), CellQueryRouting::Adaptive)
-        {
+        let mut local_load = None;
+        let leader = if invocation.prefers_leader() || invocation.ranks_replicas() {
             let timer = self
                 .shared
                 .domain
@@ -475,7 +475,15 @@ impl Destination<'_> {
                 _ = timer => return Err(Error::runtime(RuntimeError::DeadlineExceeded)),
             };
             match status {
-                Ok(status) => status.leader.and_then(|member| MemberId::new(member).ok()),
+                Ok(status) => {
+                    if matches!(
+                        invocation.routing(),
+                        CellQueryRouting::Adaptive | CellQueryRouting::LeastLoaded
+                    ) {
+                        local_load = self.shared.read_load(&status);
+                    }
+                    status.leader.and_then(|member| MemberId::new(member).ok())
+                }
                 Err(RuntimeError::NotFound | RuntimeError::NotReady) => None,
                 Err(error) => return Err(Error::runtime(error)),
             }
@@ -497,6 +505,7 @@ impl Destination<'_> {
             }),
             result => {
                 let mut plan = result.map_err(Error::transport)?;
+                plan.local_load = local_load;
                 let members = &mut plan.members;
                 // A linearizable read prefers the current leader (RO-10): the
                 // candidate plan leads with it, and trusted followers remain
@@ -557,6 +566,7 @@ impl Destination<'_> {
         mut next_member: usize,
         handoff: Option<&QueryHandoff>,
     ) -> Result<CellQueryResponse, Error> {
+        let mut fallback_members = Vec::new();
         loop {
             if let Some(handoff) = handoff {
                 if let Some(response) = handoff.finish_routing(invocation)? {
@@ -574,10 +584,11 @@ impl Destination<'_> {
             let mut tried = None;
             if previous != Some(history) {
                 next_member = 0;
+                fallback_members.clear();
                 previous = Some(history);
             }
             let result = async {
-                let Some(plan) = self
+                let Some(mut plan) = self
                     .members(
                         invocation,
                         &route,
@@ -589,23 +600,58 @@ impl Destination<'_> {
                     superseded_route = true;
                     return Err(superseded());
                 };
-                let mut members = plan.members;
-                // Re-discover before fallback, but never spend its first ticket
-                // on the same busy primary. A successor starts a new plan.
-                if let Some(first) = handoff
-                    .filter(|h| h.attempt.route().history == history)
-                    .and_then(|h| h.adaptive_primary)
-                {
-                    if members.len() > 1 {
-                        members.retain(|member| *member != first);
+                // Rank only untried peers in the freshly discovered placement.
+                // A replacement group starts its own plan with the remaining tickets.
+                let ranked = invocation.ranks_replicas();
+                let mut sample = None;
+                if ranked {
+                    if let Some(first) = handoff
+                        .filter(|h| h.attempt.route().history == history)
+                        .and_then(|h| h.ranked_primary)
+                    {
+                        if plan.members.len() > 1 {
+                            plan.members.retain(|id| *id != first);
+                        }
                     }
+                    if plan.members.iter().all(|id| fallback_members.contains(id)) {
+                        fallback_members.clear();
+                    }
+                    let remaining = invocation.maximum_attempts().saturating_sub(ordinal) + 1;
+                    let reserve = remaining == 1
+                        && (matches!(invocation.routing(), CellQueryRouting::FollowerPreferred)
+                            || (matches!(invocation.routing(), CellQueryRouting::Adaptive)
+                                && invocation.linearizable()));
+                    let now = self
+                        .shared
+                        .domain
+                        .mono_us()
+                        .map_err(|_| Error::runtime(RuntimeError::Closed))?;
+                    sample = self.shared.select_replica(
+                        history,
+                        invocation,
+                        &mut plan,
+                        now,
+                        &fallback_members,
+                        reserve,
+                    );
+                    plan.members.retain(|id| !fallback_members.contains(id));
                 }
+                let members = plan.members;
                 if !members.is_empty() {
-                    let index = next_member % members.len();
+                    let index = if ranked {
+                        0
+                    } else {
+                        next_member % members.len()
+                    };
                     let member = members[index];
                     tried = Some(member);
-                    next_member += 1;
-                    exhausted_router = next_member >= members.len();
+                    if ranked {
+                        fallback_members.push(member);
+                        exhausted_router = members.len() == 1;
+                    } else {
+                        next_member += 1;
+                        exhausted_router = next_member >= members.len();
+                    }
                     let now = self
                         .shared
                         .domain
@@ -622,9 +668,19 @@ impl Destination<'_> {
                     invocation.limit_attempt(Duration::from_millis(
                         (remaining / tickets as u64).max(1),
                     ))?;
-                    let response = self
+                    let result = self
                         .attempt(invocation, member, options.clone(), permit.clone())
-                        .await?;
+                        .await;
+                    if let Some(sample) = sample {
+                        if let Ok(end) = self.shared.domain.mono_us() {
+                            match &result {
+                                Ok(Some(response)) => sample.finish(end, Some(response)),
+                                Err(error) if retryable(error) => sample.finish(end, None),
+                                _ => (),
+                            }
+                        }
+                    }
+                    let response = result?;
                     superseded_route = response.is_none();
                     response.ok_or_else(superseded)
                 } else {

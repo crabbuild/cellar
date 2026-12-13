@@ -5,6 +5,14 @@ use super::*;
 use anyhow::ensure;
 
 async fn cluster<const N: usize>(query: Arc<Query>, tick_ms: u64) -> Result<Fixture> {
+    start_cluster::<N>(query, tick_ms, false).await
+}
+
+async fn start_cluster<const N: usize>(
+    query: Arc<Query>,
+    tick_ms: u64,
+    forward_commands: bool,
+) -> Result<Fixture> {
     let definition = Definition::new(Some(query))?;
     let mut limits = public_node::limits();
     limits.controller.max_commands = 64;
@@ -16,6 +24,7 @@ async fn cluster<const N: usize>(query: Arc<Query>, tick_ms: u64) -> Result<Fixt
         limits,
         RaftHostOptions::default(),
         tick_ms,
+        forward_commands,
     )
     .await?;
     for index in 0..N {
@@ -29,6 +38,17 @@ async fn cluster<const N: usize>(query: Arc<Query>, tick_ms: u64) -> Result<Fixt
         ensure!((1..=N as u64).all(|id| config.voters.contains(&id)));
     }
     Ok(fixture)
+}
+
+fn policies() -> [QueryRouting; 6] {
+    [
+        QueryRouting::Automatic,
+        QueryRouting::LeaderPreferred,
+        QueryRouting::FollowerPreferred,
+        QueryRouting::NearestReplica,
+        QueryRouting::LeastLoaded,
+        QueryRouting::Adaptive,
+    ]
 }
 
 fn adaptive() -> QueryOptions {
@@ -144,24 +164,30 @@ async fn rf5_minority_cannot_supply_quorum_or_unapplied_version() -> Result<()> 
         .partition(&[isolated, (primary + 2) % 5])
         .await?;
     let written = fixture.write(primary, 2, 9).await?;
-    for consistency in [
-        QueryConsistency::Linearizable,
-        QueryConsistency::LinearizableAfter(fixture.initial.version_token.clone()),
-        QueryConsistency::AtLeast(written.version_token.clone()),
-    ] {
-        let result = fixture.handles[isolated]
-            .query(
-                query_id(),
-                &fixture.definition.get,
-                vec![],
-                QueryOptions {
-                    consistency,
-                    timeout: Duration::from_millis(300),
-                    ..adaptive()
-                },
-            )
-            .await;
-        assert!(result.is_err(), "isolated voter served an unproven read");
+    for routing in policies() {
+        for consistency in [
+            QueryConsistency::Linearizable,
+            QueryConsistency::LinearizableAfter(fixture.initial.version_token.clone()),
+            QueryConsistency::AtLeast(written.version_token.clone()),
+        ] {
+            let result = fixture.handles[isolated]
+                .query(
+                    query_id(),
+                    &fixture.definition.get,
+                    vec![],
+                    QueryOptions {
+                        consistency,
+                        timeout: Duration::from_millis(300),
+                        routing: routing.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "isolated voter served an unproven read via {routing:?}"
+            );
+        }
     }
     fixture.cluster.heal();
     let read = fixture.handles[isolated]
@@ -204,6 +230,112 @@ async fn stalled_primary_yields_to_another_member() -> Result<()> {
         )
         .await?;
     assert_ne!(next.served_by.get(), target as u64 + 1);
+    drop(held);
+    fixture.join_reads(&[0, 1, 2], TIMEOUT).await?;
+    fixture.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn routing_policies_follow_leadership_and_preserve_read_floors() -> Result<()> {
+    let fixture = start_cluster::<3>(Arc::new(get), 100, true).await?;
+    let mut leader = fixture.cluster.leader(None).await?;
+    let mut previous = fixture.initial.clone();
+    for sequence in [2, 3] {
+        let follower = (leader + 1) % 3;
+        // Enter through a follower, including after the leadership transfer.
+        let current =
+            increment(&fixture.handles[follower], &fixture.definition, sequence, 1).await?;
+        assert_eq!(current.durability, Durability::Quorum);
+        for routing in policies() {
+            for consistency in [
+                QueryConsistency::Linearizable,
+                QueryConsistency::AtLeast(current.version_token.clone()),
+                QueryConsistency::LinearizableAfter(previous.version_token.clone()),
+            ] {
+                let source = if matches!(routing, QueryRouting::FollowerPreferred) {
+                    leader
+                } else {
+                    follower
+                };
+                let response = fixture.handles[source]
+                    .query(
+                        query_id(),
+                        &fixture.definition.get,
+                        vec![],
+                        QueryOptions {
+                            routing: routing.clone(),
+                            consistency,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                assert_eq!(response.result, current.result);
+                assert_eq!(response.version, current.version);
+                assert_eq!(response.witness, current.witness);
+                if matches!(routing, QueryRouting::LeaderPreferred) {
+                    assert_eq!(response.served_by.get(), leader as u64 + 1);
+                }
+                if matches!(routing, QueryRouting::FollowerPreferred) {
+                    assert_ne!(response.served_by.get(), leader as u64 + 1);
+                }
+            }
+        }
+        previous = current;
+        if sequence == 2 {
+            let group = fixture.group(leader)?;
+            let before = group.observe(TIMEOUT).await?;
+            fixture
+                .group(follower)?
+                .quorum_membership_after(before.status.applied.index, TIMEOUT)
+                .await?;
+            group
+                .transfer_leadership(
+                    LeadershipTransfer {
+                        target: MemberId::new(follower as u64 + 1)?,
+                        expected_term: before.status.term,
+                        expected_revision: before.membership_revision,
+                    },
+                    TIMEOUT,
+                )
+                .await?;
+            leader = fixture.cluster.leader(Some(leader)).await?;
+            assert_eq!(leader, follower);
+            for index in 0..3 {
+                fixture.group(index)?.quorum_membership(TIMEOUT).await?;
+            }
+        }
+    }
+    fixture.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn follower_preference_reserves_the_last_attempt_for_the_leader() -> Result<()> {
+    let fixture = cluster::<3>(Arc::new(get), 100).await?;
+    let leader = fixture.cluster.leader(None).await?;
+    let followers: Vec<_> = (0..3).filter(|i| *i != leader).collect();
+    let mut held = Vec::new();
+    for &target in &followers {
+        held.push(fixture.cluster.hold_query_responses(leader, target)?);
+    }
+    let response = fixture.handles[leader]
+        .query(
+            query_id(),
+            &fixture.definition.get,
+            vec![],
+            QueryOptions {
+                routing: QueryRouting::FollowerPreferred,
+                max_attempts: 2,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(response.served_by.get(), leader as u64 + 1);
+    assert_eq!(response.witness, fixture.initial.witness);
+    let mut contacted = 0;
+    for target in followers {
+        contacted += usize::from(fixture.cluster.held_query_response_bytes(leader, target)? > 0);
+    }
+    assert_eq!(contacted, 1);
     drop(held);
     fixture.join_reads(&[0, 1, 2], TIMEOUT).await?;
     fixture.close().await

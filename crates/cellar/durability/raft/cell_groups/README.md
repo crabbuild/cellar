@@ -31,21 +31,64 @@ stale-read policy, original invocation deadline and attempt limit apply at
 every destination. Commands still require leader authority. Name resolution
 uses ordinary automatic discovery.
 
-Each ingress ranks the trusted group members by measured first-attempt latency
-and its own outstanding first attempts. It counts the observed leader as having
-one extra request to reserve capacity for commands. Unsampled idle replicas get
-a turn, with followers first. A fast leader can still win. Separate histories
-for quorum and non-quorum reads expire latency estimates after five seconds.
-A retryable refusal or a fallback beating a stalled attempt deprioritizes the
-first destination for 250 ms. These are local observations. There is no extra
-cluster telemetry exchange. A replaced transport view starts cold.
+Choose placement independently of consistency. All built-in preferences use
+the current trusted placement. Leader observations can be absent or stale.
+An eligible non-leader can include a serving learner. Neither an advisory
+role nor a load hint proves that a read can execute.
 
-The existing serial fallback lane can start earlier for a slow first attempt,
-after four times its smoothed latency (10 ms floor, 100 ms before sampling)
-or the ordinary deadline share, whichever comes first. This can duplicate read
-work. Cheap, uncontended reads can be faster with automatic routing, particularly
-when the leader is local. Monitor `served_by`, read tail latency and command
-latency before enabling it broadly.
+| SDK policy | First destination and fallback |
+| --- | --- |
+| `Automatic` | Prefer the observed leader for both linearizable modes and the local replica otherwise. |
+| `LeaderPreferred` | Prefer the observed leader for every consistency, then try other replicas. |
+| `FollowerPreferred` | Prefer responsive non-leaders with fewer pending reads. Reserve the last retry for an untried observed leader. A single attempt has no fallback. |
+| `NearestReplica` | Prefer the lowest observed end-to-end query latency. A local replica wins cold ties. |
+| `LeastLoaded` | Minimize outstanding attempts from this ingress plus recent SQL work per worker. Use latency to break ties. |
+| `Adaptive` | Combine latency, pending attempts, SQL pressure, local apply backlog and locality. Reserve extra capacity on the observed leader, increasing that reserve with concurrent commands. |
+| `Local` / `Replicas` | Keep explicit local execution or a caller-supplied member plan. |
+
+The four policies that rank replicas share up to 256 bounded observation
+windows per controller, keyed by group, operation digest and whether the read
+needs a fresh quorum. The first successful sample initializes latency. Each
+subsequent sample contributes one quarter of the new estimate. Estimates age
+out after five seconds. A retryable refusal or lost race temporarily lowers
+a replica's priority for 250 ms, except during the leader preference below.
+Replacing the transport view resets its history. A collision discards
+observations. Retry selection skips attempted members while alternatives
+remain and rediscovers placement on each attempt.
+
+`LeastLoaded` and `Adaptive` request optional scheduling data over the
+authenticated public query lane. Deploy matching peers before enabling
+either policy. Ordinary query frames and command grants stay unchanged. A
+successful reply can carry 12 extra bytes if the response limit permits.
+These report SQL work relative to worker count, executing commands, the gap
+between the replica's known commit and local apply, and a fingerprint of the
+configured region and zone. A local replica gets the largest locality
+preference, followed by peers in the same known zone. Hints expire after
+500 ms from request start. A disconnected replica can have zero reported lag.
+The serving authority and version checks remain mandatory. The router issues
+no extra status RPCs to fetch hints.
+
+For linearizable `Adaptive` queries, an increase in the returned commit index
+within this group's observation window favors the observed leader for one
+second. Repeated reads of the same commit and out-of-order responses cannot
+extend that window. During concurrent writes, avoiding an extra follower
+barrier and apply wait can reduce latency. Leader refusal, saturation (at
+least two SQL work items per worker or four commands executing) or a local
+apply gap above one entry lets other replicas compete. Expiry returns reads
+to normal load balancing. This is a scheduling hint, never a read lease.
+
+For ranked policies a slow first attempt keeps its original deadline. Its
+serial fallback lane can start after four times the smoothed latency
+(10 ms floor, 100 ms before sampling) or the ordinary deadline share,
+whichever comes first. During the one-second leader preference, the
+latency-based timer has a 250 ms floor for a leader attempt. The ordinary
+deadline share still caps the delay. A retryable failure still allows
+immediate fallback and lowers that leader's priority for 10 ms. This
+reduces the chance of a short refusal diverting the next batch of reads.
+Overlapping attempts can duplicate SQL work. Monitor `served_by`,
+tail latency, throughput and command latency before enabling a new policy.
+A mutation sent through a follower still needs a configured command origin
+and the current leader's independent authorization.
 
 For a fixed standalone five-voter Raft group, set the namespace's
 `voters` to `VoterPolicy::FiveVoters` at creation and supply five distinct

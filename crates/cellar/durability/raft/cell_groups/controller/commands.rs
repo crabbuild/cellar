@@ -324,6 +324,18 @@ pub(super) async fn drive(
             .is_some_and(|turn| turn.holds(&shared.binding_turns, cell)),
         None => permit.binding_turn.is_none(),
     };
+
+    // Count only executing commands. The admission bank also retains queries
+    // and completed replies, so its item count cannot measure write pressure.
+    struct Running<'a>(&'a AtomicUsize);
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    shared.active_commands.fetch_add(1, Ordering::Relaxed);
+    let _running = Running(&shared.active_commands);
     let result = if turn_matches {
         invocation
             .run_owned(
