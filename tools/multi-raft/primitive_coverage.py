@@ -1703,9 +1703,16 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
                 and records[0]["observed"]["state_sha256"] == sha(state),
                 "Queue batch member lacks its successor settlement")
 
-# Case 5's entries each lose one committed reply and replay it under its
-# original identity: an outbox effect command or a stream acknowledgment.
+# Cases 2 and 5 share the activity transaction in the events deployment.
+ACTIVITY_ENTRIES = {"cell-event-log", "cell-kv-sql"}
+ACTIVITY_WRITES = {"cellar::sdk::event_log::EventLog::append", "cellar::sdk::cell_storage::Kv::put_json",
+                   "cellar::sdk::cell_storage::Sql::execute"}
+ACTIVITY_REFUSALS = {"cellar::sdk::event_log::Error": "CursorExpired",
+                     "cellar::sdk::cell_storage::Error": "ReadOnly",
+                     "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}
 EVENT_REPLAYS = {"outbox-inbox": "cellar::sdk::CommandContext::emit",
+                 "cell-event-log": "cellar::sdk::event_log::EventLog::append",
+                 "cell-kv-sql": "cellar::sdk::cell_storage::Kv::put_json",
                  "event-stream": "cellar::sdk::event_stream::Subscription::ack"}
 STREAM_SUCCESSOR = "cellar::sdk::Registry::raft_event_stream_successor"
 STREAM_RESOURCE = re.compile(r"[0-9a-f]{32}")
@@ -1730,6 +1737,34 @@ def check_event_retry(ledger, observations, entry, scenario, config):
     require(any(row["symbol"] == symbol and row["identity"] == f'{events[0]["subjects"][0]}/{symbol}'
                 and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
             "Replay identity lacks its original committed command")
+    if entry["id"] in ACTIVITY_ENTRIES:
+        check_log_window(ledger["records"], entry, events[0]["subjects"][0], config)
+
+
+def check_log_window(records, entry, command, config):
+    """Rebuild the three callers' exact receipt and independently read window."""
+    path = config["path"]
+    positions = {"sdk": 4, "native": 5, "axum": 6}
+    require(path in positions and matches(command, re.compile(r"[0-9a-f]{32}:1")), "Invalid log append identity")
+    marker = [command, positions[path], f"lost-{path}"]
+    # A two-record window at sequence six no longer holds the SDK append.
+    # All three saved cursors point before position four and must expire.
+    other = {"sdk": "native", "native": "axum", "axum": "sdk"}[path]
+    sibling = [command, positions[path] - 3, f"lost-{other}"] if config["occupancy"] == 2 else None
+    # Bind both the KV marker and the separately queried SQL row.
+    window = [marker, marker, sibling, [[5, "lost-native"], [6, "lost-axum"]], 5, None]
+    state = sha(json.dumps(window, separators=(",", ":")).encode())
+    receipt = sha(json.dumps(marker, separators=(",", ":")).encode())
+    require(len(records) == len(entry["symbols"]) and {row["symbol"] for row in records} == set(entry["symbols"]),
+            "Incomplete log reconciliation")
+    for row in records:
+        symbol = row["symbol"]
+        code = ACTIVITY_REFUSALS.get(symbol)
+        kind = "committed" if symbol in ACTIVITY_WRITES else "refused" if code else "observed"
+        expected = {"outcome": kind, "result_sha256": sha(b"5") if code == "CursorExpired" else receipt,
+                    "state_sha256": state, "error_code": code}
+        require(row["identity"] == f"{command}/{symbol}" and row["observed"] == expected
+                and row["proof"] == config["minimum"], "Incorrect retained log window, cursor floor or replay receipt")
 
 
 def check_stream_successor(ledger, observations, entry, scenario, config):

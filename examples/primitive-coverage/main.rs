@@ -16,6 +16,7 @@ mod binding_capacity;
 mod case12;
 mod container_outbound;
 mod container_port;
+mod event_log;
 mod events;
 mod ingress;
 mod kv;

@@ -174,8 +174,8 @@ async fn archive_cut(
     })
 }
 
-pub async fn run() -> Result<()> {
-    let Some(mut execution) = evidence::Execution::from_env(CASE)? else {
+pub async fn run(execution: Option<evidence::Execution>) -> Result<()> {
+    let Some(mut execution) = execution else {
         // The ordinary native test suite has no packaged guest voters.
         ensure!(
             evidence::inventory_symbols(JAVASCRIPT)?

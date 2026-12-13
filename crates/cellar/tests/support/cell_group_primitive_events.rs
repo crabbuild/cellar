@@ -5,8 +5,8 @@
 //! Every request reaches the named probe `p0` of the events deployment. The
 //! `sdk` path sends canonical commands through command ingress with the
 //! driver's identity. The native and Axum handlers forward EventStream source
-//! operations to the same probe, and send the effect command through their
-//! voter's Raft handle with the driver's identity.
+//! operations to the same probe, and send effect and log commands through
+//! their voter's Raft handle with the driver's identity.
 #![allow(clippy::disallowed_methods)] // Outer fixture deadlines run outside all voters.
 
 use super::{
@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 /// The probe's effect command, which commits a payload and its lane row.
 pub const EFFECT: &str = "effects-emit";
+pub const APPEND: &str = "log-append";
 
 /// One probe request with its original identity, replayable unchanged.
 pub struct Call {
@@ -30,13 +31,13 @@ pub struct Call {
 }
 
 impl Call {
-    /// A source operation `events-{operation}`, or the effect command, with
+    /// A source operation `events-{operation}`, or a direct command, with
     /// `fields` beside the path and operation.
     pub fn new(path: Path, operation: &'static str, fields: Value) -> Result<Self> {
         let identity = format!("{}:1", identity()?);
         let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
         let mut body = json!({"path": path.name(), "operation": operation});
-        if operation == EFFECT {
+        if matches!(operation, EFFECT | APPEND) {
             body["command"] = json!(identity);
             body["retry_until_ms"] = json!(retry_until);
         }
@@ -69,44 +70,70 @@ impl Call {
         }
     }
 
-    /// The probe's result. Every effect reply, and every `sdk` reply, carries
+    /// The probe's result. Every direct reply, and every `sdk` reply, carries
     /// the command's durability proof, which is checked here.
     pub async fn send(&self, deployment: &Deployment, base: &str) -> Result<Value> {
-        let effect = self.operation == EFFECT;
-        let request = match self.path {
+        self.send_to(deployment, base, "p0", self.path, None).await
+    }
+
+    /// Reuse the exact command ID and horizon with a different input in the
+    /// second cell of the same group, before the original command is replayed.
+    pub async fn sibling(
+        &self,
+        deployment: &Deployment,
+        slot: usize,
+        payload: &str,
+    ) -> Result<Value> {
+        ensure!(self.operation == APPEND && deployment.configuration.occupancy == 2);
+        self.send_to(
+            deployment,
+            &deployment.slots[slot].command,
+            "p1",
+            Path::Sdk,
+            Some(payload),
+        )
+        .await
+    }
+
+    async fn send_to(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        cell: &str,
+        path: Path,
+        payload: Option<&str>,
+    ) -> Result<Value> {
+        let direct = matches!(self.operation, EFFECT | APPEND);
+        let request = match path {
             Path::Sdk => {
-                let operation = if effect {
-                    EFFECT.to_owned()
+                let operation = if direct {
+                    self.operation.to_owned()
                 } else {
                     format!("events-{}", self.operation)
                 };
                 let request = deployment
                     .client
-                    .post(format!("{base}/sdk/p0/{operation}"))
+                    .post(format!("{base}/sdk/{cell}/{operation}"))
                     .header("x-command-id", &self.identity)
                     .header("x-retry-until-ms", self.retry_until.to_string())
                     .header("x-command-timeout-ms", "30000");
-                // The effect command's input is the payload itself.
-                if effect {
-                    request.body(self.payload()?.to_owned())
+                // Both direct commands take the payload itself.
+                if direct {
+                    request.body(payload.unwrap_or(self.payload()?).to_owned())
                 } else {
                     request.json(&self.body)
                 }
             }
             Path::Native | Path::Axum => deployment
                 .client
-                .post(format!(
-                    "{base}/{}/events/{}",
-                    self.path.name(),
-                    self.operation
-                ))
+                .post(format!("{base}/{}/events/{}", path.name(), self.operation))
                 .json(&self.body),
             Path::Admin => anyhow::bail!("the operator path sends no events request"),
         };
         let context = || {
             format!(
-                "{} events {} at {base} (command {})",
-                self.path.name(),
+                "{} events {} at {base}/{cell} (command {})",
+                path.name(),
                 self.operation,
                 self.identity
             )
@@ -126,12 +153,12 @@ impl Call {
             "{} returned HTTP {status} {value}",
             context()
         );
-        let reply = if self.path == Path::Sdk {
+        let reply = if path == Path::Sdk {
             value
         } else {
             value.get("ok").cloned().context("events reply")?
         };
-        if !effect && self.path != Path::Sdk {
+        if !direct && path != Path::Sdk {
             return Ok(reply);
         }
         ensure!(
@@ -141,7 +168,7 @@ impl Call {
             context()
         );
         let result = reply.get("result").context("events command result")?;
-        if effect {
+        if direct {
             Ok(result.clone())
         } else {
             result.get("ok").cloned().context("probe result")
@@ -170,10 +197,19 @@ pub async fn send(
 
 /// The probe's committed effect state, read linearizably through `slot`.
 pub async fn state(deployment: &Deployment, slot: usize) -> Result<Value> {
+    query(deployment, slot, "p0", "effects-state").await
+}
+
+pub async fn query(
+    deployment: &Deployment,
+    slot: usize,
+    cell: &str,
+    operation: &str,
+) -> Result<Value> {
     let response = deployment
         .client
         .get(format!(
-            "{}/sdk/p0/effects-state",
+            "{}/sdk/{cell}/{operation}",
             deployment.slots[slot].command
         ))
         .bearer_auth(&deployment.token)
@@ -182,7 +218,7 @@ pub async fn state(deployment: &Deployment, slot: usize) -> Result<Value> {
         .await?;
     let status = response.status();
     let value: Value = response.json().await?;
-    ensure!(status == 200, "voter {slot} effect state: {status} {value}");
+    ensure!(status == 200, "voter {slot} {operation}: {status} {value}");
     Ok(value)
 }
 

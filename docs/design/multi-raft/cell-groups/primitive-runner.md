@@ -478,10 +478,10 @@ them, and refuses entries without a driver. The gaps come from the
 | Case | Cells (executions) | Driver-backed | Delivered drivers | Open drivers and gaps |
 | --- | --- | --- | --- | --- |
 | 1 `capability_inventory_and_deployment_bounds` | 1,360 (672) | 0 | None. Ignored. | Deployment-bounds driver. |
-| 2 `storage_sql_kv_atomicity` | 128 (64) | 32 | Node, V8 and CPython storage retry | Native `cell-storage` and `cell-kv-sql` retry on SDK, native HTTP and Axum. |
+| 2 `storage_sql_kv_atomicity` | 128 (64) | 80 | Node, V8 and CPython storage retry and [native scoped KV and SQL](#per-cell-event-log-retry) | Native `cell-storage` retry on SDK, native HTTP and Axum. |
 | 3 `async_callbacks_commit_and_retry` | 1,024 (496) | 0 | None. Ignored. | Callback driver. |
 | 4 `queue_leases_ack_retry_and_dead_letter` | 80 (48) | 80 | Native Queue retry with owner-loss lease recovery. Node, V8 and CPython [Queue retry](language-adapters.md#exact-guest-queue-retry), whose 32 cells passed on Docker at `28875f213` ([evidence](progress.md#guest-queue-retry-cells-of-case-4)). | Native lost replies during broker-owned transfer, purge during delivery and the receipt-retention schedule. A dead-letter transfer is broker to broker and carries no guest state (`crates/cellar/application/queue/broker.rs:631-726`, `transfer.rs:15-41`), so its lost reply stays with the native cells. |
-| 5 `event_stream_outbox_inbox_replay` | 160 (64) | 112 | Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. On the sdk cell the stream leader also commits one append and drops its reply once; the source reconciles it through the retained receipt, and the stream holds the note once. The outbox cells need a `QUALIFICATION_SQL_REPLY_LOSS=1` image. Native EventStream retry: each path pages, leases, delays and acknowledges, resets past a lease so the old generation's receipt is refused, and loses and replays one acknowledgment. Recovery holds retention behind a required reader, expires and resets the slower readers once it drains, seals and retires the resource, and redeploys every voter onto its declared successor. The admin-only `event-catalog` entry sends the signed catalog list and retirement-proof requests of `FleetClient::event_resources` and `FleetClient::event_retirement_proof` to a voter's peer listener and decodes the replies into the SDK's catalog types. It pages the first resource's catalog before and after the SDK path retires it and reads the terminal proof. A namespace the SDK refuses is refused at the node too. | The per-cell event log, the inbox receipt's lost destination reply, source settlement after restart or transfer, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
+| 5 `event_stream_outbox_inbox_replay` | 160 (64) | 160 | [Per-cell log replay](#per-cell-event-log-retry) checks a receipt after pruning. Native outbox and inbox retry. The probe sources one stream lane, and its signed Raft effect lane delivers to the probe's own inbox; one effect reply per path is lost and replayed. On the sdk cell the stream leader also commits one append and drops its reply once; the source reconciles it through the retained receipt, and the stream holds the note once. The outbox cells need a `QUALIFICATION_SQL_REPLY_LOSS=1` image. Native EventStream retry: each path pages, leases, delays and acknowledges, resets past a lease so the old generation's receipt is refused, and loses and replays one acknowledgment. Recovery holds retention behind a required reader, expires and resets the slower readers once it drains, seals and retires the resource, and redeploys every voter onto its declared successor. The admin-only `event-catalog` entry sends the signed catalog list and retirement-proof requests of `FleetClient::event_resources` and `FleetClient::event_retirement_proof` to a voter's peer listener and decodes the replies into the SDK's catalog types. It pages the first resource's catalog before and after the SDK path retires it and reads the terminal proof. A namespace the SDK refuses is refused at the node too. | The inbox receipt's lost destination reply, source settlement after restart or transfer, and durable versus ephemeral pipes. Cold EventStream activation misses its 3-second deadline. |
 | 6 `workflow_steps_waits_retries_and_cancel` | 96 (32) | 0 | None. Ignored. | Global and cell-local workflow drivers. |
 | 7 `alarms_cron_occurrence_identity` | 80 (48) | 0 | None. Ignored. | Native, JavaScript and Python alarm and cron drivers. |
 | 8 `blob_filesystem_recovery_closure` | 128 (64) | 0 | None. Ignored. | Payload closure driver. |
@@ -511,7 +511,7 @@ them, and refuses entries without a driver. The gaps come from the
 | 32 `fleet_bucket_regression_and_no_fallback` | 48 (48) | 0 | None. Ignored. | Fleet and bucket slot plans. |
 
 Each case name omits its `primitives_` prefix. Of the 12,464 planned cells,
-640 are driver-backed. The next drivers reuse the delivered ones. The guest
+736 are driver-backed. The next drivers reuse the delivered ones. The guest
 KV retry driver completes case 26 once the KV receipt witness lands. Case 2 also
 requires native storage and per-cell KV and SQL. Leader phases for the
 remaining stateful entries extend case 14.
@@ -522,6 +522,35 @@ the native KV binding driver's coverage check no longer refuses `kv-binding`
 plans. It also re-pinned the SDK roots that case 31's catalog check reads.
 Case 14's 24 Queue cells have passing Docker runs in the
 [Queue managed leader matrix](#queue-managed-leader-matrix).
+
+### Per-cell event log retry
+
+```sh
+python3 tools/multi-raft/primitive_runner.py plan --entry cell-event-log --entry cell-kv-sql --scenario retry
+```
+
+Cases 2 and 5 each run the activity transaction on three public paths in 16
+RF3 deployments. Case 2 records the scoped KV and SQL inventory. Case 5
+records the per-cell log inventory. The driver
+saves one cursor per path on the same probe cell. Each subsequent command
+aborts a savepoint containing KV, SQL and log writes, then commits a KV
+marker, a structured index entry, a SQL row and an append together. The
+probe verifies a stale conditional update changes no rows, reads the KV
+index one key at a time and compares the results to ordered SQL rows. A relay
+drops each successful reply. A linearizable query through another voter
+checks the window after each loss.
+
+All three losses precede replay. With two cells in the group, the sibling
+first commits the same command IDs with different payloads. Independent
+reads of both cells must preserve their respective results. With two
+records retained, the SDK record
+at sequence 4 has already been trimmed. Replaying each original command ID
+and deadline through a different voter must return its original sequence
+and payload with the requested durability. The verifier reconstructs the
+receipt and state digests for each path. It requires sequences 5 and 6,
+`CursorExpired` reporting 5 for all three saved cursors and no discarded
+business marker. A development run checks the driver and evidence format.
+Acceptance requires the constrained campaign.
 
 ### Cross-family schedules
 

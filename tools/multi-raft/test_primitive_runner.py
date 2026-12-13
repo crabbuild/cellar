@@ -916,11 +916,18 @@ class PlanningTests(unittest.TestCase):
             self.assertTrue(deployment["operator_credentials"])
             self.assertNotIn("clock_control", deployment)
 
-    def test_case5_retry_deploys_the_events_target(self):
+    def test_activity_and_case5_retry_deploy_the_events_target(self):
         for entry, redeploys, operator in (("outbox-inbox", False, False), ("event-stream", True, False),
-                                           ("event-catalog", False, True)):
+                                           ("event-catalog", False, True), ("cell-event-log", False, False),
+                                           ("cell-kv-sql", False, False)):
+            self.assertIn(entry, runner.RETRY_ENTRIES)
             executions = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(executions), 16)
+            if entry in {"cell-event-log", "cell-kv-sql"}:
+                self.assertEqual(sum(len(item["cells"]) for item in executions), 48)
+                case = ("primitives_event_stream_outbox_inbox_replay" if entry == "cell-event-log"
+                        else "primitives_storage_sql_kv_atomicity")
+                self.assertTrue(all(item["case"] == case for item in executions))
             for execution in executions:
                 deployment = runner.voter_deployment(execution)
                 with self.subTest(entry):

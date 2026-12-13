@@ -189,7 +189,7 @@ fn durability_name(durability: Durability) -> &'static str {
     }
 }
 
-fn command_text(id: CommandId) -> String {
+pub(crate) fn command_text(id: CommandId) -> String {
     format!("{}:{}", hex::encode(id.client.bytes()), id.sequence())
 }
 
@@ -311,10 +311,15 @@ impl Effects {
         }))
     }
 
-    /// Send the effect command with the caller's identity. A replay of the same
-    /// identity returns the original receipt; it never emits a second row.
+    /// Preserve the caller's identity for the two direct commands. Retrying
+    /// a lost reply reads the original receipt even after log trimming.
     async fn command(&self, request: &Request) -> Result<Value> {
-        let key = request.key.as_deref().context("effect payload")?;
+        let key = request.key.as_deref().context("command payload")?;
+        let operation = match request.operation.as_str() {
+            EMIT => EMIT,
+            crate::event_log::APPEND => crate::event_log::APPEND,
+            _ => anyhow::bail!("unknown direct command"),
+        };
         let (client, sequence) = request
             .command
             .as_deref()
@@ -336,7 +341,7 @@ impl Effects {
             .context("Raft cells are starting")?
             .cell(probe("p0")?)?;
         let receipt = cell
-            .command(&cell.contract(EMIT)?, key.as_bytes().to_vec(), options)
+            .command(&cell.contract(operation)?, key.as_bytes().to_vec(), options)
             .await
             .map_err(|error| anyhow::anyhow!("{:?}", error.cause))?;
         Ok(json!({
@@ -384,6 +389,7 @@ impl RaftEffectSink for Effects {
 
 /// Add the storage operations and the self-addressed effect lane to the probe.
 pub fn register(mut class: RaftClass, effects: &Arc<Effects>) -> Result<RaftClass> {
+    class = crate::event_log::register(class)?;
     for &operation in OPERATIONS.iter().chain(crate::streams::OPERATIONS) {
         class = class.json_cell_rpc(operation, digest(operation))?;
     }
@@ -574,8 +580,8 @@ pub async fn execute(context: &Context, request: Request) -> Result<Value> {
     })
 }
 
-/// `POST /{native|axum}/events/{operation}`: the effect command goes through
-/// this voter's Raft handle; every other operation runs in the named probe.
+/// Effect and log commands go through this voter's Raft handle.
+/// Source operations run in the named probe.
 pub async fn respond(
     context: &Context,
     effects: &Effects,
@@ -592,7 +598,7 @@ pub async fn respond(
         );
     }
     let result = match operation {
-        EMIT => match serde_json::from_slice::<Request>(body) {
+        EMIT | crate::event_log::APPEND => match serde_json::from_slice::<Request>(body) {
             Ok(request) => effects.command(&request).await,
             Err(error) => Err(error.into()),
         },
@@ -631,6 +637,9 @@ pub async fn invoke(context: &Context, method: &str, input: &str) -> Result<Valu
         method.strip_prefix("events-") == Some(request.operation.as_str()),
         "probe request names another events operation"
     );
+    if method == crate::event_log::SEED {
+        return crate::event_log::seed(context, &request.path);
+    }
     execute(context, request).await
 }
 
