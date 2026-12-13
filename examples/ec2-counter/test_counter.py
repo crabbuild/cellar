@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fleet import Fleet
+from fleet import Fleet, node_id
 from measure import benchmark, summarize
 from report import report
 from verify import verify
@@ -63,15 +63,56 @@ class CounterTests(unittest.TestCase):
             load.assert_not_called()
         self.assertFalse((self.root/'out-warm.started').exists())
 
+    def test_departures_require_an_unchanged_placement_and_empty_histories(self):
+        fleet = Fleet(self.root)
+        placement = dict(operation_id='op', converged=True, keep=list(map(node_id, range(1, 6))))
+        self.put('in.placement', dict(operation=placement, windows=[dict(revision=10)]*3))
+        status = dict(topology_worker=None, topology_running=False, revision=10,
+                      topology=dict(active=None, placement=placement),
+                      groups=0, registered_histories=0)
+        with patch.object(fleet, 'post', return_value={'running': False}), \
+                patch.object(fleet, 'status', return_value=status) as inspect:
+            fleet.check_departures()
+            self.assertEqual([call.args[0] for call in inspect.call_args_list], [1, 6, 7, 8, 9, 10, 1])
+            status['registered_histories'] = 1
+            with self.assertRaisesRegex(ValueError, 'still hosts'):
+                fleet.check_departures()
+            status['revision'] += 1
+            with self.assertRaisesRegex(ValueError, 'placement changed'):
+                fleet.check_departures()
+
     def test_pending_request_keeps_original_payload(self):
         fleet = Fleet(self.root)
+        body = {'action': 'Capacity', 'revision': 3}
         with patch.object(fleet, 'post', side_effect=TimeoutError):
             with self.assertRaises(TimeoutError):
-                fleet.command(1, 'admit', lambda: {'revision': 3})
+                fleet.command(1, 'admit', lambda: body)
         with patch.object(fleet, 'post', return_value={'ok': True}) as send:
             fleet.command(1, 'admit', lambda: self.fail('regenerated intent'))
             fleet.command(1, 'admit', lambda: self.fail('replayed an acknowledged request'))
-            send.assert_called_once_with(1, {'revision': 3})
+            send.assert_called_once_with(1, body)
+
+    def test_unconfirmed_begin_reconciles_only_the_saved_intent(self):
+        fleet = Fleet(self.root)
+        request = dict(operation_id='op', keep=['one'], expected_revision=3)
+        body = dict(action='BeginTopology', request=request)
+        with patch('fleet.request', side_effect=[(503, {}), (200, dict(request, phase='running'))]) as send, \
+                patch('fleet.time.sleep'):
+            receipt = fleet.command(1, 'reduce', lambda: body)
+        self.assertEqual(receipt['operation_id'], 'op')
+        self.assertEqual([call.kwargs['body'] for call in send.call_args_list], [body, body])
+        self.put('reduce.receipt', dict(request, expected_revision=4))
+        with self.assertRaisesRegex(ValueError, 'receipt differs'):
+            fleet.command(1, 'reduce', lambda: self.fail('regenerated scale-in intent'))
+
+    def test_reconciliation_is_bounded_and_specific_to_begin(self):
+        fleet = Fleet(self.root)
+        for action, attempts in [('BeginTopology', 2), ('Capacity', 1)]:
+            with patch('fleet.request', return_value=(503, {})) as send, patch('fleet.time.sleep'):
+                with self.assertRaisesRegex(ValueError, 'HTTP 503'):
+                    fleet.command(1, action, lambda: dict(action=action))
+                self.assertEqual(send.call_count, attempts)
+                self.assertFalse((self.root/f'{action}.receipt').exists())
 
     def test_all_voters_and_wrong_value_refusal(self):
         layout = Fleet(self.root).layout

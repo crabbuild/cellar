@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tools/perf'))
 from raft_fleet_operations import Run, node_id
 from raft_groups import Layout
-from raft_fleet import save_new
+from raft_fleet import save_new, sync_existing
 from raft_run import request, read_json, require
 from configure import policy
 
@@ -42,7 +42,15 @@ class Fleet(Run):
                     evidence_digest=host['evidence'], evidence_reference='ec2-1:'+bytes(host['evidence']).hex())
 
     def post(self, node, body):
-        code, reply = request(self.base(node), '/fleet', self.token, method='POST', body=body, timeout=35)
+        # BeginTopology reconciles a canonical retry before checking the
+        # expected revision. A 503 can follow the committed catalog write.
+        for attempt in range(2):
+            code, reply = request(self.base(node), '/fleet', self.token, method='POST',
+                                  body=body, timeout=35)
+            if attempt or code != 503 or body['action'] != 'BeginTopology':
+                break
+            print('reconciling unconfirmed BeginTopology with the saved request', flush=True)
+            time.sleep(1)
         require(code == 200, f"node {node} {body['action']} HTTP {code}: {reply.get('error','unknown')}")
         return reply
 
@@ -53,17 +61,23 @@ class Fleet(Run):
         if not intent.exists():
             save_new(intent, dict(node=node, body=make()))
         original = read_json(intent)
+        sync_existing(intent)
         require(original['node'] == node, 'operation target changed')
         if not result.exists():
             print('submitting', key, flush=True)
             save_new(result, self.post(node, original['body']))
-        return read_json(result)
+        receipt = read_json(result)
+        body = original['body']
+        if body['action'] == 'BeginTopology':
+            require(all(receipt.get(k) == v for k, v in body['request'].items()),
+                    'scale-in receipt differs from the retained request')
+        return receipt
 
     def qualify(self, phase):
         goal = 10 if phase == 'out' else 5
         keep = list(range(1, goal+1))
         start = time.monotonic()
-        stop = start + (1200 if phase == "base" else 3600)
+        stop = start + (1200 if phase == 'base' else 3600)
         operation = None
         if phase == 'base':
             self.admit(keep)
@@ -76,14 +90,17 @@ class Fleet(Run):
         elif phase == 'in':
             def removal():
                 view = self.status(1)['topology']
-                require(not view['active'] and len(view['placement']['keep']) == 10,
+                require(not view['active'] and view['placement']['converged']
+                        and view['placement']['keep'] == list(map(node_id, range(1, 11))),
                         'scale-in requires a settled ten-node placement')
                 op = hashlib.sha256((self.policy['owner']+'-in').encode()).hexdigest()[:32]
                 return dict(action='BeginTopology', request=dict(
                     catalog_id=view['catalog_id'], operation_id=op,
                     expected_revision=view['observed_revision'], keep=list(map(node_id, keep)),
                     policy=self.policy['resources']['placement']))
-            operation = self.command(1, 'reduce', removal)['operation_id']
+            receipt = self.command(1, 'reduce', removal)
+            require(receipt['keep'] == list(map(node_id, keep)), 'unexpected scale-in target')
+            operation = receipt['operation_id']
         else:
             raise ValueError('expected base, out or in')
         self.post(1, dict(action='StartTopology'))
@@ -97,6 +114,37 @@ class Fleet(Run):
         save_new(self.root/f'{phase}.placement', dict(seconds=settled, operation=done, windows=windows))
         print('verified three RF3 observations', goal, flush=True)
 
+    def check_departures(self):
+        """Pause the lab worker and verify evacuation before removing test instances."""
+        proof = read_json(self.root/'in.placement')
+        operation = proof['operation']['operation_id']
+        revision = proof['windows'][-1]['revision']
+        keep = list(map(node_id, range(1, 6)))
+
+        def inspect(node):
+            status = self.status(node)
+            topology = status['topology']
+            placement = topology['placement']
+            require(status['revision'] == revision and topology['active'] is None
+                    and placement['operation_id'] == operation and placement['converged']
+                    and placement['keep'] == keep, 'scale-in placement changed')
+            return status
+
+        worker = inspect(1)['topology_worker']
+        require(worker is None or not worker['work'], 'pending movement work')
+        require(self.post(1, dict(action='StopTopology'))['running'] is False,
+                'topology worker still running')
+        for node in range(6, 11):
+            status = inspect(node)
+            require(status['groups'] == status['registered_histories'] == 0,
+                    f'node {node} still hosts groups or histories')
+        require(not inspect(1)['topology_running'], 'topology worker restarted')
+        print('worker stopped and nodes 6–10 evacuated at revision', revision)
+
 
 if __name__ == '__main__':
-    Fleet(Path.cwd()).qualify(sys.argv[1])
+    fleet = Fleet(Path.cwd())
+    if sys.argv[1] == 'check-departures':
+        fleet.check_departures()
+    else:
+        fleet.qualify(sys.argv[1])

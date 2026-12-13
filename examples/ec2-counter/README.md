@@ -71,7 +71,10 @@ The EC2 driver polls every 20 seconds. Allow up to 20 minutes for the
 baseline and one hour per resize including verification.
 
 The [operator](fleet.py) retains exact request payloads and successful
-receipts on the private load host. It requires the committed keep set and
+receipts on the private load host. If `BeginTopology` returns HTTP 503,
+it repeats that exact request once and checks the receipt against the
+saved intent. Other commands do not inherit this retry rule.
+It requires the committed keep set and
 three stable placement observations at least ten seconds apart. For each
 group, these observations check a quorum-backed membership with three
 voters and no learners. They also require a linearizable read on each
@@ -142,10 +145,13 @@ outside the data bucket. AWS infrastructure is billed separately.
 6. Stop on any failed or ambiguous result. A recorded start marker
    prevents silently repeating a timed workload. Retain failed observations
    separately. To measure only the five survivors, pause between
-   `fleet.py in` and `measure.py in`. Confirm convergence, no pending
-   moves and zero groups and registered histories on nodes 6–10.
-   Stop the worker, shut down those five processes and remove their
+   `fleet.py in` and `measure.py in`. Run
+   `python3 "$EXAMPLE/fleet.py" check-departures` to confirm convergence,
+   check pending work, stop the worker and require zero groups and
+   registered histories on nodes 6–10 at the verified revision.
+   Only after success, shut down those five processes and remove their
    instances. Then run the measurement and audit on nodes 1–5.
+   Evacuation in this disposable fleet does not retire catalog identities.
    Run `python3 "$EXAMPLE/report.py"` to
    export aggregate data. Keep the results before terminating test instances
    and deleting only the run's volumes, bucket contents, roles and network

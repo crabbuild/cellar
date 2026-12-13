@@ -114,31 +114,72 @@ impl FleetCatalog {
                     return Err(FleetCatalogError::Conflict);
                 }
                 let target = self.host_from(snapshot, node).await?;
-                Ok(Ok((capacity, target, previous)))
+                // Permit reconciliation walks completed movements and their
+                // immutable receipts. Do that against the selected root before
+                // starting the five-second physical sample clock.
+                let book = self.resource_book(snapshot).await?;
+                let rows = self.resource_rows(snapshot, &book).await?;
+                self.check_resource_permits(snapshot, &rows).await?;
+                if rows.iter().any(|row| row.request.group == canonical.group) {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if book.rows.len() >= MAX_MOVES {
+                    return Err(resource_error(LedgerError::MovementLimit));
+                }
+                Ok(Ok((capacity, target, previous, book, rows)))
             })
             .await?;
-        let (capacity, target, previous) = match start {
+        let (capacity, target, previous, mut book, rows) = match start {
             Ok(inputs) => inputs,
             Err(admission) => {
                 deadline.remaining()?;
                 return Ok(admission);
             }
         };
-        let observation = RaftCellsOperator::new(observer)
-            .inspect_peer_physical_inventory(
-                target.node(),
-                snapshot.revision(),
+        let probe = async || {
+            let observation = RaftCellsOperator::new(observer)
+                .inspect_peer_physical_inventory(
+                    target.node(),
+                    snapshot.revision(),
+                    deadline.remaining()?,
+                )
+                .await
+                .map_err(FleetCatalogError::Observation)?;
+            let started = self
+                .resource_now()?
+                .checked_sub(observation.sample_age_ms)
+                .ok_or(FleetCatalogError::Unconfirmed)?;
+            deadline.remaining()?;
+            super::super::capacity::check_observation(
+                &target,
+                capacity.attestation(),
+                &observation,
+            )?;
+            self.require_resource_age(started)?;
+            Ok::<_, FleetCatalogError>((observation, started))
+        };
+        let checked_inventory = if options.topology {
+            // Returning nodes may need a collection receipt and a settled
+            // voter proof per original assignment. This walk depends only on
+            // the root, exact boot and inventory. Re-probe afterwards so its
+            // object-store latency cannot age the actual capacity evidence.
+            let (initial, _) = probe().await?;
+            self.run(
                 deadline.remaining()?,
+                self.check_resource_birth_debt(snapshot, &target, &initial),
             )
-            .await
-            .map_err(FleetCatalogError::Observation)?;
-        deadline.remaining()?;
-        super::super::capacity::check_observation(&target, capacity.attestation(), &observation)?;
-        let delivered = self.resource_now()?;
-        let probe_started = delivered
-            .checked_sub(observation.sample_age_ms)
-            .ok_or(FleetCatalogError::Unconfirmed)?;
-        self.require_resource_age(probe_started)?;
+            .await?;
+            Some(
+                initial
+                    .inventory
+                    .as_ref()
+                    .ok_or(resource_error(LedgerError::Incomplete))?
+                    .digest(),
+            )
+        } else {
+            None
+        };
+        let (observation, probe_started) = probe().await?;
         let source = self
             .observe_resource_source(snapshot, &canonical, observer, &deadline)
             .await?;
@@ -146,12 +187,19 @@ impl FleetCatalog {
             if self.inner.current().await?.token != snapshot.token {
                 return Err(FleetCatalogError::Conflict);
             }
-            self.check_resource_birth_debt(snapshot, &target, &observation)
-                .await?;
             let inventory = observation
                 .inventory
                 .as_ref()
                 .ok_or(resource_error(LedgerError::Incomplete))?;
+            let inventory_digest = inventory.digest();
+            if let Some(checked) = checked_inventory {
+                if checked != inventory_digest {
+                    return Err(FleetCatalogError::Conflict);
+                }
+            } else {
+                self.check_resource_birth_debt(snapshot, &target, &observation)
+                    .await?;
+            }
             let history = self.history_inner(snapshot, &canonical.group).await?;
             let scope = history
                 .binding()
@@ -162,15 +210,6 @@ impl FleetCatalog {
             }
             if *history.state() != FleetHistoryState::Live {
                 return Err(FleetCatalogError::Conflict);
-            }
-            let mut book = self.resource_book(snapshot).await?;
-            let rows = self.resource_rows(snapshot, &book).await?;
-            self.check_resource_permits(snapshot, &rows).await?;
-            if rows.iter().any(|row| row.request.group == canonical.group) {
-                return Err(FleetCatalogError::Conflict);
-            }
-            if book.rows.len() >= MAX_MOVES {
-                return Err(resource_error(LedgerError::MovementLimit));
             }
             let pending = rows.iter().filter(|row| row.node == target.node()).count();
             if !registration_room(&observation.view, pending)? {
@@ -192,7 +231,7 @@ impl FleetCatalog {
                 snapshot,
                 target.epoch(),
                 physical,
-                inventory.digest(),
+                inventory_digest,
                 self.resource_permit(snapshot, &canonical, source.as_ref())
                     .await?,
             )?;
@@ -375,11 +414,9 @@ impl FleetCatalog {
     }
 
     pub(in crate::raft::fleet_catalog) fn require_resource_age(&self, started: u64) -> Result<()> {
-        if self
-            .resource_now()?
-            .checked_sub(started)
-            .is_none_or(|age| age > MAX_SAMPLE_AGE_MS)
-        {
+        let age_ms = self.resource_now()?.checked_sub(started);
+        if age_ms.is_none_or(|age| age > MAX_SAMPLE_AGE_MS) {
+            tracing::debug!(?age_ms, "fleet resource sample expired");
             return Err(FleetCatalogError::Unconfirmed);
         }
         Ok(())
