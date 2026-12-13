@@ -20,7 +20,7 @@ and failures. Use the [task graph](tasks.json) for dependencies and the
 | --- | --- |
 | CG-01–12 and CG-14 | Reproduce the 147 named gates, source hashes, test binaries and shared checks on a clean revision. Historical DONE records are absent locally. Restore verifiable records before trusting downstream readiness. |
 | CG-13 | Run the six recovery cases against both image modes on RustFS and all 36 disaster deployments. Verify managed and unmanaged recovery of topology, pending transitions, fenced writers, fresh histories and retained receipts in both image modes. |
-| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. The drivers cover 736 of 12,464 cells, including 80 of 128 in case 2 and all 160 in case 5. Deliver the remaining 11,728, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
+| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. The drivers cover 784 of 12,464 cells, including all 128 in case 2 and all 160 in case 5. Deliver the remaining 11,680, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
 | CG-15 after CG-17 | Run the required density, mixed Quorum, mixed S3, hot/cold, split/merge, hibernate/wake, disaster, independent-domain loss and 24-hour soak profiles. Preserve the physical journals, resource bounds, histories, and independent state checks. Local processes cannot establish host independence. |
 | CG-16 after CG-15 | Verify the same revision's release, primitive and deployment executables, CLI, console, Axum, feature combinations and Fleet/bucket regressions. Require the release verifier before cutover. |
 | [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
@@ -104,8 +104,11 @@ two retained startup restarts, and a fresh concurrent launch passed without
 restarts. Other attempts stopped at catalog confirmation, activation or
 enrollment. The command listener can answer before public activation finishes.
 Both runners now check public health on events voters before starting a case.
-Keep S3-minimum replay open until it reaches the workload. Retain failed
-attempts and any synced archive initialization intents.
+On clean `b97158efc`, both drivers reached the workload and passed with
+an S3 minimum on loopback RustFS. This includes an unmanaged two-cell
+KV and SQL run with one retained restart per voter. Retain failed attempts
+and any synced archive initialization intents. Constrained deployment
+evidence remains open.
 
 ### Native development results at `e5a550fd4`
 

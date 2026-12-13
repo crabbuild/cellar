@@ -919,11 +919,11 @@ class PlanningTests(unittest.TestCase):
     def test_activity_and_case5_retry_deploy_the_events_target(self):
         for entry, redeploys, operator in (("outbox-inbox", False, False), ("event-stream", True, False),
                                            ("event-catalog", False, True), ("cell-event-log", False, False),
-                                           ("cell-kv-sql", False, False)):
+                                           ("cell-kv-sql", False, False), ("cell-storage", False, False)):
             self.assertIn(entry, runner.RETRY_ENTRIES)
             executions = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(executions), 16)
-            if entry in {"cell-event-log", "cell-kv-sql"}:
+            if entry in {"cell-event-log", "cell-kv-sql", "cell-storage"}:
                 self.assertEqual(sum(len(item["cells"]) for item in executions), 48)
                 case = ("primitives_event_stream_outbox_inbox_replay" if entry == "cell-event-log"
                         else "primitives_storage_sql_kv_atomicity")

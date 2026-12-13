@@ -76,11 +76,63 @@ const KV_SQL: &[&str] = &[
     "cellar::sdk::storage::TransactionStorage",
 ];
 
+const STORAGE: &[&str] = &[
+    "cellar::sdk::Context::storage",
+    "cellar::sdk::Storage",
+    "cellar::sdk::Storage::get",
+    "cellar::sdk::Storage::get_many",
+    "cellar::sdk::Storage::list",
+    "cellar::sdk::Storage::list_cursor",
+    "cellar::sdk::Storage::get_json",
+    "cellar::sdk::Storage::get_clone",
+    "cellar::sdk::Storage::put_json",
+    "cellar::sdk::Storage::put_many_json",
+    "cellar::sdk::Storage::put_clone",
+    "cellar::sdk::Storage::put_stored_clone",
+    "cellar::sdk::Storage::delete",
+    "cellar::sdk::Storage::delete_many",
+    "cellar::sdk::Storage::delete_all",
+    "cellar::sdk::Storage::sync",
+    "cellar::sdk::Storage::sql",
+    "cellar::sdk::Storage::sql_cursor",
+    "cellar::sdk::Storage::sql_ingest",
+    "cellar::sdk::Storage::transaction",
+    "cellar::sdk::Storage::transaction_sync",
+    "cellar::sdk::Storage::tx",
+    "cellar::sdk::Storage::rollback",
+    "cellar::sdk::ListOptions",
+    "cellar::sdk::Storage::get_many_clone",
+    "cellar::sdk::Storage::list_clone",
+    "cellar::sdk::Storage::put_many_clone",
+    "cellar::sdk::Storage::put_many_stored_clone",
+    "cellar::sdk::Storage::sql_database_size",
+    "cellar::sdk::StoredClone",
+    "cellar::sdk::storage",
+    "cellar::sdk::storage::KvCursor",
+    "cellar::sdk::storage::ListOptions",
+    "cellar::sdk::storage::SqlCursor",
+    "cellar::sdk::storage::SqlCursor::buffered_bytes",
+    "cellar::sdk::storage::SqlCursor::close",
+    "cellar::sdk::storage::SqlCursor::column_names",
+    "cellar::sdk::storage::SqlCursor::next_raw",
+    "cellar::sdk::storage::SqlCursor::one",
+    "cellar::sdk::storage::SqlCursor::rows_read",
+    "cellar::sdk::storage::SqlCursor::rows_written",
+    "cellar::sdk::storage::SqlCursor::to_array",
+    "cellar::sdk::storage::SqlCursor::to_raw_array",
+    "cellar::sdk::storage::SqlCursorRefusal",
+    "cellar::sdk::storage::SqlRow",
+    "cellar::sdk::storage::SqlValue",
+    "cellar::sdk::storage::Storage",
+    "cellar::sdk::storage::StoredValue",
+];
+
 #[derive(Default)]
 enum Contract {
     #[default]
     EventLog,
     KvSql,
+    Storage,
 }
 
 #[derive(Default)]
@@ -124,10 +176,18 @@ impl Activity {
         }
     }
 
+    pub fn storage() -> Self {
+        Self {
+            contract: Contract::Storage,
+            ..Default::default()
+        }
+    }
+
     fn symbols(&self) -> &'static [&'static str] {
         match self.contract {
             Contract::EventLog => EVENT_LOG,
             Contract::KvSql => KV_SQL,
+            Contract::Storage => STORAGE,
         }
     }
 
@@ -155,7 +215,11 @@ impl Activity {
                 expired[path.name()] = json!(first);
             }
         }
-        json!({"records": &records[first - 1..], "business": business, "rows": rows, "expired": expired, "discarded": null})
+        let mut state = json!({"records": &records[first - 1..], "business": business, "rows": rows, "expired": expired, "discarded": null});
+        if matches!(self.contract, Contract::Storage) {
+            state["copies"] = business;
+        }
+        state
     }
 
     // Rotate the payloads across callers on p1. Every ID now denotes two
@@ -255,14 +319,18 @@ impl Activity {
             (Value::Null, Value::Null)
         };
         let projection = |state: &Value, sibling: &Value| {
-            serde_json::to_vec(&json!([
-                state["business"][name],
-                state["rows"][slot],
+            let mut values = vec![
+                &state["business"][name],
+                &state["rows"][slot],
                 sibling,
-                state["records"],
-                state["expired"][name],
-                state["discarded"]
-            ]))
+                &state["records"],
+                &state["expired"][name],
+                &state["discarded"],
+            ];
+            if matches!(self.contract, Contract::Storage) {
+                values.push(&state["copies"][name]);
+            }
+            serde_json::to_vec(&values)
         };
         let model = projection(&expected, &expected_peer)?;
         let actual = projection(&observed, &peer)?;
@@ -271,7 +339,18 @@ impl Activity {
         let mut rows = Vec::new();
         for &symbol in self.symbols() {
             let (kind, code) = match symbol {
-                APPEND | KV_WRITE | SQL_WRITE => (OutcomeKind::Committed, None),
+                "cellar::sdk::storage::SqlCursorRefusal" => {
+                    (OutcomeKind::Refused, Some("CountLimit"))
+                }
+                APPEND
+                | KV_WRITE
+                | SQL_WRITE
+                | "cellar::sdk::Storage::put_many_json"
+                | "cellar::sdk::Storage::sql"
+                | "cellar::sdk::Storage::put_clone"
+                | "cellar::sdk::Storage::put_stored_clone"
+                | "cellar::sdk::Storage::put_many_clone"
+                | "cellar::sdk::Storage::put_many_stored_clone" => (OutcomeKind::Committed, None),
                 "cellar::sdk::cell_storage::Error" => (OutcomeKind::Refused, Some("ReadOnly")),
                 "cellar::sdk::TransactionStorage::fs" => {
                     (OutcomeKind::Refused, Some("CapabilityMissing"))
@@ -307,6 +386,7 @@ impl FamilyDriver for Activity {
         match self.contract {
             Contract::EventLog => &["cell-event-log"],
             Contract::KvSql => &["cell-kv-sql"],
+            Contract::Storage => &["cell-storage"],
         }
     }
 
@@ -334,8 +414,12 @@ impl FamilyDriver for Activity {
             for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
                 match phase {
                     Phase::Baseline => {
-                        let seed =
-                            events::send(deployment, slot, path, "log-seed", json!({})).await?;
+                        let fields = if matches!(self.contract, Contract::Storage) {
+                            json!({"key": "storage"})
+                        } else {
+                            json!({})
+                        };
+                        let seed = events::send(deployment, slot, path, "log-seed", fields).await?;
                         ensure!(
                             seed == json!([path.name(), slot + 1, 4096, 4096, 256]),
                             "activity baseline: {seed}"

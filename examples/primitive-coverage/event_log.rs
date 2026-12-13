@@ -135,6 +135,7 @@ fn append(ctx: &CommandContext<'_>, input: &[u8]) -> Result<Vec<u8>> {
             vec![values[0].clone(), json!(sequence-1)])?;
         ensure!(stale.rows.is_empty());
         let result = Value::Array(values);
+        crate::storage_retry::write(tx.storage(), path, &result)?;
         let kv = tx.kv()?;
         kv.put_json(&format!("business/{path}"), &result)?;
         kv.put_clone(&format!("index/{path}"), &StructuredValue::from_json(result.clone())?)?;
@@ -220,8 +221,14 @@ fn state(ctx: &QueryContext<'_>, _: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    Ok(serde_json::to_vec(&json!({
+    let mut observed = json!({
         "records": records, "business": business, "rows": rows, "expired": expired,
         "discarded": storage.get_json("discarded")?,
-    }))?)
+    });
+    let copies = crate::storage_retry::state(&storage)?;
+    if !copies.is_null() {
+        crate::storage_retry::check_limits(&storage)?;
+        observed["copies"] = copies;
+    }
+    Ok(serde_json::to_vec(&observed)?)
 }

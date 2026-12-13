@@ -638,6 +638,9 @@ pub async fn invoke(context: &Context, method: &str, input: &str) -> Result<Valu
         "probe request names another events operation"
     );
     if method == crate::event_log::SEED {
+        if request.key.as_deref() == Some("storage") {
+            crate::storage_retry::checkpoint(context, &request.path).await?;
+        }
         return crate::event_log::seed(context, &request.path);
     }
     execute(context, request).await

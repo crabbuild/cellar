@@ -25,11 +25,16 @@ def activity_records(symbols, command, config):
         other = ("native", "axum", "sdk")[seq - 4]
         sibling = f'["{command}",{seq - 3},"lost-{other}"]'
     state = f'[{result},{result},{sibling},[[5,"lost-native"],[6,"lost-axum"]],5,null]'
+    if "cellar::sdk::Storage::put_many_json" in symbols:
+        state = state[:-1] + f',{result}]'
     records = []
     for symbol in symbols:
-        error = {"cellar::sdk::event_log::Error": "CursorExpired", "cellar::sdk::cell_storage::Error": "ReadOnly",
+        error = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
+                 "cellar::sdk::event_log::Error": "CursorExpired", "cellar::sdk::cell_storage::Error": "ReadOnly",
                  "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}.get(symbol)
-        write = symbol.endswith(("::append", "::put_json", "::execute"))
+        write = (symbol.endswith(("::append", "::put_json", "::execute")) and symbol != "cellar::sdk::Storage::put_json"
+                 or symbol.startswith("cellar::sdk::Storage::") and symbol.rsplit("::", 1)[1] in {
+                     "sql", "put_many_json", "put_clone", "put_stored_clone", "put_many_clone", "put_many_stored_clone"})
         kind = "committed" if write else "refused" if error else "observed"
         outcome = {"outcome": kind, "result_sha256": coverage.sha(b"5" if error == "CursorExpired" else result.encode()),
                    "state_sha256": coverage.sha(state.encode()), "error_code": error}
@@ -1480,7 +1485,8 @@ class CoverageTests(unittest.TestCase):
         for change, expected in (
                 (lambda value: value["records"].pop(), "omits or substitutes public"),
                 (lambda value: value["records"][0]["observed"].update(result_sha256="0" * 64), "outcome mismatch"),
-                (lambda value: value["records"][0].update(proof="quorum"), "required durability proof")):
+                (lambda value: next(row for row in value["records"] if row["observed"]["outcome"] == "committed")
+                 .update(proof="quorum"), "required durability proof")):
             report = self.report()
             run = self.edit_run(report, lambda row: row["cell"].startswith("cell-storage/retry/")
                                 and row["configuration"]["minimum"] == "s3")
@@ -2205,6 +2211,23 @@ class RunCheckTests(unittest.TestCase):
                                           {"error_code": None}, {"error_code": "ReadOnly"})):
                 bad = copy.deepcopy(rows)
                 bad[i]["observed"].update(mutation)
+                with self.assertRaises(coverage.CoverageError):
+                    coverage.check_log_window(bad, entry, command, config)
+
+    def test_storage_replay_requires_raw_copies_and_typed_cursor_limit(self):
+        symbols = ["cellar::sdk::Storage::put_many_json", "cellar::sdk::Storage::sql",
+                   "cellar::sdk::storage::SqlCursorRefusal"]
+        entry = {"id": "cell-storage", "symbols": symbols}
+        command = "d" * 32 + ":1"
+        for path in ("sdk", "native", "axum"):
+            config = {"path": path, "minimum": "s3", "occupancy": 2}
+            rows = activity_records(symbols, command, config)
+            coverage.check_log_window(rows, entry, command, config)
+            scoped = activity_records(["cellar::sdk::cell_storage::Kv::put_json"], command, config)
+            for index, change in ((0, {"state_sha256": scoped[0]["observed"]["state_sha256"]}),
+                                  (1, {"outcome": "observed"}), (2, {"error_code": "StatementByteLimit"})):
+                bad = copy.deepcopy(rows)
+                bad[index]["observed"].update(change)
                 with self.assertRaises(coverage.CoverageError):
                     coverage.check_log_window(bad, entry, command, config)
 

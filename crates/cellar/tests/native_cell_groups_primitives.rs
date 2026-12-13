@@ -453,16 +453,18 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
     .await
 }
 
-/// Scoped KV and SQL retry, or storage retry through packaged guest voters.
+/// Native storage and scoped KV/SQL retry, or storage retry through packaged guest voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
     let case = primitive_guest_storage::CASE;
     let execution = match evidence::Execution::from_env(case)? {
         Some(execution)
-            if execution
-                .cells()
-                .iter()
-                .any(|cell| cell.context().entry == "cell-kv-sql") =>
+            if execution.cells().iter().any(|cell| {
+                matches!(
+                    cell.context().entry.as_str(),
+                    "cell-kv-sql" | "cell-storage"
+                )
+            }) =>
         {
             Some(execution)
         }
@@ -474,7 +476,10 @@ async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
     };
     primitive_driver::run_execution(
         case,
-        vec![Box::new(primitive_event_log::Activity::kv_sql())],
+        vec![
+            Box::new(primitive_event_log::Activity::kv_sql()),
+            Box::new(primitive_event_log::Activity::storage()),
+        ],
         execution,
     )
     .await

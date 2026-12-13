@@ -22,6 +22,7 @@ mod ingress;
 mod kv;
 mod replacement_diagnostic;
 mod sql;
+mod storage_retry;
 mod streams;
 
 use anyhow::{Context as _, Result};

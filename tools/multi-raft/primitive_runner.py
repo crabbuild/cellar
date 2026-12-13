@@ -94,7 +94,7 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
-EVENT_DEPLOYMENT_ENTRIES = {"outbox-inbox", "event-stream", "event-catalog", "cell-event-log", "cell-kv-sql"}
+EVENT_DEPLOYMENT_ENTRIES = {"outbox-inbox", "event-stream", "event-catalog", "cell-event-log", "cell-kv-sql", "cell-storage"}
 RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue",
                  *EVENT_DEPLOYMENT_ENTRIES}
 MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}

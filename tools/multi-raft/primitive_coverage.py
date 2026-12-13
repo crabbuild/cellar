@@ -1704,15 +1704,20 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
                 "Queue batch member lacks its successor settlement")
 
 # Cases 2 and 5 share the activity transaction in the events deployment.
-ACTIVITY_ENTRIES = {"cell-event-log", "cell-kv-sql"}
+ACTIVITY_ENTRIES = {"cell-event-log", "cell-kv-sql", "cell-storage"}
 ACTIVITY_WRITES = {"cellar::sdk::event_log::EventLog::append", "cellar::sdk::cell_storage::Kv::put_json",
-                   "cellar::sdk::cell_storage::Sql::execute"}
-ACTIVITY_REFUSALS = {"cellar::sdk::event_log::Error": "CursorExpired",
+                   "cellar::sdk::cell_storage::Sql::execute", "cellar::sdk::Storage::put_many_json",
+                   "cellar::sdk::Storage::sql", "cellar::sdk::Storage::put_clone",
+                   "cellar::sdk::Storage::put_many_clone", "cellar::sdk::Storage::put_stored_clone",
+                   "cellar::sdk::Storage::put_many_stored_clone"}
+ACTIVITY_REFUSALS = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
+                     "cellar::sdk::event_log::Error": "CursorExpired",
                      "cellar::sdk::cell_storage::Error": "ReadOnly",
                      "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}
 EVENT_REPLAYS = {"outbox-inbox": "cellar::sdk::CommandContext::emit",
                  "cell-event-log": "cellar::sdk::event_log::EventLog::append",
                  "cell-kv-sql": "cellar::sdk::cell_storage::Kv::put_json",
+                 "cell-storage": "cellar::sdk::Storage::put_many_json",
                  "event-stream": "cellar::sdk::event_stream::Subscription::ack"}
 STREAM_SUCCESSOR = "cellar::sdk::Registry::raft_event_stream_successor"
 STREAM_RESOURCE = re.compile(r"[0-9a-f]{32}")
@@ -1753,6 +1758,9 @@ def check_log_window(records, entry, command, config):
     sibling = [command, positions[path] - 3, f"lost-{other}"] if config["occupancy"] == 2 else None
     # Bind both the KV marker and the separately queried SQL row.
     window = [marker, marker, sibling, [[5, "lost-native"], [6, "lost-axum"]], 5, None]
+    if entry["id"] == "cell-storage":
+        # The raw SQL projection must match all five separately read KV copies.
+        window.append(marker)
     state = sha(json.dumps(window, separators=(",", ":")).encode())
     receipt = sha(json.dumps(marker, separators=(",", ":")).encode())
     require(len(records) == len(entry["symbols"]) and {row["symbol"] for row in records} == set(entry["symbols"]),
