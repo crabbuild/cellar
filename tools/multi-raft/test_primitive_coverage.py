@@ -15,6 +15,34 @@ import unittest.mock
 
 import primitive_coverage as coverage
 
+
+def activity_records(symbols, command, config):
+    path = config["path"]
+    seq = 4 + ("sdk", "native", "axum").index(path)
+    result = f'["{command}",{seq},"lost-{path}"]'
+    sibling = "null"
+    if config["occupancy"] == 2:
+        other = ("native", "axum", "sdk")[seq - 4]
+        sibling = f'["{command}",{seq - 3},"lost-{other}"]'
+    state = f'[{result},{result},{sibling},[[5,"lost-native"],[6,"lost-axum"]],5,null]'
+    if "cellar::sdk::Storage::put_many_json" in symbols:
+        state = state[:-1] + f',{result}]'
+    records = []
+    for symbol in symbols:
+        error = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
+                 "cellar::sdk::event_log::Error": "CursorExpired", "cellar::sdk::cell_storage::Error": "ReadOnly",
+                 "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}.get(symbol)
+        write = (symbol.endswith(("::append", "::put_json", "::execute")) and symbol != "cellar::sdk::Storage::put_json"
+                 or symbol.startswith("cellar::sdk::Storage::") and symbol.rsplit("::", 1)[1] in {
+                     "sql", "put_many_json", "put_clone", "put_stored_clone", "put_many_clone", "put_many_stored_clone"})
+        kind = "committed" if write else "refused" if error else "observed"
+        outcome = {"outcome": kind, "result_sha256": coverage.sha(b"5" if error == "CursorExpired" else result.encode()),
+                   "state_sha256": coverage.sha(state.encode()), "error_code": error}
+        records.append({"symbol": symbol, "identity": f"{command}/{symbol}", "expected": outcome,
+                        "observed": dict(outcome), "proof": config["minimum"], "duplicate_commits": 0})
+    return records
+
+
 def successor_cut(voters):
     schemas = {name: coverage.sha(name.encode()) for name in ("probe", "events", "catalog")}
     return {"selection": "successor", "stopped_ns": 1, "started_ns": 2, "ready_ns": 3,
@@ -955,6 +983,8 @@ class CoverageTests(unittest.TestCase):
                 symbol, kind = replay
                 if sql_child:
                     command = f"named-child/{sql_child['client']}/{sql_child['sequence']}"
+                elif event_retry and entry["id"] in coverage.ACTIVITY_ENTRIES:
+                    command = f"{index + 1:032x}:1"
                 else:
                     command = "cells/one/original" if guest_archive else f"lost-write-{index}"
                 recorded = {"outcome": kind, "result_sha256": guest_result(2, 1) if guest_archive else "a" * 64,
@@ -995,6 +1025,8 @@ class CoverageTests(unittest.TestCase):
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered
+            if event_retry and entry["id"] in coverage.ACTIVITY_ENTRIES:
+                records = activity_records(entry["symbols"], command, config)
             if event_retry and entry["id"] == "event-stream":
                 events = observations["events"]
                 events.append({"sequence": len(events) + 1, "kind": "successor-selected",
@@ -1453,7 +1485,8 @@ class CoverageTests(unittest.TestCase):
         for change, expected in (
                 (lambda value: value["records"].pop(), "omits or substitutes public"),
                 (lambda value: value["records"][0]["observed"].update(result_sha256="0" * 64), "outcome mismatch"),
-                (lambda value: value["records"][0].update(proof="quorum"), "required durability proof")):
+                (lambda value: next(row for row in value["records"] if row["observed"]["outcome"] == "committed")
+                 .update(proof="quorum"), "required durability proof")):
             report = self.report()
             run = self.edit_run(report, lambda row: row["cell"].startswith("cell-storage/retry/")
                                 and row["configuration"]["minimum"] == "s3")
@@ -2121,6 +2154,13 @@ class RunCheckTests(unittest.TestCase):
                            "events": [{"kind": kind, "subjects": ["c:1"]}
                                       for kind in ("commit-reply-lost", "same-id-reconciled")]}
             entry, config = {"id": entry_id}, {"backend": "cell-group-raft"}
+            if entry_id in coverage.ACTIVITY_ENTRIES:
+                config.update(path="sdk", minimum="quorum", occupancy=1)
+                entry["symbols"] = [symbol]
+                command = "c" * 32 + ":1"
+                records = activity_records(entry["symbols"], command, config)
+                for event in observation["events"]:
+                    event["subjects"] = [command]
 
             def check():
                 coverage.check_event_retry({"records": records}, observation, entry, "retry", config)
@@ -2137,6 +2177,59 @@ class RunCheckTests(unittest.TestCase):
                         self.assertRaisesRegex(coverage.CoverageError, expected):
                     check()
                 observation, records = saved
+
+    def test_log_replay_checks_every_path_against_its_receipt_and_exact_trimmed_state(self):
+        entry = {"id": "cell-event-log", "symbols": [coverage.EVENT_REPLAYS["cell-event-log"],
+                 "cellar::sdk::event_log::Error", "cellar::sdk::event_log::EventLog::read"]}
+        command = "a" * 32 + ":1"
+        for path in ("sdk", "native", "axum"):
+            config = {"path": path, "minimum": "s3", "occupancy": 2}
+            rows = activity_records(entry["symbols"], command, config)
+            coverage.check_log_window(rows, entry, command, config)
+            for mutation in (lambda r: r.pop(), lambda r: r[0].update(proof="quorum"),
+                             lambda r: r[1]["observed"].update(error_code="InvalidCursor"),
+                             lambda r: r[0]["observed"].update(result_sha256=coverage.sha(b"duplicate")),
+                             lambda r: r[2]["observed"].update(state_sha256=coverage.sha(b"stale")),
+                             lambda r: r[2].update(identity="different")):
+                bad = copy.deepcopy(rows)
+                mutation(bad)
+                with self.assertRaises(coverage.CoverageError):
+                    coverage.check_log_window(bad, entry, command, config)
+
+    def test_kv_sql_replay_binds_both_writes_and_sibling_history(self):
+        entry = {"id": "cell-kv-sql", "symbols": [coverage.EVENT_REPLAYS["cell-kv-sql"],
+                 "cellar::sdk::cell_storage::Sql::execute", "cellar::sdk::cell_storage::Error",
+                 "cellar::sdk::TransactionStorage::fs"]}
+        command = "b" * 32 + ":1"
+        for path in ("sdk", "native", "axum"):
+            config = {"path": path, "minimum": "quorum", "occupancy": 2}
+            rows = activity_records(entry["symbols"], command, config)
+            coverage.check_log_window(rows, entry, command, config)
+            with self.assertRaises(coverage.CoverageError):
+                coverage.check_log_window(rows, entry, command, dict(config, occupancy=1))
+            for i, mutation in enumerate(({"outcome": "observed"}, {"state_sha256": "f" * 64},
+                                          {"error_code": None}, {"error_code": "ReadOnly"})):
+                bad = copy.deepcopy(rows)
+                bad[i]["observed"].update(mutation)
+                with self.assertRaises(coverage.CoverageError):
+                    coverage.check_log_window(bad, entry, command, config)
+
+    def test_storage_replay_requires_raw_copies_and_typed_cursor_limit(self):
+        symbols = ["cellar::sdk::Storage::put_many_json", "cellar::sdk::Storage::sql",
+                   "cellar::sdk::storage::SqlCursorRefusal"]
+        entry = {"id": "cell-storage", "symbols": symbols}
+        command = "d" * 32 + ":1"
+        for path in ("sdk", "native", "axum"):
+            config = {"path": path, "minimum": "s3", "occupancy": 2}
+            rows = activity_records(symbols, command, config)
+            coverage.check_log_window(rows, entry, command, config)
+            scoped = activity_records(["cellar::sdk::cell_storage::Kv::put_json"], command, config)
+            for index, change in ((0, {"state_sha256": scoped[0]["observed"]["state_sha256"]}),
+                                  (1, {"outcome": "observed"}), (2, {"error_code": "StatementByteLimit"})):
+                bad = copy.deepcopy(rows)
+                bad[index]["observed"].update(change)
+                with self.assertRaises(coverage.CoverageError):
+                    coverage.check_log_window(bad, entry, command, config)
 
     def test_stream_successor_needs_every_voter_on_the_successor_under_its_admitted_schemas(self):
         voters = ["p1", "p2", "p3"]

@@ -821,6 +821,9 @@ pub(super) async fn run_execution(
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
     } else if entries.contains("outbox-inbox")
+        || entries.contains("cell-kv-sql")
+        || entries.contains("cell-storage")
+        || entries.contains("cell-event-log")
         || entries.contains("event-stream")
         || entries.contains("event-catalog")
     {

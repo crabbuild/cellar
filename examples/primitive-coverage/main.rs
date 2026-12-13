@@ -16,11 +16,13 @@ mod binding_capacity;
 mod case12;
 mod container_outbound;
 mod container_port;
+mod event_log;
 mod events;
 mod ingress;
 mod kv;
 mod replacement_diagnostic;
 mod sql;
+mod storage_retry;
 mod streams;
 
 use anyhow::{Context as _, Result};

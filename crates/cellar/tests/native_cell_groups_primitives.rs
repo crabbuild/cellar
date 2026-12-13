@@ -40,6 +40,8 @@ mod primitive_catalog;
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_event_log.rs"]
+mod primitive_event_log;
 #[path = "support/cell_group_primitive_events.rs"]
 mod primitive_events;
 #[path = "support/cell_group_primitive_guest_named.rs"]
@@ -451,10 +453,36 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
     .await
 }
 
-/// Guest storage retry through packaged V8 and CPython voters.
+/// Native storage and scoped KV/SQL retry, or storage retry through packaged guest voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
-    primitive_guest_storage::run().await
+    let case = primitive_guest_storage::CASE;
+    let execution = match evidence::Execution::from_env(case)? {
+        Some(execution)
+            if execution.cells().iter().any(|cell| {
+                matches!(
+                    cell.context().entry.as_str(),
+                    "cell-kv-sql" | "cell-storage"
+                )
+            }) =>
+        {
+            Some(execution)
+        }
+        Some(execution) => return primitive_guest_storage::run(Some(execution)).await,
+        None => {
+            primitive_guest_storage::run(None).await?;
+            None
+        }
+    };
+    primitive_driver::run_execution(
+        case,
+        vec![
+            Box::new(primitive_event_log::Activity::kv_sql()),
+            Box::new(primitive_event_log::Activity::storage()),
+        ],
+        execution,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -513,7 +541,7 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     .await
 }
 
-/// CG-17 case 5's outbox, inbox and EventStream retry through all three
+/// CG-17 case 5's event log, outbox, inbox and EventStream retry through all three
 /// public paths, and the EventStream catalog through the operator path.
 /// Without a plan it checks every driver's inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -521,6 +549,7 @@ async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
     primitive_driver::run_case(
         "primitives_event_stream_outbox_inbox_replay",
         vec![
+            Box::new(primitive_event_log::Activity::default()),
             Box::new(primitive_outbox::Outbox::default()),
             Box::new(primitive_stream::Stream::default()),
             Box::new(primitive_catalog::Catalog::default()),

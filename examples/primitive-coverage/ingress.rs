@@ -485,6 +485,14 @@ async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap
     }
 }
 
+async fn log_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::event_log::STATE).await
+}
+
 async fn facet_state(
     State(ingress): State<Arc<Ingress>>,
     Path(name): Path<String>,
@@ -992,6 +1000,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
     if ingress.effects.is_some() {
         router = router
             .route("/sdk/{cell}/effects-state", get(effects_state))
+            .route("/sdk/{cell}/log-state", get(log_state))
             .route("/observe-effects", get(observe_effects));
     }
     #[cfg(feature = "qualification-sql-reply-loss")]

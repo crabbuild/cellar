@@ -303,24 +303,39 @@ class Development:
         log.close()
         voter["started_ns"] = time.time_ns()
 
-    def wait(self, voter, deadline, ready, restart_exits=True):
-        """Wait until the voter's ingress answers, or answers 200 when `ready`.
+    def poll_voter(self, voter, ready, restart_exits):
+        code = voter["process"].poll()
+        if code is not None:
+            require(restart_exits, f"Voter slot {voter['slot']} exited with {code} after controlled start")
+            restarts = self.restarts.get(voter["slot"], 0)
+            require(restarts < RESTARTS, f"voter slot {voter['slot']} exited with {code}")
+            self.restarts[voter["slot"]] = restarts + 1
+            self.start(voter)
+            return False
+        status, _ = request(f"http://127.0.0.1:{voter['ingress']}/observe", self.secrets["token"])
+        if not ready:
+            return status is not None
+        if status != 200 or self.deployment.get("target") != "events":
+            return status == 200
+        # The application-owned command port opens before activation finishes.
+        # Only the public listener is gated by the node's resource readiness.
+        status, body = request(f"http://127.0.0.1:{voter['public']}/.well-known/cellar/health",
+                               self.secrets["token"], timeout=1)
+        return status == 200 and isinstance(body, dict) and body.get("ok") is True
 
-        A voter that exits first gets a retained restart on the same disk.
-        """
-        while True:
-            code = voter["process"].poll()
-            if code is not None:
-                require(restart_exits, f"Voter slot {voter['slot']} exited with {code} after controlled start")
-                restarts = self.restarts.get(voter["slot"], 0)
-                require(restarts < RESTARTS, f"voter slot {voter['slot']} exited with {code}")
-                self.restarts[voter["slot"]] = restarts + 1
-                self.start(voter)
-                continue
-            status, _ = request(f"http://127.0.0.1:{voter['ingress']}/observe", self.secrets["token"])
-            if status == 200 or status is not None and not ready:
-                return
+    def wait(self, voter, deadline, ready, restart_exits=True):
+        """Wait for the boot listener or for a ready voter, with retained startup restarts."""
+        while not self.poll_voter(voter, ready, restart_exits):
             require(time.monotonic() < deadline, f"voter slot {voter['slot']} did not open its ingress")
+            time.sleep(0.25)
+
+    def wait_events(self, voters, deadline):
+        """Poll every peer each round so a dead peer cannot strand the others without quorum."""
+        while True:
+            pending = [v["slot"] for v in voters if not self.poll_voter(v, ready=True, restart_exits=True)]
+            require(time.monotonic() < deadline, f"events voters did not become ready: {pending}")
+            if not pending and all(v["process"].poll() is None for v in voters):
+                return
             time.sleep(0.25)
 
     def execute(self, argv, environment):
@@ -355,19 +370,25 @@ class Development:
         self.provision()
         deadline = time.monotonic() + timeout
         initial = self.voters[:INITIAL_VOTERS]
-        # A managed voter roots its cold boot in the fleet catalog with a
-        # compare-and-swap, so voters start one at a time: each opens its
-        # ingress only after its boot is rooted.
+        # Managed boots serialize the fleet catalog compare-and-swap. The
+        # unmanaged events target already has a fixed membership. Start all
+        # its peers before waiting, since activation on the first voter needs
+        # quorum within its original deadline. Still require every ready reply.
+        concurrent = self.mode == "unmanaged" and self.deployment.get("target") == "events"
         for voter in initial:
             self.start(voter)
-            self.wait(voter, deadline, ready=False)
+            if not concurrent:
+                self.wait(voter, deadline, ready=False)
         if self.mode == "managed":
             self.operator = Operator(self.execute, self.put, f"http://127.0.0.1:{initial[0]['admin']}",
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial],
                                     self.capacity, self.deployment.get("target", "sql"))
-        for voter in initial:
-            self.wait(voter, deadline, ready=True)
+        if self.deployment.get("target") == "events":
+            self.wait_events(initial, deadline)
+        else:
+            for voter in initial:
+                self.wait(voter, deadline, ready=True)
         processes = [development_process(execution, voter["slot"], voter["process"].pid, voter["started_ns"],
                                           voter["disk"], voter_sha256) for voter in initial]
         if slots > INITIAL_VOTERS:

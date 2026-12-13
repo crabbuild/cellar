@@ -20,7 +20,7 @@ and failures. Use the [task graph](tasks.json) for dependencies and the
 | --- | --- |
 | CG-01–12 and CG-14 | Reproduce the 147 named gates, source hashes, test binaries and shared checks on a clean revision. Historical DONE records are absent locally. Restore verifiable records before trusting downstream readiness. |
 | CG-13 | Run the six recovery cases against both image modes on RustFS and all 36 disaster deployments. Verify managed and unmanaged recovery of topology, pending transitions, fenced writers, fresh histories and retained receipts in both image modes. |
-| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. Only 640 of 12,464 cells have drivers. Deliver the remaining 11,824, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
+| CG-17 after CG-13 | The inventory assigns 3,087 symbols to 42 entries. All 30 workload cases have cells. Cases 20 and 31 verify the evidence. The drivers cover 784 of 12,464 cells, including all 128 in case 2 and all 160 in case 5. Deliver the remaining 11,680, including real external providers, then verify all 5,984 executions together on one source. Retain failed runs and keep the catalog partial until reviewed. |
 | CG-15 after CG-17 | Run the required density, mixed Quorum, mixed S3, hot/cold, split/merge, hibernate/wake, disaster, independent-domain loss and 24-hour soak profiles. Preserve the physical journals, resource bounds, histories, and independent state checks. Local processes cannot establish host independence. |
 | CG-16 after CG-15 | Verify the same revision's release, primitive and deployment executables, CLI, console, Axum, feature combinations and Fleet/bucket regressions. Require the release verifier before cutover. |
 | [Fleet operations](../fleet-operations/README.md) | Recover FO-01–03 records. Finish redistribution, leader balancing, reconciliation, maintenance, operator controls and safe capacity in FO-04–09. Keep automation default-off until FO-10 passes under traffic and failures on five nodes. |
@@ -83,6 +83,32 @@ physical leader loss and independent ledger reconciliation.
 ```sh
 cargo nextest run --locked -p cellar-main --test native_cell_groups_host --test-threads=1 local_primitives_survive_leader_transfer
 ```
+
+### Native checks and activity replay after #388
+
+The clean `c52fc205e` run verified CG-01 with ten command logs, the retained
+binary and 2,415 source hashes. The first CG-02 run stopped at
+`manifest_marker_crash_cuts`. Its single test passed, but progress on stderr
+split the libtest verdict on stdout. The recorder now preserves both streams
+in separate sections. The interrupted run provides no CG-02 record.
+
+With the activity binaries from `6f854ba58`, loopback RustFS development runs
+passed all three public paths on five distinct Quorum deployments. The log
+case covered managed and unmanaged materialized pairs and a managed extent
+singleton. Scoped KV and SQL covered a managed materialized pair and an
+unmanaged materialized singleton. The runs spanned changes to the development
+launcher. They establish driver behavior only.
+
+The first unmanaged pair lost voter 0 during activation. A later run used
+two retained startup restarts, and a fresh concurrent launch passed without
+restarts. Other attempts stopped at catalog confirmation, activation or
+enrollment. The command listener can answer before public activation finishes.
+Both runners now check public health on events voters before starting a case.
+On clean `b97158efc`, both drivers reached the workload and passed with
+an S3 minimum on loopback RustFS. This includes an unmanaged two-cell
+KV and SQL run with one retained restart per voter. Retain failed attempts
+and any synced archive initialization intents. Constrained deployment
+evidence remains open.
 
 ### Native development results at `e5a550fd4`
 
