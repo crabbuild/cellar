@@ -6,6 +6,7 @@ use crate::application::consensus::RaftCells;
 use crate::raft::{
     cell_groups::{DirectoryMutation, RangeDirectory, TransitionJournal, TransitionPhase},
     host::RaftPeerNodeObservation,
+    inspection::InspectionError,
 };
 use cellar_logic::{
     consensus::NodeId,
@@ -78,7 +79,6 @@ impl Drop for SealObservation<'_> {
 }
 
 fn seal_error_class(error: &FleetCatalogError) -> &'static str {
-    use crate::raft::inspection::InspectionError;
     match error {
         FleetCatalogError::Invalid(_) => "invalid",
         FleetCatalogError::Corrupt(_) => "corrupt",
@@ -115,6 +115,38 @@ struct SealInventories {
     nodes: BTreeMap<NodeId, Node>,
     // Fields drop in declaration order: release observations before their bytes.
     _memory: Vec<crate::raft::budget::RetainedBytes>,
+}
+
+// A peer can be temporarily unavailable while installing the requested trust
+// revision. Only repeat that read, before selection. Never restart the seal,
+// renew the deadline, or refresh the ages of previously collected inventories.
+async fn read_seal_inventory<T, F>(
+    domain: &crate::asyncrt::DomainToken,
+    mut remaining: impl FnMut() -> Result<Duration>,
+    mut inspect: impl FnMut(Duration) -> F,
+) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, InspectionError>>,
+{
+    let mut delays_ms = [10, 25].into_iter();
+    loop {
+        match inspect(remaining()?).await {
+            Err(InspectionError::Unavailable) => {
+                let Some(delay_ms) = delays_ms.next() else {
+                    return Err(FleetCatalogError::Observation(InspectionError::Unavailable));
+                };
+                let now = domain.mono_ms().map_err(|_| FleetCatalogError::Closed)?;
+                if remaining()? <= Duration::from_millis(delay_ms) {
+                    return Err(FleetCatalogError::Observation(InspectionError::Unavailable));
+                }
+                domain
+                    .sleep_until(now.saturating_add(delay_ms))
+                    .map_err(|_| FleetCatalogError::Closed)?
+                    .await;
+            }
+            result => return result.map_err(FleetCatalogError::Observation),
+        }
+    }
 }
 
 impl FleetCatalog {
@@ -276,14 +308,18 @@ impl FleetCatalog {
         };
         for (node, (host, capacity)) in targets {
             observation.phase = "physical_inventory";
-            let (physical, memory) = observer
-                .inspect_peer_physical_inventory_owned(
-                    node,
-                    snapshot.revision(),
-                    deadline.remaining()?,
-                )
-                .await
-                .map_err(FleetCatalogError::Observation)?;
+            let (physical, memory) = read_seal_inventory(
+                &self.inner.domain,
+                || deadline.remaining(),
+                |timeout| {
+                    observer.inspect_peer_physical_inventory_owned(
+                        node,
+                        snapshot.revision(),
+                        timeout,
+                    )
+                },
+            )
+            .await?;
             // Delivery has completed. Keep the immutable output charged while
             // returning only its active work slot, not its retained bytes.
             let memory = memory

@@ -134,31 +134,18 @@ impl Work {
 
     async fn turn(&mut self, control: &RaftFleetControl) -> Result<()> {
         let turn = Turn::new(&control.domain, self.options.turn_timeout)?;
-        let Some(consent) = control
+        let Some(active) = control
             .catalog
-            .active_transition_execution(turn.remaining()?)
+            .active_transition_execution(&control.namespaces, turn.remaining()?)
             .await?
         else {
             self.select(None);
             return Ok(());
         };
-        let Some(directory) = control
-            .namespaces
-            .iter()
-            .find(|directory| directory.namespace().root_digest() == consent.namespace)
-            .cloned()
-        else {
-            self.select(None);
-            return Ok(());
-        };
+        let directory = active.directory;
+        let consent = active.consent;
+        let transition = active.transition;
         self.select(Some(consent.identity.operation));
-        let operation = ProposalId::new(consent.identity.operation)
-            .map_err(|_| RaftFleetFailure::invalid("transition operation ID"))?;
-        let transition = control
-            .catalog
-            .reopen_managed_transition(&directory, operation, turn.remaining()?)
-            .await?
-            .ok_or(FleetCatalogError::Conflict)?;
         if transition.plan.digest() != consent.plan
             || transition.request.principal != consent.identity.principal
         {
@@ -176,7 +163,7 @@ impl Work {
         }
         let context = actions::Context {
             control,
-            directory: &directory,
+            directory,
             consent: &consent,
             transition: &transition,
             parents: &parents,

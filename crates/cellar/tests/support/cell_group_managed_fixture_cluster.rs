@@ -624,19 +624,14 @@ impl ManagedCluster {
         // failed startup still identifies the owner that reported it.
         let startup = async {
             for (i, fixture) in fixtures.iter().enumerate() {
-                nodes.push(
-                    fixture
-                        .start_node(roots[i].path())
-                        .await
-                        .with_context(|| format!("start node {i}"))?,
-                );
+                let (node, mut config, services) = fixture
+                    .start_voter(roots[i].path(), LogOpenMode::Create, 24 + i as u8)
+                    .await
+                    .with_context(|| format!("start node {i}"))?;
+                nodes.push(node);
                 let node = nodes
                     .last()
                     .expect("started node retained before Raft setup");
-                let (mut config, services) = fixture
-                    .config(node, LogOpenMode::Create, 24 + i as u8)
-                    .await
-                    .with_context(|| format!("configure node {i}"))?;
                 if !spares.is_empty() || archives != ArchiveSetup::Disabled {
                     config.shared.checkpoints = Some(checkpoint_limits());
                 }

@@ -4,6 +4,64 @@
 use super::*;
 use crate::raft::{budget::Budget, physical_inventory::RESPONSE_BYTES};
 
+#[tokio::test]
+async fn seal_inventory_reacquires_only_the_missing_read_with_remaining_time() {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let token = domain.services().domain_token().unwrap();
+    let mut remaining = [90, 85, 70, 65, 32].into_iter();
+    let mut attempts = Vec::new();
+    let bank = Budget::new(RESPONSE_BYTES, 1);
+    let response = read_seal_inventory(
+        &token,
+        || Ok(Duration::from_millis(remaining.next().unwrap())),
+        |timeout| {
+            attempts.push(timeout.as_millis());
+            let permit = bank.acquire(RESPONSE_BYTES).expect("no leaked failed read");
+            std::future::ready(if attempts.len() < 3 {
+                Err(InspectionError::Unavailable)
+            } else {
+                Ok(permit)
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts, [90, 70, 32]);
+    assert_eq!(bank.usage(), (RESPONSE_BYTES, 1));
+    drop(response);
+    assert_eq!(bank.usage(), (0, 0));
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn seal_inventory_stops_on_refusal_pressure_stale_identity_or_exhaustion() {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let token = domain.services().domain_token().unwrap();
+    for (error, millis, expected) in [
+        (InspectionError::Unavailable, 100, 3),
+        (InspectionError::Unavailable, 10, 1),
+        (InspectionError::Unavailable, 25, 2),
+        (InspectionError::Overloaded, 100, 1),
+        (InspectionError::Refused, 100, 1),
+        (InspectionError::StalePeer, 100, 1),
+        (InspectionError::Unreachable, 100, 1),
+    ] {
+        let mut attempts = 0;
+        let result = read_seal_inventory(
+            &token,
+            || Ok(Duration::from_millis(millis)),
+            |_| {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(error.clone()))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(FleetCatalogError::Observation(actual)) if actual == error));
+        assert_eq!(attempts, expected);
+    }
+    domain.shutdown().await;
+}
+
 #[test]
 fn inventory_collection_leaves_room_for_fresh_trust_at_every_target() -> anyhow::Result<()> {
     let bank = Budget::new(16 * RESPONSE_BYTES, 16);

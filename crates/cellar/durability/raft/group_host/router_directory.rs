@@ -116,10 +116,25 @@ impl RouterDirectory {
                 config.cluster == group.cluster && config.namespace == group.namespace
             })
             .ok_or_else(|| anyhow::anyhow!("cached router namespace capability"))?;
-        let selected = namespace
+        let selected = match namespace
             .directory
             .materialize_selected_history(group)
-            .await?;
+            .await
+        {
+            Ok(birth) => birth,
+            Err(crate::raft::catalog::CatalogError::Fenced) => {
+                // A split or merge superseded this exact hint. Preserve
+                // admitted route users and revisit a busy entry on its next
+                // turn. Foreground discovery selects any successor afresh.
+                if transport.evict_idle_cell_query_group(&group)? {
+                    self.installed.retain(|history| *history != group);
+                    // The successor shifted into the slot just visited.
+                    self.next_history = self.next_history.saturating_sub(1);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let route = selected.route().clone();
         let ordinal = namespace.next_node;
         if !trust.nodes().is_empty() {

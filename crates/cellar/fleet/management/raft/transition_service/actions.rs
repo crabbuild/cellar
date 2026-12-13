@@ -428,6 +428,17 @@ pub(super) async fn coordinate(
             .await?;
         }
         Some(TransitionPhase::Active) => {
+            if cx
+                .transition
+                .journal
+                .as_ref()
+                .is_some_and(|j| j.child_archives().is_some())
+            {
+                // The selected journal already proves every child's archive.
+                // Only local source owners can advance retirement now.
+                state.action("await-source-retirement");
+                return Ok(());
+            }
             if let Some(child) = cx
                 .children
                 .iter()
