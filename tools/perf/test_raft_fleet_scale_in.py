@@ -1,6 +1,7 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import copy
+from concurrent.futures import Future
 import json
 from pathlib import Path
 import tempfile
@@ -8,17 +9,49 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_fleet_scale_in import (check_receipts, confirm_exit, counter, exercise, node_id,
-                                 retry_report, verify_replicas)
+from raft_fleet_scale_in import (check_receipts, confirm_exit, counter, exercise, foreground,
+                                 node_id, overlap_report, reconcile, retry_report, verify_replicas)
 from raft_fleet_storage import lab_profile
 
 
 class ScaleInTests(unittest.TestCase):
+    def test_overlapping_calls_exclude_previous_invocation_and_touching_endpoints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def call(start, end):
+                return {'started_ns': start, 'finished_ns': end, 'ingress': 3}
+
+            (root / 'run-cell-0.2.receipt').write_text(json.dumps({
+                'write': call(10, 40), 'read': call(40, 60)}))
+            report = overlap_report(root, 'run', [1], [2], [(1, 10), (15, 25), (30, 40), (60, 80)])
+            self.assertEqual(report['overlapping_rpc'], {'write': 1, 'read': 0})
+            self.assertEqual(report['pairs_per_cell'], [1])
+            self.assertEqual(report['ingress_nodes'], [3])
+            self.assertEqual(report['during_reconciliation'], 2)
+
+    def test_probe_uses_each_ingress_and_stops_at_command_boundary(self):
+        done = Mock()
+        done.is_set.side_effect = [False, False, False, False, False, True]
+        with patch('raft_fleet_scale_in.exercise', side_effect=[2, 2, 2, 2]) as send:
+            self.assertEqual(foreground(Mock(), [1, 2, 3, 4], 'key', [1] * 4,
+                                        time.monotonic() + 1, done), [2] * 4)
+        self.assertEqual([c.args[1][0] for c in send.call_args_list], [2, 3, 4, 1])
+        self.assertTrue(all(c.kwargs['previous'] == 1 for c in send.call_args_list))
+
+    def test_failed_probe_stops_further_management_requests(self):
+        probe = Future()
+        probe.set_exception(ValueError('wrong counter value'))
+        with patch('raft_fleet_scale_in.request') as post, self.assertRaisesRegex(ValueError, 'wrong counter'):
+            reconcile(Mock(), 'key', {'request': {}}, [5], time.monotonic() + 1, [], probe)
+        post.assert_not_called()
+
     def test_typed_refusal_and_timeout_retained_across_ingress_retry(self):
         run = Mock()
         run.report = {'layout': {'cell_groups': [0], 'groups': [{'group': 'g', 'incarnation': 1}]}}
         replies = [(503, {'error': 'NotLeader'}), TimeoutError(),
-                   (200, {'group': 'g', 'group_incarnation': 1, 'value': 2, 'version_token': 'v'})]
+                   (200, {'group': 'g', 'group_incarnation': 1, 'value': 2, 'version_token': 'v',
+                          'cell': 'Counter:0', 'incarnation': 1, 'sequence': 3, 'index': 8})]
         with patch('raft_fleet_scale_in.request', side_effect=replies), patch('time.sleep'):
             result = counter(run, [1, 2, 3], 0, time.monotonic() + 1)
         self.assertEqual(result['attempts'], [503, 0, 200])
@@ -32,6 +65,7 @@ class ScaleInTests(unittest.TestCase):
         window = {'revision': 4, 'memberships': [{node_id(i): i for i in boots}]}
         run.status.return_value = {'revision': 4, 'state': 'Active', 'boot': 'boot'}
         responses = [(200, {'group': 'g', 'group_incarnation': 1, 'served_by': i,
+                            'cell': 'Counter:0', 'incarnation': 1, 'sequence': 7,
                             'value': 6, 'index': 13}) for i in boots]
 
         def verify():
@@ -40,7 +74,8 @@ class ScaleInTests(unittest.TestCase):
 
         self.assertEqual([r['node'] for r in verify()], [1, 2, 3])
         original = responses[2][1]
-        for change in ({'served_by': 1}, {'group_incarnation': 2}, {'value': 5}):
+        for change in ({'served_by': 1}, {'group_incarnation': 2}, {'value': 5},
+                       {'cell': 'Counter:1'}, {'incarnation': 2}, {'sequence': 8}):
             responses[2] = (200, {**original, **change})
             with self.assertRaises(ValueError):
                 verify()

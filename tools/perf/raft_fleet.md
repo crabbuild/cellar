@@ -69,17 +69,25 @@ python3 tools/perf/raft_fleet_operations.py online-scale-in --run "$RUN" --keep 
 This last command consents to stopping the original boots outside the keep
 set. Run it once in place of the placement-only `scale-in` command. On six
 nodes, first complete scale-out. A second invocation with identical arguments
-resumes the saved parent. The command writes and reads counters through
-surviving ingress before, between and after turns. It verifies the three
-placement windows after removal. Each command has a durable intent and a
-bounded retry horizon. An unresolved expired command blocks this run.
+resumes the saved parent. The command establishes a baseline on every cell,
+then runs a single independent foreground writer through surviving ingress
+while management calls and exit checks are in flight. The writer rotates
+through the keep set, follows each Quorum increment with a linearizable
+read and waits 100 ms between pairs. Each command has a durable intent
+and a bounded retry horizon. An unresolved expired command blocks this run.
+After joining the writer, the runner verifies three placement windows,
+writes once more on each cell and checks every replica against the expected
+counter value, logical version, cell identity and group history.
 
 Retain the run directory privately. The completion report includes the
 catalog receipts, observed successful exits, stable voter windows, management
 failures and final counter reads pinned to all three voters of each cell.
-The runner records the report before failing the strict continuity gate if
-any completed command receipt contains a foreground retry. An interrupted
-request can lack a receipt, so also retain the ingress logs for the whole run.
+The report includes maximum observed foreground latency, per-cell probe counts
+and the number of read and write calls overlapping management requests on
+the same monotonic clock. The continuity check fails on any foreground retry,
+an interrupted or repeated run, missing cell or ingress coverage, or no
+overlapping reads or writes. Recovery of an interrupted run can still
+verify safe completion. Retain the ingress logs for unresolved calls.
 The runner retains exited containers and data volumes, and never
 issues a forced stop. A successful run demonstrates functional reconciliation
 under intermittent foreground probes. It cannot establish continuous

@@ -5,8 +5,10 @@
 Ingress is exclusively controlled by this runner. Departing containers have no
 independent supervisor. Retain exited containers and disks as evidence.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+from threading import Event
 import time
 
 from raft_fleet import save_new, sync_existing
@@ -52,11 +54,19 @@ def check_receipts(progress, victims):
                 'missing exact shutdown or inventory receipt')
 
 
+def check_history(reply, group, cell):
+    # Initial enrollment owns version one. The only workload here is a
+    # single writer issuing unit increments against the original incarnation.
+    require(reply['group'] == group['group'] and reply['group_incarnation'] == group['incarnation']
+            and reply['cell'] == f'Counter:{cell}' and reply['incarnation'] == group['incarnation']
+            and reply['sequence'] == reply['value'] + 1, 'wrong counter identity or logical version')
+
+
 def counter(run, keep, cell, deadline, headers=None):
     path = f'/counters/{cell}'
     attempts = []
     failures = []
-    start = time.monotonic()
+    start = time.monotonic_ns()
     while time.monotonic() < deadline:
         node = keep[len(attempts) % len(keep)]
         if headers is not None:
@@ -68,14 +78,17 @@ def counter(run, keep, cell, deadline, headers=None):
                                   timeout=min(6, max(.01, deadline - time.monotonic())))
         except (TimeoutError, OSError) as error:
             code, reply = 0, {'error': type(error).__name__}
+        end = time.monotonic_ns()
         attempts.append(code)
         if code == 200:
             layout = run.report['layout']
             group = layout['groups'][layout['cell_groups'][cell]]
-            require(reply['group'] == group['group'] and reply['group_incarnation'] == group['incarnation']
-                    and (headers is None or reply['durability'] == 'quorum'), 'wrong history or durability')
+            check_history(reply, group, cell)
+            require(headers is None or reply['durability'] == 'quorum', 'wrong durability')
             return {'value': reply['value'], 'version': reply['version_token'], 'attempts': attempts,
-                    'failures': failures, 'elapsed_ms': round(1000 * (time.monotonic() - start), 3)}
+                    'sequence': reply['sequence'], 'index': reply['index'],
+                    'failures': failures, 'started_ns': start, 'finished_ns': end, 'ingress': keep[0],
+                    'elapsed_ms': round((end - start) / 1e6, 3)}
         cause = reply.get('error', '') if isinstance(reply, dict) else ''
         failures.append({'node': node, 'status': code, 'cause': str(cause)[:512]})
         require(code in (0, 503, 504, 429), 'counter request refused')
@@ -83,11 +96,12 @@ def counter(run, keep, cell, deadline, headers=None):
     raise ValueError(f'foreground deadline for cell {cell}, attempts {attempts}')
 
 
-def exercise(run, keep, key, cell, deadline):
+def exercise(run, keep, key, cell, deadline, *, previous=None):
     """Sync exact commands before sending. A crash replays only the pending ID."""
     prefix = run.root / f'{key}-cell-{cell}'
-    sequence = 1
+    sequence = 1 if previous is None else previous + 1
     while (receipt := prefix.with_suffix(f'.{sequence}.receipt')).exists():
+        require(previous is None, 'concurrent counter driver')
         sequence += 1
     intent = prefix.with_suffix(f'.{sequence}.intent')
     resumed = intent.exists()
@@ -103,6 +117,46 @@ def exercise(run, keep, key, cell, deadline):
     require(write['value'] == read['value'] == sequence, 'lost, duplicated or stale counter result')
     save_new(receipt, {'write': write, 'read': read, 'resumed': resumed})
     return sequence
+
+
+def foreground(run, keep, key, initial, deadline, done):
+    """A single writer keeps probing while a management RPC is awaiting a reply."""
+    counters = initial.copy()
+    while not done.is_set():
+        for cell in range(len(counters)):
+            if done.is_set():
+                return counters
+            require(time.monotonic() < deadline, 'foreground deadline')
+            offset = (cell + counters[cell]) % len(keep)
+            ingress = keep[offset:] + keep[:offset]
+            counters[cell] = exercise(run, ingress, key, cell, deadline, previous=counters[cell])
+            done.wait(.1)
+    return counters
+
+
+def overlap_report(root, key, initial, final, turns):
+    """Only compare monotonic samples taken during this invocation."""
+    calls = []
+    for cell, last in enumerate(final):
+        for sequence in range(initial[cell] + 1, last + 1):
+            receipt = read_json(root / f'{key}-cell-{cell}.{sequence}.receipt')
+            for kind in ('write', 'read'):
+                sample = receipt[kind]
+                calls.append((sample['started_ns'], sample['finished_ns'], kind, sample['ingress']))
+    calls.sort()
+    # Both streams are serial. A single slow request can span several turns.
+    index = 0
+    overlap = {'write': 0, 'read': 0}
+    for start, end, kind, _ in calls:
+        while index < len(turns) and turns[index][1] <= start:
+            index += 1
+        if index < len(turns) and turns[index][0] < end:
+            overlap[kind] += 1
+    return {'during_reconciliation': len(calls), 'overlapping_rpc': overlap,
+            'pairs_per_cell': [b - a for a, b in zip(initial, final)],
+            'ingress_nodes': sorted({n for _, _, _, n in calls}),
+            'max_latency_ms': {kind: max(((b - a) / 1e6 for a, b, k, _ in calls if k == kind), default=None)
+                               for kind in overlap}}
 
 
 def verify_replicas(run, window, boots, counters, deadline):
@@ -132,9 +186,9 @@ def verify_replicas(run, window, boots, counters, deadline):
                                   headers={'x-read-consistency': 'linearizable',
                                            'x-query-members': str(member), 'x-query-attempt-ms': '5000'},
                                   timeout=min(6, remaining))
-            require(code == 200 and reply['served_by'] == member and reply['value'] == value
-                    and reply['group'] == group['group'] and reply['group_incarnation'] == group['incarnation'],
-                    f'wrong final counter, history or voter for cell {cell}')
+            require(code == 200 and reply['served_by'] == member and reply['value'] == value,
+                    f'wrong final counter or voter for cell {cell}')
+            check_history(reply, group, cell)
             reads.append({'node': voters[voter], 'member': member, 'cell': cell,
                           'index': reply['index'], 'value': value})
     check_boots()
@@ -171,7 +225,8 @@ def execute(run, keep):
     key = 'retire-' + '-'.join(map(str, keep))
     path = run.root / f'{key}.json'
     deadline = time.monotonic() + 900
-    if count == 5 and not path.exists():
+    resumed = path.exists()
+    if count == 5 and not resumed:
         run.install_origins(nodes)
     run.command(1, key + '-start', lambda: {'action': 'StartTopology'})
     if not path.exists():
@@ -197,24 +252,63 @@ def execute(run, keep):
     require(plan['keep'] == [node_id(n) for n in keep] and body['action'] == 'AdvanceScaleIn'
             and plan['catalog_id'] == run.report['bootstrap']['catalog'], 'retained target differs')
     cells = range(run.policy['cells'])
-    for cell in cells:
-        exercise(run, keep, key, cell, deadline)
-    turns = 0
+    initial = [exercise(run, keep, key, cell, deadline) for cell in cells]
+    done = Event()
+    turns = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = pool.submit(foreground, run, keep, key, initial, deadline, done)
+        try:
+            result = reconcile(run, key, body, victims, deadline, turns, probe)
+            exits = [confirm_exit(run, n, deadline) for n in victims]
+        finally:
+            done.set()
+        final = probe.result()
+    load = overlap_report(run.root, key, initial, final, turns)
+    boots = {n: intent['boots'][str(n)] for n in keep}
+    windows = run.verify_placement(result['placement'], keep, deadline, required_boots=boots)
+    counters = [exercise(run, keep, key, cell, deadline, previous=final[cell]) for cell in cells]
+    reads = verify_replicas(run, windows[-1], boots, counters, deadline)
+    attempts = retry_report(run.root, key, counters)
+    report = run.root / f'{key}-complete-{time.time_ns()}.json'
+    failures = []
+    if attempts['foreground_retries']:
+        failures.append('foreground retries observed')
+    if resumed or attempts['resumed']:
+        failures.append('interrupted or repeated run')
+    if (not all(load['overlapping_rpc'].values()) or not all(load['pairs_per_cell'])
+            or load['ingress_nodes'] != sorted(keep)):
+        failures.append('insufficient foreground coverage during reconciliation')
+    save_new(report, {'progress': result, 'exits': exits, 'windows': windows, 'counters': counters,
+                      'replica_reads': reads, 'attempts': attempts, 'load': load,
+                      'continuity_failures': failures})
+    print(f'RF3 retirement and final values verified in {report}', flush=True)
+    require(not failures, 'strict continuity failed, ' + ', '.join(failures))
+
+
+def reconcile(run, key, body, victims, deadline, turns, probe):
+    plan = body['request']
     previous = None
     while time.monotonic() < deadline:
+        if probe.done():
+            probe.result()
+            raise ValueError('foreground worker exited before retirement')
+        start = time.monotonic_ns()
         try:
             code, result = request(run.base(1), '/fleet', run.token, method='POST', body=body,
                                    timeout=min(32, max(.01, deadline - time.monotonic())))
         except (TimeoutError, OSError):
             code, result = 0, {'error': 'unknown transport outcome'}
-        save_new(run.root / f'{key}-turn-{time.time_ns()}.json', {'status': code, 'response': result})
+        end = time.monotonic_ns()
+        turns.append((start, end))
+        save_new(run.root / f'{key}-turn-{time.time_ns()}.json',
+                 {'status': code, 'response': result, 'started_ns': start, 'finished_ns': end})
         if code == 200:
             placement = result['placement']
             require(placement['operation_id'] == plan['operation_id'] and placement['keep'] == plan['keep']
                     and placement['catalog_id'] == plan['catalog_id'], 'wrong parent operation')
             if result['all_removed']:
                 check_receipts(result, victims)
-                break
+                return result
             child = result['child'] or {}
             state = (placement['phase'], placement['admitted_movements'], child.get('phase'),
                      child.get('checked_histories'), child.get('blocker'))
@@ -224,20 +318,5 @@ def execute(run, keep):
         if state != previous:
             print(state, flush=True)
             previous = state
-        exercise(run, keep, key, turns % len(cells), deadline)
-        turns += 1
         time.sleep(.5)
-    else:
-        raise ValueError('scale-in deadline, retained exact request for reconciliation')
-    exits = [confirm_exit(run, n, deadline) for n in victims]
-    boots = {n: intent['boots'][str(n)] for n in keep}
-    windows = run.verify_placement(placement, keep, deadline, required_boots=boots)
-    counters = [exercise(run, keep, key, cell, deadline) for cell in cells]
-    reads = verify_replicas(run, windows[-1], boots, counters, deadline)
-    attempts = retry_report(run.root, key, counters)
-    report = run.root / f'{key}-complete-{time.time_ns()}.json'
-    save_new(report, {'progress': result, 'exits': exits, 'windows': windows, 'counters': counters,
-                      'replica_reads': reads, 'attempts': attempts})
-    print(f'RF3 retirement and final values verified in {report}', flush=True)
-    require(not attempts['foreground_retries'] and not attempts['resumed'],
-            'foreground retries or incomplete attempts observed, strict continuity failed')
+    raise ValueError('scale-in deadline, retained exact request for reconciliation')
