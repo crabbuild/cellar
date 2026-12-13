@@ -106,6 +106,7 @@ impl ExecutionLimits {
             return Ok(());
         }
         if receipts > self.receipt_reserve_bytes {
+            tracing::debug!(target: "cellar::raft::admission", receipts, limit = self.receipt_reserve_bytes, "receipt bytes exhausted");
             return Err(CommandFailure::Overloaded);
         }
         let available = self

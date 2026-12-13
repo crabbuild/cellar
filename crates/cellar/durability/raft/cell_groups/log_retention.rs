@@ -377,6 +377,8 @@ impl GroupLogRetention {
         if !next_group.fits(limits.group, limits.progress_group)?
             || !next_node.fits(limits.node, limits.progress_node)?
         {
+            drop(state);
+            tracing::debug!(target: "cellar::raft::admission", bytes, progress, ?next_group, ?next_node, ?limits, "retained log reservation refused");
             return Err(LogError::Overloaded);
         }
         let id = state.next.checked_add(1).ok_or(LogError::Overloaded)?;

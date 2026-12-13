@@ -90,14 +90,30 @@ fn prepare_new(
 ) -> Result<Admission, ExecutionError> {
     let count = receipts::occupied_slots(connection)?;
     let ceiling = limits.max_retained_receipts;
+    // Variable-sized receipts can exhaust the byte reserve before the row
+    // watermark. Both signals schedule the same bounded, expiry-checked plan.
+    // Neither changes the final quota check or spends funded recovery slots.
+    let reserve = limits.receipt_reserve_bytes;
     let maintenance = match limits.receipt_maintenance {
-        Some(limits) if slots != SlotUse::FundedRecovery && count >= ceiling - ceiling / 4 => {
+        Some(limits)
+            if slots != SlotUse::FundedRecovery
+                && (count >= ceiling - ceiling / 4
+                    || (reserve != 0
+                        && crate::storage::CommandDatabase::receipt_pressure(
+                            connection,
+                            reserve - reserve / 4,
+                        )
+                        .map_err(storage)?)) =>
+        {
             let plan = crate::raft::receipt_maintenance::plan(
                 connection,
                 attempt.inputs.now_unix_millis,
                 limits,
                 *cursor,
             )?;
+            if plan.rows_removed > 0 {
+                tracing::debug!(target: "cellar::raft::admission", count, ceiling, reserve, rows = plan.rows_removed, "selected expired receipt prefix");
+            }
             *cursor = plan.next_cursor;
             Some(plan)
         }
@@ -111,6 +127,7 @@ fn prepare_new(
         .and_then(|count| count.checked_add(usize::from(slots == SlotUse::New)))
         .is_none_or(|count| count > ceiling)
     {
+        tracing::debug!(target: "cellar::raft::admission", count, ceiling, removed, "receipt slots exhausted");
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
     }
     if attempt.request.retry_until_ms < attempt.inputs.now_unix_millis

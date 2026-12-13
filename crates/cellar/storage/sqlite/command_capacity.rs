@@ -66,6 +66,27 @@ pub(super) fn measure(connection: &Connection, quota: u64) -> Result<Usage> {
         .checked_sub(free)
         .and_then(|n| n.checked_mul(page_size))
         .context("invalid private database allocation")?;
+    let receipt_bytes = receipt_bytes(connection)?;
+    Ok(Usage {
+        application_bytes: used
+            .checked_sub(receipt_bytes)
+            .and_then(|n| n.checked_sub(structural))
+            .context("invalid receipt allocation")?,
+        receipt_bytes,
+        structural_reserve_bytes,
+    })
+}
+
+/// Read-only scheduling hint on the private connection. A small image cannot
+/// contain enough receipt pages to need a btree walk. Recheck actual usage
+/// inside the command transaction regardless of this result.
+pub(super) fn receipt_pressure(connection: &Connection, threshold: u64) -> Result<bool> {
+    let pages: u64 = connection.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let page_size: u64 = connection.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(pages.saturating_mul(page_size) >= threshold && receipt_bytes(connection)? >= threshold)
+}
+
+fn receipt_bytes(connection: &Connection) -> Result<u64> {
     // Include each reserved table's ordinary/automatic indexes. Other system
     // tables, including application Blob/outbox data, use the application
     // allowance and retain their own existing admission limits.
@@ -95,14 +116,7 @@ pub(super) fn measure(connection: &Connection, quota: u64) -> Result<Usage> {
             .checked_add(bytes)
             .context("receipt allocation overflow")?;
     }
-    Ok(Usage {
-        application_bytes: used
-            .checked_sub(receipt_bytes)
-            .and_then(|n| n.checked_sub(structural))
-            .context("invalid receipt allocation")?,
-        receipt_bytes,
-        structural_reserve_bytes,
-    })
+    Ok(receipt_bytes)
 }
 
 /// Pointer maps and SQLite's reserved lock page are not btrees or free pages.
