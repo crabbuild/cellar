@@ -2,11 +2,57 @@
 
 //! Paused real pre-copy I/O must retain debt without blocking live Raft work.
 use super::*;
+use cellar::fleet::management::RaftFleetTransitionPreparation;
+use cellar::raft::hosting::FleetGroupArchiveVerifier;
 use cellar::raft::hosting::{FleetCatalog, FleetCatalogError, ReopenedManagedCellGroupTransition};
 use cellar_ltx::DirectFileSystem;
 use std::sync::mpsc::{sync_channel, SyncSender};
 
 use crate::source_fixture::runtime_fixture::{FaultFileSystem, Faults};
+
+/// Hold only the operator's first Fleet read beyond the short probe timeout.
+/// The owner must receive its original preparation response. No retry can
+/// stand in for it, even if the audit intent survived client cancellation.
+pub(super) async fn prepare_with_delayed_catalog(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    principal: &str,
+    request: &RaftFleetTransitionPrepareRequest,
+    preparer: (FleetGroupArchiveVerifier, CellGroupRecoveryPool),
+) -> Result<RaftFleetTransitionPreparation> {
+    let mut operator = fixture.clone();
+    let store = Arc::new(fault::Store::around(fixture.store.clone()));
+    operator.store = store.clone();
+    store.fleet_read_hang.store(true, Ordering::Release);
+    store.hold_next_fleet_read.store(true, Ordering::Release);
+    let release = async {
+        let entered = tokio::time::timeout(TIMEOUT, async {
+            while store.active_fleet_reads.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if entered.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5_100)).await;
+        }
+        let pending = store.active_fleet_reads.load(Ordering::Acquire);
+        store.fleet_read_hang.store(false, Ordering::Release);
+        store.fleet_read_resume.notify_waiters();
+        entered.context("CLI preparation never reached the operator catalog")?;
+        ensure!(pending == 1, "CLI abandoned the pending preparation");
+        Ok::<_, anyhow::Error>(())
+    };
+    let prepare = crate::managed_fixture::operator::prepare_transition(
+        &operator,
+        directory,
+        principal,
+        request,
+        Some(preparer),
+    );
+    let (prepared, released) = tokio::join!(Box::pin(prepare), release);
+    released?;
+    prepared
+}
 
 pub(super) struct Context<'a> {
     pub cluster: &'a ManagedCluster,

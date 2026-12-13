@@ -242,14 +242,26 @@ pub(super) async fn exercise(
         CellGroupArchiveTailLimits::default(),
     )
     .await?;
-    let prepared = crate::managed_fixture::operator::prepare_transition(
-        fixture,
-        directory,
-        &transition.request.principal,
-        &request,
-        Some((verifier, recovery_pool()?)),
-    )
-    .await?;
+    let preparer = (verifier, recovery_pool()?);
+    let prepared = if settings.check_resources {
+        Box::pin(resources::prepare_with_delayed_catalog(
+            fixture,
+            directory,
+            &transition.request.principal,
+            &request,
+            preparer,
+        ))
+        .await?
+    } else {
+        crate::managed_fixture::operator::prepare_transition(
+            fixture,
+            directory,
+            &transition.request.principal,
+            &request,
+            Some(preparer),
+        )
+        .await?
+    };
     ensure!(prepared.phase == TransitionPhase::Prepared);
     restart::checkpoint(cluster, directory, transition, TransitionPhase::Prepared).await?;
     // The selected cut survives a concurrent or later quorum write to the active parent.

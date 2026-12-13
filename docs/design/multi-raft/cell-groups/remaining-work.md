@@ -64,7 +64,12 @@ do not replace the single-revision gate records.
   passed both modes, including two consecutive runs at normal priority.
   One low-priority run timed out in CLI preparation before delivery. All
   six nodes answered inspection with zero quarantines. The outcome of that
-  preparation request remains unconfirmed.
+  preparation request remains unconfirmed. The fixture had applied the
+  five-second probe timeout to the owner CLI, which can wait 30 seconds
+  for HTTP. Owner preparation now uses the same 32-second process limit
+  as archive capture, verification and child setup. The pre-copy test
+  held the operator's Fleet read for 5.1 seconds in each mode and received
+  the original `Prepared` response before testing explicit replay.
 - **CG-11.** Fanout exceeded the batch deadline after cell 51 on the base
   revision. Each worker now reuses the confirmed operation and commit in one
   catalog turn. Discovery drops fenced router hints once idle. The 15-node

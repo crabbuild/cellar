@@ -26,6 +26,10 @@ use object_store::ObjectStore as _;
 mod cli;
 use cli::{first_group_plan, OperatorCli, FLEET, OWNER, READER};
 
+// Archive work can use the admin handler's 25 s budget. Allow the CLI's
+// 30 s HTTP deadline to report an unknown outcome before reaping the process.
+const ARCHIVE_CLI_WATCHDOG: Duration = Duration::from_secs(32);
+
 fn operator_root() -> Result<tempfile::TempDir> {
     let mut root = tempfile::Builder::new()
         .prefix("cellar-managed-operator-")
@@ -126,7 +130,7 @@ pub async fn prepare_transition(
             .context("prepare transition as read-only operator")?;
         ensure!(reader.code == 4);
         let owner = cli
-            .call(&command, OWNER)
+            .call_with_timeout(&command, OWNER, ARCHIVE_CLI_WATCHDOG)
             .await
             .context("prepare transition as owner")?;
         Ok::<_, anyhow::Error>(serde_json::from_value(owner.success()?)?)
@@ -159,7 +163,7 @@ pub async fn capture_transition_source(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
+            cli.call_with_timeout(&command, OWNER, ARCHIVE_CLI_WATCHDOG)
                 .await?
                 .success()?,
         )?)
@@ -223,7 +227,7 @@ pub async fn verify_transition_archive(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
+            cli.call_with_timeout(&command, OWNER, ARCHIVE_CLI_WATCHDOG)
                 .await?
                 .success()?,
         )?)
@@ -260,7 +264,7 @@ pub async fn setup_transition_child(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
+            cli.call_with_timeout(&command, OWNER, ARCHIVE_CLI_WATCHDOG)
                 .await?
                 .success()?,
         )?)
