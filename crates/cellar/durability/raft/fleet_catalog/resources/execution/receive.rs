@@ -253,6 +253,7 @@ fn control_failure(error: crate::raft::hosting::CellGroupControlError) -> FleetC
 fn startup_failure(error: crate::raft::hosting::CellGroupStartupError) -> FleetCatalogError {
     use crate::raft::cell_groups::CellGroupControllerError as C;
     use crate::raft::hosting::CellGroupStartupError;
+    tracing::debug!(%error, "managed learner activation failed");
     match error {
         // Entered recovery may have synced or attached even if its delivery failed.
         CellGroupStartupError::Unconfirmed(_) => FleetCatalogError::Unconfirmed,

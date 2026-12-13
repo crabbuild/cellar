@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec2: Option<crate::ec2::Host>,
     pub incarnation: [u8; 16],
     pub physical_host: [u8; 16],
     pub owner: String,
@@ -38,15 +40,31 @@ pub struct StorageBounds {
 
 impl Config {
     pub fn initial_nodes(&self) -> u8 {
-        self.nodes.min(5)
+        if self.ec2.as_ref().is_some_and(|host| host.start_balanced) {
+            self.nodes
+        } else {
+            self.nodes.min(5)
+        }
+    }
+
+    pub fn placement(&self) -> Result<Placement> {
+        if self.ec2.is_some() && self.initial_nodes() == 10 {
+            Ok(Placement { nodes: 10 })
+        } else {
+            Placement::new(self.initial_nodes())
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
         IncarnationId::new(self.incarnation)?;
         IncarnationId::new(self.physical_host)?;
         ensure!(
-            (3..=6).contains(&self.nodes),
-            "managed lab requires three to six nodes"
+            if self.ec2.is_some() {
+                self.nodes == 10
+            } else {
+                (3..=6).contains(&self.nodes)
+            },
+            "invalid managed fleet size for platform"
         );
         ensure!(
             (1..=4096).contains(&self.group_capacity),
@@ -73,7 +91,7 @@ impl Config {
         );
         let groups = (self.cells as usize).div_ceil(self.cells_per_group as usize);
         let initial_nodes = self.initial_nodes();
-        let placement = Placement::new(initial_nodes)?;
+        let placement = self.placement()?;
         for node in 1..=initial_nodes {
             ensure!(
                 placement.local_count(groups, node)? <= self.group_capacity as usize,

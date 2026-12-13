@@ -1,0 +1,392 @@
+{
+  "date_utc": "2026-12-13",
+  "base_commit": "877557ede",
+  "region": "us-west-2",
+  "zone": "us-west-2a",
+  "data_volume": "16 GiB encrypted gp3 root",
+  "load_generator": "m7a.large",
+  "profile": "lab",
+  "cells": 20,
+  "groups": 10,
+  "voters_per_group": 3,
+  "clients": 20,
+  "workload": "quorum increment followed by linearizable read",
+  "warmup_s": 10,
+  "measurement_s": 60,
+  "latency": "nearest-rank milliseconds including retries",
+  "rate": "completed requests divided by elapsed seconds including drain",
+  "tested_commit": "10252101f",
+  "original_nodes": "5 m7a.medium On-Demand",
+  "additional_nodes": "5 m8a.medium Spot",
+  "s3_region": "us-west-2",
+  "replica_moves_settled": 30,
+  "controller": {
+    "movement_attempts": 149,
+    "unconfirmed_attempts": 29,
+    "round_conflicts": 22,
+    "round_inventory_incomplete": 2,
+    "learner_transport_errors": 2,
+    "expired_resource_samples": 0,
+    "begin_topology_replays": 1
+  },
+  "evacuation": {
+    "revision": 158,
+    "remaining_groups_on_departing_nodes": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "remaining_registered_histories": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "terminated_before_survivor_workload": 5,
+    "catalog_identities_retired": false
+  },
+  "phases": [
+    {
+      "nodes": 5,
+      "diagnostic": false,
+      "revision": 49,
+      "copies": [
+        6,
+        6,
+        6,
+        6,
+        6
+      ],
+      "voters": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          2,
+          3,
+          4
+        ],
+        [
+          3,
+          4,
+          5
+        ],
+        [
+          1,
+          4,
+          5
+        ],
+        [
+          1,
+          2,
+          5
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          2,
+          3,
+          4
+        ],
+        [
+          3,
+          4,
+          5
+        ],
+        [
+          1,
+          4,
+          5
+        ],
+        [
+          1,
+          2,
+          5
+        ]
+      ],
+      "verification_reads": 60,
+      "stable_windows": 3,
+      "warmup_mutations": 1721,
+      "total_after": 10405,
+      "phase": "base",
+      "elapsed_s": 60.145,
+      "cpu_cores": 0.035,
+      "ingress_requests": {
+        "5": 3476,
+        "4": 3467,
+        "3": 3464,
+        "1": 3471,
+        "2": 3490
+      },
+      "retries": {},
+      "ops_s": 288.77,
+      "read": {
+        "count": 8684,
+        "ops_s": 144.39,
+        "p50_ms": 103.859,
+        "p95_ms": 130.424,
+        "p99_ms": 145.19
+      },
+      "mutate": {
+        "count": 8684,
+        "ops_s": 144.39,
+        "p50_ms": 57.473,
+        "p95_ms": 95.219,
+        "p99_ms": 117.046
+      },
+      "movements": 0,
+      "placement_seconds": 171.693
+    },
+    {
+      "nodes": 10,
+      "diagnostic": false,
+      "revision": 111,
+      "copies": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "voters": [
+        [
+          6,
+          7,
+          8
+        ],
+        [
+          6,
+          9,
+          10
+        ],
+        [
+          7,
+          8,
+          9
+        ],
+        [
+          6,
+          7,
+          10
+        ],
+        [
+          8,
+          9,
+          10
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          2,
+          3,
+          4
+        ],
+        [
+          3,
+          4,
+          5
+        ],
+        [
+          1,
+          4,
+          5
+        ],
+        [
+          1,
+          2,
+          5
+        ]
+      ],
+      "verification_reads": 60,
+      "stable_windows": 3,
+      "warmup_mutations": 1989,
+      "total_after": 23448,
+      "phase": "out",
+      "elapsed_s": 60.121,
+      "cpu_cores": 0.043,
+      "ingress_requests": {
+        "9": 2420,
+        "8": 2413,
+        "7": 2326,
+        "1": 2078,
+        "3": 2066,
+        "2": 2062,
+        "6": 2235,
+        "10": 2332,
+        "5": 2084,
+        "4": 2092
+      },
+      "retries": {},
+      "ops_s": 367.72,
+      "read": {
+        "count": 11054,
+        "ops_s": 183.86,
+        "p50_ms": 94.825,
+        "p95_ms": 117.32,
+        "p99_ms": 127.995
+      },
+      "mutate": {
+        "count": 11054,
+        "ops_s": 183.86,
+        "p50_ms": 35.747,
+        "p95_ms": 66.667,
+        "p99_ms": 81.414
+      },
+      "movements": 15,
+      "placement_seconds": 1134.281,
+      "pre_load_reads": 60
+    },
+    {
+      "phase": "in",
+      "nodes": 5,
+      "revision": 158,
+      "movements": 15,
+      "placement_seconds": 1294.419,
+      "copies": [
+        6,
+        6,
+        6,
+        6,
+        6
+      ],
+      "voters": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          4,
+          5
+        ],
+        [
+          2,
+          3,
+          4
+        ],
+        [
+          1,
+          2,
+          5
+        ],
+        [
+          3,
+          4,
+          5
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          2,
+          3,
+          4
+        ],
+        [
+          3,
+          4,
+          5
+        ],
+        [
+          1,
+          4,
+          5
+        ],
+        [
+          1,
+          2,
+          5
+        ]
+      ],
+      "stable_windows": 3,
+      "pre_load_reads": 60,
+      "pre_load_total": 23448,
+      "warmup": {
+        "phase": "in-warm",
+        "elapsed_s": 10.226,
+        "cpu_cores": 0.026,
+        "ingress_requests": {
+          "4": 445,
+          "3": 392,
+          "2": 396,
+          "1": 374,
+          "5": 431
+        },
+        "retries": {},
+        "ops_s": 199.3,
+        "read": {
+          "count": 1019,
+          "ops_s": 99.65,
+          "p50_ms": 105.389,
+          "p95_ms": 137.96,
+          "p99_ms": 152.363
+        },
+        "mutate": {
+          "count": 1019,
+          "ops_s": 99.65,
+          "p50_ms": 92.2,
+          "p95_ms": 285.334,
+          "p99_ms": 343.089
+        }
+      },
+      "mixed_measurement": {
+        "completed": false,
+        "http_status": 503,
+        "attempts": 6,
+        "unresolved": "counter 0 mutation sequence 252",
+        "observed_total_after_failure": 30043,
+        "consistent_voter_reads": 60
+      },
+      "diagnostic_overload_reproduced": [
+        "fresh command IDs",
+        "longer retry backoff",
+        "paced clients"
+      ],
+      "read_only_diagnostic": {
+        "metrics": {
+          "phase": "reads",
+          "elapsed_s": 60.093,
+          "cpu_cores": 0.035,
+          "ingress_requests": {
+            "3": 3542,
+            "4": 3559,
+            "2": 3561,
+            "1": 3547,
+            "5": 3540
+          },
+          "retries": {},
+          "ops_s": 295.36,
+          "read": {
+            "count": 17749,
+            "ops_s": 295.36,
+            "p50_ms": 92.212,
+            "p95_ms": 113.148,
+            "p99_ms": 124.687
+          }
+        },
+        "observed_total": 31372,
+        "consistent_voter_reads_after": 60,
+        "consistent_voter_reads_before": 60
+      }
+    }
+  ]
+}
