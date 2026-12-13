@@ -11,7 +11,73 @@ profile credentials, and S3 conditional writes in `us-west-2`. The fleet
 directory supplies the peer endpoints after boot. The deployment asks
 for distinct **nodes**. EC2 virtual machines can share physical servers.
 
-## EC2 results from 2026-12-13
+## Live redistribution on 2026-12-13
+
+**Placement passed in both directions. The survivor mixed workload failed.**
+The [live run](live-results.json) used one fleet on commit `10252101f`.
+Five On-Demand `m7a.medium` instances gained five Spot `m8a.medium`
+instances and then returned to the original five. All used encrypted
+16 GiB gp3 root volumes in us-west-2a. An independent `m7a.large` Spot
+client drove the workload. The private S3 catalog was in us-west-2.
+
+| Phase | Voters per host | Moves settled | Total ops/s | Read p95 (ms) | Mutation p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original five | 6 | 0 | 288.77 | 130.42 | 95.22 |
+| Expanded ten | 3 | 15 | 367.72 | 117.32 | 66.67 |
+| Five survivors | 6 | 15 | Failed | — | — |
+| Survivors, separate read-only diagnostic | 6 | — | 295.36 | 113.15 | — |
+
+Both completed mixed windows recorded zero HTTP retries. Ten nodes
+delivered 27.3% more requests per second in this sample. The hardware
+mix changed and each phase has one measurement. The read-only diagnostic
+excludes writes and cannot be compared directly with the mixed windows.
+
+* **Expansion** took 1,134.28 seconds from the start of admission to
+  observed convergence. All 60 pinned reads matched the 10,405 increments
+  already acknowledged. Another 60 matched 23,448 after the ten-node run.
+* **Contraction** took 1,294.42 seconds from the start of the operator
+  command to observed convergence. An HTTP 503 required one exact replay
+  of the same topology request. At revision 158 each original host held
+  six groups. Each departing host had zero groups and registered histories.
+  We stopped the worker, shut down those processes and confirmed termination
+  of all five instances. All 60 survivor reads matched 23,448 before load.
+  These timings exclude the three subsequent stable observations per phase.
+* **Survivor writes** passed a ten-second warm-up with 1,019 increments.
+  During measurement, counter 0 mutation 252 received six HTTP 503 responses.
+  The run has no complete acknowledgment ledger or valid timed result.
+  In a separate trial with fresh command IDs the server returned
+  `Overloaded`. Longer backoff and paced requests also encountered overload.
+  The precise limiting resource remains unknown. The final 60 reads agreed
+  on 31,372 stored increments before and after a 60-second read-only run
+  using `measure.run(..., read_only=True)`. This checks replica agreement
+  only. It cannot resolve the outcomes of the failed writes.
+
+All 30 moves settled without manual intervention on this fleet. The
+controller recorded 29 unconfirmed movement attempts, 22 conflicting
+rounds and two incomplete inventory rounds. Two learner starts reported
+transport disconnects. The retries recovered. The logs showed no expired
+capacity samples. At shutdown, 11 of the 30 local group replicas reported
+archive lag. Restore, formal node retirement and sustained-load qualification
+remain open.
+
+### Failures that led to this run
+
+The status endpoint and learner authorization previously shared a
+nonblocking catalog turn. Repeated polling coincided with `Overloaded`
+errors during learner activation. Reducing polling let the controller
+settle five moves before a Spot interruption. Only 18 of 20 counter
+reads succeeded after the interruption. That run is excluded.
+
+On the next fleet, independent status reads allowed expansion to finish,
+but contraction stalled after three moves. All 60 reads still matched
+23,418 increments. The final build reconciles historical permits before
+sampling capacity. For topology moves it verifies prior assignments and
+then probes the same boot again. A changed root or inventory blocks
+admission. The original five-second freshness limit still applies to the
+live samples through publication. The earlier failure was unconfirmed,
+so the run does not establish a unique cause.
+
+## Earlier EC2 results from 2026-12-13
 
 The [measurements and placement evidence](results.json) come from two
 fleets based on `877557ede` with this example. Each used five On-Demand
@@ -48,7 +114,7 @@ We stopped after observing 12 execution attempts before the restart and
 seven after it, with no settled move. All 60 reads through the original
 voters during contraction matched the 13,858 acknowledged increments.
 The build used during the run lacked per-move error telemetry. The example
-now reports it in `topology_worker.work`. The exact cause remains open.
+now reports it in `topology_worker.work`. See the live rerun above.
 
 Both fleets reported archive lag at shutdown. All measured writes used
 quorum durability. No archive restore or long-duration soak was tested.

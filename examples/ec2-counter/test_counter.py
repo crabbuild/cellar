@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from fleet import Fleet, node_id
-from measure import benchmark, summarize
+from measure import benchmark, run, summarize
 from report import report
 from verify import verify
 
@@ -38,6 +38,23 @@ class CounterTests(unittest.TestCase):
     def test_nearest_rank(self):
         stats = summarize(range(1_000_000, 101_000_000, 1_000_000), 2)
         self.assertEqual(stats, dict(count=100, ops_s=50, p50_ms=50, p95_ms=95, p99_ms=99))
+
+    def test_read_only_diagnostic_never_issues_a_mutation(self):
+        fleet = Fleet(self.root)
+        group = fleet.layout.group(0)['group']
+        with patch.object(fleet, 'layout') as layout, patch('measure.http.client.HTTPConnection') as conn, \
+                patch('measure.time.perf_counter', side_effect=[0, .1, 1, 1.1]):
+            layout.total = 1
+            layout.assignment = [0]
+            layout.group.return_value = dict(group=group)
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(dict(cell='Counter:0', group=group, value=7)).encode()
+            result = run(fleet, 'reads', 1, [7], self.members, read_only=True)
+        self.assertEqual(result['read']['count'], 1)
+        self.assertNotIn('mutate', result)
+        self.assertEqual(result['values'], [7])
+        self.assertEqual([call.args[0] for call in conn.return_value.request.call_args_list], ['GET', 'GET'])
 
     def test_ingress_cannot_substitute_for_voters(self):
         placement = dict(windows=[dict(revision=4, memberships=self.members)]*3, diagnostic=True)

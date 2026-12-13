@@ -23,7 +23,7 @@ def summarize(samples, seconds):
                    for p in [50, 95, 99]})
 
 
-def run(fleet, phase, seconds, expected, memberships, ingress=None):
+def run(fleet, phase, seconds, expected, memberships, ingress=None, *, read_only=False):
     total = fleet.layout.total
     gate = threading.Barrier(total+1)
     deadline = threading.Event()
@@ -51,6 +51,7 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None):
             else:
                 headers['x-read-consistency'] = 'linearizable'
             began = time.perf_counter_ns()
+            failures = Counter()
             for attempt in range(6):
                 n = targets[(cell+seq+attempt+int(write)) % len(targets)]
                 conn = connections[n]
@@ -61,6 +62,7 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None):
                 except (OSError, http.client.HTTPException):
                     conn.close()
                     counts['transport'] += 1
+                    failures['transport'] += 1
                 else:
                     if resp.status == 200:
                         received = time.perf_counter_ns()
@@ -75,10 +77,13 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None):
                         return received-began
                     require(resp.status in (429, 503, 504), f'cell {cell} HTTP {resp.status}')
                     counts[f'http_{resp.status}'] += 1
+                    cause = ' Overloaded' if b'Overloaded' in data else ''
+                    failures[f'HTTP {resp.status}{cause}'] += 1
                 # Retry the same bytes, command, and retry horizon, including
                 # ambiguous transport failures. Include waiting in the latency.
                 time.sleep(.01*(attempt+1))
-            raise RuntimeError(f'cell {cell} seq {seq} unresolved {dict(counts)}')
+            kind = 'mutation' if write else 'read'
+            raise RuntimeError(f'cell {cell} {kind} seq {seq} unresolved {dict(failures)}')
 
         try:
             operation(False, 0)
@@ -87,8 +92,9 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None):
             seq = 0
             while time.perf_counter() < start + seconds:
                 seq += 1
-                samples['mutate'].append(operation(True, seq))
-                value += 1
+                if not read_only:
+                    samples['mutate'].append(operation(True, seq))
+                    value += 1
                 samples['read'].append(operation(False, seq))
             finished = time.perf_counter()
             return samples, counts, value, finished, requests
@@ -115,7 +121,7 @@ def run(fleet, phase, seconds, expected, memberships, ingress=None):
         cpu = time.process_time()-cpu
     elapsed = max(x[3] for x in results)-start
     metrics = {op: summarize([ns for x in results for ns in x[0][op]], elapsed)
-               for op in ['read', 'mutate']}
+               for op in (['read'] if read_only else ['read', 'mutate'])}
     return dict(phase=phase, elapsed_s=round(elapsed, 3), cpu_cores=round(cpu/elapsed, 3),
                 ingress_requests=dict(sum((x[4] for x in results), Counter())),
                 retries=dict(sum((x[1] for x in results), Counter())),
