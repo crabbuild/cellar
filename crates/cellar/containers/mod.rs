@@ -813,19 +813,19 @@ pub async fn prewarm() {
             return;
         }
     };
-    if let Err(error) = engine.ensure_fence().await {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "the container bridges are not fenced; no container starts on this node"
-        );
+    // A restart that only reads receipts can stop while a speculative fence
+    // create is still in the daemon. Warm its image only. create_and_start
+    // must finish fencing before it can create any application container.
+    let (fence, specs) = {
+        let service = asyncrt::services().containers();
+        let deployment = service.deployment.read().unwrap();
+        (deployment.fence_image.clone(), deployment.specs.clone())
+    };
+    if let Some(image) = fence {
+        if let Err(error) = engine.ensure_image(&image).await {
+            tracing::warn!(image, error = %format!("{error:#}"), "fence image is unavailable");
+        }
     }
-    let specs = asyncrt::services()
-        .containers()
-        .deployment
-        .read()
-        .unwrap()
-        .specs
-        .clone();
     for spec in specs {
         if let Err(error) = engine.ensure_image(&spec.image).await {
             tracing::warn!(

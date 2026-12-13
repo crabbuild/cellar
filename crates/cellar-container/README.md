@@ -341,6 +341,11 @@ profile below routes those streams to native services.
 
 ### Native capacity admission
 
+Prewarming loads the application and firewall images without starting a
+helper. A node that only reads completed allocations can shut down without
+creating a new container. The first admitted application start waits for
+the shared bridge firewall to succeed. A failed fence blocks that start.
+
 Set `EngineOptions::capacity` to `Some(CapacityLimits::new(instances, bytes)?)`
 for a hard budget on one host's managed application containers and helpers.
 Choose the budget from the actual Docker/Podman daemon or VM allocation, leaving
