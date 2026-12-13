@@ -2,6 +2,8 @@
 
 //! SQL consistency and authority at the public shared-group SDK boundary.
 #![allow(clippy::disallowed_methods)]
+#[path = "support/adaptive_reads.rs"]
+mod adaptive_reads;
 #[path = "support/raft_shared_read_cluster.rs"]
 mod cluster;
 #[path = "support/cell_group_disaster_public_node.rs"]
@@ -171,16 +173,26 @@ impl Fixture {
         host: RaftHostOptions,
     ) -> Result<Self> {
         let definition = Definition::new(Some(query))?;
-        Self::start_definitions(std::array::from_fn(|_| definition.clone()), shared, host).await
+        Self::start_definitions(
+            [definition.clone(), definition.clone(), definition],
+            shared,
+            host,
+            20,
+            false,
+        )
+        .await
     }
 
-    async fn start_definitions(
-        definitions: [Definition; 3],
+    async fn start_definitions<const N: usize>(
+        definitions: [Definition; N],
         shared: CellGroupNodeLimits,
         host: RaftHostOptions,
+        tick_ms: u64,
+        forward_commands: bool,
     ) -> Result<Self> {
         let definition = definitions[0].clone();
-        let cluster = cluster::Cluster::start(&definitions, shared, host).await?;
+        let cluster =
+            cluster::Cluster::start(&definitions, shared, host, tick_ms, forward_commands).await?;
         let cell = CellHistory {
             cluster: cluster.history.cluster,
             namespace: cluster.history.namespace,
@@ -604,6 +616,8 @@ async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()
         &definitions,
         public_node::limits(),
         RaftHostOptions::default(),
+        20,
+        false,
     )
     .await?;
     let result = async {
@@ -1680,6 +1694,8 @@ async fn voter_without_query_code_can_route_to_a_compatible_replica() -> Result<
         [queryless, registered.clone(), registered],
         public_node::limits(),
         RaftHostOptions::default(),
+        20,
+        false,
     )
     .await?;
     let queryless = &fixture.handles[0];

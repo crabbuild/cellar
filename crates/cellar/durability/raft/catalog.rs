@@ -129,6 +129,8 @@ impl Default for CatalogOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoterPolicy {
     ThreeVoters,
+    /// Fixed five-voter standalone Raft groups. Managed fleet operations require RF3.
+    FiveVoters,
     SingleVoterDevelopment,
 }
 
@@ -717,6 +719,7 @@ impl NamespaceCatalog {
     ) -> Result<(), CatalogError> {
         let expected = match self.config.voters {
             VoterPolicy::ThreeVoters => 3,
+            VoterPolicy::FiveVoters => 5,
             VoterPolicy::SingleVoterDevelopment => 1,
         };
         if voters.len() != expected || voters.len() + learners.len() > 32 {

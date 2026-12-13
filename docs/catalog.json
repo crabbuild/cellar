@@ -650,6 +650,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/adaptive-reads.md",
+      "title": "Adaptive follower reads under quorum durability",
+      "summary": "Compare linearizable read throughput, latency and follower utilization at RF3 and RF5.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/archive-verification-reuse.md",
       "title": "Archive verification without re-downloading verified objects",
       "summary": "Let a node verify each group archive cut without downloading again the immutable objects that its own previous verification of the group already read, while keeping every guarantee of independent verification.",

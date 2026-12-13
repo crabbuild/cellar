@@ -14,6 +14,19 @@ pub(crate) struct LeaderAdvice {
     pub leader: MemberId,
 }
 
+/// Advisory scheduling data only. Distances in the log are relative to this
+/// replica's own known commit. They never prove that the replica is current.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ReadLoad {
+    /// 64 per SQL worker's worth of reserved or executing work, capped at 255.
+    pub sql: u8,
+    /// Active command executions on this host, capped at 255.
+    pub writes: u8,
+    pub apply_lag: u16,
+    /// Fingerprint of the configured region and zone, or zero when unknown.
+    pub zone: u64,
+}
+
 pub(crate) struct RoutingObservation {
     pub status: crate::raft::cell_groups::CellGroupStatus,
     pub park: Option<cellar_logic::cell_group::ParkGeneration>,

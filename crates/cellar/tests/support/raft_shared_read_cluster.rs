@@ -5,8 +5,8 @@ use super::{public_node, Definition};
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
     CatalogOptions, CellGroupBirthSpec, CellGroupNodeLimits, CellRange, InitialMember, LogOpenMode,
-    NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsOperator,
-    RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
+    NamespaceCommandOrigin, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
     RaftNamespaceConfig, RaftNamespaceInitialization, RaftPeerNode, RaftRuntimeOptions, RaftTls,
     ReplicaLogOptions, RouteEpoch, TransportOptions, VersionKeys, VersionSigningKey,
 };
@@ -24,7 +24,6 @@ pub(super) use tcp_fault::HeldResponses;
 use tcp_fault::Proxy;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const VOTERS: usize = 3;
 pub(super) const STALE_SOURCE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,8 +71,14 @@ impl Cluster {
         definitions: &[Definition],
         mut shared: CellGroupNodeLimits,
         mut host: RaftHostOptions,
+        tick_ms: u64,
+        forward_commands: bool,
     ) -> Result<Self> {
-        ensure!((VOTERS..=VOTERS + 1).contains(&definitions.len()));
+        let (voter_count, policy) = match definitions.len() {
+            3 | 4 => (3, VoterPolicy::ThreeVoters),
+            5 => (5, VoterPolicy::FiveVoters),
+            _ => anyhow::bail!("expected RF3, RF3 with a learner, or RF5"),
+        };
         shared.controller.max_groups = 1;
         shared.controller.max_parallel_apply = 1;
         shared.directory.max_groups = 1;
@@ -136,7 +141,7 @@ impl Cluster {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let learners = voters.split_off(VOTERS);
+        let learners = voters.split_off(voter_count);
         let birth = CellGroupBirthSpec {
             history,
             range: CellRange::all(),
@@ -186,7 +191,7 @@ impl Cluster {
                             infrastructure: NodeRaftConfig {
                                 log,
                                 consensus: RaftRuntimeOptions {
-                                    tick_interval_ms: Some(20),
+                                    tick_interval_ms: Some(tick_ms),
                                     max_groups: 1,
                                     ..Default::default()
                                 },
@@ -197,12 +202,15 @@ impl Cluster {
                                 ..Default::default()
                             },
                             namespaces: vec![RaftNamespaceConfig {
-                                namespace: NamespaceConfig::new(
-                                    cluster,
-                                    namespace,
-                                    NamespaceMode::Raft,
-                                    definition.schema,
-                                ),
+                                namespace: NamespaceConfig {
+                                    voters: policy,
+                                    ..NamespaceConfig::new(
+                                        cluster,
+                                        namespace,
+                                        NamespaceMode::Raft,
+                                        definition.schema,
+                                    )
+                                },
                                 class: "Counter".into(),
                                 initialize: if source == 0 {
                                     Some(RaftNamespaceInitialization {
@@ -217,9 +225,18 @@ impl Cluster {
                                 history,
                                 placement: RaftGroupPlacement::Replica,
                             }],
+                            command_origins: routes
+                                .iter()
+                                .filter(|p| forward_commands && p.node != peer.node)
+                                .map(|p| NamespaceCommandOrigin {
+                                    cluster,
+                                    namespace,
+                                    revision: 1,
+                                    peer: p.clone(),
+                                })
+                                .collect(),
                             peers: routes,
                             query_origins: vec![],
-                            command_origins: vec![],
                             host: host.clone(),
                             shared,
                         },
@@ -272,6 +289,11 @@ impl Cluster {
 
     pub(super) async fn isolate(&self, node: usize) -> Result<()> {
         self.cut(|link| link.target == node || link.source == node)
+            .await
+    }
+
+    pub(super) async fn partition(&self, members: &[usize]) -> Result<()> {
+        self.cut(|link| members.contains(&link.source) != members.contains(&link.target))
             .await
     }
 

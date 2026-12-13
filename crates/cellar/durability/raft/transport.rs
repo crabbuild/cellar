@@ -59,6 +59,7 @@ pub use cell_commands::{
 };
 #[path = "query_cell_discovery.rs"]
 mod cell_query_discovery;
+pub(crate) use cell_query_discovery::CellQueryCandidates;
 #[path = "leader_cache.rs"]
 mod leader_cache;
 pub(crate) use leader_cache::LeaderLookup;

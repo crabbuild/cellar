@@ -36,12 +36,13 @@ enum Operation {
     Query(QueryOptions, Option<ProposalId>),
 }
 
-const READ_HEADERS: [&str; 8] = [
+const READ_HEADERS: [&str; 9] = [
     "x-query-id",
     "x-read-consistency",
     "x-min-version",
     "x-read-policy",
     "x-query-timeout-ms",
+    "x-query-routing",
     "x-query-members",
     "x-query-attempt-ms",
     "x-leader-fallback",
@@ -63,13 +64,22 @@ pub(crate) fn read_options(headers: &[(String, String)]) -> Result<QueryOptions>
         None => defaults.consistency,
         Some("stale") => QueryConsistency::Stale,
         Some("linearizable") => QueryConsistency::Linearizable,
+        Some("linearizable-after") => {
+            QueryConsistency::LinearizableAfter(CellVersionToken::from_encoded(
+                minimum.ok_or_else(|| anyhow::anyhow!("provide x-min-version"))?,
+            )?)
+        }
         Some("at-least") => QueryConsistency::AtLeast(CellVersionToken::from_encoded(
             minimum.ok_or_else(|| anyhow::anyhow!("provide x-min-version"))?,
         )?),
         _ => anyhow::bail!("invalid read consistency"),
     };
     ensure!(
-        minimum.is_none() || matches!(consistency, QueryConsistency::AtLeast(_)),
+        minimum.is_none()
+            || matches!(
+                consistency,
+                QueryConsistency::AtLeast(_) | QueryConsistency::LinearizableAfter(_)
+            ),
         "unexpected minimum version"
     );
     let policy = header(headers, "x-read-policy")?;
@@ -89,7 +99,21 @@ pub(crate) fn read_options(headers: &[(String, String)]) -> Result<QueryOptions>
     let members = header(headers, "x-query-members")?;
     let attempt = header(headers, "x-query-attempt-ms")?;
     let fallback = header(headers, "x-leader-fallback")?;
-    let routing = if let Some(members) = members {
+    let routing = if let Some(policy) = header(headers, "x-query-routing")? {
+        ensure!(
+            members.is_none() && attempt.is_none() && fallback.is_none(),
+            "x-query-routing cannot be combined with a member plan"
+        );
+        match policy {
+            "automatic" => QueryRouting::Automatic,
+            "leader-preferred" => QueryRouting::LeaderPreferred,
+            "follower-preferred" => QueryRouting::FollowerPreferred,
+            "nearest-replica" => QueryRouting::NearestReplica,
+            "least-loaded" => QueryRouting::LeastLoaded,
+            "adaptive" => QueryRouting::Adaptive,
+            _ => anyhow::bail!("invalid query routing"),
+        }
+    } else if let Some(members) = members {
         let mut selected = Vec::new();
         let mut unique = BTreeSet::new();
         for value in members.split(',').take(9) {
@@ -133,7 +157,12 @@ pub(crate) fn read_options(headers: &[(String, String)]) -> Result<QueryOptions>
         stale_policy,
         max_attempts: match &routing {
             QueryRouting::Local => 1,
-            QueryRouting::Automatic => defaults.max_attempts,
+            QueryRouting::Automatic
+            | QueryRouting::Adaptive
+            | QueryRouting::LeaderPreferred
+            | QueryRouting::FollowerPreferred
+            | QueryRouting::NearestReplica
+            | QueryRouting::LeastLoaded => defaults.max_attempts,
             QueryRouting::Replicas {
                 members,
                 leader_fallback,

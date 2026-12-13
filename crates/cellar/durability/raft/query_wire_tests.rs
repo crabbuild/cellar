@@ -434,6 +434,7 @@ fn cell_observation() -> crate::raft::version::CellVersionObservation {
 
 fn cell_call(consistency: crate::raft::cell_groups::CellQueryConsistency) -> cell::CellQueryCall {
     cell::CellQueryCall {
+        sample_load: false,
         admission: crate::application::consensus::QueryAdmission::Public,
         source_proven: false,
         request: crate::raft::cell_groups::CellQueryRequest {
@@ -3131,4 +3132,51 @@ fn authenticated_empty_refusal_cannot_settle_a_mutation() {
             Err(TransportError::Protocol)
         );
     }
+}
+
+#[test]
+fn routing_load_is_optional_bounded_and_preserves_the_signed_observation() {
+    use crate::raft::leader_advice::ReadLoad;
+    let mut call = cell_call(CellQueryConsistency::Linearizable);
+    call.sample_load = true;
+    let encoded = call.encode(4096).unwrap();
+    assert!(
+        cell::CellQueryCall::decode(&encoded, 4096)
+            .unwrap()
+            .sample_load
+    );
+    assert!(cell::CellQueryCall::decode_event(&encoded, 4096).is_err());
+    let sample = ReadLoad {
+        sql: 255,
+        writes: 2,
+        apply_lag: 299,
+        zone: 123,
+    };
+    let mut bytes = result_bytes();
+    let original = bytes.clone();
+    let limit = bytes.len() + 12;
+    cell::append_load(&mut bytes, sample, limit - 1);
+    assert_eq!(bytes, original);
+    cell::append_load(&mut bytes, sample, limit);
+    let decode = |bytes: &[u8]| {
+        cell::decode_cell_result(
+            bytes,
+            &cell_history(),
+            [9; 32],
+            &keys(),
+            1000,
+            4096,
+            MemberId::new(2).unwrap(),
+        )
+    };
+    assert_eq!(decode(&original).unwrap().unwrap().load, None);
+    for n in original.len()..limit {
+        assert!(decode(&bytes[..n]).is_err());
+    }
+    let value = decode(&bytes).unwrap().unwrap();
+    assert_eq!(value.load, Some(sample));
+    assert_eq!(value.result, [8, 7, 6]);
+    assert_eq!(value.version.observation(), &cell_observation());
+    bytes.push(0);
+    assert!(decode(&bytes).is_err());
 }

@@ -188,6 +188,21 @@ pub(crate) struct ResourceObserver {
 }
 
 impl ResourceObserver {
+    /// Sample only atomics on the read path. Full usage also visits the
+    /// activation cache and is reserved for inspection.
+    pub(super) fn pressure(&self) -> u8 {
+        let reserved: usize = self
+            .slots
+            .iter()
+            .map(|slots| {
+                self.per_worker_capacity
+                    .saturating_sub(slots.available_permits())
+            })
+            .sum();
+        let busy = reserved.max(self.running.load(Ordering::Relaxed));
+        (busy.saturating_mul(64) / self.slots.len().max(1)).min(255) as u8
+    }
+
     pub(crate) fn capture(&self) -> Option<crate::raft::hosting::RaftSqlUsage> {
         let work_capacity = self.slots.len().checked_mul(self.per_worker_capacity)?;
         let work_reservations = self.slots.iter().try_fold(0usize, |sum, slots| {

@@ -139,6 +139,10 @@ pub(super) struct Root {
     pub storage_prefix: String,
     pub minimum_s3: bool,
     pub single_voter_development: bool,
+    // Keep the canonical RF1/RF3 roots byte-identical. RF5 must have a
+    // distinct namespace digest and cannot be opened as an RF3 namespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub five_voters: bool,
     #[serde(deserialize_with = "required_nullable")]
     pub managed_fleet: Option<ManagedOwner>,
     pub image_storage: RaftImageStorage,
@@ -162,6 +166,7 @@ impl Root {
             storage_prefix: prefix,
             minimum_s3: config.minimum_durability == cellar_logic::consensus::Durability::S3,
             single_voter_development: config.voters == VoterPolicy::SingleVoterDevelopment,
+            five_voters: config.voters == VoterPolicy::FiveVoters,
             managed_fleet: config.managed_fleet.as_ref().map(|owner| ManagedOwner {
                 fleet: owner.fleet,
                 catalog: owner.catalog,
@@ -173,6 +178,13 @@ impl Root {
     pub fn validate(&self) -> Result<(), CatalogError> {
         ClusterId::new(self.cluster).map_err(|_| CatalogError::Corrupt("root cluster"))?;
         NamespaceId::new(self.namespace).map_err(|_| CatalogError::Corrupt("root namespace"))?;
+        if self.five_voters
+            && (self.single_voter_development
+                || self.mode != Mode::Raft
+                || self.managed_fleet.is_some())
+        {
+            return Err(CatalogError::Invalid("five voters require standalone Raft"));
+        }
         if let Some(owner) = &self.managed_fleet {
             cellar_logic::consensus::IncarnationId::new(owner.fleet)
                 .map_err(|_| CatalogError::Corrupt("root fleet"))?;

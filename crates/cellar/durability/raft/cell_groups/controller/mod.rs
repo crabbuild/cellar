@@ -20,6 +20,7 @@ pub use archive::{
 };
 mod checkpoints;
 pub use checkpoints::CellGroupCheckpointPolicy;
+mod adaptive;
 mod binding_recovery;
 mod binding_settlement;
 mod commands;
@@ -175,6 +176,9 @@ pub struct CellGroupControllerUsage {
 type HostResourceRelease = Box<dyn FnOnce() -> Result<(), CellGroupControllerError> + Send>;
 
 struct Shared {
+    adaptive: adaptive::Feedback,
+    read_zone: OnceLock<u64>,
+    active_commands: AtomicUsize,
     admission_configuration: Mutex<()>,
     public: OnceLock<admission::Public>,
     // One-shot physical release is opaque to break the ownership type graph:
@@ -369,6 +373,9 @@ impl CellGroupController {
         let (requests, receiver) =
             tokio::sync::mpsc::channel(5 * limits.max_commands + limits.max_callbacks);
         let shared = Arc::new(Shared {
+            adaptive: adaptive::Feedback::default(),
+            read_zone: OnceLock::new(),
+            active_commands: AtomicUsize::new(0),
             admission_configuration: Mutex::new(()),
             public: OnceLock::new(),
             host_resources: Mutex::new(None),

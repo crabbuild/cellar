@@ -55,6 +55,10 @@ pub struct CellRemoteQueryResponse {
 }
 
 impl CellRemoteQueryResponse {
+    pub(in crate::raft) fn read_load(&self) -> Option<crate::raft::leader_advice::ReadLoad> {
+        self.value.load
+    }
+
     pub fn result(&self) -> &[u8] {
         &self.value.result
     }
@@ -410,6 +414,11 @@ impl State {
                         self.options.max_query_response_bytes,
                         request.peer.replica.member,
                     )?;
+                    if !request.call.sample_load
+                        && reply.0.as_ref().is_ok_and(|value| value.load.is_some())
+                    {
+                        return Err(TransportError::Protocol);
+                    }
                     if reply
                         .1
                         .as_ref()
@@ -592,18 +601,23 @@ impl IncomingCall {
                     }
                     // Queue first: metadata observation cannot renew the query's
                     // captured deadline or delay ownership transfer to its producer.
+                    let sample_load = call.sample_load;
                     let queued =
                         gateway.enqueue(call, target.scope, cell, route.schema(), deadline);
-                    let leader_hint = if queued.is_ok() {
+                    let observation = if queued.is_ok() {
                         state
                             .runtime
-                            .leader_advice(target.scope, deadline)
+                            .query_observation(target.scope, deadline)
                             .await
                             .ok()
-                            .flatten()
                     } else {
                         None
                     };
+                    let load = observation
+                        .as_ref()
+                        .filter(|_| sample_load)
+                        .and_then(|(status, _)| gateway.controller.read_load(status));
+                    let leader_hint = observation.and_then(|(_, advice)| advice);
                     let result = match queued {
                         Ok(call) => call.response().await,
                         Err(error) => Err(error),
@@ -612,6 +626,7 @@ impl IncomingCall {
                     super::query_replies::Reply::query(
                         result,
                         leader_hint.as_ref(),
+                        load,
                         state.options.max_query_response_bytes,
                     )
                 }

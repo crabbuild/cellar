@@ -60,6 +60,21 @@ pub(super) async fn check(
         ],
         &[("x-query-timeout-ms", "0")],
         &[("x-query-timeout-ms", "5001")],
+        &[("x-query-routing", "unknown")],
+        &[("x-read-consistency", "linearizable-after")],
+        &[
+            ("x-query-routing", "least-loaded"),
+            ("x-query-attempt-ms", "50"),
+        ],
+        &[
+            ("x-query-routing", "nearest-replica"),
+            ("x-query-routing", "adaptive"),
+        ],
+        &[("x-query-routing", "adaptive"), ("x-query-members", "1")],
+        &[
+            ("x-query-routing", "adaptive"),
+            ("x-leader-fallback", "true"),
+        ],
         &[("x-query-members", "1,1")],
         &[("x-query-members", "0")],
         &[("x-query-members", "01")],
@@ -138,6 +153,30 @@ pub(super) async fn check(
                     read["version_token"].as_str().context("HTTP query token")?,
                 )?;
             }
+        }
+        for policy in [
+            "automatic",
+            "leader-preferred",
+            "follower-preferred",
+            "nearest-replica",
+            "least-loaded",
+            "adaptive",
+        ] {
+            let routed = http::Web::send(
+                client
+                    .get(&url)
+                    .header("x-query-routing", policy)
+                    .header("x-read-consistency", "at-least")
+                    .header("x-min-version", token),
+                format!("{policy} query axum={axum}"),
+            )
+            .await?
+            .success()?;
+            http::value(&routed, "one", 0)?;
+            ensure!(
+                routed["index"].as_u64().context("routed index")?
+                    >= original.witness.position.index.get()
+            );
         }
         let stale = http::Web::send(
             client
