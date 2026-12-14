@@ -292,13 +292,19 @@ impl CellGroupCheckpointPool {
             .checked_add(root.reserved_bytes())
             .ok_or(CellGroupCheckpointError::Limit)?;
         let mut transfer = HEADER_LIMIT as u64;
+        let mut minimum = StreamMinimum::default();
         root.images.visit(&mut |_, leaf, pin, _, _| -> Result<()> {
+            // Every cell has one nonempty canonical page. Its exact encoded
+            // length is known only when streaming the verified tree.
+            minimum.add(1, self.limits.max_chunk_bytes)?;
+            minimum.add(leaf.geometry.length, self.limits.max_chunk_bytes)?;
             // Account even shared extent trees and inventory identities at a
             // conservative per-extent cost. Payloads remain in their stores.
             let extra = match pin {
                 CellImagePin::Extents(pin) => {
                     let count = pin.manifest().geometry().extent_count() as usize;
                     let encoded = pin.reference().encoded_length() as usize;
+                    minimum.add(encoded as u64, self.limits.max_chunk_bytes)?;
                     transfer = transfer
                         .checked_add(encoded as u64)
                         .ok_or(CellGroupCheckpointError::Limit)?;
@@ -378,7 +384,9 @@ impl CellGroupCheckpointPool {
             }
         };
         let encoded = header.encode()?;
+        minimum.add(encoded.len() as u64, self.limits.max_chunk_bytes)?;
         Ok(CellGroupCheckpoint {
+            minimum,
             group: group.clone(),
             root: root.clone(),
             header: encoded,
@@ -413,11 +421,34 @@ pub struct CellGroupCheckpointChunk<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Lower bounds only. Page sizes and per-extent fragmentation can increase
+/// them. No extra store reads or second traversal are needed to compute them.
+#[derive(Default)]
+pub(super) struct StreamMinimum {
+    pub bytes: u64,
+    pub fragments: u64,
+}
+
+impl StreamMinimum {
+    fn add(&mut self, bytes: u64, chunk: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or(CellGroupCheckpointError::Limit)?;
+        self.fragments = self
+            .fragments
+            .checked_add(bytes.div_ceil(chunk as u64))
+            .ok_or(CellGroupCheckpointError::Limit)?;
+        Ok(())
+    }
+}
+
 /// Non-cloneable admitted source. A dropped waiter must leave this value on its
 /// joined physical worker until streaming finishes. Borrows prevent parallel
 /// streams or retaining a chunk without copying it into separately charged work.
 /// Neither this source nor a successful stream grants install/vote authority.
 pub struct CellGroupCheckpoint {
+    pub(super) minimum: StreamMinimum,
     group: GroupLog<GroupHistory>,
     root: PreparedGroupManifest,
     header: Vec<u8>,

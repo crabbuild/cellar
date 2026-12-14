@@ -774,12 +774,18 @@ async fn checkpoint_archive_limits_and_cancelled_receiver() -> Result<()> {
         ] {
             let limited =
                 new_archive(&cluster, store.clone(), Path::from("limited"), limits).await?;
+            let starts = store.gets.load(Ordering::Acquire);
+            let creates = store.puts.load(Ordering::Acquire);
             assert!(matches!(
                 limited
                     .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
                     .await,
                 Err(CellGroupArchiveError::Limit)
             ));
+            if limits.max_chunks == 1 {
+                assert_eq!(store.gets.load(Ordering::Acquire), starts);
+                assert_eq!(store.puts.load(Ordering::Acquire), creates);
+            }
             assert_eq!(limited.usage().operations, 0);
             assert_eq!(sources.usage().sources, 0);
             let objects: Vec<_> = store

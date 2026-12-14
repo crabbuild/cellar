@@ -151,7 +151,7 @@ impl CellGroupArchiveUpload {
                     self.registry().pending(&self.ticket()).await?;
                     self.allows_object(super::graph::Kind::Chunks, &chunk.object)?;
                     let bytes = self.get("chunks", &chunk.object, CHUNK_BYTES).await?;
-                    for part in packing::unpack(chunk.parts, &bytes)? {
+                    for part in packing::unpack(chunk.parts, bytes.into())? {
                         // A packed object never substitutes for the live upload
                         // hold. Preserve the original per-fragment fence.
                         self.registry().pending(&self.ticket()).await?;
@@ -187,6 +187,19 @@ impl CellGroupArchiveUpload {
     ) -> Result<CellGroupArchiveReference> {
         if source.marker().route().history != self.history {
             return Err(CellGroupArchiveError::Invalid("source history"));
+        }
+        // Reject impossible cuts before remote admission, ticket reads or
+        // starting a physical producer. Even a fully shared checkpoint needs
+        // a chunk and an index. Dedupe, actual page sizes and serialized index
+        // size still require all existing exact checks during upload and replay.
+        let minimum = &source.minimum;
+        if minimum.bytes > self.limits.max_checkpoint_bytes
+            || minimum.fragments > self.limits.max_chunks as u64
+            || minimum.fragments
+                > (self.limits.max_index_bytes / packing::MIN_FRAGMENT_BYTES) as u64
+            || self.max_objects() < 2
+        {
+            return Err(CellGroupArchiveError::Limit);
         }
         let permit = self.admit()?;
         self.registry().pending(&self.ticket()).await?;
@@ -423,7 +436,7 @@ impl CellGroupArchive {
             }
         }
         let marker = index.marker;
-        let (sender, mut incoming) = tokio::sync::mpsc::channel::<Vec<wire::Chunk>>(1);
+        let (sender, mut incoming) = tokio::sync::mpsc::channel::<packing::Fragments>(1);
         let retained = permit.clone();
         let consumer = domain
             .blocking(move || {
@@ -459,7 +472,7 @@ impl CellGroupArchive {
                                 reuse,
                             )
                             .await?;
-                        packing::unpack(chunk.parts, &bytes).map_err(CellGroupArchiveError::from)
+                        packing::unpack(chunk.parts, bytes).map_err(CellGroupArchiveError::from)
                     });
                 }
                 let Some(result) = reads.next().await else {

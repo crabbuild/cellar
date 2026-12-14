@@ -108,29 +108,85 @@ fn compatible(before: &wire::Part, after: &wire::Part) -> bool {
     }
 }
 
-/// The index validates every span before any object is fetched. Conversion
-/// still uses checked bounds so malformed metadata cannot trigger a panic.
-pub(super) fn unpack(parts: Vec<Fragment>, bytes: &[u8]) -> Result<Vec<wire::Chunk>> {
-    let mut offset = 0usize;
-    let mut chunks = Vec::with_capacity(parts.len());
-    for part in parts {
+// Even the shortest valid fragment needs these JSON fields. This bound
+// deliberately excludes object descriptors and all surrounding index bytes.
+pub(super) const MIN_FRAGMENT_BYTES: usize =
+    br#"{"part":{"kind":"Page"},"offset":0,"length":1,"bytes":1}"#.len();
+
+/// Pass one verified object through the bounded channel without allocating
+/// every owned wire chunk at once. Validate the complete span before handing
+/// even the first fragment to a seed sink or receiver.
+pub(super) struct Fragments {
+    parts: std::vec::IntoIter<Fragment>,
+    bytes: bytes::Bytes,
+}
+
+pub(super) fn unpack(parts: Vec<Fragment>, bytes: bytes::Bytes) -> Result<Fragments> {
+    let mut remaining = bytes.len();
+    for part in &parts {
         let length = usize::try_from(part.bytes).map_err(|_| CellGroupCheckpointError::Limit)?;
-        let end = offset
-            .checked_add(length)
-            .ok_or(CellGroupCheckpointError::Limit)?;
-        let body = bytes
-            .get(offset..end)
+        remaining = remaining
+            .checked_sub(length)
+            .filter(|_| length != 0)
             .ok_or(CellGroupCheckpointError::Invalid("packed fragment bounds"))?;
-        chunks.push(wire::Chunk {
+    }
+    if remaining != 0 || parts.is_empty() {
+        return Err(CellGroupCheckpointError::Invalid("packed fragment length"));
+    }
+    Ok(Fragments {
+        parts: parts.into_iter(),
+        bytes,
+    })
+}
+
+impl Iterator for Fragments {
+    type Item = wire::Chunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let part = self.parts.next()?;
+        let length = part.bytes as usize;
+        // unpack checked every conversion and the sum against this exact body.
+        let body = self.bytes.split_to(length);
+        Some(wire::Chunk {
             part: part.part,
             offset: part.offset,
             length: part.length,
             bytes: body.to_vec(),
-        });
-        offset = end;
+        })
     }
-    if offset != bytes.len() {
-        return Err(CellGroupCheckpointError::Invalid("packed fragment length"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn fragment(offset: u64, bytes: u64) -> Fragment {
+        Fragment {
+            part: wire::Part::Header,
+            offset,
+            length: 3,
+            bytes,
+        }
     }
-    Ok(chunks)
+
+    #[test]
+    fn fragment_stream_validates_the_complete_span_before_delivery() {
+        let body = Bytes::from_static(b"abc");
+        for parts in [
+            vec![],
+            vec![fragment(0, 0), fragment(0, 3)],
+            vec![fragment(0, 1)],
+            vec![fragment(0, 1), fragment(1, u64::MAX)],
+        ] {
+            assert!(unpack(parts, body.clone()).is_err());
+        }
+        let mut stream = unpack(vec![fragment(0, 1), fragment(1, 2)], body).unwrap();
+        let first = stream.next().unwrap();
+        assert_eq!(first.bytes, b"a");
+        let second = stream.next().unwrap();
+        assert_eq!(second.offset, 1);
+        assert_eq!(second.bytes, b"bc");
+        assert!(stream.next().is_none());
+    }
 }
