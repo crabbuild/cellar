@@ -147,8 +147,12 @@ The sparse planner is an offline preview. The first five-to-four run
 required two foreground retries. A later concurrent sample completed 631
 write and read pairs without business retries but returned 108 management
 HTTP 503 responses. The controller now retains a fixed archive cut when
-coverage lags. Recheck that change with a departing leader, constant-rate
-traffic and separate hosts. Keep automatic scaling disabled by default.
+coverage lags. A departing-leader pass on one Colima VM followed in #396.
+The first [separate-host EC2 run](../../../../examples/ec2-counter/README.md#live-redistribution-on-2026-12-13)
+settled all 30 moves across five, ten and five hosts. Its survivor write
+workload then failed with `Overloaded`; the limiting resource is unknown.
+Attribute that refusal, then repeat with constant-rate traffic, restore and
+formal node retirement. Keep automatic scaling disabled by default.
 The bounded failure models do not establish deployed continuity.
 
 ### Native checks and activity replay after #388

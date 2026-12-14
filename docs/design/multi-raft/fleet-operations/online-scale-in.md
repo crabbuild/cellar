@@ -137,7 +137,10 @@ counter advanced once. Two of 51 management turns also returned HTTP 503.
 The run recorded statuses without the typed refusal causes, so attribution
 remains open. The probes ran between management calls and did not establish
 a bound on stalls. This result covers functional reconciliation on one VM.
-Independent-host EC2 tests at 10 and 20 nodes are still pending.
+Independent-host EC2 tests at 10 and 20 nodes were pending at this run.
+The later [five-ten-five EC2 run](../../../../examples/ec2-counter/README.md#live-redistribution-on-2026-12-13)
+settled placement in both directions and failed its survivor write workload.
+Twenty nodes, restore and sustained load remain untested.
 
 The [native integration cases](../../../../crates/cellar/tests/support/cell_group_online_scale_in.rs)
 also exercise five to four and six to four in process. The latter retires
