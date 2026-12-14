@@ -216,6 +216,9 @@ jobs:
           python3 tools/multi-raft/primitive_coverage.py check-catalog
           python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
           python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
+          # The fleet baseline must name a revision on main's history.
+          python3 -m unittest discover -s docs/design/multi-raft -p test_plan.py
+          python3 -m unittest discover -s docs/design/multi-raft/fleet-operations -p test_plan.py
       - name: Check online scale-in quorum, capacity and failure models
         run: |
           python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
