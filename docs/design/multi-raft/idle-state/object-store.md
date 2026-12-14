@@ -370,6 +370,69 @@ Evaluate colder classes only for independent backup copies after pricing
 minimum sizes, residence, retrieval, transition, key access and the full
 restore deadline.
 
+## Five-node local comparison
+
+The control `66b638b83` includes the collection and notification changes
+above. The candidate `bb69a59b8` adds request attribution, proof scheduling,
+retirement checks and checkpoint bounds. This comparison measures their
+combined effect. It cannot measure the earlier six-GET saving again.
+
+Both clean revisions used the lab Dockerfile, RustFS and a dedicated Colima
+VM with eight CPUs and 21 GiB. Each run started with fresh credentials and
+volumes. Use the [local runner](../../../../tools/perf/raft-performance.md)
+with `--scenario healthy --observe-log-reclamation` and profiles `local-five`
+(Quorum) and `local-five-s3` (S3). From each source checkout run the matching
+analyzer, then use the candidate cost reporter on both directories.
+
+Each run had 150 cells, 30 active, 4,096 padding bytes per cell, five shared
+groups of up to 32 cells and three voters per group. The workload offered
+10 operations/s with equal read and command probability, 30 seconds of warmup
+and 120 seconds of measurement. All four runs had the same 1,200 offered
+operation IDs, cells, operation types and schedule. The final series ran S3
+control then candidate, followed by Quorum candidate then control. All four
+reconciled their histories, verified 450 replicas and final archive coverage,
+and passed memory checks. Final archive checks took 0.11–0.12 seconds.
+
+| Mode | Build | Completed | Ops/s | p99 ms | Successful commands | GET / PUT starts | USD per million successful commands |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quorum | Control | 1,200 | 10.000 | 39.6 | 609 | 27,463 / 2,302 | 36.94 |
+| Quorum | Candidate | 1,200 | 10.000 | 37.5 | 609 | 27,867 / 2,334 | 37.47 |
+| S3 | Control | 1,100 | 9.167 | 188.1 | 563 | 80,313 / 7,805 | 126.38 |
+| S3 | Candidate | 1,107 | 9.225 | 165.2 | 567 | 80,617 / 7,825 | 125.88 |
+
+**Quorum passed the local traffic objectives. S3 failed throughput and error
+fraction on both builds.** All submitted operations completed. The generator
+allows one outstanding operation per cell. It rejected 100 control and 93
+candidate arrivals for busy cells, above the 1% budget. Both runs fell
+short of 9.9 completions/s. S3 candidate p99 for commands alone was 180.9 ms,
+versus 233.8 ms on the control. Preserve the serialization and offered
+schedule when testing improvements to foreground checkpoint latency.
+
+**No material cost saving established.** Measurement spend per completed
+command rose 1.43% for Quorum and fell 0.40% for S3. The candidate's family
+counts reconciled in every observed phase. Registry traffic accounted for
+44.1% of Quorum measurement spend. Checkpoint traffic accounted for 54.3%
+of S3 spend (43,055 GETs and 4,310 PUTs). From node wrapper startup through
+the last quiet poll, aggregate logical request totals were $0.034269 and
+$0.034245 for Quorum, $0.109462 and $0.109180 for S3, control then candidate.
+
+In approximately 6.6 seconds between complete quiet polls, Quorum showed
+60 GETs and 6 PUTs on the control and 50 GETs and 5 PUTs on the candidate.
+The candidate reads split into 5 catalog, 25 directory and 20 registry calls.
+All five PUTs were registry writes. S3 showed 30 GETs and 3 PUTs on the
+control and none on the candidate. In all four runs the final two complete
+polls showed no further starts. The timing of outstanding work affects these
+short windows. They do not prove a sustained idle cost reduction.
+
+**Earlier attempts on the shared Mac.** Before restarting the isolated VM,
+concurrent compilation and host swap coincided with three reconciled runs
+that missed traffic objectives (Quorum control and candidate, S3 candidate).
+Two additional controls stopped on ambiguous histories, five commands in
+Quorum and seven in S3. Neither was priced. The final series used the same
+images and objectives after the restart. No compiler was observed at its run
+boundaries. Keep the failures in the qualification record. One local series
+does not establish causality, production capacity or provider billing.
+
 ## Rollout and stop conditions
 
 O1 and O2 are independent of any cold service tier. Run O3 and O4 first in
