@@ -62,6 +62,44 @@ jobs:
         run: cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
       - name: Test the decision core and native values
         run: cargo test --locked -p cellar-logic -p cellar-native --lib -- --test-threads=1
+      - name: Check multi-Raft plan pins and scale-in models
+        run: |
+          # The plan test compares anchored sources with the reviewed revision.
+          # Squashed PR ancestry may be absent; fetch exactly that commit.
+          revision=$(python3 -c 'import json; print(json.load(open("docs/design/multi-raft/cell-groups/baseline.json"))["source_revision"])')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$revision"
+          python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
+          python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
+          python3 docs/design/multi-raft/fleet-operations/scale_in_failures.py
+
+  raft:
+    if: github.event.action != 'closed'
+    name: Multi-Raft consensus tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test the pure fleet, placement and command models
+        run: cargo test --locked -p cellar-logic --tests -- --test-threads=1
+      - name: Test Raft storage, transport, group hosting and reads
+        # In-process suites that finish in about two minutes once built. The
+        # split/merge, snapshot, transition and fault suites remain in the
+        # dispatched SDK qualification shards.
+        run: |
+          cargo test --locked -p cellar-main \
+            --test native_raft_contract --test native_raft_runtime \
+            --test native_raft_storage --test native_raft_transport \
+            --test native_raft_host --test native_cell_groups_host \
+            --test native_cell_groups_reads --test native_cell_groups_storage \
+            -- --test-threads=1
 
   console:
     needs: native
