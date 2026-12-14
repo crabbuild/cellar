@@ -26,6 +26,10 @@ impl Target for CellGroupArchiveStore {
         CellGroupArchiveStore::require_live(self)
     }
 
+    fn verified_sql(&self, pin: &CellImagePin) -> bool {
+        CellGroupArchiveStore::verified_sql(self, pin)
+    }
+
     fn check_header(&self, _header: &Header) -> Result<()> {
         self.require_live()
     }
