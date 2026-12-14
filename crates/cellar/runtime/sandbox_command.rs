@@ -205,6 +205,25 @@ pub(super) async fn run(
                 return Ok(json!({"state":"unknown","execution_id":execution_id,"revision":0}));
             }
             ensure!(matches!(operation, SUBMIT | CANCEL), refused());
+            // Capacity is a definitive refusal only before the durable command
+            // barrier. Duplicate submits and pre-submit cancels need no new slot.
+            let submission = if let Some(argv) = cmd {
+                let engine =
+                    crate::container::engine_if_ready().context("container engine unavailable")?;
+                let spool = engine.reserve_output().map_err(|error| {
+                    if error.is::<crate::container::CapacityExceeded>() {
+                        SandboxFailure {
+                            kind: SandboxFailureKind::Capacity,
+                        }
+                        .into()
+                    } else {
+                        error
+                    }
+                })?;
+                Some((argv, spool))
+            } else {
+                None
+            };
             let mut first = Command {
                 execution_id,
                 manifest_digest,
@@ -220,13 +239,13 @@ pub(super) async fn run(
             // A lost submit after this barrier is ambiguous forever. Only this
             // stack frame may enter the Engine, even if no exec ID comes back.
             persist(context, record, &mut first).await?;
-            if let Some(argv) = cmd {
+            if let Some((argv, spool)) = submission {
                 let target = context.create_execution(argv).await?;
                 // Persist exact identity before start can run code, including when
                 // the caller disappears during the Engine upgrade.
                 first.target = Some(target.clone());
                 persist(context, record, &mut first).await?;
-                context.start_execution(target).await?;
+                context.start_execution(target, spool).await?;
             }
             first
         }

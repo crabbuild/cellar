@@ -226,3 +226,29 @@ fn failed_output_proof_retires_running_and_gated_alarms_before_reset() {
             .any(|cell| cell.alarm_firing));
     }
 }
+
+#[test]
+fn handoff_reports_the_current_refusal_until_alarm_coverage_arrives() {
+    let mut state = resident();
+    let observation = |covered| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: AlarmSnapshot::without_wake(Some(5_000)),
+        covered,
+        now_ms: 1_000,
+        now_mono_ms: 1_000,
+    };
+    on_event(&mut state, observation(false));
+    on_event(&mut state, Event::ReleaseAll);
+    let reason = |state: &State| state.drain_pins()[0].eviction_refusal;
+    assert_eq!(reason(&state), Some(cellar_logic::EvictRefusal::CellActive));
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    assert_eq!(
+        reason(&state),
+        Some(cellar_logic::EvictRefusal::AlarmUncovered)
+    );
+    let effects = on_event(&mut state, observation(true));
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnsureDurable { .. })));
+    assert!(state.drain_pins().is_empty());
+}

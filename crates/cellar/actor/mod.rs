@@ -829,6 +829,8 @@ struct DrainPinView {
     durable_txid: Option<u64>,
     output_gate_result: &'static str,
     ack_point: &'static str,
+    eviction_refusal: Option<&'static str>,
+    alarm_firing: bool,
     active_request_count: usize,
     output_gate_count: usize,
     cancellation_state: &'static str,
@@ -952,6 +954,10 @@ impl DrainPinRegistry {
                     durable_txid: trace.and_then(|trace| trace.durable_txid),
                     output_gate_result: trace.map_or("unknown", |trace| trace.output_gate_result),
                     ack_point: trace.map_or("unknown", |trace| trace.ack_point),
+                    eviction_refusal: pin
+                        .eviction_refusal
+                        .map(|reason| EvictError::Refused(reason).reason()),
+                    alarm_firing: pin.alarm_firing,
                     active_request_count: pin.active_request_count,
                     output_gate_count: pin.output_gate_count,
                     cancellation_state: trace.map_or("unknown", |trace| trace.cancellation_state),

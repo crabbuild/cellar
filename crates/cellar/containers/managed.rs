@@ -10,7 +10,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
-use tokio::io::AsyncWriteExt;
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FRAMES: usize = 4096;
@@ -35,12 +38,24 @@ struct Frame {
     ciphertext: Vec<u8>,
 }
 
+// Running containers and retained execution output have different lifetimes.
+// Limit each independently to the configured number of host slots.
+pub(super) fn output_slots(limits: Option<super::CapacityLimits>) -> Option<Arc<Semaphore>> {
+    limits.map(|limits| {
+        let count = limits.max_instances().min(Semaphore::MAX_PERMITS as u64);
+        Arc::new(Semaphore::new(count as usize))
+    })
+}
+
 pub(crate) struct Spool {
     key: [u8; 32],
     frames: VecDeque<Frame>,
     bytes: usize,
     pub position: u64,
     pub outcome: Outcome,
+    // Field order releases the reservation after the encrypted frames. A
+    // reader can hold the final Arc long after container retirement.
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 fn nonce(sequence: u64) -> [u8; 12] {
@@ -50,7 +65,14 @@ fn nonce(sequence: u64) -> [u8; 12] {
 }
 
 impl Spool {
-    fn new() -> Result<Self> {
+    fn new(slots: Option<&Arc<Semaphore>>) -> Result<Self> {
+        let slot = slots
+            .map(|pool| {
+                pool.clone()
+                    .try_acquire_owned()
+                    .map_err(|_| super::CapacityExceeded)
+            })
+            .transpose()?;
         let mut key = [0; 32];
         asyncrt::rng("sandbox-execution-spool").try_fill_bytes(&mut key)?;
         Ok(Self {
@@ -59,6 +81,7 @@ impl Spool {
             bytes: 0,
             position: 0,
             outcome: Outcome::Running,
+            _slot: slot,
         })
     }
 
@@ -168,6 +191,10 @@ async fn collect(
 }
 
 impl ContainerEngine {
+    pub(crate) fn reserve_output(&self) -> Result<Spool> {
+        Spool::new(self.output_slots.as_ref())
+    }
+
     pub(crate) async fn create_execution(
         &self,
         cell: &Arc<CellContainer>,
@@ -184,7 +211,12 @@ impl ContainerEngine {
         })
     }
 
-    pub(crate) async fn start_execution(&self, cell: &CellContainer, target: Target) -> Result<()> {
+    pub(crate) async fn start_execution(
+        &self,
+        cell: &CellContainer,
+        target: Target,
+        spool: Spool,
+    ) -> Result<()> {
         self.check_cell(cell)?;
         let id = cell.engine_id(cell.current_run())?;
         ensure!(
@@ -192,7 +224,7 @@ impl ContainerEngine {
             "execution container changed"
         );
         ensure!(cell.managed.lock().is_none(), "execution already attached");
-        let spool = Arc::new(Mutex::new(Spool::new()?));
+        let spool = Arc::new(Mutex::new(spool));
         let stream = self.start_exec(&target.exec_id, None).await?;
         let observed = target.clone();
         let output = spool.clone();

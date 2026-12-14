@@ -38,6 +38,7 @@ async fn simultaneous_cells_share_atomic_admission_and_include_helper_memory() -
                         "127.0.0.11:53".parse()?,
                     )),
                     capacity: limits,
+                    output_slots: crate::container::managed::output_slots(limits),
                     resolv_conf: None,
                     docker: Docker::new(directory.path().join("unused.sock")),
                     node: "admission".into(),
@@ -139,4 +140,13 @@ async fn simultaneous_cells_share_atomic_admission_and_include_helper_memory() -
         result??;
     }
     Ok(())
+}
+
+#[test]
+fn compute_class_reserves_four_gibibytes_for_two_cpus() {
+    assert_eq!(
+        super::super::instance_resources("compute-2"),
+        Some((2.0, 4 << 30))
+    );
+    assert_eq!(instance_memory_bytes(Some("compute-2")), 4 << 30);
 }

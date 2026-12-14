@@ -135,6 +135,20 @@ proves termination with an Engine inspection. Require `terminated`, no cancellat
 a successful exit and `cursor == position` before declaring command success.
 Always use `destroy_child` to confirm retirement separately.
 
+On hosts with `EngineOptions::capacity`, managed commands have a separate
+output pool with one slot per configured host instance. A new submit must
+reserve a slot before saving its command intent or creating an Engine exec.
+A full pool returns `SandboxFailureKind::Capacity`. The child remains ready
+and the same command can be submitted once there is room. Replaying an
+accepted command or cancelling before submission needs no additional slot.
+
+Each slot stays reserved until the last collector or reader drops the spool,
+including after confirmed container exit and after the last acknowledgement.
+Retire completed children promptly. With N slots, budget up to N × 8 MiB
+of encrypted frame data plus queue metadata and transient I/O buffers
+outside the container memory budget. Without a host limit only per-command
+limits apply.
+
 The host retains at most 4,096 frames and 8 MiB of ciphertext including tags
 per execution in memory. Each frame holds at most 64 KiB before encryption.
 The trusted parent must redact output and commit an immutable entry before

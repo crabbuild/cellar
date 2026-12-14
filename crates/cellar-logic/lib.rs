@@ -444,6 +444,8 @@ struct Held {
 pub struct DrainPin {
     pub cell: CellId,
     pub request: Option<RequestId>,
+    pub eviction_refusal: Option<EvictRefusal>,
+    pub alarm_firing: bool,
     pub active_request_count: usize,
     pub output_gate_count: usize,
     pub regular_websocket_count: usize,
@@ -1370,9 +1372,15 @@ impl State {
                 .values()
                 .filter(|kind| matches!(kind, WebSocketKind::Outbound))
                 .count();
+            // Use the pump's own admission check. Empty request and socket
+            // indexes alone cannot distinguish an alarm from permit pressure.
+            let eviction_refusal = self.eviction_epoch(cell).err();
+            let alarm_firing = matches!(state.alarm, Some(AlarmState::Firing { .. }));
             if active.is_empty() {
                 pins.push(DrainPin {
                     cell: cell.clone(),
+                    eviction_refusal,
+                    alarm_firing,
                     request: None,
                     active_request_count: 0,
                     output_gate_count: 0,
@@ -1385,6 +1393,8 @@ impl State {
             for request in active {
                 pins.push(DrainPin {
                     cell: cell.clone(),
+                    eviction_refusal,
+                    alarm_firing,
                     request: Some(request),
                     active_request_count,
                     output_gate_count: self
@@ -6388,12 +6398,7 @@ impl State {
         }
     }
 
-    fn begin_eviction(
-        &mut self,
-        id: &str,
-        rebalance: bool,
-        effects: &mut Vec<Effect>,
-    ) -> Result<OpId, EvictRefusal> {
+    fn eviction_epoch(&self, id: &str) -> Result<Epoch, EvictRefusal> {
         let Some(cell) = self.cells.get(id) else {
             return Err(EvictRefusal::CellTransitioning);
         };
@@ -6425,6 +6430,16 @@ impl State {
         if self.eviction_permits.len() >= self.eviction_ceiling() {
             return Err(EvictRefusal::ConcurrencyLimit);
         }
+        Ok(epoch)
+    }
+
+    fn begin_eviction(
+        &mut self,
+        id: &str,
+        rebalance: bool,
+        effects: &mut Vec<Effect>,
+    ) -> Result<OpId, EvictRefusal> {
+        let epoch = self.eviction_epoch(id)?;
         let op = self.cell_op(id);
         let cell = self.cells.get_mut(id).expect("resident cell checked above");
         cell.evict_rebalance = rebalance;

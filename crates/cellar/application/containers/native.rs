@@ -352,10 +352,14 @@ impl Context {
             .await
     }
 
-    pub(crate) async fn start_execution(&self, target: host::managed::Target) -> Result<()> {
+    pub(crate) async fn start_execution(
+        &self,
+        target: host::managed::Target,
+        spool: host::managed::Spool,
+    ) -> Result<()> {
         Container::open(self)?
             .effect(self, move |engine, cell| async move {
-                engine.start_execution(&cell, target).await
+                engine.start_execution(&cell, target, spool).await
             })
             .await
     }
