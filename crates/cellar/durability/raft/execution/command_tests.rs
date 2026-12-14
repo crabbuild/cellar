@@ -265,3 +265,107 @@ fn funded_source_recovery_exchanges_its_existing_slot_without_pruning() -> anyho
     ));
     Ok(())
 }
+
+#[test]
+fn expired_receipts_reclaim_bytes_before_the_slot_watermark() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let limits = ExecutionLimits {
+        max_image_bytes: 4 << 20,
+        receipt_reserve_bytes: 256 << 10,
+        ..Default::default()
+    };
+    let mut db = CommandDatabase::open(
+        &temp.path().join("cell.sqlite"),
+        None,
+        limits.max_image_bytes,
+    )?;
+    receipts::install(db.framework())?;
+    let counter = |sequence| -> anyhow::Result<CommandAttempt> {
+        let mut command = attempt(1, sequence, "Increment")?;
+        command.request.durability = Durability::Quorum;
+        Ok(command)
+    };
+    // Match the counter's eight-byte results. Stop at the first refused
+    // transaction so the retained set is exactly at its live byte bound.
+    let mut next = 1;
+    loop {
+        let command = counter(next)?;
+        let result = db.transaction(command.inputs, |tx| {
+            record(limits, &command, next.to_be_bytes().to_vec(), tx, None)
+        });
+        if let Err(error) = result {
+            assert_eq!(
+                error.downcast_ref::<CommandFailure>(),
+                Some(&CommandFailure::Overloaded)
+            );
+            break;
+        }
+        next += 1;
+        assert!(next < 3072);
+    }
+    let before = db.frozen_capacity(limits.max_image_bytes)?.receipt_bytes;
+    assert!(before >= limits.receipt_reserve_bytes * 3 / 4);
+    let mut command = counter(next)?;
+    command.request.retry_until_ms = 4000;
+    let mut cursor = None;
+    command.inputs.now_unix_millis = 2000;
+    let Admission::New(live) = prepare(db.framework(), limits, &mut cursor, &command, true, None)?
+    else {
+        anyhow::bail!("new request treated as duplicate")
+    };
+    assert_eq!(live.map_or(0, |p| p.rows_removed), 0);
+    command.inputs.now_unix_millis += 1;
+    let disabled = ExecutionLimits {
+        receipt_maintenance: None,
+        ..limits
+    };
+    assert!(matches!(
+        prepare(db.framework(), disabled, &mut cursor, &command, true, None)?,
+        Admission::New(None)
+    ));
+    assert!(matches!(
+        prepare(
+            db.framework(),
+            limits,
+            &mut cursor,
+            &counter(1)?,
+            true,
+            None
+        )?,
+        Admission::Duplicate
+    ));
+    // The old slot-only trigger would take this path even after expiry.
+    assert!(matches!(
+        apply(&mut db, disabled, &command, None, None, |_| {
+            Ok(next.to_be_bytes().to_vec())
+        }),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    let Admission::New(expired) =
+        prepare(db.framework(), limits, &mut cursor, &command, true, None)?
+    else {
+        anyhow::bail!("new request treated as duplicate")
+    };
+    let plan = expired.expect("byte pressure must trigger maintenance");
+    assert!(plan.rows_removed > 0 && plan.rows_removed <= 128);
+    apply(&mut db, limits, &command, Some(plan), None, |_| {
+        Ok(next.to_be_bytes().to_vec())
+    })?;
+    assert!(db.frozen_capacity(limits.max_image_bytes)?.receipt_bytes < before);
+    assert!(matches!(
+        prepare(
+            db.framework(),
+            limits,
+            &mut cursor,
+            &counter(1)?,
+            true,
+            None
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+    ));
+    assert!(matches!(
+        prepare(db.framework(), limits, &mut cursor, &command, true, None)?,
+        Admission::Duplicate
+    ));
+    Ok(())
+}

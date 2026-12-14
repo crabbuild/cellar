@@ -1114,6 +1114,10 @@ pub(crate) struct CommandDatabase {
 }
 
 impl CommandDatabase {
+    pub(crate) fn receipt_pressure(connection: &Connection, threshold: u64) -> Result<bool> {
+        capacity::receipt_pressure(connection, threshold)
+    }
+
     /// Inspect the current framework-owned transaction before committing its
     /// captured bytes. This never visits application table payloads.
     pub(crate) fn capacity(connection: &Connection, quota: u64) -> Result<capacity::Usage> {
