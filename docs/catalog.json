@@ -1490,6 +1490,30 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/idle-state/README.md",
+      "title": "Reducing the cost of idle durable cells",
+      "summary": "Decide when to release execution resources, reclaim local storage, or move an inactive range to an explicitly archive-backed service class.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/idle-state/implementation.md",
+      "title": "Idle-state implementation and qualification plan",
+      "summary": "Deliver measured local RF3 savings first and gate any archive-backed storage class on independent safety, recovery and economic evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/implementation-history.md",
       "title": "Multi-Raft implementation history",
       "summary": "Preserve source-pinned component observations and original qualification limits from the former package overview.",
