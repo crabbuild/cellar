@@ -141,6 +141,14 @@ def capacity(profile):
             'host_bound_admits_balanced_placement': planned_peak <= 4096, 'density_qualified': False}
 
 
+def check_capacity(profile):
+    plan = capacity(profile)
+    require(plan['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
+    require(not plan['checkpoint']['groups_known_too_large'],
+            'seed exceeds group checkpoint bounds; inspect --capacity-only')
+    return plan
+
+
 def source_manifest(root=ROOT):
     files = [root / 'Cargo.toml', root / 'Cargo.lock']
     for folder in ('crates', 'vendor', 'examples', 'tools'):
@@ -349,10 +357,7 @@ def main():
     validate_scenario(args.scenario, args.fault_config, profile)
     local_placement(profile)
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
-    plan = capacity(profile)
-    require(plan['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
-    require(not plan['checkpoint']['groups_known_too_large'],
-            'seed exceeds group checkpoint bounds; inspect --capacity-only')
+    check_capacity(profile)
     require(sum(profile['timing'][key] for key in ('warmup_seconds', 'measurement_seconds')) * profile['arrival']['rate_per_second'] <= 1000000, 'local ledger analysis bound is one million arrivals')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
@@ -378,6 +383,7 @@ def main():
 
 
 def run(args, profile, build, docker, cpus, memory):
+    plan = check_capacity(profile)
     node_count = profile['topology']['nodes']
     planned = local_placement(profile)
     layout = profile_layout(profile)

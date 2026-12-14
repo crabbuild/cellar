@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -59,6 +59,8 @@ class Profiles(unittest.TestCase):
         self.assertEqual(plan['peak_minimum_bytes'], 256 * 1024**2 + 33)
         self.assertEqual(plan['peak_minimum_fragments'], 4096 + 33)
         self.assertEqual(plan['groups_known_too_large'], 1)
+        with self.assertRaisesRegex(ValueError, 'checkpoint bounds'):
+            check_capacity(profile)
         profile['database_bytes'] = [1, 65537]
         layout = profile_layout(profile)
         large = sum(i % 2 for i, group in enumerate(layout.assignment) if group == 0)
