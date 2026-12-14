@@ -25,9 +25,20 @@ pub struct Host {
 }
 
 impl Host {
+    /// Keep peer placement and S3 on the same regional endpoint.
+    pub fn region(&self) -> Result<&'static str> {
+        match self.zone.as_bytes() {
+            b"us-west-2a" | b"us-west-2b" | b"us-west-2c" | b"us-west-2d" => Ok("us-west-2"),
+            b"us-east-1a" | b"us-east-1b" | b"us-east-1c" | b"us-east-1d" | b"us-east-1e"
+            | b"us-east-1f" => Ok("us-east-1"),
+            _ => anyhow::bail!("unsupported EC2 availability zone"),
+        }
+    }
+
     pub fn peer(&self, local: u8, count: u8) -> Result<RaftPeerNode> {
         ensure!(self.node == local && (1..=count).contains(&local));
-        ensure!(self.ip.is_private() && self.zone.starts_with("us-west-2"));
+        ensure!(self.ip.is_private());
+        self.region()?;
         ensure!(self.bucket.starts_with("cellar-scale-"));
         Ok(RaftPeerNode {
             node: NodeId::new([local; 16])?,
@@ -45,11 +56,11 @@ impl Host {
         })
     }
 
-    pub fn store(&self) -> AmazonS3Builder {
+    pub fn store(&self) -> Result<AmazonS3Builder> {
         // Use the instance profile, including its expiring session token.
-        AmazonS3Builder::new()
+        Ok(AmazonS3Builder::new()
             .with_bucket_name(&self.bucket)
-            .with_region("us-west-2")
+            .with_region(self.region()?))
     }
 
     pub fn check(&self, capacity: &FleetCapacityAttestation) -> Result<()> {
