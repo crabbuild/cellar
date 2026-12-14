@@ -22,6 +22,7 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Scale-in failure headroom contract](#scale-in-failure-headroom-contract)
 - [Intact resize profile state](#intact-resize-profile-state)
 - [Workload leader balancing decision core](#workload-leader-balancing-decision-core)
 - [Fleet integration with archive recovery and log reclamation](#fleet-integration-with-archive-recovery-and-log-reclamation)
@@ -30,6 +31,31 @@ Start with these sections; subsequent entries retain their original source and e
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Scale-in failure headroom contract
+
+- [`raft_fleet/headroom.rs`](../../../../crates/cellar-logic/raft_fleet/headroom.rs)
+  adds the explicit availability contract from
+  [capacity and scaling](capacity-and-scaling.md). A scale request must name
+  `RebuildOneNode` (the default) or `QuorumOnly`; neither substitutes for the
+  other.
+- `RebuildOneNode` needs at least four nodes. Every final RF3 group must keep
+  quorum after any single host fails, and a legal replacement node must remain
+  in the final keep set. Otherwise it returns `InsufficientDomains` for the
+  first such host, even when free capacity would suffice. Examples are the
+  2/2/1 zone layout and four nodes on three hosts.
+- `QuorumOnly` permits three nodes. It still refuses a quorum loss and reports
+  each host whose loss cannot be repaired to RF3 without new capacity. Fewer
+  than three nodes is refused under both contracts.
+- The gate checks counts and failure domains only. Resource fit and the legal
+  execution path still come from the topology previews, and passing grants no
+  placement or membership authority. Inputs are bounded to 64 nodes and
+  10,000 groups, and an incomplete view is refused.
+- `headroom_tests.rs` covers `fleet_capacity_minimum_nodes` at the decision
+  boundary, plus the missing-zone, shared-host and input-bound cases.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: binding the contract to the scale-in operation record and preview, so
+  it is persisted with the request and rechecked before each evacuation.
 
 ## Intact resize profile state
 
@@ -61,8 +87,10 @@ Start with these sections; subsequent entries retain their original source and e
 - **Unverified.** Written without a permitted build; only `rustfmt` ran.
 - Open: persisting the record in the fleet catalog node table, the resize
   operation in `fleet_operation.rs`, exposure through the management API,
-  birth-cancellation tombstones, committed retirement, the scale-in oracles
-  and the `native_raft_fleet_capacity` target.
+  committed retirement, the scale-in oracles and the
+  `native_raft_fleet_capacity` target. The host already refuses delayed births
+  with `BirthCancelled` (see `fleet_enrollment_cancelled_birth`); FO-09 has not
+  yet reviewed its interaction with history-index reservations.
 
 ## Workload leader balancing decision core
 

@@ -4,6 +4,7 @@
 //! membership, resource-release or platform authority. Adapters must authenticate
 //! observations and atomically persist reservations before admitting work.
 
+mod headroom;
 mod health;
 mod ledger;
 mod profile;
@@ -11,6 +12,10 @@ mod repair;
 pub mod scale_in;
 mod topology;
 
+pub use headroom::{
+    assess_headroom, FailureHeadroom, HeadroomError, HeadroomNode, HeadroomReport, HeadroomView,
+    MAX_HEADROOM_GROUPS, MAX_HEADROOM_NODES,
+};
 pub use health::{HealthObservation, HealthPolicy, HealthTracker, NodeHealth};
 pub use ledger::{
     CapacityScope, LedgerError, LedgerPolicy, LedgerSnapshot, Materialization, PhysicalSample,

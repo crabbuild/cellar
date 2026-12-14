@@ -6392,6 +6392,7 @@
       ],
       "creates": [
         "crates/cellar-logic/raft_fleet/profile.rs",
+        "crates/cellar-logic/raft_fleet/headroom.rs",
         "crates/cellar/tests/native_raft_fleet_capacity.rs"
       ],
       "steps": [
