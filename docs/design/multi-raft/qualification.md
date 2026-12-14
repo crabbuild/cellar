@@ -110,7 +110,9 @@ Run every relevant cut with restart, leader change, and delayed duplicate comple
 - Mixed-owner restart, cold/disaster restore and broader long-outage recovery remain open.
 - The runners refuse other unimplemented fault scenarios and soak before creating workload resources.
 - `tools/perf/raft-performance.md` gives its current executable interface and qualification limits.
-- MR-15's concurrent `raft_history.py` checker and complete fault/result qualification remain future outputs.
+- `tools/perf/raft_history.py` checks a concurrent ledger offline against the reference model. It accepts overlapping per-cell invocations and unresolved commands, and refuses lost acknowledgements, stale strong reads, changed receipts and duplicated effects.
+- Its unit tests cover known-bad histories only. No runner emits overlapping per-cell invocations yet, and it has checked no runtime history.
+- MR-15's `native_raft_qualification` target and complete fault/result qualification remain future outputs.
 
 Required runner interface:
 

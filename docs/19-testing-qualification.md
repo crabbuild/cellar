@@ -37,7 +37,7 @@ runner can expire those leases. Concurrency inside each fixture stays enabled.
 The [PR workflow](../.github/workflows/ci.yml) runs one Linux job for formatting,
 module layout, documentation, native dependency policy, native test assignments,
 CLI and host Clippy, the decision-core and native-values unit tests, and the
-multi-Raft plan pins and scale-in models. A second Linux job runs the pure fleet
+multi-Raft plan pins, scale-in models and history oracle. A second Linux job runs the pure fleet
 models and the in-process Raft storage, transport, group-host and read suites.
 The split/merge, snapshot, transition and fault suites stay in the SDK
 qualification shards. Console changes also run the Chromium suite. A new commit cancels the previous run for

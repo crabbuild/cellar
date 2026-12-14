@@ -62,7 +62,7 @@ jobs:
         run: cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
       - name: Test the decision core and native values
         run: cargo test --locked -p cellar-logic -p cellar-native --lib -- --test-threads=1
-      - name: Check multi-Raft plan pins and scale-in models
+      - name: Check multi-Raft plan pins, scale-in models and history oracle
         run: |
           # The plan test compares anchored sources with the reviewed revision.
           # Squashed PR ancestry may be absent; fetch exactly that commit.
@@ -72,6 +72,7 @@ jobs:
           python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
           python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
           python3 docs/design/multi-raft/fleet-operations/scale_in_failures.py
+          python3 -m unittest discover -s tools/perf -p test_raft_history.py
 
   raft:
     if: github.event.action != 'closed'

@@ -164,7 +164,9 @@ The independent analyzer replays the serialized per-cell transitions and checks
 command sequence, result, scope, durability and query minimums. It reconciles
 every final replica and archive cut with the ledger and recomputes throughput
 and command/query quantiles. This is narrower than the MR-15 concurrent history
-checker. Overlapping per-cell histories refuse reconciliation. Ambiguous commands
+checker, `raft_history.py`, which takes the same `operations.jsonl` and an
+optional `replicas.json`. The runner does not invoke that checker.
+Overlapping per-cell histories refuse reconciliation. Ambiguous commands
 remain quarantined; only the explicit recovery scenario below can resolve them
 with additional evidence after measurement.
 
