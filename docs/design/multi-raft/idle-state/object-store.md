@@ -1,0 +1,280 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Object-store cost and durability
+
+Purpose: Reduce requests and retained bytes per durable cell while preserving the object store as Cellar's recovery and coordination backbone.
+
+**Proposed design at `3e6a39a71`.** Part of the [idle-state design](README.md)
+and its [implementation plan](implementation.md). This work applies to active
+RF3 groups as well as archived ranges. It introduces no external database.
+Cellar still owns each cell's SQLite state. Object storage holds archive data
+and authoritative coordination records. Their failure and cost profiles differ.
+
+## Decision
+
+Measure the complete bill first. Eliminate redundant background requests,
+pack newly committed entries, then build bounded, incremental checkpoints
+that can restore large groups. Keep small mutable authority records separate
+from immutable data. Make collection aware of every shared dependency.
+Evaluate cheaper storage classes last, using measured reads and restore times.
+
+Do not lower RF3, lengthen promised recovery windows, delay foreground S3
+receipts to fill a batch, or depend on an always-available cache. A Quorum
+acknowledgement retains its existing minority-failure guarantee. An S3
+acknowledgement still requires eligible independently verified coverage of
+the requested result. Neither a successful upload nor an observed index is
+that proof.
+
+### Findings that change the sizing plan
+
+| Current path | Consequence |
+| --- | --- |
+| [Tail append](../../../../crates/cellar/durability/raft/cell_groups/archive/tail.rs) iterates over captured entries, then writes the tail index. | One publication can cover many writes while still creating one object per distinct new entry. The earlier assumption of 0.01 PUT per mutation is unproven. |
+| [Upload](../../../../crates/cellar/durability/raft/cell_groups/archive/upload.rs) imports protected parent identities and [immutable creation](../../../../crates/cellar/durability/raft/cell_groups/archive/objects.rs) confirms conditional writes by exact GET. | Unchanged bytes can avoid a PUT. Reuse still incurs a confirming read. A lost response is ambiguous. Preserve both collision and integrity checks. |
+| [Checkpoint packing](../../../../crates/cellar/durability/raft/cell_groups/archive/checkpoint_packing.rs) already combines compatible wire fragments up to 64 KiB. | Merely batching the network dispatch changes latency without necessarily reducing request count. Separate physical object size from transfer fragment size. |
+| [Background verification reuse](../cell-groups/archive-verification-reuse.md) already checks bounded copies against held generations. Its 256-group observations identify registry, ownership and directory reads as important. | Instrument control traffic independently. Reused background verification cannot prove a foreground S3 output. |
+| [Collection](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs) marks protected dependencies and finishes listing before deleting candidates. | Larger graphs can increase LIST, metadata GET, RAM and cleanup costs. A complete mark and generation safety remain mandatory. |
+
+**The planned 200 × 100 MB group cannot be assumed to checkpoint today.**
+The [benchmark](../../../../tools/perf/raft_limits.rs) configures 256 MiB
+of transfer. The [archive pool](../../../../crates/cellar/durability/raft/cell_groups/archive/mod.rs)
+defaults to a 256 MiB checkpoint, 4,096 original fragments and a 1 MiB index.
+Its validation ceilings are 1 GiB, 65,536 fragments and 8 MiB respectively.
+A 20 GB payload alone would require at least 305,176 fragments at 64 KiB.
+The [upload graph](../../../../crates/cellar/durability/raft/cell_groups/archive/upload.rs)
+also defaults to 16,384 objects and caps at 65,536. A larger per-cell image
+quota does not resolve these independent limits. Add a preflight refusal
+and qualify the complete checkpoint, transfer, archive, mark and replay paths
+before the large-state or source-retirement stages.
+
+## Price the work
+
+Run the [offline model](object_cost.py) from the repository root. The second
+command prices illustrative monthly usage with 51,201 GiB-months, 1,000
+Tier 1 requests and 2,000 Tier 2 requests.
+
+```sh
+python3 -B docs/design/multi-raft/idle-state/object_cost.py
+python3 -B docs/design/multi-raft/idle-state/object_cost.py --usage 51201 1000 2000
+python3 -B -m doctest docs/design/multi-raft/idle-state/object_cost.py
+```
+
+Use [S3 Standard pricing](https://aws.amazon.com/s3/pricing/) as an example.
+The Oregon AWS Price List inputs checked on 2026-12-13 are $5 per million
+Tier 1 requests and $0.40 per million Tier 2 requests. Storage costs $0.023,
+$0.022 and $0.021 per GiB-month in successive bands starting at 0, 51,200
+and 512,000 GiB. Reprice using the deployment's region, account-wide tiers,
+provider contract and applicable request classes before making a decision.
+
+For one million independent 100 MB images and one **full fresh** payload pass,
+assume no sharing, compression, metadata, retries or framing. Round up per
+cell. Price one create and one confirming read per fresh object. The first
+row extrapolates today's packing unit beyond today's group limits.
+
+| Physical data object target | Objects per cell | Objects per pass | PUT + confirmation GET per pass |
+| --- | ---: | ---: | ---: |
+| 64 KiB | 1,526 | 1.526 billion | $8,240.40 |
+| 1 MiB | 96 | 96 million | $518.40 |
+| 4 MiB | 24 | 24 million | $129.60 |
+
+One logical copy costs about $2,100/month in storage alone. A full pass is
+an event, not a monthly cadence. Another independent read of all 1.526
+billion small objects would add $610.40 in requests. A repeated 4 MiB rewrite
+for a single changed page could waste bytes, RAM and verification time.
+Compare change patterns and pinned old generations before choosing a size.
+
+Two other sensitivities use a 730-hour month. Do not add them to an observed
+bill unless the work actually occurs.
+
+* At one operation per cell per hour and 20% mutations, 146 million distinct
+  new entries would cost $788.40/month for entry creates and confirmations.
+  At one operation per minute the same calculation gives $47,304/month.
+  Both assume one fresh entry per mutation and omit indexes, authority,
+  verification and recovery. Measure actual entries per command and retry
+  amplification. The earlier $232k fleet estimate included only a small PUT
+  allowance. Replace its assumptions with measured costs.
+* One extra GET every two seconds per group across 5,000 groups would cost
+  $2,628/month for a single observer. This is a hypothetical polling loop.
+  A scheduler interval does not imply any request occurred.
+
+Replace the baseline archive and request lines in the [fleet model](README.md#economic-gate)
+rather than adding the whole store cost twice. Include actual storage by
+class and version, incomplete uploads, LIST pages, copies, retrieval and
+minimum-duration charges, KMS calls, traffic, replication, verifier CPU,
+cache, scrubbing and restore capacity. Show costs per successful mutation,
+per quiet group-hour and per protected logical GB-month. Keep fixed catalog
+costs visible when there are zero writes.
+
+## Workstreams in implementation order
+
+### O1. Measure at the owner and provider boundaries
+
+Extend [MeasuredStore](../../../../crates/cellar/durability/raft/object_metrics.rs)
+and trace how [node startup](../../../../crates/cellar/node/raft_startup.rs),
+Fleet, admin clients, backup tools and verifiers construct their stores.
+The current wrapper times a GET through stream completion or drop and
+distinguishes requested and confirmed write bytes. It cannot see SDK retries
+and marks several operations, including listing and deletion, unavailable.
+
+* Attribute work at the owner to catalog/directory, registry/hold, checkpoint,
+  tail, confirmation, verification, payload, collection, scrub and restore.
+  Separate foreground, background and retry. Use a bounded set of labels.
+  Never export object paths, cell names or tenant IDs.
+* Count logical operations, actual provider attempts where observable,
+  outcomes including precondition failure and unknown completion, bytes
+  requested/sent/confirmed/consumed, dropped streams, listing pages and
+  multipart starts, parts, completions and aborts. Preserve the original
+  backend methods, ordering, conditional semantics and cancellation. Calibrate
+  against provider request categories and billed storage. Unseen calls and
+  missing billing periods remain unknown.
+* Report live unique and referenced bytes, obsolete pinned bytes by reason,
+  eligible garbage, unclassified objects, uncommitted reservations and
+  oldest age. Count an object once per actual location/version. Use protected
+  manifests for reachability and periodic inventory for billing reconciliation.
+  Never use a billing export to decide whether a key can be deleted.
+* Export phase deltas beside the [counter evidence](../../../../examples/ec2-counter/density.md).
+  Include enrollment, settled idle, mixed reads/writes, checkpoints, archive
+  drain, scale-in, outage catch-up, collection and a restore to empty disks.
+  Report quiet-time costs separately from initial writes and deferred cleanup.
+
+### O2. Remove unnecessary work before changing formats
+
+Keep a bounded dirty queue per node using the
+[existing controller](../../../../crates/cellar/durability/raft/cell_groups/controller/archive/mod.rs).
+Coalesce redundant notifications for the same history. Avoid requeueing
+unchanged clean work just to observe an unchanged index. Keep mandatory
+trust, revocation, registry reconciliation, hold retirement, scrub and
+discovery schedules. Rebuild pending work from durable state on restart.
+
+Schedule by the earliest of foreground demand, oldest uncovered deadline,
+byte or entry pressure, checkpoint/transfer demand and final drain. Prioritize
+S3 waiters immediately and use fair, bounded background concurrency. A
+controller timeout cannot abandon a physical producer or refund its permit.
+After a store outage, pace catch-up separately from foreground work and
+preserve the reserved progress budget.
+
+Share immutable reads only where the existing proof contract permits it.
+Keep the exact generation, digest, object kind, length and hold identity.
+Recheck required opening and closing observations, rehash bytes, bound
+retention and force full reads at the existing reuse horizon. No negative
+cache for authority. Never use stale control data for admission, skip a
+mandatory read after a conditional write or let a background proof settle
+a waiting output. Coalesce advisory polling first. Preserve fresh roster,
+catalog, directory, trust and fencing reads wherever required.
+
+### O3. Pack the committed tail
+
+In the archive writer, combine **already captured** contiguous entries of
+one immutable cut into a bounded object. Start experiments at 256 KiB and
+1 MiB or 128 entries, whichever binds first. Flush the final partial pack
+immediately. A single large entry follows the existing bounded single-entry
+path. Never wait for future writes to fill a pack. At 40 writes/group/hour
+in the light example the mean interarrival is 90 seconds. A 100-entry batch
+is an especially poor planning assumption there.
+
+Bind group history, registry and generation, ordered first and last index,
+term per entry, original lengths, offsets, entry digests, whole-pack digest
+and predecessor checkpoint identity in the authenticated graph. Validate
+exact coverage, length, ordering, overflow, gaps, overlaps and trailing bytes.
+Keep inherited immutable prefixes protected. Never append to an uploaded
+object or share it across independent registries.
+
+Read and verify the full bounded pack before exposing decoded entries. Replay
+the exact original entries through the existing deterministic apply path.
+A packed publication must yield identical manifest roots, membership, cell
+sequences and receipts. Preserve each waiter's admission boundary, requested
+cut, durability proof and original deadline. Test outcomes when one waiter
+expires or a later publication overtakes it. Measure requests **and** bytes
+per entry with sparse and bursty traffic. Skip packing where it loses.
+
+### O4. Stream large incremental checkpoints
+
+Preserve the existing 64 KiB wire fragment bound. Introduce a separate
+immutable storage container with deterministic cell-local boundaries.
+Compare 1 MiB and 4 MiB targets against the control. Keep complete cells
+separate where ownership requires it. Avoid global deduplication. A small
+change should retain every unchanged protected container in the same
+registry. Use a stable per-cell offset grid so a changed page does not
+repack later cells. Only trust exact dependencies permitted by the pending
+upload's protected parent. Preserve confirmation reads on inherited objects.
+
+Replace the single flat index with authenticated bounded pages. The root
+commits to the original cut, total bytes, part and cell counts, codec,
+ordered coverage and child digests. Validate the page fanout, depth, global
+limits, contiguous ranges and manifest association before installation.
+Stream a bounded number of verified containers through the current fragment
+receiver with backpressure. Do not allocate a group-sized buffer. Pin the
+source through physical completion. Charge encoded, decoded, staging,
+index traversal, replay and mark memory together. A paged index alone
+cannot fix the current source transfer or full-graph limits.
+
+Extend [checkpoint admission](../../../../crates/cellar/durability/raft/cell_groups/checkpoint/mod.rs),
+[graph verification](../../../../crates/cellar/durability/raft/cell_groups/archive/graph.rs),
+publication, reuse, learner seeding, restore and collection as one format
+contract. Prove worst-case bounds with sparse, incompressible and highly
+fragmented inputs, including simultaneous held generations. Maintain a
+complete bounded mark set, spilling authenticated sorted runs to funded
+scratch if needed. Refuse oversized inventories before publication. On a
+partial scan or failed merge, delete nothing. Profile compression separately
+only after packing, with explicit decompression limits and end-to-end hashes.
+
+### O5. Bound retained versions and collection cost
+
+Keep [registry holds and pending tickets](../../../../crates/cellar/durability/raft/cell_groups/archive/ownership/mod.rs)
+authoritative. Mark every selected head, held predecessor, in-flight parent,
+protected payload, backup and pending cold-restore reference. No last-copy
+deletion while a publication, unresolved output or recovery may depend on it.
+Preserve never-reused generations and the collector's revision watermark.
+Stage candidate keys only after the complete authenticated mark, finish
+listing before deletion and reconcile ambiguous outcomes. Bound maintenance
+by available headroom, garbage age and estimated reclaimable bytes. Avoid a
+full scan on each mutation or idle tick.
+
+Inventory noncurrent versions and abandoned multipart bytes separately.
+A delete marker alone may leave billable history. Permit expiration only on
+a separately scoped disposable prefix with proven ownership and no live
+dependencies. Never attach a blanket time-based rule to archive, registry,
+directory, catalog, recovery or payload prefixes. Keep control records,
+required heads and online recovery dependencies immediately readable.
+Evaluate colder classes only for independent backup copies after pricing
+minimum sizes, residence, retrieval, transition, key access and the full
+restore deadline.
+
+## Rollout and stop conditions
+
+O1 and O2 are independent of any cold service tier. Run O3 and O4 first in
+a disposable namespace using test data. Use explicit capability checks
+across every writer, reader, recovery tool and collector. Keep Cellar format
+markers at 1 with a hard cutover. Do not introduce legacy readers. Never
+expose an existing authoritative namespace to a new encoding without a
+separately approved verified cutover. Keep collection disabled on experimental
+outputs until O5 passes. Reserve enough disk and remote space for rehearsal.
+
+Run the same ledger and faults against the control and each candidate.
+Inject lost create and conditional-update replies, precondition conflicts,
+stale cache hits, cancellation mid-body, missing or corrupt fragments, old
+generation replay, GC during publication, concurrent restore, disk exhaustion
+and a provider outage. Include process restarts between every publication
+and retirement boundary. Assert identical acknowledged outcomes and replay
+roots, no unauthorized reads or premature release, no proof from an incomplete
+closure, and successful fresh-disk recovery for every accepted cut.
+
+Proposed economic gates for matched workloads:
+
+* O2 must halve avoidable idle request spend where a measurable idle floor
+  exists. When already quiet, preserve zero requests for that work class.
+* O3 must cut tail request spend by at least 50% on the burst profile with
+  no new intentional wait for sparse S3 mutations.
+* O4 must reduce full-pass payload requests by at least 90% for representative
+  100 MB cells, pass a 20 GB group through checkpoint, replay, seed, collection
+  and independent restore, and report changed bytes versus rewritten bytes.
+* Across all changes require lower total store cost at the target traffic mix,
+  no unbounded retention or backlog, no correctness regression and no more
+  than 10% p99 regression at the same offered load. Respect the existing
+  archive lag and recovery objectives. Reject any saving that transfers
+  more cost to restore, compute or local capacity than it removes.
+
+Disable optional scheduling first on regression. Retain uncertain tickets,
+holds and old sources, reconcile under the compatible binary and block new
+format publication until recovery succeeds. Never use an older binary to
+roll back a namespace carrying unsupported references.

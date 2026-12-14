@@ -10,6 +10,13 @@ durability mode, savings or fleet size is qualified here. See the
 
 ## Decision
 
+Treat [object-store efficiency](object-store.md) as a first-release
+workstream. The same store carries durable group data and coordination
+records even when every voter remains local. Measure control requests,
+archive writes, verification reads, retained generations and recovery costs
+alongside node usage. Preserve authority and proof boundaries without
+introducing an external database.
+
 Keep ordinary namespaces on three local voters (RF3). First measure the
 idle population, close disposable SQL state, drain checkpoint debt and
 reserve temporary disk by bounded concurrency. Use the existing park
@@ -117,6 +124,11 @@ for hosts in (120, 90, 60):
 | 9 | $180,828 | $51,243 |
 | 6 | $129,585 | $102,485 |
 
+These figures include one logical S3 copy for storage only. They exclude
+variable object operations. Replace the $2,100 allowance with the full
+[storage and request model](object-store.md#price-the-work), separately for
+each scenario. A reduction in hosts may increase remote traffic.
+
 At six hosts per fleet, 100 active groups plus 25 concurrent restored groups
 per fleet would place about 63 replicas per host. Losing one host in a zone
 could put all 125 on its surviving peer, or 2.5 TB of mean live state before
@@ -133,6 +145,11 @@ For the proposed 20% savings gate, additional monthly costs must stay below
 about $4,829 at 90 hosts or $56,071 at 60 hosts. Compare at identical traffic
 and recovery objectives, including partially occupied fleets. Reject
 transitions that save no provisioned capacity.
+
+The proposed 20 GB group exceeds the current checkpoint and archive limits.
+Treat it as a qualification target. Require bounded streaming, authenticated
+index pages and fresh-disk recovery before using it for fleet admission.
+See [checkpoint constraints](object-store.md#findings-that-change-the-sizing-plan).
 
 ## First release path with local RF3
 

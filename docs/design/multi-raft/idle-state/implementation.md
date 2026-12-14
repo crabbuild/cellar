@@ -32,6 +32,28 @@ environment parsing confined to the CLI. Names below describe proposed work.
 | 9. Rehearse restore without deleting sources | 8 | Recovery and operations. Extend [managed recovery](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/mod.rs) for the new owner. Build isolated restore verification, local replacement and authorized asynchronous restore with bounded queues. | Restore from remote storage with no source reads. Prove exact roots and receipts and a single activation. Exercise interrupted seals and an unavailable archive with the source held. |
 | 10. Retire in a disposable fleet | 9 | Fleet and storage. Integrate [source cleanup](../../../../crates/cellar/durability/raft/cell_groups/source_reclaim.rs), accounting, archive collection, scrub and catalog disaster recovery. | Verify irreversible fencing, physical refunds and repeated remote-only restore on fresh nodes. Recover the catalog and holds independently. Pass all release gates before a tenant canary. |
 
+## Object-store implementation track
+
+Run the [object-store workstreams](object-store.md#workstreams-in-implementation-order)
+alongside local cost reduction. These changes apply even if step 7 rejects
+an archived service class. Keep the small-state control runnable independently.
+
+| Step | Start after | Owner and merge requirement |
+| --- | --- | --- |
+| O1. Attribute storage and request spend | With step 1 | Store adapters and performance tooling. Test transparent forwarding, partial reads, pagination, retries, unknown outcomes and unavailable measurements. Reconcile a complete isolated billing interval. |
+| O2. Reduce quiet control traffic | O1 and step 2 | Controller and Fleet. Replay the idle trace with fresh authority checks, bounded polling and recovery after dropped notifications. Run both proof modes. |
+| O3. Pack captured entries | O1 and step 2 | Archive writer and replay. Compare identical cuts for bursty and sparse traffic, including S3 waiters and interrupted uploads. Keep the experimental format isolated. |
+| O4. Stream larger checkpoints | O1 and step 5 | Checkpoint, transfer and archive owners. Preflight all independent limits. Prove bounded source, receiver, index traversal, inherited-object protection and identical reconstruction. |
+| O5. Reconcile retained objects | O4 and every enabled format change | Registry and collection owners. Prove marks, holds and restart safety with delayed deletes, versioned objects and pending publications before enabling disposal. |
+
+O3 can be rejected independently if traffic rarely batches. Require O4 and
+O5 in an isolated single-group rehearsal before the representative stage,
+large-state rollout of step 6 or step 7. Run the full
+[object-store gates](object-store.md#rollout-and-stop-conditions) on the
+representative population before expansion. Compare against the existing
+format only where it can admit the data. For larger sizes report absolute
+results and a separately labeled analytical baseline.
+
 ## First change and evidence format
 
 Use the fixed five-node run as a control. Add a periodic, bounded aggregate
@@ -48,6 +70,7 @@ sampling CPU and missing intervals. A missing observation is unknown.
 | Host | Process RSS, CPU, descriptors, resident activations, queue waits, tick traffic, open and wake counts, per-pool high-water and refusal reasons |
 | Storage | Apparent logical bytes, allocated filesystem blocks, unique retained extent bytes, object/root/reference counts, workspace and WAL high-water, pinned old generations, log bytes and segments, staging, orphan and quarantine debt |
 | Progress | Persisted, committed, applied, durable, archived and checkpoint positions by history in private evidence. Export backlog bytes, oldest age, advancement rate and floor owner. Never compare indexes across histories. |
+| Object store | Tier 1 and Tier 2 requests by owner, confirmation and proof reads, API calls versus provider attempts, byte-hours by class/version, dirty bytes versus rewritten bytes, oldest uncollected generation and unknown costs |
 | Restore | Slots free by zone, queue wait, transferred and verified bytes, GET/PUT counts, restore duration, first successful linearizable read, activation failures and repair delay |
 | Economics | Actual node-hours, allocated volume-hours, provisioned IOPS/throughput, archive byte-hours, requests, cross-zone and public traffic, extra verifier capacity, cost per logical GB-month and per idle cell-hour |
 
@@ -108,6 +131,7 @@ by this plan.
 | --- | --- | --- |
 | Local | Mock clocks, tiny bounded stores, RF3 native fixtures | Can the implementation reconcile faults and enforce every bound? |
 | Control | Existing 50,000 tiny counters, 50 groups, five hosts | Did checkpoint progress, activation cost and idle resource use improve at the recorded density? |
+| Archive rehearsal | One group, increasing from a small admissible control to 200 independent 100 MB images | Verify checkpoint, transfer to a learner, publication, GC and independent empty-disk restore. Record the first refusal at each unchanged legacy bound. |
 | Representative | 2,000 × 100 MB, 10 groups of 200, 200 GB logical, RF3 | Do real multi-extent images recover, compact and fit? Repeat at 100 and 250 cells per group with size skew. |
 | Resize | 10,000 × 100 MB, 50 groups, 1 TB logical, 5 → 10 → 5 nodes | Can the runtime sustain measured load, move voters, terminate evacuated hosts and wake safely? Use an explicit distinct-zone profile when testing zone loss. |
 | Fleet | 100,000 × 100 MB, 500 groups, 12 nodes in three zones | Compare 12, 9 and 6 hosts only where measured eligibility and capacity allow. Exercise simultaneous restore, repair and a failed host in one zone. |
@@ -200,8 +224,10 @@ cargo nextest run --locked -p cellar-logic --test raft_fleet_ledger --test raft_
 cargo nextest run --locked -p cellar-ltx --test extent_store --test extent_workspace_admission
 cargo nextest run --locked -p cellar-main --test-threads=1 \
   --test native_cell_groups_hibernate --test native_cell_groups_archive_controller \
+  --test native_cell_groups_archive --test native_cell_groups_snapshot \
   --test native_cell_groups_disaster --test native_cell_groups_transition_service \
   --test native_raft_fleet_permits
+python3 -B -m doctest docs/design/multi-raft/idle-state/object_cost.py
 python3 -B -m unittest discover -s examples/ec2-counter
 python3 -B -m unittest discover -s tools/perf -p 'test_raft_fleet*.py'
 ```

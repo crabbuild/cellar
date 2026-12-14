@@ -1514,6 +1514,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/idle-state/object-store.md",
+      "title": "Object-store cost and durability",
+      "summary": "Reduce requests and retained bytes per durable cell while preserving the object store as Cellar's recovery and coordination backbone.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/implementation-history.md",
       "title": "Multi-Raft implementation history",
       "summary": "Preserve source-pinned component observations and original qualification limits from the former package overview.",
