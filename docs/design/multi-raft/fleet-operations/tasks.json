@@ -6373,7 +6373,7 @@
     {
       "id": "FO-09",
       "title": "Account for cell lifecycle and safe desired capacity",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FO-08"
       ],
@@ -6391,6 +6391,7 @@
         "crates/cellar/application/consensus/resources.rs"
       ],
       "creates": [
+        "crates/cellar-logic/raft_fleet/profile.rs",
         "crates/cellar/tests/native_raft_fleet_capacity.rs"
       ],
       "steps": [

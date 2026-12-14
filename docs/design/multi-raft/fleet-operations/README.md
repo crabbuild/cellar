@@ -17,8 +17,7 @@ The [task inventory](tasks.json) records these package boundaries:
 | Packages | Status | Delivery boundary |
 | --- | --- | --- |
 | FO-01–FO-03 | DONE | Conditional intent, membership permits, trusted enrollment |
-| FO-04–FO-08, FO-10 | IN_PROGRESS | Redistribution, workload-aware leader balancing, reconciliation, maintenance, operator controls, and qualification |
-| FO-09 | TODO | Safe desired capacity |
+| FO-04–FO-10 | IN_PROGRESS | Redistribution, workload-aware leader balancing, reconciliation, maintenance, operator controls, safe desired capacity and resize, and qualification |
 
 Keep the capability default-off until FO-10 passes. Delivered intact maintenance and local fault checks do not complete the full fleet contract.
 

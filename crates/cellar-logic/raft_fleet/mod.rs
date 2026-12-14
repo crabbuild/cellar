@@ -6,6 +6,7 @@
 
 mod health;
 mod ledger;
+mod profile;
 mod repair;
 pub mod scale_in;
 mod topology;
@@ -14,6 +15,10 @@ pub use health::{HealthObservation, HealthPolicy, HealthTracker, NodeHealth};
 pub use ledger::{
     CapacityScope, LedgerError, LedgerPolicy, LedgerSnapshot, Materialization, PhysicalSample,
     Reservation, ResourceCharge, ResourceKind, ResourceLedger, Resources, SampleAttribution,
+};
+pub use profile::{
+    BootObservation, BootOutcome, NodeProfile, PendingResize, ProfileError, ProfileRecord,
+    ResizePhase, RetainedFit,
 };
 pub(crate) use repair::rank_group;
 pub use repair::{select_isolated_repair, GroupRepairPlacement, IsolatedRepairView};

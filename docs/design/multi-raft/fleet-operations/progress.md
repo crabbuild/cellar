@@ -22,6 +22,7 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Intact resize profile state](#intact-resize-profile-state)
 - [Workload leader balancing decision core](#workload-leader-balancing-decision-core)
 - [Fleet integration with archive recovery and log reclamation](#fleet-integration-with-archive-recovery-and-log-reclamation)
 - [Deployed single-node recovery restores RF3 under writes](#deployed-single-node-recovery-restores-rf3-under-writes)
@@ -29,6 +30,39 @@ Start with these sections; subsequent entries retain their original source and e
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Intact resize profile state
+
+- FO-09 moves to `IN_PROGRESS` with the pure resize state in
+  [`raft_fleet/profile.rs`](../../../../crates/cellar-logic/raft_fleet/profile.rs).
+  Scale-in feasibility, the final keep-set and staged peaks already exist in
+  the topology planner. FO-08 remains in progress, so FO-09 cannot complete
+  until it does.
+- A target profile is a request. While a resize is pending the node takes no
+  new work, and its ceiling is the componentwise minimum of the accepted and
+  target limits. A reduction therefore applies before new work arrives, and an
+  increase grants nothing yet.
+- A reduction must fit the retained physical high water plus reserves at
+  admission, and again after the owned stop joins the old process's work.
+  Otherwise it returns `RetainedStateCapacity` and keeps the original limits.
+- Every transition advances the node-operation epoch. Fit assessments and
+  work admissions bind to an epoch, so a stale one cannot bypass a newer
+  ceiling.
+- After the stop, only an observed boot ends the resize. The target becomes
+  effective only when the same engine boots at a newer generation with the
+  target digest, observed limits and CPU covering the target, passed host
+  validation and persistent fit. A boot under the original profile reverts.
+  Any other boot stays excluded and counts as failed. More CPU or larger
+  observed limits never raise capacity above the accepted declaration.
+- `profile_tests.rs` covers `fleet_capacity_profile_before_observation`,
+  `fleet_capacity_vertical_reduction_retained`,
+  `fleet_capacity_resize_failed_boot` and
+  `fleet_capacity_heterogeneous_profile` at the decision boundary.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: persisting the record in the fleet catalog node table, the resize
+  operation in `fleet_operation.rs`, exposure through the management API,
+  birth-cancellation tombstones, committed retirement, the scale-in oracles
+  and the `native_raft_fleet_capacity` target.
 
 ## Workload leader balancing decision core
 
