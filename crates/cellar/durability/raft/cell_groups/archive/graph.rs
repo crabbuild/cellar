@@ -185,21 +185,4 @@ impl Graph {
         }
         Ok(graph)
     }
-
-    pub async fn verify(
-        &self,
-        archive: &CellGroupArchive,
-        limits: CellGroupArchiveTailLimits,
-    ) -> Result<()> {
-        for key in &self.objects {
-            archive
-                .get(
-                    key.kind.name(),
-                    &key.object,
-                    key.kind.limit(archive, limits),
-                )
-                .await?;
-        }
-        Ok(())
-    }
 }

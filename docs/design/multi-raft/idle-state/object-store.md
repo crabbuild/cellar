@@ -155,6 +155,56 @@ to the whole bucket.
 
 ### O2. Remove unnecessary work before changing formats
 
+**First implementation.** The [collector](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs)
+uses the fresh, hash-checked root, tail index and checkpoint index reads
+performed by [graph expansion](../../../../crates/cellar/durability/raft/cell_groups/archive/graph.rs)
+in the same mark. It then reads and verifies every distinct chunk and entry
+in the union. Each new inventory starts from a fresh protection observation.
+No bytes cross scan boundaries. Shared indexes can still be read once per
+root during expansion. Only the redundant final metadata pass is removed.
+
+The [controller](../../../../crates/cellar/durability/raft/cell_groups/controller/archive/mod.rs)
+ignores a late root-persistence notification when the same history already
+has an observed application at least that far along and the published index
+covers that application. This changes scheduling only. Existing queued work,
+checkpoint installs, retries, predecessor retirement and foreground proof
+requests retain their own triggers. No savings from notification coalescing
+are included below.
+
+#### Local collection measurement
+
+The [two-generation fixture](../../../../crates/cellar/tests/support/cell_group_archive_publication.rs)
+keeps a pending child on the old parent while another publisher advances.
+In each storage mode the test store counted calls from immediately before
+`begin_collection` through its return, before polling the inventory stream.
+Both modes produced the same counts with the original and revised collector.
+
+| Logical GETs per mark | Original | Revised |
+| --- | ---: | ---: |
+| Registry identity and state | 2 | 2 |
+| Roots, tail indexes and checkpoint indexes | 12 | 6 |
+| Leaf dependencies | 7 | 7 |
+| Total | 21 | 15 |
+
+This saves six GETs (28.6%) for this fixture. The general saving is one GET
+per distinct metadata key in the mark. A large graph dominated by leaves
+will see a smaller percentage. The test checks one immutable GET per protected
+key in this fixture and corrupts the old root between inventories to verify
+that the next mark refuses deletion. It also exercises releasing the pending
+parent between scan turns. The measurement excludes LIST, deletion, writes,
+provider retries, other background work and billed storage.
+
+Run the focused comparison with the same fixture on both collectors. For
+the original collector, capture the printed counts before the single-read
+assertion, which intentionally rejects that behavior.
+
+```sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_archive \
+  --test-threads=1 --success-output immediate archive_gc_retains_holds_and_pending_parents
+```
+
+#### Remaining work
+
 Keep a bounded dirty queue per node using the
 [existing controller](../../../../crates/cellar/durability/raft/cell_groups/controller/archive/mod.rs).
 Coalesce redundant notifications for the same history. Avoid requeueing

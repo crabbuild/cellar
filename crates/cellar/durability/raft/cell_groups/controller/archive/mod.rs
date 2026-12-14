@@ -272,6 +272,17 @@ impl CellGroupController {
     }
 }
 
+// A scheduling hint scoped to one registered history. It grants no proof.
+fn coalesces_persistence(
+    applied: Option<LogIndex>,
+    published: Option<LogIndex>,
+    persisted: LogIndex,
+) -> bool {
+    applied
+        .zip(published)
+        .is_some_and(|(seen, covered)| persisted <= seen && seen <= covered)
+}
+
 struct Entry {
     execution: ControllerExecution,
     registration: CellGroupArchiveRegistration,
@@ -469,6 +480,18 @@ impl Manager {
         );
         self.queue.enqueue(group);
         Ok(())
+    }
+
+    pub fn root_persisted(&mut self, group: GroupHistory, index: LogIndex) {
+        // An archive drive can itself flush a lazy root. Its notification
+        // can arrive after publication has already observed that application.
+        // Leave existing work, including proofs and retirement, untouched.
+        let Some(entry) = self.entries.get(&group) else {
+            return;
+        };
+        if !coalesces_persistence(entry.latest_applied, entry.published_index, index) {
+            self.applied(group, index);
+        }
     }
 
     pub fn applied(&mut self, group: GroupHistory, index: LogIndex) {

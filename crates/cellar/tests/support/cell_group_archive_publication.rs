@@ -616,10 +616,49 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         max_scan_objects: 1,
         max_delete_objects: 1,
     };
+    // The prior inventory cannot supply metadata to the next one. Damage
+    // the pending parent's root between scans, then restore its exact bytes.
+    let bytes = s.remote.inner.get(&first_root).await?.bytes().await?;
+    let mut corrupt = bytes.to_vec();
+    corrupt[0] ^= 0x80;
+    let deletes = s.remote.deletes.load(Ordering::Acquire);
+    s.remote.inner.put(&first_root, corrupt.into()).await?;
+    assert!(s.collect().await.is_err());
+    assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+    s.remote.inner.put(&first_root, bytes.into()).await?;
+
+    s.remote.object_gets.lock().unwrap().clear();
+    let start = s.remote.gets.load(Ordering::Acquire);
     let scan = s
         .gc_registry
         .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
         .await?;
+    let verified = {
+        let reads = s.remote.object_gets.lock().unwrap();
+        let total = s.remote.gets.load(Ordering::Acquire) - start;
+        let immutable: usize = reads.values().sum();
+        let mut metadata = 0;
+        for kind in ["/roots/", "/tails/", "/indexes/"] {
+            let calls: usize = reads
+                .iter()
+                .filter(|(key, _)| key.as_ref().contains(kind))
+                .map(|(_, count)| count)
+                .sum();
+            assert!(calls >= 2, "missing protected {kind}");
+            metadata += calls;
+        }
+        eprintln!(
+            "archive mark rooted={rooted} gets={total} immutable={immutable} metadata={metadata} unique={}",
+            reads.len()
+        );
+        assert_eq!(
+            immutable,
+            reads.len(),
+            "redundant immutable GET during mark"
+        );
+        assert_eq!(total - immutable, 2, "identity and registry reads");
+        reads.len()
+    };
     let CellGroupArchiveCollectionProgress::Pending(mut scan) =
         scan.scan_next(&s.gc_domain).await?
     else {
@@ -637,6 +676,7 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
             CellGroupArchiveCollectionProgress::Complete(report) => break report,
         }
     };
+    assert_eq!(verified, pinned.protected_objects);
     assert!(pinned.scanned_objects > 1);
     assert!(
         s.remote.get(&first_root).await.is_ok(),

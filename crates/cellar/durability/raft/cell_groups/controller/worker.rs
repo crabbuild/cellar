@@ -576,7 +576,7 @@ impl Worker {
                             self.progress.send_replace(());
                         }
                         CellGroupEffect::RootPersisted { manifest } => {
-                            self.archives.applied(group, manifest.position().index);
+                            self.archives.root_persisted(group, manifest.position().index);
                             self.progress.send_replace(());
                         }
                         CellGroupEffect::CheckpointPublished { manifest } => {
