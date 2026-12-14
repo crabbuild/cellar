@@ -554,6 +554,42 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/cloud-neutral-deployment/README.md",
+      "title": "Cloud-neutral Cellar deployment for Crab Actions",
+      "summary": "Deploy the same application and native sandbox workload independently on AWS, GCP and Azure, with Crab Actions as the first consumer.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/cloud-neutral-deployment/autoscaling.md",
+      "title": "Compute and sandbox autoscaling across AWS, GCP and Azure",
+      "summary": "Specify the capacity calculation, node lifecycle, cloud mutations and recovery rules for elastic Cellar sandbox runners serving Crab Actions.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/cloud-neutral-deployment/implementation.md",
+      "title": "Phased implementation plan for cloud-neutral Cellar deployment",
+      "summary": "Sequence a Crab Actions pilot, reusable compute contracts, and independent AWS, GCP and Azure sandbox autoscaling qualification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/cloudflare-counter-latency.md",
       "title": "Cloudflare counter latency qualification",
       "summary": "Record resident retirement admission correctness, measured counter latency gains, proxy-path comparisons, and qualification limits.",
