@@ -74,6 +74,22 @@ class CounterTests(unittest.TestCase):
                 soak(self.root)
             load.assert_called_once()
 
+    def test_unpaced_repeat_starts_from_the_completed_soak(self):
+        self.put('in.placement', dict(windows=[dict(memberships=self.members)],
+                                      operation=dict(converged=True)))
+        self.put('soak.metrics', dict(values=[4]*20))
+        self.put('soak.verified', [{}]*60)
+        with patch('soak.check_values'), patch('soak.run') as load:
+            with self.assertRaises(FileNotFoundError):
+                soak(self.root, 'repeat')
+            load.assert_not_called()
+            self.put('soak.public', dict(phase='soak'))
+            load.return_value = dict(values=[5]*20, mutate=dict(count=20),
+                                     read=dict(count=20), elapsed_s=60)
+            soak(self.root, 'repeat')
+            self.assertEqual(load.call_args.args[1:4], ('repeat', 60, [4]*20))
+            self.assertEqual(load.call_args.kwargs['pair_interval_s'], 0)
+
     def test_soak_rejects_stalled_cell_even_if_total_matches(self):
         self.put('in.placement', dict(windows=[dict(memberships=self.members)],
                                       operation=dict(converged=True)))
