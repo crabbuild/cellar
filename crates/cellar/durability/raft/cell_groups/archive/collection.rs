@@ -145,8 +145,9 @@ impl CellGroupArchiveRegistry {
         {
             return Err(CellGroupArchiveError::Limit);
         }
+        let purpose = crate::raft::object_attribution::ReadPurpose::Collection;
         domain
-            .run(async {
+            .run(purpose.during(async {
                 let retained = owners.admit()?;
                 // Hashing entry objects needs the same bounded byte windows as tail
                 // verification. This lease does not construct a physical replay.
@@ -210,7 +211,7 @@ impl CellGroupArchiveRegistry {
                     report,
                     _retained: retained,
                 }))
-            })
+            }))
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }

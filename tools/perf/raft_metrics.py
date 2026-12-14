@@ -200,9 +200,15 @@ ROOT_SETTLE_COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
     'sql_invocation_writer_resumes',
 ) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
 OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
-COUNTERS = ROOT_SETTLE_COUNTERS + (
+REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
+OBJECT_FAMILIES = ('catalog', 'directory', 'registry', 'checkpoint', 'tail', 'payload', 'other')
+OBJECT_SUBSETS = ('object_confirmation_reads', 'object_verification_reads', 'object_collection_reads',
+                  'object_restore_reads', 'object_background_starts', 'object_foreground_starts')
+COUNTERS = REQUEST_COUNTERS + tuple(
+    f'object_{family}_{verb}' for family in OBJECT_FAMILIES for verb in ('reads', 'writes')
+) + OBJECT_SUBSETS
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -268,6 +274,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
            (APPLY_PHASE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (ROOT_SETTLE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
+           (OPERATIONS, REQUEST_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

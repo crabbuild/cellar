@@ -38,6 +38,7 @@ async fn conditional_writes_and_streamed_reads_keep_actual_outcomes() -> anyhow:
     let store = wrap(
         Arc::new(object_store::memory::InMemory::new()),
         registry.clone(),
+        String::new(),
     );
     let key = Path::from("value");
     let created = store
@@ -127,6 +128,7 @@ async fn listing_counts_calls_separately_from_delivered_objects() -> anyhow::Res
     let store = wrap(
         Arc::new(object_store::memory::InMemory::new()),
         registry.clone(),
+        String::new(),
     );
     let first = Path::from("a");
     let second = Path::from("b");
@@ -208,6 +210,7 @@ async fn unmeasured_store_operation_preserves_result_and_marks_evidence_unavaila
     let store = wrap(
         Arc::new(object_store::memory::InMemory::new()),
         registry.clone(),
+        String::new(),
     );
     let a = Path::from("a");
     let b = Path::from("b");
@@ -306,7 +309,11 @@ impl ObjectStore for Overrides {
 #[tokio::test]
 async fn observation_preserves_backend_method_overrides() -> anyhow::Result<()> {
     let (domain, registry) = setup().await?;
-    let store = wrap(Arc::new(Overrides::default()), registry.clone());
+    let store = wrap(
+        Arc::new(Overrides::default()),
+        registry.clone(),
+        String::new(),
+    );
     let key = Path::from("key");
     store
         .put_opts(
@@ -364,6 +371,58 @@ async fn observation_preserves_backend_method_overrides() -> anyhow::Result<()> 
         })
     ));
     assert!(!registry.snapshot().available);
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attribution_is_bounded_and_scoped_to_the_polled_future() -> anyhow::Result<()> {
+    use super::super::object_attribution::{publication, ReadPurpose};
+    let (domain, registry) = setup().await?;
+    let store = wrap(
+        Arc::new(object_store::memory::InMemory::new()),
+        registry.clone(),
+        "tenant/".into(),
+    );
+    let archive = "tenant/raft/c/n/cell-group-archives/domain/history";
+    let generation = format!("{archive}/registries/id/generations/4");
+    for (family, key) in [
+        ("catalog", "tenant/namespaces/n/root".into()),
+        ("directory", "tenant/raft/c/nodes/id/pin".into()),
+        ("registry", format!("{archive}/ownership/registry")),
+        ("checkpoint", format!("{generation}/chunks/hash")),
+        ("tail", format!("{generation}/entries/hash")),
+        (
+            "payload",
+            "tenant/raft/c/n/cell-payloads-1/ownership/id".into(),
+        ),
+        ("other", "outside/raft/c/nodes/id/view".into()),
+    ] {
+        let path = Path::from(key);
+        publication(true, store.put(&path, Bytes::from_static(b"value").into())).await?;
+        publication(false, ReadPurpose::Confirmation.during(store.get(&path)))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(counter(&registry, &format!("object_{family}_reads")), 1);
+        assert_eq!(counter(&registry, &format!("object_{family}_writes")), 1);
+    }
+    let path = Path::from("tenant/namespaces/n/cell-groups/head");
+    let (left, right) = futures_util::join!(
+        ReadPurpose::Collection.during(store.head(&path)),
+        ReadPurpose::Restore.during(store.head(&path))
+    );
+    assert!(left.is_err() && right.is_err());
+    assert_eq!(counter(&registry, "object_directory_reads"), 3);
+    assert_eq!(counter(&registry, "object_collection_reads"), 1);
+    assert_eq!(counter(&registry, "object_restore_reads"), 1);
+    for name in [
+        "object_confirmation_reads",
+        "object_background_starts",
+        "object_foreground_starts",
+    ] {
+        assert_eq!(counter(&registry, name), 7);
+    }
     domain.shutdown().await;
     Ok(())
 }

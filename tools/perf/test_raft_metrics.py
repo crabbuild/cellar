@@ -262,7 +262,7 @@ class ReclamationVocabulary(unittest.TestCase):
             delta(old, observation(stamp=2))
         after = observation(stamp=2)
         after['operations'][-2]['started'] = '4'
-        after['counters'][-1]['value'] = '37'
+        next(c for c in after['counters'] if c['name'] == 'object_list_entries')['value'] = '37'
         changes = delta(observation(), after)
         self.assertEqual(changes['operations']['object_list']['started'], 4)
         self.assertEqual(changes['counters']['object_list_entries'], 37)

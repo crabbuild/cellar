@@ -909,7 +909,7 @@ impl Manager {
         tracing::debug!(target: "cellar::raft::group_archive", node = ?runtime.log().limits().node,
                 group = ?group.group, stage = "launch", waiters = count);
         settlement::prune(&mut waiters, now);
-        let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(async move {
+        let work = async move {
             // Jobs cover only persisted roots. A refused request leaves the
             // lazily applied root to the owner's idle tick flush; failures
             // surface through the job's own runtime reads.
@@ -1042,7 +1042,10 @@ impl Manager {
                 coverage: completed_coverage,
                 capacity_wait: capacity.take(),
             }
-        });
+        };
+        let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(
+            crate::raft::object_attribution::publication(background, work),
+        );
         if lane == PublicationLane::Foreground {
             self.foreground_group = Some(group);
             self.foreground_job = Some(publication);

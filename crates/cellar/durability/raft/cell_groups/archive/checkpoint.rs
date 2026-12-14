@@ -138,8 +138,9 @@ impl CellGroupArchiveUpload {
         F: FnMut(wire::Chunk) -> Fut + Send,
         Fut: std::future::Future<Output = Result<()>> + Send,
     {
+        let purpose = crate::raft::object_attribution::ReadPurpose::Restore;
         domain
-            .run(async {
+            .run(purpose.during(async {
                 let permit = self.admit()?;
                 self.registry().pending(&self.ticket()).await?;
                 self.allows_object(super::graph::Kind::Indexes, &reference.object())?;
@@ -159,7 +160,7 @@ impl CellGroupArchiveUpload {
                 }
                 self.registry().pending(&self.ticket()).await?;
                 Ok(())
-            })
+            }))
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }

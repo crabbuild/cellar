@@ -21,11 +21,17 @@ use std::{
 pub(crate) fn wrap(
     store: Arc<dyn ObjectStore>,
     performance: Arc<Registry>,
+    prefix: String,
 ) -> Arc<dyn ObjectStore> {
-    Arc::new(MeasuredStore { store, performance })
+    Arc::new(MeasuredStore {
+        store,
+        performance,
+        prefix,
+    })
 }
 
 struct MeasuredStore {
+    prefix: String,
     store: Arc<dyn ObjectStore>,
     performance: Arc<Registry>,
 }
@@ -96,6 +102,17 @@ impl<T> Stream for ObservedStream<T> {
 }
 
 impl MeasuredStore {
+    fn start(&self, path: &Path, operation: Operation) -> Timer {
+        let timer = self.performance.timer(operation);
+        super::object_attribution::start(
+            &self.performance,
+            &self.prefix,
+            path,
+            matches!(operation, Operation::ObjectGet),
+        );
+        timer
+    }
+
     fn listing(
         &self,
         source: BoxStream<'static, object_store::Result<ObjectMeta>>,
@@ -147,12 +164,12 @@ impl MeasuredStore {
 #[async_trait::async_trait]
 impl ObjectStore for MeasuredStore {
     async fn get(&self, path: &Path) -> object_store::Result<GetResult> {
-        let timer = self.performance.timer(Operation::ObjectGet);
+        let timer = self.start(path, Operation::ObjectGet);
         self.read_result(self.store.get(path).await, timer, false)
     }
 
     async fn put(&self, path: &Path, payload: PutPayload) -> object_store::Result<PutResult> {
-        let timer = self.performance.timer(Operation::ObjectPutOverwrite);
+        let timer = self.start(path, Operation::ObjectPutOverwrite);
         let bytes = payload.content_length() as u64;
         self.performance
             .increment(Counter::ObjectPutRequestedBytes, bytes);
@@ -166,7 +183,7 @@ impl ObjectStore for MeasuredStore {
     }
 
     async fn head(&self, path: &Path) -> object_store::Result<ObjectMeta> {
-        let timer = self.performance.timer(Operation::ObjectGet);
+        let timer = self.start(path, Operation::ObjectGet);
         self.performance.increment(Counter::ObjectHeadRequests, 1);
         let result = self.store.head(path).await;
         finish(&self.performance, timer, &result);
@@ -178,7 +195,7 @@ impl ObjectStore for MeasuredStore {
         path: &Path,
         range: std::ops::Range<u64>,
     ) -> object_store::Result<Bytes> {
-        let timer = self.performance.timer(Operation::ObjectGet);
+        let timer = self.start(path, Operation::ObjectGet);
         let result = self.store.get_range(path, range).await;
         if let Ok(bytes) = &result {
             self.performance
@@ -209,7 +226,7 @@ impl ObjectStore for MeasuredStore {
             PutMode::Update(_) => Operation::ObjectPutUpdate,
             PutMode::Overwrite => Operation::ObjectPutOverwrite,
         };
-        let timer = self.performance.timer(operation);
+        let timer = self.start(path, operation);
         let bytes = payload.content_length() as u64;
         self.performance
             .increment(Counter::ObjectPutRequestedBytes, bytes);
@@ -223,7 +240,7 @@ impl ObjectStore for MeasuredStore {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let timer = self.performance.timer(Operation::ObjectGet);
+        let timer = self.start(path, Operation::ObjectGet);
         let head = options.head;
         if head {
             self.performance.increment(Counter::ObjectHeadRequests, 1);
