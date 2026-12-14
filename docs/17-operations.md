@@ -46,6 +46,16 @@ Keep ready, non-draining successor capacity available until donors finish;
 stopping every node as a donor can leave the final node waiting for adoption.
 An incomplete handoff report still requires ordinary recovery.
 
+When `shutdown_handoff_stalled` reports quiescing cells, check each
+`drainPins` row's `evictionRefusal` and `alarmFiring` in the actor snapshot.
+The refusal comes from the same admission check the drain uses. A row can
+report `alarm_uncovered` even with no active requests or sockets. A firing
+alarm must settle first. An armed alarm needs a durable wake entry for the
+successor. A local-only node without replication cannot establish that
+coverage. Use `Preserve` for a restart of the same local owner. Use a
+replicated fleet with a live successor to exercise `Handoff`. Never clear
+application work just to make the drain succeed.
+
 For `Preserve`, the drained cells publish their final per-cell database positions
 before the node log checks whether it can seal. A durable bundle alone does not
 prove that the per-cell layout can restore those writes. The clean-reload
@@ -61,6 +71,10 @@ log_quiesced && local_durability_closed
 !drain_timed_out && !deadline_elapsed
 Preserve additionally: clean_reload_prepared
 ```
+
+Local SQLite without replication cannot issue a clean-reload certificate.
+For a local restart test, record the drain separately and verify the saved
+state by reopening the same directory. This cannot certify a fleet restart.
 
 The node closes and joins owned work before returned completion; retain both
 caller executors through that completion. Started blocking work can outlast the
