@@ -65,7 +65,9 @@ pub use tail::{CellGroupArchiveTailReference, CellGroupArchiveUploadedTail};
 pub use tail_admission::{CellGroupArchiveTailLimits, CellGroupArchiveTailPool};
 
 const DOMAIN: &str = "cellar-cell-group-archive-checkpoint-1";
+// Transport stays at 64 KiB even when immutable objects span many fragments.
 const CHUNK_BYTES: usize = 64 * 1024;
+const CONTAINER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum CellGroupArchiveError {
@@ -144,7 +146,7 @@ impl Default for CellGroupArchiveLimits {
     fn default() -> Self {
         Self {
             max_operations: 2,
-            max_retained_bytes: 32 * 1024 * 1024,
+            max_retained_bytes: 56 * 1024 * 1024,
             max_index_bytes: 1024 * 1024,
             max_chunks: 4096,
             max_checkpoint_bytes: 256 * 1024 * 1024,
@@ -170,13 +172,13 @@ impl CellGroupArchiveLimits {
             return Err(CellGroupArchiveError::Limit);
         }
         // Decoded records, bounded encoded index, GET/PUT windows and transport
-        // copies, including checkpoint.rs's two-object ordered windows and
-        // bounded source/receiver channels. The physical source or receiver
-        // has its own pool reservation.
+        // copies. Two large objects plus up to six small ones in each
+        // ordered window, one page bundle, the packer and bounded channels.
+        // The physical source or receiver has its own pool reservation.
         self.max_index_bytes
             .checked_mul(6)
             .and_then(|n| n.checked_add(self.max_chunks.checked_mul(2048)?))
-            .and_then(|n| n.checked_add(10 * CHUNK_BYTES))
+            .and_then(|n| n.checked_add(14 * CONTAINER_BYTES))
             .ok_or(CellGroupArchiveError::Limit)
     }
 }

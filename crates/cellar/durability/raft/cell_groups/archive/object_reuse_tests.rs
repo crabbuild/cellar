@@ -322,7 +322,7 @@ struct Published {
 
 fn limit(kind: Kind) -> usize {
     match kind {
-        Kind::Chunks => CHUNK_BYTES,
+        Kind::Chunks => CONTAINER_BYTES,
         Kind::Roots => 8192,
         _ => 1024 * 1024,
     }

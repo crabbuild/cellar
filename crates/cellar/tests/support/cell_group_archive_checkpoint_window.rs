@@ -237,3 +237,127 @@ pub(super) async fn packed(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resul
     cluster.close().await?;
     Ok(())
 }
+
+pub(super) async fn incremental(rooted: bool) -> Result<()> {
+    let (mut cluster, mut expected) =
+        checkpoint_fixture::populate_images(rooted, true, false, 5, 131072).await?;
+    let store = archive_store::Store::new();
+    let archive = new_archive(
+        &cluster,
+        store.clone(),
+        Path::from("incremental"),
+        Default::default(),
+    )
+    .await?;
+    let sources = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    let first = archive
+        .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+        .await?;
+    let (base_path, base) = index(store.as_ref(), &first).await?;
+    let creates = store.puts.load(Ordering::Acquire);
+    checkpoint_fixture::advance_partition(
+        &mut cluster,
+        "alpha",
+        &expected["alpha"],
+        rooted,
+        Some(2),
+    )
+    .await?;
+    expected.insert(
+        "alpha".into(),
+        images::image(Some(&expected["alpha"]), "UPDATE value SET n=n+1")?,
+    );
+    let next = archive
+        .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+        .await?;
+    let (path, value) = index(store.as_ref(), &next).await?;
+    // One changed payload, one metadata container and one index.
+    assert_eq!(store.puts.load(Ordering::Acquire) - creates, 3);
+    let chunks = value["chunks"].as_array().context("incremental chunks")?;
+    assert_eq!(chunks.len(), 8); // Seven images and one metadata container.
+    assert!(chunks
+        .iter()
+        .any(|c| c["object"]["length"].as_u64().unwrap() > 65536));
+    for chunk in chunks {
+        assert!(chunk["object"]["length"].as_u64().unwrap() <= 1024 * 1024);
+        for part in chunk["parts"].as_array().unwrap() {
+            assert!(part["bytes"].as_u64().unwrap() <= 65536);
+        }
+    }
+    for name in expected.keys().filter(|n| *n != "empty") {
+        let payload = |chunk: &serde_json::Value| {
+            chunk["parts"].as_array().unwrap().iter().any(|p| {
+                p["part"]["cell"] == name.as_str()
+                    && matches!(p["part"]["kind"].as_str(), Some("Materialized" | "Extent"))
+            })
+        };
+        let old = chunk_objects(&base_path, &base, payload);
+        let new = chunk_objects(&path, &value, payload);
+        assert_eq!(old.len(), 1);
+        assert_eq!(new.len(), 1);
+        assert_eq!(old == new, name != "alpha");
+    }
+    let target = destination(&cluster).await?;
+    let receivers = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    let recovered = archive
+        .verify_checkpoint(
+            &cluster.domain,
+            &next,
+            receiver(&receivers, &target, &cluster)?,
+        )
+        .await?;
+    tail_fixture::check_images(&cluster, recovered.checkpoint().manifest(), &expected).await?;
+    drop(recovered);
+    // Forging a fresh digest over out-of-order, truncated or out-of-range
+    // metadata positions must not select a partial wire stream.
+    for attack in 0..3 {
+        let mut forged = value.clone();
+        let order = forged["metadata_before"]
+            .as_array_mut()
+            .context("metadata order")?;
+        assert!(order.len() > 2);
+        match attack {
+            0 => {
+                order.pop();
+            }
+            1 => {
+                order[0] = 1.into();
+                order[1] = 0.into();
+            }
+            _ => *order.last_mut().unwrap() = (chunks.len() + 1).into(),
+        }
+        let bad = forged_index(store.as_ref(), &path, &forged).await?;
+        assert!(matches!(
+            archive
+                .verify_checkpoint(
+                    &cluster.domain,
+                    &bad,
+                    receiver(&receivers, &target, &cluster)?
+                )
+                .await,
+            Err(CellGroupArchiveError::Invalid(
+                "checkpoint metadata positions"
+            ))
+        ));
+    }
+    let metadata = chunk_objects(&path, &value, |_| true)
+        .pop()
+        .context("metadata object")?;
+    let mut damaged = store.inner.get(&metadata).await?.bytes().await?.to_vec();
+    damaged[0] ^= 1;
+    store.inner.put(&metadata, damaged.into()).await?;
+    assert!(matches!(
+        archive
+            .verify_checkpoint(
+                &cluster.domain,
+                &next,
+                receiver(&receivers, &target, &cluster)?
+            )
+            .await,
+        Err(CellGroupArchiveError::Invalid("object digest/length"))
+    ));
+    assert_eq!(archive.usage().operations, 0);
+    assert_eq!(receivers.usage().sources, 0);
+    cluster.close().await?;
+    Ok(())
+}

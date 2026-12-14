@@ -563,6 +563,14 @@ async fn checkpoint_archive_roundtrip_and_reuse() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn incremental_checkpoint_rewrites_only_changed_payload_and_metadata() -> Result<()> {
+    for rooted in [false, true] {
+        checkpoint_window_fixture::incremental(rooted).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires isolated local RustFS"]
 async fn rustfs_checkpoint_archive_roundtrip_and_reuse() -> Result<()> {
     checkpoint_roundtrip_and_reuse(true).await
