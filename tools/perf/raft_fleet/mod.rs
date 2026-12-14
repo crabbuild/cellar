@@ -230,6 +230,12 @@ impl Managed {
         if self.config.ec2.is_some() {
             host.max_control_bytes = 32 * 1024 * 1024;
         }
+        if self.config.ec2.is_some() && self.config.image_bytes == 256 << 10 {
+            // Include the bounded GC mark table for the larger extent inventory.
+            host.max_control_bytes = 64 << 20;
+            // Reserve a quarter of the small image for durable command receipts.
+            host.execution.receipt_reserve_bytes = 64 << 10;
+        }
         host.max_groups = self.config.group_capacity as usize;
         host.close_report.max_groups = host.max_groups;
         let group_bytes = self.config.image_bytes * 8 * u64::from(self.config.cells_per_group);
@@ -269,6 +275,7 @@ impl Managed {
             namespaces: vec![self.declaration.clone()],
         });
         config.infrastructure.log.max_groups = host.max_groups;
+        self.config.configure_log(&mut config.infrastructure.log)?;
         config.infrastructure.log.snapshot_scratch.max_bytes =
             self.config.storage.snapshot_scratch_bytes;
         config.infrastructure.consensus.max_groups = host.max_groups;
@@ -277,6 +284,13 @@ impl Managed {
             self.config.group_capacity as usize * usize::from(self.config.nodes),
             self.config.cells_per_group as usize,
         )?;
+        if self.config.ec2.is_some() && self.config.image_bytes == 256 << 10 {
+            // Allow archive replay to retain completed proofs beside one
+            // in-flight verification of a wide group.
+            let archive = config.shared.archive.as_mut().context("dense archive")?;
+            archive.io.max_retained_bytes = 128 << 20;
+            archive.tails.max_retained_bytes = 1024 << 20;
+        }
         Ok(())
     }
 }
@@ -866,13 +880,34 @@ pub fn router(
                     .managed
                     .domain
                     .run(async {
-                        cellar::asyncrt::timeout(Duration::from_secs(30), async {
-                            if method == Method::GET {
-                                return api.status().await;
+                        let normal = Duration::from_secs(30);
+                        let command = if method == Method::GET {
+                            None
+                        } else {
+                            let bytes = cellar::asyncrt::timeout(
+                                normal,
+                                axum::body::to_bytes(request.into_body(), 16 * 1024),
+                            )
+                            .await
+                            .context("reading deployment request timed out")??;
+                            Some(serde_json::from_slice(&bytes)?)
+                        };
+                        // The first confirmation checks every physical birth
+                        // before publishing one complete map. Keep individual
+                        // catalog calls and normal operations at their limits.
+                        let timeout = if matches!(command, Some(Command::Confirm { .. }))
+                            && api.managed.config.ec2.is_some()
+                            && api.managed.layout.groups.len() > 10
+                        {
+                            Duration::from_secs(300)
+                        } else {
+                            normal
+                        };
+                        cellar::asyncrt::timeout(timeout, async {
+                            match command {
+                                None => api.status().await,
+                                Some(command) => api.command(command).await,
                             }
-                            let bytes =
-                                axum::body::to_bytes(request.into_body(), 16 * 1024).await?;
-                            api.command(serde_json::from_slice(&bytes)?).await
                         })
                         .await
                         .context("deployment operation timed out; reconcile the exact request")?

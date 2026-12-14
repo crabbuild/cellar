@@ -29,9 +29,16 @@ class SharedPopulation(unittest.TestCase):
         self.assertEqual(group_members(29, 30), (30, 1, 2))
         self.assertEqual([g['cells'] for g in old.groups], [128, 128, 1])
 
+    def test_five_node_counter_population(self):
+        layout = Layout(50_000, 1_000, 'Counter')
+        self.assertEqual([g['cells'] for g in layout.groups], [1000]*50)
+        for host in layout.placement(5):
+            self.assertEqual(host['replica_groups'], 30)
+            self.assertEqual(host['replica_cells'], 30_000)
+
     def test_invalid_population_and_numeric_aliases_are_refused(self):
         for total, occupancy, generation in [(0, 32, 0), (1000001, 32, 0), (True, 32, 0),
-                                             (1, 0, 0), (1, 129, 0), (1, True, 0), (1, 32, True)]:
+                                             (1, 0, 0), (1, 1001, 0), (1, True, 0), (1, 32, True)]:
             with self.subTest(total=total, occupancy=occupancy), self.assertRaises(ValueError):
                 Layout(total, occupancy, 'Workload', generation)
         for nodes in (2, 1001, True):

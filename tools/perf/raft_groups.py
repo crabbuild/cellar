@@ -5,7 +5,7 @@ import hashlib
 from functools import lru_cache
 
 DEFAULT_OCCUPANCY = 32
-MAX_OCCUPANCY = 128
+MAX_OCCUPANCY = 1_000
 NAMESPACE = bytes([2] * 16)
 DOMAIN = b'cellar-cell-route-1\0'
 

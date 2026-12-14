@@ -11,6 +11,10 @@ profile credentials, and S3 conditional writes in the EC2 region. The fleet
 directory supplies the peer endpoints after boot. The deployment asks
 for distinct **nodes**. EC2 virtual machines can share physical servers.
 
+The separate [five-node density experiment](density.md) completed a
+50,000-counter sweep at 139.85 combined operations per second and
+verified the final values through all three voters of each counter.
+
 ## Scale-in rerun on 2026-12-13–14 UTC
 
 **The 5 → 10 → 5 quorum workload passed after physical scale-in.**
