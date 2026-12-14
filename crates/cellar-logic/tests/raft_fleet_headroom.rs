@@ -1,6 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::*;
+//! Pure decision-core cases. No catalog, deployed fleet or performance
+//! qualification is implied.
+
+use cellar_logic::consensus::NodeId;
+use cellar_logic::raft_fleet::*;
+use std::collections::BTreeSet;
 
 fn id(byte: u8) -> NodeId {
     NodeId::new([byte; 16]).unwrap()
@@ -12,6 +17,7 @@ fn node(byte: u8, host: &str, zone: &str) -> HeadroomNode {
         host: host.into(),
         region: "region".into(),
         zone: zone.into(),
+        receives_replicas: true,
     }
 }
 
@@ -226,4 +232,27 @@ fn fleet_capacity_headroom_input_bounds() {
         assess_headroom(&view(wide, Vec::new()), strict, rebuild),
         Err(HeadroomError::Limit)
     );
+}
+
+#[test]
+fn fleet_capacity_headroom_needs_receiving_spare() {
+    // A kept node that cannot receive replicas is not a repair spare.
+    let mut nodes = spread(4);
+    nodes[3].receives_replicas = false;
+    let groups = vec![[id(1), id(2), id(3)]];
+    assert_eq!(
+        assess_headroom(
+            &view(nodes.clone(), groups.clone()),
+            policy(true, false),
+            FailureHeadroom::RebuildOneNode
+        ),
+        Err(HeadroomError::InsufficientDomains { host: "h1".into() })
+    );
+    let report = assess_headroom(
+        &view(nodes, groups),
+        policy(true, false),
+        FailureHeadroom::QuorumOnly,
+    )
+    .unwrap();
+    assert_eq!(report.unrepairable, hosts(&["h1", "h2", "h3"]));
 }

@@ -1,10 +1,15 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::*;
-use crate::consensus::{
-    ClusterId, DiskLineage, GroupId, IncarnationId, LogIndex, MemberId, NamespaceId, Term,
+//! Pure decision-core cases. No catalog, deployed fleet or performance
+//! qualification is implied.
+
+use cellar_logic::consensus::{
+    ClusterId, DiskLineage, GroupId, GroupScope, IncarnationId, LogIndex, MemberId, NamespaceId,
+    NodeId, Term,
 };
-use crate::raft_placement::{NodeHealth, PlacedMember};
+use cellar_logic::raft_leader_load::*;
+use cellar_logic::raft_leadership::{LeaderSample, LeaderView};
+use cellar_logic::raft_placement::{NodeHealth, PlacedMember};
 
 const T0: u64 = 1_000_000;
 const WINDOW: u64 = 10_000;

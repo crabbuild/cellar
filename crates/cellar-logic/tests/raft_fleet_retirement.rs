@@ -1,7 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::*;
-use crate::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
+//! Pure decision-core cases. No catalog, deployed fleet or performance
+//! qualification is implied.
+
+use cellar_logic::cell_group::GroupHistory;
+use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, LogIndex, NamespaceId, NodeId};
+use cellar_logic::raft_fleet::*;
 
 fn node(byte: u8) -> NodeId {
     NodeId::new([byte; 16]).unwrap()

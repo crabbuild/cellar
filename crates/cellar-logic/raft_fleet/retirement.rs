@@ -229,7 +229,3 @@ impl RetirementRecord {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "retirement_tests.rs"]
-mod tests;

@@ -845,7 +845,3 @@ fn project(
 fn saturate(value: u128) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
-
-#[cfg(test)]
-#[path = "raft_leader_load_tests.rs"]
-mod tests;

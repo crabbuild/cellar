@@ -377,7 +377,3 @@ fn shortfall(need: Resources, limits: Resources) -> Option<ResourceKind> {
         None
     }
 }
-
-#[cfg(test)]
-#[path = "profile_tests.rs"]
-mod tests;

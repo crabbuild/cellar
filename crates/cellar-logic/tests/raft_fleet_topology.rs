@@ -1047,3 +1047,48 @@ fn sparse_scale_in_large_fleets() {
         assert!(plan.batches.iter().any(|b| b.moves.len() > 1) || total <= 20);
     }
 }
+
+#[test]
+fn scale_in_headroom_binds_the_final_keep_set() {
+    // Five to four keeps a repair spare under the default contract.
+    let (mut view, _) = fixture(5, &symmetric());
+    view.nodes[4].keep = false;
+    for node in &mut view.nodes {
+        node.ledger.policy.capacity.engine_slots = 501;
+    }
+    let plan = balance_topology(&view, policy(), 100).unwrap();
+    let rebuild = FailureHeadroom::RebuildOneNode;
+    let report = scale_in_headroom(&view, &plan.assignments, policy(), rebuild).unwrap();
+    assert_eq!((report.nodes, report.hosts), (4, 4));
+    assert!(report.repair_spare());
+
+    // Four to three needs the explicit quorum-only contract.
+    let (mut view, targets) = fixture(4, &[[0, 1, 2]]);
+    view.nodes[3].keep = false;
+    assert_eq!(
+        scale_in_headroom(&view, &targets, policy(), rebuild),
+        Err(HeadroomError::TooFewNodes {
+            required: 4,
+            actual: 3
+        })
+    );
+    let report = scale_in_headroom(&view, &targets, policy(), FailureHeadroom::QuorumOnly).unwrap();
+    assert_eq!(report.unrepairable.len(), 3);
+
+    // A voter left on a departing node, or a missing assignment, is refused.
+    let (mut view, targets) = fixture(5, &[[0, 1, 4]]);
+    view.nodes[4].keep = false;
+    assert_eq!(
+        scale_in_headroom(&view, &targets, policy(), rebuild),
+        Err(HeadroomError::InvalidInput)
+    );
+    assert_eq!(
+        scale_in_headroom(&view, &[], policy(), rebuild),
+        Err(HeadroomError::InvalidInput)
+    );
+    view.complete = false;
+    assert_eq!(
+        scale_in_headroom(&view, &targets, policy(), rebuild),
+        Err(HeadroomError::Incomplete)
+    );
+}

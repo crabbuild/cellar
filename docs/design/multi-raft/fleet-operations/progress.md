@@ -47,7 +47,7 @@ Start with these sections; subsequent entries retain their original source and e
 - Release stops counting serving replicas but keeps each voter's physical
   reservation. A copy is released only by a reclamation bound to the exact
   marker and node. Retirement alone releases no bytes.
-- `retirement_tests.rs` covers `fleet_capacity_retirement_race` at the
+- `tests/raft_fleet_retirement.rs` covers `fleet_capacity_retirement_race` at the
   decision boundary, plus reclamation and input validation.
 - **Unverified.** Written without a permitted build; only `rustfmt` ran.
 - Open: the guarded group retirement command and its snapshot and archive
@@ -74,11 +74,20 @@ Start with these sections; subsequent entries retain their original source and e
   execution path still come from the topology previews, and passing grants no
   placement or membership authority. Inputs are bounded to 64 nodes and
   10,000 groups, and an incomplete view is refused.
-- `headroom_tests.rs` covers `fleet_capacity_minimum_nodes` at the decision
+- `tests/raft_fleet_headroom.rs` covers `fleet_capacity_minimum_nodes` at the decision
   boundary, plus the missing-zone, shared-host and input-bound cases.
+- `scale_in_headroom` applies the gate to a topology view and its proposed
+  assignments. Departing nodes are neither voters nor candidates, and a kept
+  node that cannot receive replicas is not a repair spare.
+  `tests/raft_fleet_topology.rs` covers it for five-to-four and four-to-three.
+- The decision-core cases for this section, the retirement state, the resize
+  profile and workload balancing live in `crates/cellar-logic/tests/`. The
+  crate sets `[lib] test = false`, so sibling unit-test modules never compile;
+  the integration targets run with `cargo test -p cellar-logic --test <name>`.
+  No CI step runs them yet.
 - **Unverified.** Written without a permitted build; only `rustfmt` ran.
-- Open: binding the contract to the scale-in operation record and preview, so
-  it is persisted with the request and rechecked before each evacuation.
+- Open: persisting the contract with the scale-in operation record and
+  rechecking it before each evacuation.
 
 ## Intact resize profile state
 
@@ -103,7 +112,7 @@ Start with these sections; subsequent entries retain their original source and e
   validation and persistent fit. A boot under the original profile reverts.
   Any other boot stays excluded and counts as failed. More CPU or larger
   observed limits never raise capacity above the accepted declaration.
-- `profile_tests.rs` covers `fleet_capacity_profile_before_observation`,
+- `tests/raft_fleet_profile.rs` covers `fleet_capacity_profile_before_observation`,
   `fleet_capacity_vertical_reduction_retained`,
   `fleet_capacity_resize_failed_boot` and
   `fleet_capacity_heterogeneous_profile` at the decision boundary.
@@ -145,7 +154,7 @@ Start with these sections; subsequent entries retain their original source and e
 - The first complete window that starts after settlement compares observed
   source relief with the prediction. Rejected traffic or relief below half of
   the prediction suppresses the group for ten minutes.
-- `raft_leader_load_tests.rs` covers six of the seven named oracles at the
+- `tests/raft_leader_load.rs` covers six of the seven named oracles at the
   decision boundary: `fleet_load_hot_leader`, `fleet_load_lagging_target`,
   `fleet_load_partial_sample`, `fleet_load_attempt_budget`,
   `fleet_load_follower_cost` and `fleet_load_hysteresis_recovery`. It also

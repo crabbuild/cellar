@@ -15,7 +15,8 @@
 //! is necessary, not sufficient. It grants no placement or membership
 //! authority.
 
-use super::TopologyPolicy;
+use super::{TopologyPolicy, TopologyTarget, TopologyView};
+use crate::cell_group::GroupHistory;
 use crate::consensus::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +51,9 @@ pub struct HeadroomNode {
     pub host: String,
     pub region: String,
     pub zone: String,
+    /// Current placement eligibility. A kept node that cannot receive
+    /// replicas still hosts its voters but is not a replacement candidate.
+    pub receives_replicas: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +196,58 @@ pub fn assess_headroom(
     })
 }
 
+/// Assess the final keep set of a topology view under proposed assignments,
+/// such as those of a scale-in preview. Every live group needs exactly one
+/// assignment, and a voter on a departing node is refused as invalid input.
+pub fn scale_in_headroom(
+    view: &TopologyView,
+    assignments: &[TopologyTarget],
+    policy: TopologyPolicy,
+    headroom: FailureHeadroom,
+) -> Result<HeadroomReport, HeadroomError> {
+    if !view.complete {
+        return Err(HeadroomError::Incomplete);
+    }
+    if view.groups.len() > MAX_HEADROOM_GROUPS {
+        return Err(HeadroomError::Limit);
+    }
+    let mut unassigned = BTreeSet::<GroupHistory>::new();
+    for group in &view.groups {
+        if !unassigned.insert(group.scope) {
+            return Err(HeadroomError::InvalidInput);
+        }
+    }
+    if assignments.len() != view.groups.len()
+        || !assignments
+            .iter()
+            .all(|target| unassigned.remove(&target.group))
+    {
+        return Err(HeadroomError::InvalidInput);
+    }
+    let nodes = view
+        .nodes
+        .iter()
+        .filter(|node| node.keep)
+        .map(|node| HeadroomNode {
+            node: node.ledger.scope.node.node,
+            host: node.host.clone(),
+            region: node.region.clone(),
+            zone: node.zone.clone(),
+            receives_replicas: node.receives_replicas,
+        })
+        .collect();
+    let groups = assignments.iter().map(|target| target.voters).collect();
+    assess_headroom(
+        &HeadroomView {
+            complete: true,
+            nodes,
+            groups,
+        },
+        policy,
+        headroom,
+    )
+}
+
 fn legal(nodes: &[HeadroomNode], policy: &TopologyPolicy, seats: [usize; 3]) -> bool {
     (0..3).all(|i| {
         (0..i).all(|j| {
@@ -212,7 +268,10 @@ fn replaceable(
     failed: &str,
 ) -> bool {
     (0..nodes.len()).any(|candidate| {
-        if nodes[candidate].host == failed || seats.contains(&candidate) {
+        if !nodes[candidate].receives_replicas
+            || nodes[candidate].host == failed
+            || seats.contains(&candidate)
+        {
             return false;
         }
         let mut trial = seats;
@@ -220,7 +279,3 @@ fn replaceable(
         legal(nodes, policy, trial)
     })
 }
-
-#[cfg(test)]
-#[path = "headroom_tests.rs"]
-mod tests;

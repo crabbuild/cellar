@@ -1,6 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::*;
+//! Pure decision-core cases. No catalog, deployed fleet or performance
+//! qualification is implied.
+
+use cellar_logic::consensus::EngineInstanceId;
+use cellar_logic::raft_fleet::*;
 
 const GIB: u64 = 1 << 30;
 
