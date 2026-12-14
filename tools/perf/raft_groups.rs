@@ -8,7 +8,7 @@ use cellar_logic::cell_group::CellKey;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_OCCUPANCY: usize = 32;
-pub const MAX_OCCUPANCY: usize = 256;
+pub const MAX_OCCUPANCY: usize = 1_000;
 
 pub struct Group {
     pub history: GroupHistory,

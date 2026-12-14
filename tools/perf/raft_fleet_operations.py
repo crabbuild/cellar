@@ -230,12 +230,15 @@ class Run:
                 self.command(node, f'birth-{ordinal}-activate-{node}',
                              lambda: {'action': 'ActivateInitial', 'history': history})
             print(f'Group {ordinal}: initial RF3 members attached', flush=True)
+        self.enroll_cells(layout, initial)
+        print(f'Enrolled {layout.total} logical cells in {len(layout.groups)} physical groups', flush=True)
+
+    def enroll_cells(self, layout, initial):
         for cell in range(layout.total):
             node = self.enrollment_leader(cell, layout.members(cell, initial), layout.group(cell))
             # A newly elected leader sees the same deterministic cell creation
             # identity, even though its HTTP dispatch has a different receiver.
             self.command(node, f'enroll-{cell}-{node}', lambda: {'action': 'Enroll', 'cell': cell})
-        print(f'Enrolled {layout.total} logical cells in {len(layout.groups)} physical groups', flush=True)
 
     def enrollment_leader(self, cell, voters, group):
         deadline = time.monotonic() + 30
