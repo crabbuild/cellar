@@ -8,6 +8,10 @@ nodes in one availability zone. The frozen layout assigns 1,000 cells
 to each of 50 groups. Each group has three voting members. A balanced
 host therefore owns 30 replicas and stores 30,000 cell copies.
 
+The [verified prefix rerun](verified-prefix-qualification.md) measured
+two consecutive 20-minute windows after the checkpoint change. The fleet
+reclaimed 7.62% of new replica log positions while writes continued.
+
 ## Checkpoint and outage experiment on 2026-12-14
 
 A fresh fleet ran the dense profile on five `r7a.medium` servers in
