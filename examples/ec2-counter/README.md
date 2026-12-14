@@ -11,7 +11,61 @@ profile credentials, and S3 conditional writes in the EC2 region. The fleet
 directory supplies the peer endpoints after boot. The deployment asks
 for distinct **nodes**. EC2 virtual machines can share physical servers.
 
-## Live redistribution on 2026-12-13
+## Scale-in rerun on 2026-12-13–14 UTC
+
+**The 5 → 10 → 5 quorum workload passed after physical scale-in.**
+The [aggregate results](scale-in-results.json) cover one fresh catalog
+and one continuous counter ledger. All ten hosts used `m7a.medium` with
+encrypted 16 GiB gp3 volumes in us-east-1a. The original five were On-Demand
+and the added five were Spot. An independent Spot `m7a.large` ran the
+driver. The data bucket was in us-east-1. Region and hardware differ
+from the earlier Oregon run, so compare rates within this run.
+
+| Window | Seconds | Ops/s | Read p95 (ms) | Mutation p95 (ms) | Cumulative increments |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original five | 60 | 289.82 | 131.24 | 95.06 | 10,437 |
+| Expanded ten | 60 | 326.11 | 122.36 | 87.32 | 22,021 |
+| Five survivors | 60 | 203.92 | 140.24 | 266.59 | 29,223 |
+| Survivors, paced | 360 | 99.97 | 129.48 | 198.38 | 47,221 |
+| Survivors, unpaced repeat | 60 | 202.40 | 139.69 | 273.08 | 53,317 |
+
+Expansion settled 15 moves in 1,156.86 seconds. Contraction settled 15 in
+1,293.56 seconds. Both times exclude the three subsequent stable checks.
+The operator replayed one unconfirmed scale-in request with the saved
+identity. The controller recovered from 27 unconfirmed movement attempts
+and 26 conflicting rounds. At revision 158, every survivor held six groups.
+We stopped the worker, verified zero groups and histories on every departing
+host, shut down those processes and confirmed all five terminations before
+the survivor measurements.
+
+All 540 pinned reads matched the counter ledger across nine audits. The
+warm-ups and measured requests needed zero retries. The six-minute window
+capped the offered rate at 50 pairs per second and completed 17,998 pairs.
+The final unpaced repeat added 6,096 pairs. Every cell ended between 2,276
+and 2,920 increments. Survivor throughput was about 30% below baseline,
+with higher mutation tail latency. Twelve of 30 local replicas reported
+archive lag at shutdown. This run leaves S3 restore, formal identity
+retirement, continuous traffic during movement and longer endurance open.
+
+### Receipt pressure
+
+The counter has a 4 MiB image and a 256 KiB receipt reserve. The old
+cleanup trigger waited for 3,072 of 4,096 receipt slots. The
+[command regression](../../crates/cellar/durability/raft/execution/command_tests.rs)
+fills the byte reserve before that threshold. With cleanup disabled the
+next write still receives `Overloaded` after expiry. Scheduling the existing
+bounded cleanup at 75% of either limit lets the same write commit. The
+inclusive retry deadline, latest receipt per client, sequence floors and
+transactional quota checks remain in force. Live receipts can still fill
+a reserve if the write rate or retry horizon exceeds its capacity.
+
+Set `RUST_LOG=warn,cellar::raft::admission=debug` on hosts to distinguish
+receipt byte and slot refusals from retained-log pressure. This fleet
+logged 255 selections of expired prefixes and zero refusals on those
+three paths. Selection counts describe plans before commit. The earlier
+fleet lacked these diagnostics, so its precise refusal remains unconfirmed.
+
+## Earlier live redistribution on 2026-12-13
 
 **Placement passed in both directions. The survivor mixed workload failed.**
 The [live run](live-results.json) used one fleet on commit `10252101f`.
@@ -225,7 +279,10 @@ outside the data bucket. AWS infrastructure is billed separately.
    one pair per 400 ms, with no catch-up after a slow pair. This caps the
    aggregate at 50 writes and 50 reads per second. The five-minute retry
    horizon stays unchanged. The three original windows remain unpaced.
-   Collect `soak.public` after success and run `python3 "$EXAMPLE/report.py"` to
+   Run `python3 "$EXAMPLE/soak.py" repeat` to follow with 60 unpaced
+   seconds on the same ledger. Both windows use fresh command identities.
+   Collect `soak.public` and `repeat.public` after success and run
+   `python3 "$EXAMPLE/report.py"` to
    export aggregate data. Keep the results before terminating test instances
    and deleting only the run's volumes, bucket contents, roles and network
    rules. Never reuse a removed boot for another test.
