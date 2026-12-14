@@ -507,6 +507,115 @@ idle savings. The local prices exclude provider retries, stored bytes and
 external clients. The workload uses small images and does not exercise the
 20 GB group or establish a production SLO across failure domains.
 
+## Reusing SQLite checks on sealed archive images
+
+The command's S3 coverage timer includes queueing, reservation, source capture,
+upload, independent recovery, publication and receipt settlement. In a
+diagnostic run of the incremental checkpoint build, 515 foreground publications
+began during measurement and ran through settlement. The mean interval from
+upload completion to verified publication preparation was 48.1 ms. Capture
+completion to upload completion took 12.9 ms. These debug spans measure
+individual publications. Several commands can wait for one publication.
+With SQL reuse, the same stages across 555 foreground publications took
+22.3 ms and 12.7 ms respectively. The verification stage includes root
+readback and publication preparation. It fell by 54% while upload time
+barely moved.
+
+Each nonempty image previously needed a SQLite open to verify facets and
+another to enumerate external dependencies. An archive store can now remember
+the exact extent roots that passed both checks and yielded zero dependency
+rows. The root commits to the cell history, schema, version, geometry and
+ordered extent digests. Only a newly sealed image with the same root can
+reuse that result. A KV value alone, a duplicate reference or an unconfirmed
+handoff prevents insertion. Scan errors propagate. The bounded FIFO holds up
+to 64 digests (2 KiB plus bookkeeping) per physical archive store. It holds
+no image pins. Restart, eviction or a poisoned cache forces another scan.
+A group larger than the FIFO may see few hits.
+
+Every foreground publication still reads the whole remote closure. Physical
+receive, extent authentication, sealing, replay, external payload reads,
+cut comparison, registry fences and exact receipt lookup are unchanged.
+Materialized images and engine snapshot receivers still run their full
+checks. This optimization adds no persistent state or format change. The
+earlier incremental index cutover and archive pool requirements still apply.
+
+### Five-node verification comparison
+
+Compared the incremental checkpoint build at `9d6ad6489` with `1cbf0d8d2`
+on the same isolated Colima VM (8 CPUs, five nodes and RustFS). The
+`local-five-s3` and `local-five` profiles each offer 1,200 operations over
+120 seconds following a 30-second warmup. Each fresh run uses 150 small
+cells across five RF3 groups with 30 active cells. The generator allows
+one outstanding operation per cell. All eight ledgers matched on offered
+IDs, cells, operations and schedule. The first pair ran S3 control first and
+Quorum candidate first. The second reversed both orders. All histories
+reconciled, all 450 replicas per run and final archive coverage verified,
+and all memory checks passed. No compiler was active at trial boundaries.
+
+| Mode and pair | Build | Completed | Ops/s | Mean S3 coverage ms | Overall p99 ms | Command p99 ms | Modeled USD per million commands |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S3 1 | Control | 1,129 | 9.408 | 82.7 | 156.8 | 166.9 | 98.60 |
+| S3 1 | Candidate | 1,191 | 9.925 | 58.4 | 117.6 | 136.7 | 97.69 |
+| S3 2 | Control | 1,133 | 9.442 | 83.8 | 166.1 | 176.1 | 98.53 |
+| S3 2 | Candidate | 1,194 | 9.950 | 59.0 | 120.1 | 144.4 | 97.70 |
+| Quorum 1 | Control | 1,200 | 10 | — | 38.0 | 39.9 | 35.07 |
+| Quorum 1 | Candidate | 1,200 | 10 | — | 38.1 | 40.5 | 35.79 |
+| Quorum 2 | Control | 1,200 | 10 | — | 37.8 | 39.1 | 35.69 |
+| Quorum 2 | Candidate | 1,200 | 10 | — | 38.6 | 40.7 | 35.71 |
+
+**S3.** The weighted mean coverage wait fell from 83.24 to 58.72 ms
+(29.5%). Both candidate runs met the 9.9 ops/s and 1% rejection objectives.
+Busy cells accounted for all rejections, down from 138 of 2,400 arrivals
+to 15 (0.625%). Every submitted operation completed. The candidate processed
+1,212 commands against 1,157 for the control. Measurement-window logical
+request spend increased 3.8%, while cost per million completed commands fell
+0.9% from $98.57 to $97.70. Node CPU time across both windows fell from
+106.0 to 70.1 CPU-seconds, excluding RustFS. These are local request models
+and cgroup measurements. Provider retries, retained bytes and actual AWS
+billing remain unmeasured.
+
+**Quorum.** Overall p99 increased 0.3% and 2.1% using unrounded values.
+Both are inside the proposed 10% guard against the incremental build. This
+comparison does not establish parity with the earlier pre-incremental build.
+The modeled cost per million completed commands increased 1.0% from $35.38
+to $35.75. Across both windows the nodes used 72.0 CPU-seconds against
+100.5 for the control, with no observed CPU throttling. Mean Raft file
+sync took 2.43 ms against 2.39 ms, with 25 of 7,278 syncs above 10 ms
+against 21 of 7,262. Mean SQL queue time was 0.051 ms against 0.049 ms.
+Cgroup write counts increased from 50,309 to 51,210 across the five nodes.
+These totals do not identify which request waited for a particular write.
+
+### Quorum background work
+
+Separate diagnostic runs enabled `cellar::raft::group_archive=debug`.
+Match each group to its leader in the before and after topology snapshots.
+Both snapshots agreed. Align guest timestamps to host monotonic time using
+the midpoint of the lowest round-trip sample before and after each run.
+The two clock offsets differed by less than 1 ms per run. Classify a command
+as exposed if its leader had any zero-waiter archive job between launch and
+settlement at the instant the client sent it. This avoids classifying a slow
+command as exposed simply because it lasted longer. Only jobs with both
+markers count. The sample excludes an initial diagnostic during which a
+Docker disk-usage check overlapped the measurement window. None of these
+diagnostics contributed to the scored runs above.
+
+| Build | Leader archive work at send | Commands | Median wire ms | p95 wire ms |
+| --- | --- | ---: | ---: | ---: |
+| Control | Observed | 60 | 15.11 | 19.22 |
+| Control | Unobserved | 549 | 15.32 | 24.50 |
+| Candidate | Observed | 42 | 15.22 | 20.12 |
+| Candidate | Unobserved | 567 | 15.82 | 25.36 |
+
+The wire interval covers send through completion. It excludes generator
+delay. Neither run shows a consistent slowdown at send. This observational
+split cannot rule out later I/O on a voter, short storage stalls, unfinished
+jobs or workload timing effects. The exposed samples are too small to
+attribute a p99 change. Keep background concurrency unchanged. To isolate
+the earlier regression, record individual Raft sync intervals across all
+three voters and compare identical offered loads with and without separate
+storage for background writes. For foreground S3, investigate the remaining
+physical receive and upload time while retaining fresh remote readback.
+
 ## Rollout and stop conditions
 
 O1 and O2 are independent of any cold service tier. Run O3 and O4 first in
