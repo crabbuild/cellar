@@ -61,13 +61,10 @@ enum Read {
     Metadata(packing::Fragments),
 }
 
-impl Read {
-    fn length(&self) -> u64 {
-        match self {
-            Self::Data(chunk) => chunk.object.length,
-            Self::Metadata(_) => 0,
-        }
-    }
+struct ReadPlan {
+    data: Vec<Chunk>,
+    metadata: Option<packing::Fragments>,
+    before: Vec<usize>,
 }
 
 impl Index {
@@ -77,7 +74,7 @@ impl Index {
             .filter(|_| !self.metadata_before.is_empty())
     }
 
-    fn reads(mut self, metadata: Option<bytes::Bytes>) -> Result<impl Iterator<Item = Read>> {
+    fn reads(mut self, metadata: Option<bytes::Bytes>) -> Result<ReadPlan> {
         let pages = match metadata {
             None if self.metadata_before.is_empty() => None,
             Some(bytes) if !self.metadata_before.is_empty() => {
@@ -93,14 +90,11 @@ impl Index {
                 ))
             }
         };
-        Ok(packing::ordered(
-            self.chunks.into_iter().map(Read::Data),
-            pages
-                .into_iter()
-                .flat_map(packing::Fragments::sections)
-                .map(Read::Metadata),
-            self.metadata_before.into_iter(),
-        ))
+        Ok(ReadPlan {
+            data: self.chunks,
+            metadata: pages,
+            before: self.metadata_before,
+        })
     }
 
     fn validate(&self, archive: &CellGroupArchive) -> Result<()> {
@@ -259,7 +253,15 @@ impl CellGroupArchiveUpload {
                 } else {
                     None
                 };
-                for read in index.reads(metadata)? {
+                let plan = index.reads(metadata)?;
+                for read in packing::ordered(
+                    plan.data.into_iter().map(Read::Data),
+                    plan.metadata
+                        .into_iter()
+                        .flat_map(packing::Fragments::sections)
+                        .map(Read::Metadata),
+                    plan.before.into_iter(),
+                ) {
                     let parts = match read {
                         Read::Metadata(parts) => parts,
                         Read::Data(chunk) => {
@@ -300,16 +302,19 @@ impl CellGroupArchiveUpload {
         source: CellGroupCheckpoint,
     ) -> Result<CellGroupArchiveReference> {
         domain
-            .run(self.upload(domain, source))
+            .run(async {
+                let (_permit, index) = self.prepare_checkpoint(domain, source).await?;
+                Ok(CellGroupArchiveReference::from(index.confirm().await?))
+            })
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }
 
-    async fn upload(
+    pub(super) async fn prepare_checkpoint(
         &self,
         domain: &impl CellGroupArchiveExecution,
         mut source: CellGroupCheckpoint,
-    ) -> Result<CellGroupArchiveReference> {
+    ) -> Result<(Arc<Permit>, super::upload::PlannedPut<'_>)> {
         if source.marker().route().history != self.history {
             return Err(CellGroupArchiveError::Invalid("source history"));
         }
@@ -452,16 +457,23 @@ impl CellGroupArchiveUpload {
             .map_err(|_| CellGroupArchiveError::Stopped)?
             .await
             .map_err(CellGroupArchiveError::Worker)??;
-        let object = self
-            .put("indexes", bytes, self.limits.max_index_bytes)
-            .await?;
-        drop(permit);
-        Ok(CellGroupArchiveReference {
+        let plan = self.plan_put(
+            super::graph::Kind::Indexes,
+            bytes,
+            self.limits.max_index_bytes,
+        )?;
+        Ok((permit, plan))
+    }
+}
+
+impl From<Object> for CellGroupArchiveReference {
+    fn from(object: Object) -> Self {
+        Self {
             registry: object.registry,
             generation: object.generation,
             digest: object.digest,
             length: object.length,
-        })
+        }
     }
 }
 
@@ -576,13 +588,25 @@ impl CellGroupArchive {
         } else {
             None
         };
-        let mut remaining = index.reads(metadata)?;
+        let ReadPlan {
+            data,
+            metadata,
+            before,
+        } = index.reads(metadata)?;
+        let mut remaining = data.into_iter();
         let (sender, mut incoming) = tokio::sync::mpsc::channel::<packing::Fragments>(1);
         let retained = permit.clone();
         let consumer = domain
             .blocking(move || {
                 let _retained = retained;
-                while let Some(chunks) = incoming.blocking_recv() {
+                // Only remote payloads cross the channel. Merge the authenticated
+                // metadata here, so local sections consume neither download
+                // slots nor async-to-blocking handoffs.
+                for chunks in packing::ordered(
+                    std::iter::from_fn(|| incoming.blocking_recv()),
+                    metadata.into_iter().flat_map(packing::Fragments::sections),
+                    before.into_iter(),
+                ) {
                     for chunk in chunks {
                         chunk.append(&mut receiver)?;
                     }
@@ -591,8 +615,6 @@ impl CellGroupArchive {
             })
             .map_err(|_| CellGroupArchiveError::Stopped)?;
         let download: Result<()> = async {
-            // The independently verified metadata is already charged. It
-            // consumes an ordering slot but needs no second GET.
             let mut window = Window::new(packing::bundle_metadata(marker.root().cells()));
 
             let mut reads = FuturesOrdered::new();
@@ -603,12 +625,8 @@ impl CellGroupArchive {
                     let Some(chunk) = remaining.next() else {
                         break;
                     };
-                    window.enter(chunk.length());
+                    window.enter(chunk.object.length);
                     reads.push_back(async move {
-                        let chunk = match chunk {
-                            Read::Metadata(parts) => return Ok(parts),
-                            Read::Data(chunk) => chunk,
-                        };
                         let bytes = self
                             .read_verified(
                                 super::graph::Kind::Chunks,

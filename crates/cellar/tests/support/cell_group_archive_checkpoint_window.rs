@@ -299,13 +299,34 @@ pub(super) async fn incremental(rooted: bool) -> Result<()> {
     }
     let target = destination(&cluster).await?;
     let receivers = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
-    let recovered = archive
-        .verify_checkpoint(
-            &cluster.domain,
-            &next,
-            receiver(&receivers, &target, &cluster)?,
-        )
-        .await?;
+    // Bundled metadata is already in memory. Holding the first data GET
+    // must leave slots for four payloads even when many pages precede them.
+    let payloads = chunk_objects(&path, &value, |_| true);
+    let hold = store.hold_object_reads(payloads[..4].to_vec());
+    let mut pending = Box::pin(archive.verify_checkpoint(
+        &cluster.domain,
+        &next,
+        receiver(&receivers, &target, &cluster)?,
+    ));
+    cellar::asyncrt::select! {
+        result = &mut pending => {
+            result?;
+            anyhow::bail!("dense checkpoint ended with held data");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(15)) => {
+            result.context("metadata stalled dense checkpoint reads")?;
+        }
+    }
+    for n in (1..4).rev() {
+        hold.0.release(n);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut pending)
+            .await
+            .is_err()
+    );
+    drop(hold);
+    let recovered = pending.await?;
     tail_fixture::check_images(&cluster, recovered.checkpoint().manifest(), &expected).await?;
     drop(recovered);
     // Forging a fresh digest over out-of-order, truncated or out-of-range

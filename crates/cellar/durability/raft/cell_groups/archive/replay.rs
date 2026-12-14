@@ -261,6 +261,7 @@ pub(super) fn replay(
             images,
             ..
         } = &mut *owner;
+        let mut seal_buffer = Vec::new();
         tree.prepare_archive_complete(&store.owner, pages, root.marker().clone(), &mut |leaf| {
             if cancelled.load(Ordering::Acquire) {
                 return Err(super::super::ManifestError::Invalid(
@@ -287,11 +288,9 @@ pub(super) fn replay(
                             "replay extent metadata limit",
                         ));
                     }
+                    seal_buffer.resize(cellar_ltx::internal::EXTENT_BYTES as usize, 0);
                     images
-                        .seal_image_root(
-                            pin.manifest().clone(),
-                            &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize],
-                        )
+                        .seal_image_root(pin.manifest().clone(), &mut seal_buffer)
                         .map_err(|e| super::super::ManifestError::Io(std::io::Error::other(e)))?;
                 }
                 _ => {

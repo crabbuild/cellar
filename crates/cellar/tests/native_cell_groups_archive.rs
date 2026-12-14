@@ -444,6 +444,14 @@ async fn group_reclaim_restart_keeps_history() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn archive_cut_joins_both_confirmations_and_refuses_abort() -> Result<()> {
+    for rooted in [false, true] {
+        publication_fixture::paired_cut_confirmations(rooted).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn archive_cut_upload_survives_quorum_progress() -> Result<()> {
     for rooted in [false, true] {
         publication_fixture::moving_upload_cut(rooted).await?;

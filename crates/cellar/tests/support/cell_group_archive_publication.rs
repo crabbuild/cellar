@@ -158,6 +158,77 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
     Ok(())
 }
 
+pub(super) async fn paired_cut_confirmations(rooted: bool) -> Result<()> {
+    let s = Scenario::new(rooted).await?;
+    let sources = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    let checkpoint = s.checkpoint(&s.upload).await?;
+    let (index_path, _) = index(s.remote.as_ref(), &checkpoint).await?;
+    let first = s
+        .upload
+        .upload_cut(&s.archive_domain, &s.tails, source(&sources, &s.cluster)?)
+        .await?;
+    let (tail_path, _) = tail_fixture::tail_index(s.remote.as_ref(), &first).await?;
+    drop(first);
+    let paths = vec![index_path, tail_path];
+    // Reopen without volatile confirmations to exercise conditional creates
+    // and their readbacks. Neither failed read may cancel the other one.
+    for failed in 0..2 {
+        let upload = s
+            .registry
+            .open_upload(&s.archive_domain, &s.owners, &s.upload.ticket(), &s.tails)
+            .await?;
+        let hold = s.remote.hold_object_reads(paths.clone());
+        let mut pending =
+            Box::pin(upload.upload_cut(&s.archive_domain, &s.tails, source(&sources, &s.cluster)?));
+        cellar::asyncrt::select! {
+            result = &mut pending => {
+                result?;
+                anyhow::bail!("cut upload ended before both confirmations");
+            }
+            result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
+        }
+        let original = s.remote.inner.get(&paths[failed]).await?.bytes().await?;
+        let mut damaged = original.to_vec();
+        damaged[0] ^= 1;
+        s.remote.inner.put(&paths[failed], damaged.into()).await?;
+        hold.0.release(failed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(upload.usage().operations, 1);
+        drop(hold);
+        assert!(matches!(
+            pending.await,
+            Err(CellGroupArchiveError::Invalid("object digest/length"))
+        ));
+        assert_eq!(upload.usage().operations, 0);
+        assert_eq!(s.tails.usage().operations, 0);
+        s.remote.inner.put(&paths[failed], original.into()).await?;
+    }
+    // A concurrent abort during a warm retry invalidates the pair.
+    let hold = s.remote.hold_object_reads(paths);
+    let mut pending = Box::pin(s.upload.upload_cut(
+        &s.archive_domain,
+        &s.tails,
+        source(&sources, &s.cluster)?,
+    ));
+    cellar::asyncrt::select! {
+        result = &mut pending => {
+            result?;
+            anyhow::bail!("warm retry skipped a confirmation");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
+    }
+    s.gc_registry
+        .abort(&s.gc_domain, &s.upload.ticket())
+        .await?;
+    drop(hold);
+    assert!(matches!(pending.await, Err(CellGroupArchiveError::Expired)));
+    s.finish().await
+}
+
 pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     let mut s = Scenario::with_images(
         rooted,

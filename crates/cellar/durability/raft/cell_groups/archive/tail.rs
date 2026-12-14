@@ -481,8 +481,8 @@ impl CellGroupArchiveUpload {
                     membership,
                     self.source_budget(),
                 )?);
-                let reference = self.upload_checkpoint(domain, checkpoint).await?;
-                let io = self.admit()?;
+                let (_io, index) = self.prepare_checkpoint(domain, checkpoint).await?;
+                let reference = CellGroupArchiveReference::from(index.object().clone());
                 self.registry().pending(&self.ticket()).await?;
                 let tail = Tail {
                     domain: TAIL_DOMAIN.into(),
@@ -499,10 +499,18 @@ impl CellGroupArchiveUpload {
                 };
                 serde_json::to_writer(&mut output, &tail)
                     .map_err(|_| CellGroupArchiveError::Limit)?;
-                let object = self
-                    .put("tails", output.bytes, self.limits.max_index_bytes)
-                    .await?;
-                drop(io);
+                // Both names are fixed by the same pending generation or its
+                // protected parent. Neither immutable write selects a root.
+                // Drain both confirmations even on failure, then recheck the
+                // ticket after index I/O before returning the source witness.
+                let (checkpoint, tail) = futures_util::future::join(
+                    index.confirm(),
+                    self.put("tails", output.bytes, self.limits.max_index_bytes),
+                )
+                .await;
+                checkpoint?;
+                let object = tail?;
+                self.registry().pending(&self.ticket()).await?;
                 Ok(CellGroupArchiveUploadedTail {
                     reference: CellGroupArchiveTailReference {
                         registry: object.registry,
