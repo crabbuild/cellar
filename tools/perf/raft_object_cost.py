@@ -9,7 +9,7 @@ from pathlib import Path
 
 from raft_analyze import analyze
 from raft_groups import profile_layout
-from raft_metrics import OBJECT_FAMILIES, OBJECT_SUBSETS, samples, window_delta
+from raft_metrics import OBJECT_FAMILIES, OBJECT_SUBSETS, samples, snapshot, window_delta
 from raft_run import decode_json, read_json, require
 
 # USD per million logical calls. See docs/design/multi-raft/idle-state/object-store.md.
@@ -24,6 +24,8 @@ def price(gets, puts):
 def requests(rows, *, commands=None, groups=None):
     """Take starts once. Subsets and object counts do not add billable requests."""
     require(rows and len({row['source'] for row in rows}) == len(rows), 'duplicate or missing sources')
+
+    require(all('object_head_requests' in row['counters'] for row in rows), 'missing object request counters')
 
     def starts(name):
         return sum(row['operations']['object_' + name]['started'] for row in rows)
@@ -40,6 +42,11 @@ def requests(rows, *, commands=None, groups=None):
                   read_bytes=count('object_get_body_bytes'), confirmed_bytes=count('object_put_confirmed_bytes'),
                   conflicts=count('object_precondition_failures'), missing=count('object_not_found'),
                   provider_attempts=None, provider_bill_usd=None, families=None, subsets=None)
+    report['operations'] = {
+        name: {key: sum(row['operations'][name][key] for row in rows)
+               for key in ('started', 'succeeded', 'failed', 'abandoned')}
+        for name in rows[0]['operations'] if name.startswith('object_')
+    }
     available = {'object_catalog_reads' in row['counters'] for row in rows}
     require(len(available) == 1, 'mixed attribution schemas')
     if True in available:
@@ -60,8 +67,13 @@ def requests(rows, *, commands=None, groups=None):
     if groups is not None:
         require(groups > 0 and all(row['owner_sample_interval_us'] > 0 for row in rows), 'invalid quiet window')
         # Each node has its own measured interval. Sum rates then divide by physical groups.
-        rate = sum(Decimal(requests([row])['logical_request_usd']) * 3_600_000_000 /
-                   row['owner_sample_interval_us'] for row in rows)
+        rate = Decimal(0)
+        for row in rows:
+            operations = row['operations']
+            writes = sum(operations['object_' + key]['started']
+                         for key in ('put_create', 'put_update', 'put_overwrite', 'list'))
+            amount = price(operations['object_get']['started'], writes)
+            rate += Decimal(amount) * 3_600_000_000 / row['owner_sample_interval_us']
         report['logical_usd_per_group_hour'] = str(rate / groups)
         report['minimum_interval_us'] = min(row['owner_sample_interval_us'] for row in rows)
     return report
@@ -74,7 +86,17 @@ def cost(root):
     result = {'revision': report['build']['source_revision'], 'profile_sha256': report['profile_sha256'],
               'rates_usd_per_million': {'get_head': str(READ), 'put_list': str(WRITE)},
               'limitations': 'Node wrapper only. One LIST per stream. Excludes retries, storage and external clients.',
-              'quiet': None}
+              'post_measurement_through_first_quiet_poll': None, 'quiet': None}
+    # Cumulative counts capture enrollment and seed work before the first timed phase,
+    # including startup only from the point where each node's wrapper was installed.
+    nodes = profile['topology']['nodes']
+    boundaries = read_json(root / 'measurements.json')
+    first_phase = 'warmup' if 'warmup' in boundaries else 'measurement'
+    initial = samples(boundaries[first_phase]['before'], nodes)
+    result['startup_and_seed'] = requests([snapshot(row['sample']['performance']) for row in initial.values()])
+    if first_phase == 'warmup':
+        result['between_phases'] = requests(window_delta(samples(boundaries['warmup']['after'], nodes),
+                                                        samples(boundaries['measurement']['before'], nodes)))
     commands = 0
     with (root / 'operations.jsonl').open() as stream:
         for line in stream:
@@ -98,6 +120,9 @@ def cost(root):
                         first = current
                     else:
                         last = current
+        if first is not None:
+            end = samples(boundaries['measurement']['after'], nodes)
+            result['post_measurement_through_first_quiet_poll'] = requests(window_delta(end, first))
         if last is not None:
             result['quiet'] = requests(window_delta(first, last), groups=len(profile_layout(profile).groups))
     return result

@@ -27,6 +27,12 @@ class ObjectCost(unittest.TestCase):
         self.assertEqual(Decimal(result['logical_usd_per_group_hour']), Decimal('0.01368'))
         self.assertEqual(result['families']['registry']['get'], 10)
         self.assertIsNone(result['provider_bill_usd'])
+        self.assertEqual(result['operations']['object_put_update']['started'], 2)
+        self.assertEqual(result['operations']['object_get']['succeeded'], 0)
+        other = window()
+        other.update(source='b' * 32, owner_sample_interval_us=2_000_000)
+        self.assertEqual(Decimal(requests([window(), other], groups=5)['logical_usd_per_group_hour']),
+                         Decimal('0.02052'))
 
     def test_unavailable_is_not_zero(self):
         old = requests([window(REQUEST_COUNTERS)], commands=0)
