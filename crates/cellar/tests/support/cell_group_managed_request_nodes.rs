@@ -544,8 +544,7 @@ impl Cluster {
         index: usize,
         generation: u8,
     ) -> Result<()> {
-        self.restart_voter_configured(index, generation, false)
-            .await
+        Box::pin(self.restart_voter_configured(index, generation, false)).await
     }
 
     async fn restart_voter_configured(

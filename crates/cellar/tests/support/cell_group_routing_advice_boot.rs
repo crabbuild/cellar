@@ -72,17 +72,17 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
     ensure!(callbacks == 1);
     let started = tokio::time::Instant::now();
     let deadline = started + TIMEOUT;
-    let pending = submit(drill.cell.clone(), command.clone(), request, None);
-    let change = async {
+    // Boxed: both futures are large, and debug builds otherwise poll them
+    // inside this frame on the test thread's two-megabyte stack.
+    let pending = Box::pin(submit(drill.cell.clone(), command.clone(), request, None));
+    let change = Box::pin(async {
         tokio::time::timeout_at(deadline, async {
             held.entered.notified().await;
             ensure!(held.prefix_bytes.load(Ordering::Acquire) > 0);
             ensure!(drill.callbacks.load(Ordering::Acquire) == callbacks);
             // The replacement must remain unable to execute remote commands
             // throughout startup, including before it becomes inspectable.
-            cluster
-                .restart_voter_without_command_grants(drill.issuer, 190)
-                .await?;
+            Box::pin(cluster.restart_voter_without_command_grants(drill.issuer, 190)).await?;
             let current = cluster.managed.peers[drill.issuer].clone();
             ensure!(
                 old.node == current.node
@@ -158,7 +158,7 @@ pub(super) async fn exercise(cluster: &mut nodes::Cluster, drill: &BootDrill<'_>
         })
         .await
         .context("actual boot change inside original command deadline")?
-    };
+    });
     let (failure, changed) = tokio::join!(pending, change);
     held.release.notify_one();
     let (current, current_boot, trust_revision) = changed?;

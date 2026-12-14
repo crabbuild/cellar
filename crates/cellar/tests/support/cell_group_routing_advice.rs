@@ -745,7 +745,7 @@ async fn exercise(
     )
     .await?;
     if let Scenario::SupersededBoot(caller) = scenario {
-        let result = boot::exercise(
+        let result = Box::pin(boot::exercise(
             cluster,
             &BootDrill {
                 callbacks,
@@ -761,7 +761,7 @@ async fn exercise(
                 revision: stable.membership_revision,
                 configuration: membership.membership().configuration_digest(),
             },
-        )
+        ))
         .await;
         let joined = server.close().await;
         result?;

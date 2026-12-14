@@ -1756,14 +1756,14 @@ async fn rustfs_event_stream_publication_subscriptions_and_outbox_recover_throug
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum(
 ) -> Result<()> {
-    event_streams::qualify(false, true).await
+    Box::pin(event_streams::qualify(false, true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the owned RustFS qualification backend"]
 async fn rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum(
 ) -> Result<()> {
-    event_streams::qualify(true, true).await
+    Box::pin(event_streams::qualify(true, true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
