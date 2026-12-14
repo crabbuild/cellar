@@ -9,6 +9,7 @@ mod health;
 mod ledger;
 mod profile;
 mod repair;
+mod retirement;
 pub mod scale_in;
 mod topology;
 
@@ -27,6 +28,10 @@ pub use profile::{
 };
 pub(crate) use repair::rank_group;
 pub use repair::{select_isolated_repair, GroupRepairPlacement, IsolatedRepairView};
+pub use retirement::{
+    Reclamation, RetainedCopy, RetirementError, RetirementHold, RetirementMarker, RetirementPhase,
+    RetirementRecord, RetirementView, VoterApplied,
+};
 pub use topology::{
     balance_topology, preview_scale_in, preview_topology, verify_scale_in, NodeRecovery,
     ReplicaMove, ScaleInBatch, ScaleInPreview, ScaleInRepair, TopologyError, TopologyGroup,

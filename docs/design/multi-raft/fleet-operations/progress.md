@@ -22,6 +22,7 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Committed retirement inventory state](#committed-retirement-inventory-state)
 - [Scale-in failure headroom contract](#scale-in-failure-headroom-contract)
 - [Intact resize profile state](#intact-resize-profile-state)
 - [Workload leader balancing decision core](#workload-leader-balancing-decision-core)
@@ -31,6 +32,28 @@ Start with these sections; subsequent entries retain their original source and e
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Committed retirement inventory state
+
+- [`raft_fleet/retirement.rs`](../../../../crates/cellar-logic/raft_fleet/retirement.rs)
+  adds the pure record for a committed terminal retirement, following the
+  retirement rules in [design](design.md). A record exists only for a
+  committed marker; an idle cell never creates one.
+- The history stays in the live inventory until membership is stable, every
+  admitted lifecycle action is terminal, all three current voters have
+  durably applied the marker and a verified archive covers it. Each unmet
+  condition is a typed hold. A voter that replaced an evacuated one must be
+  observed itself; an absent observation is unknown, not applied.
+- Release stops counting serving replicas but keeps each voter's physical
+  reservation. A copy is released only by a reclamation bound to the exact
+  marker and node. Retirement alone releases no bytes.
+- `retirement_tests.rs` covers `fleet_capacity_retirement_race` at the
+  decision boundary, plus reclamation and input validation.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: the guarded group retirement command and its snapshot and archive
+  marker, recognizing the marker at restart before admission, rooting the
+  receipt and tombstone in the catalog, and charging retained copies in the
+  resource ledger.
 
 ## Scale-in failure headroom contract
 
@@ -87,7 +110,7 @@ Start with these sections; subsequent entries retain their original source and e
 - **Unverified.** Written without a permitted build; only `rustfmt` ran.
 - Open: persisting the record in the fleet catalog node table, the resize
   operation in `fleet_operation.rs`, exposure through the management API,
-  committed retirement, the scale-in oracles and the
+  the scale-in oracles and the
   `native_raft_fleet_capacity` target. The host already refuses delayed births
   with `BirthCancelled` (see `fleet_enrollment_cancelled_birth`); FO-09 has not
   yet reviewed its interaction with history-index reservations.
