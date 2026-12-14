@@ -1028,14 +1028,29 @@ impl CachedGroup {
                     let snapshot_configuration =
                         super::manifest::encode_conf(metadata.get_conf_state())
                             .map_err(|e| LogError::Invalid(e.to_string()))?;
-                    if !Arc::ptr_eq(&root.engine_owner, &write.group.owner)
+                    // Public local captures still require exact equality. A
+                    // controller-retained prefix was captured at that same
+                    // boundary, and needs a lease for its own archived cut.
+                    let valid_cut = if prepared.is_prefix() {
+                        self.archive_required
+                            && write.checkpoint_admission.is_some()
+                            && metadata.index > self.snapshot.get_metadata().index
+                            && metadata.index < self.applied.position.index.get()
+                            && self.group_manifest.as_ref().is_some_and(|current| {
+                                root.marker().is_checkpoint_prefix_of(current)
+                            })
+                    } else {
+                        self.group_manifest.as_ref() == Some(root.marker())
+                            && root.marker().position() == self.applied.position
+                    };
+                    if !valid_cut
+                        || !Arc::ptr_eq(&root.engine_owner, &write.group.owner)
                         || !root
                             .marker()
                             .matches_group(&history, write.group.birth_digest)
-                        || self.group_manifest.as_ref() != Some(root.marker())
-                        || root.marker().position() != self.applied.position
+                        || root.marker().position().index.get() != metadata.index
+                        || root.marker().position().term.get() != metadata.term
                         || self.term(metadata.index) != Some(metadata.term)
-                        || metadata.index != self.applied.position.index.get()
                         || metadata.index > self.hard_state.commit
                         || snapshot_configuration != configuration
                         || prepared

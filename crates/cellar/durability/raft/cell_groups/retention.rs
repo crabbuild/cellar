@@ -261,6 +261,7 @@ impl RootRetentions {
             owner: self.clone(),
             key,
             checkpoint,
+            preserve_current: false,
             armed: false,
             finished: false,
         })
@@ -472,11 +473,18 @@ pub(crate) struct PublicationPin {
     owner: Arc<RootRetentions>,
     key: GroupKey,
     checkpoint: bool,
+    preserve_current: bool,
     armed: bool,
     finished: bool,
 }
 
 impl PublicationPin {
+    /// A local checkpoint changes only the snapshot selection. Unlike an
+    /// incoming snapshot it must never roll the durable application root back.
+    pub(crate) fn preserve_current(&mut self) {
+        self.preserve_current = true;
+    }
+
     pub(crate) fn arm(&mut self) {
         self.armed = true;
     }
@@ -497,7 +505,9 @@ impl PublicationPin {
                 });
             }
             group.pending_checkpoint = false;
-            group.current = Some(pending);
+            if !self.preserve_current {
+                group.current = Some(pending);
+            }
         }
         self.finished = true;
         Ok(())

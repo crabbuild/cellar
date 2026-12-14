@@ -459,7 +459,12 @@ impl Worker {
                 completed = self.checkpoints.next(), if self.checkpoints.running() => {
                     match completed {
                     checkpoints::Completed::Captured((group, result)) => match result {
-                        Ok(checkpoint) if !self.quarantined.contains(&group) => self.checkpoints.publish(group, checkpoint, &self.runtime)?,
+                        Ok(checkpoints::Capture::Current(checkpoint)) if !self.quarantined.contains(&group) => self.checkpoints.publish(group, checkpoint, &self.runtime)?,
+                        Ok(checkpoints::Capture::Waiting(cut)) if !self.quarantined.contains(&group) => {
+                            if let Some(work) = self.checkpoints.defer(group, cut, &self.shared) {
+                                self.resume_apply(group, work, now);
+                            }
+                        }
                         Ok(_) => {
                             if let Some(work) = self.checkpoints.remove(group, &self.shared) { self.retained_apply.push(Work::Prepare(work)); }
                         }

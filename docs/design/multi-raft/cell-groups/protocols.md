@@ -736,6 +736,29 @@ writers finish, and all selected current/checkpoint closures recover on every no
 These are bounded functional traces; broader deployment/fault/load schedules remain
 in the later qualification gates.
 
+When an archive trails an active group's durable root, the controller can
+save the first due local checkpoint before letting the successor apply.
+The same capture checks bind the exact durable marker, membership, engine
+and pinned pages and images. This candidate holds its byte charge in the
+shared checkpoint pool and releases the operation slot. There is at most
+one per group. Ordinary captures and receives can evict waiting candidates
+to recover capacity. A busy pool must let the application keep writing.
+
+Once independently verified coverage reaches or passes the saved index,
+a later successor ticket can publish that earlier local checkpoint. This
+requires a new operation slot and a compaction lease for the saved marker.
+Only the controller can resume this private source. The runtime checks the
+successor ticket, page owner and lifecycle. The engine checks the lease,
+log term, membership, configuration and the bounds between the previous
+snapshot and durable applied position. A change in route, membership,
+seal, recovery, transfer or park state invalidates the candidate.
+
+The engine advances the snapshot and removes entries only through its
+index. It preserves the current root and all newer entries, including
+already applied entries. Physical retention changes the checkpoint pins
+without replacing the live application pins. Ordinary caller-provided
+local checkpoints still require exact equality with the current root.
+
 A verified archive completion can also trigger a checkpoint when no successor
 arrives. The controller keeps at most one index per group in a bounded queue.
 It checks the same entry interval and archive compaction gate against the
@@ -751,7 +774,8 @@ remains occupied through admission and the matching persistence event.
 Quarantine and retirement discard outstanding hints.
 
 A suffix shorter than the configured entry interval can remain after the
-archive catches up. A continuously changing root can still outrun coverage.
+archive catches up. Sustained progress depends on available pool capacity
+and the rate of verified archive advancement.
 There is no time or byte trigger. Groups without archival retain the existing
 successor-only policy. Manual publication remains available to lower-level owners.
 

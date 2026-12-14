@@ -4,7 +4,7 @@
 //! One bounded slot spans capture, reserved admission and durable publication.
 use super::*;
 use crate::raft::cell_groups::{
-    CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
+    checkpoint::Deferred, CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
     PreparedLocalCellGroupCheckpoint,
 };
 use cellar_logic::cell_group::GroupHistory;
@@ -56,10 +56,12 @@ struct Entry {
     published: bool,
 }
 
-type Captured = (
-    GroupHistory,
-    Result<PreparedLocalCellGroupCheckpoint, CellGroupControllerError>,
-);
+pub(super) enum Capture {
+    Current(PreparedLocalCellGroupCheckpoint),
+    Waiting(Deferred),
+}
+
+type Captured = (GroupHistory, Result<Capture, CellGroupControllerError>);
 type Admitted = (GroupHistory, Result<(), CellGroupControllerError>);
 
 pub(super) enum Completed {
@@ -70,6 +72,7 @@ pub(super) enum Completed {
 #[derive(Default)]
 pub(super) struct Manager {
     entries: BTreeMap<GroupHistory, Entry>,
+    waiting: BTreeMap<GroupHistory, Deferred>,
     covered: std::collections::VecDeque<(GroupHistory, u64)>,
     retry_at: BTreeMap<GroupHistory, u64>,
     captures: FuturesUnordered<BoxFuture<'static, Captured>>,
@@ -102,7 +105,18 @@ impl Manager {
         }
     }
 
+    pub fn defer(
+        &mut self,
+        group: GroupHistory,
+        cut: Deferred,
+        shared: &Shared,
+    ) -> Option<Box<CellGroupApply>> {
+        self.waiting.insert(group, cut);
+        self.remove(group, shared)
+    }
+
     pub fn forget(&mut self, group: GroupHistory) {
+        self.waiting.remove(&group);
         self.covered.retain(|(g, _)| g != &group);
         self.retry_at.remove(&group);
     }
@@ -208,18 +222,47 @@ impl Manager {
             .checkpoint_manifest()
             .map_err(RuntimeError::from)?
             .map_or(1, |root| root.position().index.get());
-        // An archive outage must not turn a due checkpoint into an apply stall.
-        // Recheck the exact captured cut again at owner and storage admission.
-        if !group
-            .archive_compaction
-            .permits(work.base.marker())
-            .map_err(RuntimeError::from)?
-        {
-            return Ok(false);
-        }
-        let index = work.base.marker().position().index.get();
+        let base = work.base.marker();
+        let index = base.position().index.get();
         if index.saturating_sub(previous) < config.policy.interval_entries {
             return Ok(false);
+        }
+        let permitted = group
+            .archive_compaction
+            .permits(base)
+            .map_err(RuntimeError::from)?;
+        if !permitted {
+            // Keep the first due cut stable while the archive lags. Replacing
+            // it at each apply would chase the moving tip indefinitely.
+            if let Some(pending) = self.waiting.get(&history) {
+                if let Some(marker) = pending.marker() {
+                    let cut = marker.position().index.get();
+                    if &marker == base {
+                        return Ok(false);
+                    }
+                    if cut.saturating_sub(previous) >= config.policy.interval_entries
+                        && marker.is_checkpoint_prefix_of(base)
+                    {
+                        if !group
+                            .archive_compaction
+                            .permits(&marker)
+                            .map_err(RuntimeError::from)?
+                        {
+                            return Ok(false);
+                        }
+                        let Some(checkpoint) = pending.resume(&config.pool) else {
+                            return Ok(false);
+                        };
+                        self.track(history, cut, work, shared);
+                        self.publish(history, checkpoint, &shared.runtime)?;
+                        return Ok(true);
+                    }
+                }
+                self.waiting.remove(&history);
+            }
+            if !base.is_active() || !group.read().map_err(RuntimeError::from)?.archive_required {
+                return Ok(false);
+            }
         }
         // A capture compacts only a durable cut. A lazy applied base becomes
         // durable within the owner's bounded lag, so a later apply retries.
@@ -231,17 +274,17 @@ impl Manager {
         let root = work.base.clone();
         let task = shared
             .domain
-            .blocking(move || pool.capture(&group, &root)?.prepare_publication())
+            .blocking(move || {
+                if permitted {
+                    pool.capture(&group, &root)?
+                        .prepare_publication()
+                        .map(Capture::Current)
+                } else {
+                    pool.defer(&group, &root).map(Capture::Waiting)
+                }
+            })
             .map_err(|_| CellGroupControllerError::Closed)?;
-        self.entries.insert(
-            history,
-            Entry {
-                index,
-                work: Some(Box::new(work.clone())),
-                admitted: false,
-                published: false,
-            },
-        );
+        self.track(history, index, work, shared);
         self.captures.push(Box::pin(async move {
             (
                 history,
@@ -253,10 +296,22 @@ impl Manager {
                     }),
             )
         }));
+        Ok(true)
+    }
+
+    fn track(&mut self, history: GroupHistory, index: u64, work: &CellGroupApply, shared: &Shared) {
+        self.entries.insert(
+            history,
+            Entry {
+                index,
+                work: Some(Box::new(work.clone())),
+                admitted: false,
+                published: false,
+            },
+        );
         shared
             .active_checkpoints
             .store(self.entries.len(), Ordering::Release);
-        Ok(true)
     }
 
     pub fn publish(
@@ -298,6 +353,7 @@ impl Manager {
         index: u64,
         shared: &Shared,
     ) -> Result<Option<Box<CellGroupApply>>, CellGroupControllerError> {
+        self.waiting.remove(&group);
         let Some(entry) = self.entries.get_mut(&group) else {
             return Ok(None);
         };
@@ -365,6 +421,7 @@ impl Manager {
     /// runtime and are joined by runtime.close(). Retain tickets until both joins.
     pub async fn join(&mut self) {
         while self.captures.next().await.is_some() {}
+        self.waiting.clear();
         self.publications.clear();
     }
 }

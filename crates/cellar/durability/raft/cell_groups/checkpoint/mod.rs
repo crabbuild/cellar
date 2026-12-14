@@ -23,6 +23,7 @@ pub(crate) use seed::{
 pub(crate) mod wire;
 use header::Header;
 pub use local::PreparedLocalCellGroupCheckpoint;
+pub(super) use local::{Candidates, Deferred};
 pub(crate) use prepared::persisted_marker;
 pub use prepared::PreparedCellGroupCheckpoint;
 pub use receive::CellGroupCheckpointReceiver;
@@ -167,6 +168,7 @@ pub struct CellGroupCheckpointPool {
     budget: Arc<Budget>,
     limits: CellGroupCheckpointLimits,
     archive_idle: super::archive::CacheEviction,
+    candidates: local::Candidates,
     capacity: super::archive::capacity::Capture,
 }
 
@@ -175,6 +177,7 @@ enum SourceRoot {
     Published,
     Retained,
     OwnerCurrent,
+    Candidate,
 }
 
 impl CellGroupCheckpointPool {
@@ -191,6 +194,7 @@ impl CellGroupCheckpointPool {
             budget: Budget::new(limits.max_retained_bytes, limits.max_sources),
             limits,
             archive_idle: super::archive::CacheEviction::default(),
+            candidates: local::Candidates::default(),
             capacity: super::archive::capacity::Capture::default(),
         })
     }
@@ -273,6 +277,24 @@ impl CellGroupCheckpointPool {
         self.capture_checked(group, root, SourceRoot::OwnerCurrent)
     }
 
+    /// Save only a current, fully durable local source. The archive gate
+    /// stays closed until separate verification reaches this prefix.
+    pub(super) fn defer(
+        &self,
+        group: &GroupLog<GroupHistory>,
+        root: &PreparedGroupManifest,
+    ) -> Result<Deferred> {
+        let source = self.capture_checked(group, root, SourceRoot::Candidate)?;
+        self.candidates.remember(source)
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<Permit> {
+        self.archive_idle.evict();
+        self.capacity
+            .acquire_with_candidates(&self.budget, bytes, Some(&self.candidates))
+            .ok_or(CellGroupCheckpointError::Busy)
+    }
+
     fn capture_checked(
         &self,
         group: &GroupLog<GroupHistory>,
@@ -288,7 +310,14 @@ impl CellGroupCheckpointPool {
         {
             return Err(CellGroupCheckpointError::Invalid("source root/owner"));
         }
-        let mut retained = STREAM_WORKSPACE
+        // A local-only candidate never builds or streams an extent chunk.
+        // Charge header, snapshot, decode scratch and metadata until eviction.
+        let workspace = if matches!(source, SourceRoot::Candidate) {
+            STREAM_WORKSPACE - EXTENT_BYTES as usize
+        } else {
+            STREAM_WORKSPACE
+        };
+        let mut retained = workspace
             .checked_add(root.reserved_bytes())
             .ok_or(CellGroupCheckpointError::Limit)?;
         let mut transfer = HEADER_LIMIT as u64;
@@ -321,11 +350,14 @@ impl CellGroupCheckpointPool {
         if transfer > self.limits.max_transfer_bytes {
             return Err(CellGroupCheckpointError::Limit);
         }
-        self.archive_idle.evict();
-        let reservation = self
-            .capacity
-            .acquire(&self.budget, retained)
-            .ok_or(CellGroupCheckpointError::Busy)?;
+        let reservation = if matches!(source, SourceRoot::Candidate) {
+            // Speculation must not evict another cut or retained archive proof.
+            self.budget
+                .acquire(retained)
+                .ok_or(CellGroupCheckpointError::Busy)?
+        } else {
+            self.reserve(retained)?
+        };
         let header = {
             let cache = group.read()?;
             let marker = root.marker();

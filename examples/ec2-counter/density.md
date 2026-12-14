@@ -52,8 +52,10 @@ copies of each new write. The sum of applied minus archived indexes rose
 from 102,158 to 169,034. At the last sample every replica was at least
 256 positions behind on checkpointing and none reported an archive at its
 applied index. The finite log budget absorbed the writes. **This rate
-is unsustainable if the observed growth continues.** Reclaiming an older
-verified prefix while the durable root moves remains open.
+is unsustainable if the observed growth continues.** This run preceded
+the follow-up that retains a local checkpoint until archive verification
+reaches it. The measurements do not establish a sustained rate for that
+change.
 
 ### Fenced host and survivor audit
 
