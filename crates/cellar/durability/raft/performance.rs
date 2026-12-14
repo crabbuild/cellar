@@ -103,9 +103,11 @@ pub(crate) enum Operation {
     CellCheckpointProof,
     CellRootSettle,
     CellRootSettleAppendWait,
+    ObjectList,
+    ObjectDelete,
 }
 
-const OPERATIONS: [Operation; 66] = [
+const OPERATIONS: [Operation; 68] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -172,6 +174,8 @@ const OPERATIONS: [Operation; 66] = [
     Operation::CellCheckpointProof,
     Operation::CellRootSettle,
     Operation::CellRootSettleAppendWait,
+    Operation::ObjectList,
+    Operation::ObjectDelete,
 ];
 
 impl Operation {
@@ -242,6 +246,8 @@ impl Operation {
             Self::CellCheckpointHandoff => "cell_checkpoint_handoff",
             Self::CellCheckpointProof => "cell_checkpoint_proof",
             Self::CellRootSettle => "cell_root_settle",
+            Self::ObjectList => "object_list",
+            Self::ObjectDelete => "object_delete",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }
@@ -369,9 +375,13 @@ pub(crate) enum Counter {
     CellApplyPrefetchAdmissionRefusals,
     CellApplyPrefetchSkipped,
     CellCommandDeadlineRefusals,
+    ObjectHeadRequests,
+    ObjectNotFound,
+    ObjectPreconditionFailures,
+    ObjectListEntries,
 }
 
-const COUNTERS: [Counter; 103] = [
+const COUNTERS: [Counter; 107] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -475,6 +485,10 @@ const COUNTERS: [Counter; 103] = [
     Counter::CellReadExecutionRefusals,
     Counter::CellNameDiscoveryRefusals,
     Counter::CellResourceHistoryDiscoveries,
+    Counter::ObjectHeadRequests,
+    Counter::ObjectNotFound,
+    Counter::ObjectPreconditionFailures,
+    Counter::ObjectListEntries,
 ];
 
 impl Counter {
@@ -493,6 +507,10 @@ impl Counter {
             Self::SqlReadAdmissionRefusals => "sql_read_admission_refusals",
             Self::CellReadExecutionRefusals => "cell_read_execution_refusals",
             Self::CellNameDiscoveryRefusals => "cell_name_discovery_admission_refusals",
+            Self::ObjectHeadRequests => "object_head_requests",
+            Self::ObjectNotFound => "object_not_found",
+            Self::ObjectPreconditionFailures => "object_precondition_failures",
+            Self::ObjectListEntries => "object_list_entries",
             Self::CellResourceHistoryDiscoveries => "cell_resource_history_discoveries",
             Self::SqlWorkerAdmissionRefusals => "sql_worker_admission_refusals",
             Self::SqlStageAdmissionRefusals => "sql_stage_admission_refusals",

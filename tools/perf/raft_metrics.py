@@ -83,7 +83,7 @@ APPLY_PHASE_OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
     'sql_manifest_prepare',
     'sql_manifest_recheck',
 ) + CHECKPOINT_OPERATIONS[APPLY_PHASE_OFFSET:]
-OPERATIONS = APPLY_PHASE_OPERATIONS + ('cell_root_settle', 'cell_root_settle_append_wait')
+ROOT_SETTLE_OPERATIONS = APPLY_PHASE_OPERATIONS + ('cell_root_settle', 'cell_root_settle_append_wait')
 SETTLEMENT_COUNTERS = (
     'engine_file_read_bytes',
     'engine_file_write_requested_bytes',
@@ -195,10 +195,14 @@ RETAINED_COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_resource_history_discoveries',
 )
 WRITER_COUNTER_OFFSET = RETAINED_COUNTERS.index('cell_command_submission_rejections')
-COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
+ROOT_SETTLE_COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
     'sql_invocation_writer_parks',
     'sql_invocation_writer_resumes',
 ) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
+OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
+COUNTERS = ROOT_SETTLE_COUNTERS + (
+    'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
+)
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -262,7 +266,8 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS[:RETAINED_COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
-           (APPLY_PHASE_OPERATIONS, COUNTERS, BOUNDS),
+           (APPLY_PHASE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
+           (ROOT_SETTLE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

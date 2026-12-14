@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Observe object API calls without changing preconditions, errors or payloads.
-//! GET owns its timer until stream EOF, error or drop. SDK-internal retries and
+//! GET and LIST own their timers until stream EOF, error or drop. One LIST
+//! stream can span many provider pages. Page count, SDK-internal retries and
 //! HTTP overhead are outside this boundary; a lost PUT reply is not confirmation.
 use super::performance::{Counter, Operation, Registry, Timer};
 use bytes::Bytes;
@@ -41,23 +42,45 @@ impl fmt::Display for MeasuredStore {
     }
 }
 
-struct Body {
-    source: BoxStream<'static, object_store::Result<Bytes>>,
+fn observe_error(performance: &Registry, error: &object_store::Error) {
+    let counter = match error {
+        object_store::Error::NotFound { .. } => Counter::ObjectNotFound,
+        object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
+            Counter::ObjectPreconditionFailures
+        }
+        _ => return,
+    };
+    performance.increment(counter, 1);
+}
+
+fn finish<T>(performance: &Registry, timer: Timer, result: &object_store::Result<T>) {
+    if let Err(error) = result {
+        observe_error(performance, error);
+    }
+    timer.finish(result.is_ok());
+}
+
+fn read_bytes(performance: &Registry, bytes: &Bytes) {
+    performance.increment(Counter::ObjectReadBytes, bytes.len() as u64);
+}
+
+struct ObservedStream<T> {
+    source: BoxStream<'static, object_store::Result<T>>,
+    observe: fn(&Registry, &T),
     performance: Arc<Registry>,
     timer: Option<Timer>,
 }
 
-impl Stream for Body {
-    type Item = object_store::Result<Bytes>;
+impl<T> Stream for ObservedStream<T> {
+    type Item = object_store::Result<T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let result = self.source.as_mut().poll_next(cx);
         match &result {
-            Poll::Ready(Some(Ok(bytes))) => self
-                .performance
-                .increment(Counter::ObjectReadBytes, bytes.len() as u64),
-            Poll::Ready(Some(Err(_))) => {
+            Poll::Ready(Some(Ok(item))) => (self.observe)(&self.performance, item),
+            Poll::Ready(Some(Err(error))) => {
                 if let Some(timer) = self.timer.take() {
+                    observe_error(&self.performance, error);
                     timer.finish(false);
                 }
             }
@@ -73,6 +96,19 @@ impl Stream for Body {
 }
 
 impl MeasuredStore {
+    fn listing(
+        &self,
+        source: BoxStream<'static, object_store::Result<ObjectMeta>>,
+        timer: Timer,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        Box::pin(ObservedStream {
+            source,
+            observe: |performance, _| performance.increment(Counter::ObjectListEntries, 1),
+            performance: self.performance.clone(),
+            timer: Some(timer),
+        })
+    }
+
     fn read_result(
         &self,
         result: object_store::Result<GetResult>,
@@ -82,6 +118,7 @@ impl MeasuredStore {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
+                observe_error(&self.performance, &error);
                 timer.finish(false);
                 return Err(error);
             }
@@ -94,7 +131,8 @@ impl MeasuredStore {
         let range = result.range.clone();
         let attributes = result.attributes.clone();
         Ok(GetResult {
-            payload: GetResultPayload::Stream(Box::pin(Body {
+            payload: GetResultPayload::Stream(Box::pin(ObservedStream {
+                observe: read_bytes,
                 source: result.into_stream(),
                 performance: self.performance.clone(),
                 timer: Some(timer),
@@ -123,14 +161,15 @@ impl ObjectStore for MeasuredStore {
             self.performance
                 .increment(Counter::ObjectPutConfirmedBytes, bytes);
         }
-        timer.finish(result.is_ok());
+        finish(&self.performance, timer, &result);
         result
     }
 
     async fn head(&self, path: &Path) -> object_store::Result<ObjectMeta> {
         let timer = self.performance.timer(Operation::ObjectGet);
+        self.performance.increment(Counter::ObjectHeadRequests, 1);
         let result = self.store.head(path).await;
-        timer.finish(result.is_ok());
+        finish(&self.performance, timer, &result);
         result
     }
 
@@ -145,7 +184,7 @@ impl ObjectStore for MeasuredStore {
             self.performance
                 .increment(Counter::ObjectReadBytes, bytes.len() as u64);
         }
-        timer.finish(result.is_ok());
+        finish(&self.performance, timer, &result);
         result
     }
 
@@ -179,13 +218,16 @@ impl ObjectStore for MeasuredStore {
             self.performance
                 .increment(Counter::ObjectPutConfirmedBytes, bytes);
         }
-        timer.finish(result.is_ok());
+        finish(&self.performance, timer, &result);
         result
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         let timer = self.performance.timer(Operation::ObjectGet);
         let head = options.head;
+        if head {
+            self.performance.increment(Counter::ObjectHeadRequests, 1);
+        }
         self.read_result(self.store.get_opts(path, options).await, timer, head)
     }
 
@@ -209,8 +251,8 @@ impl ObjectStore for MeasuredStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.performance.mark_unavailable();
-        self.store.list_with_offset(prefix, offset)
+        let timer = self.performance.timer(Operation::ObjectList);
+        self.listing(self.store.list_with_offset(prefix, offset), timer)
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -223,9 +265,7 @@ impl ObjectStore for MeasuredStore {
         self.store.rename_if_not_exists(from, to).await
     }
 
-    // Raft currently uses only GET and PUT. Preserve the underlying operations
-    // if that changes, but refuse measurement qualification until their streamed
-    // work is instrumented; never silently count multipart/list work as zero.
+    // Multipart part lifetimes are opaque to this wrapper.
     async fn put_multipart_opts(
         &self,
         path: &Path,
@@ -236,18 +276,26 @@ impl ObjectStore for MeasuredStore {
     }
 
     async fn delete(&self, path: &Path) -> object_store::Result<()> {
-        self.performance.mark_unavailable();
-        self.store.delete(path).await
+        let timer = self.performance.timer(Operation::ObjectDelete);
+        let result = self.store.delete(path).await;
+        finish(&self.performance, timer, &result);
+        result
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.performance.mark_unavailable();
-        self.store.list(prefix)
+        let timer = self.performance.timer(Operation::ObjectList);
+        self.listing(self.store.list(prefix), timer)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.performance.mark_unavailable();
-        self.store.list_with_delimiter(prefix).await
+        let timer = self.performance.timer(Operation::ObjectList);
+        let result = self.store.list_with_delimiter(prefix).await;
+        if let Ok(list) = &result {
+            self.performance
+                .increment(Counter::ObjectListEntries, list.objects.len() as u64);
+        }
+        finish(&self.performance, timer, &result);
+        result
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {

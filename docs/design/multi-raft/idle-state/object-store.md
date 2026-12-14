@@ -109,12 +109,28 @@ costs visible when there are zero writes.
 
 ### O1. Measure at the owner and provider boundaries
 
-Extend [MeasuredStore](../../../../crates/cellar/durability/raft/object_metrics.rs)
-and trace how [node startup](../../../../crates/cellar/node/raft_startup.rs),
-Fleet, admin clients, backup tools and verifiers construct their stores.
-The current wrapper times a GET through stream completion or drop and
-distinguishes requested and confirmed write bytes. It cannot see SDK retries
-and marks several operations, including listing and deletion, unavailable.
+**First implementation.** [Node startup](../../../../crates/cellar/node/raft_startup.rs)
+wraps the store passed to the group host with
+[MeasuredStore](../../../../crates/cellar/durability/raft/object_metrics.rs).
+The [campaign](../../../../tools/perf/cell_group_campaign.py) sums the logical
+starts below. The [validator](../../../../tools/perf/raft_metrics.py) accepts
+older complete snapshots and rejects a schema change within a window.
+
+| Observation | Interpretation |
+| --- | --- |
+| `object_get` | GET, single-range GET and HEAD. `object_head_requests` is a subset. Streamed GETs count bytes delivered through the last poll. |
+| `object_put_create`, `object_put_update`, `object_put_overwrite` | Preserve conditional modes. A lost response leaves the bytes unconfirmed. |
+| `object_list` | One stream or delimiter call. `object_list_entries` counts delivered objects, excluding common prefixes. Neither count gives the provider page count. |
+| `object_delete` | One single-key delete attempt. Count a missing response according to the backend result. |
+| `object_not_found`, `object_precondition_failures` | Subsets of failures. The second includes both AlreadyExists and Precondition errors. Never add either to request starts. |
+
+A dropped GET or LIST stream records abandonment before EOF unless it already
+reported an error. Bulk deletes, multi-range reads, multipart, copy and rename
+still invalidate measurement. The wrapper cannot see internal retries or calls
+through separately constructed stores. Do not extrapolate from these counters
+to the whole bucket.
+
+**Remaining work.** Trace Fleet, admin clients, backup tools and verifiers.
 
 * Attribute work at the owner to catalog/directory, registry/hold, checkpoint,
   tail, confirmation, verification, payload, collection, scrub and restore.
