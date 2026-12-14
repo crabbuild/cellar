@@ -905,9 +905,73 @@ pub(crate) async fn archive_checkpoint_frontier(
     assert_eq!(group.first_index()?, later.get() + 1);
     assert!(group.last_index()? >= last.get());
     assert_eq!(controllers[0].usage().quarantined_groups, 0);
+    // Occupy the sole checkpoint source before restoring publication.
+    // No later client operation can wake this group after the slot is freed.
+    let held = fixture.runtimes[0]
+        .capture_checkpoint(route.history, &pools[0])
+        .await?;
+    assert_eq!(held.marker().position().index, last);
+    let retries = controllers[0].usage().checkpoint_retries;
     remote.outage.store(false, Ordering::Release);
     published(&controllers[0], route.history, last).await?;
-    audit(&fixture, &config, rooted, 3).await?;
+    controller::wait_for(async || Ok(controllers[0].usage().checkpoint_retries > retries)).await?;
+    assert_eq!(group.first_index()?, later.get() + 1);
+    drop(held);
+    controller::wait_for(async || Ok(group.first_index()? == last.get() + 1)).await?;
+    assert_eq!(group.checkpoint_manifest()?, group.group_manifest()?);
+    assert_eq!(controllers[0].usage().quarantined_groups, 0);
+
+    // Hold publication at K while applying K+1. Then allow only K to be
+    // verified and keep writing. Compaction must retain the entire newer suffix.
+    let gate = remote.hold_publication_after(last.get());
+    let cut = add(&fixture, &route, rooted, 4).await?;
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    let prefix = group.group_manifest()?.context("prefix")?;
+    assert_eq!(prefix.position().index, cut);
+    let suffix = add(&fixture, &route, rooted, 5).await?;
+    assert_eq!(group.first_index()?, last.get() + 1);
+    assert_eq!(pools[0].usage().sources, 0);
+    let next = remote.hold_publication_after(cut.get());
+    gate.release.notify_one();
+    published(&controllers[0], route.history, cut).await?;
+    tokio::time::timeout(Duration::from_secs(10), next.entered.notified()).await?;
+    // Reserving the only active source must prevent admission of the
+    // covered prefix without blocking subsequent application progress.
+    let occupied = fixture.runtimes[0]
+        .capture_checkpoint(route.history, &pools[0])
+        .await?;
+    add(&fixture, &route, rooted, 6).await?;
+    assert_eq!(group.first_index()?, last.get() + 1);
+    drop(occupied);
+    let newest = add(&fixture, &route, rooted, 7).await?;
+    assert_eq!(group.checkpoint_manifest()?.as_ref(), Some(&prefix));
+    assert_eq!(group.first_index()?, suffix.get());
+    assert_eq!(group.last_index()?, newest.get());
+    assert_eq!(
+        group.group_manifest()?.context("newest")?.position().index,
+        newest
+    );
+    assert_eq!(controllers[0].usage().quarantined_groups, 0);
+    let applier = fixture.appliers[&(0, route.history)].1.clone();
+    let pool = pools[0].clone();
+    let log = group.clone();
+    fixture
+        .cluster
+        .domain
+        .blocking(move || -> Result<()> {
+            let current = applier.recover_selected()?;
+            assert_eq!(current.marker().position().index, newest);
+            let snapshot = log.snapshot(cut.get(), 0)?;
+            let source = pool.capture_snapshot(&log, &current, &snapshot)?;
+            assert_eq!(source.marker(), &prefix);
+            Ok(())
+        })?
+        .await??;
+    next.release.notify_one();
+    published(&controllers[0], route.history, newest).await?;
+    controller::wait_for(async || Ok(group.first_index()? == newest.get() + 1)).await?;
+    audit(&fixture, &config, rooted, 7).await?;
+
     for controller in &controllers {
         controller.close().await?;
     }

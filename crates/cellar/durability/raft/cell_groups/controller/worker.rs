@@ -130,6 +130,7 @@ impl Worker {
         if self.shared.groups.begin_retirement(history)? {
             return Ok(());
         }
+        self.checkpoints.forget(history);
         let sql_idle = self
             .sql
             .retire_group(history)
@@ -283,6 +284,8 @@ impl Worker {
                 (job.group, result, retained)
             }));
         }
+        // Successor tickets have priority over opportunistic idle work.
+        self.checkpoints.launch_covered(now, &self.shared)?;
         self.shared
             .active_apply
             .store(self.jobs.len(), Ordering::Release);
@@ -305,6 +308,7 @@ impl Worker {
             // Stop application admission first. Runtime revocation then bypasses
             // any waiting apply, fences captured leader authority and refuses
             // new direct/transport work without dropping the RawNode claim.
+            self.checkpoints.forget(group);
             self.shared.groups.quarantine(group, error)?;
             self.runtime.quarantine(group).await?;
             self.progress.send_replace(());
@@ -455,7 +459,12 @@ impl Worker {
                 completed = self.checkpoints.next(), if self.checkpoints.running() => {
                     match completed {
                     checkpoints::Completed::Captured((group, result)) => match result {
-                        Ok(checkpoint) if !self.quarantined.contains(&group) => self.checkpoints.publish(group, checkpoint, &self.runtime)?,
+                        Ok(checkpoints::Capture::Current(checkpoint)) if !self.quarantined.contains(&group) => self.checkpoints.publish(group, checkpoint, &self.runtime)?,
+                        Ok(checkpoints::Capture::Waiting(cut)) if !self.quarantined.contains(&group) => {
+                            if let Some(work) = self.checkpoints.defer(group, cut, &self.shared) {
+                                self.resume_apply(group, work, now);
+                            }
+                        }
                         Ok(_) => {
                             if let Some(work) = self.checkpoints.remove(group, &self.shared) { self.retained_apply.push(Work::Prepare(work)); }
                         }
@@ -465,7 +474,7 @@ impl Worker {
                         Ok(()) => {
                             if let Some(work) = self.checkpoints.accept(group, &self.shared)? { self.resume_apply(group, work, now); }
                         }
-                        Err(error) => self.checkpoint_failed(group, error.into(), now).await?,
+                        Err(error) => self.checkpoint_failed(group, error, now).await?,
                     },
                     }
                 }
@@ -483,6 +492,11 @@ impl Worker {
                     self.progress.send_replace(());
                 }
                 completed = self.archives.next(), if self.archives.running() => {
+                    if self.shared.checkpoints.is_some() {
+                        if let Some((group, index)) = completed.confirmed_cut() {
+                            self.checkpoints.covered(group, index);
+                        }
+                    }
                     self.archives.complete(completed, &self.shared, now, false);
                     self.progress.send_replace(());
                 }
@@ -613,6 +627,25 @@ impl Worker {
         error: CellGroupControllerError,
         now: u64,
     ) -> Result<(), CellGroupControllerError> {
+        if let Some(index) = self.checkpoints.idle_cut(&group) {
+            if matches!(
+                error,
+                CellGroupControllerError::Runtime(RuntimeError::StaleCompletion)
+            ) {
+                self.checkpoints.remove(group, &self.shared);
+                return Ok(());
+            }
+            if checkpoints::retryable(&error)
+                || matches!(
+                    error,
+                    CellGroupControllerError::Runtime(RuntimeError::NotReady)
+                )
+            {
+                self.checkpoints.retry(group, now, &self.shared);
+                self.checkpoints.covered(group, index);
+                return Ok(());
+            }
+        }
         if checkpoints::retryable(&error) {
             if let Some(work) = self.checkpoints.retry(group, now, &self.shared) {
                 self.resume_apply(group, work, now);

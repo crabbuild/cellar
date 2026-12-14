@@ -2107,7 +2107,17 @@ impl CellGroupOwner {
         checkpoint: PreparedLocalCellGroupCheckpoint,
     ) -> Result<(), RuntimeError> {
         let root = checkpoint.root();
-        if root.marker() != self.current.marker()
+        // Refuse an opportunistic prefix without retaining a completion
+        // behind a park fence. The successor must be free to make progress.
+        if checkpoint.is_prefix() && self.park_fenced() {
+            return Err(RuntimeError::Overloaded);
+        }
+        let valid_cut = if checkpoint.is_prefix() {
+            root.marker().is_checkpoint_prefix_of(self.current.marker())
+        } else {
+            root.marker() == self.current.marker()
+        };
+        if !valid_cut
             || !Arc::ptr_eq(&root.engine_owner, &self.group.owner)
             || !Arc::ptr_eq(&root.page_owner, &self.current.page_owner)
             || root.marker().position().index.get() <= 1
