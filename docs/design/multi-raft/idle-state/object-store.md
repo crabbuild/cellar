@@ -445,6 +445,68 @@ images and objectives after the restart. No compiler was observed at its run
 boundaries. Keep the failures in the qualification record. One local series
 does not establish causality, production capacity or provider billing.
 
+## Incremental checkpoint qualification
+
+The second experiment isolates the O4 changes. The control is the previous
+candidate `bb69a59b8` and the new binary is `9d6ad6489`. The clean lab image
+binary SHA-256 prefixes are `c4c47b13c33b` and `89de457bea5c`. Both use the
+same five-node setup, profile files and analyzer described above. Start each
+trial with new storage and run the profiles sequentially. Each pair ran again
+with the build order reversed. Compare the two 120-second measurements per
+build and mode. Prices include concurrent node work. Divide total modeled
+request cost by the sum of completed commands across trials, then scale to a
+million commands. Keep each trial's p99 separate.
+
+| Mode | Pair | Build | Completed / 1,200 | Commands | p99 ms, all | p99 ms, commands | GET / PUT starts | USD per million commands |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S3 | 1 | Control | 1,122 | 571 | 161.6 | 194.1 | 81,124 / 7,880 | 125.83 |
+| S3 | 1 | Candidate | 1,138 | 582 | 157.3 | 172.9 | 77,847 / 5,234 | 98.47 |
+| S3 | 2 | Control | 1,111 | 568 | 182.1 | 199.0 | 81,068 / 7,857 | 126.25 |
+| S3 | 2 | Candidate | 1,136 | 575 | 159.0 | 168.7 | 76,962 / 5,171 | 98.50 |
+| Quorum | 1 | Control | 1,200 | 609 | 31.9 | 32.9 | 27,831 / 2,333 | 37.43 |
+| Quorum | 1 | Candidate | 1,200 | 609 | 37.0 | 39.6 | 27,103 / 2,173 | 35.64 |
+| Quorum | 2 | Control | 1,200 | 609 | 38.0 | 39.5 | 27,363 / 2,293 | 36.80 |
+| Quorum | 2 | Candidate | 1,200 | 609 | 39.4 | 40.6 | 26,958 / 2,147 | 35.33 |
+
+**Foreground S3.** Checkpoint PUT starts fell from 8,683 to 3,233 (62.8%).
+All PUTs fell 33.9%, confirmed bytes fell 35.2% and GETs fell 4.6%. Bytes
+read fell only 0.5%. The independent verifier still consumes the full
+checkpoint. Total modeled measurement spend fell 20.6% while completed
+commands rose from 1,139 to 1,157. This reduces request cost per completed
+command by 21.9%. Counting all phases from wrapper startup through the final
+quiet poll, spend fell 18.2% ($0.2192 to $0.1793) across the two runs.
+
+S3 command p99 improved in both orders. Mean time waiting for S3 coverage
+was 86.4 and 91.1 ms on the control and 81.2 and 83.6 ms on the candidate.
+At 10 arrivals/s, throughput increased from 9.304 to 9.475 ops/s. The
+generator rejected 167 control and 126 candidate arrivals because a previous
+operation on the same cell was still outstanding. All submitted operations
+completed. The candidate rejection rate of 5.25% exceeds the 1% limit and
+throughput misses 9.9 ops/s. Preserve this admission rule and the S3 proof
+contract when reducing time spent waiting for coverage.
+
+**Quorum.** Both builds completed every arrival at 10 ops/s. Request cost
+per completed command fell 4.4% ($37.12 to $35.49). Checkpoint PUTs fell
+from 518 to 194. All four runs passed the absolute traffic objectives.
+The relative p99 guard remains open. Overall p99 increased 16.1% in the
+first pair and 3.9% in the second. The first increase exceeds the 10% limit.
+Check background I/O contention separately before widening deployment.
+
+**Qualification limits.** All eight histories reconciled, each verified 450
+replicas plus archive coverage, and all passed memory checks. Final archive
+checks took 0.10–0.13 seconds. The offered operation IDs, cells, types and
+schedule matched in all eight ledgers. No compiler activity was observed
+at the trial boundaries. In the first series S3 ran control first and
+Quorum ran candidate first. The second series reversed each pair.
+
+The short quiet samples included 80 GETs and 8 PUTs across Quorum controls,
+and 144 GETs and 14 PUTs across Quorum candidates. S3 candidates recorded
+zero quiet requests and S3 controls recorded 10 GETs and one PUT in total.
+Timing of retirement debt matters. These samples cannot establish recurring
+idle savings. The local prices exclude provider retries, stored bytes and
+external clients. The workload uses small images and does not exercise the
+20 GB group or establish a production SLO across failure domains.
+
 ## Rollout and stop conditions
 
 O1 and O2 are independent of any cold service tier. Run O3 and O4 first in
