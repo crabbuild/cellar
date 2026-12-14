@@ -51,6 +51,27 @@ class Profiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'assigned voter'):
             verify_traffic(events, profile)
 
+    def test_checkpoint_capacity_counts_each_cell_in_its_assigned_group(self):
+        profile = self.profile()
+        profile['cells'] = {'total': 33, 'active': 12, 'per_group': 32}
+        profile['database_bytes'] = [8 * 1024**2]
+        plan = capacity(validate_profile(profile))['checkpoint']
+        self.assertEqual(plan['peak_minimum_bytes'], 256 * 1024**2 + 33)
+        self.assertEqual(plan['peak_minimum_fragments'], 4096 + 33)
+        self.assertEqual(plan['groups_known_too_large'], 1)
+        profile['database_bytes'] = [1, 65537]
+        layout = profile_layout(profile)
+        large = sum(i % 2 for i, group in enumerate(layout.assignment) if group == 0)
+        plan = capacity(validate_profile(profile))['checkpoint']
+        self.assertEqual(plan['peak_minimum_fragments'], 33 + 32 + large)
+        self.assertEqual(plan['groups_known_too_large'], 0)
+        # Sizing without allocation. 100 MB exceeds the seed API's separate 8 MiB limit.
+        profile['cells'].update(total=200, per_group=200)
+        profile['database_bytes'] = [100_000_000]
+        self.assertEqual(capacity(profile)['checkpoint']['peak_minimum_fragments'], 305401)
+        with self.assertRaises(ValueError):
+            validate_profile(profile)
+
     def test_q1_preserves_the_real_capacity_gap(self):
         catalog = read_json(Path(__file__).with_name('raft_profiles.json'))
         profile = validate_profile(catalog['profiles']['q1-capacity-plan'])

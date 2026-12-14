@@ -107,6 +107,25 @@ def validate_profile(profile):
     return profile
 
 
+def checkpoint_capacity(layout, sizes):
+    """Necessary bounds only. SQLite pages, metadata and extent splits add work."""
+    # Match raft_limits.rs and the default CellGroupArchiveLimits. The reference
+    # workload keeps the seeded padding BLOB in every cell, even after mutation.
+    chunk = 64 * 1024
+    max_bytes, max_fragments = 256 * 1024**2, 4096
+    # Each group has one header and each cell a separate manifest page.
+    byte_counts = [1 + group['cells'] for group in layout.groups]
+    fragments = byte_counts.copy()
+    for cell, group in enumerate(layout.assignment):
+        size = sizes[cell % len(sizes)]
+        byte_counts[group] += size
+        fragments[group] += (size + chunk - 1) // chunk
+    rejected = sum(n > max_bytes or f > max_fragments for n, f in zip(byte_counts, fragments))
+    return {'max_bytes': max_bytes, 'max_fragments': max_fragments, 'fragment_bytes': chunk,
+            'peak_minimum_bytes': max(byte_counts), 'peak_minimum_fragments': max(fragments),
+            'groups_known_too_large': rejected}
+
+
 def capacity(profile):
     require(profile['topology']['voters'] == 3, 'shared-group planner requires RF3')
     layout = profile_layout(profile)
@@ -114,6 +133,7 @@ def capacity(profile):
     per_node = math.ceil(total / profile['topology']['nodes'])
     planned_peak = max(node['replica_groups'] for node in layout.placement(profile['topology']['nodes']))
     return {'logical_cells': layout.total, 'physical_groups': len(layout.groups), 'cells_per_group': layout.occupancy,
+            'checkpoint': checkpoint_capacity(layout, profile['database_bytes']),
             'total_cell_replicas': layout.total * profile['topology']['voters'],
             'total_voter_replicas': total, 'average_replicas_per_node': total / profile['topology']['nodes'],
             'minimum_peak_replicas_per_node': per_node, 'planned_peak_replicas_per_node': planned_peak,
@@ -329,7 +349,10 @@ def main():
     validate_scenario(args.scenario, args.fault_config, profile)
     local_placement(profile)
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
-    require(capacity(profile)['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
+    plan = capacity(profile)
+    require(plan['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
+    require(not plan['checkpoint']['groups_known_too_large'],
+            'seed exceeds group checkpoint bounds; inspect --capacity-only')
     require(sum(profile['timing'][key] for key in ('warmup_seconds', 'measurement_seconds')) * profile['arrival']['rate_per_second'] <= 1000000, 'local ledger analysis bound is one million arrivals')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
@@ -382,7 +405,7 @@ def run(args, profile, build, docker, cpus, memory):
               'fault_capability': args.fault_capability,
               'fault_engine': args.fault_engine,
               'runner_sha256': {name: hashlib.sha256((ROOT / 'tools/perf' / name).read_bytes()).hexdigest() for name in ('raft_run.py', 'raft_workload.py', 'raft_analyze.py', 'raft_metrics.py', 'raft_topology.py', 'raft_groups.py', 'raft_faults.py', 'raft_probe_http.py', 'store_faults.py', 'workload_recovery.py', 'raft_docker.py', 'raft_kernel.py', 'raft_log_files.py', 'raft.py', 'run.py')},
-              'capacity': capacity(profile), 'placement': planned, 'vm': {'cpus': cpus, 'memory_bytes': memory},
+              'capacity': plan, 'placement': planned, 'vm': {'cpus': cpus, 'memory_bytes': memory},
               'completed': False, 'reconciled': False, 'log_reclamation_observed': args.observe_log_reclamation,
               'limitations': ['One local VM and RustFS; no independent failure domains or Amazon S3 qualification.',
                               'Only the recorded scenario is covered; no disk-stall, partition, crash, all-disk-loss restore or soak qualification.',
