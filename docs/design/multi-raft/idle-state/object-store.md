@@ -130,7 +130,41 @@ still invalidate measurement. The wrapper cannot see internal retries or calls
 through separately constructed stores. Do not extrapolate from these counters
 to the whole bucket.
 
-**Remaining work.** Trace Fleet, admin clients, backup tools and verifiers.
+[Node attribution](../../../../crates/cellar/durability/raft/object_attribution.rs)
+classifies each GET (including HEAD) and PUT at the configured catalog prefix.
+The fixed families are catalog, directory, registry, checkpoint, tail (including
+roots), payload and other. Counters for immutable confirmation, verification,
+collection and seed download identify read subsets. Publication counters
+identify foreground and background GET and PUT starts while that work is
+polled. A nested purpose records the innermost read purpose. Separate workers
+without the scope retain their key family. No key or tenant identifier is
+exported. These subsets overlap families and must never be added to them.
+
+Run the [cost reporter](../../../../tools/perf/raft_object_cost.py) against a
+completed [local experiment](../../../../tools/perf/raft-performance.md).
+
+```sh
+python3 -B tools/perf/raft_object_cost.py /absolute/path/to/run
+```
+
+It replays the independent analyzer first. Startup and seed include all node
+wrapper activity through the first phase boundary. Warmup, the gap between
+phases, measurement and the final replica checks and archive drain have
+separate totals. With `--observe-log-reclamation`, drain ends at the first
+full poll inside the ten-second post-verification interval. Quiet cost uses
+the first and last full polls in that interval, summing node rates before
+dividing by the physical group count. Missing intervals are null. The rate
+includes any control-plane activity during those seconds. A short sample
+cannot establish a monthly floor.
+
+The report prices starts at the illustrative rates above. Each LIST stream
+counts once. Completion outcomes can refer to operations started before a
+boundary. Measurement cost per completed command includes concurrent reads
+and background traffic. A zero denominator, missing family data or mismatched
+family totals yield no estimate for that field. Actual provider attempts and
+bills remain null.
+
+**Remaining coverage.** Trace Fleet, admin clients, backup tools and verifiers.
 
 * Attribute work at the owner to catalog/directory, registry/hold, checkpoint,
   tail, confirmation, verification, payload, collection, scrub and restore.
@@ -203,9 +237,20 @@ cargo nextest run --locked -p cellar-main --test native_cell_groups_archive \
   --test-threads=1 --success-output immediate archive_gc_retains_holds_and_pending_parents
 ```
 
+#### Proof demand and idle retirement
+
+The node's bounded queue distinguishes unpaid publication work from requests
+that only need proof. Both selectors prune expired waiters before deciding
+whether a turn remains. When the proof lane takes the last waiter on a clean
+history, the queue no longer launches a second publication. An uncovered
+waiter returns to the queue. Applied work, startup reconciliation, retries
+and retirement keep their own triggers. A local pin on the previous hold can
+defer a retirement attempt before reading authority. It cannot release the
+hold. Actual retirement rechecks remote authority and local use.
+
 #### Remaining work
 
-Keep a bounded dirty queue per node using the
+Continue to use the bounded dirty queue in the
 [existing controller](../../../../crates/cellar/durability/raft/cell_groups/controller/archive/mod.rs).
 Coalesce redundant notifications for the same history. Avoid requeueing
 unchanged clean work just to observe an unchanged index. Keep mandatory
@@ -254,6 +299,25 @@ expires or a later publication overtakes it. Measure requests **and** bytes
 per entry with sparse and bursty traffic. Skip packing where it loses.
 
 ### O4. Stream large incremental checkpoints
+
+**Implemented foundations.** The local runner's `--capacity-only` report
+assigns seed bytes using the same route layout and cell order as the workload.
+It counts one header, at least one page per cell and independently rounded
+payload fragments. Known oversize groups stop a run before Docker allocation.
+The reference workload still limits each seed to 8 MiB. A hypothetical
+200 × 100 MB group needs at least 305,401 fragments including header and
+pages, before extent manifests and actual SQLite overhead.
+
+Capture accumulates checked byte and fragment minima during the existing
+image walk. Upload refuses impossible byte, fragment, index or minimum
+object counts before ticket reads or producer launch. This is a lower bound.
+Existing checks on exact bytes, encoded index, unique object graph and
+transfer remain mandatory. Unpacking validates the complete packed span
+before exposing the first fragment, then copies a single wire fragment per
+iteration. The authenticated object and flat index remain bounded by the
+existing limits. This does not enable a 20 GB group.
+
+**Next format work.**
 
 Preserve the existing 64 KiB wire fragment bound. Introduce a separate
 immutable storage container with deterministic cell-local boundaries.
