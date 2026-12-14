@@ -242,6 +242,41 @@ fn reopened_root_seals_require_both_persistence_barriers_after_metadata_reads() 
 }
 
 #[test]
+fn collection_marks_authenticated_dependencies_without_rereading_every_live_manifest() {
+    let f = Fixture::new(0);
+    let store = f.store();
+    f.fill(&store);
+    let mut references = Vec::new();
+    for txid in 1..=8 {
+        let mut binding = f.manifest.binding();
+        binding.txid = txid;
+        let manifest = f
+            .manifest
+            .with_updates(binding, f.manifest.geometry(), &[])
+            .unwrap();
+        references.push(store.seal_root(manifest).unwrap().view().reference());
+    }
+    drop(store);
+    let store = f.store();
+    let before = f.files.metrics.read_bytes.load(Ordering::Acquire);
+    store.retain_only(&references).unwrap();
+    let cold = f.files.metrics.read_bytes.load(Ordering::Acquire);
+    assert!(cold > before, "recovery must authenticate cold root files");
+    for reference in &references[..7] {
+        store.retire_root(*reference).unwrap();
+        assert_eq!(store.reclaim(16).unwrap(), 1);
+        assert_eq!(store.usage().unwrap().objects, 1);
+    }
+    assert_eq!(f.files.metrics.read_bytes.load(Ordering::Acquire), cold);
+    let last = store.open_root(references[7]).unwrap();
+    assert_eq!(f.query(&last), 7);
+    store.retire_root(references[7]).unwrap();
+    assert_eq!(store.reclaim(16).unwrap(), 0);
+    drop(last);
+    assert_eq!(store.reclaim(16).unwrap(), 2);
+}
+
+#[test]
 fn collection_hint_is_idle_after_marking_and_notices_reader_release_without_io() {
     let f = Fixture::new(0);
     let store = f.store();
