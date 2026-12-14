@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "revision": "35008a81307c9be5d47a6adf4456b87c0f83e586",
+  "revision": "4f28bd6ea79a59fa7122032cd8ea06d99e7688f7",
   "files": [
     {
       "path": ".github/workflows/native-sdk.yml",
@@ -484,5 +484,5 @@
     }
   ],
   "reviewed_from_revision": "abea384316a32d82340b8f91fcd2a86fd74145bb",
-  "review_note": "Reviewed current-main integration, bounded inspection TCP deadlines, failure-stage classification and managed recovery diagnostics. Native regression and deployment-binary checks pass; deployed repair, terminal removal and broader fleet qualification remain separate gates."
+  "review_note": "Re-pinned from PR-branch commit 35008a813, which is unreachable from main, to its squash merge 4f28bd6ea (#109). All 120 anchored files are byte-identical, so the review below applies unchanged. Reviewed current-main integration, bounded inspection TCP deadlines, failure-stage classification and managed recovery diagnostics. Native regression and deployment-binary checks pass; deployed repair, terminal removal and broader fleet qualification remain separate gates."
 }
