@@ -30,8 +30,8 @@ use cellar::raft::verification::{
 use cellar::sdk::{consensus::*, NodeOutcome, ShutdownMode};
 use futures_util::FutureExt;
 use managed_fixture::{
-    counter_class, inspect_current, leader, movement, request, seed_cells, start_node,
-    ArchiveSetup, FirstGroupSetup, Fixture, ManagedCluster, TIMEOUT,
+    counter_class, inspect_current, leader, movement, request, seed_cells, ArchiveSetup,
+    FirstGroupSetup, Fixture, ManagedCluster, TIMEOUT,
 };
 use std::{
     sync::{
@@ -305,6 +305,10 @@ async fn stop_parked_voter(cluster: &mut ManagedCluster, index: usize) -> Result
         NodeOutcome::Stopped(_)
     ));
     let report = RaftCellsOperator::new(&old).close().await?;
+    ensure!(matches!(
+        RaftCellsOperator::new(&old).group(cluster.history),
+        Err(RuntimeError::Closed)
+    ));
     ensure!(
         report.groups_total == 1
             && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
@@ -318,22 +322,13 @@ async fn resume_parked_voter(
     boot: FleetBootBinding,
 ) -> Result<()> {
     let fixture = &cluster.fixtures[index];
-    let node = start_node(
-        cluster.roots[index].path(),
-        fixture.application.clone(),
-        &fixture.spec.label,
-    )
-    .await?;
-    let started = async {
-        let generation = 51 + u8::try_from(index)?;
-        let (config, services) = fixture
-            .config(&node, LogOpenMode::Resume, generation)
-            .await?;
-        NodeRaft::new(&node)
-            .start_raft_cells(config, services)
-            .await
-    }
-    .await;
+    let generation = 51 + u8::try_from(index)?;
+    let (node, config, services) = fixture
+        .start_voter(cluster.roots[index].path(), LogOpenMode::Resume, generation)
+        .await?;
+    let started = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await;
     let host = match started {
         Ok(host) => host,
         Err(error) => {
@@ -754,6 +749,45 @@ async fn exercise_parked_restart(cluster: &mut ManagedCluster) -> Result<()> {
         ensure!(status.term > term && status.leader != Some(lost_member));
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_voter_configuration_does_not_start_the_node() -> Result<()> {
+    let store = Arc::new(catalog_fault::Store::default());
+    let fixture = Fixture::with_store(false, counter_class()?, store.clone()).await?;
+    let root = tempfile::tempdir()?;
+    let lock = root.path().join("__sys_node.lock");
+    store.fleet_read_hang.store(true, Ordering::Release);
+    store.hold_next_fleet_read.store(true, Ordering::Release);
+    let probe = async {
+        let entered = tokio::time::timeout(TIMEOUT, async {
+            while store.active_fleet_reads.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let opened = lock.exists();
+        store.fleet_read_hang.store(false, Ordering::Release);
+        store.fleet_read_resume.notify_waiters();
+        (entered, opened)
+    };
+    let (started, (entered, opened)) = tokio::join!(
+        Box::pin(fixture.start_voter(root.path(), LogOpenMode::Create, 24)),
+        probe
+    );
+    let result = async {
+        let (node, config, _services) = started?;
+        let bound = config.infrastructure.log.directory == node.info().data_dir.join("raft");
+        let alive = !node.is_closed() && lock.is_file();
+        let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+        entered.context("startup did not reach the Fleet read")?;
+        ensure!(!opened, "configuration waited on Fleet with a live node");
+        ensure!(bound && alive && matches!(outcome, NodeOutcome::Stopped(_)));
+        Ok(())
+    }
+    .await;
+    fixture.domain.shutdown().await;
+    result
 }
 
 // Releasing the callback is mandatory even when a preceding assertion fails.

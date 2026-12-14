@@ -1,0 +1,487 @@
+{
+  "date_utc": "2026-12-13",
+  "base_commit": "877557ede",
+  "region": "us-west-2",
+  "zone": "us-west-2a",
+  "nodes": "m7a.medium",
+  "data_volume": "16 GiB encrypted gp3 root",
+  "load_generator": "m7a.large",
+  "profile": "lab",
+  "cells": 20,
+  "groups": 10,
+  "voters_per_group": 3,
+  "clients": 20,
+  "workload": "quorum increment followed by linearizable read",
+  "warmup_s": 10,
+  "measurement_s": 60,
+  "latency": "nearest-rank milliseconds including retries",
+  "rate": "completed requests divided by elapsed seconds including drain",
+  "live_fleet": {
+    "placement_converged": false,
+    "worker_failure": "Observation",
+    "movements_admitted": 0,
+    "failed_observations_before_stop": [
+      37,
+      18
+    ],
+    "control_mib": 16,
+    "archive_lag_at_close_by_node": [
+      2,
+      2,
+      1,
+      4,
+      4
+    ],
+    "warmup_http_503_retries": [
+      0,
+      17,
+      0
+    ],
+    "measurements": [
+      {
+        "nodes": 5,
+        "diagnostic": true,
+        "revision": 48,
+        "copies": [
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "voters": [
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ],
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ]
+        ],
+        "verification_reads": 60,
+        "stable_windows": 3,
+        "warmup_mutations": 1739,
+        "total_after": 10446,
+        "phase": "diag5",
+        "elapsed_s": 60.165,
+        "retries": {},
+        "ops_s": 289.44,
+        "read": {
+          "count": 8707,
+          "ops_s": 144.72,
+          "p50_ms": 104.07,
+          "p95_ms": 131.012,
+          "p99_ms": 143.832
+        },
+        "mutate": {
+          "count": 8707,
+          "ops_s": 144.72,
+          "p50_ms": 57.112,
+          "p95_ms": 95.798,
+          "p99_ms": 116.633
+        },
+        "load_generator_cpu_cores": 0.035
+      },
+      {
+        "nodes": 10,
+        "diagnostic": true,
+        "revision": 66,
+        "copies": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "voters": [
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ],
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ]
+        ],
+        "verification_reads": 60,
+        "stable_windows": 3,
+        "warmup_mutations": 340,
+        "total_after": 17795,
+        "phase": "diag10",
+        "elapsed_s": 60.148,
+        "ingress_requests": {
+          "3": 1399,
+          "2": 1400,
+          "4": 1401,
+          "5": 1402,
+          "6": 1397,
+          "7": 1409,
+          "8": 1404,
+          "9": 1402,
+          "10": 1402,
+          "1": 1402
+        },
+        "retries": {
+          "http_503": 5
+        },
+        "ops_s": 233.06,
+        "read": {
+          "count": 7009,
+          "ops_s": 116.53,
+          "p50_ms": 106.585,
+          "p95_ms": 129.899,
+          "p99_ms": 146.134
+        },
+        "mutate": {
+          "count": 7009,
+          "ops_s": 116.53,
+          "p50_ms": 63.452,
+          "p95_ms": 105.296,
+          "p99_ms": 134.211
+        },
+        "load_generator_cpu_cores": 0.03
+      },
+      {
+        "nodes": 5,
+        "diagnostic": true,
+        "revision": 66,
+        "copies": [
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "voters": [
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ],
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            1,
+            4,
+            5
+          ],
+          [
+            1,
+            2,
+            5
+          ]
+        ],
+        "verification_reads": 60,
+        "stable_windows": 3,
+        "warmup_mutations": 1174,
+        "total_after": 25419,
+        "phase": "return5",
+        "elapsed_s": 60.202,
+        "ingress_requests": {
+          "5": 2564,
+          "4": 2590,
+          "3": 2589,
+          "1": 2579,
+          "2": 2578
+        },
+        "retries": {},
+        "ops_s": 214.28,
+        "read": {
+          "count": 6450,
+          "ops_s": 107.14,
+          "p50_ms": 107.298,
+          "p95_ms": 138.55,
+          "p99_ms": 154.648
+        },
+        "mutate": {
+          "count": 6450,
+          "ops_s": 107.14,
+          "p50_ms": 99.121,
+          "p95_ms": 164.627,
+          "p99_ms": 200.483
+        },
+        "load_generator_cpu_cores": 0.027
+      }
+    ],
+    "binary_sha256_prefix": "76825a346373131a",
+    "topology_targets": [
+      5,
+      10
+    ],
+    "survivor_catalog_revision": 66,
+    "formal_node_retirement": false
+  },
+  "separate_fleet": {
+    "control_mib": 32,
+    "automatic_placement_during_measurement": false,
+    "measurements": [
+      {
+        "nodes": 10,
+        "diagnostic": true,
+        "revision": 62,
+        "copies": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "voters": [
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4,
+            5
+          ],
+          [
+            4,
+            5,
+            6
+          ],
+          [
+            5,
+            6,
+            7
+          ],
+          [
+            6,
+            7,
+            8
+          ],
+          [
+            7,
+            8,
+            9
+          ],
+          [
+            8,
+            9,
+            10
+          ],
+          [
+            1,
+            9,
+            10
+          ],
+          [
+            1,
+            2,
+            10
+          ]
+        ],
+        "verification_reads": 60,
+        "stable_windows": 3,
+        "warmup_mutations": 2176,
+        "total_after": 13858,
+        "phase": "balanced",
+        "elapsed_s": 60.131,
+        "ingress_requests": {
+          "5": 2331,
+          "4": 2339,
+          "3": 2336,
+          "6": 2323,
+          "8": 2331,
+          "7": 2325,
+          "10": 2353,
+          "2": 2337,
+          "1": 2346,
+          "9": 2343
+        },
+        "retries": {},
+        "ops_s": 388.55,
+        "read": {
+          "count": 11682,
+          "ops_s": 194.28,
+          "p50_ms": 94.563,
+          "p95_ms": 116.965,
+          "p99_ms": 128.185
+        },
+        "mutate": {
+          "count": 11682,
+          "ops_s": 194.28,
+          "p50_ms": 31.383,
+          "p95_ms": 52.316,
+          "p99_ms": 62.305
+        },
+        "load_generator_cpu_cores": 0.045
+      }
+    ],
+    "binary_sha256_prefix": "865d9a69a6b75002",
+    "archive_lag_at_close_by_node": [
+      0,
+      0,
+      2,
+      1,
+      2,
+      0,
+      1,
+      0,
+      2,
+      2
+    ],
+    "warmup_http_503_retries": [
+      0
+    ],
+    "confirmed_ten_node_revision": 64,
+    "scale_in": {
+      "target_size": 5,
+      "converged": false,
+      "revision": 66,
+      "movements_planned": 15,
+      "movements_admitted": 1,
+      "movements_settled": 0,
+      "observed_attempts_before_restart": 12,
+      "observed_attempts_after_restart": 7,
+      "group_ordinal": 3,
+      "leader": 4,
+      "voters": [
+        4,
+        5,
+        6
+      ],
+      "commit_index": 1387,
+      "archive_index": 1387,
+      "learner_member": 7,
+      "learner_matched_index": 0,
+      "original_voter_reads_during_scale_in": 60,
+      "verified_increments": 13858
+    }
+  }
+}

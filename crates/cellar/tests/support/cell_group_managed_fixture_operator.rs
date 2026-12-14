@@ -26,6 +26,18 @@ use object_store::ObjectStore as _;
 mod cli;
 use cli::{first_group_plan, OperatorCli, FLEET, OWNER, READER};
 
+impl OperatorCli {
+    const TRANSITION_WATCHDOG: Duration = Duration::from_secs(32);
+
+    // Authorized transition work can use the admin handler's 25 s budget.
+    // Let the CLI's 30 s HTTP deadline report an unknown outcome before
+    // reaping it. Permission probes and outer operation limits stay short.
+    async fn transition(&self, args: &[&str], token: &str) -> Result<cli::CliReply> {
+        self.call_with_timeout(args, token, Self::TRANSITION_WATCHDOG)
+            .await
+    }
+}
+
 fn operator_root() -> Result<tempfile::TempDir> {
     let mut root = tempfile::Builder::new()
         .prefix("cellar-managed-operator-")
@@ -126,7 +138,7 @@ pub async fn prepare_transition(
             .context("prepare transition as read-only operator")?;
         ensure!(reader.code == 4);
         let owner = cli
-            .call(&command, OWNER)
+            .transition(&command, OWNER)
             .await
             .context("prepare transition as owner")?;
         Ok::<_, anyhow::Error>(serde_json::from_value(owner.success()?)?)
@@ -158,11 +170,25 @@ pub async fn capture_transition_source(
             plan.to_str().context("UTF-8 source capture request path")?,
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
-        Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
-                .await?
-                .success()?,
-        )?)
+        let deadline = tokio::time::Instant::now() + OperatorCli::TRANSITION_WATCHDOG;
+        let mut reply = cli.transition(&command, OWNER).await?;
+        if reply.code == 5 {
+            let failure: RaftFleetFailure = serde_json::from_value(reply.value["error"].clone())?;
+            if failure.code == RaftFleetFailureCode::Unavailable
+                && failure.outcome == RaftFleetOutcome::Unknown
+            {
+                // Only capture has this per-parent acquire slot. Reopen it
+                // once with the same plan file and audit identity. Never
+                // infer a sealed cut from the unconfirmed response.
+                eprintln!("reconciling unconfirmed source capture against its original slot");
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                ensure!(!remaining.is_zero(), "source capture deadline elapsed");
+                reply = cli.call_with_timeout(&command, OWNER, remaining).await?;
+            }
+        }
+        let captured: RaftFleetTransitionSourceArchive = serde_json::from_value(reply.success()?)?;
+        ensure!(&captured.request == request);
+        Ok::<_, anyhow::Error>(captured)
     }
     .await;
     cli.close().await?;
@@ -190,7 +216,7 @@ pub async fn reopen_transition_retirement(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call(&command, OWNER).await?.success()?,
+            cli.transition(&command, OWNER).await?.success()?,
         )?)
     }
     .await;
@@ -223,9 +249,7 @@ pub async fn verify_transition_archive(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
-                .await?
-                .success()?,
+            cli.transition(&command, OWNER).await?.success()?,
         )?)
     }
     .await;
@@ -260,9 +284,7 @@ pub async fn setup_transition_child(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call_with_timeout(&command, OWNER, Duration::from_secs(32))
-                .await?
-                .success()?,
+            cli.transition(&command, OWNER).await?.success()?,
         )?)
     }
     .await;
@@ -279,7 +301,7 @@ pub async fn transition_status(
     let root = operator_root()?;
     let cli = open_cli(fixture, directory, root.path(), principal, None).await?;
     let result = cli
-        .call(
+        .transition(
             &[
                 "transition",
                 "status",
@@ -309,7 +331,7 @@ pub async fn resume_transition(
     std::fs::write(&plan, serde_json::to_vec(request)?)?;
     let path = plan.to_str().context("UTF-8 transition plan path")?;
     let result = cli
-        .call(
+        .transition(
             &[
                 "transition",
                 "resume",
@@ -340,7 +362,7 @@ pub async fn admit_transition(
     let command = ["transition", "admit", &request.namespace_id, "--plan", path];
     let result = async {
         let basis: RaftFleetTransitionBasis = serde_json::from_value(
-            cli.call(&["transition", "basis", &request.namespace_id], READER)
+            cli.transition(&["transition", "basis", &request.namespace_id], READER)
                 .await?
                 .success()?,
         )?;
@@ -350,7 +372,7 @@ pub async fn admit_transition(
         );
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call(&command, OWNER).await?.success()?,
+            cli.transition(&command, OWNER).await?.success()?,
         )?)
     }
     .await;
@@ -380,7 +402,7 @@ pub async fn authorize_transition_seal(
         ];
         ensure!(cli.call(&command, READER).await?.code == 4);
         Ok::<_, anyhow::Error>(serde_json::from_value(
-            cli.call(&command, OWNER).await?.success()?,
+            cli.transition(&command, OWNER).await?.success()?,
         )?)
     }
     .await;
@@ -441,7 +463,7 @@ pub async fn qualify_seal_observation(fixture: &Fixture, directory: &RangeDirect
             "--plan",
             plan.to_str().context("UTF-8 control plan")?,
         ];
-        let response = cli.call(&command, OWNER).await?;
+        let response = cli.transition(&command, OWNER).await?;
         ensure!(response.code == 5);
         let failure: RaftFleetFailure = serde_json::from_value(response.value["error"].clone())?;
         ensure!(
@@ -485,7 +507,7 @@ pub async fn seal_transition_source(
         ensure!(cli.call(&command, READER).await?.code == 4);
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let reply = cli.call(&command, OWNER).await?;
+                let reply = cli.transition(&command, OWNER).await?;
                 if reply.code == 5 {
                     let failure: RaftFleetFailure =
                         serde_json::from_value(reply.value["error"].clone())?;
@@ -501,8 +523,9 @@ pub async fn seal_transition_source(
                         serde_json::from_value(reply.success()?)?;
                     ensure!(&sealed.request == request);
                     if let Some(cut) = sealed.applied {
-                        let replay: RaftFleetTransitionSourceSeal =
-                            serde_json::from_value(cli.call(&command, OWNER).await?.success()?)?;
+                        let replay: RaftFleetTransitionSourceSeal = serde_json::from_value(
+                            cli.transition(&command, OWNER).await?.success()?,
+                        )?;
                         ensure!(
                             &replay.request == request && replay.applied.as_ref() == Some(&cut)
                         );
@@ -542,7 +565,7 @@ pub async fn publish_transition(
     ];
     let result = async {
         ensure!(cli.call(&command, READER).await?.code == 4);
-        let value = cli.call(&command, OWNER).await?.success()?;
+        let value = cli.transition(&command, OWNER).await?.success()?;
         Ok::<_, anyhow::Error>(serde_json::from_value(value)?)
     }
     .await;
@@ -575,7 +598,7 @@ pub async fn activate_transition_child(
         ensure!(cli.call(&command, READER).await?.code == 4);
         tokio::time::timeout(TIMEOUT, async {
             loop {
-                let reply = cli.call(&command, OWNER).await?;
+                let reply = cli.transition(&command, OWNER).await?;
                 if reply.code != 5 {
                     let applied: RaftFleetTransitionActivation =
                         serde_json::from_value(reply.success()?)?;

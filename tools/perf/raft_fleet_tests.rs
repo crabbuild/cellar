@@ -26,6 +26,7 @@ impl PaginatedListStore for NoListing {
 
 fn config() -> Config {
     Config {
+        ec2: None,
         incarnation: [80; 16],
         physical_host: [90; 16],
         owner: "managed-lab-test".into(),
@@ -88,6 +89,45 @@ fn namespace() -> Result<NamespaceConfig> {
         NamespaceMode::Raft,
         [3; 32],
     ))
+}
+
+#[tokio::test]
+async fn pending_status_read_does_not_block_host_authorization() -> Result<()> {
+    use cellar::raft::hosting::FleetCatalogError;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let store = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let bucket = Bucket::from_clients(
+        store.clone(),
+        store.clone(),
+        Arc::new(NoListing),
+        StorageBackend::S3,
+        "managed-lab".into(),
+        String::new(),
+    )?;
+    let fleet = Managed::open(bucket, config(), namespace()?, "Counter", true).await?;
+    let journal = tempfile::tempdir()?;
+    fleet.bootstrap(journal.path()).await?;
+    let cut = fleet.catalog.read(TIMEOUT).await?;
+    // Suspend one status read inside object I/O. Keep its future alive so
+    // that the observation turn stays occupied throughout authorization.
+    store.config_mut(|config| config.wait_get_per_call = TIMEOUT);
+    let mut slow = Box::pin(fleet.status_catalog.read(TIMEOUT));
+    ensure!(futures_util::poll!(slow.as_mut()).is_pending());
+    store.config_mut(|config| config.wait_get_per_call = Duration::ZERO);
+    ensure!(matches!(
+        fleet.status_catalog.read(TIMEOUT).await,
+        Err(FleetCatalogError::Overloaded)
+    ));
+    let node = NodeId::new([1; 16])?;
+    fleet.catalog.authorize_host(&cut, node, TIMEOUT).await?;
+    drop(slow);
+    ensure!(fleet.status_catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    fleet.domain.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -271,5 +311,39 @@ async fn managed_configuration_opens_the_native_runtime_with_its_installed_bound
         .is_err());
     m.domain.shutdown().await;
     opened?;
+    Ok(())
+}
+
+#[test]
+fn ec2_extension_keeps_the_original_five_node_placement() -> Result<()> {
+    let mut input = config();
+    input.nodes = 10;
+    ensure!(input.validate().is_err());
+    input.ec2 = Some(crate::ec2::Host {
+        node: 10,
+        start_balanced: false,
+        ip: "10.0.1.10".parse()?,
+        bucket: "cellar-scale-fixture".into(),
+        zone: "us-west-2a".into(),
+        cpu_millis: 1000,
+        memory_bytes: 4 << 30,
+        available_bytes: 8 << 30,
+        used_memory_bytes: 512 << 20,
+        evidence: [5; 32],
+    });
+    input.validate()?;
+    ensure!(input.initial_nodes() == 5);
+    let host = input.ec2.as_ref().unwrap();
+    ensure!(host.peer(1, 10).is_err());
+    ensure!(host.peer(10, 5).is_err());
+    input.ec2.as_mut().unwrap().start_balanced = true;
+    input.validate()?;
+    let placement = input.placement()?;
+    ensure!(placement.voters(9) == [10, 1, 2]);
+    for node in 1..=10 {
+        ensure!(placement.local_count(10, node)? == 3);
+    }
+    input.nodes = 11;
+    ensure!(input.validate().is_err());
     Ok(())
 }

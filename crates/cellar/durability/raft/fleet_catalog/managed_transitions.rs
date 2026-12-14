@@ -215,32 +215,27 @@ impl FleetCatalog {
         directory: &RangeDirectory,
         operation: ProposalId,
     ) -> Result<Option<ManagedTransitionObservation>> {
-        let Some(record) = self
-            .managed_transition_record(current, operation.bytes())
-            .await?
-        else {
-            return Ok(None);
+        // active_disruption already compares the slot with the operation
+        // index and confirms its commit in this same snapshot. Historical
+        // operations still need their own index and commit checks.
+        let (record, active) = match self.active_disruption(current).await? {
+            Some(Disruption::Transition(record)) if record.operation() == operation.bytes() => {
+                (record, true)
+            }
+            _ => {
+                let Some(record) = self
+                    .managed_transition_record(current, operation.bytes())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                (record, false)
+            }
         };
-        let permit = ManagedTransitionPermit(record);
-        permit.check_directory(directory).map_err(catalog_error)?;
-        let record = &permit.0;
-        let active = matches!(
-            self.active_disruption(current).await?,
-            Some(Disruption::Transition(active)) if active == *record
-        );
-        let (plan, journal) = self
-            .inner
-            .domain
-            .run(Box::pin(directory.reopen_managed_transition_plan(
-                operation,
-                record.plan,
-                &permit,
-            )))
-            .await
-            .map_err(|_| FleetCatalogError::Closed)?
-            .map_err(catalog_error)?;
+        let transition = self.reopen_confirmed_transition(directory, record).await?;
         if !active
-            && !journal
+            && !transition
+                .journal
                 .as_ref()
                 .is_some_and(|decision| !decision.owns_topology())
         {
@@ -251,12 +246,37 @@ impl FleetCatalog {
         Ok(Some(ManagedTransitionObservation {
             fleet_revision: current.revision(),
             fleet_slot_held: active,
-            transition: ReopenedManagedCellGroupTransition {
-                request: record.request.clone(),
-                plan,
-                journal,
-            },
+            transition,
         }))
+    }
+
+    /// Reopen the directory decision for a record confirmed in this Fleet
+    /// turn. Every mutation still checks its own current permit.
+    pub(super) async fn reopen_confirmed_transition(
+        &self,
+        directory: &RangeDirectory,
+        record: Record,
+    ) -> Result<ReopenedManagedCellGroupTransition> {
+        let operation = ProposalId::new(record.operation())
+            .map_err(|_| FleetCatalogError::Corrupt("managed transition operation"))?;
+        let permit = ManagedTransitionPermit(record);
+        permit.check_directory(directory).map_err(catalog_error)?;
+        let (plan, journal) = self
+            .inner
+            .domain
+            .run(Box::pin(directory.reopen_managed_transition_plan(
+                operation,
+                permit.0.plan,
+                &permit,
+            )))
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
+            .map_err(catalog_error)?;
+        Ok(ReopenedManagedCellGroupTransition {
+            request: permit.0.request,
+            plan,
+            journal,
+        })
     }
 
     pub(crate) async fn observe_managed_transition_recovery(

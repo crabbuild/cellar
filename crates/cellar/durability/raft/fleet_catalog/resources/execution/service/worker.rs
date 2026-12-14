@@ -431,6 +431,12 @@ impl MovementServiceWork {
                     entry.status.consecutive_failures =
                         entry.status.consecutive_failures.saturating_add(1);
                     let kind = schedule::classify(&error);
+                    tracing::debug!(
+                        phase = ?entry.status.phase,
+                        failure = ?kind,
+                        error = %error,
+                        "fleet movement attempt failed"
+                    );
                     entry.status.last_failure = Some(kind);
                     entry.status.needs_operator = kind == FleetMovementServiceFailure::Rejected;
                     entry.next_at = now.saturating_add(schedule::retry_delay(

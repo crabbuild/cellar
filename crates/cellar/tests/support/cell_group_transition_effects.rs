@@ -39,6 +39,7 @@ struct State {
     first: Mutex<Option<CommandReceipt>>,
     endpoint: Mutex<Weak<Endpoint>>,
     committed: tokio::sync::Notify,
+    reply_ready: tokio::sync::Notify,
     ledger: ledger::Ledger,
 }
 
@@ -114,6 +115,7 @@ impl RaftEffectSink for Routing {
                 return Err(CommandFailure::Unavailable); // Receiver committed; sender lost its reply.
             }
             state.delivered.fetch_add(1, Ordering::AcqRel);
+            state.reply_ready.notify_one();
             Ok(receipt.result)
         })
     }
@@ -576,9 +578,17 @@ pub(super) async fn resume_children(
         progress.result == [1u64.to_be_bytes(), 0u64.to_be_bytes()].concat(),
         "pending effect disappeared during transfer"
     );
-    state.released.store(true, Ordering::Release);
     let mut last_progress = Vec::new();
-    let waited = tokio::time::timeout(TIMEOUT, async {
+    let mut reply_after = None;
+    let start = tokio::time::Instant::now();
+    state.released.store(true, Ordering::Release);
+    let waited = tokio::time::timeout_at(start + TIMEOUT, async {
+        // A receiver reply is necessary but cannot prove sender settlement.
+        // Avoid sending a stream of quorum reads while the S3 retry itself
+        // still needs the same voters. Both steps share the original budget.
+        state.reply_ready.notified().await;
+        reply_after = Some(start.elapsed());
+        let mut delay = Duration::from_millis(10);
         loop {
             let progress = query(
                 &endpoint,
@@ -592,7 +602,8 @@ pub(super) async fn resume_children(
             if progress.result == [1u64.to_be_bytes(), 1u64.to_be_bytes()].concat() {
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
         }
     })
     .await;
@@ -612,7 +623,7 @@ pub(super) async fn resume_children(
                     .controller,
             ));
         }
-        anyhow::bail!("child did not settle the original delivery: progress={last_progress:?}, arrivals={}, delivered={}, changed={}, failure={:?}, observed={observed:?}",
+        anyhow::bail!("child did not settle the original delivery: reply_after={reply_after:?}, progress={last_progress:?}, arrivals={}, delivered={}, changed={}, failure={:?}, observed={observed:?}",
             state.arrivals.load(Ordering::Acquire), state.delivered.load(Ordering::Acquire), state.changed.load(Ordering::Acquire), state.failure.lock().unwrap());
     }
     waited??;

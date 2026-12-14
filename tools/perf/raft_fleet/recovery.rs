@@ -70,13 +70,17 @@ impl Api {
             host.state() == FleetNodeState::Active,
             "recovery requires active local capacity"
         );
-        self.resources.observe(self.node, TIMEOUT).await?;
+        let container = self
+            .container
+            .as_ref()
+            .context("recovery requires container isolation")?;
+        container.resources.observe(self.node, TIMEOUT).await?;
         self.managed
             .catalog
             .check_inventory(&cut, std::slice::from_ref(&self.managed.directory), TIMEOUT)
             .await?;
         let verifier = self.archive_verifier().await?;
-        let resources = Arc::new(self.resources.clone());
+        let resources = Arc::new(container.resources.clone());
         let service = self
             .managed
             .catalog
@@ -84,7 +88,7 @@ impl Api {
                 self.cells.clone(),
                 resources.clone(),
                 resources,
-                Arc::new(self.isolation.clone()),
+                Arc::new(container.isolation.clone()),
                 FleetMovementServiceOptions::default(),
                 FleetFailureRecoveryOptions {
                     detection: FleetFailureDetectionOptions::default(),

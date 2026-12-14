@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 #[path = "../../examples/raft-counter/counter.rs"]
 pub mod counter;
+#[path = "../../examples/ec2-counter/host.rs"]
+mod ec2;
 mod object_clients;
 mod primitive_app;
 mod primitive_raft;
@@ -173,11 +175,30 @@ async fn main() -> Result<()> {
     let tick_ms: u64 = std::env::var("RAFT_TICK_MS")
         .unwrap_or_else(|_| "100".into())
         .parse()?;
-    let placement = Placement::new(
-        std::env::var("RAFT_NODES")
-            .unwrap_or_else(|_| "3".into())
-            .parse()?,
-    )?;
+    let fleet = if let Some(path) = std::env::var_os("RAFT_FLEET_CONFIG") {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(16 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 16 * 1024,
+            "fleet configuration exceeds limit"
+        );
+        let fleet_config: raft_fleet::Config = serde_json::from_slice(&bytes)?;
+        fleet_config.validate()?;
+        Some(fleet_config)
+    } else {
+        None
+    };
+    let ec2 = fleet.as_ref().and_then(|config| config.ec2.as_ref());
+    let nodes: u8 = std::env::var("RAFT_NODES")
+        .unwrap_or_else(|_| "3".into())
+        .parse()?;
+    let placement = match &fleet {
+        Some(config) if ec2.is_some() => config.placement()?,
+        _ => Placement::new(nodes)?,
+    };
     ensure!((1..=1_000_000).contains(&total), "invalid cell count");
     let occupancy: usize = std::env::var("RAFT_CELLS_PER_GROUP")
         .unwrap_or_else(|_| raft_groups::DEFAULT_OCCUPANCY.to_string())
@@ -191,7 +212,11 @@ async fn main() -> Result<()> {
         .parse()?;
     ensure!((1..=900000).contains(&startup_ms), "invalid setup deadline");
     let group_count = total.div_ceil(occupancy);
-    let local_count = placement.local_count(group_count, i)?;
+    let local_count = if ec2.is_some() && i > placement.nodes {
+        0
+    } else {
+        placement.local_count(group_count, i)?
+    };
     ensure!(local_count <= 4096, "invalid local replica count");
     let queue_items: usize = std::env::var("RAFT_QUEUE_ITEMS")
         .unwrap_or_else(|_| "256".into())
@@ -267,15 +292,23 @@ async fn main() -> Result<()> {
         rustls::pki_types::PrivateKeyDer::try_from(std::fs::read("/config/key.der")?)
             .map_err(|e| anyhow::anyhow!(e))?,
     )?;
-    let builder = AmazonS3Builder::new()
-        .with_bucket_name("raft-perf")
-        .with_region("us-east-1")
-        .with_endpoint("http://rustfs:9000")
-        .with_allow_http(true)
-        .with_virtual_hosted_style_request(false)
-        .with_access_key_id(std::env::var("AWS_ACCESS_KEY_ID")?)
-        .with_secret_access_key(std::env::var("AWS_SECRET_ACCESS_KEY")?)
-        .with_conditional_put(S3ConditionalPut::ETagMatch);
+    let builder = if let Some(host) = ec2 {
+        ensure!(
+            !workload && !primary_only && nodes <= 10,
+            "invalid EC2 counter mode"
+        );
+        host.store()
+    } else {
+        AmazonS3Builder::new()
+            .with_bucket_name("raft-perf")
+            .with_region("us-east-1")
+            .with_endpoint("http://rustfs:9000")
+            .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .with_access_key_id(std::env::var("AWS_ACCESS_KEY_ID")?)
+            .with_secret_access_key(std::env::var("AWS_SECRET_ACCESS_KEY")?)
+    }
+    .with_conditional_put(S3ConditionalPut::ETagMatch);
     let ordinary = Arc::new(builder.clone().build()?);
     let conditional = Arc::new(
         builder
@@ -290,7 +323,7 @@ async fn main() -> Result<()> {
         conditional,
         ordinary,
         StorageBackend::S3,
-        "raft-perf".into(),
+        ec2.map_or("raft-perf", |host| host.bucket.as_str()).into(),
         String::new(),
     )?;
     let store = bucket.raft_store();
@@ -324,7 +357,21 @@ async fn main() -> Result<()> {
     let layout = Arc::new(raft_groups::Layout::new(
         total, occupancy, class_name, generation,
     )?);
-    let peers = peer_directory(placement, &network, generation)?;
+    let advertise = ec2.map_or_else(
+        || format!("{network}.{}:8081", i + 10),
+        |host| format!("{}:8081", host.ip),
+    );
+    let peers = if let Some(host) = ec2 {
+        vec![host.peer(i, nodes)?]
+    } else {
+        peer_directory(placement, &network, generation)?
+    };
+    let peer_index = if ec2.is_some() { 0 } else { usize::from(i) - 1 };
+    let (peer_key, version_key) = if ec2.is_some() {
+        (ec2::key("peer")?, ec2::key("version")?)
+    } else {
+        ([19; 32], [29; 32])
+    };
     let mut host = RaftHostOptions {
         max_groups: local_count.max(1),
         max_requests: 256,
@@ -378,21 +425,8 @@ async fn main() -> Result<()> {
         );
         return raft_disaster::run(&action, store, schema, total).await;
     }
-    let managed = if let Some(path) = std::env::var_os("RAFT_FLEET_CONFIG") {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(16 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 16 * 1024,
-            "fleet configuration exceeds limit"
-        );
-        let fleet_config: raft_fleet::Config = serde_json::from_slice(&bytes)?;
-        ensure!(
-            fleet_config.nodes == placement.nodes,
-            "fleet node count mismatch"
-        );
+    let managed = if let Some(fleet_config) = fleet {
+        ensure!(fleet_config.nodes == nodes, "fleet node count mismatch");
         ensure!(
             fleet_config.group_capacity as usize >= local_count,
             "fleet capacity is below the planned local replica count"
@@ -476,7 +510,7 @@ async fn main() -> Result<()> {
     let config = NodeConfig::new(
         ActorIdentity {
             node: label.clone(),
-            advertise: format!("{network}.{}:8081", i + 10),
+            advertise,
             region: "local-demo".into(),
         },
         ActorOptions {
@@ -515,7 +549,7 @@ async fn main() -> Result<()> {
             listener: public,
             internal_listener: internal,
             peer_http: reqwest::Client::builder().no_proxy().build()?,
-            peer_auth: Arc::new(PeerAuth::new([19; 32], &label)?),
+            peer_auth: Arc::new(PeerAuth::new(peer_key, &label)?),
             probe_signer: signer,
             fleet: None,
             containers: None,
@@ -538,7 +572,7 @@ async fn main() -> Result<()> {
     } else {
         LogOpenMode::Resume
     };
-    let peer = peers[i as usize - 1].clone();
+    let peer = peers[peer_index].clone();
     let mut raft_config = RaftCellsConfig {
         query_origins: vec![],
         command_origins: vec![],
@@ -589,7 +623,7 @@ async fn main() -> Result<()> {
                 store,
                 application,
                 versions: VersionKeys::new(
-                    VersionSigningKey::new([29; 32], u64::MAX)?,
+                    VersionSigningKey::new(version_key, u64::MAX)?,
                     vec![],
                     Duration::from_secs(86400),
                 )?,
@@ -612,15 +646,12 @@ async fn main() -> Result<()> {
         raft_workload::router(api)
     };
     let router = if let Some(managed) = &managed {
-        let container = cellar::docker::ContainerId::new(
-            std::fs::read_to_string(format!("/config/container{i}"))?.trim(),
-        )?;
+
         router.merge(raft_fleet::router(
             managed.clone(),
             service.clone(),
             NodeId::new([i; 16])?,
             secret.clone(),
-            container,
         )?)
     } else {
         router
@@ -795,7 +826,7 @@ async fn main() -> Result<()> {
         }));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8082").await?;
     cellar::note!(
-        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} durability={:?} archive=rustfs",
+        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} durability={:?} archive={}",
         i,
         if is_managed { 0 } else { local_count },
         tick_ms,
@@ -804,7 +835,8 @@ async fn main() -> Result<()> {
         archive_blocking_jobs,
         sql_workers,
         sql_worker_queue,
-        durability
+        durability,
+        if managed.as_ref().is_some_and(|m| m.config.ec2.is_some()) { "s3" } else { "rustfs" }
     );
     let closing_service = service.clone();
     let closing_domain = probe_domain.clone();

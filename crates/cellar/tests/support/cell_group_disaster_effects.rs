@@ -30,7 +30,7 @@ pub(crate) struct State {
     changed: AtomicBool,
     pub(crate) checked: AtomicBool,
     entered: tokio::sync::Notify,
-    fresh_entered: tokio::sync::Notify,
+    fresh_reply: tokio::sync::Notify,
 }
 
 struct Endpoint {
@@ -150,7 +150,7 @@ async fn send(
         .verify_receipt(&receipt.result)
         .map_err(|_| CommandFailure::CommandConflict)?;
     state.fresh.fetch_add(1, Ordering::AcqRel);
-    state.fresh_entered.notify_one();
+    state.fresh_reply.notify_one();
     Ok(receipt.result)
 }
 
@@ -391,7 +391,16 @@ pub(super) async fn verify_recovered(
             },
         )
         .await?;
-    let settled = tokio::time::timeout(TIMEOUT, async {
+    let start = tokio::time::Instant::now();
+    let mut reply_after = None;
+    let mut last_progress = None;
+    let settled = tokio::time::timeout_at(start + TIMEOUT, async {
+        // Both lanes share the recovered voters with the S3 receiver. Wait
+        // for its verified reply before polling the sender's quorum. The
+        // reply alone proves neither settlement nor the old lane's fence.
+        state.fresh_reply.notified().await;
+        reply_after = Some(start.elapsed());
+        let mut delay = Duration::from_millis(10);
         loop {
             let query = handle
                 .query(
@@ -407,13 +416,16 @@ pub(super) async fn verify_recovered(
             if query.result == progress_bytes(1, 0, true, 1, 1, false) {
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            last_progress = Some(query.result);
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
         }
     })
     .await;
     settled.with_context(|| {
         format!(
-            "fresh lane did not settle, last adapter failure={:?}",
+            "fresh lane did not settle, reply_after={reply_after:?}, progress={last_progress:?}, received={}, last adapter failure={:?}",
+            state.received.load(Ordering::Acquire),
             state.failure.lock().unwrap()
         )
     })??;
@@ -437,18 +449,36 @@ pub(super) async fn verify_recovered(
         .await?;
     ensure!(count.result == 1i64.to_be_bytes());
     // Capture the receiver and source-completion entries in one later S3 cut.
-    // The old lane remains blocked; the fresh positive control is quiescent.
-    let barrier = handle
-        .command(
-            &handle.contract("Add")?,
-            0i64.to_be_bytes().to_vec(),
-            CommandOptions {
-                durability: Durability::S3,
-                timeout: TIMEOUT,
-                ..CommandOptions::new(CommandId::new(ClientId::new([228; 16])?, 2)?, retry)
-            },
-        )
-        .await?;
+    // The fresh worker can still own admission after settlement is visible.
+    // Retry only a confirmed overload of this barrier within its original cap.
+    let contract = handle.contract("Add")?;
+    let id = CommandId::new(ClientId::new([228; 16])?, 2)?;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let barrier = tokio::time::timeout_at(deadline, async {
+        loop {
+            let mut options = CommandOptions::new(id, retry);
+            options.durability = Durability::S3;
+            options.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match handle
+                .command(&contract, 0i64.to_be_bytes().to_vec(), options)
+                .await
+            {
+                Err(error)
+                    if !error.ambiguous
+                        && error.command == id
+                        && error.cause.refusal() == Some(&CommandFailure::Overloaded) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .context("fresh lane archive barrier did not finish")??;
+    ensure!(
+        barrier.id == id && barrier.durability == Durability::S3 && barrier.witness.group == group
+    );
     preparation::wait_transfer_applied(hosts, &[(group, barrier.witness.position.index)]).await?;
     ensure!(
         state.attempts.load(Ordering::Acquire) == state.fenced.load(Ordering::Acquire)
