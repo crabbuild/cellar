@@ -8,6 +8,99 @@ nodes in one availability zone. The frozen layout assigns 1,000 cells
 to each of 50 groups. Each group has three voting members. A balanced
 host therefore owns 30 replicas and stores 30,000 cell copies.
 
+## Checkpoint and outage experiment on 2026-12-14
+
+A fresh fleet ran the dense profile on five `r7a.medium` servers in
+us-west-2a. An independent `m7a.2xlarge` Spot host generated load.
+The data bucket was in us-west-2. The 50,000 enrollment receipts spanned
+881.599 seconds. All three placement checks agreed at revision 124.
+The [aggregate measurements](checkpoint-results.json) include the sample
+columns in `sample_fields`. The load series covers all 150 replicas.
+The drain series covers the 120 survivors only.
+
+| Phase with 20 clients | Pairs | Seconds | Combined ops/s | Write p95 (ms) | Read p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full sweep | 50,000 | 686.060 | 145.76 | 415.41 | 165.84 |
+| Short mixed window | 2,802 | 60.445 | 92.71 | 594.54 | 163.91 |
+| Paced mixed window | 52,501 | 1,200.371 | 87.47 | 558.40 | 168.51 |
+
+Every measured pair comprised a quorum increment and a matching
+linearizable read. The three measured phases had zero client retries.
+The paced run touched all 50,000 cells. It completed 43.74 pairs/s
+against a ceiling of 50 pairs/s.
+
+Between the short and paced windows, a Python 3.9 timeout handling
+error lost the timing results of another 20-minute window. We excluded
+it from the table. After the retry deadline, 150,000 pinned reads
+agreed on values and sequences. The 53,014 additional increments matched
+the client traversal order and every group's committed, persisted and
+applied positions on all three voters. We used those observed values as
+the baseline for a new phase with distinct command IDs. The corrected
+driver saves its ledger independently of the sampler.
+
+### Reclamation under load
+
+The old checkpoint trigger needed a later application entry. If the
+archive caught up after traffic stopped, the group could retain the
+entire suffix. The new trigger can publish an idle checkpoint when a
+verified archive covers the exact durable root. It still requires the
+normal entry interval, admission and persistence checks.
+
+During the paced run the sum of checkpoint indexes stayed at 160,644.
+The retained position count grew from 307,104 to 464,607, exactly three
+copies of each new write. The sum of applied minus archived indexes rose
+from 102,158 to 169,034. At the last sample every replica was at least
+256 positions behind on checkpointing and none reported an archive at its
+applied index. The finite log budget absorbed the writes. **This rate
+is unsustainable if the observed growth continues.** Reclaiming an older
+verified prefix while the durable root moves remains open.
+
+### Fenced host and survivor audit
+
+We suspended the process leading 11 groups for about 15 seconds.
+An initial observation failed before any probe write. On resumption
+the lease watchdog fenced the host. We confirmed the service was offline,
+verified the original placement and found 50 ready leaders, including
+higher terms for all 11 displaced leaders. The four survivors completed
+one quorum increment per group and a pinned linearizable read through a
+different voter in 2.394 seconds total. This excludes election time.
+
+Two separate passes each checked 120,000 surviving counter copies.
+All 50,000 values matched the ledger of 158,367 increments. Voters
+agreed on sequences. There were two available copies of 30,000 counters
+and three of 20,000. The fenced host's 30 replicas were excluded.
+This covers post-election service with one host offline. Rejoining,
+replacing the lost voter and restoring RF3 remain unverified.
+
+| Time from first drain observation | Current archives | Due checkpoints | Settled groups | Retained positions |
+| --- | ---: | ---: | ---: | ---: |
+| 0 s | 0 | 117 | 0 | 359,527 |
+| 302 s | 9 | 108 | 1 | 335,312 |
+| 603 s | 24 | 93 | 1 | 296,219 |
+| 904 s | 55 | 63 | 5 | 203,478 |
+| 1,204 s | 99 | 21 | 30 | 66,488 |
+| 1,415 s | 120 | 0 | 50 | 3 |
+
+The first complete survivor sample came 1,434.77 seconds after the
+outage probe finished. No archive errors remained. No survivor reported
+a quarantine, collection failure or checkpoint retry. The earlier
+five-host experiment had a different workload and replica count, so
+the two drain times cannot establish a speedup.
+
+All five services exited without failed groups or unresolved local
+producers. At close, all committed positions were applied. Of the 120
+survivor reports, 85 were one entry ahead of the archive and 14 were
+two ahead. All 99 had higher applied terms than their archive terms.
+The earlier drain sample does not prove a final shutdown archive cut.
+
+### Recovery scope
+
+The [regional S3 drill](#s3-disaster-drill) passed in 93.968 seconds
+across materialized and extent storage. Each case deleted three fixture
+disks and restored three cells on one EC2 host. The duration includes
+fixture setup and checks. The drill used a separate bucket and a test
+fencing authority. Full-fleet disaster recovery remains unqualified.
+
 ## Mixed workload investigation on 2026-12-13
 
 We repeated the experiment on five `r7a.medium` servers with a separate
@@ -251,3 +344,95 @@ after an ambiguous response. Keep the failed evidence and reconcile
 the original command identities before continuing. A placement pass
 alone does not establish supported density, sustained availability,
 node-failure tolerance or recovery time.
+
+## Extended qualification
+
+Use a fresh private run directory for each experiment. After the sweep,
+steady window and audit, run the [endurance driver](endurance.py) there.
+
+~~~sh
+python3 -B "$EXAMPLE/endurance.py" endurance &&
+python3 -B "$EXAMPLE/endurance.py" audit &&
+python3 -B "$EXAMPLE/endurance.py" drain
+~~~
+
+The first command runs 20 closed-loop clients for 1,200 seconds. Each
+client issues at most one increment and matching read per 400 ms, with
+no catch-up bursts. The aggregate ceiling is 50 pairs/s. Each cell has
+a single writer, its own command sequence and a phase-specific identity.
+A start marker prevents repeating the phase after an ambiguous response.
+A concurrent sampling error fails the experiment. The worker saves its
+ledger separately as soon as the measured requests finish.
+
+The driver samples each voter once per minute through a representative
+cell of its group. It reports the difference between the persisted and
+checkpoint indexes summed per node. These are retained log positions.
+Measure disk space separately. Observations during load are sequential
+on each node and do not form an atomic snapshot.
+
+The audit checks values and sequences on every voter. Drain samples
+every 30 seconds for up to 100 observations. It requires all three
+voters in each group to agree on a single persisted, committed,
+applied and published archive index with no archive errors. It also
+requires fewer than 256 positions after each checkpoint, matching the
+profile's entry interval. A short residual suffix is expected. Compare
+the load samples with the drain samples before drawing a conclusion
+about sustained capacity.
+
+### One unavailable voter
+
+The [failover probe](failover.py) assumes a disposable fleet in a stable
+placement. Run `prepare` with a verified ledger. It selects a host other
+than the topology coordinator that currently leads at least one group.
+Make only that process unavailable and confirm it stays unavailable through
+the probe. If pausing the process, arrange automatic resumption and resume
+it on every exit path. A pause can outlast the five-second lease. Expect
+the watchdog to fence the node on resumption. Managed lab startup requires
+a fresh volume. Preserve the disk and never override the startup or lease
+checks to force reentry.
+
+Before any write, `probe` checks for a surviving ready leader for each
+group and a higher term for every displaced leader. If observations fail,
+check the process and placement again. Do not rerun after the
+`outage.started` marker exists. The probe persists command IDs and
+deadlines before dispatch. It sends one quorum increment per group and
+pins a linearizable read to a different surviving voter. A partial result
+requires reconciliation before any more writes.
+
+For an offline node, use the following commands in the private run directory
+after a successful probe. Run them concurrently to sample catch-up during
+the read audit.
+
+~~~sh
+python3 -B "$EXAMPLE/failover.py" survivor-drain
+python3 -B "$EXAMPLE/failover.py" survivor-audit
+~~~
+
+Both commands require the original RF3 assignment and exclude only the
+planned host. The audit checks every remaining copy and compares sequences.
+Drain requires all surviving voters to agree on each archive and log
+position and checks the same checkpoint interval as the full experiment.
+Survivor reports have separate filenames. They cannot establish rejoin
+or recovery of the missing copy. If all voters return through supported
+recovery, run `failover.py audit` and `endurance.py drain` for full RF3.
+This probe measures service after elections and excludes election latency.
+
+### S3 disaster drill
+
+The separate ignored test uses the existing native disaster fixture.
+It deletes the fixture's original voter disks, restores onto three fresh
+voters and exercises the recovered application. The fencing authority is
+a test implementation. Use an independent disposable regional bucket
+named `cellar-scale-<unique suffix>-recovery` with a scoped instance role.
+Set `CELLAR_EC2_RECOVERY_TEST_BUCKET` to that bucket and `AWS_REGION`
+to the same region as the test host. Both storage modes use random,
+independent prefixes. Remove the disposable bucket after verification.
+
+~~~sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_disaster \
+    --run-ignored only --test-threads=1 \
+    -E 'test(=ec2_s3_restore_after_all_fixture_disks_are_deleted)'
+~~~
+
+This drill does not read the 50,000-counter fleet's bucket. It cannot
+establish the recovery point or recovery time for that fleet.

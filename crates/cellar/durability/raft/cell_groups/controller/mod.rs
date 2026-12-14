@@ -90,7 +90,7 @@ pub struct CellGroupControllerLimits {
     /// callback can retain a private SQL workspace, so keep this below the SQL
     /// workspace bank. The historical fixed value is two.
     pub max_callbacks: usize,
-    /// Automatic compaction at an apply boundary. Requires the transport's
+    /// Automatic compaction at an apply boundary or after archive verification. Requires the transport's
     /// shared checkpoint pool. None leaves local publication to its caller.
     pub checkpoints: Option<CellGroupCheckpointPolicy>,
 }

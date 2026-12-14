@@ -905,8 +905,21 @@ pub(crate) async fn archive_checkpoint_frontier(
     assert_eq!(group.first_index()?, later.get() + 1);
     assert!(group.last_index()? >= last.get());
     assert_eq!(controllers[0].usage().quarantined_groups, 0);
+    // Occupy the sole checkpoint source before restoring publication.
+    // No later client operation can wake this group after the slot is freed.
+    let held = fixture.runtimes[0]
+        .capture_checkpoint(route.history, &pools[0])
+        .await?;
+    assert_eq!(held.marker().position().index, last);
+    let retries = controllers[0].usage().checkpoint_retries;
     remote.outage.store(false, Ordering::Release);
     published(&controllers[0], route.history, last).await?;
+    controller::wait_for(async || Ok(controllers[0].usage().checkpoint_retries > retries)).await?;
+    assert_eq!(group.first_index()?, later.get() + 1);
+    drop(held);
+    controller::wait_for(async || Ok(group.first_index()? == last.get() + 1)).await?;
+    assert_eq!(group.checkpoint_manifest()?, group.group_manifest()?);
+    assert_eq!(controllers[0].usage().quarantined_groups, 0);
     audit(&fixture, &config, rooted, 3).await?;
     for controller in &controllers {
         controller.close().await?;

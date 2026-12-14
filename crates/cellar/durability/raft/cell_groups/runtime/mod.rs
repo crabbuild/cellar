@@ -187,6 +187,7 @@ enum Command {
     Step(Message),
     Checkpoint(Message, PreparedCellGroupCheckpoint),
     PublishCheckpoint(PreparedLocalCellGroupCheckpoint),
+    PublishCoveredCheckpoint(PreparedLocalCellGroupCheckpoint),
     CheckpointBeforeApply(CellGroupTicket, PreparedLocalCellGroupCheckpoint),
     AdmitStep(Message),
     Propose(Vec<u8>),
@@ -1083,14 +1084,45 @@ impl CellGroupRuntime {
         history: GroupHistory,
         checkpoint: PreparedLocalCellGroupCheckpoint,
     ) -> Result<(), RuntimeError> {
+        self.publish_local(history, checkpoint, false).await
+    }
+
+    // An idle cut has no successor ticket. Use ordinary admission and let
+    // the owner reject a race with apply, parking or a snapshot installation.
+    pub(super) async fn checkpoint_covered(
+        &self,
+        history: GroupHistory,
+        index: u64,
+        pool: CellGroupCheckpointPool,
+    ) -> Result<(), CellGroupCheckpointError> {
+        let source = self.capture_checkpoint(history, &pool).await?;
+        if source.marker().position().index.get() != index {
+            return Err(CellGroupCheckpointError::Authority(
+                RuntimeError::StaleCompletion,
+            ));
+        }
+        self.publish_local(history, source.prepare_publication()?, true)
+            .await
+            .map_err(CellGroupCheckpointError::Authority)
+    }
+
+    async fn publish_local(
+        &self,
+        history: GroupHistory,
+        checkpoint: PreparedLocalCellGroupCheckpoint,
+        covered: bool,
+    ) -> Result<(), RuntimeError> {
         let bytes = checkpoint
             .root()
             .reserved_bytes()
             .saturating_add(checkpoint.snapshot().compute_size() as usize)
             .saturating_add(4096);
-        self.call(Some(history), Command::PublishCheckpoint(checkpoint), bytes)
-            .await
-            .map(|_| ())
+        let command = if covered {
+            Command::PublishCoveredCheckpoint(checkpoint)
+        } else {
+            Command::PublishCheckpoint(checkpoint)
+        };
+        self.call(Some(history), command, bytes).await.map(|_| ())
     }
 
     /// Admit publication of the exact captured base of a runtime-issued apply

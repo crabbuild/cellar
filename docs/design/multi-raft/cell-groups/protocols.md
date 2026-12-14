@@ -736,11 +736,24 @@ writers finish, and all selected current/checkpoint closures recover on every no
 These are bounded functional traces; broader deployment/fault/load schedules remain
 in the later qualification gates.
 
-This is an entry-count policy for active groups. It retains the final idle tail;
-time/byte triggers and coordinated hibernation require their later explicit cut
-reservation/wake contracts. It supplies no S3 archive coverage proof. Manual
-publication remains available to lower-level owners; this policy does not introduce a second serving
-runtime or weaken exact-cut publication checks.
+A verified archive completion can also trigger a checkpoint when no successor
+arrives. The controller keeps at most one index per group in a bounded queue.
+It checks the same entry interval and archive compaction gate against the
+current durable root. A reported archive head or maintenance event alone
+cannot start compaction. The queued index holds no image, proof or authority.
+
+Successor tickets take priority. Idle work shares the checkpoint slots and
+uses ordinary runtime admission. The owner captures its current durable root,
+rejects a changed cut or park fence and rechecks the compaction gate before
+publication. The storage layer still checks the lease. Transient capacity
+refusals retry on the controller timer even if clients stop writing. A slot
+remains occupied through admission and the matching persistence event.
+Quarantine and retirement discard outstanding hints.
+
+A suffix shorter than the configured entry interval can remain after the
+archive catches up. A continuously changing root can still outrun coverage.
+There is no time or byte trigger. Groups without archival retain the existing
+successor-only policy. Manual publication remains available to lower-level owners.
 
 An archive publishes a complete checkpoint plus a contiguous committed tail to K.
 The tail addresses cells and validates each base chain; administrative entries

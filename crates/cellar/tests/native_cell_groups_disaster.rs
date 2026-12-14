@@ -91,6 +91,38 @@ async fn all_disks_deleted_restore_all_cells() -> Result<()> {
     Ok(())
 }
 
+/// Exercise actual regional S3 reads and conditional writes with the existing
+/// three-voter recovery fixture. Never point the drill at an application prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an explicitly provisioned, disposable EC2 counter test bucket"]
+async fn ec2_s3_restore_after_all_fixture_disks_are_deleted() -> Result<()> {
+    use object_store::{
+        aws::{AmazonS3Builder, S3ConditionalPut},
+        path::Path,
+        prefix::PrefixStore,
+    };
+    let bucket = std::env::var("CELLAR_EC2_RECOVERY_TEST_BUCKET")?;
+    ensure!(bucket.starts_with("cellar-scale-") && bucket.ends_with("-recovery"));
+    let region = std::env::var("AWS_REGION")?;
+    ensure!(matches!(region.as_str(), "us-west-2" | "us-east-1"));
+    for rooted in [false, true] {
+        let store = AmazonS3Builder::new()
+            .with_bucket_name(&bucket)
+            .with_region(&region)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .build()?;
+        let prefix = Path::from(format!(
+            "restore/{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let isolated = PrefixStore::new(store, prefix);
+        Box::pin(formal::all_disks_deleted_rooted(rooted, Arc::new(isolated)))
+            .await
+            .with_context(|| format!("EC2 S3 recovery, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unmanaged_sealed_split_disaster_restores_parent() -> Result<()> {
     for rooted in [false, true] {

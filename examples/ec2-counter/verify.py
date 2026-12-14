@@ -19,7 +19,7 @@ def verify(root, phase):
     check_values(fleet, members, metrics['values'], root/f'{phase}.verified')
 
 
-def check_values(fleet, members, values, output, *, workers=1):
+def read_voters(fleet, members, values, *, workers):
     require(len(values) == fleet.layout.total, 'incomplete ledger')
 
     def audit(lane):
@@ -43,7 +43,11 @@ def check_values(fleet, members, values, output, *, workers=1):
         return checked
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        checked = [row for batch in pool.map(audit, range(workers)) for row in batch]
+        return [row for batch in pool.map(audit, range(workers)) for row in batch]
+
+
+def check_values(fleet, members, values, output, *, workers=1):
+    checked = read_voters(fleet, members, values, workers=workers)
     require(len(checked) == 3*fleet.layout.total, 'incomplete voter audit')
     save_new(output, checked)
     print('verified', len(checked), 'voter reads and', sum(values), 'increments')

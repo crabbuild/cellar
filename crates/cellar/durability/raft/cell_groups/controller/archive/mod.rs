@@ -320,6 +320,18 @@ pub(super) enum Completed {
     Maintenance(Box<maintenance::Completed>),
 }
 
+impl Completed {
+    /// Only a physically verified cut can wake local compaction. An older
+    /// retained proof may differ from the advisory head of the same job.
+    pub(super) fn confirmed_cut(&self) -> Option<(GroupHistory, u64)> {
+        let Self::Publication(done) = self else {
+            return None;
+        };
+        let coverage = done.coverage.as_ref()?;
+        Some((done.group, coverage.marker().position().index.get()))
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum PublicationLane {
     Primary,
