@@ -31,7 +31,7 @@ that proof.
 | --- | --- |
 | [Tail append](../../../../crates/cellar/durability/raft/cell_groups/archive/tail.rs) iterates over captured entries, then writes the tail index. | One publication can cover many writes while still creating one object per distinct new entry. The earlier assumption of 0.01 PUT per mutation is unproven. |
 | [Upload](../../../../crates/cellar/durability/raft/cell_groups/archive/upload.rs) imports protected parent identities and [immutable creation](../../../../crates/cellar/durability/raft/cell_groups/archive/objects.rs) confirms conditional writes by exact GET. | Unchanged bytes can avoid a PUT. Reuse still incurs a confirming read. A lost response is ambiguous. Preserve both collision and integrity checks. |
-| [Checkpoint packing](../../../../crates/cellar/durability/raft/cell_groups/archive/checkpoint_packing.rs) already combines compatible wire fragments up to 64 KiB. | Merely batching the network dispatch changes latency without necessarily reducing request count. Separate physical object size from transfer fragment size. |
+| [Checkpoint packing](../../../../crates/cellar/durability/raft/cell_groups/archive/checkpoint_packing.rs) originally combined compatible wire fragments up to 64 KiB. | Merely batching the network dispatch changes latency without necessarily reducing request count. Separate physical object size from transfer fragment size. |
 | [Background verification reuse](../cell-groups/archive-verification-reuse.md) already checks bounded copies against held generations. Its 256-group observations identify registry, ownership and directory reads as important. | Instrument control traffic independently. Reused background verification cannot prove a foreground S3 output. |
 | [Collection](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs) marks protected dependencies and finishes listing before deleting candidates. | Larger graphs can increase LIST, metadata GET, RAM and cleanup costs. A complete mark and generation safety remain mandatory. |
 
@@ -69,7 +69,7 @@ provider contract and applicable request classes before making a decision.
 For one million independent 100 MB images and one **full fresh** payload pass,
 assume no sharing, compression, metadata, retries or framing. Round up per
 cell. Price one create and one confirming read per fresh object. The first
-row extrapolates today's packing unit beyond today's group limits.
+row extrapolates the original packing unit beyond today's group limits.
 
 | Physical data object target | Objects per cell | Objects per pass | PUT + confirmation GET per pass |
 | --- | ---: | ---: | ---: |
@@ -317,16 +317,28 @@ before exposing the first fragment, then copies a single wire fragment per
 iteration. The authenticated object and flat index remain bounded by the
 existing limits. This does not enable a 20 GB group.
 
-**Next format work.**
+**Incremental containers.** [Packing and recovery](../../../../crates/cellar/durability/raft/cell_groups/README.md#complete-group-checkpoint-storage)
+now separate the 1 MiB object bound from the 64 KiB wire bound. For groups
+of at least eight cells, a bounded metadata object isolates the changing tree
+path from the payloads. The last object in the index carries that metadata
+when `metadata_before` is nonempty. Each number counts preceding data
+objects. Duplicate positions represent consecutive metadata fragments.
+Readers check count, ordering, range, fragment kind, reconstructed continuity
+and byte totals. Seed delivery still rechecks the live ticket per fragment.
+The metadata container is subject to the same registry, generation, digest,
+mark and confirmation rules as payload containers.
 
-Preserve the existing 64 KiB wire fragment bound. Introduce a separate
-immutable storage container with deterministic cell-local boundaries.
-Compare 1 MiB and 4 MiB targets against the control. Keep complete cells
-separate where ownership requires it. Avoid global deduplication. A small
-change should retain every unchanged protected container in the same
-registry. Use a stable per-cell offset grid so a changed page does not
-repack later cells. Only trust exact dependencies permitted by the pending
-upload's protected parent. Preserve confirmation reads on inherited objects.
+This first step reduces remote writes. It still reads and hashes the full
+source image and requires the publisher to independently verify the new cut.
+The [incremental test](../../../../crates/cellar/tests/support/cell_group_archive_checkpoint_window.rs)
+changes one of seven nonempty images and checks exact object identity for
+the other six, then verifies recovery and rejects reordered or corrupt
+metadata. The default archive I/O pool now budgets 56 MiB per node to keep
+two concurrent operations admissible. Include that change when sizing nodes.
+
+**Remaining work.** Compare larger containers on representative large images.
+Measure the CPU and local reads spent rescanning unchanged source data.
+Retain cell boundaries and the protected-parent restriction.
 
 Replace the single flat index with authenticated bounded pages. The root
 commits to the original cut, total bytes, part and cell counts, codec,

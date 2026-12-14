@@ -65,6 +65,7 @@ pub use tail::{CellGroupArchiveTailReference, CellGroupArchiveUploadedTail};
 pub use tail_admission::{CellGroupArchiveTailLimits, CellGroupArchiveTailPool};
 
 const DOMAIN: &str = "cellar-cell-group-archive-checkpoint-1";
+
 // Transport stays at 64 KiB even when immutable objects span many fragments.
 const CHUNK_BYTES: usize = 64 * 1024;
 const CONTAINER_BYTES: usize = 1024 * 1024;
