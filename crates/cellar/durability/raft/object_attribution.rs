@@ -20,19 +20,19 @@ pub(crate) enum ReadPurpose {
 }
 
 impl ReadPurpose {
-    pub(crate) async fn during<F: Future>(self, work: F) -> F::Output {
-        PURPOSE.scope(self, work).await
+    pub(crate) fn during<F: Future>(self, work: F) -> impl Future<Output = F::Output> {
+        PURPOSE.scope(self, work)
     }
 }
 
 // Scope follows the polled future, including when two lanes share a task.
-pub(crate) async fn publication<F: Future>(background: bool, work: F) -> F::Output {
+pub(crate) fn publication<F: Future>(background: bool, work: F) -> impl Future<Output = F::Output> {
     let lane = if background {
         Counter::ObjectBackgroundStarts
     } else {
         Counter::ObjectForegroundStarts
     };
-    PUBLICATION.scope(lane, work).await
+    PUBLICATION.scope(lane, work)
 }
 
 fn family(relative: &str) -> (Counter, Counter) {

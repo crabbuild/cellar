@@ -997,7 +997,10 @@ impl Manager {
                         // verification. Only real output owners may continue
                         // occupying the original pool admission.
                     }
-                    let driven = job::drive(
+                    // Keep the cut producer out of the enclosing controller's
+                    // poll frame. It includes checkpoint decoding and several
+                    // independently bounded upload and verification futures.
+                    let driven = Box::pin(job::drive(
                         context.as_ref().expect("opened archive context"),
                         &registration,
                         &runtime,
@@ -1009,7 +1012,7 @@ impl Manager {
                         },
                         handoff,
                         admitted_through,
-                    )
+                    ))
                     .await?;
                     let driven = match driven {
                         job::Outcome::Verified(driven) => driven,
