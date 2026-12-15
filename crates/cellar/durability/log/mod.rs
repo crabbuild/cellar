@@ -352,10 +352,9 @@ const BUNDLE_GC_EXAMINED_PER_TICK: usize = 512;
 /// lost yet landed later, which is an uncredited duplicate.
 const BUNDLE_GC_IDLE_RELIST_MS: u64 = 10 * 60 * 1000;
 
-/// The longest wait between historical-generation GC cycles that found no
-/// bundle or recovery checkpoint of another generation. New ones appear only
-/// when a peer's recovery of an older generation finishes late, and they are
-/// covered garbage, so the wait delays reclaiming space, never data.
+/// The longest wait after an entire historical sweep found nothing
+/// provably reclaimable. Missing coverage delays cleanup only. Every
+/// subsequent attempt still proves coverage from storage before deletion.
 const OTHER_GENERATION_GC_IDLE_MS: u64 = 10 * 60 * 1000;
 
 /// A paged sweep that waits longer after cycles that found nothing to do.
@@ -4221,9 +4220,12 @@ pub struct NodeLogManager {
     /// that found this session's bundle prefix empty with no flush running.
     bundle_gc_clean: std::sync::Mutex<Option<(u64, u64)>>,
     /// The historical-generation sweep's idle wait: whether the current
-    /// cycle saw a candidate, the wait applied after the last empty cycle,
+    /// cycle proved any object reclaimable, the last idle delay,
     /// and when the next cycle may start.
     other_generation_gc_idle: std::sync::Mutex<IdleSweep>,
+    // Only dead, logless records qualify. The next sweep must see the
+    // same provider token before it can skip a GET for that node.
+    retired_without_log: Mutex<HashMap<String, String>>,
     /// Sessions whose bundle subtree one sweep pass confirmed empty:
     /// a permanent tombstone (dead-lease GC never deletes a folded
     /// record) must not cost a bundle LIST on every sweep tick forever
@@ -4848,6 +4850,7 @@ impl NodeLogManager {
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
+            retired_without_log: Mutex::new(HashMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
@@ -6960,15 +6963,22 @@ impl NodeLogManager {
         Ok(())
     }
 
+    // Only periodic discovery backs off. Explicit passes after recovery
+    // must be able to inspect newly published coverage immediately.
+    async fn gc_other_generations_if_due(&self) -> anyhow::Result<()> {
+        if self.other_generation_gc_idle.lock().unwrap().due(mono_ms()) {
+            self.gc_other_generations().await?;
+        }
+        Ok(())
+    }
+
     /// Collect other generations only after independent, current storage
     /// coverage proves every row safe. A cached root observation, recovery
     /// checkpoint or generation mismatch is never deletion authority.
     /// Runs in both Bucket and Fleet postures, outside startup admission.
     pub async fn gc_other_generations(&self) -> anyhow::Result<()> {
-        if !self.other_generation_gc_idle.lock().unwrap().due(mono_ms()) {
-            return Ok(());
-        }
-        crate::asyncrt::timeout(std::time::Duration::from_secs(2), async {
+        let deadline = mono_ms().saturating_add(2_000);
+        crate::asyncrt::timeout_at(deadline, async {
             let mut cursor = self.other_generation_gc_cursor.lock().await;
             let prefix = format!("log/{}/{}/", self.node, self.lineage);
             let page = self
@@ -6982,73 +6992,88 @@ impl NodeLogManager {
                 .await?;
             let mut covered = HashMap::new();
             let mut deletable = Vec::new();
-            for meta in page.objects {
-                let key = meta.key;
-                // Advance even on skipped, corrupt or unavailable objects.
-                // Cancellation keeps this progress and the next pass wraps.
-                *cursor = Some(key.clone());
-                let Some(rest) = key.strip_prefix(&prefix) else {
-                    continue;
-                };
-                let Some((generation, tail)) = rest.split_once('/') else {
-                    continue;
-                };
-                if format!("{}/{}/{generation}", self.node, self.lineage) == self.session {
-                    continue;
-                }
-                let bundle = tail.starts_with("bundle/");
-                if !bundle && !tail.starts_with("recovered/") {
-                    continue;
-                }
-                self.other_generation_gc_idle.lock().unwrap().found = true;
-                let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
-                    continue;
-                };
-                let cells = if bundle {
-                    let Ok(rows) = cellar_ltx::bundle::decode_rows(&bytes) else {
+            // Finish the proven batch even if a later coverage read stalls.
+            // Keep the hard two-second bound, including the delete request.
+            let scan = async {
+                for meta in page.objects {
+                    let key = meta.key;
+                    // Advance even on skipped, corrupt or unavailable objects.
+                    // Cancellation keeps this progress and the next pass wraps.
+                    *cursor = Some(key.clone());
+                    let Some(rest) = key.strip_prefix(&prefix) else {
                         continue;
                     };
-                    rows.into_iter()
-                        .map(|row| recovery_progress::CoveredCell {
-                            cell: row.cell,
-                            epoch: row.cell_epoch,
-                            through: row.txid,
-                        })
-                        .collect()
-                } else {
-                    let Ok(cells) = recovery_progress::decode_checkpoint(&key, &bytes) else {
+                    let Some((generation, tail)) = rest.split_once('/') else {
                         continue;
                     };
-                    cells
-                };
-                let mut safe = true;
-                for cell in cells {
-                    let identity = (cell.cell.clone(), cell.epoch);
-                    let watermark = match covered.get(&identity) {
-                        Some(through) => *through,
-                        None => {
-                            let through =
-                                self.ltx.observed_covered_txid(&cell.cell, cell.epoch).await;
-                            covered.insert(identity, through);
-                            through
+                    if format!("{}/{}/{generation}", self.node, self.lineage) == self.session {
+                        continue;
+                    }
+                    let bundle = tail.starts_with("bundle/");
+                    if !bundle && !tail.starts_with("recovered/") {
+                        continue;
+                    }
+                    let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
+                        continue;
+                    };
+                    let cells = if bundle {
+                        let Ok(rows) = cellar_ltx::bundle::decode_rows(&bytes) else {
+                            continue;
+                        };
+                        rows.into_iter()
+                            .map(|row| recovery_progress::CoveredCell {
+                                cell: row.cell,
+                                epoch: row.cell_epoch,
+                                through: row.txid,
+                            })
+                            .collect()
+                    } else {
+                        let Ok(cells) = recovery_progress::decode_checkpoint(&key, &bytes) else {
+                            continue;
+                        };
+                        cells
+                    };
+                    let mut safe = true;
+                    for cell in cells {
+                        let identity = (cell.cell.clone(), cell.epoch);
+                        let watermark = match covered.get(&identity) {
+                            Some(through) => *through,
+                            None => {
+                                let through =
+                                    self.ltx.observed_covered_txid(&cell.cell, cell.epoch).await;
+                                covered.insert(identity, through);
+                                through
+                            }
+                        };
+                        if !log_tier::bundle_deletable([(cell.through, watermark)]) {
+                            safe = false;
+                            break;
                         }
-                    };
-                    if !log_tier::bundle_deletable([(cell.through, watermark)]) {
-                        safe = false;
-                        break;
+                    }
+                    if safe {
+                        deletable.push(key);
                     }
                 }
-                if safe {
-                    deletable.push(key);
-                }
+            };
+            let exhausted = crate::asyncrt::timeout_at(deadline.saturating_sub(500), scan)
+                .await
+                .is_ok();
+            if !exhausted && deletable.is_empty() {
+                anyhow::bail!("historical generation GC timed out without a verified batch");
             }
-            if !page.truncated {
-                *cursor = None;
-                self.other_generation_gc_idle.lock().unwrap().cycle_ended(
-                    mono_ms(),
-                    LOG_MAINTENANCE_TICK_MS,
-                    OTHER_GENERATION_GC_IDLE_MS,
-                );
+            {
+                // Preserve progress across pages, even when a delete fails.
+                // Retained rows alone must not keep an idle sweep hot.
+                let mut idle = self.other_generation_gc_idle.lock().unwrap();
+                idle.found |= !deletable.is_empty();
+                if exhausted && !page.truncated {
+                    *cursor = None;
+                    idle.cycle_ended(
+                        mono_ms(),
+                        LOG_MAINTENANCE_TICK_MS,
+                        OTHER_GENERATION_GC_IDLE_MS,
+                    );
+                }
             }
             if !deletable.is_empty() {
                 let gone = self.bucket.delete_many(&deletable).await;
@@ -7199,7 +7224,10 @@ impl NodeLogManager {
     /// onto the CAS like every other recovery race.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
-        for meta in self.bucket.list("nodes/").await? {
+        let nodes = self.bucket.list("nodes/").await?;
+        let previous = std::mem::take(&mut *self.retired_without_log.lock().unwrap());
+        let mut retired = HashMap::new();
+        for meta in nodes {
             let Some(node) = meta
                 .location
                 .as_ref()
@@ -7213,9 +7241,23 @@ impl NodeLogManager {
             if node == self.node {
                 continue;
             }
-            // One unreadable record must not end the sweep for every node
-            // sorted after it.
-            let Ok(Some(folded)) = read_record(&self.bucket, &node).await else {
+            // LIST still discovers replacements on every tick. Missing tokens,
+            // changed generations and all folded logs require a fresh read.
+            if let Some(known) = previous.get(&node) {
+                let listed = self.bucket.backend().token(meta.e_tag, meta.version);
+                if listed.as_ref().ok() == Some(known) {
+                    retired.insert(node, known.clone());
+                    continue;
+                }
+            }
+            let Ok(Some((wire, token))) = read_node_record(&self.bucket, &node).await else {
+                continue;
+            };
+            if wire.expires_ms == 0 && wire.log.is_none() {
+                retired.insert(node, token);
+                continue;
+            }
+            let Ok(Some(folded)) = folded_record(wire, token, "") else {
                 continue;
             };
             let session = format!("{node}/{}/{}", folded.wire.lineage, folded.wire.generation);
@@ -7260,6 +7302,7 @@ impl NodeLogManager {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
+        *self.retired_without_log.lock().unwrap() = retired;
         Ok(())
     }
 
@@ -7359,7 +7402,7 @@ fn spawn_maintenance(
             }
             phases.push((
                 "historical generation GC",
-                manager.gc_other_generations().boxed(),
+                manager.gc_other_generations_if_due().boxed(),
             ));
             phases.push(("epoch GC", manager.gc_superseded_epochs().boxed()));
             for (phase, work) in phases {
