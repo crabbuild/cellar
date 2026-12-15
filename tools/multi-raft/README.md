@@ -1310,6 +1310,33 @@ launch and stops the container after the voters. Docker removes its
 anonymous volume on exit. The default uses the native RustFS executable
 on the same volume as the voters.
 
+To put all voters and RustFS on one VM disk, use the
+[mixed voter image](facets.Dockerfile). The following example assumes a
+running local Colima profile with its data disk on the workspace volume.
+
+```sh
+export DOCKER_CONTEXT=colima-cellar-multi-raft
+docker build -f tools/multi-raft/facets.Dockerfile -t cellar-facets:local .
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --voter-image cellar-facets:local --profile s3 --parallel 2 --rounds 10
+```
+
+The driver resolves the local image ID once. It starts a separate Linux
+container per voter and reuses each voter's own volume after an explicit
+SIGKILL. It rejects OOM exits. The voters share the temporary RustFS
+container's network namespace so the fixture's Raft TLS and HTTP listeners
+stay on loopback. Each HTTP client runs through `docker exec`, so reported
+request time includes client startup. This exercises one VM and one backing
+disk. Independent host and network failures require a separate campaign.
+
+Use `--background-ms 2000` to compare a longer quiet archive interval
+with the host default. Foreground S3 waiters still wake immediately.
+Compare post-restart `archive_attempts` in member order, command settlement
+time, and refusal counts. The driver waits for all three archive controllers
+to report coverage of the final sampled commit before shutdown. This
+observation supplements the command proofs. `load_ms` excludes that drain
+and the initial crash sequence.
+
 Every case includes a crash, a restart and a reverse upgrade. Set
 `--rounds 0` to stop there. Additional rounds each issue `--parallel`
 concurrent cycles against different named roots in the same group. The

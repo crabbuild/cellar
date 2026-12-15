@@ -17,6 +17,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import facet_containers
 from facet_process import ROOT, SLOTS, until
 from primitive_lab import Development, free_ports, probe_bucket, require
 
@@ -39,9 +40,13 @@ def build():
 class Voter:
     """Lifecycle messages travel on private pipes, separate from HTTP ingress."""
 
-    def __init__(self, binary, root, env, config):
+    def __init__(self, binary, root, env, config, container=None):
         self.member = config["slot"] + 1
         self.request_times = []
+        self.container = container
+        if container is not None:
+            self.process = container.process
+            return
         self.process = subprocess.Popen([binary, "--facet-voter", json.dumps(config)], cwd=root,
                                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         start_new_session=True, text=True)
@@ -74,12 +79,20 @@ class Voter:
         return status
 
     def crash(self):
+        if self.container is not None:
+            self.container.crash()
+            return
         # The supervised Node interpreter belongs to this same process group.
         os.killpg(self.process.pid, signal.SIGKILL)
         require(self.process.wait(timeout=15) == -signal.SIGKILL, "unexpected voter exit")
 
     def close(self):
-        if self.process.poll() is None:
+        if self.container is not None:
+            # The owning ExitStack removes the container and its processes.
+            if self.process.poll() is None:
+                self.process.terminate()
+                self.process.wait(timeout=15)
+        elif self.process.poll() is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGKILL)
             self.process.wait(timeout=15)
@@ -87,17 +100,22 @@ class Voter:
         self.process.stdout.close()
 
     def call(self, name, method):
+        started = time.monotonic()
+        if self.container is not None:
+            status, body = self.container.call(self.url.port, method, name)
+        else:
+            status, body = self.http(name, method)
+        elapsed_ms = round(1000 * (time.monotonic() - started))
+        self.request_times.append(elapsed_ms)
+        require(status == 200, f"{method} {name}: HTTP {status} after {elapsed_ms} ms {body[:1024]!r}")
+        return json.loads(body)
+
+    def http(self, name, method):
         connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=20)
         try:
-            started = time.monotonic()
             connection.request(method, "/" + name, body=b"")
             response = connection.getresponse()
-            body = response.read()
-            elapsed_ms = round(1000 * (time.monotonic() - started))
-            self.request_times.append(elapsed_ms)
-            require(response.status == 200,
-                    f"{method} {name}: HTTP {response.status} after {elapsed_ms} ms {body[:1024]!r}")
-            return json.loads(body)
+            return response.status, response.read()
         finally:
             connection.close()
 
@@ -139,6 +157,19 @@ def caught_up(voters, current):
     until(lambda: position if all(v.status()["applied"] >= position for v in voters) else None,
           f"all voters to apply index {position}")
     return position
+
+
+def archive_drained(voters, position):
+    """Observe each voter's verified head after load, independent of Raft apply."""
+    def reached():
+        for voter in voters:
+            archive = voter.status()["archive"]
+            require(archive and not archive["stopped"], "archive controller unavailable")
+            if (archive["published"] or 0) < position:
+                return None
+        return True
+
+    until(reached, f"all voters to observe archive through {position}")
 
 
 def seed(voter, name, pair):
@@ -199,7 +230,8 @@ def docker_rustfs(credentials):
         "--mount", "type=volume,destination=/data", RUSTFS_IMAGE, "/data",
     ], env=env, text=True).strip()
     try:
-        yield dict(endpoint=endpoint, bucket=probe_bucket(endpoint, credentials), prefix="run")
+        yield dict(endpoint=endpoint, bucket=probe_bucket(endpoint, credentials), prefix="run",
+                   container=container)
         running = subprocess.check_output(
             ["docker", "inspect", "--format", "{{.State.Running}}", container], text=True)
         require(running.strip() == "true", "RustFS exited")
@@ -216,13 +248,15 @@ def docker_rustfs(credentials):
 
 
 def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, profile=None,
-             trace_archive=False, docker_store=False):
+             trace_archive=False, docker_store=False, image=None, background_ms=None):
     pair = CASES[parent]
     lab = Development(root / "store", {}, "rustfs", "development", {})
     with contextlib.ExitStack() as cleanup:
+        docker_store = docker_store or image is not None
         cleanup.callback(lab.stop)
         store = (cleanup.enter_context(docker_rustfs(lab.secrets))
                  if docker_store else lab.start_rustfs())
+        disks = facet_containers.disks(cleanup) if image else None
         env = {key: os.environ[key] for key in ("PATH", "HOME", "CELLAR_TEST_NODE_EXECUTABLE")
                if key in os.environ}
         if trace_archive:
@@ -233,7 +267,9 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
                    CELLAR_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
 
         def launch(resume):
-            ports = free_ports(9)
+            # The private container namespace has only RustFS on port 9000.
+            first = 21000 if resume else 20000
+            ports = list(range(first, first + 9)) if image else free_ports(9)
             peers = [ports[3*i:3*i+3] for i in SLOTS]
             voters = []
             for slot in SLOTS:
@@ -241,7 +277,11 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
                               parent=parent, resume=resume, operation_ms=operation_ms)
                 if profile:
                     config["profile"] = profile
-                voter = Voter(binary, root, env, config)
+                if background_ms is not None:
+                    config["background_ms"] = background_ms
+                container = (facet_containers.Container(cleanup, image, store["container"],
+                                                        disks[slot], env, config) if image else None)
+                voter = Voter(binary, root, env, config, container)
                 cleanup.callback(voter.close)
                 voters.append(voter)
                 if not resume and slot == 0:
@@ -273,13 +313,16 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
         require(restarted.call("crash", "GET") == [pair[1], 41, pair[1], False],
                 "restarted group lost the replacement's alarm result")
         reverse(restarted, "crash", pair)
+        started = time.monotonic()
         try:
             delays = load(restarted, pair, rounds, parallel)
         except Exception:
             diagnose(voters)
             raise
-        caught_up(voters, restarted)
-        refusals = [voter.diagnostic()["refusals"] for voter in voters]
+        load_ms = round((time.monotonic() - started) * 1000)
+        final = caught_up(voters, restarted)
+        archive_drained(voters, final)
+        reports = [voter.diagnostic() for voter in voters]
         for voter in voters:
             voter.send("stop")
         for voter in voters:
@@ -287,14 +330,16 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
         if not docker_store:
             require(lab.store.poll() is None, "RustFS exited")
         times = original.request_times + successor.request_times + restarted.request_times
-        return dict(store="docker" if docker_store else "native",
+        return dict(store="docker" if docker_store else "native", voter_image=image,
+                    load_ms=load_ms, final_index=final, background_ms=background_ms,
+                    archive_attempts=[report["archive"]["attempts"] for report in reports],
                     profile=profile or ("s3" if backend == "node" else "quorum"),
                     operation_ms=operation_ms, max_request_ms=max(times), requests=len(times),
                     over_5s=sum(t > 5000 for t in times), backend=backend, parent=parent, first=pair[0], replacement=pair[1],
                     killed=original.member, successor=successor.member, restarted=restarted.member,
                     killed_before_due_ms=margin, observed_after_due_ms=observed,
                     parallel=parallel, load_cycles=len(delays), max_load_observed_ms=max(delays, default=None),
-                    post_restart_refusals=refusals)
+                    post_restart_refusals=[report["refusals"] for report in reports])
 
 
 def main():
@@ -307,26 +352,34 @@ def main():
                         help="write archive stages and store operation timings to stderr")
     parser.add_argument("--docker-store", action="store_true",
                         help="run RustFS on a dedicated volume in a local Docker VM")
+    parser.add_argument("--voter-image", help="run all voters and RustFS in Docker using this local voter image")
+    parser.add_argument("--background-ms", type=int,
+                        help="quiet archive interval in ms (10–60000, default uses host settings)")
     parser.add_argument("--parent", choices=CASES)
     parser.add_argument("--operation-ms", type=int, default=5000,
                         help="per-operation budget in ms (5000–20000, default 5000)")
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--parallel", type=int, default=2)
     args = parser.parse_args()
+    if args.background_ms is not None and not 10 <= args.background_ms <= 60000:
+        parser.error("background-ms must be between 10 and 60000")
     if not 5000 <= args.operation_ms <= 20000:
         parser.error("operation-ms must be between 5000 and 20000")
     if not (1 <= args.parallel <= 4 and 0 <= args.rounds * args.parallel <= 63):
         parser.error("choose 1–4 concurrent clients and 0–63 additional cells per group")
-    binary = build()
     os.umask(0o077)
-    with binary.open("rb") as stream:
-        print(json.dumps(dict(binary_sha256=hashlib.file_digest(stream, "sha256").hexdigest())), flush=True)
+    image = facet_containers.image_id(args.voter_image) if args.voter_image else None
+    binary = None if image else build()
+    if binary:
+        with binary.open("rb") as stream:
+            print(json.dumps(dict(binary_sha256=hashlib.file_digest(stream, "sha256").hexdigest())), flush=True)
     for backend in [args.backend] if args.backend else ["v8", "node"]:
         for parent in [args.parent] if args.parent else CASES:
             print(f"Starting {backend} with {parent} parent", flush=True)
             with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as root:
                 result = exercise(binary, Path(root), backend, parent, args.rounds, args.parallel,
-                                  args.operation_ms, args.profile, args.trace_archive, args.docker_store)
+                                  args.operation_ms, args.profile, args.trace_archive, args.docker_store,
+                                  image, args.background_ms)
                 print(json.dumps(result), flush=True)
 
 

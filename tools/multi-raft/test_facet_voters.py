@@ -4,11 +4,33 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import facet_containers
 import facet_voters as drill
 from primitive_lab import RunnerError
 
 
 class FacetVoters(unittest.TestCase):
+    @patch("facet_process.time.sleep")
+    def test_end_of_load_waits_for_each_archive(self, sleep):
+        leader, follower = Mock(), Mock()
+        leader.status.return_value = dict(archive=dict(published=42, stopped=False))
+        follower.status.side_effect = [
+            dict(archive=dict(published=41, stopped=False)),
+            dict(archive=dict(published=43, stopped=False)),
+        ]
+        drill.archive_drained([leader, follower], 42)
+        sleep.assert_called_once()
+        self.assertEqual(follower.status.call_count, 2)
+
+    @patch("facet_containers.output")
+    def test_oom_is_not_a_successful_leader_kill(self, output):
+        voter = object.__new__(facet_containers.Container)
+        voter.id, voter.process = "test-voter", Mock()
+        output.side_effect = ["test-voter", '{"Running":false,"ExitCode":137,"OOMKilled":true}']
+        with self.assertRaisesRegex(RunnerError, "SIGKILL"):
+            voter.crash()
+        voter.process.wait.assert_called_once_with(timeout=15)
+
     @patch("facet_voters.subprocess.run")
     @patch("facet_voters.subprocess.check_output", return_value="test-container\n")
     @patch("facet_voters.probe_bucket", side_effect=RunnerError("probe failed"))

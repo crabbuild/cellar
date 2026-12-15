@@ -47,6 +47,7 @@ pub(super) struct Config {
     root: PathBuf,
     resume: bool,
     operation_ms: u64,
+    background_ms: Option<u64>,
 }
 
 pub(super) async fn serve(
@@ -69,6 +70,7 @@ pub(super) async fn serve(
         root: config.root.clone(),
         resume: config.resume,
         operation_ms: config.operation_ms,
+        background_ms: config.background_ms,
     };
     let cluster = shared_cluster::start_voter(app, deployment, voter).await?;
     let outcome = control(&cluster).await;

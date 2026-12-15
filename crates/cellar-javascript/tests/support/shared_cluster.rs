@@ -368,6 +368,7 @@ pub(super) struct Voter {
     pub root: std::path::PathBuf,
     pub resume: bool,
     pub operation_ms: u64,
+    pub background_ms: Option<u64>,
 }
 
 #[allow(dead_code)]
@@ -408,12 +409,22 @@ async fn start_selected(
         .collect();
     let groups = classes.len();
     let mut shared = limits(groups, classes.contains(&cellar::deploy::KV_CLASS));
-    if voter.is_some() {
+    if let Some(voter) = &voter {
         // This process serves exactly one group. As in the native managed
         // fixture, it may reserve the full node budget. Two foreground RPCs
         // and two callbacks can each charge four 16 MiB buffers plus metadata.
         ensure!(groups == 1);
         shared.sql.group_bytes = shared.sql.node_bytes;
+        if let Some(interval) = voter.background_ms {
+            // Only quiet turns use this cadence. New S3 waiters still wake
+            // immediately and retain their original command deadlines.
+            shared
+                .archive
+                .as_mut()
+                .context("archive limits")?
+                .io
+                .background_interval_ms = interval;
+        }
     }
     let temporary = voter.is_none().then(tempfile::tempdir).transpose()?;
     let root = voter
