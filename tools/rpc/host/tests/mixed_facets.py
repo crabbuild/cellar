@@ -7,7 +7,8 @@ from cellar import Request, Response, SDKError
 
 async def fetch(request, ctx):
     try:
-        return await ctx.namespace("PARENTS").get_by_name("alice").fetch(
+        name = request.url.rsplit("/", 1)[-1] or "alice"
+        return await ctx.namespace("PARENTS").get_by_name(name).fetch(
             Request("http://parent/", method=request.method))
     except SDKError as error:
         return Response.json({"code": error.code, "outcome": error.outcome}, status=502)
@@ -54,10 +55,11 @@ class PyLedger:
     async def facet_rpc(self, event, ctx):
         if event["method"] == "seed":
             value, target = event["args"]
-            await ctx.storage.apply(puts={"n": value}, alarm_at_ms=await ctx.now_ms() + 5000)
+            due = await ctx.now_ms() + 5000
+            await ctx.storage.apply(puts={"n": value}, alarm_at_ms=due)
             nested = ctx.facets.get("nested", {"class": target})
             reply = await nested.fetch(Request("http://nested/"))
-            return ["python", json.loads(reply.body)]
+            return ["python", json.loads(reply.body), due]
         if event["method"] == "rollback":
             await ctx.storage.apply(puts={"n": 999}, delete_alarm=True)
             raise ValueError("rollback probe")
@@ -71,4 +73,6 @@ class PyLedger:
         raise ValueError("unknown method")
 
     async def alarm(self, scheduled_ms, ctx):
+        if await ctx.storage.get_json("alarm") is not None:
+            raise AssertionError("duplicate alarm")
         await ctx.storage.put_json("alarm", "python")

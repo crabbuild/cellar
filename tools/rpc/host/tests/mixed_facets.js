@@ -7,7 +7,8 @@ function reply(ctx, value) {
 var CellarApp = {
   async fetch(request, ctx) {
     try {
-      const response = await ctx.cell("PARENTS", "alice").fetch({
+      const name = request.url.split("/").pop() || "alice";
+      const response = await ctx.cell("PARENTS", name).fetch({
         url: "http://parent/",
         method: request.method,
         headers: [],
@@ -82,9 +83,10 @@ var CellarApp = {
       }
       async facet_rpc({ method, args }, ctx) {
         if (method === "seed") {
+          const due = (await ctx.now()) + 5000;
           await ctx.storage.apply({
             puts: { n: args[0] },
-            alarm_at_ms: (await ctx.now()) + 5000,
+            alarm_at_ms: due,
           });
           const nested = ctx.facets.get("nested", { class: args[1] });
           const response = await nested.fetch({
@@ -93,7 +95,7 @@ var CellarApp = {
             headers: [],
             body: "",
           });
-          return ["javascript", await response.json()];
+          return ["javascript", await response.json(), due];
         }
         if (method === "rollback") {
           await ctx.storage.apply({ puts: { n: 999 }, delete_alarm: true });
@@ -109,6 +111,8 @@ var CellarApp = {
         ];
       }
       async alarm(event, ctx) {
+        if ((await ctx.storage.read("alarm")).present)
+          throw new Error("duplicate alarm");
         await ctx.storage.apply({ puts: { alarm: "javascript" } });
       }
     },

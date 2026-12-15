@@ -1,0 +1,56 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Regression checks for the mixed facet supervisor's proof boundaries."""
+import unittest
+from unittest.mock import Mock, patch
+
+import facet_voters as drill
+from primitive_lab import RunnerError
+
+
+class FacetVoters(unittest.TestCase):
+    @patch("facet_process.time.sleep")
+    def test_follower_must_apply_committed_position(self, sleep):
+        primary, other = Mock(), Mock()
+        primary.status.return_value = {"committed": 4, "applied": 4}
+        other.status.side_effect = [{"applied": 3}, {"applied": 4}]
+        self.assertEqual(drill.caught_up([primary, other], primary), 4)
+        self.assertEqual(other.status.call_count, 2)
+        sleep.assert_called_once()
+
+    @patch("facet_process.time.sleep")
+    def test_leader_waits_for_current_term_and_archive(self, sleep):
+        primary = Mock(member=1)
+        status = dict(ready=True, leader=1, term=3, applied=8, applied_term=3,
+                      committed=8, archive=dict(published=8))
+        primary.status.side_effect = [
+            status, dict(status, applied_term=2), dict(status, archive=dict(published=7)),
+            status, status, status,
+        ]
+        self.assertIs(drill.leader([primary]), primary)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_failed_mutation_stops_future_batches(self):
+        voter = Mock()
+        voter.call.side_effect = RunnerError("unknown outcome")
+        with self.assertRaisesRegex(RunnerError, "unknown outcome"):
+            drill.load(voter, ("python", "javascript"), 4, 1)
+        voter.call.assert_called_once_with("load-0-0", "POST")
+
+    def test_disappearing_alarm_is_not_a_pending_callback(self):
+        voter = Mock()
+        voter.call.return_value = ["rust", 41, None, False]
+        with self.assertRaisesRegex(RunnerError, "unexpected alarm state"):
+            drill.delivered(voter, "crash", ("javascript", "rust"), 0)
+        voter.call.assert_called_once_with("crash", "GET")
+
+    def test_reverse_upgrade_must_retain_alarm_write(self):
+        voter = Mock()
+        voter.call.return_value = ["rust", 41, None, False]
+        with self.assertRaisesRegex(RunnerError, "reverse upgrade"):
+            drill.reverse(voter, "crash", ("rust", "python"))
+        voter.call.assert_called_once_with("crash", "PUT")
+
+
+if __name__ == "__main__":
+    unittest.main()

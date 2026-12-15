@@ -7,6 +7,10 @@
 // outside the Cellar execution domain, as in the other shared group fixtures.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/facet_voter.rs"]
+mod facet_voter;
+use facet_voter::{Backend, Config, Parent};
+
 #[path = "../../../../crates/cellar/tests/support/cell_group_rustfs.rs"]
 #[allow(dead_code)]
 mod rustfs;
@@ -62,6 +66,7 @@ impl Cell for RustLedger {
             match event {
                 Invocation::Fetch(_) => response(&ctx, json!("rust")),
                 Invocation::Alarm { .. } => {
+                    ensure!(storage.get_json("alarm")?.is_none(), "duplicate alarm");
                     storage.put_json("alarm", &json!("rust"))?;
                     Ok(Output::Done)
                 }
@@ -70,7 +75,8 @@ impl Cell for RustLedger {
                         "seed" => {
                             let args = decode(args)?;
                             storage.put_json("n", &args[0])?;
-                            storage.set_alarm(cellar::asyncrt::wall_ms() + 5000)?;
+                            let due = cellar::asyncrt::wall_ms() + 5000;
+                            storage.set_alarm(due)?;
                             let nested =
                                 child(&ctx, "nested", args[1].as_str().context("target")?.into())?;
                             let request = Request {
@@ -81,7 +87,7 @@ impl Cell for RustLedger {
                                 entrypoint: None,
                             };
                             let fetched = nested.fetch(&ctx, request).await?;
-                            json!(["rust", serde_json::from_slice::<Value>(&fetched.body)?])
+                            json!(["rust", serde_json::from_slice::<Value>(&fetched.body)?, due])
                         }
                         "rollback" => {
                             storage.put_json("n", &json!(999))?;
@@ -173,7 +179,13 @@ fn rust_parent(py: FacetProvider, js: FacetProvider) -> Result<Arc<Registry>> {
             let Invocation::Fetch(request) = event else {
                 anyhow::bail!("expected fetch")
             };
-            let parent = ctx.namespace("PARENTS")?.get_by_name("alice");
+            let name = request
+                .url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("alice");
+            let parent = ctx.namespace("PARENTS")?.get_by_name(name);
             // The parent command only consumes the method. Use the same owned
             // request shape as the two language ingress handlers.
             let request = Request {
@@ -200,8 +212,9 @@ async fn exercise(cluster: &shared_cluster::Cluster, first: &str, replacement: &
     let status = res.status();
     let reply = res.text().await?;
     ensure!(status.is_success(), "seed returned {status}: {reply}");
+    let seeded: Value = serde_json::from_str(&reply)?;
     ensure!(
-        serde_json::from_str::<Value>(&reply)? == json!([first, replacement]),
+        seeded == json!([first, replacement, seeded[2].as_u64().context("alarm due")?]),
         "nested fetch: {reply}"
     );
     let successor = cluster.move_leader().await?;
@@ -241,14 +254,12 @@ async fn exercise(cluster: &shared_cluster::Cluster, first: &str, replacement: &
     Ok(())
 }
 
-async fn scenario(
-    app: Arc<dyn Application>,
+fn deployment(
     first: &str,
-    replacement: &str,
     profile: (RaftImageStorage, Durability),
     real_store: bool,
-) -> Result<()> {
-    let deployment = shared_cluster::Deployment {
+) -> Result<shared_cluster::Deployment> {
+    Ok(shared_cluster::Deployment {
         class: "Parent",
         binding: "PARENTS",
         vars: vec![],
@@ -263,7 +274,17 @@ async fn scenario(
                 )
             })
             .transpose()?,
-    };
+    })
+}
+
+async fn scenario(
+    app: Arc<dyn Application>,
+    first: &str,
+    replacement: &str,
+    profile: (RaftImageStorage, Durability),
+    real_store: bool,
+) -> Result<()> {
+    let deployment = deployment(first, profile, real_store)?;
     let label = format!("upgrade {first} to {replacement} on {profile:?}, RustFS={real_store}");
     eprintln!("Starting {label}");
     let cluster = shared_cluster::start(app, deployment)
@@ -279,6 +300,7 @@ fn matrix(
     js: Arc<JavaScriptApplication>,
     profile: (RaftImageStorage, Durability),
     real_store: bool,
+    voter: Option<&Config>,
 ) -> Result<()> {
     let rust = FacetProvider::native(
         "RustLedger",
@@ -307,6 +329,14 @@ fn matrix(
         .enable_all()
         .build()?
         .block_on(async {
+            if let Some(config) = voter {
+                let (app, first): (Arc<dyn Application>, _) = match config.parent {
+                    Parent::Rust => (native, "python"),
+                    Parent::Python => (py_parent, "javascript"),
+                    Parent::Javascript => (js_parent, "rust"),
+                };
+                return facet_voter::serve(app, deployment(first, profile, true)?, config).await;
+            }
             scenario(native, "python", "javascript", profile, real_store).await?;
             scenario(py_parent, "javascript", "rust", profile, real_store).await?;
             scenario(js_parent, "rust", "python", profile, real_store).await
@@ -325,7 +355,7 @@ fn javascript(
         .export_facet("JsLedger", [46; 32])
 }
 
-fn qualify(real_store: bool) -> Result<()> {
+fn qualify(real_store: bool, voter: Option<Config>) -> Result<()> {
     let parent = SharedCell {
         schema_version: 1,
         schema_digest: [44; 32],
@@ -347,14 +377,27 @@ fn qualify(real_store: bool) -> Result<()> {
             };
             let source =
                 cellar_javascript::Source::new(include_str!("mixed_facets.js"), "mixed_facets.js");
-            JavaScriptRuntime::run(options.clone(), javascript(source, parent.clone())?, |js| {
-                matrix(
-                    &py,
-                    js,
-                    (RaftImageStorage::Materialized, Durability::Quorum),
-                    real_store,
-                )
-            })?;
+            if voter
+                .as_ref()
+                .is_none_or(|config| config.backend == Backend::V8)
+            {
+                JavaScriptRuntime::run(
+                    options.clone(),
+                    javascript(source, parent.clone())?,
+                    |js| {
+                        matrix(
+                            &py,
+                            js,
+                            (RaftImageStorage::Materialized, Durability::Quorum),
+                            real_store,
+                            voter.as_ref(),
+                        )
+                    },
+                )?;
+                if voter.is_some() {
+                    return Ok(());
+                }
+            }
             let directory = tempfile::tempdir()?;
             let entry = directory.path().join("mixed_facets.mjs");
             std::fs::write(
@@ -378,6 +421,7 @@ fn qualify(real_store: bool) -> Result<()> {
                         js,
                         (RaftImageStorage::Extents, Durability::S3),
                         real_store,
+                        voter.as_ref(),
                     )
                 },
             )
@@ -388,6 +432,12 @@ fn qualify(real_store: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--facet-voter") {
+        let config = serde_json::from_str(&args.next().context("missing voter configuration")?)?;
+        ensure!(args.next().is_none());
+        return qualify(true, Some(config));
+    }
     shared_cases::run(
         &[
             ("mixed_facets_upgrade_across_all_three_runtimes", false),
@@ -396,6 +446,6 @@ fn main() -> Result<()> {
                 true,
             ),
         ],
-        qualify,
+        |real| qualify(real, None),
     )
 }

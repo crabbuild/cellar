@@ -2,9 +2,9 @@
 
 //! A three-voter shared group for language cells, built on the public node
 //! and Raft startup APIs as `examples/raft-counter` is. One process hosts the
-//! three nodes, behind native ingress or an application-owned Axum router that
-//! mounts `CellarService`. Leader moves and voter shutdowns are real; process
-//! kills are not.
+//! three nodes by default, behind native ingress or an application-owned Axum
+//! router. A process supervisor may instead start one voter on a retained
+//! directory with an explicit peer list.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
@@ -89,7 +89,7 @@ pub struct Cluster {
     /// Each remaining voter's member id; a stopped voter leaves every list.
     pub members: Vec<u64>,
     servers: Vec<Option<JoinHandle<std::io::Result<()>>>>,
-    _root: tempfile::TempDir,
+    _root: Option<tempfile::TempDir>,
 }
 
 fn history() -> Result<GroupHistory> {
@@ -357,18 +357,71 @@ pub async fn start_configured(
     binding_classes: &[&str],
     configure: impl Fn(&mut super::native::Prepared) -> Result<()>,
 ) -> Result<Cluster> {
+    start_selected(application, deployment, binding_classes, configure, None).await
+}
+
+/// A single process in the independent voter drill. All three voters change
+/// process generations together on restart, keeping their original disks.
+pub(super) struct Voter {
+    pub slot: usize,
+    pub ports: [[u16; 3]; 3],
+    pub root: std::path::PathBuf,
+    pub resume: bool,
+    pub operation_ms: u64,
+}
+
+#[allow(dead_code)]
+pub(super) async fn start_voter(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    voter: Voter,
+) -> Result<Cluster> {
+    ensure!(voter.slot < 3 && voter.ports.iter().flatten().all(|port| *port != 0));
+    ensure!(
+        deployment.store.is_some(),
+        "independent voters require shared storage"
+    );
+    let operation_ms = voter.operation_ms;
+    ensure!((super::native::OPERATION_DEADLINE_MS..=20_000).contains(&operation_ms));
+    start_selected(
+        application,
+        deployment,
+        &[],
+        |prepared| {
+            prepared.config.actor.core.operation_deadline_ms = Some(operation_ms);
+            Ok(())
+        },
+        Some(voter),
+    )
+    .await
+}
+
+async fn start_selected(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    binding_classes: &[&str],
+    configure: impl Fn(&mut super::native::Prepared) -> Result<()>,
+    voter: Option<Voter>,
+) -> Result<Cluster> {
     let classes: Vec<_> = std::iter::once(deployment.class)
         .chain(binding_classes.iter().copied())
         .collect();
     let groups = classes.len();
     let shared = limits(groups, classes.contains(&cellar::deploy::KV_CLASS));
-    let root = tempfile::tempdir()?;
+    let temporary = voter.is_none().then(tempfile::tempdir).transpose()?;
+    let root = voter
+        .as_ref()
+        .map(|v| v.root.as_path())
+        .or_else(|| temporary.as_ref().map(|dir| dir.path()))
+        .context("voter directory")?;
+    let slots = voter.as_ref().map_or(0..3, |v| v.slot..v.slot + 1);
+    let resume = voter.as_ref().is_some_and(|v| v.resume);
     let mut nodes = Vec::new();
     let mut urls = Vec::new();
     let mut servers = Vec::new();
-    for index in 0..3 {
+    for index in slots.clone() {
         let mut prepared = super::native::prepare_named(
-            &root.path().join(label(index)),
+            &root.join(label(index)),
             application.clone(),
             &label(index),
             vec![deployment.class.into()],
@@ -402,47 +455,66 @@ pub async fn start_configured(
     let mut peers = Vec::new();
     let mut listeners = Vec::new();
     for index in 0..3u8 {
-        let control = TcpListener::bind("127.0.0.1:0").await?;
-        let data = TcpListener::bind("127.0.0.1:0").await?;
-        let query = TcpListener::bind("127.0.0.1:0").await?;
+        let ports = voter
+            .as_ref()
+            .map_or([0; 3], |v| v.ports[usize::from(index)]);
+        let mut addresses = ports.map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        if slots.contains(&usize::from(index)) {
+            let control = TcpListener::bind(addresses[0]).await?;
+            let data = TcpListener::bind(addresses[1]).await?;
+            let query = TcpListener::bind(addresses[2]).await?;
+            addresses = [
+                control.local_addr()?,
+                data.local_addr()?,
+                query.local_addr()?,
+            ];
+            listeners.push(NodeRaftListeners {
+                control,
+                data,
+                query,
+            });
+        }
         peers.push(RaftPeerNode {
             node: NodeId::new([index + 1; 16])?,
             disk: DiskLineage::new([index + 10; 16])?,
-            process: ProcessGeneration::new([index + 20; 16])?,
+            process: ProcessGeneration::new([index + if resume { 30 } else { 20 }; 16])?,
             label: label(usize::from(index)),
             server_name: "localhost".into(),
-            control_address: control.local_addr()?,
-            data_address: data.local_addr()?,
-            query_address: query.local_addr()?,
-        });
-        listeners.push(NodeRaftListeners {
-            control,
-            data,
-            query,
+            control_address: addresses[0],
+            data_address: addresses[1],
+            query_address: addresses[2],
         });
     }
     let store = match &deployment.store {
         Some(store) => store.clone(),
-        None => cellar::bucket::Bucket::open_dev(&root.path().join("catalog.sqlite"))?.raft_store(),
+        None => cellar::bucket::Bucket::open_dev(&root.join("catalog.sqlite"))?.raft_store(),
     };
     let mut bindings = Vec::with_capacity(groups);
     for (slot, class) in classes.into_iter().enumerate() {
         let history = history_at(slot)?;
         // Node startup admitted the deployment and bound its class digest.
         let schema = application.resolve_raft_class(class)?.schema_digest();
-        let config = namespace(&deployment, class, history, schema, &peers, true)?;
-        provision(store.clone(), config, history, shared.directory).await?;
+        // The supervisor starts slot zero first and waits for provisioning
+        // before admitting any peers. Resume must never create a fresh group.
+        if !resume && slots.contains(&0) {
+            let config = namespace(&deployment, class, history, schema, &peers, true)?;
+            provision(store.clone(), config, history, shared.directory).await?;
+        }
         bindings.push((class, history, schema));
     }
     let mut cells = Vec::new();
-    for (index, listeners) in listeners.into_iter().enumerate() {
+    for (local, (index, listeners)) in slots.clone().zip(listeners).enumerate() {
         let peer = &peers[index];
         let mut log = ReplicaLogOptions::new(
-            nodes[index].info().data_dir.join("raft"),
+            nodes[local].info().data_dir.join("raft"),
             peer.node,
             peer.disk,
             peer.process,
-            LogOpenMode::Create,
+            if resume {
+                LogOpenMode::Resume
+            } else {
+                LogOpenMode::Create
+            },
         );
         log.max_groups = groups;
         let mut host = RaftHostOptions {
@@ -526,7 +598,7 @@ pub async fn start_configured(
             )?,
         };
         cells.push(
-            NodeRaft::new(&nodes[index])
+            NodeRaft::new(&nodes[local])
                 .start_raft_cells(config, services)
                 .await
                 .with_context(|| format!("start shared group on {}", label(index)))?,
@@ -536,9 +608,9 @@ pub async fn start_configured(
         nodes,
         urls,
         cells,
-        members: (1..=3).collect(),
+        members: slots.map(|index| index as u64 + 1).collect(),
         servers,
-        _root: root,
+        _root: temporary,
     })
 }
 

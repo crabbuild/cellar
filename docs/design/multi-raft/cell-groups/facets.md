@@ -204,8 +204,8 @@ durability, then with Node on extent images and S3 durability.
 
 Each case seeds 41 by RPC, fetches from the third runtime and rolls back a
 child write of 999 plus an alarm deletion. The parent verifies the alarm is
-still scheduled, changes the class and checks the stale handle. After a leadership transfer, both Fetch and RPC
-reach the replacement, which reads 41 and handles the previously scheduled
+still scheduled, changes the class and checks the stale handle. After a
+leadership transfer, both Fetch and RPC reach the replacement, which reads 41 and handles the previously scheduled
 alarm. The parent then switches back to the first class. It must read both
 the original value and the replacement's alarm result. This covers Fetch,
 JSON RPC and upgrades in all six directions.
@@ -218,8 +218,7 @@ one missing alarm result at the 20-second deadline. The fixture now targets
 the elected leader, schedules the alarm five seconds ahead and waits six
 seconds after transfer before issuing inspection commands. It checks that
 the pending alarm clears on delivery, fails on any unsuccessful response
-and never retries a failed mutation. Under-load reliability remains open. The separate crash results
-below cover native voters.
+and never retries a failed mutation. Reliability under load remains open.
 
 ```sh
 PYO3_PYTHON="$(command -v python3.14)" cargo test --locked \
@@ -280,6 +279,48 @@ their child bytes after a later deletion.
    RustFS, and verify all three recovered voters again after retained restart.
 3. Case 12 also tracks the complete public primitive inventory, cutover and
    other ephemeral adapter regressions.
+
+### Independent mixed-language voters
+
+The [supervisor](../../../../tools/multi-raft/facet_voters.py) runs each
+parent from the mixed-runtime matrix in a group of three separate voter
+processes, each with CPython and either V8 or a supervised Node child.
+The processes use separate disks and a fresh loopback RustFS instance.
+The parent and its children always run together on the leader. See the
+[commands](../../../../tools/multi-raft/README.md#independent-mixed-language-voters).
+
+1. Provision once. Observe a ready leader in the current term, baseline
+   archive publication and all voters applying the committed index.
+   Archive status is advisory. The HTTP write still needs its own proof.
+2. Seed the child, roll back the failing call and upgrade. After the HTTP
+   acknowledgement, kill the leader's process group. The driver fails if
+   the scheduled alarm time has already passed when the voter exits.
+3. On the surviving pair, require the replacement to read 41, write its
+   own language marker and clear the alarm. Wait for both voters to catch
+   up before killing the remaining processes.
+4. Resume all three from their original disks with fresh process generations
+   and addresses. Require the group to reach at least the pre-crash index,
+   verify the child and its alarm marker again, then reverse the upgrade.
+5. Run concurrent cycles on fresh parents. Each must independently preserve
+   its child, retire stale handles and deliver its alarm. Check replica
+   catch-up and joined shutdown. The supervisor reports HTTP durations and
+   alarm observation delay. Polling and request time contribute to that
+   delay, so it cannot measure exact callback execution time.
+
+Local runs reached the post-restart reverse upgrade with all three parents
+on V8 with materialized images and quorum durability, and on Node with extent
+images and S3 durability. The Node profile also used a 15-second operation
+budget to distinguish proof latency from recovery failures. With the default
+five seconds, one initial write timed out after all three voters applied
+index 4 while archive publication still showed index 3. Another run refused
+a concurrent write with `Overloaded`. A longer-budget run also saw an
+unknown outcome under load. The supervisor reports failures without
+reissuing those writes. Five-second S3 operation latency and reliable
+concurrency remain open.
+
+These are single-machine recovery and bounded concurrency checks. The
+processes retain their disks. They do not establish multi-host recovery,
+durability after loss of all disks or sustained production throughput.
 
 ### Local process evidence
 

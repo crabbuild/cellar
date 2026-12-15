@@ -1270,6 +1270,37 @@ PYO3_PYTHON="$(command -v python3.14)" python3 tools/multi-raft/facet_process.py
   --mixed --scratch "$HOME/Workspace/CrabBuild"
 ```
 
+### Independent mixed-language voters
+
+The [facet voter driver](facet_voters.py) builds the same mixed-language test
+executable and starts three independent processes per case. It requires the
+same adapters and RustFS as the in-process test, a POSIX host with process
+groups, and Python 3.11 or newer for the driver. Run from the repository root
+with a scratch directory on the build volume.
+
+```sh
+export PYO3_PYTHON="$(command -v python3.14)"
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --backend v8 --parallel 2 --rounds 3
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --backend node --parallel 2 --rounds 3 --operation-ms 15000
+python3 -m unittest discover -s tools/multi-raft -p test_facet_voters.py
+```
+
+Omit `--backend` to exercise both profiles. Use `--parent rust`,
+`--parent python` or `--parent javascript` for one parent. The default
+operation budget is 5000 ms. The second command explicitly tests a 15000 ms
+budget with S3 durability. The supervisor reports the number of HTTP
+requests over five seconds for either budget. A passing longer run does
+not qualify the five-second deadline.
+
+Every case includes a crash, a restart and a reverse upgrade. Set
+`--rounds 0` to stop there. Additional rounds each issue `--parallel`
+concurrent cycles against different named roots in the same group. The
+driver allows 1–4 clients and at most 63 additional roots. It fails on the
+first unsuccessful batch, never retries a failed mutation, and discards
+the temporary store and disks. See the [coverage and limits](../../docs/design/multi-raft/cell-groups/facets.md#independent-mixed-language-voters).
+
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
 fresh output directory for each run. The workload uses public
