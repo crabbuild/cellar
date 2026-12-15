@@ -323,6 +323,54 @@ This change leaves the original byte ceilings and full-size reservations
 intact. Measuring credit occupancy and testing smaller reservations with
 enforceable growth limits remain open.
 
+### Local sweep results on 2026-12-15
+
+**Qualification failed at the warmup gate.** Two SQL workers reached a
+complete 120-second measurement at 100 offers/s, with 11,983 successes
+inside the window. The other 17 replies arrived during drain. Replay
+verified all 12,000 operations, all 3,000 replicas and final archive coverage
+for all 1,000 cells. Both latency targets failed. Every other trial stopped
+on ambiguous mutations during warmup. None of the warmups below counts
+as a sustained measurement.
+
+| Offers/s | SQL workers per node | Phase scored | Reads/s | Mutations/s | Read p99 ms | Mutation p99 ms | Ambiguous mutations | Server refusals |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 2 | 120 s measurement | 49.96 | 49.90 | 53.15 | 1,254.35 | 0 | 0 |
+| 250 | 2 | 30 s warmup | 54.63 | 44.83 | 71.87 | 4,975.15 | 514 | 16 |
+| 250 | 4 | 30 s warmup | 61.03 | 50.47 | 37.82 | 4,996.73 | 405 | 12 |
+| 100 | 4 | 30 s warmup | 49.93 | 48.93 | 108.56 | 4,399.19 | 4 | 1 |
+
+Rows are in run order. Every run used fresh data, the 16 MiB envelope,
+a 50/50 schedule and a 256-request cap. Rates and percentiles count only
+successful responses within the displayed window. Errors include drain.
+At 250 offers/s, the generator skipped 3,773 and 3,513 of 7,500 arrivals
+respectively. The servers returned HTTP 503 deadline errors for the
+ambiguous writes and explicit overload for the refusals. Their ledgers
+cannot establish whether the ambiguous commands committed. Never replay
+them as new mutations. The 500, 750 and 1,020 steps and 30-minute trial
+were withheld under the stop rule.
+
+At 250 offers/s, mean command preparation took 3,478 and 3,459 ms for
+two and four workers. Mean SQL worker queue waits were 0.21 and 0.18 ms.
+The node SQL bank recorded 2,073 and 2,151 internal refusals including
+retries. SQL staging averaged 361 and 335 ms and Raft file sync averaged
+13.83 and 12.57 ms. These intervals can overlap. No container showed
+CPU throttling or an OOM kill. The host was swapping and all four
+containers wrote to the same guest device. The comparison cannot
+isolate a worker-count effect or establish an independent-host ceiling.
+
+Next, separate time waiting for node credit, fresh authority, writer
+ownership and private workspace opening. Track the original deadline and
+proposal state through every wait. Repeat 100 and 250 on isolated devices
+and reconcile every ambiguous command before increasing load. Keep the
+default worker policy unchanged pending matched successful trials.
+
+The Linux lab build matches the source inputs at `6243f8bfc` after
+rebasing onto the merge of PR #410. The executable SHA-256 is
+`41eaa7a126b4a3104c77a825d1904e709d377dad436ec9e85750dfaff99db447`.
+The build and ledgers remain local. Use the matching checkout to rerun
+the image because the manifest includes test files and runner docs.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)

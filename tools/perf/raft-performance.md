@@ -3,7 +3,7 @@
 # MR-14 performance runner
 
 `raft_run.py` runs a bounded reference workload against three to five native Cellar
-processes in the separate `cellar-multi-raft` Colima profile. Each Cellar process
+processes in the separate `cellar-multi-raft` Colima profile. By default each Cellar process
 has one pinned vCPU, 3 GiB RAM, no swap and a persistent volume. RustFS has two
 CPUs and 4 GiB. The initial generator runs on the host; its durable journal and
 scheduling costs are included in arrival-to-response latency and are reported
@@ -63,6 +63,14 @@ latency under hot-cell skew and cannot establish the throughput ceiling.
 Set `lab` to a private directory outside the source tree on the workspace
 volume. Use the immutable image built above from the same checkout.
 Select `--nodes 3`, `4` or `5`.
+For the [two-vCPU sweep](../../docs/design/multi-raft/quorum-performance-plan.md#local-two-vcpu-sweep),
+use `--nodes 3 --dual-cpu --sql-workers 2`. Each voter gets two pinned CPUs
+and 4 GiB of RAM. The VM needs at least nine CPUs and 17 GiB of guest
+memory. Compare `--sql-workers 4` on fresh data. Generate separate
+diagnostic profiles with `--rate 100`, `250`, `500`, `750` or `1020`.
+The success threshold stays at 1,000/s. Stop escalation on ambiguous
+writes or unsafe backlog.
+
 For a 15-second diagnostic, add `--seconds 15 --warmup 0`. The default
 measurement lasts 120 seconds after a 30-second warmup.
 
@@ -129,8 +137,13 @@ python3 -B tools/perf/raft_distributed.py --nodes 5 --sustained --seconds 1800 \
 ```
 
 Pass that catalog to the same runner and analyzer. The additional gate
-requires 60,000 successful completions in each of the 30 minutes. It uses
-completion time, excludes drain and rejects ambiguity. The balanced profile
+requires at least 30,000 successful reads and 30,000 successful mutations
+in every minute, both operations on every cell, at most 1% missed offers
+per class and zero ambiguous results, refusals, failures or timeouts.
+Measure in-window read p50/p99 at 10/50 ms or less and mutation p50/p99
+at 30/150 ms or less. The scorer buckets by completion time and planned
+node and excludes drain. Inspect `traffic_objectives_met` independently
+of successful evidence replay. The balanced profile
 admits at most 1,866,600 scheduled arrivals including warmup. Short profiles
 retain the one-million cap. Offline replay places exact offer IDs, token
 scopes and acknowledged prefixes in temporary SQLite tables beside the
@@ -158,7 +171,7 @@ replicas and 30 leaders per node. It retains the same per-node CPU/memory limits
 and offers 10 operations/second after 30 seconds of warmup for a 120-second
 measurement. Those durations do not by themselves prove steady state.
 
-The dedicated VM must expose at least `nodes + 3` CPUs and `(3 * nodes + 5)` GiB
+For default voters the dedicated VM must expose at least `nodes + 3` CPUs and `(3 * nodes + 5)` GiB
 of guest-reported total memory. Configure enough VM memory for the guest to expose that
 amount (for example, 22 GiB for five nodes). Node CPU sets are distinct; RustFS
 uses two separate CPUs. Profiles with empty hosts, more than 4,096 actual replicas

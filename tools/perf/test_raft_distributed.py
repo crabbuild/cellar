@@ -88,6 +88,10 @@ class Distributed(unittest.TestCase):
         distribution = verify_traffic(events, profile)
         self.assertTrue(traffic_objectives(summary, profile, distribution))
         self.assertEqual(distribution['in_window_per_second'], 1020)
+        for op in ('query', 'command'):
+            stats = distribution['by_operation'][op]
+            self.assertEqual(stats['offered'], stats['in_window'])
+            self.assertAlmostEqual(stats['latency_ms']['p99'], 1000/1020)
         events[101]['complete_seconds'] = 1.01
         distribution = verify_traffic(events, profile)
         self.assertEqual(distribution['in_window_per_second'], 1019)
@@ -210,6 +214,21 @@ class Distributed(unittest.TestCase):
                 validate_profile({**profile, 'resources': {**limits, 'node_memory_bytes': 3 * 1024**3}})
         with self.assertRaises(ValueError):
             catalog(3, 'balanced', 1800, 30, dual_cpu=True, rate=750, sustained=True)
+
+    def test_sql_workers_must_match_each_node_observation(self):
+        profile = catalog(3, 'balanced', 15, 0, dual_cpu=True, sql_workers=2)['profiles']['local-3-1k']
+        planned = profile_layout(profile).placement(3)
+        rows = [{'node': node, 'sample': {'resources': {
+            'physical_counts': dict(durable_groups=50, attached_groups=50, unattached_groups=0,
+                                    dormant_groups=0, pending_groups=0),
+            'execution_max_payload_bytes': 16*1024**2, 'sql_workers': 2}}} for node in (1, 2, 3)]
+        verify_populations(rows, planned, profile)
+        rows[1]['sample']['resources']['sql_workers'] = 4
+        with self.assertRaisesRegex(ValueError, 'worker count'):
+            verify_populations(rows, planned, profile)
+        del rows[1]['sample']['resources']['sql_workers']
+        with self.assertRaisesRegex(ValueError, 'worker count'):
+            verify_populations(rows, planned, profile)
 
     def test_invalid_profiles_are_refused(self):
         profile = catalog(5, 'balanced', 15, 0)['profiles']['local-5-1k']
