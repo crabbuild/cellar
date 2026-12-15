@@ -11,7 +11,7 @@ import resource
 import sys
 import threading
 import time
-from cellar import StreamingResponse, WebSocketResponse, Batch, Context, Overloaded, Request, Response, Scheduled, _encode_response, _current_invocation
+from cellar import StreamingResponse, WebSocketResponse, Batch, Context, Overloaded, Request, Response, Scheduled, _encode, _encode_response, _current_invocation
 
 _failures = dict(unraisable_errors=0, thread_errors=0)
 # Collection while taking a snapshot can invoke another destructor on the same
@@ -187,6 +187,8 @@ async def _invoke(module, objects, payload, body, bridge, context, stats, maximu
                 argument = Batch(context, value)
             elif kind == "scheduled":
                 argument = Scheduled(context, value)
+            elif kind == "facet_rpc":
+                argument = value
             elif kind == "alarm":
                 argument = value["scheduled_ms"]
             elif kind in ("websocket_open", "websocket_message", "websocket_close"):
@@ -212,6 +214,10 @@ async def _invoke(module, objects, payload, body, bridge, context, stats, maximu
                 _complete_failure(bridge, '{"error":"InvalidResponse"}')
                 return
             bridge.complete("null", False, output_body)
+            metrics["handlers_completed"] += 1
+            return
+        if kind == "facet_rpc":
+            bridge.complete(_encode(result), False, None)
             metrics["handlers_completed"] += 1
             return
         if kind == "fetch" and not isinstance(result, Response):

@@ -139,3 +139,44 @@ fn recovery_refuses_corrupt_images_and_missing_ancestors() -> Result<()> {
     parent.execute_batch("ROLLBACK TO damage; RELEASE damage; COMMIT")?;
     verify(&parent)
 }
+
+#[test]
+fn upgrade_checks_old_binding_and_keeps_generation_pages_and_alarm() -> Result<()> {
+    let parent = Connection::open_in_memory()?;
+    parent.execute_batch("BEGIN")?;
+    let initial = FactoryStartup {
+        class: "Old".into(),
+        identity: vec![1],
+        props: vec![2],
+    };
+    let path = &["large"];
+    let old = ("Old", &[2u8][..], &[1u8; 32]);
+    let new = ("New", &[3u8][..], &[2u8; 32]);
+    let generation = bind_factory(&parent, path, &initial, &initial.digest(old.2))?;
+    let (pending, child) = begin(&parent, path)?;
+    child.execute_batch("CREATE TABLE data(b); INSERT INTO data VALUES(zeroblob(1200000))")?;
+    stage_alarm(&child.database, Some(42))?;
+    pending.finish(&parent, child.into_connection(), Some(Durability::Quorum))?;
+    parent.execute_batch("COMMIT; BEGIN")?;
+    assert!(upgrade(&parent, path, new, old).is_err());
+    upgrade(&parent, path, old, new)?;
+    assert!(upgrade(&parent, path, old, new).is_err());
+    let (stored, digest) = read_startup(&parent, path, generation)?;
+    assert_eq!(stored.class, "New");
+    assert_eq!(stored.identity, initial.identity);
+    assert_eq!(stored.props, new.1);
+    assert_eq!(stored.digest(new.2), digest);
+    assert_eq!(
+        read(&parent, path, |db| db.query_row(
+            "SELECT length(b) FROM data",
+            [],
+            |row| row.get::<_, u64>(0)
+        ))?,
+        Some(1200000)
+    );
+    assert!(native_work::due(&parent, 42)?.is_some());
+    verify(&parent)?;
+    parent.execute_batch("ROLLBACK")?;
+    assert_eq!(read_startup(&parent, path, generation)?.0.class, "Old");
+    verify(&parent)
+}

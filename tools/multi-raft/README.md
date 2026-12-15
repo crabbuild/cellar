@@ -1241,6 +1241,119 @@ complete build-input manifest; the runner refuses a source mismatch. This uses
 the unoptimized, debug-info-free Cargo development profile for correctness
 qualification. It establishes no throughput or recovery-time claim.
 
+For a single-host process crash drill, install the RustFS executable on
+`PATH`, choose an existing scratch directory and leave loopback ports
+7100–7108 and 8080–8082 free. Run from the repository root.
+
+```sh
+cargo build --locked -p cellar-main --bin cellar-perf-cell-group
+python3 tools/multi-raft/facet_process.py --scratch "$HOME/Workspace/CrabBuild"
+```
+
+Each profile starts a private RustFS instance and three independent voters.
+It writes 288 distinct 4 KiB rows, upgrades the ledger, kills the leader after
+acknowledgement, checks the retry receipt, and writes through the new class on
+the successor. It restarts all voters from retained disks after killing them
+and verifies the child rows and nested generations on each. The JSON output
+records the binary digest and observed profiles. Temporary state and credentials
+are removed on exit. Use the separate fenced disaster drill for disk loss.
+
+For the [mixed-language facet test](../../docs/design/multi-raft/cell-groups/facets.md#mixing-rust-python-and-javascript),
+use the adapter build prerequisites, including Python 3.14 and Node, and
+install RustFS on `PATH`. The driver starts a disposable loopback store and
+runs the Rust, Python and JavaScript matrix with three voters inside the test
+process. This mode exercises upgrades in both directions and leader transfer.
+It does not kill processes or require the native performance binary.
+
+```sh
+PYO3_PYTHON="$(command -v python3.14)" python3 tools/multi-raft/facet_process.py \
+  --mixed --scratch "$HOME/Workspace/CrabBuild"
+```
+
+### Independent mixed-language voters
+
+The [facet voter driver](facet_voters.py) builds the same mixed-language test
+executable and starts three independent processes per case. It requires the
+same adapters and RustFS as the in-process test, a POSIX host with process
+groups, and Python 3.11 or newer for the driver. Run from the repository root
+with a scratch directory on the build volume.
+
+```sh
+export PYO3_PYTHON="$(command -v python3.14)"
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --backend v8 --parallel 2 --rounds 3
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --profile s3 --parallel 2 --rounds 3
+python3 -m unittest discover -s tools/multi-raft -p test_facet_voters.py
+```
+
+Omit `--backend` to exercise both JavaScript engines. V8 defaults to
+materialized images with quorum durability and Node to extent images with
+S3 durability. Use `--profile s3` or `--profile quorum` to run the same
+storage configuration on either engine. Use `--parent rust`,
+`--parent python` or `--parent javascript` for one parent. The operation
+budget defaults to 5000 ms. The report counts HTTP requests over five
+seconds even when using a longer diagnostic budget.
+
+Add `--trace-archive` to send archive stages and per-operation store
+timings to stderr. Redirect stderr to a file on the scratch volume for
+busy runs. Compare capture, upload, verification and publication times
+on the elected member. A store span's idle time includes waiting for I/O.
+Command phase counts and cumulative microseconds include concurrent work
+on that voter, so their sum can exceed elapsed time.
+
+For a storage contention comparison, select a local Docker VM and add
+`--docker-store`. This uses the primitive lab's pinned RustFS image, a
+fresh anonymous volume and a loopback port. The three voters keep their
+original scratch disks. The supervisor checks conditional writes before
+launch and stops the container after the voters. Docker removes its
+anonymous volume on exit. The default uses the native RustFS executable
+on the same volume as the voters.
+
+To put all voters and RustFS on one VM disk, use the
+[mixed voter image](facets.Dockerfile). The following example assumes a
+running local Colima profile with its data disk on the workspace volume.
+
+```sh
+export DOCKER_CONTEXT=colima-cellar-multi-raft
+docker build -f tools/multi-raft/facets.Dockerfile -t cellar-facets:local .
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
+  --voter-image cellar-facets:local --profile s3 --parallel 2 --rounds 10 \
+  --background-ms 2000 --require-clean
+```
+
+The driver resolves the local image ID once. It starts a separate Linux
+container per voter and reuses each voter's own volume after an explicit
+SIGKILL. It rejects OOM exits. The voters share the temporary RustFS
+container's network namespace so the fixture's Raft TLS and HTTP listeners
+stay on loopback. Each HTTP client runs through `docker exec`, so reported
+request time includes client startup. This exercises one VM and one backing
+disk. Independent host and network failures require a separate campaign.
+
+Omit `--background-ms 2000` to compare with the host default of 100 ms.
+Foreground S3 waiters still wake immediately.
+Compare post-restart `archive_attempts` in member order, command settlement
+time, and refusal counts. The driver waits for all three archive controllers
+to report coverage of the final sampled commit before shutdown. This
+observation supplements the command proofs. `load_ms` excludes that drain
+and the initial crash sequence.
+
+`--require-clean` prints the result and fails the run if any request took
+over five seconds or any voter returned missing or nonzero post-restart
+refusal counters. This check includes client startup and applies even with
+a longer diagnostic operation budget. Refusal counters cover the entire
+voter and cannot establish the outcome of an individual command.
+
+Every case includes a crash, a restart and a reverse upgrade. Set
+`--rounds 0` to stop there. Additional rounds each issue `--parallel`
+concurrent cycles against different named roots in the same group. The
+driver allows 1–4 clients and at most 63 additional roots. It fails on the
+first unsuccessful batch, never retries a failed mutation, and discards
+the temporary store and disks. Each process runs one group with a 512 MiB
+SQL admission budget shared by commands and callbacks. The report includes
+post-restart refusal counters for each voter in member order. See the
+[coverage and limits](../../docs/design/multi-raft/cell-groups/facets.md#independent-mixed-language-voters).
+
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
 fresh output directory for each run. The workload uses public

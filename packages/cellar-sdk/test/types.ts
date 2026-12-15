@@ -2,6 +2,7 @@
 
 import {
   type Cell,
+  type Json,
   type Context,
   type Request,
   type WebSocketMessage,
@@ -66,3 +67,19 @@ async function consumeContainerStream(ctx: Context, signal: AbortSignal) {
   return { status, next };
 }
 void consumeContainerStream;
+
+export const ledger: Cell = {
+  async facet_rpc({ method, args }, ctx) {
+    if (method !== "seed") throw new Error("unknown method");
+    await ctx.storage.apply({ alarm_at_ms: (await ctx.now()) + 1000 });
+    return args[0];
+  },
+};
+
+export async function upgradeLedger(ctx: Context): Promise<Json> {
+  const first = { class: "Ledger" };
+  const next = { class: "Replacement" };
+  await ctx.facets.get("ledger", first).rpc("seed", 37);
+  await ctx.facets.upgrade("ledger", first, next);
+  return ctx.facets.get("ledger", next).rpc("inspect");
+}

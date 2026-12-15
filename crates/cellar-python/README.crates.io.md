@@ -404,14 +404,34 @@ after the capture. See the
 
 Shared classes can also open child cells through `ctx.facets`; declare each
 child with `Source::shared_facet(parent, child, schema_digest)` after
-registering its `Fetch` handler:
+registering `EventKind::Fetch` or `EventKind::FacetRpc` or both. Add
+`EventKind::Alarm` to enable durable alarms. This example uses both call types.
 
 ```python
 ledger = ctx.facets.get("ledger", {"class": "Ledger", "id": "account"})
 response = await ledger.fetch(Request("http://facet/add", method="POST"))
+balance = await ledger.rpc("balance")
 await ctx.facets.abort("ledger", "reset")  # keeps the child's database
 await ctx.facets.delete("ledger")  # deletes the child's subtree
 ```
+
+Dispatch JSON calls in `async def facet_rpc(self, event, ctx)` using
+`event["method"]` and `event["args"]`. To schedule an alarm, implement
+`async def alarm(self, scheduled_ms, ctx)` and call
+`await ctx.storage.set_alarm(await ctx.now_ms() + 1000)`.
+
+For a parent and child in different languages, register the child's events
+and call `Source::export_facet` on the providing source. In the Rust host,
+obtain `provider.facet_provider("Ledger")?` from the running application and
+pass it to `parent.with_facet("Counter", ledger)?`. Start the voters with the
+returned application and keep both runtimes alive. Use `FacetProvider::native`
+to supply a Rust child or `FacetProvider::install` on a Rust parent class.
+
+To switch implementations, declare both classes, then call
+`await ctx.facets.upgrade("ledger", {"class": "Ledger"}, {"class": "LedgerV2"})`
+on the existing child. Include any props on each class. Reopen with the new
+class and original id. Upgrades preserve the database, descendants and alarms.
+The replacement must support the existing schema and any declared alarms.
 
 The child's database lives inside the parent's replicated image and its writes
 commit with the parent's command. The
