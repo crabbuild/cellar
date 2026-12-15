@@ -663,9 +663,21 @@ impl CellGroupArchiveUpload {
             })
         };
         let mut entries = captured.entries.into_iter();
+        let mut pending = None;
         while let Some(first) = entries.next() {
             let Some(second) = entries.next() else {
-                tail.entries.push(upload(first).await?);
+                // The final unpaired entry (usually the only change) can
+                // share the two-write window with its immutable tail index.
+                // Bind the exact generation before encoding the descriptor.
+                let (index, term, bytes) = first;
+                let plan =
+                    self.plan_put(super::graph::Kind::Entries, bytes, limits.max_tail_bytes)?;
+                tail.entries.push(EntryObject {
+                    index,
+                    term,
+                    object: plan.object().clone(),
+                });
+                pending = Some(plan);
                 break;
             };
             let (a, b) = futures_util::future::join(upload(first), upload(second)).await;
@@ -690,9 +702,16 @@ impl CellGroupArchiveUpload {
             .map_err(|_| CellGroupArchiveError::Stopped)?
             .await
             .map_err(CellGroupArchiveError::Worker)??;
-        let object = self
-            .put("tails", encoded, self.limits.max_index_bytes)
-            .await?;
+        let index = self.put("tails", encoded, self.limits.max_index_bytes);
+        let object = if let Some(entry) = pending {
+            // Neither object selects a head. Join both confirmations on every
+            // outcome before returning a witness or releasing the admission.
+            let (entry, index) = futures_util::future::join(entry.confirm(), index).await;
+            entry?;
+            index?
+        } else {
+            index.await?
+        };
         Ok(CellGroupArchiveUploadedTail {
             reference: CellGroupArchiveTailReference {
                 registry: object.registry,

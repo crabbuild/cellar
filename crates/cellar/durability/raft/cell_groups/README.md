@@ -461,7 +461,10 @@ must stay on a compatible binary.
 Foreground S3 outputs and background publication can both extend a checkpoint
 protected by the journaled parent hold. The controller captures the exact
 committed suffix and uploads at most two entries together. It joins both
-confirmations before appending descriptors in log order. A compacted prefix,
+confirmations before appending paired descriptors in log order. An unpaired
+entry can share the window with its immutable tail index. The uploader
+fixes its exact generation and digest before encoding the index and waits
+for both confirmations before returning a source witness. A compacted prefix,
 a different parent or a representation limit selects a fresh checkpoint.
 The complete tail stays within one entry per current cell (one for an empty
 group) and the configured byte and entry limits. Publication still reads the
