@@ -34,12 +34,12 @@ def analyze(root):
     performance = phases(raw_phases, bool(profile['timing']['warmup_seconds']), node_count)
     for phase in raw_phases.values():
         for rows in phase.values():
-            verify_populations(rows, planned)
+            verify_populations(rows, planned, profile)
     require(performance == report.get('performance'), 'performance differs from raw owner samples')
     def observations(stream):
         for line in stream:
             rows = decode_json(line)
-            verify_populations(rows, planned)
+            verify_populations(rows, planned, profile)
             yield rows
     with (root / 'node-samples.jsonl').open() as stream:
         periodic(observations(stream), {row['node']: row['source'] for row in performance['measurement']})

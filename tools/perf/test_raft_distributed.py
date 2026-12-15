@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from raft_distributed import catalog
 from raft_groups import BalancedSchedule, profile_layout
 from raft_run import decode_json, traffic_objectives, validate_profile
-from raft_topology import verify_traffic
+from raft_topology import verify_populations, verify_traffic
 from raft_workload import DistributedLedger, run_load
 
 
@@ -130,6 +130,25 @@ class Distributed(unittest.TestCase):
                     self.assertEqual(ledger.synced, 2)
             finally:
                 ledger.close()
+
+    def test_small_delta_is_opt_in_and_checked_on_every_node(self):
+        control = catalog(3, 'balanced', 15, 0)['profiles']
+        candidate = catalog(3, 'balanced', 15, 0, small_delta=True)['profiles']
+        for name, profile in candidate.items():
+            self.assertEqual(profile, {**control[name], 'max_payload_bytes': 1024**2})
+            planned = profile_layout(profile).placement(3)
+            rows = [{'node': node, 'sample': {'resources': {
+                'physical_counts': dict(durable_groups=50, attached_groups=50, unattached_groups=0,
+                                        dormant_groups=0, pending_groups=0),
+                'execution_max_payload_bytes': 1024**2}}} for node in (1, 2, 3)]
+            verify_populations(rows, planned, profile)
+            rows[1]['sample']['resources']['execution_max_payload_bytes'] = 16 * 1024**2
+            with self.assertRaisesRegex(ValueError, 'payload limit'):
+                verify_populations(rows, planned, profile)
+            with self.assertRaisesRegex(ValueError, 'delta limit'):
+                validate_profile({**profile, 'max_payload_bytes': 32 * 1024**2})
+        with self.assertRaisesRegex(ValueError, 'delta limit'):
+            catalog(3, 'uniform', 15, 0, small_delta=True)
 
     def test_uniform_preserves_the_original_random_schedule(self):
         profile = catalog(5, 'uniform', 15, 0)['profiles']['local-5-1k']

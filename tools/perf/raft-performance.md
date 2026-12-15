@@ -61,8 +61,8 @@ Use fresh storage per mode and topology. The earlier 10 ops/s workload tracks
 latency under hot-cell skew and cannot establish the throughput ceiling.
 
 Set `lab` to a private directory outside the source tree on the workspace
-volume. Run the build above first and
-use the immutable image from that checkout. Use `--nodes 3`, `4` or `5`.
+volume. Use the immutable image built above from the same checkout.
+Select `--nodes 3`, `4` or `5`.
 For a 15-second diagnostic, add `--seconds 15 --warmup 0`. The default
 measurement lasts 120 seconds after a 30-second warmup.
 
@@ -76,8 +76,8 @@ python3 -B tools/perf/raft_run.py --profile "$lab/distributed.json" \
 python3 -B tools/perf/raft_analyze.py "$lab/quorum"
 ```
 
-Stop the trial as
-described above before using `local-5-1k-s3` and a new output directory.
+Stop the trial as described above before using `local-5-1k-s3` and a new
+output directory.
 Change the number in both names for other node counts.
 
 Each of 50 RF3 groups holds 20 cells. Every 50 arrivals visit all groups once.
@@ -102,6 +102,15 @@ at most 1% errors including generator rejections and full history, topology,
 replica and archive verification. Check the memory objective separately.
 Reported placement is a routing plan. Follower identity is checked in the
 read response. An unresolved mutation stops verification.
+
+For a separate small-write experiment, add `--small-delta` to the profile
+generator. It lowers the encoded command delta ceiling from 16 MiB to 1 MiB
+on the initializer and all voters. The same limit applies to execution,
+entry validation and archive replay. Larger deltas must fail, including
+those produced by small request bodies. Keep this experiment on fresh
+storage. The image limit, SQL byte budgets, RF3 and acknowledgement
+policy stay fixed. Verify the configured limit in every metrics sample.
+Do not extrapolate its results to the default contract.
 
 Use `--schedule uniform` for the original seeded random sampler with zero
 hot skew and the original one-record journal. This diagnostic retains the

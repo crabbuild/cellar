@@ -10,7 +10,7 @@ from raft_run import check_capacity, read_json, validate_profile
 from raft_topology import local_placement
 
 
-def catalog(nodes, schedule, seconds, warmup):
+def catalog(nodes, schedule, seconds, warmup, small_delta=False):
     templates = read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']
     profiles = {}
     for suffix in ('', '-s3'):
@@ -22,6 +22,8 @@ def catalog(nodes, schedule, seconds, warmup):
             profile['cell_schedule'] = 'balanced'
         elif schedule != 'uniform':
             raise ValueError('unsupported schedule')
+        if small_delta:
+            profile['max_payload_bytes'] = 1024 * 1024
         profile['arrival'] = dict(rate_per_second=1020, max_inflight=256, max_lateness_ms=100)
         profile['timing'].update(warmup_seconds=warmup, measurement_seconds=seconds)
         profile['slo']['min_completed_per_second'] = 1000
@@ -38,6 +40,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--nodes', type=int, choices=(3, 4, 5), required=True)
     parser.add_argument('--schedule', choices=('uniform', 'balanced'), default='balanced')
+    parser.add_argument('--small-delta', action='store_true', help='enforce a 1 MiB encoded delta ceiling')
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--warmup', type=int, default=30)
     print(json.dumps(catalog(**vars(parser.parse_args())), indent=2))

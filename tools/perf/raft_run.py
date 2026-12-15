@@ -60,7 +60,7 @@ def read_json(path):
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -92,6 +92,9 @@ def validate_profile(profile):
                 and profile['cells']['active'] == profile['cells']['total']
                 and profile['cells']['total'] % profile['cells']['per_group'] == 0
                 and profile['read_fraction'] == .5, 'balanced traffic requires full groups, all cells active, no skew and half reads')
+    if 'max_payload_bytes' in profile:
+        require(profile.get('cell_schedule') == 'balanced' and type(profile['max_payload_bytes']) is int
+                and profile['max_payload_bytes'] == 1024 * 1024, 'unsupported local delta limit')
     fields(profile['arrival'], 'rate_per_second max_inflight max_lateness_ms', 'arrival')
     number(profile['arrival']['rate_per_second'], 0, 100000, 'offered rate')
     integer(profile['arrival']['max_inflight'], 1, 256, 'inflight limit')
@@ -493,12 +496,13 @@ def run(args, profile, build, docker, cpus, memory):
                 disks.create(node)
             else:
                 docker('volume', 'create', '--label', owner, node)
+        delta_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             '--cpus', '1', '--cpuset-cpus', '0', '--memory', '3g', '--memory-swap', '3g',
             '-v', nodes[0] + ':/data', '-v', config_volume + ':/config:ro',
             '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', '-e', f'RAFT_NODES={node_count}',
             '-e', f"RAFT_CELLS={layout.total}", '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
-            '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
+            *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
             '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
             '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image))
         require(report['initialization'] == {'initialized_groups':len(layout.groups), 'cells':layout.total,
@@ -513,7 +517,7 @@ def run(args, profile, build, docker, cpus, memory):
                    '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
                    '-e', f"RAFT_STARTUP_TIMEOUT_MS={profile['timing']['startup_seconds']*1000}",
                    '-e', f"RAFT_TICK_MS={profile['tick_ms']}", '-e', 'RAFT_QUEUE_ITEMS=4096',
-                   '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
+                   *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
                    '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
                    '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
                    '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image)
@@ -591,7 +595,7 @@ def run(args, profile, build, docker, cpus, memory):
             measurements.setdefault(phase, {})[edge] = capture()
             (root / 'measurements.json').write_text(json.dumps(measurements) + '\n')
             samples(measurements[phase][edge], node_count)
-            verify_populations(measurements[phase][edge], planned)
+            verify_populations(measurements[phase][edge], planned, profile)
 
         def sample():
             try:
@@ -614,7 +618,7 @@ def run(args, profile, build, docker, cpus, memory):
                         internal.write(json.dumps(observations) + '\n')
                         internal.flush()
                         samples(observations, node_count)
-                        verify_populations(observations, planned)
+                        verify_populations(observations, planned, profile)
                         # Diagnostic-only: incomplete/failed reads remain explicit
                         # and cannot establish a fault witness or qualify a run.
                         for node, base in enumerate(bases, 1):

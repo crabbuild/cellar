@@ -103,7 +103,7 @@ def verify_resources(report, nodes):
             'object-store resource limits differ')
 
 
-def verify_populations(rows, planned):
+def verify_populations(rows, planned, profile):
     require(len(rows) == len(planned), 'missing physical group population')
     expected = {row['node']: row['replica_groups'] for row in planned}
     seen = set()
@@ -111,7 +111,11 @@ def verify_populations(rows, planned):
         node = row['node']
         require(type(node) is int and node in expected and node not in seen, 'invalid population node')
         seen.add(node)
-        groups = row['sample']['resources']['physical_counts']
+        resources = row['sample']['resources']
+        if profile.get('cell_schedule') == 'balanced':
+            require(resources.get('execution_max_payload_bytes') == profile.get('max_payload_bytes', 16 * 1024**2),
+                    'execution payload limit differs from profile')
+        groups = resources['physical_counts']
         for key, value in [('durable_groups', expected[node]), ('attached_groups', expected[node]), ('unattached_groups', 0), ('dormant_groups', 0), ('pending_groups', 0)]:
             require(type(groups.get(key)) is int and groups[key] == value, 'physical group population differs from placement')
 
