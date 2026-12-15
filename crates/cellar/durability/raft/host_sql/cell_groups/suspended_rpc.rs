@@ -892,13 +892,27 @@ impl Cells {
         let Ok(now) = domain.mono_ms() else {
             return Ok(false);
         };
-        if self
-            .warm
-            .as_ref()
-            .is_some_and(|writer| writer.expired(now) || retire_parked.load(Ordering::Acquire))
+        if let Some(cleanup) = &mut self.evicting {
+            let waker = Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
+                self.wake.clone(),
+            )));
+            if let Poll::Ready(done) = cleanup.poll(&mut Context::from_waker(&waker)) {
+                self.evicting = None;
+                done?;
+            }
+        }
+        if self.evicting.is_none()
+            && self
+                .warm
+                .as_ref()
+                .is_some_and(|writer| writer.expired(now) || retire_parked.load(Ordering::Acquire))
         {
             if let Some(writer) = self.warm.take() {
-                writer.close()?;
+                self.evicting = Some(CleanupTask::observed(
+                    writer.release(),
+                    domain,
+                    performance.clone(),
+                ));
             }
         }
         // A newly opened callback cannot monopolize continuation progress.

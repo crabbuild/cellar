@@ -294,9 +294,9 @@ impl Cells {
                     .observed(self.performance.clone());
                 let task = match &starting {
                     Starting::Command(command) => match command.stage.mode {
-                        CellSqlStageMode::InvokeBefore(deadline) => {
-                            task.wait_for_capacity_before(deadline)
-                        }
+                        CellSqlStageMode::InvokeBefore(deadline) => task
+                            .growing_wal(command.growth.is_some())
+                            .wait_for_capacity_before(deadline),
                         _ => task,
                     },
                     Starting::Enrollment(_) => task,

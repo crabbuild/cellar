@@ -116,9 +116,11 @@ pub(crate) enum Operation {
     SqlExecutorOpen,
     SqlWorkspaceReuse,
     SqlWriterCleanup,
+    SqlCleanupQueue,
+    SqlCleanupPhysical,
 }
 
-const OPERATIONS: [Operation; 79] = [
+const OPERATIONS: [Operation; 81] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -198,6 +200,8 @@ const OPERATIONS: [Operation; 79] = [
     Operation::SqlExecutorOpen,
     Operation::SqlWorkspaceReuse,
     Operation::SqlWriterCleanup,
+    Operation::SqlCleanupQueue,
+    Operation::SqlCleanupPhysical,
 ];
 
 impl Operation {
@@ -281,6 +285,8 @@ impl Operation {
             Self::SqlExecutorOpen => "sql_executor_open",
             Self::SqlWorkspaceReuse => "sql_workspace_reuse",
             Self::SqlWriterCleanup => "sql_writer_cleanup",
+            Self::SqlCleanupQueue => "sql_cleanup_queue",
+            Self::SqlCleanupPhysical => "sql_cleanup_physical",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

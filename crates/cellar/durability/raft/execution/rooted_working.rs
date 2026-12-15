@@ -94,12 +94,10 @@ impl RootWorking {
             cache_directory: cache_directory.clone(),
             scratch: cache_pool.clone(),
             cache: *cache,
-            retention: Some(admission.retention()),
+            retention: None,
         };
-        let workspace = match base {
-            Some(image) => ExtentWorkspace::new(image, workspace_options)?,
-            None => ExtentWorkspace::empty(empty, workspace_options)?,
-        };
+        let workspace =
+            ExtentWorkspace::admitted(base, empty, workspace_options, admission.clone())?;
         let mut capture =
             Db::open_disposable_with_host(&path, options.host.clone(), Some(workspace.vfs_name()))?;
         // Recycle a quiescent writer at a bounded WAL high-water mark. Do not

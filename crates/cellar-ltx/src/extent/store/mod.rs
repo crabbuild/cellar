@@ -220,6 +220,7 @@ struct Inner {
     limits: NodeExtentLimits,
     state: Mutex<State>,
     idle: Condvar,
+    workspace_released: tokio::sync::watch::Sender<()>,
     serialized: bool,
     // The newest owed generation whose syncs and directory barrier completed.
     settled: std::sync::atomic::AtomicU64,
@@ -238,6 +239,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .quarantined = true;
+        self.workspace_released.send_replace(());
     }
 
     fn checked_file(&self, path: &Path, length: u64) -> Result<HostFile, StoreError> {
@@ -318,6 +320,7 @@ impl Drop for Operation {
             state.busy = false;
             drop(state);
             self.inner.idle.notify_all();
+            self.inner.workspace_released.send_replace(());
         }
     }
 }

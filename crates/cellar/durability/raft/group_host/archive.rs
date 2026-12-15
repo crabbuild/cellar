@@ -14,6 +14,7 @@ pub(super) struct Pools {
 impl Pools {
     pub fn new(
         options: Option<CellGroupNodeArchiveOptions>,
+        blocking_jobs: usize,
         checkpoint: Option<CellGroupCheckpointPool>,
         payloads: Option<CellGroupPayloadPool>,
     ) -> anyhow::Result<Option<Self>> {
@@ -23,7 +24,8 @@ impl Pools {
                     io: match payloads {
                         Some(payloads) => CellGroupArchivePool::new(o.io)?.with_payloads(payloads),
                         None => CellGroupArchivePool::new(o.io)?,
-                    },
+                    }
+                    .with_blocking_limit(blocking_jobs)?,
                     owners: CellGroupArchiveUploadPool::new(o.uploads)?,
                     tails: CellGroupArchiveTailPool::new(o.tails)?,
                     checkpoints: checkpoint.ok_or_else(|| {

@@ -509,7 +509,12 @@ pub(crate) async fn start(
                 namespace.directory.namespace().cell_payloads(pool)?;
             }
         }
-        let archive = archive::Pools::new(limits.archive, checkpoint, payloads.clone())?;
+        let archive = archive::Pools::new(
+            limits.archive,
+            options.archive.max_blocking_jobs,
+            checkpoint,
+            payloads.clone(),
+        )?;
         let (archive_images, archive_provisioning) = if let Some(archive) = archive {
             let (observer, inventory, provisioning) = archive
                 .register(&prepared, &controller, &log, &directory, limits, &options)

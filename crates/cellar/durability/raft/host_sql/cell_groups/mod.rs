@@ -151,7 +151,16 @@ impl CellSqlOptions {
 }
 
 impl CellSqlRootOptions {
+    #[cfg(test)]
     fn prepare(self, cell: &CellHistory) -> Result<RootPrivateOptions, ExecutionError> {
+        self.prepare_workspace(cell, false)
+    }
+
+    fn prepare_workspace(
+        self,
+        cell: &CellHistory,
+        growing: bool,
+    ) -> Result<RootPrivateOptions, ExecutionError> {
         use cellar_ltx::internal::StoreError;
         use sha2::{Digest, Sha256};
         let history = cell_image_history_digest(cell);
@@ -167,7 +176,12 @@ impl CellSqlRootOptions {
                 hash.update((slot as u64).to_le_bytes());
                 hash.finalize().into()
             };
-            match self.images.create_disposable_workspace(id, bounds) {
+            let created = if growing {
+                self.images.create_growing_workspace(id, bounds)
+            } else {
+                self.images.create_disposable_workspace(id, bounds)
+            };
+            match created {
                 Ok(workspace) => {
                     acquired = Some(workspace);
                     break;

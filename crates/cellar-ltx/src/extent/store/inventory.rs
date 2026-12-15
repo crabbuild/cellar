@@ -171,6 +171,7 @@ impl NodeExtentStore {
                 limits,
                 state: Mutex::new(state),
                 idle: Condvar::new(),
+                workspace_released: tokio::sync::watch::channel(()).0,
                 serialized,
                 settled: std::sync::atomic::AtomicU64::new(0),
                 settling: Mutex::new(()),

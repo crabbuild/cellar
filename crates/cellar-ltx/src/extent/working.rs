@@ -6,7 +6,7 @@
 
 use super::{
     image::{CacheLimits, ExtentImage, ExtentSource},
-    store::SealedImageRoot,
+    store::{NodeWorkspace, SealedImageRoot, StoreError},
     tree::{ExtentManifest, Geometry, ImageBinding, EXTENT_BYTES},
 };
 use crate::{
@@ -112,7 +112,42 @@ impl ExtentWorkspace {
         Self::open(Base::Source { manifest, source }, options)
     }
 
+    /// Local command workspace. Retain the reservation on the actual file
+    /// owner, including when a SQLite handle outlives the VFS registration.
+    pub fn admitted(
+        base: Option<Arc<SealedImageRoot>>,
+        empty: ImageBinding,
+        options: WorkspaceOptions,
+        admission: NodeWorkspace,
+    ) -> crate::Result<Self> {
+        if options.path.parent() != Some(admission.directory())
+            || options.max_image_bytes > admission.bounds().image_bytes
+            || options.max_wal_bytes > admission.bounds().wal_bytes
+        {
+            return Err(crate::Error::Other("workspace admission differs".into()));
+        }
+        let base = match base {
+            Some(image) => Base::Local(image),
+            None => {
+                let geometry = Geometry::new(0, 0).map_err(|e| crate::Error::Other(Box::new(e)))?;
+                Base::Empty(
+                    ExtentManifest::new(empty, geometry, &[])
+                        .map_err(|e| crate::Error::Other(Box::new(e)))?,
+                )
+            }
+        };
+        Self::open_with_admission(base, options, Some(admission))
+    }
+
     fn open(base: Base, options: WorkspaceOptions) -> crate::Result<Self> {
+        Self::open_with_admission(base, options, None)
+    }
+
+    fn open_with_admission(
+        base: Base,
+        options: WorkspaceOptions,
+        admission: Option<NodeWorkspace>,
+    ) -> crate::Result<Self> {
         let geometry = base.manifest().geometry();
         if geometry.length() > options.max_image_bytes
             || !(512..=MAX_IMAGE_BYTES).contains(&options.max_image_bytes)
@@ -166,6 +201,7 @@ impl ExtentWorkspace {
             max_bytes: options.max_image_bytes,
             max_wal_bytes: options.max_wal_bytes,
             _retention: options.retention,
+            admission,
             state: Mutex::new(State {
                 initialized: false,
                 failed: false,
@@ -247,6 +283,7 @@ pub(crate) struct MainWorkspace {
     max_bytes: u64,
     max_wal_bytes: u64,
     _retention: Option<Arc<dyn Send + Sync>>,
+    admission: Option<NodeWorkspace>,
     state: Mutex<State>,
 }
 
@@ -442,16 +479,29 @@ impl MainWorkspace {
         Ok(())
     }
 
+    fn admit_wal(&self, end: u64) -> Result<(), i32> {
+        if end > self.max_wal_bytes {
+            return Err(ffi::SQLITE_FULL);
+        }
+        if let Some(admission) = &self.admission {
+            admission.reserve_wal(end).map_err(|error| match error {
+                StoreError::Limit => ffi::SQLITE_FULL,
+                _ => ffi::SQLITE_IOERR,
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn write_wal(
         &self,
         offset: u64,
         bytes: &[u8],
         file: &mut impl MainFile,
     ) -> Result<(), i32> {
-        offset
+        let end = offset
             .checked_add(bytes.len() as u64)
-            .filter(|end| *end <= self.max_wal_bytes)
             .ok_or(ffi::SQLITE_FULL)?;
+        self.admit_wal(end)?;
         let mut state = self.state()?;
         if let Err(error) = file
             .write(offset, bytes)
@@ -464,9 +514,7 @@ impl MainWorkspace {
     }
 
     pub fn truncate_wal(&self, length: u64, file: &mut impl MainFile) -> Result<(), i32> {
-        if length > self.max_wal_bytes {
-            return Err(ffi::SQLITE_FULL);
-        }
+        self.admit_wal(length)?;
         let mut state = self.state()?;
         if let Err(error) = truncate_verified(file, length) {
             state.failed = true;

@@ -265,3 +265,88 @@ fn initialization_poison_covers_initial_and_post_truncate_size_failures() {
         poisoned(main, &mut file);
     }
 }
+
+#[test]
+fn wal_growth_precedes_writes_and_truncates_and_refunds_only_after_close(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use super::super::store::{NodeExtentLimits, WorkspaceBounds};
+
+    const MIB: u64 = 1024 * 1024;
+    let bounds = WorkspaceBounds {
+        image_bytes: 64 * MIB,
+        wal_bytes: 512 * MIB,
+        capture_bytes: 48 * MIB,
+    };
+    let initial = bounds.initial_reservation()?;
+    assert_eq!(initial, 129 * MIB);
+    let dir = tempfile::tempdir()?;
+    let store = NodeExtentStore::open_serialized(
+        dir.path().join("store"),
+        Arc::new(DirectFileSystem),
+        NodeExtentLimits {
+            max_bytes: 2 * initial + MIB,
+            ..Default::default()
+        },
+    )?;
+    let a = store.create_growing_workspace([1; 32], bounds)?;
+    let b = store.create_growing_workspace([2; 32], bounds)?;
+    let cache = dir.path().join("cache");
+    DirectFileSystem.create_dir_all(&cache)?;
+    let options = WorkspaceOptions {
+        path: a.directory().join("working.sqlite"),
+        sqlite_vfs: None,
+        filesystem: a.filesystem(),
+        max_image_bytes: bounds.image_bytes,
+        max_wal_bytes: bounds.wal_bytes,
+        cache_directory: cache,
+        scratch: ScratchPool::new(ScratchLimits {
+            max_bytes: 2 * EXTENT_BYTES,
+            max_files: 2,
+        })?,
+        cache: CacheLimits {
+            max_cached_bytes: EXTENT_BYTES,
+            max_cached_extents: 1,
+        },
+        retention: None,
+    };
+    let workspace = ExtentWorkspace::admitted(
+        None,
+        ImageBinding {
+            history: [1; 32],
+            schema: [2; 32],
+            epoch: 1,
+            txid: 0,
+            checksum: 0,
+        },
+        options,
+        a,
+    )?;
+    let main = workspace.main.clone();
+    drop(workspace);
+    let mut file = MemoryFile::default();
+    assert_eq!(main.write_wal(MIB - 1, &[1, 2], &mut file), Ok(()));
+    assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
+    assert_eq!(main.truncate_wal(0, &mut file), Ok(()));
+    assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
+    assert_eq!(
+        main.write_wal(2 * MIB, &[3], &mut file),
+        Err(ffi::SQLITE_FULL)
+    );
+    assert_eq!(
+        main.truncate_wal(2 * MIB + 1, &mut file),
+        Err(ffi::SQLITE_FULL)
+    );
+    assert!(file.bytes.is_empty());
+    assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
+    let mut release = store.workspace_releases();
+    drop(b);
+    assert!(release.has_changed()?);
+    release.borrow_and_update();
+    assert_eq!(main.truncate_wal(2 * MIB + 1, &mut file), Ok(()));
+    assert_eq!(store.usage()?.workspace_bytes, initial + 2 * MIB);
+    assert!(!release.has_changed()?);
+    drop(main);
+    assert!(release.has_changed()?);
+    assert_eq!(store.usage()?.workspace_bytes, 0);
+    Ok(())
+}

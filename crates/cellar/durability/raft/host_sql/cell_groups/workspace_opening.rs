@@ -28,7 +28,9 @@ pub(super) struct SqlOpening {
     entered: Arc<AtomicBool>,
     prepared: Option<RootPrivateOptions>,
     capacity_deadline: Option<u64>,
-    capacity_retry: Option<crate::asyncrt::Sleep>,
+    growing: bool,
+    releases: Option<tokio::sync::watch::Receiver<()>>,
+    capacity_retry: Option<BoxFuture<'static, ()>>,
     cleanup: Option<CleanupTask>,
     denied: Option<ExecutionError>,
     performance: Option<Arc<Registry>>,
@@ -57,6 +59,8 @@ impl SqlOpening {
             entered: Arc::new(AtomicBool::new(false)),
             prepared: None,
             capacity_deadline: None,
+            growing: false,
+            releases: None,
             capacity_retry: None,
             cleanup: None,
             denied: None,
@@ -69,6 +73,11 @@ impl SqlOpening {
 
     pub(super) fn observed(mut self, performance: Arc<Registry>) -> Self {
         self.performance = Some(performance);
+        self
+    }
+
+    pub(super) fn growing_wal(mut self, growing: bool) -> Self {
+        self.growing = growing;
         self
     }
 
@@ -102,14 +111,18 @@ impl SqlOpening {
         let CellSqlOptions::Extents(options) = &self.options else {
             return Ok(false);
         };
-        let charge = RootPrivateOptions::workspace_bounds(options.limits)?
-            .reservation()
-            .map_err(crate::raft::execution::storage)?;
+        let bounds = RootPrivateOptions::workspace_bounds(options.limits)?;
+        let charge = if self.growing {
+            bounds.initial_reservation()
+        } else {
+            bounds.reservation()
+        }
+        .map_err(crate::raft::execution::storage)?;
         let Some((usage, limits)) = options.images.observer().capture() else {
             return Ok(false);
         };
         // This is a discardable scheduling hint. Allocation still acquires the
-        // complete reservation from the unchanged store. Do not wait for a
+        // required reservation from the live store. Do not wait for a
         // workspace that cannot fit even after live workspace owners release.
         if usage.quarantined
             || limits.max_workspaces == 0
@@ -133,11 +146,17 @@ impl SqlOpening {
             .performance
             .as_ref()
             .map(|p| p.timer(Operation::SqlWorkspaceCapacity));
-        self.capacity_retry = Some(
-            self.domain
-                .sleep_until(now.saturating_add(5).min(deadline))
-                .map_err(|_| unavailable())?,
-        );
+        let mut releases = self.releases.take().ok_or_else(unavailable)?;
+        let limit = self
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| unavailable())?;
+        self.capacity_retry = Some(Box::pin(async move {
+            tokio::select! {
+                _ = releases.changed() => (),
+                _ = limit => (),
+            }
+        }));
         Ok(true)
     }
 
@@ -233,6 +252,10 @@ impl SqlOpening {
                         return Poll::Pending;
                     }
                     self.capacity_retry = None;
+                    if let Err(error) = self.check_capacity_deadline() {
+                        self.denied = Some(error);
+                        continue;
+                    }
                     if let Some(timer) = self.capacity_time.take() {
                         timer.finish(true);
                     }
@@ -269,6 +292,12 @@ impl SqlOpening {
                 let CellSqlOptions::Extents(options) = &self.options else {
                     return Poll::Ready(Err(ExecutionError::Invalid("workspace preparation kind")));
                 };
+                // Subscribe before crossing the blocking boundary. A last-pin
+                // refund between refusal and this owner's next poll is visible.
+                self.releases = self
+                    .capacity_deadline
+                    .map(|_| options.images.workspace_releases());
+                let growing = self.growing;
                 let options = options.clone();
                 let cell = self.cell.clone();
                 let returned = self.returned.clone();
@@ -280,7 +309,7 @@ impl SqlOpening {
                     let timer = performance
                         .as_ref()
                         .map(|p| p.timer(Operation::SqlWorkspaceAllocate));
-                    let root = options.prepare(&cell);
+                    let root = options.prepare_workspace(&cell, growing);
                     if let Some(timer) = timer {
                         timer.finish(root.is_ok());
                     }

@@ -83,8 +83,8 @@ impl CellGroupArchive {
         let deadline = crate::asyncrt::mono_ms()
             .checked_add(self.limits.io_timeout_ms)
             .ok_or(CellGroupArchiveError::Timeout)?;
-        let dependencies = domain
-            .blocking(move || -> Result<Vec<VerifiedDependency>> {
+        let dependencies = self
+            .physical(domain, move || -> Result<Vec<VerifiedDependency>> {
                 let mut dependencies: BTreeMap<Vec<u8>, VerifiedDependency> = BTreeMap::new();
                 manifest
                     .images
@@ -139,6 +139,7 @@ impl CellGroupArchive {
                     })?;
                 Ok(dependencies.into_values().collect())
             })
+            .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
             .await
             .map_err(CellGroupArchiveError::Worker)??;

@@ -222,3 +222,39 @@ fn permanently_oversized_workspace_refuses() -> anyhow::Result<()> {
     runtime.block_on(domain.shutdown());
     Ok(())
 }
+
+#[test]
+fn release_between_allocation_and_join_is_observed_without_polling() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
+    let token = domain.services().domain_token().unwrap();
+    let fixture = Fixture::new()?;
+    let mut roots = occupy(&fixture, &token)?;
+    assert!(!roots[0].workspace.has_headroom());
+    let mut opening = fixture
+        .opening(&token, "Counter:racing")?
+        .growing_wal(true)
+        .wait_for_capacity_before(token.mono_ms()? + 10_000);
+    assert!(poll_root(&mut opening, &mut Context::from_waker(&waker())).is_pending());
+    runtime.block_on(token.blocking(|| ())?)?;
+    drop(roots.pop());
+    assert!(roots[0].workspace.has_headroom());
+    let result = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| poll_root(&mut opening, cx)),
+        )
+        .await
+    })??;
+    assert!(!result.workspace.has_headroom());
+    assert_eq!(
+        fixture.images.usage()?.workspace_bytes,
+        fixture.charge + result.workspace.bounds().initial_reservation()?
+    );
+    drop(result);
+    drop(opening);
+    drop(roots);
+    fixture.empty()?;
+    runtime.block_on(domain.shutdown());
+    Ok(())
+}

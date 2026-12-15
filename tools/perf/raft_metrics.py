@@ -207,7 +207,7 @@ PREPARATION_OPERATIONS = OBJECT_OPERATIONS + (
     'sql_writer_wait',
     'sql_capture_growth',
 )
-OPERATIONS = PREPARATION_OPERATIONS + (
+WORKSPACE_OPERATIONS = PREPARATION_OPERATIONS + (
     'sql_workspace_lane',
     'sql_workspace_capacity',
     'sql_workspace_allocate',
@@ -215,6 +215,7 @@ OPERATIONS = PREPARATION_OPERATIONS + (
     'sql_workspace_reuse',
     'sql_writer_cleanup',
 )
+OPERATIONS = WORKSPACE_OPERATIONS + ('sql_cleanup_queue', 'sql_cleanup_physical')
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -293,6 +294,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (OBJECT_OPERATIONS, REQUEST_COUNTERS, BOUNDS),
            (OBJECT_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
            (PREPARATION_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
+           (WORKSPACE_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

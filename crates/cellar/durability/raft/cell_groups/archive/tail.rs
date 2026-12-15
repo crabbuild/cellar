@@ -410,11 +410,12 @@ impl CellGroupArchiveUpload {
                 }
                 let retained = retention.clone();
                 let source_budget = self.source_budget();
-                let captured = domain
-                    .blocking(move || {
+                let captured = self
+                    .physical(domain, move || {
                         let _retained = retained;
                         capture_successor(captured_source, &base, limits, source_budget)
                     })
+                    .await
                     .map_err(|_| CellGroupArchiveError::Stopped)?
                     .await
                     .map_err(CellGroupArchiveError::Worker)??;
@@ -627,11 +628,12 @@ impl CellGroupArchiveUpload {
                 let retained = retention.clone();
                 let retained_io = io.clone();
                 let source_budget = self.source_budget();
-                let captured = domain
-                    .blocking(move || {
+                let captured = self
+                    .physical(domain, move || {
                         let (_retained, _io) = (retained, retained_io);
                         capture(group, &worker_base, root, limits, source_budget)
                     })
+                    .await
                     .map_err(|_| CellGroupArchiveError::Stopped)?
                     .await
                     .map_err(CellGroupArchiveError::Worker)??;
@@ -714,8 +716,8 @@ impl CellGroupArchiveUpload {
         let archive = self.clone();
         let retained = retention.clone();
         let retained_io = io.clone();
-        let encoded = domain
-            .blocking(move || {
+        let encoded = self
+            .physical(domain, move || {
                 let (_retained, _io) = (retained, retained_io);
                 let mut output = checkpoint::Bounded {
                     bytes: Vec::new(),
@@ -725,6 +727,7 @@ impl CellGroupArchiveUpload {
                     .map_err(|_| CellGroupArchiveError::Limit)?;
                 Ok::<_, CellGroupArchiveError>(output.bytes)
             })
+            .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
             .await
             .map_err(CellGroupArchiveError::Worker)??;
@@ -783,17 +786,17 @@ impl CellGroupArchive {
         let archive = self.clone();
         let retained = retention.clone();
         let retained_io = io.clone();
-        domain
-            .blocking(move || {
-                let (_retained, _io) = (retained, retained_io);
-                let tail: Tail = serde_json::from_slice(&bytes)
-                    .map_err(|_| CellGroupArchiveError::Invalid("tail index"))?;
-                tail.validate(&archive, limits)?;
-                Ok::<_, CellGroupArchiveError>(tail)
-            })
-            .map_err(|_| CellGroupArchiveError::Stopped)?
-            .await
-            .map_err(CellGroupArchiveError::Worker)?
+        self.physical(domain, move || {
+            let (_retained, _io) = (retained, retained_io);
+            let tail: Tail = serde_json::from_slice(&bytes)
+                .map_err(|_| CellGroupArchiveError::Invalid("tail index"))?;
+            tail.validate(&archive, limits)?;
+            Ok::<_, CellGroupArchiveError>(tail)
+        })
+        .await
+        .map_err(|_| CellGroupArchiveError::Stopped)?
+        .await
+        .map_err(CellGroupArchiveError::Worker)?
     }
 
     /// Independently recover the base and replay every cell/control entry.
@@ -892,8 +895,8 @@ impl CellGroupArchive {
                 let retained = retention.clone();
                 let retained_io = io.clone();
                 let descriptors = tail.entries;
-                let entries = domain
-                    .blocking(move || {
+                let entries = self
+                    .physical(domain, move || {
                         let (_retained, _io) = (retained, retained_io);
                         encoded
                             .into_iter()
@@ -909,6 +912,7 @@ impl CellGroupArchive {
                             })
                             .collect::<Result<Vec<_>>>()
                     })
+                    .await
                     .map_err(|_| CellGroupArchiveError::Stopped)?
                     .await
                     .map_err(CellGroupArchiveError::Worker)??;
@@ -929,13 +933,14 @@ impl CellGroupArchive {
                 let cancelled = stop.0.clone();
                 let reference = reference.clone();
                 let retained_io = io.clone();
-                let mut recovered = domain
-                    .blocking(move || {
+                let mut recovered = self
+                    .physical(domain, move || {
                         let _io = retained_io;
                         replay::replay(
                             reference, base, tail.cut, entries, limits, retention, cancelled,
                         )
                     })
+                    .await
                     .map_err(|_| CellGroupArchiveError::Stopped)?
                     .await
                     .map_err(CellGroupArchiveError::Worker)??;

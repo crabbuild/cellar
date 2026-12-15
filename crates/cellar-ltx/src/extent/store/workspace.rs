@@ -4,6 +4,9 @@
 //! files supply no image or recovery authority and are discarded on restart.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const WAL_STEP: u64 = 1024 * 1024;
 
 const HOUSEKEEPING_BYTES: u64 = 16 * 1024 * 1024;
 const CLEANUP_BATCHES: usize = 32;
@@ -11,6 +14,7 @@ const CLEANUP_BATCHES: usize = 32;
 enum CreationDurability {
     Durable,
     Disposable,
+    Growing,
 }
 
 /// File-byte ceilings enforced by the caller's SQLite VFS and bounded capture.
@@ -24,6 +28,12 @@ pub struct WorkspaceBounds {
 }
 
 impl WorkspaceBounds {
+    /// Reserve all main, capture and housekeeping bytes, plus the first WAL
+    /// window. The VFS must acquire each subsequent window before file growth.
+    pub fn initial_reservation(self) -> Result<u64, StoreError> {
+        Ok(self.reservation()? - self.wal_bytes.saturating_sub(WAL_STEP))
+    }
+
     pub fn reservation(self) -> Result<u64, StoreError> {
         if !(512..=stream_snapshot::MAX_IMAGE_BYTES).contains(&self.image_bytes)
             || !self.image_bytes.is_multiple_of(512)
@@ -45,7 +55,7 @@ struct Directory {
     id: [u8; 32],
     path: PathBuf,
     bounds: WorkspaceBounds,
-    charge: u64,
+    charge: AtomicU64,
 }
 
 struct Cleanup<'a> {
@@ -73,11 +83,14 @@ impl Drop for Directory {
             discard(self.inner.filesystem.as_ref(), &self.path)?;
             self.inner.filesystem.sync_all(&self.inner.directory)?;
             let mut state = self.inner.state()?;
-            if state.workspaces.get(&self.id) != Some(&self.charge) || state.bytes < self.charge {
+            let charge = self.charge.load(Ordering::Relaxed);
+            if state.workspaces.get(&self.id) != Some(&charge) || state.bytes < charge {
                 return Err(StoreError::Quarantined);
             }
             state.workspaces.remove(&self.id);
-            state.bytes -= self.charge;
+            state.bytes -= charge;
+            drop(state);
+            self.inner.workspace_released.send_replace(());
             Ok(())
         })();
         if result.is_err() {
@@ -100,12 +113,62 @@ impl Drop for Directory {
 pub struct NodeWorkspace(Arc<Directory>);
 
 impl NodeWorkspace {
+    // High-water accounting survives truncation, failed writes and handle
+    // recycling. Only final physical deletion refunds the accumulated charge.
+    pub(crate) fn reserve_wal(&self, end: u64) -> Result<(), StoreError> {
+        let bounds = self.bounds();
+        if end > bounds.wal_bytes {
+            return Err(StoreError::Limit);
+        }
+        let required = bounds.reservation()? - bounds.wal_bytes
+            + (end.div_ceil(WAL_STEP) * WAL_STEP).min(bounds.wal_bytes);
+        if required <= self.0.charge.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut state = self.0.inner.state()?;
+        if state.quarantined {
+            return Err(StoreError::Quarantined);
+        }
+        let current = self.0.charge.load(Ordering::Relaxed);
+        if required <= current {
+            return Ok(());
+        }
+        let bytes = state
+            .bytes
+            .checked_add(required - current)
+            .filter(|bytes| *bytes <= self.0.inner.limits.max_bytes)
+            .ok_or(StoreError::Limit)?;
+        let entry = state
+            .workspaces
+            .get_mut(&self.0.id)
+            .filter(|charge| **charge == current)
+            .ok_or(StoreError::Integrity)?;
+        *entry = required;
+        state.bytes = bytes;
+        self.0.charge.store(required, Ordering::Release);
+        Ok(())
+    }
+
     pub fn directory(&self) -> &Path {
         &self.0.path
     }
 
     pub fn bounds(&self) -> WorkspaceBounds {
         self.0.bounds
+    }
+
+    /// A scheduling hint only. Leave room for an independent full-size
+    /// maintenance writer even when ordinary commands grow incrementally.
+    pub fn has_headroom(&self) -> bool {
+        let inner = &self.0.inner;
+        let Ok(charge) = self.bounds().reservation() else {
+            return false;
+        };
+        inner.state().is_ok_and(|s| {
+            !s.quarantined
+                && s.workspaces.len() < inner.limits.max_workspaces
+                && inner.limits.max_bytes.saturating_sub(s.bytes) >= charge
+        })
     }
 
     pub fn filesystem(&self) -> Arc<dyn FileSystem> {
@@ -168,20 +231,40 @@ impl NodeExtentStore {
         self.create_workspace_with_durability(id, bounds, CreationDurability::Disposable)
     }
 
+    /// Subscribe before attempting admission to cover a release racing the
+    /// refusal. A notification is only a hint. Always recheck admission.
+    pub fn workspace_releases(&self) -> tokio::sync::watch::Receiver<()> {
+        self.inner.workspace_released.subscribe()
+    }
+
+    /// Disposable command scratch for use only with ExtentWorkspace::admitted.
+    /// WAL growth beyond the initial window requires VFS admission.
+    pub fn create_growing_workspace(
+        &self,
+        id: [u8; 32],
+        bounds: WorkspaceBounds,
+    ) -> Result<NodeWorkspace, StoreError> {
+        self.create_workspace_with_durability(id, bounds, CreationDurability::Growing)
+    }
+
     fn create_workspace_with_durability(
         &self,
         id: [u8; 32],
         bounds: WorkspaceBounds,
         durability: CreationDurability,
     ) -> Result<NodeWorkspace, StoreError> {
-        let charge = bounds.reservation()?;
+        let charge = if matches!(durability, CreationDurability::Growing) {
+            bounds.initial_reservation()?
+        } else {
+            bounds.reservation()?
+        };
         // Restart inventory is exclusive. During service only the final pin
         // and this reservation touch a disposable directory. Its ID and byte
         // charge are inserted atomically under the same lock as image charges.
         // It cannot contribute to the owed durability set. Keep the Busy
         // contract for non-serialized stores and serialize durable creation.
         let operation =
-            if self.inner.serialized && matches!(durability, CreationDurability::Disposable) {
+            if self.inner.serialized && !matches!(durability, CreationDurability::Durable) {
                 None
             } else {
                 Some(self.begin()?)
@@ -235,7 +318,7 @@ impl NodeExtentStore {
                 id,
                 path: path.clone(),
                 bounds,
-                charge,
+                charge: AtomicU64::new(charge),
             }));
             guard.complete = true;
             if self.inner.state()?.quarantined {

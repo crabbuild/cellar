@@ -428,6 +428,7 @@ impl Cells {
                             && submitted
                             && activation.is_none()
                             && self.warm.is_none()
+                            && self.evicting.is_none()
                             && !self.retiring.iter().any(|task| task.candidate.is_some())
                         {
                             settlement.writer_fence(&executor)
@@ -455,7 +456,7 @@ impl Cells {
                         self.retiring.push_back(Retiring {
                             candidate,
                             cleanup_timer,
-                            task: CleanupTask::new(cleanup, domain),
+                            task: CleanupTask::observed(cleanup, domain, self.performance.clone()),
                             cell,
                             prepared,
                             activation,

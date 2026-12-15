@@ -170,6 +170,7 @@ pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
     reuse_cell_writers: bool,
     warm: Option<Box<crate::raft::execution::WarmCellWriter>>,
+    evicting: Option<super::cleanup_task::CleanupTask>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
     pending: BTreeMap<CellHistory, Pending>,
     suspended: VecDeque<rpc::Suspended>,
@@ -193,6 +194,7 @@ impl Cells {
             opening: VecDeque::new(),
             reuse_cell_writers,
             warm: None,
+            evicting: None,
             workspace_lane: Arc::new(tokio::sync::Semaphore::new(1)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
@@ -566,6 +568,12 @@ impl Cells {
                     result = Err(error);
                 }
             }
+        }
+        if let Some(mut cleanup) = self.evicting.take() {
+            let waker = std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
+                self.wake.clone(),
+            )));
+            result = result.and(cleanup.join(&waker));
         }
         if let Some(writer) = self.warm.take() {
             result = result.and(writer.close());

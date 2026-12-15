@@ -22,6 +22,11 @@ impl CellPrivateExecutor {
 
     pub(crate) fn can_park(&self, version: &CellVersion) -> bool {
         self.reusable
+            && self
+                .options
+                .images
+                .workspace()
+                .is_some_and(|w| w.has_headroom())
             && self.pending.is_none()
             && self.preparing.is_none()
             && self.poisoned
@@ -50,7 +55,13 @@ impl CellPrivateExecutor {
 
 impl WarmCellWriter {
     pub(crate) fn expired(&self, now: u64) -> bool {
-        now.saturating_sub(self.at) >= 30_000 || !self.fence.term_current()
+        now.saturating_sub(self.at) >= 30_000
+            || !self.fence.term_current()
+            || !self
+                .options
+                .images
+                .workspace()
+                .is_some_and(|w| w.has_headroom())
     }
 
     pub(crate) fn matches(
@@ -117,17 +128,20 @@ impl WarmCellWriter {
         })
     }
 
-    pub(crate) fn close(self) -> Result<(), ExecutionError> {
-        let store = self.options.images.root_store().cloned();
-        let result = self.working.close_cell(&self.options).map_err(storage);
-        drop(self.options);
-        drop(self.lock);
-        result?;
-        if let Some(store) = store {
-            if store.usage().map_err(storage)?.quarantined {
-                return Err(storage(cellar_ltx::internal::StoreError::Quarantined));
-            }
+    pub(crate) fn release(self) -> CellPrivateCleanup {
+        // SQLite stays on this SQL worker. The joined physical owner retains
+        // the lock and directory through deletion and the parent barrier.
+        let closed = self.working.close_cell_writer().map_err(storage);
+        CellPrivateCleanup {
+            options: self.options,
+            lock: Some(self.lock),
+            closed,
+            discard: true,
+            retirement: None,
         }
-        Ok(())
+    }
+
+    pub(crate) fn close(self) -> Result<(), ExecutionError> {
+        self.release().finish()
     }
 }
