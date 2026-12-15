@@ -26,6 +26,29 @@ enum Settlement {
 }
 
 impl Settlement {
+    // Dispatch normally settles by observing a reconciled receipt. A later
+    // receipt may prove completion but cannot validate this frozen writer.
+    fn writer_fence(&self, executor: &CellPrivateExecutor) -> Option<CellActivationFence> {
+        let fence = match self {
+            Self::Finished {
+                receipt,
+                fence,
+                maintenance: false,
+                ..
+            } if executor.can_park(&receipt.version) => (**fence).clone(),
+            Self::Reconciled {
+                resolution: CellReconciliation::Committed(receipt),
+                expected: Some(expected),
+                started,
+                maintenance: false,
+            } if expected == &receipt.version && executor.can_park(expected) => {
+                started.advanced(expected)?
+            }
+            _ => return None,
+        };
+        fence.current().then_some(fence)
+    }
+
     fn action(&self) -> &'static str {
         match self {
             Self::Finished { .. } => "finish",
@@ -391,7 +414,7 @@ impl Cells {
                     prepared,
                     _lease,
                     activation,
-                    ..
+                    submitted,
                 } = pending;
                 let cleanup_timer = self
                     .performance
@@ -401,22 +424,15 @@ impl Cells {
                 let mut candidate = None;
                 let cleanup = match producer {
                     Producer::Command(executor) => {
-                        let fence = match &settlement {
-                            Settlement::Finished {
-                                receipt,
-                                fence,
-                                maintenance: false,
-                                ..
-                            } if self.reuse_cell_writers
-                                && activation.is_none()
-                                && self.warm.is_none()
-                                && !self.retiring.iter().any(|task| task.candidate.is_some())
-                                && executor.can_park(&receipt.version)
-                                && fence.current() =>
-                            {
-                                Some((**fence).clone())
-                            }
-                            _ => None,
+                        let fence = if self.reuse_cell_writers
+                            && submitted
+                            && activation.is_none()
+                            && self.warm.is_none()
+                            && !self.retiring.iter().any(|task| task.candidate.is_some())
+                        {
+                            settlement.writer_fence(&executor)
+                        } else {
+                            None
                         };
                         if let Some(fence) = fence {
                             (*executor).park(fence, at).map(|writer| {
