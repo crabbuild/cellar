@@ -285,6 +285,10 @@ fn sse_requires_fetch_and_close_and_changes_the_deployment_contract() {
 
 fn ledger(digest: u8) -> FacetClass {
     FacetClass {
+        fetch: true,
+        rpc: false,
+        alarm: false,
+        dynamic: false,
         class: "Ledger".into(),
         schema_digest: [digest; 32],
     }
@@ -321,6 +325,30 @@ fn facet_classes_join_the_parent_deployment_contract() {
         &[],
     ));
     assert_ne!(with_facet, changed);
+    for facet in [
+        FacetClass {
+            rpc: true,
+            ..ledger(9)
+        },
+        FacetClass {
+            alarm: true,
+            ..ledger(9)
+        },
+        FacetClass {
+            dynamic: true,
+            ..ledger(9)
+        },
+    ] {
+        let variants = [facet];
+        let configured_class = Class {
+            facets: &variants,
+            ..parent
+        };
+        assert_ne!(
+            with_facet,
+            configured(&compose(vec![configured_class], &[]))
+        );
+    }
     // A facet child is not a separately addressable shared class.
     assert!(compose(vec![parent], &[])
         .validate_configuration(&options(&["Counter", "Ledger"], &[]))
@@ -333,10 +361,19 @@ fn invalid_facet_declarations_are_refused() {
     let zero = [ledger(0)];
     let duplicate = [ledger(9), ledger(9)];
     let own = [FacetClass {
+        fetch: true,
+        rpc: false,
+        alarm: false,
+        dynamic: false,
         class: "Counter".into(),
         schema_digest: [9; 32],
     }];
-    for facets in [&zero[..], &duplicate[..], &own[..]] {
+    let alarm_only = [FacetClass {
+        fetch: false,
+        alarm: true,
+        ..ledger(9)
+    }];
+    for facets in [&zero[..], &duplicate[..], &own[..], &alarm_only[..]] {
         let parent = Class {
             facets,
             ..class(&declared, FETCH)

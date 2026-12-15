@@ -116,6 +116,7 @@ pub struct State {
     pub container_bindings: crate::containers::BindingSessions,
     pub filesystem: crate::filesystem::Session,
     pub facets: crate::facets::Session,
+    pub facet_alarms: bool,
     pub transport: std::sync::Arc<crate::transport::Session>,
     pub queue: Option<queue::Event>,
     pub scheduled: Option<cellar::sdk::cron::Scheduled>,
@@ -351,7 +352,15 @@ pub async fn execute(
             let value = context.storage()?.get_json(field(&value, "key")?)?;
             Ok(json!({"present":value.is_some(),"value":value}))
         }
-        "storage.apply" => crate::storage::apply(context, value, options.max_batch_operations),
+        "storage.apply" => {
+            if context.facet().is_some() && !state.facet_alarms {
+                ensure!(
+                    value["alarm_at_ms"].is_null() && value["delete_alarm"] != true,
+                    crate::failure::SharedRefusal
+                );
+            }
+            crate::storage::apply(context, value, options.max_batch_operations)
+        }
         "storage.sync" => {
             context.storage()?.sync().await?;
             Ok(Value::Null)

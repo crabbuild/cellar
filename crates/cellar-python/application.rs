@@ -26,6 +26,8 @@ use std::{
 #[serde(rename_all = "lowercase")]
 pub enum EventKind {
     Fetch,
+    #[serde(rename = "facet_rpc")]
+    FacetRpc,
     Alarm,
     Queue,
     Scheduled,
@@ -41,6 +43,7 @@ impl EventKind {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Fetch => "fetch",
+            Self::FacetRpc => "facet_rpc",
             Self::Alarm => "alarm",
             Self::Queue => "queue",
             Self::Scheduled => "scheduled",
@@ -197,7 +200,7 @@ impl Source {
     }
 
     /// Let shared class `parent` open registered class `child` as a facet. The
-    /// child must register only a fetch handler and is not itself shared: its
+    /// child may register Fetch, FacetRpc and Alarm handlers. Its
     /// database lives inside each parent's replicated image. Change
     /// `schema_digest` whenever the child's SQL schema or stored formats change.
     pub fn shared_facet(
@@ -214,11 +217,19 @@ impl Source {
             self.classes.iter().any(|name| name == child),
             "facet class must be registered first"
         );
+        let handlers = self
+            .cell_events
+            .get(child)
+            .ok_or_else(|| anyhow::anyhow!("missing facet handlers"))?;
         self.shared_facets
             .entry(parent.into())
             .or_default()
             .push(shared::FacetClass {
                 class: child.into(),
+                fetch: handlers.contains(&EventKind::Fetch),
+                alarm: handlers.contains(&EventKind::Alarm),
+                rpc: handlers.contains(&EventKind::FacetRpc),
+                dynamic: false,
                 schema_digest,
             });
         Ok(self)
@@ -261,10 +272,12 @@ impl Source {
                         EventKind::WebSocketOpen => events.websocket_open = true,
                         EventKind::WebSocketMessage => events.websocket_message = true,
                         EventKind::WebSocketClose => events.websocket_close = true,
-                        EventKind::Queue | EventKind::Scheduled => anyhow::bail!(
-                            "shared cell {name} cannot register {} handlers",
-                            event.name()
-                        ),
+                        EventKind::FacetRpc | EventKind::Queue | EventKind::Scheduled => {
+                            anyhow::bail!(
+                                "shared cell {name} cannot register {} handlers",
+                                event.name()
+                            )
+                        }
                     }
                 }
                 Ok(shared::Class {
@@ -294,16 +307,15 @@ impl Source {
                 "a source in shared-group mode cannot declare Fleet class {class}"
             );
         }
-        // A facet child runs only through its parent's fetch: it has no
-        // namespace, so it cannot receive alarms, sessions or typed RPC.
         for facet in self.shared_facets.values().flatten() {
             ensure!(
                 !self.shared.contains_key(&facet.class)
                     && !self.filesystems.contains_key(&facet.class)
                     && !self.rpc.classes().any(|class| class == facet.class)
-                    && self.cell_events.get(&facet.class).map(Vec::as_slice)
-                        == Some(&[EventKind::Fetch][..]),
-                "facet class {} must register only a fetch handler",
+                    && self.cell_events.get(&facet.class).is_some_and(
+                        |events| facet.matches(events.iter().map(|event| event.name()))
+                    ),
+                "facet class {} requires Fetch or FacetRpc and may also declare Alarm",
                 facet.class
             );
         }
@@ -476,6 +488,7 @@ impl Source {
 pub struct PythonApplication {
     runtime: Arc<Runtime>,
     source: Arc<Source>,
+    alarm_classes: Arc<std::collections::BTreeSet<String>>,
     /// Shared-group classes and their configuration admission. Cells and the
     /// application handler that the Registry owns use a proxy without it, so
     /// the Registry never owns itself.
@@ -486,6 +499,15 @@ impl PythonApplication {
     pub(crate) fn new(runtime: Arc<Runtime>, source: Source) -> Result<Self> {
         let proxy = Arc::new(Self {
             runtime,
+            alarm_classes: Arc::new(
+                source
+                    .shared_facets
+                    .values()
+                    .flatten()
+                    .filter(|facet| facet.alarm)
+                    .map(|facet| facet.class.clone())
+                    .collect(),
+            ),
             source: Arc::new(source),
             raft: None,
         });
@@ -510,6 +532,7 @@ impl PythonApplication {
         Ok(Self {
             runtime: proxy.runtime.clone(),
             source: proxy.source.clone(),
+            alarm_classes: proxy.alarm_classes.clone(),
             raft,
         })
     }
@@ -575,6 +598,11 @@ impl PythonApplication {
         state: State,
     ) -> Result<Output> {
         let mut state = state;
+        state.facets.alarm_classes = Some(self.alarm_classes.clone());
+        state.facet_alarms = context.facet().is_some()
+            && self
+                .source
+                .supports(cell.as_ref().map(|cell| cell.1.as_str()), "alarm");
         state.containers = self.source.containers.session();
         state.container_bindings = self.source.container_bindings.sessions();
         let _permit =
@@ -599,6 +627,9 @@ impl PythonApplication {
             )
         } else {
             match event {
+                Invocation::CellRpc { method, args } if context.facet().is_some() => {
+                    ("facet_rpc", cellar_guest::facets::rpc_event(method, args)?)
+                }
                 Invocation::CellRpc { method, args } => {
                     let class = &context
                         .identity()
@@ -894,7 +925,10 @@ impl PythonApplication {
                     let value: Value = serde_json::from_str(&payload).map_err(|_| {
                         anyhow::anyhow!("Python handler completion decoding failed")
                     })?;
-                    return if kind == "fetch" {
+                    return if kind == "facet_rpc" {
+                        ensure!(body.is_none(), "facet RPC must return JSON");
+                        cellar_guest::facets::rpc_output(value)
+                    } else if kind == "fetch" {
                         if let Some(output) = state
                             .transport
                             .output(&context, &value)
@@ -1039,6 +1073,7 @@ impl Application for PythonApplication {
             Arc::new(Self {
                 runtime: self.runtime.clone(),
                 source: self.source.clone(),
+                alarm_classes: self.alarm_classes.clone(),
                 raft: None,
             }),
             identity,

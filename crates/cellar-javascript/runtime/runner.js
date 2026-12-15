@@ -1944,7 +1944,7 @@
         }),
 
       // Facets of a shared parent. get() opens the child lazily, on the
-      // first fetch; startup may be an object or a function returning one.
+      // first fetch or RPC. Startup may be an object or a function returning one.
       // A handle belongs to this invocation and refuses after abort/delete.
       facets: freeze({
         get: (name, startup) => {
@@ -1970,8 +1970,12 @@
                   request: value,
                 }),
               ),
+            rpc: async (method, ...args) =>
+              call("facet.rpc", { handle: await open(), method, args }),
           });
         },
+        upgrade: (name, expected, replacement) =>
+          call("facet.upgrade", { name, expected, replacement }),
         abort: (name, reason = null) => call("facet.abort", { name, reason }),
         delete: (name) => call("facet.delete", { name }),
       }),
@@ -2266,7 +2270,9 @@
         }
       }
 
-      // Non-HTTP handlers complete without an application return value.
+      if (invocation.kind === "facet_rpc") return stringify(json(result));
+
+      // Other non-HTTP handlers complete without an application return value.
       return stringify(json(invocation.kind === "fetch" ? result : null));
     }
 

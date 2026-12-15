@@ -5,10 +5,10 @@
     "crates/cellar/sdk.rs": "57c2e7878b4a6eb5baece82ac322a2ccd7fd35489bef8d273ad0624864be57d0",
     "crates/cellar/application/mod.rs": "5a5e8f83bb863090217697f7c179d35a04442b10cc149038384e039151379ea8",
     "crates/cellar/application/consensus/mod.rs": "8a4ad24f8b0d21e527931034f371966cb718206d1b07d2c36f38ed8726d1e4bf",
-    "packages/cellar-sdk/index.d.ts": "94bf1b3a75d7847089f21c6686f5a991ca7604c1b4ff0fa588d2ca4377227219",
+    "packages/cellar-sdk/index.d.ts": "b05066a70f10af48e68eec83240fd89c1431eb17ab5f80e90ba5649200c2c83f",
     "packages/cellar-sdk/rpc/client.d.ts": "ee387d1f0d223cb3016eca8be5122a7b55086441f5d820f85398acb860bb28fe",
     "packages/cellar-sdk/rpc/index.d.ts": "b6d65c410386d6e94207b9da3b9ede7e23ad03c788a26c54e88ae276459da1bc",
-    "crates/cellar-python/python/cellar.py": "210c0c2d2dbb1d589a444b79fac9040c3f829678ad560db2c95157dc6ff2fc0b",
+    "crates/cellar-python/python/cellar.py": "3bedb63d799923741f89495364d71e322b549b5a87b706a37f2b05742a419d9d",
     "crates/cellar-python/python/cellar_rpc.pyi": "2c2e89367f4b1247bb0d36cc43a6f0a4bdaf778776d5db9820da269955f69675"
   },
   "entries": [
@@ -2657,6 +2657,7 @@
         "cellar::sdk::facets::Facets::abort",
         "cellar::sdk::facets::Facets::delete",
         "cellar::sdk::facets::Facets::get",
+        "cellar::sdk::facets::Facets::upgrade",
         "cellar::sdk::facets::Startup",
         "cellar::sdk::facets::Startup::new",
         "cellar::sdk::html_rewriter",

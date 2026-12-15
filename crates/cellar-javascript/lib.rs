@@ -14,6 +14,8 @@
 mod application;
 #[cfg(any(feature = "embed", feature = "node"))]
 mod callbacks;
+#[cfg(feature = "embed")]
+mod dynamic;
 #[cfg(any(feature = "embed", feature = "node"))]
 mod lifetime;
 #[cfg(any(feature = "embed", feature = "node"))]

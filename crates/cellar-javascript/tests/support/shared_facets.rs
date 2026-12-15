@@ -39,11 +39,11 @@ async fn send(url: &str, method: reqwest::Method, path: &str) -> Result<Value> {
     serde_json::from_str(&body).with_context(|| format!("{path}: {body}"))
 }
 
-async fn post(url: &str, path: &str) -> Result<Value> {
+pub async fn post(url: &str, path: &str) -> Result<Value> {
     send(url, reqwest::Method::POST, path).await
 }
 
-async fn get(url: &str, path: &str) -> Result<Value> {
+pub async fn get(url: &str, path: &str) -> Result<Value> {
     send(url, reqwest::Method::GET, path).await
 }
 
@@ -85,7 +85,25 @@ pub async fn exercise(cluster: &Cluster) -> Result<()> {
         "state before the move: {before}"
     );
     // The child databases live in the replicated parent image.
+    let upgraded = post(&cluster.urls[1], "/upgrade").await?;
+    ensure!(
+        upgraded
+            == json!({"first":37,"value":38,"stale":"FacetAborted","mismatch":"UnsupportedCapability"}),
+        "upgrade: {upgraded}"
+    );
     cluster.move_leader().await?;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let state = get(&cluster.urls[2], "/upgraded").await?;
+        if state == json!({"value":38, "alarms":1}) {
+            break;
+        }
+        ensure!(
+            state == json!({"value":38,"alarms":0}) && tokio::time::Instant::now() < deadline,
+            "upgraded facet alarm: {state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
     let after = get(&cluster.urls[2], "/").await?;
     ensure!(after == before, "state after the move: {after}");
     let value = post(&cluster.urls[0], "/deposit").await?;

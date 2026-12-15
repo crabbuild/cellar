@@ -41,6 +41,28 @@ class Parent:
         def ledger():
             return ctx.facets.get("ledger", LEDGER)
 
+        def upgraded():
+            return ctx.facets.get("versioned", {"class": "Replacement"})
+
+        if route == "POST /upgrade":
+            before, after = {"class": "Ledger"}, {"class": "Replacement"}
+            old = ctx.facets.get("versioned", before)
+            first = await old.rpc("seed", 37)
+            await ctx.facets.upgrade("versioned", before, after)
+            stale = mismatch = None
+            try:
+                await old.rpc("seed", 99)
+            except SDKError as error:
+                stale = error.code
+            try:
+                await ctx.facets.upgrade("versioned", before, after)
+            except SDKError as error:
+                mismatch = error.code
+            value = (await upgraded().rpc("inspect"))["value"]
+            await ctx.facets.abort("versioned")
+            return Response.json(dict(first=first, value=value, stale=stale, mismatch=mismatch))
+        if route == "GET /upgraded":
+            return Response.json(await upgraded().rpc("inspect"))
         if route == "POST /deposit":
             deposits = await counter(ctx, "deposits")
             child = await call(ledger(), "POST", "/add")
@@ -88,7 +110,26 @@ class Parent:
         return Response.json({"deposits": await read(ctx, "deposits"), **child})
 
 
+class Replacement:
+    async def facet_rpc(self, event, ctx):
+        if event["method"] != "inspect":
+            raise ValueError("unknown method")
+        return {"value": (await read(ctx, "value")) + 1, "alarms": await read(ctx, "alarms")}
+
+    async def alarm(self, scheduled_ms, ctx):
+        await counter(ctx, "alarms")
+
+
 class Ledger:
+    async def facet_rpc(self, event, ctx):
+        if event["method"] != "seed":
+            raise ValueError("unknown method")
+        await ctx.storage.apply(puts={"value": event["args"][0]}, alarm_at_ms=await ctx.now_ms() + 2000)
+        return await read(ctx, "value")
+
+    async def alarm(self, scheduled_ms, ctx):
+        await ctx.storage.apply(puts={"alarms": 99})
+
     async def fetch(self, request, ctx):
         route = f"{request.method} {request.path}"
 

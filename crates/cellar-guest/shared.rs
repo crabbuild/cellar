@@ -76,8 +76,28 @@ impl Events {
 /// the child's SQL schema or stored formats change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FacetClass {
+    pub fetch: bool,
+    pub rpc: bool,
+    pub alarm: bool,
+    pub dynamic: bool,
     pub class: String,
     pub schema_digest: [u8; 32],
+}
+
+impl FacetClass {
+    /// Validate the final registration, including any changes after declaration.
+    pub fn matches(&self, events: impl Iterator<Item = &'static str>) -> bool {
+        let mut supplied = (false, false, false);
+        for event in events {
+            match event {
+                "fetch" => supplied.0 = true,
+                "facet_rpc" => supplied.1 = true,
+                "alarm" => supplied.2 = true,
+                _ => return false,
+            }
+        }
+        (self.fetch || self.rpc) && supplied == (self.fetch, self.rpc, self.alarm)
+    }
 }
 
 /// One declared shared class with its registrations.
@@ -154,7 +174,9 @@ pub fn validate(class: &Class<'_>) -> Result<()> {
     );
     for (index, facet) in class.facets.iter().enumerate() {
         ensure!(
-            facet.schema_digest != [0; 32] && facet.class != class.name,
+            facet.schema_digest != [0; 32]
+                && facet.class != class.name
+                && (facet.fetch || facet.rpc),
             "shared cell {} declares an invalid facet class {}",
             class.name,
             facet.class
@@ -194,7 +216,7 @@ pub fn definition(class: &Class<'_>, backend: Backend) -> Result<RaftClass> {
     if events.fetch {
         definition = definition.cell_fetch(sha256(&[FETCH]))?;
     }
-    if events.alarm || events.websockets() {
+    if events.alarm || events.websockets() || class.facets.iter().any(|facet| facet.alarm) {
         definition = definition.durable_callbacks()?;
     }
     if events.websockets() {
@@ -245,6 +267,12 @@ pub fn registry_with_bindings<'a>(
                 &BRIDGE_FORMAT.to_be_bytes(),
                 facet.class.as_bytes(),
                 &facet.schema_digest,
+                &[
+                    facet.fetch as u8,
+                    facet.rpc as u8,
+                    facet.alarm as u8,
+                    facet.dynamic as u8,
+                ],
             ]);
             definition =
                 definition.facet_class(&facet.class, digest, move |context, identity| {

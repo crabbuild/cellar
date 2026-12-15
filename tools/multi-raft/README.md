@@ -1241,6 +1241,23 @@ complete build-input manifest; the runner refuses a source mismatch. This uses
 the unoptimized, debug-info-free Cargo development profile for correctness
 qualification. It establishes no throughput or recovery-time claim.
 
+For a single-host process crash drill, install the RustFS executable on
+`PATH`, choose an existing scratch directory and leave loopback ports
+7100–7108 and 8080–8082 free. Run from the repository root.
+
+```sh
+cargo build --locked -p cellar-main --bin cellar-perf-cell-group
+python3 tools/multi-raft/facet_process.py --scratch "$HOME/Workspace/CrabBuild"
+```
+
+Each profile starts a private RustFS instance and three independent voters.
+It writes 288 distinct 4 KiB rows, upgrades the ledger, kills the leader after
+acknowledgement, checks the retry receipt, and writes through the new class on
+the successor. It restarts all voters from retained disks after killing them
+and verifies the child rows and nested generations on each. The JSON output
+records the binary digest and observed profiles. Temporary state and credentials
+are removed on exit. Use the separate fenced disaster drill for disk loss.
+
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
 fresh output directory for each run. The workload uses public

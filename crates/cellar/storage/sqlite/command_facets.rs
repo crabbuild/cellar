@@ -335,7 +335,24 @@ pub(crate) fn set_alarm(authority: &RaftStorageAuthority, due: Option<i64>) -> R
     })
 }
 
+pub(crate) fn upgrade(
+    authority: &RaftStorageAuthority,
+    path: &[&str],
+    expected: (&str, &[u8], &[u8; 32]),
+    replacement: (&str, &[u8], &[u8; 32]),
+) -> Result<()> {
+    let frame = idle_subtree(authority, path)?;
+    let connection = frame.connection()?;
+    raft_facets::upgrade(&connection, path, expected, replacement)
+}
+
 pub(crate) fn delete(authority: &RaftStorageAuthority, path: &[&str]) -> Result<()> {
+    let frame = idle_subtree(authority, path)?;
+    let connection = frame.connection()?;
+    raft_facets::delete(&connection, path).map(drop)
+}
+
+fn idle_subtree(authority: &RaftStorageAuthority, path: &[&str]) -> Result<Rc<CommandFrame>> {
     let frame = admitted(authority)?;
     writable()?;
     ensure!(
@@ -350,8 +367,7 @@ pub(crate) fn delete(authority: &RaftStorageAuthority, path: &[&str]) -> Result<
         }),
         CommandFailure::Unavailable
     );
-    let connection = frame.connection()?;
-    raft_facets::delete(&connection, path).map(drop)
+    Ok(frame)
 }
 
 pub(crate) struct Savepoint {
@@ -461,6 +477,7 @@ pub(crate) fn start(
     authority: &RaftStorageAuthority,
     path: &[&str],
     generation: u64,
+    binding: &[u8; 32],
 ) -> Result<Permit> {
     let frame = admitted(parent)?;
     let mut children = frame.children.borrow_mut();
@@ -479,6 +496,12 @@ pub(crate) fn start(
     let (edit, database) = raft_facets::begin(&*frame.connection()?, &names)?;
     ensure!(
         database.generation() == generation,
+        CommandFailure::Unavailable
+    );
+    // An upgrade can change the factory without changing the generation.
+    // Never run a cached instance against a rolled-back implementation.
+    ensure!(
+        database.factory_digest()? == *binding,
         CommandFailure::Unavailable
     );
     let connection = database.into_connection();

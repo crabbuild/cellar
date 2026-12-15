@@ -27,9 +27,13 @@ The materialized image digest and the immutable extent root both commit to
 the directory and child bytes through the parent SQLite pages. Each directory
 row also binds the exact path, generation and image bytes to a digest. Apply
 and recovery check the directory, ancestor closure and child SQLite health
-before publishing the image. The directory allows 64 children, 1 MiB per
+before publishing the image. The directory allows 64 children, 2 MiB per
 child and 8 MiB of child images per parent, within the existing parent image
-and command limits.
+and command limits. Count the full SQLite file, including indexes, startup
+properties and free pages, against the child limit. The revised directory
+constraint and guest deployment digests require a fresh cutover from the
+earlier development format. Existing directories with the 1 MiB constraint
+fail schema verification. There is no automatic conversion.
 
 ## Mutation and custody
 
@@ -89,50 +93,91 @@ To prove the entire image, call parent
 `Storage::sync()` after the facet returns. An interrupted parent follows the
 same [receipt and settlement contract](unfinished-invocations.md).
 
+## Changing an implementation
+
+Register both implementations in the same parent deployment. From the
+parent command, call `context.facets()?.upgrade(&context, name, expected,
+replacement)?` with classes obtained from `context.exported_cell_class`.
+Apply `with_props` when the binding includes properties. The command checks
+the stored class, encoded properties and registered schema digest before
+rewriting the binding. The expected binding is a comparison of current
+values. It cannot distinguish two identical bindings separated by a change.
+
+The operation requires an existing idle subtree. It retains the child's
+identity, generation, SQLite pages, descendant databases and pending alarm.
+The old handles, descendant instances and leases retire. Reopen using the
+new class and properties with the original id. Cached instances must match
+both generation and binding digest on entry. A parent rollback discards the
+staged change. Constructor execution is lazy, so an application that needs
+to verify the replacement before commit should call it and propagate failure
+from the parent command. Supply an implementation that understands the
+existing schema. This operation does not migrate application tables, change
+the deployment digest or replace the parent class.
+
 ## JavaScript and Python cells
 
-The user decided on 2026-12-06 that JavaScript and Python cells get facets
-rather than a typed refusal. Language facets reuse the native manager above;
-the adapters add a declaration, three guest operations and a facade.
+Register the child with `Source::cell_events` and then
+`Source::shared_facet(parent, child, schema_digest)`. Use `EventKind::Fetch`,
+`EventKind::FacetRpc` or both, plus optional `EventKind::Alarm`. The child
+has no independently routable namespace. The runtime, child class, schema,
+handlers and dynamic policy enter the parent's deployment contract.
 
-- **Declaration.** `Source::shared_facet(parent, child, schema_digest)` lets a
-  shared class open a registered class as a facet. The child registers only a
-  fetch handler and is not itself shared, so it has no namespace, alarms,
-  sessions, filesystem or typed RPC. `cellar-guest` turns each declaration
-  into `RaftClass::facet_class`, with a digest that binds the runtime, bridge
-  format, child class name and schema digest into the parent's deployment
-  contract. The adapter's ordinary cell factory constructs the child from its
-  facet identity.
-- **Operations.** `facet.get` validates the name, class, optional literal id
-  and optional object props, then calls `Facets::get` with a startup callback
-  that resolves `exported_cell_class` and applies the props. It returns an
-  invocation-scoped handle, at most 64 per invocation. `facet.fetch` sends a
-  buffered request through the handle's native `Facet::fetch`. `facet.abort`
-  and `facet.delete` call the native lifecycle by name. All four are
-  mutations. A handle opened before an abort or delete refuses with
-  `FacetAborted`, as a native stub does. A Fleet language cell refuses every
-  facet operation with `UnsupportedCapability`.
-- **Child turns.** An adapter binds each operation to its invocation through
-  `Context::invocation_authority`, which captures the command's dispatch
-  permit. A child runs inside its parent's poll and cannot capture one, so
-  for a facet authority the check instead requires the polled child of that
-  invocation, the parent's current fence and its unexpired original
-  deadline. A child's RPC budget inherits that deadline. Neither path grants
-  the child a dispatch permit.
-- **Facades.** JavaScript exposes `ctx.facets.get(name, startup)`,
-  `abort(name, reason)` and `delete(name)`, and Python exposes the same through
-  `ctx.facets`. `startup` is `{class, id?, props?}` or a function returning
-  one. The facade opens the child on the first fetch, so `get` needs no await.
-- **Not offered.** Language children do not receive untyped facet RPC, child
-  alarms, `Storage::sync()` checkpoints or streamed facet responses. Those
-  remain native-only until a guest contract is designed.
+- `ctx.facets.get(name, startup)` accepts a declaration with `class`, optional
+  string `id` and optional object `props`, or a function returning it. The
+  first fetch or RPC opens the child. An invocation can open 64 handles.
+- `await handle.fetch(request)` buffers both directions.
+  `await handle.rpc("seed", 37)` calls `facet_rpc(event, ctx)` with
+  `{"method":"seed","args":[37]}`. The method contains 1 to 128 UTF-8 bytes.
+  Arguments and the result are owned JSON values. Dispatch inside the handler
+  and reject unknown methods. This route has no external RPC service or leases.
+- With an alarm handler, JavaScript can use
+  `await ctx.storage.apply({alarm_at_ms: (await ctx.now()) + 1000})` and Python
+  can use `await ctx.storage.set_alarm(await ctx.now_ms() + 1000)`.
+  Declare `alarm(event, ctx)` on the child. The adapter enables durable callbacks
+  on the parent even when only a child has alarms.
+- `await ctx.facets.upgrade(name, expected, replacement)` takes two declarations
+  containing class and optional props. Omit id. A class supporting alarms
+  requires an alarm-capable replacement. Upgrade, abort and delete invalidate
+  open handles with `FacetAborted`. A fresh get reopens the child.
+- The native manager polls the child under the parent command's deadline
+  and fence. A child receives no dispatch permit. Fleet language cells refuse
+  facet operations with `UnsupportedCapability`. Child checkpoints and response
+  streams remain native-only.
 
-`crates/cellar-javascript/tests/shared_facets.rs` and
-`crates/cellar-python/tests/shared_facets.rs` exercise nested children,
-rollback of a failed child, abort with a stale handle, delete and recreate,
-an undeclared class and a leader move on native RF3 voters, through the
-[shared facet scenario](../../../../crates/cellar-javascript/tests/support/shared_facets.rs).
-These in-process runs do not qualify the acceptance steps below.
+### Runtime-loaded JavaScript
+
+The embedded V8 host may call
+`source.dynamic_facet("Parent", schema_digest, approved_hashes, events)?`
+once after registering the shared parent. Reserve the class name
+`DynamicFacet`. Supply 1 to 64 distinct SHA-256 digests of reviewed UTF-8
+class expressions. The digest set is sorted before hashing the deployment
+contract. Include every allowed version in advance. The Node backend refuses
+this registration.
+
+```js
+const first = { class: "DynamicFacet", props: { source: reviewedV1 } };
+const next = { class: "DynamicFacet", props: { source: reviewedV2 } };
+await ctx.facets.get("plugin", first).rpc("add", 6);
+await ctx.facets.upgrade("plugin", first, next);
+const value = await ctx.facets.get("plugin", next).rpc("add", 2);
+```
+
+The source is part of the replicated startup properties. Keep it free of
+secrets. The adapter checks exact source bytes at admission and reconstruction,
+with a 256 KiB ceiling and the usual properties, bridge and image limits.
+Each event starts a separate V8 isolate with a fresh heap, the configured
+engine limits and watchdog. Store durable data in SQLite. The bridge permits
+child KV reads and batches, SQL, alarm reads and the clock. It denies parent
+bindings, nested facets and other host operations. Reviewed code shares the
+host process and its failure domain. Do not use this facility to run hostile
+tenant code. The approval check authenticates source bytes and does not
+validate handler behavior.
+
+The JavaScript and Python [shared scenario](../../../../crates/cellar-javascript/tests/support/shared_facets.rs)
+exercises nested writes, rollback, abort, delete, stale handles, RPC, upgrades,
+alarms and leader transfer. The [V8 test](../../../../crates/cellar-javascript/tests/shared_facets.rs)
+also checks source admission, isolated globals, denied host operations and
+delivery of a pending alarm by the upgraded class after transfer. These tests run RF3 inside one process.
 
 ## Movement, recovery and acceptance
 
@@ -149,3 +194,40 @@ their child bytes after a later deletion.
    RustFS, and verify all three recovered voters again after retained restart.
 3. Case 12 also tracks the complete public primitive inventory, cutover and
    other ephemeral adapter regressions.
+
+### Local process evidence
+
+The [process drill](../../../../tools/multi-raft/facet_process.py) ran on one
+Mac with three independent voter processes and a private RustFS 1.0.0-rc.1
+server. The development voter executable built from the working tree based on
+`10c59417b` had SHA-256
+`16d56dab86fa141e4dce1e381d404f54d172e2eb942eab8da48273a8b9b57f86`.
+See the [reproduction commands](../../../../tools/multi-raft/README.md).
+
+| Image | Minimum | Killed leader → successor | Verified retries | Recovered voters | Payload bytes |
+| --- | --- | --- | ---: | ---: | ---: |
+| Materialized | Quorum | 1 → 3 | 2 | 3 | 1,179,648 |
+| Materialized | S3 | 1 → 3 | 2 | 3 | 1,179,648 |
+| Extents | Quorum | 1 → 3 | 2 | 3 | 1,179,648 |
+| Extents | S3 | 1 → 3 | 2 | 3 | 1,179,648 |
+
+Each first command stored 288 distinct 4 KiB rows and upgraded the ledger.
+After SIGKILL of the acknowledging leader, the successor replayed the first
+receipt and wrote the second entry using the replacement. The drill killed
+all three processes, reopened retained disks and replayed the second receipt.
+Each retry matched the original result, version and durability fields with
+no increase in the leader's handler count. All replicas returned parent
+value 2, ledger generation 1 with `1:balance|2:upgraded`, nested generation
+2 with `1:entries|2:entries`, and the expected payload rows.
+
+These are native process and storage checks on loopback. They do not certify
+independent machines, managed cloud storage, host loss, fleet cutover, or
+capacity under load. The cluster retained its voter disks during this drill.
+
+Separately, the existing
+[`rustfs_facets_survive_fenced_all_voter_disk_loss` test](../../../../crates/cellar/tests/native_cell_groups_archive.rs)
+passed with an isolated RustFS instance in both image modes. It restores a
+fresh group from the archive and checks nested child history, receipt replay,
+retained restart and generation changes after deletion. This in-process
+test uses the registered SQL workload. The larger upgraded ledger above
+was exercised in the independent process drill.

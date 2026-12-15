@@ -54,7 +54,14 @@ enum EntryState {
     Aborted(Arc<StructuredValue>),
 }
 
+enum Transition<'a> {
+    Abort,
+    Delete,
+    Upgrade(&'a Class, &'a Class),
+}
+
 struct Opened {
+    binding: [u8; 32],
     generation: u64,
     class: String,
     identity: FacetContext,
@@ -308,6 +315,22 @@ impl Manager {
         })
     }
 
+    pub(super) fn upgrade(
+        &self,
+        context: &Context,
+        name: &str,
+        expected: Class,
+        replacement: Class,
+    ) -> Result<()> {
+        let reason = StructuredValue::from_json(serde_json::json!("Facet was upgraded."))?;
+        self.transition(
+            context,
+            name,
+            reason,
+            Transition::Upgrade(&expected, &replacement),
+        )
+    }
+
     pub(super) fn lifecycle(
         &self,
         context: &Context,
@@ -315,40 +338,83 @@ impl Manager {
         reason: StructuredValue,
         delete: bool,
     ) -> HandlerFuture<()> {
-        let result = (|| {
-            let (authority, root) = self.authority(context)?;
-            let path = self.path(name.into())?;
-            let names: Vec<_> = path.iter().map(String::as_str).collect();
-            let state = root.shared_facets.get_or_init(Arc::default);
-            let retired = {
-                let mut entries = state.entries.lock().unwrap();
-                if delete {
-                    ensure!(
-                        !entries
-                            .iter()
-                            .any(|(entry_path, entry)| entry_path.starts_with(&path)
-                                && entry.busy.load(Ordering::Acquire)),
-                        CommandFailure::Unavailable
-                    );
+        let result = self.transition(
+            context,
+            name,
+            reason,
+            if delete {
+                Transition::Delete
+            } else {
+                Transition::Abort
+            },
+        );
+        Box::pin(async move { result })
+    }
+
+    fn transition(
+        &self,
+        context: &Context,
+        name: &str,
+        reason: StructuredValue,
+        operation: Transition<'_>,
+    ) -> Result<()> {
+        let (authority, root) = self.authority(context)?;
+        let path = self.path(name.into())?;
+        let names: Vec<_> = path.iter().map(String::as_str).collect();
+        let state = root.shared_facets.get_or_init(Arc::default);
+        let retired = {
+            let mut entries = state.entries.lock().unwrap();
+            if !matches!(operation, Transition::Abort) {
+                ensure!(
+                    !entries
+                        .iter()
+                        .any(|(entry_path, entry)| entry_path.starts_with(&path)
+                            && entry.busy.load(Ordering::Acquire)),
+                    CommandFailure::Unavailable
+                );
+                if let Transition::Upgrade(old, new) = operation {
+                    let factories = root
+                        .facet_factories
+                        .get()
+                        .ok_or(CommandFailure::Unavailable)?;
+                    let schema = |class: &Class| -> Result<[u8; 32]> {
+                        ensure!(
+                            class
+                                .shared
+                                .as_ref()
+                                .is_some_and(|token| token.0.ptr_eq(&Arc::downgrade(factories))),
+                            CommandFailure::UnsupportedCapability
+                        );
+                        Ok(factories
+                            .get(&class.name)
+                            .ok_or(CommandFailure::UnsupportedCapability)?
+                            .0)
+                    };
+                    sql::upgrade(
+                        authority,
+                        &names,
+                        (&old.name, &old.props, &schema(old)?),
+                        (&new.name, &new.props, &schema(new)?),
+                    )?;
+                } else {
                     sql::delete(authority, &names)?;
                 }
-                let paths: Vec<_> = entries
-                    .keys()
-                    .filter(|entry| entry.starts_with(&path))
-                    .cloned()
-                    .collect();
-                paths
-                    .into_iter()
-                    .filter_map(|path| entries.remove(&path))
-                    .collect::<Vec<_>>()
-            };
-            let reason = Arc::new(reason);
-            for entry in retired {
-                entry.retire(reason.clone());
             }
-            Ok(())
-        })();
-        Box::pin(async move { result })
+            let paths: Vec<_> = entries
+                .keys()
+                .filter(|entry| entry.starts_with(&path))
+                .cloned()
+                .collect();
+            paths
+                .into_iter()
+                .filter_map(|path| entries.remove(&path))
+                .collect::<Vec<_>>()
+        };
+        let reason = Arc::new(reason);
+        for entry in retired {
+            entry.retire(reason.clone());
+        }
+        Ok(())
     }
 }
 
@@ -471,7 +537,13 @@ impl Handle {
                 if sql::generation(authority, &names)? != Some(opened.generation) {
                     return Err(CommandFailure::Unavailable.into());
                 }
-                let permit = sql::start(authority, &child_authority, &names, opened.generation)?;
+                let permit = sql::start(
+                    authority,
+                    &child_authority,
+                    &names,
+                    opened.generation,
+                    &opened.binding,
+                )?;
                 (opened, permit, false)
             }
             Err(start) => {
@@ -479,14 +551,14 @@ impl Handle {
                     .facet_factories
                     .get()
                     .ok_or(CommandFailure::UnsupportedCapability)?;
-                let (startup, generation) = if let Some(start) = start {
+                let (startup, generation, binding) = if let Some(start) = start {
                     let startup = self.startup(&parent, factories, start).await?;
                     let (schema, _) = factories
                         .get(&startup.class)
                         .ok_or(CommandFailure::UnsupportedCapability)?;
-                    let generation =
-                        sql::enroll(authority, &names, &startup, &startup.digest(schema))?;
-                    (startup, generation)
+                    let digest = startup.digest(schema);
+                    let generation = sql::enroll(authority, &names, &startup, &digest)?;
+                    (startup, generation, digest)
                 } else {
                     let generation =
                         sql::generation(authority, &names)?.ok_or(CommandFailure::Unavailable)?;
@@ -498,13 +570,13 @@ impl Handle {
                         startup.digest(schema) == digest,
                         CommandFailure::CorruptState
                     );
-                    (startup, generation)
+                    (startup, generation, digest)
                 };
                 let (_, factory) = factories
                     .get(&startup.class)
                     .ok_or(CommandFailure::UnsupportedCapability)?;
                 let scope = self.scope(&parent, authority, &names, generation)?;
-                let permit = sql::start(authority, &child_authority, &names, generation)?;
+                let permit = sql::start(authority, &child_authority, &names, generation, &binding)?;
                 let facet = FacetContext {
                     id: cellar_native::clone::decode(&startup.identity)?,
                     props: cellar_native::clone::decode(&startup.props)?,
@@ -523,6 +595,7 @@ impl Handle {
                     .ok_or(CommandFailure::CorruptState)?;
                 let cell = sql::construct(&permit, || factory(constructor, &identity))?;
                 let opened = Arc::new(Opened {
+                    binding,
                     generation,
                     class: startup.class,
                     identity: facet,

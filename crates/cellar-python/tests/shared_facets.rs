@@ -26,7 +26,11 @@ fn qualify(_: &str) -> Result<()> {
     let source = Source::new(include_str!("shared_facets.py"), "shared_facets.py")
         .events([EventKind::Fetch])
         .cell_events("Parent", [EventKind::Fetch])
-        .cell_events("Ledger", [EventKind::Fetch])
+        .cell_events(
+            "Ledger",
+            [EventKind::Fetch, EventKind::FacetRpc, EventKind::Alarm],
+        )
+        .cell_events("Replacement", [EventKind::FacetRpc, EventKind::Alarm])
         .shared_cell(
             "Parent",
             SharedCell {
@@ -35,6 +39,7 @@ fn qualify(_: &str) -> Result<()> {
                 initializer: String::new(),
             },
         )?
+        .shared_facet("Parent", "Replacement", [83; 32])?
         .shared_facet("Parent", "Ledger", [54; 32])?;
     // SAFETY: this standalone test initializes CPython once on its main thread.
     let report = unsafe {

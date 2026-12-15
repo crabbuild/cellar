@@ -39,6 +39,8 @@ pub enum EventKind {
     /// Native cell RPC, with structured arguments and results.
     #[serde(rename = "cell_rpc")]
     CellRpc,
+    #[serde(rename = "facet_rpc")]
+    FacetRpc,
     Alarm,
     Queue,
     Scheduled,
@@ -56,6 +58,7 @@ impl EventKind {
             Self::Fetch => "fetch",
             Self::WorkerRpc => "worker_rpc",
             Self::CellRpc => "cell_rpc",
+            Self::FacetRpc => "facet_rpc",
             Self::Alarm => "alarm",
             Self::Queue => "queue",
             Self::Scheduled => "scheduled",
@@ -88,10 +91,14 @@ pub struct Source {
     /// Typed RPC registrations in call order, replayed into the shared-group
     /// Registry so that both catalogs hold the same contracts.
     rpc_registrations: Vec<RpcRegistration>,
-    shared: std::collections::BTreeMap<String, SharedCell>,
+    pub(crate) shared: std::collections::BTreeMap<String, SharedCell>,
+    #[cfg(feature = "embed")]
+    pub(crate) dynamic_events: Vec<EventKind>,
+    pub(crate) restricted_facet: bool,
+    pub(crate) approved: Option<cellar_guest::facets::Approved>,
     shared_sse: std::collections::BTreeSet<String>,
     /// Facet classes each shared parent may open, in declaration order.
-    shared_facets: std::collections::BTreeMap<String, Vec<shared::FacetClass>>,
+    pub(crate) shared_facets: std::collections::BTreeMap<String, Vec<shared::FacetClass>>,
     raft_primitives: bool,
 }
 
@@ -120,6 +127,10 @@ impl Source {
             rpc: Catalog::new(),
             rpc_registrations: Vec::new(),
             shared: Default::default(),
+            #[cfg(feature = "embed")]
+            dynamic_events: Vec::new(),
+            restricted_facet: false,
+            approved: None,
             shared_sse: Default::default(),
             shared_facets: Default::default(),
             raft_primitives: false,
@@ -225,7 +236,7 @@ impl Source {
     }
 
     /// Let shared class `parent` open registered class `child` as a facet. The
-    /// child must register only a fetch handler and is not itself shared: its
+    /// child may register Fetch, FacetRpc and Alarm handlers. Its
     /// database lives inside each parent's replicated image. Change
     /// `schema_digest` whenever the child's SQL schema or stored formats change.
     pub fn shared_facet(
@@ -242,11 +253,19 @@ impl Source {
             self.classes.iter().any(|name| name == child),
             "facet class must be registered first"
         );
+        let handlers = self
+            .cell_events
+            .get(child)
+            .ok_or_else(|| anyhow::anyhow!("missing facet handlers"))?;
         self.shared_facets
             .entry(parent.into())
             .or_default()
             .push(shared::FacetClass {
                 class: child.into(),
+                fetch: handlers.contains(&EventKind::Fetch),
+                alarm: handlers.contains(&EventKind::Alarm),
+                rpc: handlers.contains(&EventKind::FacetRpc),
+                dynamic: false,
                 schema_digest,
             });
         Ok(self)
@@ -291,7 +310,8 @@ impl Source {
                         EventKind::WebSocketClose => events.websocket_close = true,
                         // A shared class declares each operation in advance;
                         // untyped cell RPC dispatches any method name.
-                        EventKind::CellRpc
+                        EventKind::FacetRpc
+                        | EventKind::CellRpc
                         | EventKind::WorkerRpc
                         | EventKind::Queue
                         | EventKind::Scheduled => anyhow::bail!(
@@ -333,16 +353,22 @@ impl Source {
                 "a source in shared-group mode cannot declare Fleet class {class}"
             );
         }
-        // A facet child runs only through its parent's fetch: it has no
-        // namespace, so it cannot receive alarms, sessions or typed RPC.
         for facet in self.shared_facets.values().flatten() {
+            if facet.dynamic {
+                ensure!(
+                    !self.classes.contains(&facet.class),
+                    "dynamic class name already registered"
+                );
+                continue;
+            }
             ensure!(
                 !self.shared.contains_key(&facet.class)
                     && !self.filesystems.contains_key(&facet.class)
                     && !self.rpc.classes().any(|class| class == facet.class)
-                    && self.cell_events.get(&facet.class).map(Vec::as_slice)
-                        == Some(&[EventKind::Fetch][..]),
-                "facet class {} must register only a fetch handler",
+                    && self.cell_events.get(&facet.class).is_some_and(
+                        |events| facet.matches(events.iter().map(|event| event.name()))
+                    ),
+                "facet class {} requires Fetch or FacetRpc and may also declare Alarm",
                 facet.class
             );
         }
@@ -484,6 +510,7 @@ impl Source {
 pub struct JavaScriptApplication {
     pub(crate) runtime: Arc<Runtime>,
     source: Arc<Source>,
+    alarm_classes: Arc<std::collections::BTreeSet<String>>,
     rpc_sessions: Arc<crate::rpc_sessions::Registry>,
     /// Shared-group classes and their configuration admission. Cells and the
     /// application handler that the Registry owns use a proxy without it, so
@@ -497,8 +524,21 @@ impl JavaScriptApplication {
         source: Source,
         backend: shared::Backend,
     ) -> Result<Self> {
+        ensure!(
+            source.approved.is_none() || backend == shared::Backend::JavaScriptV8,
+            "dynamic facets require the embedded V8 backend"
+        );
         let proxy = Arc::new(Self {
             runtime,
+            alarm_classes: Arc::new(
+                source
+                    .shared_facets
+                    .values()
+                    .flatten()
+                    .filter(|facet| facet.alarm)
+                    .map(|facet| facet.class.clone())
+                    .collect(),
+            ),
             source: Arc::new(source),
             rpc_sessions: Default::default(),
             raft: None,
@@ -507,8 +547,20 @@ impl JavaScriptApplication {
             None
         } else {
             let cells = proxy.clone();
-            let factory: shared::Factory =
-                Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
+            let factory: shared::Factory = Arc::new(move |_context, identity| {
+                #[cfg(feature = "embed")]
+                if identity.class == cellar_guest::facets::DYNAMIC_CLASS {
+                    if let Some(approved) = &cells.source.approved {
+                        return crate::dynamic::DynamicCell::create(
+                            _context,
+                            cells.runtime.clone(),
+                            approved,
+                            cells.source.dynamic_events.clone(),
+                        );
+                    }
+                }
+                Self::cell(cells.clone(), identity, true)
+            });
             let handler = proxy.clone();
             let registry = shared::registry_with_bindings(
                 backend,
@@ -524,12 +576,13 @@ impl JavaScriptApplication {
         Ok(Self {
             runtime: proxy.runtime.clone(),
             source: proxy.source.clone(),
+            alarm_classes: proxy.alarm_classes.clone(),
             rpc_sessions: proxy.rpc_sessions.clone(),
             raft,
         })
     }
 
-    fn cell(
+    pub(crate) fn cell(
         application: Arc<Self>,
         identity: &CellIdentity,
         shared: bool,
@@ -575,7 +628,8 @@ impl JavaScriptApplication {
         cell: Option<(u64, String, Life)>,
         mut state: State,
     ) -> Result<Output> {
-        if matches!(&event, Invocation::CellRpc { method, .. } if method == crate::rpc_sessions::METHOD)
+        if context.facet().is_none()
+            && matches!(&event, Invocation::CellRpc { method, .. } if method == crate::rpc_sessions::METHOD)
         {
             let Invocation::CellRpc { args, .. } = event else {
                 anyhow::bail!("invalid delegate event")
@@ -637,6 +691,12 @@ impl JavaScriptApplication {
         reply: Option<crate::lifetime::Reply>,
     ) -> Result<Output> {
         let mut state = state;
+        state.facets.approved = self.source.approved.clone();
+        state.facets.alarm_classes = Some(self.alarm_classes.clone());
+        state.facet_alarms = context.facet().is_some()
+            && self
+                .source
+                .supports(cell.as_ref().map(|cell| cell.1.as_str()), "alarm");
         state.containers = self.source.containers.session();
         state.container_bindings = self.source.container_bindings.sessions();
         let state = Arc::new(state);
@@ -662,6 +722,9 @@ impl JavaScriptApplication {
             )
         } else {
             match event {
+                Invocation::CellRpc { method, args } if context.facet().is_some() => {
+                    ("facet_rpc", cellar_guest::facets::rpc_event(method, args)?)
+                }
                 Invocation::CellRpc { method, args }
                     if context.identity().is_some_and(|identity| {
                         !self
@@ -834,9 +897,20 @@ impl JavaScriptApplication {
                     name,
                     synchronous,
                     ..
-                } if state.shared
-                    && (shared::refuses_with_bindings(&name, &self.source.container_bindings)
-                        || (name == "websocket.connect"
+                } if (self.source.restricted_facet
+                    && !matches!(
+                        name.as_str(),
+                        "storage.read"
+                            | "storage.apply"
+                            | "storage.sql"
+                            | "alarm.get"
+                            | "clock.now"
+                    ))
+                    || state.shared
+                        && (shared::refuses_with_bindings(
+                            &name,
+                            &self.source.container_bindings,
+                        ) || (name == "websocket.connect"
                             && !self.source.supports(class.as_deref(), "websocket_open"))) =>
                 {
                     // Refused before dispatch, so this operation affected nothing.
@@ -1248,6 +1322,8 @@ impl JavaScriptApplication {
             values::output(context, &value, self.runtime.options.max_body_bytes)
                 .map(Output::Http)
                 .map_err(|_| anyhow::anyhow!("JavaScript response conversion failed"))
+        } else if kind == "facet_rpc" {
+            cellar_guest::facets::rpc_output(value)
         } else if kind == "worker_rpc" {
             cellar_guest::workers::service::output(value, self.runtime.options.max_body_bytes)
                 .map(Output::Bytes)
@@ -1393,6 +1469,7 @@ impl Application for JavaScriptApplication {
             Arc::new(Self {
                 runtime: self.runtime.clone(),
                 source: self.source.clone(),
+                alarm_classes: self.alarm_classes.clone(),
                 rpc_sessions: self.rpc_sessions.clone(),
                 raft: None,
             }),
