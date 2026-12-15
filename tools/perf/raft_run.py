@@ -75,6 +75,16 @@ def verify_workspace_settings(rows, report):
                 and resource.get('reuse_cell_writers') is reuse, 'workspace settings differ from node')
 
 
+def check_replica(cell, node, expected, code, reply):
+    # Never include tokens, user state or untrusted error text in a report.
+    scope = f'replica cell={cell} voter={node}'
+    require(code == 200, f'{scope} HTTP {code}')
+    require(reply.get('served_by') == node, f'{scope} wrong serving voter')
+    require(reply.get('state') == expected['state'], f'{scope} state mismatch')
+    index = reply.get('index')
+    require(type(index) is int and index >= expected['index'], f'{scope} behind required index {expected["index"]}')
+
+
 def drain_archive(profile, phase, layout, state, probe, progress):
     """Poll the largest acknowledgement in each group, then audit every cell."""
     began = time.monotonic()
@@ -866,7 +876,7 @@ def run(args, profile, build, docker, cpus, memory):
             for ordinal in members(cell, node_count, layout):
                 member = ordinal - 1
                 code, reply = send(cell, 'query', {'consistency': 'at-least'}, {'min_version': expected['version_token']}, member=member)
-                require(code == 200 and reply['state'] == expected['state'] and reply['index'] >= expected['index'] and reply['served_by'] == member+1, 'replica state or version mismatch')
+                check_replica(cell, member+1, expected, code, reply)
                 replicas.append({'cell': cell, 'node': member+1, 'response': reply})
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()

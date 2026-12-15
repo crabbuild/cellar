@@ -758,7 +758,11 @@ impl Images {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let prepare = if deferred {
-                    NodeExtentStore::prepare_deferred_image_root
+                    // The private preparation and then PendingCell own a live
+                    // pin until exact settlement. A new preview needs no
+                    // independent retention entry. Committed apply rechecks
+                    // the image, holds its own pin and binds its sync barrier.
+                    NodeExtentStore::prepare_deferred_transient_image_root
                 } else {
                     NodeExtentStore::prepare_image_root
                 };

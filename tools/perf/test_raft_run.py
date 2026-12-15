@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -24,6 +24,18 @@ from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest
 class Profiles(unittest.TestCase):
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
+
+    def test_replica_gate_identifies_the_failed_check_without_exposing_payloads(self):
+        expected = {'index': 20, 'state': 8}
+        valid = dict(expected, served_by=3)
+        check_replica(3, 3, expected, 200, valid)
+        for code, reply, reason in [(503, {'error': 'private'}, 'HTTP 503'),
+                                    (200, dict(valid, served_by=2), 'wrong serving voter'),
+                                    (200, dict(valid, state='private'), 'state mismatch'),
+                                    (200, dict(valid, index=19), 'behind required index 20')]:
+            with self.assertRaisesRegex(ValueError, 'cell=3 voter=3 ' + reason) as error:
+                check_replica(3, 3, expected, code, reply)
+            self.assertNotIn('private', str(error.exception))
 
     def test_archive_poll_uses_highest_index_and_audits_every_cell(self):
         layout = Layout(6, 3, 'Workload')

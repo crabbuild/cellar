@@ -200,3 +200,36 @@ fn received_images_share_a_barrier_and_refuse_a_failed_sync() {
         }
     }
 }
+
+#[test]
+fn deferred_private_preview_stays_pinned_through_apply_and_retirement() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let store = &fixture.store;
+    store.retain_only(&[base.reference()]).unwrap();
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let encoded = delta(&before, &after, 4096, 2, false);
+    let update = fixture.update(&base, &encoded, &after, 2, false);
+    let preview = store
+        .prepare_deferred_transient_image_root(
+            Some(&base),
+            &update,
+            &ApplyLimits::default(),
+            &mut buffer,
+        )
+        .unwrap()
+        .image;
+    assert_eq!(store.reclaim(4096).unwrap(), 0);
+    let applied = store
+        .recheck_image_root(preview.manifest().clone(), &mut buffer)
+        .unwrap();
+    store.barrier().unwrap().settle().unwrap();
+    store.retire_preview(&preview).unwrap();
+    drop(preview);
+    assert_eq!(store.reclaim(4096).unwrap(), 0);
+    fixture.query(&applied, 8);
+    drop(applied);
+    assert!(store.reclaim(4096).unwrap() > 0);
+    fixture.query(&base, 7);
+}
