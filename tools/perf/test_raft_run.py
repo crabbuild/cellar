@@ -30,6 +30,7 @@ class Profiles(unittest.TestCase):
         valid = dict(expected, served_by=3)
         check_replica(3, 3, expected, 200, valid)
         for code, reply, reason in [(503, {'error': 'private'}, 'HTTP 503'),
+                                    (503, {'error': 'Deadline private'}, 'HTTP 503 .*Deadline'),
                                     (200, dict(valid, served_by=2), 'wrong serving voter'),
                                     (200, dict(valid, state='private'), 'state mismatch'),
                                     (200, dict(valid, index=19), 'behind required index 20')]:

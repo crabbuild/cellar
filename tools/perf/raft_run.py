@@ -78,7 +78,11 @@ def verify_workspace_settings(rows, report):
 def check_replica(cell, node, expected, code, reply):
     # Never include tokens, user state or untrusted error text in a report.
     scope = f'replica cell={cell} voter={node}'
-    require(code == 200, f'{scope} HTTP {code}')
+    if code != 200:
+        message = str(reply.get('error', '')) if isinstance(reply, dict) else ''
+        kind = next((key for key in ('Deadline', 'Timeout', 'Overloaded', 'Unavailable', 'NotReady', 'Closed')
+                     if key in message), 'unclassified')
+        raise ValueError(f'{scope} HTTP {code} ({kind})')
     require(reply.get('served_by') == node, f'{scope} wrong serving voter')
     require(reply.get('state') == expected['state'], f'{scope} state mismatch')
     index = reply.get('index')
@@ -871,16 +875,38 @@ def run(args, profile, build, docker, cpus, memory):
         report['performance'] = phases(measurements, bool(profile['timing']['warmup_seconds']), node_count)
         report['kernel'] = analyze_kernel(kernel, report)
         report['memory_objectives_met'] = all(row['memory_objective_met'] for row in report['kernel']['measurement'])
+        # The full replica audit issues three extra reads per cell. On
+        # balanced healthy runs start the archive clock before those reads,
+        # so the archive gets no unmeasured head start and both drains are
+        # observable independently. Keep fault recovery ordering unchanged.
+        archive_first = args.scenario == 'healthy' and profile.get('cell_schedule') == 'balanced'
+        report['archive_before_replica_audit'] = archive_first
+        archive_failure = None
+        if archive_first:
+            try:
+                report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
+            except ValueError as error:
+                archive_failure = error
+                report['final_archive_failure'] = str(error)
         replicas = []
         for cell, expected in state.items():
             for ordinal in members(cell, node_count, layout):
                 member = ordinal - 1
+                started = time.monotonic()
                 code, reply = send(cell, 'query', {'consistency': 'at-least'}, {'min_version': expected['version_token']}, member=member)
-                check_replica(cell, member+1, expected, code, reply)
+                try:
+                    check_replica(cell, member+1, expected, code, reply)
+                except ValueError:
+                    report['replica_failure'] = {'cell': cell, 'node': member+1, 'code': code,
+                                                 'verified': len(replicas), 'seconds': time.monotonic() - started}
+                    raise
                 replicas.append({'cell': cell, 'node': member+1, 'response': reply})
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()
-        report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
+        if archive_failure is not None:
+            raise archive_failure
+        if not archive_first:
+            report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
         if getattr(args, 'archive_observer', None) is not None:
             args.archive_observer.capture(lambda cell: request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token))
         report['store_recovery_verified_monotonic_seconds'] = time.monotonic()
