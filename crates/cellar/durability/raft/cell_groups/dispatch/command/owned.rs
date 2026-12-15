@@ -537,6 +537,7 @@ impl CellCommandInvocation {
         let mut writers = sql.writer_progress();
         let mut waited = false;
         let mut archive_waited = false;
+        let mut credit = None;
         loop {
             if self.expired()? {
                 return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded));
@@ -560,7 +561,7 @@ impl CellCommandInvocation {
             progress.borrow_and_update();
             writers.borrow_and_update();
             match self
-                .prepare_at(attempt, runtime, sql, options.clone())
+                .prepare_at(attempt, runtime, sql, options.clone(), credit.take())
                 .await
             {
                 Err(
@@ -603,7 +604,8 @@ impl CellCommandInvocation {
                         .map_err(CellDispatchError::execution)?;
                     let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
-                        self.wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
+                        credit = self
+                            .wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
                             .await?;
                     } else {
                         let timer = self
@@ -684,8 +686,15 @@ impl CellCommandInvocation {
         progress: &mut watch::Receiver<()>,
         writers: &mut watch::Receiver<()>,
         wake: u64,
-    ) -> Result<(), CellDispatchError> {
-        let mut released = std::pin::pin!(capacity.released());
+    ) -> Result<Option<SqlStageCredit>, CellDispatchError> {
+        // RPC and binding paths can wait on dependent work. They must not
+        // reserve SQL bytes while refreshing those dependencies.
+        let claim = matches!(self.admission_kind, CommandAdmission::Public)
+            && !self
+                .dispatcher
+                .class
+                .is_cell_rpc(&self.request.contract.operation);
+        let mut released = std::pin::pin!(capacity.retry(claim));
         // The caller rechecks the deadline and the estimate at the wake time.
         let mut timer = std::pin::pin!(self
             .dispatcher
@@ -703,10 +712,10 @@ impl CellCommandInvocation {
             // SQL credit. Keep this registered budget waiter across those wakes
             // rather than repeatedly reserving and refusing the same request.
             crate::asyncrt::select! {
-                _ = &mut released => return Ok(()),
+                credit = &mut released => return Ok(credit),
                 result = progress.changed() => result.map_err(|_| closed())?,
                 result = writers.changed() => result.map_err(|_| closed())?,
-                _ = &mut timer => return Ok(()),
+                _ = &mut timer => return Ok(None),
             }
         }
     }
