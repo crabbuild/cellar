@@ -23,6 +23,7 @@ pub(crate) use seed::{
 pub(crate) mod wire;
 use header::Header;
 pub use local::PreparedLocalCellGroupCheckpoint;
+pub(super) use local::{Candidates, Deferred};
 pub(crate) use prepared::persisted_marker;
 pub use prepared::PreparedCellGroupCheckpoint;
 pub use receive::CellGroupCheckpointReceiver;
@@ -167,6 +168,7 @@ pub struct CellGroupCheckpointPool {
     budget: Arc<Budget>,
     limits: CellGroupCheckpointLimits,
     archive_idle: super::archive::CacheEviction,
+    candidates: local::Candidates,
     capacity: super::archive::capacity::Capture,
 }
 
@@ -175,6 +177,7 @@ enum SourceRoot {
     Published,
     Retained,
     OwnerCurrent,
+    Candidate,
 }
 
 impl CellGroupCheckpointPool {
@@ -191,6 +194,7 @@ impl CellGroupCheckpointPool {
             budget: Budget::new(limits.max_retained_bytes, limits.max_sources),
             limits,
             archive_idle: super::archive::CacheEviction::default(),
+            candidates: local::Candidates::default(),
             capacity: super::archive::capacity::Capture::default(),
         })
     }
@@ -273,6 +277,24 @@ impl CellGroupCheckpointPool {
         self.capture_checked(group, root, SourceRoot::OwnerCurrent)
     }
 
+    /// Save only a current, fully durable local source. The archive gate
+    /// stays closed until separate verification reaches this prefix.
+    pub(super) fn defer(
+        &self,
+        group: &GroupLog<GroupHistory>,
+        root: &PreparedGroupManifest,
+    ) -> Result<Deferred> {
+        let source = self.capture_checked(group, root, SourceRoot::Candidate)?;
+        self.candidates.remember(source)
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<Permit> {
+        self.archive_idle.evict();
+        self.capacity
+            .acquire_with_candidates(&self.budget, bytes, Some(&self.candidates))
+            .ok_or(CellGroupCheckpointError::Busy)
+    }
+
     fn capture_checked(
         &self,
         group: &GroupLog<GroupHistory>,
@@ -288,17 +310,30 @@ impl CellGroupCheckpointPool {
         {
             return Err(CellGroupCheckpointError::Invalid("source root/owner"));
         }
-        let mut retained = STREAM_WORKSPACE
+        // A local-only candidate never builds or streams an extent chunk.
+        // Charge header, snapshot, decode scratch and metadata until eviction.
+        let workspace = if matches!(source, SourceRoot::Candidate) {
+            STREAM_WORKSPACE - EXTENT_BYTES as usize
+        } else {
+            STREAM_WORKSPACE
+        };
+        let mut retained = workspace
             .checked_add(root.reserved_bytes())
             .ok_or(CellGroupCheckpointError::Limit)?;
         let mut transfer = HEADER_LIMIT as u64;
+        let mut minimum = StreamMinimum::default();
         root.images.visit(&mut |_, leaf, pin, _, _| -> Result<()> {
+            // Every cell has one nonempty canonical page. Its exact encoded
+            // length is known only when streaming the verified tree.
+            minimum.add(1, self.limits.max_chunk_bytes)?;
+            minimum.add(leaf.geometry.length, self.limits.max_chunk_bytes)?;
             // Account even shared extent trees and inventory identities at a
             // conservative per-extent cost. Payloads remain in their stores.
             let extra = match pin {
                 CellImagePin::Extents(pin) => {
                     let count = pin.manifest().geometry().extent_count() as usize;
                     let encoded = pin.reference().encoded_length() as usize;
+                    minimum.add(encoded as u64, self.limits.max_chunk_bytes)?;
                     transfer = transfer
                         .checked_add(encoded as u64)
                         .ok_or(CellGroupCheckpointError::Limit)?;
@@ -321,11 +356,14 @@ impl CellGroupCheckpointPool {
         if transfer > self.limits.max_transfer_bytes {
             return Err(CellGroupCheckpointError::Limit);
         }
-        self.archive_idle.evict();
-        let reservation = self
-            .capacity
-            .acquire(&self.budget, retained)
-            .ok_or(CellGroupCheckpointError::Busy)?;
+        let reservation = if matches!(source, SourceRoot::Candidate) {
+            // Speculation must not evict another cut or retained archive proof.
+            self.budget
+                .acquire(retained)
+                .ok_or(CellGroupCheckpointError::Busy)?
+        } else {
+            self.reserve(retained)?
+        };
         let header = {
             let cache = group.read()?;
             let marker = root.marker();
@@ -378,7 +416,9 @@ impl CellGroupCheckpointPool {
             }
         };
         let encoded = header.encode()?;
+        minimum.add(encoded.len() as u64, self.limits.max_chunk_bytes)?;
         Ok(CellGroupCheckpoint {
+            minimum,
             group: group.clone(),
             root: root.clone(),
             header: encoded,
@@ -413,11 +453,34 @@ pub struct CellGroupCheckpointChunk<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Lower bounds only. Page sizes and per-extent fragmentation can increase
+/// them. No extra store reads or second traversal are needed to compute them.
+#[derive(Default)]
+pub(super) struct StreamMinimum {
+    pub bytes: u64,
+    pub fragments: u64,
+}
+
+impl StreamMinimum {
+    fn add(&mut self, bytes: u64, chunk: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or(CellGroupCheckpointError::Limit)?;
+        self.fragments = self
+            .fragments
+            .checked_add(bytes.div_ceil(chunk as u64))
+            .ok_or(CellGroupCheckpointError::Limit)?;
+        Ok(())
+    }
+}
+
 /// Non-cloneable admitted source. A dropped waiter must leave this value on its
 /// joined physical worker until streaming finishes. Borrows prevent parallel
 /// streams or retaining a chunk without copying it into separately charged work.
 /// Neither this source nor a successful stream grants install/vote authority.
 pub struct CellGroupCheckpoint {
+    pub(super) minimum: StreamMinimum,
     group: GroupLog<GroupHistory>,
     root: PreparedGroupManifest,
     header: Vec<u8>,

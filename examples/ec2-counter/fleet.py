@@ -15,10 +15,10 @@ from configure import policy
 
 
 class Fleet(Run):
-    def __init__(self, root):
+    def __init__(self, root, *, dense=False):
         self.root = root
         self.token = (root/'token').read_text().strip()
-        self.policy = policy((root/'bucket').read_text().strip())
+        self.policy = policy((root/'bucket').read_text().strip(), dense=dense)
         self.layout = Layout(self.policy['cells'], self.policy['cells_per_group'], 'Counter')
         self.report = dict(run_id=self.policy['owner'], layout=self.layout.json(5))
         self.hosts = {x['node']: x for x in
@@ -44,9 +44,10 @@ class Fleet(Run):
     def post(self, node, body):
         # BeginTopology reconciles a canonical retry before checking the
         # expected revision. A 503 can follow the committed catalog write.
+        timeout = 305 if body['action'] == 'Confirm' and len(self.layout.groups) > 10 else 35
         for attempt in range(2):
             code, reply = request(self.base(node), '/fleet', self.token, method='POST',
-                                  body=body, timeout=35)
+                                  body=body, timeout=timeout)
             if attempt or code != 503 or body['action'] != 'BeginTopology':
                 break
             print('reconciling unconfirmed BeginTopology with the saved request', flush=True)

@@ -353,3 +353,77 @@ fn ec2_extension_keeps_the_original_five_node_placement() -> Result<()> {
     ensure!(input.validate().is_err());
     Ok(())
 }
+
+#[test]
+fn ec2_dense_counter_requires_backing_for_all_replica_images() -> Result<()> {
+    let mut input = config();
+    input.ec2 = Some(crate::ec2::Host {
+        node: 1,
+        start_balanced: false,
+        ip: "10.0.0.1".parse()?,
+        bucket: "cellar-scale-fixture".into(),
+        zone: "us-west-2a".into(),
+        cpu_millis: 1000,
+        memory_bytes: 8 << 30,
+        available_bytes: 210 << 30,
+        used_memory_bytes: 512 << 20,
+        evidence: [5; 32],
+    });
+    input.cells = 50_000;
+    input.cells_per_group = 1_000;
+    input.group_capacity = 41;
+    input.image_bytes = 256 << 10;
+    input.storage.metadata_bytes = 1 << 30;
+    input.storage.raft_bytes = 4 << 30;
+    input.storage.images_bytes = 190 << 30;
+    input.storage.extent_cache_bytes = 512 << 20;
+    input.storage.replay_bytes = 4 << 30;
+    input.extent_bytes = 84 << 30;
+    input.replay_extent_bytes = 3 << 30;
+    input.durable_bytes = 178 << 30;
+    input.resources.durable_overhead_bytes = 94 << 30;
+    input.resources.resident.durable_bytes = 2 << 30;
+    input.resources.peak.durable_bytes = 2 << 30;
+    input.validate()?;
+    let mut log = ReplicaLogOptions::new(
+        "dense-log".into(),
+        NodeId::new([1; 16])?,
+        DiskLineage::new([11; 16])?,
+        ProcessGeneration::new([21; 16])?,
+        LogOpenMode::Create,
+    );
+    let original = log.cell_group_retention;
+    config().configure_log(&mut log)?;
+    ensure!(log.cell_group_retention.node == original.node);
+    input.configure_log(&mut log)?;
+    crate::raft_limits::retention(&mut log, 1024 << 20)?;
+    let limits = log.cell_group_retention;
+    ensure!(limits.progress_node == original.progress_node);
+    ensure!(limits.group == original.group && limits.progress_group == original.progress_group);
+    ensure!(limits.node.entries - limits.progress_node.entries >= 41 * 1000 * 3);
+    ensure!(limits.node.bytes == 512 << 20 && log.max_cache_bytes > limits.node.bytes);
+    crate::raft_limits::retention(&mut log, 128 << 20)?;
+    ensure!(log.cell_group_retention.node.bytes == 128 << 20);
+    let inventory = input.extent_options().inventory;
+    ensure!(inventory.max_roots >= 41 * 1000 * 4 && inventory.max_objects >= 41 * 1000 * 4);
+    // The collector reserves a manifest, root and object marks, file
+    // lists and I/O buffers. Leave room for existing service leases.
+    let marks =
+        inventory.max_roots * 64 + inventory.max_objects.min(inventory.max_root_extents) * 128;
+    ensure!(marks + (2 << 20) + (8 << 20) <= 64 << 20);
+    for node in 1..=5 {
+        ensure!(input.placement()?.local_count(50, node)? == 30);
+    }
+    let mut short = input.clone();
+    short.ec2.as_mut().unwrap().available_bytes = 198 << 30;
+    ensure!(short.validate().is_err());
+    let mut short = input.clone();
+    short.group_capacity = 29;
+    ensure!(short.validate().is_err());
+    let mut short = input.clone();
+    short.extent_bytes = 79 << 30;
+    ensure!(short.validate().is_err());
+    input.ec2 = None;
+    ensure!(input.validate().is_err());
+    Ok(())
+}

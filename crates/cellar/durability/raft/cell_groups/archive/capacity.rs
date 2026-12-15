@@ -2,12 +2,14 @@
 
 //! A failed physical admission supplies a wake hint, never a reservation.
 use crate::raft::budget::{Budget, Permit};
+use crate::raft::cell_groups::checkpoint::Candidates;
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone)]
 pub(in crate::raft::cell_groups) struct Wait {
     bank: Weak<Budget>,
     bytes: usize,
+    candidates: Option<Candidates>,
 }
 
 impl Wait {
@@ -20,6 +22,11 @@ impl Wait {
             changed.as_mut().enable();
             // Register before inspecting capacity. Release can precede this
             // waiter, and another consumer may have taken its stored signal.
+            // A speculative capture can finish after the first refusal.
+            // Refund its byte charge before waiting for more active work.
+            if let Some(candidates) = &self.candidates {
+                candidates.make_room(&bank, self.bytes);
+            }
             let (bytes, items) = bank.usage();
             let (max_bytes, max_items) = bank.capacity();
             if items < max_items
@@ -49,6 +56,18 @@ impl Capture {
         bank: &Arc<Budget>,
         bytes: usize,
     ) -> Option<Permit> {
+        self.acquire_with_candidates(bank, bytes, None)
+    }
+
+    pub(in crate::raft::cell_groups) fn acquire_with_candidates(
+        &self,
+        bank: &Arc<Budget>,
+        bytes: usize,
+        candidates: Option<&Candidates>,
+    ) -> Option<Permit> {
+        if let Some(candidates) = candidates {
+            candidates.make_room(bank, bytes);
+        }
         let permit = bank.acquire(bytes);
         if permit.is_none() {
             if let Some(capture) = &self.0 {
@@ -57,6 +76,7 @@ impl Capture {
                     *capture.lock().unwrap_or_else(|error| error.into_inner()) = Some(Wait {
                         bank: Arc::downgrade(bank),
                         bytes,
+                        candidates: candidates.cloned(),
                     });
                 }
             }

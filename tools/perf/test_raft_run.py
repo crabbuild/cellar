@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -50,6 +50,29 @@ class Profiles(unittest.TestCase):
         response['served_by'] = next(node for node in range(1, 5) if node not in voters)
         with self.assertRaisesRegex(ValueError, 'assigned voter'):
             verify_traffic(events, profile)
+
+    def test_checkpoint_capacity_counts_each_cell_in_its_assigned_group(self):
+        profile = self.profile()
+        profile['cells'] = {'total': 33, 'active': 12, 'per_group': 32}
+        profile['database_bytes'] = [8 * 1024**2]
+        plan = capacity(validate_profile(profile))['checkpoint']
+        self.assertEqual(plan['peak_minimum_bytes'], 256 * 1024**2 + 33)
+        self.assertEqual(plan['peak_minimum_fragments'], 4096 + 33)
+        self.assertEqual(plan['groups_known_too_large'], 1)
+        with self.assertRaisesRegex(ValueError, 'checkpoint bounds'):
+            check_capacity(profile)
+        profile['database_bytes'] = [1, 65537]
+        layout = profile_layout(profile)
+        large = sum(i % 2 for i, group in enumerate(layout.assignment) if group == 0)
+        plan = capacity(validate_profile(profile))['checkpoint']
+        self.assertEqual(plan['peak_minimum_fragments'], 33 + 32 + large)
+        self.assertEqual(plan['groups_known_too_large'], 0)
+        # Sizing without allocation. 100 MB exceeds the seed API's separate 8 MiB limit.
+        profile['cells'].update(total=200, per_group=200)
+        profile['database_bytes'] = [100_000_000]
+        self.assertEqual(capacity(profile)['checkpoint']['peak_minimum_fragments'], 305401)
+        with self.assertRaises(ValueError):
+            validate_profile(profile)
 
     def test_q1_preserves_the_real_capacity_gap(self):
         catalog = read_json(Path(__file__).with_name('raft_profiles.json'))
@@ -644,7 +667,7 @@ class IndependentReport(unittest.TestCase):
             'run_id': 'owned',
             'scenario': 'healthy', 'fault_profile': None, 'fault_profile_sha256': input_digest(None), 'fault_result': None,
             'profile_sha256': input_digest(profile), 'summary': summarize_ledger(path, 'measurement', 2),
-            'measurement': {'offered': 2 * total}, 'final_archive': [[200, {'cell': cell, 'archived': 5}] for cell in range(total)],
+            'traffic_objectives_met': False, 'measurement': {'offered': 2 * total}, 'final_archive': [[200, {'cell': cell, 'archived': 5}] for cell in range(total)],
             'cgroups': [{'node': f'fixture-node{n}', 'cpu_max': '100000 100000', 'memory_max': 3 * 1024**3, 'swap_max': 0} for n in range(1, node_count + 1)],
             'placement': planned, 'vm': vm_requirements(node_count),
             'limits': [{'NanoCpus': 10**9, 'CpusetCpus': str(n), 'Memory': 3 * 1024**3, 'MemorySwap': 3 * 1024**3, 'Tmpfs': {}} for n in range(node_count)],
@@ -750,6 +773,7 @@ class IndependentReport(unittest.TestCase):
             'unobserved_slow_follower': lambda report, replicas: report.update(scenario='slow-follower'),
             'missing_replica': lambda report, replicas: replicas.pop(),
             'wrong_scope': lambda report, replicas: replicas[0]['response'].update(incarnation='other'),
+            'false_pass': lambda report, replicas: report.update(traffic_objectives_met=True),
             'inflated_tps': lambda report, replicas: report['summary'].update(completed_per_second=1000),
             'wrong_archive': lambda report, replicas: report['final_archive'][0][1].update(archived=2),
             'uncapped_cpu': lambda report, replicas: report['cgroups'][0].update(cpu_max='max 100000'),

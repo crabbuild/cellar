@@ -2163,21 +2163,21 @@ impl Worker {
         for write in writes {
             if let Some(prepared) = write.prepared_group_manifest() {
                 let previous = write.group.group_manifest()?;
-                publications.push(
-                    prepared
-                        .begin_publication(
-                            &write.group,
-                            previous.as_ref(),
-                            matches!(
-                                &write.snapshot,
-                                Some(
-                                    SnapshotChange::CellGroup(_)
-                                        | SnapshotChange::CellGroupCheckpoint(_)
-                                )
-                            ),
-                        )
-                        .map_err(|e| LogError::Invalid(e.to_string()))?,
+                let local = matches!(
+                    &write.snapshot,
+                    Some(SnapshotChange::CellGroupCheckpoint(_))
                 );
+                let mut pin = prepared
+                    .begin_publication(
+                        &write.group,
+                        previous.as_ref(),
+                        local || matches!(&write.snapshot, Some(SnapshotChange::CellGroup(_))),
+                    )
+                    .map_err(|e| LogError::Invalid(e.to_string()))?;
+                if local {
+                    pin.preserve_current();
+                }
+                publications.push(pin);
             }
         }
         for write in writes {

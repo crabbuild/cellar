@@ -171,6 +171,9 @@ pub(crate) async fn archived_groups_reclaim_independently(
         published(owner, history, cut)
             .await
             .with_context(|| format!("final archive cut {cut:?} for {history:?}"))?;
+        // No successor apply arrives after this cut. Verified archive
+        // progress must wake each group even with just one checkpoint slot.
+        reclaimed(&fixture, owner, history, cut).await?;
     }
     let shared_extent_roots_min = if rooted {
         let mut minimum = usize::MAX;

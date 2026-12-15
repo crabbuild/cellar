@@ -1,10 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Checkpoint the preceding applied cut while retaining its successor ticket.
+//! Checkpoint the preceding applied cut or an idle, archive-covered root.
 //! One bounded slot spans capture, reserved admission and durable publication.
 use super::*;
 use crate::raft::cell_groups::{
-    CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
+    checkpoint::Deferred, CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
     PreparedLocalCellGroupCheckpoint,
 };
 use cellar_logic::cell_group::GroupHistory;
@@ -13,7 +13,8 @@ use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 #[derive(Clone, Copy, Debug)]
 pub struct CellGroupCheckpointPolicy {
     /// Entries since the persisted checkpoint (birth index before the first).
-    /// Selection occurs before a successor apply; an idle final tail is retained.
+    /// Select before a successor apply or when archive verification catches up.
+    /// A final suffix shorter than this interval is retained.
     pub interval_entries: u64,
     /// Node-wide captures, admissions and pending syncs combined.
     pub max_parallel: usize,
@@ -48,16 +49,20 @@ impl Config {
 }
 
 struct Entry {
-    work: Box<CellGroupApply>,
+    index: u64,
+    // An archive wake owns no successor. Never invent an apply ticket.
+    work: Option<Box<CellGroupApply>>,
     admitted: bool,
     published: bool,
 }
 
-type Captured = (
-    GroupHistory,
-    Result<PreparedLocalCellGroupCheckpoint, CellGroupControllerError>,
-);
-type Admitted = (GroupHistory, Result<(), RuntimeError>);
+pub(super) enum Capture {
+    Current(PreparedLocalCellGroupCheckpoint),
+    Waiting(Deferred),
+}
+
+type Captured = (GroupHistory, Result<Capture, CellGroupControllerError>);
+type Admitted = (GroupHistory, Result<(), CellGroupControllerError>);
 
 pub(super) enum Completed {
     Captured(Captured),
@@ -67,6 +72,8 @@ pub(super) enum Completed {
 #[derive(Default)]
 pub(super) struct Manager {
     entries: BTreeMap<GroupHistory, Entry>,
+    waiting: BTreeMap<GroupHistory, Deferred>,
+    covered: std::collections::VecDeque<(GroupHistory, u64)>,
     retry_at: BTreeMap<GroupHistory, u64>,
     captures: FuturesUnordered<BoxFuture<'static, Captured>>,
     publications: FuturesUnordered<BoxFuture<'static, Admitted>>,
@@ -86,6 +93,109 @@ impl Manager {
             Some(done) = self.captures.next(), if !self.captures.is_empty() => Completed::Captured(done),
             Some(done) = self.publications.next(), if !self.publications.is_empty() => Completed::Admitted(done),
         }
+    }
+
+    /// Coalesce to one numeric hint per registered history. Never pin an
+    /// archive proof, manifest or checkpoint source while waiting for a slot.
+    pub fn covered(&mut self, group: GroupHistory, index: u64) {
+        if let Some((_, cut)) = self.covered.iter_mut().find(|(g, _)| g == &group) {
+            *cut = (*cut).max(index);
+        } else {
+            self.covered.push_back((group, index));
+        }
+    }
+
+    pub fn defer(
+        &mut self,
+        group: GroupHistory,
+        cut: Deferred,
+        shared: &Shared,
+    ) -> Option<Box<CellGroupApply>> {
+        self.waiting.insert(group, cut);
+        self.remove(group, shared)
+    }
+
+    pub fn forget(&mut self, group: GroupHistory) {
+        self.waiting.remove(&group);
+        self.covered.retain(|(g, _)| g != &group);
+        self.retry_at.remove(&group);
+    }
+
+    pub fn launch_covered(
+        &mut self,
+        now: u64,
+        shared: &Shared,
+    ) -> Result<(), CellGroupControllerError> {
+        let Some(config) = &shared.checkpoints else {
+            return Ok(());
+        };
+        for _ in 0..self.covered.len() {
+            if self.entries.len() >= config.policy.max_parallel {
+                break;
+            }
+            let Some((history, index)) = self.covered.pop_front() else {
+                break;
+            };
+            match shared.groups.contains(&history) {
+                Ok(true) => (),
+                Ok(false) | Err(RuntimeError::GroupQuarantined) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if self.contains(&history) || self.retry_at.get(&history).is_some_and(|at| *at > now) {
+                self.covered.push_back((history, index));
+                continue;
+            }
+            let group = shared
+                .runtime
+                .log()
+                .cell_group(&history)
+                .map_err(RuntimeError::from)?;
+            let previous = group
+                .checkpoint_manifest()
+                .map_err(RuntimeError::from)?
+                .map_or(1, |root| root.position().index.get());
+            if index.saturating_sub(previous) < config.policy.interval_entries {
+                continue;
+            }
+            let Some(marker) = group.group_manifest().map_err(RuntimeError::from)? else {
+                continue;
+            };
+            if marker.position().index.get() != index
+                || !group
+                    .archive_compaction
+                    .permits(&marker)
+                    .map_err(RuntimeError::from)?
+            {
+                continue;
+            }
+            let runtime = shared.runtime.clone();
+            let pool = config.pool.clone();
+            self.entries.insert(
+                history,
+                Entry {
+                    index,
+                    work: None,
+                    admitted: false,
+                    published: false,
+                },
+            );
+            self.publications.push(Box::pin(async move {
+                let result = runtime
+                    .checkpoint_covered(history, index, pool)
+                    .await
+                    .map_err(|error| match error {
+                        CellGroupCheckpointError::Authority(error) => {
+                            CellGroupControllerError::Runtime(error)
+                        }
+                        error => CellGroupControllerError::Checkpoint(Arc::new(error)),
+                    });
+                (history, result)
+            }));
+            shared
+                .active_checkpoints
+                .store(self.entries.len(), Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn start(
@@ -112,18 +222,47 @@ impl Manager {
             .checkpoint_manifest()
             .map_err(RuntimeError::from)?
             .map_or(1, |root| root.position().index.get());
-        // An archive outage must not turn a due checkpoint into an apply stall.
-        // Recheck the exact captured cut again at owner and storage admission.
-        if !group
-            .archive_compaction
-            .permits(work.base.marker())
-            .map_err(RuntimeError::from)?
-        {
-            return Ok(false);
-        }
-        let index = work.base.marker().position().index.get();
+        let base = work.base.marker();
+        let index = base.position().index.get();
         if index.saturating_sub(previous) < config.policy.interval_entries {
             return Ok(false);
+        }
+        let permitted = group
+            .archive_compaction
+            .permits(base)
+            .map_err(RuntimeError::from)?;
+        if !permitted {
+            // Keep the first due cut stable while the archive lags. Replacing
+            // it at each apply would chase the moving tip indefinitely.
+            if let Some(pending) = self.waiting.get(&history) {
+                if let Some(marker) = pending.marker() {
+                    let cut = marker.position().index.get();
+                    if &marker == base {
+                        return Ok(false);
+                    }
+                    if cut.saturating_sub(previous) >= config.policy.interval_entries
+                        && marker.is_checkpoint_prefix_of(base)
+                    {
+                        if !group
+                            .archive_compaction
+                            .permits(&marker)
+                            .map_err(RuntimeError::from)?
+                        {
+                            return Ok(false);
+                        }
+                        let Some(checkpoint) = pending.resume(&config.pool) else {
+                            return Ok(false);
+                        };
+                        self.track(history, cut, work, shared);
+                        self.publish(history, checkpoint, &shared.runtime)?;
+                        return Ok(true);
+                    }
+                }
+                self.waiting.remove(&history);
+            }
+            if !base.is_active() || !group.read().map_err(RuntimeError::from)?.archive_required {
+                return Ok(false);
+            }
         }
         // A capture compacts only a durable cut. A lazy applied base becomes
         // durable within the owner's bounded lag, so a later apply retries.
@@ -135,16 +274,17 @@ impl Manager {
         let root = work.base.clone();
         let task = shared
             .domain
-            .blocking(move || pool.capture(&group, &root)?.prepare_publication())
+            .blocking(move || {
+                if permitted {
+                    pool.capture(&group, &root)?
+                        .prepare_publication()
+                        .map(Capture::Current)
+                } else {
+                    pool.defer(&group, &root).map(Capture::Waiting)
+                }
+            })
             .map_err(|_| CellGroupControllerError::Closed)?;
-        self.entries.insert(
-            history,
-            Entry {
-                work: Box::new(work.clone()),
-                admitted: false,
-                published: false,
-            },
-        );
+        self.track(history, index, work, shared);
         self.captures.push(Box::pin(async move {
             (
                 history,
@@ -156,10 +296,22 @@ impl Manager {
                     }),
             )
         }));
+        Ok(true)
+    }
+
+    fn track(&mut self, history: GroupHistory, index: u64, work: &CellGroupApply, shared: &Shared) {
+        self.entries.insert(
+            history,
+            Entry {
+                index,
+                work: Some(Box::new(work.clone())),
+                admitted: false,
+                published: false,
+            },
+        );
         shared
             .active_checkpoints
             .store(self.entries.len(), Ordering::Release);
-        Ok(true)
     }
 
     pub fn publish(
@@ -174,14 +326,22 @@ impl Manager {
             .ok_or(CellGroupControllerError::Invalid(
                 "checkpoint capture ticket",
             ))?;
-        let ticket = entry.work.ticket.clone();
+        let ticket = entry
+            .work
+            .as_ref()
+            .ok_or(CellGroupControllerError::Invalid(
+                "missing checkpoint successor",
+            ))?
+            .ticket
+            .clone();
         let runtime = runtime.clone();
         self.publications.push(Box::pin(async move {
             (
                 group,
                 runtime
                     .checkpoint_before_apply(group, ticket, checkpoint)
-                    .await,
+                    .await
+                    .map_err(Into::into),
             )
         }));
         Ok(())
@@ -193,10 +353,11 @@ impl Manager {
         index: u64,
         shared: &Shared,
     ) -> Result<Option<Box<CellGroupApply>>, CellGroupControllerError> {
+        self.waiting.remove(&group);
         let Some(entry) = self.entries.get_mut(&group) else {
             return Ok(None);
         };
-        if entry.work.base.marker().position().index.get() != index {
+        if entry.index != index {
             return Err(CellGroupControllerError::Invalid(
                 "checkpoint publication cut",
             ));
@@ -228,6 +389,13 @@ impl Manager {
         })
     }
 
+    pub fn idle_cut(&self, group: &GroupHistory) -> Option<u64> {
+        self.entries
+            .get(group)
+            .filter(|entry| entry.work.is_none())
+            .map(|entry| entry.index)
+    }
+
     pub fn retry(
         &mut self,
         group: GroupHistory,
@@ -241,7 +409,7 @@ impl Manager {
     }
 
     pub fn remove(&mut self, group: GroupHistory, shared: &Shared) -> Option<Box<CellGroupApply>> {
-        let work = self.entries.remove(&group).map(|entry| entry.work);
+        let work = self.entries.remove(&group).and_then(|entry| entry.work);
         shared
             .active_checkpoints
             .store(self.entries.len(), Ordering::Release);
@@ -253,6 +421,7 @@ impl Manager {
     /// runtime and are joined by runtime.close(). Retain tickets until both joins.
     pub async fn join(&mut self) {
         while self.captures.next().await.is_some() {}
+        self.waiting.clear();
         self.publications.clear();
     }
 }

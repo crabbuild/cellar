@@ -11,6 +11,19 @@ use cellar::raft::hosting::{
     RaftExtentOptions,
 };
 
+/// Pin the reference workload's encoded delta ceiling before deriving any
+/// bank. A large delta must fail encoding even when its request body is tiny.
+pub fn small_delta(host: &mut RaftHostOptions) -> Result<()> {
+    const LIMIT: usize = 1024 * 1024;
+    ensure!(
+        host.max_input_bytes <= LIMIT && LIMIT <= host.execution.envelope.max_payload_bytes,
+        "incompatible reference workload input or envelope"
+    );
+    host.execution.envelope.max_payload_bytes = LIMIT;
+    host.archive.limits.envelope = host.execution.envelope;
+    Ok(())
+}
+
 pub fn shared(
     host: &RaftHostOptions,
     groups: usize,
@@ -156,6 +169,25 @@ fn tail_limits(host: &RaftHostOptions, occupancy: usize) -> Result<CellGroupArch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_delta_keeps_execution_replay_and_entries_in_sync() -> Result<()> {
+        let mut host = RaftHostOptions::default();
+        let original = shared(&host, 50, 20)?;
+        let image_bytes = host.execution.max_image_bytes;
+        small_delta(&mut host)?;
+        host.extents = Some(extents(&host)?);
+        let limits = shared(&host, 50, 20)?;
+        assert_eq!(limits.entries.envelope.max_payload_bytes, 1024 * 1024);
+        assert_eq!(limits.entries.envelope, host.execution.envelope);
+        assert_eq!(host.archive.limits.envelope, host.execution.envelope);
+        assert_eq!(image_bytes, host.execution.max_image_bytes);
+        assert_eq!(limits.sql.node_bytes, original.sql.node_bytes);
+        assert_eq!(limits.sql.group_bytes, original.sql.group_bytes);
+        host.max_input_bytes += 1;
+        assert!(small_delta(&mut host).is_err());
+        Ok(())
+    }
 
     #[test]
     fn every_supported_occupancy_fits_the_original_replay_bank() -> Result<()> {

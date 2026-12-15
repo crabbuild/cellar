@@ -34,8 +34,11 @@ impl NodeExtentStore {
         if !(1..=4096).contains(&max_files) {
             return Err(StoreError::Limit);
         }
+
         // One encoded/decoded manifest, its persistent tree and unique IDs;
-        // complete root references; local object marks; deletion lists and I/O.
+        // Root references and shared data handles; local marks; deletion lists and I/O.
+        const _: () =
+            assert!(std::mem::size_of::<(ExtentRootReference, Option<Arc<RootData>>)>() <= 64);
         MAX_MANIFEST_BYTES
             .checked_mul(16)
             .and_then(|n| n.checked_add(self.inner.limits.max_roots.checked_mul(64)?))
@@ -212,15 +215,20 @@ impl NodeExtentStore {
             let state = self.inner.state()?;
             let mut references = Vec::with_capacity(state.roots.len());
             for (root, entry) in &state.roots {
-                references.push(ExtentRootReference::new(*root, entry.bytes as u32)?);
+                let reference = ExtentRootReference::new(*root, entry.bytes as u32)?;
+                references.push((reference, entry.data.clone()));
             }
             references
         };
         let mut live = BTreeSet::new();
-        for reference in references {
-            // Metadata-only traversal, one bounded manifest at a time. Do not
-            // load every root tree into the persistent in-memory cache for GC.
-            let data = self.read_root_file(reference)?;
+        for (reference, cached) in references {
+            // The exact immutable root authenticates its dependency set. A
+            // mark only prevents deletion and never grants a persistence seal.
+            // Read cold manifests one at a time without populating the cache.
+            let data = match cached {
+                Some(data) => data,
+                None => self.read_root_file(reference)?,
+            };
             // The physical operation excludes imports/publication throughout
             // this scan. Missing receive dependencies cannot be deleted here;
             // filter them before allocating marks, rather than charging the sum

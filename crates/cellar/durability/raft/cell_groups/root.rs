@@ -190,6 +190,19 @@ impl GroupManifest {
             && self.recovery.as_ref().is_none_or(|state| state.active())
     }
 
+    /// A deferred checkpoint can cross data and election entries only.
+    /// Membership, lifecycle and routing authority must remain unchanged.
+    pub(crate) fn is_checkpoint_prefix_of(&self, current: &Self) -> bool {
+        self.position.index < current.position.index
+            && self.is_active()
+            && self.route == current.route
+            && self.membership_revision == current.membership_revision
+            && self.recovery == current.recovery
+            && self.seal == current.seal
+            && self.transfer == current.transfer
+            && self.park == current.park
+    }
+
     pub fn transfer_origin(&self) -> Option<&GroupTransferOrigin> {
         self.transfer.as_deref()
     }

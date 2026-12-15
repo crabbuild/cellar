@@ -34,6 +34,10 @@ pub(super) trait Target {
 
     fn require_live(&self) -> Result<()>;
 
+    fn verified_sql(&self, _pin: &CellImagePin) -> bool {
+        false
+    }
+
     fn check_header(&self, header: &Header) -> Result<()>;
 
     fn check_finish(&self, header: &Header) -> Result<()>;
@@ -197,6 +201,8 @@ pub(super) struct State<T> {
     pages: Vec<super::super::page_store::ManifestPagePin>,
     pending_pages: Vec<([u8; 32], Vec<u8>)>,
     pending_page_bytes: usize,
+    // One scratch extent is already charged in RECEIVE_WORKSPACE.
+    seal_buffer: Vec<u8>,
     last_key: Option<CellKey>,
     transferred: u64,
     failed: bool,
@@ -226,10 +232,7 @@ impl<T: Target> State<T> {
             .and_then(|n| n.checked_add(PAGE_BATCH_ADMISSION))
             .and_then(|n| n.checked_add(extra_bytes))
             .ok_or(CellGroupCheckpointError::Limit)?;
-        pool.archive_idle.evict();
-        pool.capacity
-            .acquire(&pool.budget, bytes)
-            .ok_or(CellGroupCheckpointError::Busy)
+        pool.reserve(bytes)
     }
 
     pub(super) fn with_reservation(
@@ -263,6 +266,7 @@ impl<T: Target> State<T> {
             pages: Vec::new(),
             pending_pages: Vec::with_capacity(PAGE_BATCH_PAGES),
             pending_page_bytes: 0,
+            seal_buffer: Vec::new(),
             last_key: None,
             transferred: 0,
             failed: false,
@@ -621,9 +625,10 @@ impl<T: Target> State<T> {
                     drop(bytes);
                     pending.next_extent += 1;
                     if pending.next_extent == view.manifest().geometry().extent_count() {
+                        self.seal_buffer.resize(EXTENT_BYTES as usize, 0);
                         Some(CellImagePin::Extents(Arc::new(images.seal_image_root(
                             view.manifest().clone(),
-                            &mut vec![0; EXTENT_BYTES as usize],
+                            &mut self.seal_buffer,
                         )?)))
                     } else {
                         None
@@ -641,18 +646,20 @@ impl<T: Target> State<T> {
     fn finish_cell(&mut self, pin: CellImagePin) -> Result<()> {
         let pending = self.cell.take().ok_or(invalid("missing receive cell"))?;
         pin.check(&pending.leaf, self.target.route().schema_digest)?;
-        let images = self
-            .target
-            .storage()
-            .lock()
-            .map_err(|_| invalid("receiver image owner"))?
-            .images
-            .clone();
-        images.verify_facet_images(&pin).map_err(|error| {
-            CellGroupCheckpointError::Manifest(super::super::ManifestError::Io(
-                std::io::Error::other(error),
-            ))
-        })?;
+        if !self.target.verified_sql(&pin) {
+            let images = self
+                .target
+                .storage()
+                .lock()
+                .map_err(|_| invalid("receiver image owner"))?
+                .images
+                .clone();
+            images.verify_facet_images(&pin).map_err(|error| {
+                CellGroupCheckpointError::Manifest(super::super::ManifestError::Io(
+                    std::io::Error::other(error),
+                ))
+            })?;
+        }
         let key = cell_routing_key(
             self.target.route().history.namespace,
             &pending.leaf.version.history.cell,

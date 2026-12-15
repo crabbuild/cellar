@@ -691,6 +691,28 @@ impl Worker {
             reply(request, Ok(Response::CheckpointSource(Box::new(source))));
             return;
         }
+        if let Command::PublishCoveredCheckpoint(checkpoint) = &request.command {
+            // Do not enter the ordinary deferred queue and wake a parked
+            // replica or wait behind an apply whose ticket is at the controller.
+            let result = if group.owner.park_fenced()
+                || group.park_write.is_some()
+                || group.owner.manifest().marker() != checkpoint.marker()
+            {
+                Err(RuntimeError::StaleCompletion)
+            } else if group.pending.is_some()
+                || group.write.is_some()
+                || group.owner.has_root_settlement()
+            {
+                Err(RuntimeError::NotReady)
+            } else {
+                group.owner.publish_checkpoint(checkpoint.clone())
+            };
+            if result.is_ok() {
+                group.wake(history, &mut self.order);
+            }
+            reply(request, result.map(|()| Response::Unit));
+            return;
+        }
         if let Some(term) = group.owner.parked_term() {
             match &request.command {
                 Command::Step(message) | Command::AdmitStep(message)

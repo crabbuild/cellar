@@ -5,7 +5,7 @@ import hashlib
 from functools import lru_cache
 
 DEFAULT_OCCUPANCY = 32
-MAX_OCCUPANCY = 128
+MAX_OCCUPANCY = 1_000
 NAMESPACE = bytes([2] * 16)
 DOMAIN = b'cellar-cell-route-1\0'
 
@@ -72,6 +72,26 @@ class Layout:
                 result[member-1]['replica_groups'] += 1
                 result[member-1]['replica_cells'] += group['cells']
         return result
+
+
+class BalancedSchedule:
+    """Visit each group once per round, alternating reads and writes per cell."""
+
+    def __init__(self, profile):
+        layout = profile_layout(profile)
+        self.nodes = profile['topology']['nodes']
+        self.total = layout.total
+        self.groups = [[] for _ in layout.groups]
+        for cell, group in enumerate(layout.assignment):
+            self.groups[group].append(cell)
+        require(all(len(group) == layout.occupancy for group in self.groups), 'balanced traffic needs full groups')
+
+    def arrival(self, index):
+        cycle, offset = divmod(index, self.total)
+        row, group = divmod(offset, len(self.groups))
+        # Alternate whole sets of leaders so each set uses every ingress once.
+        read = (cycle + row + group // self.nodes) % 2
+        return self.groups[group][row], 'query' if read else 'command'
 
 
 @lru_cache(maxsize=4)

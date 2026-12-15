@@ -158,6 +158,77 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
     Ok(())
 }
 
+pub(super) async fn paired_cut_confirmations(rooted: bool) -> Result<()> {
+    let s = Scenario::new(rooted).await?;
+    let sources = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
+    let checkpoint = s.checkpoint(&s.upload).await?;
+    let (index_path, _) = index(s.remote.as_ref(), &checkpoint).await?;
+    let first = s
+        .upload
+        .upload_cut(&s.archive_domain, &s.tails, source(&sources, &s.cluster)?)
+        .await?;
+    let (tail_path, _) = tail_fixture::tail_index(s.remote.as_ref(), &first).await?;
+    drop(first);
+    let paths = vec![index_path, tail_path];
+    // Reopen without volatile confirmations to exercise conditional creates
+    // and their readbacks. Neither failed read may cancel the other one.
+    for failed in 0..2 {
+        let upload = s
+            .registry
+            .open_upload(&s.archive_domain, &s.owners, &s.upload.ticket(), &s.tails)
+            .await?;
+        let hold = s.remote.hold_object_reads(paths.clone());
+        let mut pending =
+            Box::pin(upload.upload_cut(&s.archive_domain, &s.tails, source(&sources, &s.cluster)?));
+        cellar::asyncrt::select! {
+            result = &mut pending => {
+                result?;
+                anyhow::bail!("cut upload ended before both confirmations");
+            }
+            result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
+        }
+        let original = s.remote.inner.get(&paths[failed]).await?.bytes().await?;
+        let mut damaged = original.to_vec();
+        damaged[0] ^= 1;
+        s.remote.inner.put(&paths[failed], damaged.into()).await?;
+        hold.0.release(failed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(upload.usage().operations, 1);
+        drop(hold);
+        assert!(matches!(
+            pending.await,
+            Err(CellGroupArchiveError::Invalid("object digest/length"))
+        ));
+        assert_eq!(upload.usage().operations, 0);
+        assert_eq!(s.tails.usage().operations, 0);
+        s.remote.inner.put(&paths[failed], original.into()).await?;
+    }
+    // A concurrent abort during a warm retry invalidates the pair.
+    let hold = s.remote.hold_object_reads(paths);
+    let mut pending = Box::pin(s.upload.upload_cut(
+        &s.archive_domain,
+        &s.tails,
+        source(&sources, &s.cluster)?,
+    ));
+    cellar::asyncrt::select! {
+        result = &mut pending => {
+            result?;
+            anyhow::bail!("warm retry skipped a confirmation");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
+    }
+    s.gc_registry
+        .abort(&s.gc_domain, &s.upload.ticket())
+        .await?;
+    drop(hold);
+    assert!(matches!(pending.await, Err(CellGroupArchiveError::Expired)));
+    s.finish().await
+}
+
 pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     let mut s = Scenario::with_images(
         rooted,
@@ -616,10 +687,49 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         max_scan_objects: 1,
         max_delete_objects: 1,
     };
+    // The prior inventory cannot supply metadata to the next one. Damage
+    // the pending parent's root between scans, then restore its exact bytes.
+    let bytes = s.remote.inner.get(&first_root).await?.bytes().await?;
+    let mut corrupt = bytes.to_vec();
+    corrupt[0] ^= 0x80;
+    let deletes = s.remote.deletes.load(Ordering::Acquire);
+    s.remote.inner.put(&first_root, corrupt.into()).await?;
+    assert!(s.collect().await.is_err());
+    assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+    s.remote.inner.put(&first_root, bytes.into()).await?;
+
+    s.remote.object_gets.lock().unwrap().clear();
+    let start = s.remote.gets.load(Ordering::Acquire);
     let scan = s
         .gc_registry
         .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
         .await?;
+    let verified = {
+        let reads = s.remote.object_gets.lock().unwrap();
+        let total = s.remote.gets.load(Ordering::Acquire) - start;
+        let immutable: usize = reads.values().sum();
+        let mut metadata = 0;
+        for kind in ["/roots/", "/tails/", "/indexes/"] {
+            let calls: usize = reads
+                .iter()
+                .filter(|(key, _)| key.as_ref().contains(kind))
+                .map(|(_, count)| count)
+                .sum();
+            assert!(calls >= 2, "missing protected {kind}");
+            metadata += calls;
+        }
+        eprintln!(
+            "archive mark rooted={rooted} gets={total} immutable={immutable} metadata={metadata} unique={}",
+            reads.len()
+        );
+        assert_eq!(
+            immutable,
+            reads.len(),
+            "redundant immutable GET during mark"
+        );
+        assert_eq!(total - immutable, 2, "identity and registry reads");
+        reads.len()
+    };
     let CellGroupArchiveCollectionProgress::Pending(mut scan) =
         scan.scan_next(&s.gc_domain).await?
     else {
@@ -637,6 +747,7 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
             CellGroupArchiveCollectionProgress::Complete(report) => break report,
         }
     };
+    assert_eq!(verified, pinned.protected_objects);
     assert!(pinned.scanned_objects > 1);
     assert!(
         s.remote.get(&first_root).await.is_ok(),

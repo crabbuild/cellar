@@ -1,7 +1,9 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 """Bounded local placement and evidence checks for three-voter groups."""
-from raft_groups import cached_layout, profile_layout, group_members
+import math
+
+from raft_groups import BalancedSchedule, cached_layout, profile_layout, group_members
 
 
 def require(condition, message):
@@ -101,7 +103,7 @@ def verify_resources(report, nodes):
             'object-store resource limits differ')
 
 
-def verify_populations(rows, planned):
+def verify_populations(rows, planned, profile):
     require(len(rows) == len(planned), 'missing physical group population')
     expected = {row['node']: row['replica_groups'] for row in planned}
     seen = set()
@@ -109,14 +111,75 @@ def verify_populations(rows, planned):
         node = row['node']
         require(type(node) is int and node in expected and node not in seen, 'invalid population node')
         seen.add(node)
-        groups = row['sample']['resources']['physical_counts']
+        resources = row['sample']['resources']
+        if profile.get('cell_schedule') == 'balanced':
+            require(resources.get('execution_max_payload_bytes') == profile.get('max_payload_bytes', 16 * 1024**2),
+                    'execution payload limit differs from profile')
+        groups = resources['physical_counts']
         for key, value in [('durable_groups', expected[node]), ('attached_groups', expected[node]), ('unattached_groups', 0), ('dormant_groups', 0), ('pending_groups', 0)]:
             require(type(groups.get(key)) is int and groups[key] == value, 'physical group population differs from placement')
 
 
+class BalancedTraffic:
+    """Account for every planned arrival and only credit replies within the window."""
+
+    def __init__(self, profile):
+        from raft_workload import arrival_count
+        self.schedule = BalancedSchedule(profile)
+        self.rate = profile['arrival']['rate_per_second']
+        counts = {phase: arrival_count(profile['timing'][phase + '_seconds'], self.rate)
+                  for phase in ('warmup', 'measurement')}
+        require(sum(counts.values()) <= 1_000_000, 'balanced schedule exceeds local ledger bound')
+        self.seen = {phase: bytearray(count) for phase, count in counts.items()}
+        self.seconds = profile['timing']['measurement_seconds']
+        self.layout = profile_layout(profile)
+        self.nodes = profile['topology']['nodes']
+        self.ingress = [{'node': node, 'offered': 0, 'submitted': 0, 'in_window': 0,
+                         'queries': 0, 'commands': 0} for node in range(1, self.nodes + 1)]
+        self.completed = set()
+
+    def observe(self, event):
+        kind = event['event']
+        if kind not in ('invoke', 'reject', 'complete'):
+            return
+        phase, ordinal = event['id'].rsplit(':', 1)
+        index = int(ordinal)
+        require(phase in self.seen and phase == event['phase'] and 0 <= index < len(self.seen[phase])
+                and ordinal == str(index) and event['scheduled_seconds'] == index / self.rate
+                and self.schedule.arrival(index) == (event['cell'], event['operation']),
+                'arrival differs from balanced schedule')
+        if kind != 'complete':
+            require(not self.seen[phase][index], 'duplicate arrival in balanced schedule')
+            self.seen[phase][index] = 1
+        if phase != 'measurement':
+            return
+        query = event['operation'] == 'query'
+        target = self.layout.members(event['cell'], self.nodes)[int(query)]
+        row = self.ingress[target-1]
+        if kind != 'complete':
+            row['offered'] += 1
+            row['submitted'] += int(kind == 'invoke')
+        elif event['status'] == 200:
+            end = event['complete_seconds']
+            require(type(end) in (float, int) and math.isfinite(end) and end >= event['scheduled_seconds'],
+                    'invalid completion time')
+            if end <= self.seconds:
+                self.completed.add(event['cell'])
+                row['in_window'] += 1
+                row['queries' if query else 'commands'] += 1
+
+    def summary(self):
+        require(all(all(rows) for rows in self.seen.values()), 'incomplete balanced schedule')
+        return {'planned_ingress': self.ingress, 'completed_cells': len(self.completed),
+                'in_window_per_second': sum(row['in_window'] for row in self.ingress) / self.seconds}
+
+
 def verify_traffic(events, profile):
     """Bind the advertised durability/read path to raw responses and requests."""
+    traffic = BalancedTraffic(profile) if profile.get('cell_schedule') == 'balanced' else None
     for event in events:
+        if traffic is not None:
+            traffic.observe(event)
         if profile.get('payload_pattern') == 'random_ascii' and event['event'] == 'invoke' and event['operation'] == 'command':
             from raft_workload import payload_for
             phase, ordinal = event['id'].rsplit(':', 1)
@@ -138,6 +201,8 @@ def verify_traffic(events, profile):
                         'linearizable query did not execute on an assigned voter')
             else:
                 require(served == assigned[1], 'measured query did not execute on the assigned follower')
+
+    return traffic.summary() if traffic is not None else None
 
 
 def verify_reply(reply, cell, layout):

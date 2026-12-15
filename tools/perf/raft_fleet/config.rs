@@ -60,7 +60,7 @@ impl Config {
         IncarnationId::new(self.physical_host)?;
         ensure!(
             if self.ec2.is_some() {
-                self.nodes == 10
+                matches!(self.nodes, 5 | 10)
             } else {
                 (3..=6).contains(&self.nodes)
             },
@@ -70,8 +70,15 @@ impl Config {
             (1..=4096).contains(&self.group_capacity),
             "invalid group capacity"
         );
+        // The EC2 counter can enforce a smaller, page-aligned SQLite quota.
+        // Retain all eight image charges, including transfer and capture.
+        let minimum = if self.ec2.is_some() {
+            256 << 10
+        } else {
+            1 << 20
+        };
         ensure!(
-            (1 << 20..=64 << 20).contains(&self.image_bytes)
+            (minimum..=64 << 20).contains(&self.image_bytes)
                 && self.image_bytes.is_multiple_of(4096),
             "invalid image quota"
         );
@@ -120,7 +127,6 @@ impl Config {
             [
                 storage.metadata_bytes,
                 storage.raft_bytes,
-                storage.images_bytes,
                 storage.replay_bytes,
                 storage.object_store_bytes,
                 storage.snapshot_scratch_bytes,
@@ -129,6 +135,26 @@ impl Config {
             .iter()
             .all(|n| (64 << 20..=64 << 30).contains(n) && n.is_multiple_of(1 << 20)),
             "invalid storage bound"
+        );
+        // EC2 shares one measured EBS filesystem. Check the whole physical
+        // inventory, including free headroom, before accepting a larger pool.
+        let image_ceiling = if let Some(host) = &self.ec2 {
+            let allocated = storage.metadata_bytes + storage.raft_bytes + storage.replay_bytes;
+            ensure!(
+                storage
+                    .images_bytes
+                    .checked_add(allocated)
+                    .is_some_and(|n| n <= host.available_bytes),
+                "EC2 storage pools exceed measured free space"
+            );
+            256 << 30
+        } else {
+            64 << 30
+        };
+        ensure!(
+            (64 << 20..=image_ceiling).contains(&storage.images_bytes)
+                && storage.images_bytes.is_multiple_of(1 << 20),
+            "invalid image storage bound"
         );
         ensure!(
             storage.snapshot_scratch_bytes >= charge
@@ -190,9 +216,48 @@ impl Config {
         Ok(())
     }
 
+    pub(super) fn configure_log(&self, log: &mut ReplicaLogOptions) -> Result<()> {
+        if self.ec2.is_none() || self.image_bytes != 256 << 10 {
+            return Ok(());
+        }
+        // Enrollment and two full mutation passes may all be retained while
+        // the archive catches up. Count every replica slot and keep the
+        // separate election and membership progress reserve intact.
+        let limits = &mut log.cell_group_retention;
+        let entries = (self.group_capacity as usize)
+            .checked_mul(self.cells_per_group as usize)
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_add(limits.progress_node.entries))
+            .context("dense log entry reservation overflow")?;
+        ensure!(
+            entries <= 1_048_576,
+            "dense log entry reservation exceeds node bound"
+        );
+        limits.node.entries = limits.node.entries.max(entries);
+        // The later unarchived-byte clamp still applies. Keep cache room
+        // for engine metadata beyond the charged entries.
+        limits.node.bytes = 512 << 20;
+        log.max_cache_bytes = 640 << 20;
+        Ok(())
+    }
+
     pub fn extent_options(&self) -> RaftExtentOptions {
         let mut options = RaftExtentOptions::default();
         options.inventory.max_bytes = self.extent_bytes;
+        if self.ec2.is_some() && self.image_bytes <= 256 << 10 {
+            // The on-disk byte budget still covers eight image charges.
+            // A small image fits one extent. Bound simultaneous inventory
+            // entries for current, snapshot, prepare and receive ownership.
+            // GC must be able to mark that entire inventory while the
+            // movement and cleanup services retain their control permits.
+            let versions = self.group_capacity as usize * self.cells_per_group as usize * 4;
+            let limits = &mut options.inventory;
+            limits.max_roots = limits.max_roots.max(versions);
+            limits.max_objects = limits.max_objects.max(versions);
+            limits.max_root_extents = limits.max_root_extents.max(versions);
+            limits.max_references = limits.max_references.max(versions);
+            options.cache_scratch.max_files = 256;
+        }
         options.cache_scratch.max_bytes = self.storage.extent_cache_bytes;
         options
     }

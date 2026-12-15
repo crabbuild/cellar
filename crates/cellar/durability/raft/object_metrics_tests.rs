@@ -38,6 +38,7 @@ async fn conditional_writes_and_streamed_reads_keep_actual_outcomes() -> anyhow:
     let store = wrap(
         Arc::new(object_store::memory::InMemory::new()),
         registry.clone(),
+        String::new(),
     );
     let key = Path::from("value");
     let created = store
@@ -74,6 +75,7 @@ async fn conditional_writes_and_streamed_reads_keep_actual_outcomes() -> anyhow:
             .await,
         Err(object_store::Error::Precondition { .. })
     ));
+    assert_eq!(counter(&registry, "object_precondition_failures"), 2);
     assert_eq!(counter(&registry, "object_put_requested_bytes"), 16);
     assert_eq!(counter(&registry, "object_put_confirmed_bytes"), 8);
     for name in ["object_put_create", "object_put_update"] {
@@ -101,6 +103,55 @@ async fn conditional_writes_and_streamed_reads_keep_actual_outcomes() -> anyhow:
         Err(object_store::Error::NotFound { .. })
     ));
     assert_eq!(operation(&registry, "object_get").failed, 1);
+    assert_eq!(counter(&registry, "object_not_found"), 1);
+    drop(
+        store
+            .get_opts(
+                &key,
+                GetOptions {
+                    head: true,
+                    ..Default::default()
+                },
+            )
+            .await?,
+    );
+    assert_eq!(counter(&registry, "object_head_requests"), 2);
+    assert_eq!(operation(&registry, "object_get").succeeded, 3);
+    assert!(registry.snapshot().available);
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn listing_counts_calls_separately_from_delivered_objects() -> anyhow::Result<()> {
+    let (domain, registry) = setup().await?;
+    let store = wrap(
+        Arc::new(object_store::memory::InMemory::new()),
+        registry.clone(),
+        String::new(),
+    );
+    let first = Path::from("a");
+    let second = Path::from("b");
+    for key in [&first, &second] {
+        store.put(key, Bytes::from_static(b"value").into()).await?;
+    }
+    let mut listing = store.list(None);
+    assert!(listing.try_next().await?.is_some());
+    assert_eq!(operation(&registry, "object_list").count, 0);
+    drop(listing);
+    let entries = store
+        .list_with_offset(None, &first)
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].location, second);
+    assert_eq!(store.list_with_delimiter(None).await?.objects.len(), 2);
+    store.delete(&first).await?;
+    assert!(store.list(Some(&first)).try_next().await?.is_none());
+    let op = operation(&registry, "object_list");
+    assert_eq!((op.started, op.succeeded, op.abandoned), (4, 3, 1));
+    assert_eq!(counter(&registry, "object_list_entries"), 4);
+    assert_eq!(operation(&registry, "object_delete").succeeded, 1);
     assert!(registry.snapshot().available);
     domain.shutdown().await;
     Ok(())
@@ -113,7 +164,8 @@ async fn stream_errors_and_dropped_bodies_retain_only_delivered_bytes() -> anyho
         store: "fault",
         source: "body failed".into(),
     };
-    let mut body = Body {
+    let mut body = ObservedStream {
+        observe: read_bytes,
         source: futures_util::stream::iter([Ok(Bytes::from_static(b"abc")), Err(failure)]).boxed(),
         performance: registry.clone(),
         timer: Some(registry.timer(Operation::ObjectGet)),
@@ -125,7 +177,8 @@ async fn stream_errors_and_dropped_bodies_retain_only_delivered_bytes() -> anyho
     ));
     assert!(body.try_next().await?.is_none());
     drop(body);
-    let mut body = Body {
+    let mut body = ObservedStream {
+        observe: read_bytes,
         source: futures_util::stream::once(async { Ok(Bytes::from_static(b"xy")) })
             .chain(futures_util::stream::pending())
             .boxed(),
@@ -157,6 +210,7 @@ async fn unmeasured_store_operation_preserves_result_and_marks_evidence_unavaila
     let store = wrap(
         Arc::new(object_store::memory::InMemory::new()),
         registry.clone(),
+        String::new(),
     );
     let a = Path::from("a");
     let b = Path::from("b");
@@ -223,12 +277,20 @@ impl ObjectStore for Overrides {
         self.0.put_multipart_opts(path, options).await
     }
 
-    async fn delete(&self, path: &Path) -> object_store::Result<()> {
-        self.0.delete(path).await
+    async fn delete(&self, _: &Path) -> object_store::Result<()> {
+        Err(overridden("delete"))
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.0.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        _: Option<&Path>,
+        _: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        futures_util::stream::once(async { Err(overridden("offset")) }).boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -247,7 +309,11 @@ impl ObjectStore for Overrides {
 #[tokio::test]
 async fn observation_preserves_backend_method_overrides() -> anyhow::Result<()> {
     let (domain, registry) = setup().await?;
-    let store = wrap(Arc::new(Overrides::default()), registry.clone());
+    let store = wrap(
+        Arc::new(Overrides::default()),
+        registry.clone(),
+        String::new(),
+    );
     let key = Path::from("key");
     store
         .put_opts(
@@ -281,6 +347,23 @@ async fn observation_preserves_backend_method_overrides() -> anyhow::Result<()> 
     assert_eq!(counter(&registry, "object_put_confirmed_bytes"), 8);
     assert_eq!(operation(&registry, "object_get").failed, 2);
     assert!(matches!(
+        store.list_with_offset(None, &key).try_next().await,
+        Err(object_store::Error::Generic {
+            store: "offset",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.delete(&key).await,
+        Err(object_store::Error::Generic {
+            store: "delete",
+            ..
+        })
+    ));
+    assert_eq!(operation(&registry, "object_list").failed, 1);
+    assert_eq!(operation(&registry, "object_delete").failed, 1);
+    assert!(registry.snapshot().available);
+    assert!(matches!(
         store.rename(&key, &Path::from("destination")).await,
         Err(object_store::Error::Generic {
             store: "rename",
@@ -288,6 +371,58 @@ async fn observation_preserves_backend_method_overrides() -> anyhow::Result<()> 
         })
     ));
     assert!(!registry.snapshot().available);
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attribution_is_bounded_and_scoped_to_the_polled_future() -> anyhow::Result<()> {
+    use super::super::object_attribution::{publication, ReadPurpose};
+    let (domain, registry) = setup().await?;
+    let store = wrap(
+        Arc::new(object_store::memory::InMemory::new()),
+        registry.clone(),
+        "tenant/".into(),
+    );
+    let archive = "tenant/raft/c/n/cell-group-archives/domain/history";
+    let generation = format!("{archive}/registries/id/generations/4");
+    for (family, key) in [
+        ("catalog", "tenant/namespaces/n/root".into()),
+        ("directory", "tenant/raft/c/nodes/id/pin".into()),
+        ("registry", format!("{archive}/ownership/registry")),
+        ("checkpoint", format!("{generation}/chunks/hash")),
+        ("tail", format!("{generation}/entries/hash")),
+        (
+            "payload",
+            "tenant/raft/c/n/cell-payloads-1/ownership/id".into(),
+        ),
+        ("other", "outside/raft/c/nodes/id/view".into()),
+    ] {
+        let path = Path::from(key);
+        publication(true, store.put(&path, Bytes::from_static(b"value").into())).await?;
+        publication(false, ReadPurpose::Confirmation.during(store.get(&path)))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(counter(&registry, &format!("object_{family}_reads")), 1);
+        assert_eq!(counter(&registry, &format!("object_{family}_writes")), 1);
+    }
+    let path = Path::from("tenant/namespaces/n/cell-groups/head");
+    let (left, right) = futures_util::join!(
+        ReadPurpose::Collection.during(store.head(&path)),
+        ReadPurpose::Restore.during(store.head(&path))
+    );
+    assert!(left.is_err() && right.is_err());
+    assert_eq!(counter(&registry, "object_directory_reads"), 3);
+    assert_eq!(counter(&registry, "object_collection_reads"), 1);
+    assert_eq!(counter(&registry, "object_restore_reads"), 1);
+    for name in [
+        "object_confirmation_reads",
+        "object_background_starts",
+        "object_foreground_starts",
+    ] {
+        assert_eq!(counter(&registry, name), 7);
+    }
     domain.shutdown().await;
     Ok(())
 }

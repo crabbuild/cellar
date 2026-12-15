@@ -554,6 +554,42 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/cloud-neutral-deployment/README.md",
+      "title": "Cloud-neutral Cellar deployment for Crab Actions",
+      "summary": "Deploy the same application and native sandbox workload independently on AWS, GCP and Azure, with Crab Actions as the first consumer.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/cloud-neutral-deployment/autoscaling.md",
+      "title": "Compute and sandbox autoscaling across AWS, GCP and Azure",
+      "summary": "Specify the capacity calculation, node lifecycle, cloud mutations and recovery rules for elastic Cellar sandbox runners serving Crab Actions.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/cloud-neutral-deployment/implementation.md",
+      "title": "Phased implementation plan for cloud-neutral Cellar deployment",
+      "summary": "Sequence a Crab Actions pilot, reusable compute contracts, and independent AWS, GCP and Azure sandbox autoscaling qualification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/cloudflare-counter-latency.md",
       "title": "Cloudflare counter latency qualification",
       "summary": "Record resident retirement admission correctness, measured counter latency gains, proxy-path comparisons, and qualification limits.",
@@ -1445,6 +1481,42 @@
       "path": "design/multi-raft/host-audit.md",
       "title": "MR-07 host integration audit",
       "summary": "Map registered command and query execution to host authority, partition histories, and MR-07 acceptance evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/idle-state/README.md",
+      "title": "Reducing the cost of idle durable cells",
+      "summary": "Decide when to release execution resources, reclaim local storage, or move an inactive range to an explicitly archive-backed service class.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/idle-state/implementation.md",
+      "title": "Idle-state implementation and qualification plan",
+      "summary": "Deliver measured local RF3 savings first and gate any archive-backed storage class on independent safety, recovery and economic evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/idle-state/object-store.md",
+      "title": "Object-store cost and durability",
+      "summary": "Reduce requests and retained bytes per durable cell while preserving the object store as Cellar's recovery and coordination backbone.",
       "roles": [
         "builder",
         "platform",

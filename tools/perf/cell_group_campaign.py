@@ -276,6 +276,15 @@ def numeric_gates(profile, values):
     return results
 
 
+def object_requests(operations):
+    """Logical starts from one validated owner. HEAD is already included in object_get."""
+    requests = ('object_get', 'object_put_create', 'object_put_update', 'object_put_overwrite')
+    # Earlier schemas invalidated the entire sample if either operation was used.
+    if 'object_list' in operations or 'object_delete' in operations:
+        requests += ('object_list', 'object_delete')
+    return sum(operations[name]['started'] for name in requests)
+
+
 def measured_values(analysis):
     """Only values established by existing independent raw-evidence validators."""
     counts = analysis['summary']['counts']
@@ -303,9 +312,9 @@ def measured_values(analysis):
                           ('s3_get_bytes', 'object_get_body_bytes'),
                           ('s3_put_bytes', 'object_put_confirmed_bytes')]:
         values[name] = sum(row['counters'][counter] for row in observed)
-    for name, operations in [('engine_fsyncs', ('engine_file_sync', 'engine_directory_sync')),
-                              ('s3_requests', ('object_get', 'object_put_create', 'object_put_update', 'object_put_overwrite'))]:
-        values[name] = sum(row['operations'][operation]['started'] for row in observed for operation in operations)
+    values['engine_fsyncs'] = sum(row['operations'][name]['started'] for row in observed
+                                  for name in ('engine_file_sync', 'engine_directory_sync'))
+    values['s3_requests'] = sum(object_requests(row['operations']) for row in observed)
     values['physical_groups'] = sum(row['leader_groups'] for row in analysis['placement'])
     if samples:
         values['p99_ms'] = analysis['summary']['latency_ms']['p99']

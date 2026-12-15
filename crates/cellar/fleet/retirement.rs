@@ -148,7 +148,9 @@ async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
                     .strip_prefix("nodes/")
                     .and_then(|key| key.strip_suffix(".json"))?;
                 match read_node(bucket, key).await {
-                    Ok(Some((record, _))) if record.node == node => {
+                    // A tombstone is already retired. A successor still appears
+                    // on the next scan and every actual CAS re-reads its authority.
+                    Ok(Some((record, _))) if record.node == node && record.expires_ms != 0 => {
                         Some((node.to_owned(), record.expires_ms <= now_ms))
                     }
                     Ok(_) => None,

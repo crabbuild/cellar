@@ -90,6 +90,10 @@ another write; an idle, already marked inventory needs no file scan. It supplies
 no collection authority. `reclaim_working_bytes` computes checked temporary-memory
 admission for a bounded physical turn. Marking includes only locally present
 objects, preserving dependencies imported under a pinned, incomplete receive.
+When a root is already authenticated in this open inventory, collection
+uses its immutable dependency list to protect objects from deletion. It
+streams uncached root files individually. Marking grants no image seal,
+and recovery and publication still perform their own verification.
 The shared-group host schedules one node-owned collector for the serving and
 independent verifier stores. Its existing control admission and shutdown registry
 retain inventory handles and working memory through physical completion. This

@@ -25,6 +25,18 @@ required follower/local evidence at that moment may violate the deployment's
 loss assumptions. A bucket-only snapshot cannot simply be assumed to contain
 every fleet-acknowledged write.
 
+Background cleanup for older log generations backs off to ten minutes when
+a complete sweep finds nothing safe to reclaim. A two-second pass reserves
+the final half second for deleting objects already proven safe, even if a
+later read stalls. Explicit cleanup after recovery can run immediately.
+Every retry needs fresh coverage for every row. Current-session bundles
+are outside this sweep.
+
+Dead-leader discovery still lists node records each tick. It skips the body
+read only when a previously verified, expired-at-zero record had no log and
+the listing still carries the same storage token. A changed or missing token
+requires another read. This optimization grants no lease or deletion rights.
+
 ## Proposed backup policy
 
 The machine-local development object store can retain committed data in SQLite
