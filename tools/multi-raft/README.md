@@ -1283,16 +1283,24 @@ export PYO3_PYTHON="$(command -v python3.14)"
 python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
   --backend v8 --parallel 2 --rounds 3
 python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
-  --backend node --parallel 2 --rounds 3 --operation-ms 15000
+  --profile s3 --parallel 2 --rounds 3
 python3 -m unittest discover -s tools/multi-raft -p test_facet_voters.py
 ```
 
-Omit `--backend` to exercise both profiles. Use `--parent rust`,
-`--parent python` or `--parent javascript` for one parent. The default
-operation budget is 5000 ms. The second command explicitly tests a 15000 ms
-budget with S3 durability. The supervisor reports the number of HTTP
-requests over five seconds for either budget. A passing longer run does
-not qualify the five-second deadline.
+Omit `--backend` to exercise both JavaScript engines. V8 defaults to
+materialized images with quorum durability and Node to extent images with
+S3 durability. Use `--profile s3` or `--profile quorum` to run the same
+storage configuration on either engine. Use `--parent rust`,
+`--parent python` or `--parent javascript` for one parent. The operation
+budget defaults to 5000 ms. The report counts HTTP requests over five
+seconds even when using a longer diagnostic budget.
+
+Add `--trace-archive` to send archive stages and per-operation store
+timings to stderr. Redirect stderr to a file on the scratch volume for
+busy runs. Compare capture, upload, verification and publication times
+on the elected member. A store span's idle time includes waiting for I/O.
+Command phase counts and cumulative microseconds include concurrent work
+on that voter, so their sum can exceed elapsed time.
 
 Every case includes a crash, a restart and a reverse upgrade. Set
 `--rounds 0` to stop there. Additional rounds each issue `--parallel`

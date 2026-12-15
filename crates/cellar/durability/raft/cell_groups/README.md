@@ -426,6 +426,16 @@ Create confirmations, independent recovery, live archive holds and publication
 fences remain required. This is a format-1 hard cutover: flat legacy chunk
 indexes are refused, with no compatibility reader.
 
+Foreground S3 outputs and background publication can both extend a checkpoint
+protected by the journaled parent hold. The controller captures the exact
+committed suffix and uploads at most two entries together. It joins both
+confirmations before appending descriptors in log order. A compacted prefix,
+a different parent or a representation limit selects a fresh checkpoint.
+The complete tail stays within one entry per current cell (one for an empty
+group) and the configured byte and entry limits. Publication still reads the
+entire closure from storage and independently replays the tail. A failed
+integrity check or store operation stops the attempt.
+
 A receiver binds the destination engine and its selected base. It validates
 ordered page/image parts, route/history, cut, membership and complete tree closure.
 Materialized images spool one at a time under a shared `ScratchPool`, then undergo

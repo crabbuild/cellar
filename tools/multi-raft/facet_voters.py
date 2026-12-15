@@ -93,8 +93,10 @@ class Voter:
             connection.request(method, "/" + name, body=b"")
             response = connection.getresponse()
             body = response.read()
-            self.request_times.append(round(1000 * (time.monotonic() - started)))
-            require(response.status == 200, f"{method} {name}: HTTP {response.status} {body[:1024]!r}")
+            elapsed_ms = round(1000 * (time.monotonic() - started))
+            self.request_times.append(elapsed_ms)
+            require(response.status == 200,
+                    f"{method} {name}: HTTP {response.status} after {elapsed_ms} ms {body[:1024]!r}")
             return json.loads(body)
         finally:
             connection.close()
@@ -181,7 +183,8 @@ def load(voter, pair, rounds, parallel):
         return delays
 
 
-def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
+def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, profile=None,
+             trace_archive=False):
     pair = CASES[parent]
     lab = Development(root / "store", {}, "rustfs", "development", {})
     with contextlib.ExitStack() as cleanup:
@@ -189,6 +192,8 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
         store = lab.start_rustfs()
         env = {key: os.environ[key] for key in ("PATH", "HOME", "CELLAR_TEST_NODE_EXECUTABLE")
                if key in os.environ}
+        if trace_archive:
+            env["CELLAR_FACET_TRACE"] = "1"
         env.update(AWS_ACCESS_KEY_ID=lab.secrets["access"], AWS_SECRET_ACCESS_KEY=lab.secrets["secret"],
                    AWS_EC2_METADATA_DISABLED="true", CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
                    CELLAR_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
@@ -201,6 +206,8 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
             for slot in SLOTS:
                 config = dict(slot=slot, root=str(root), ports=peers, backend=backend,
                               parent=parent, resume=resume, operation_ms=operation_ms)
+                if profile:
+                    config["profile"] = profile
                 voter = Voter(binary, root, env, config)
                 cleanup.callback(voter.close)
                 voters.append(voter)
@@ -246,7 +253,8 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
             require(voter.process.wait(timeout=60) == 0, "incomplete voter shutdown")
         require(lab.store.poll() is None, "RustFS exited")
         times = original.request_times + successor.request_times + restarted.request_times
-        return dict(operation_ms=operation_ms, max_request_ms=max(times), requests=len(times),
+        return dict(profile=profile or ("s3" if backend == "node" else "quorum"),
+                    operation_ms=operation_ms, max_request_ms=max(times), requests=len(times),
                     over_5s=sum(t > 5000 for t in times), backend=backend, parent=parent, first=pair[0], replacement=pair[1],
                     killed=original.member, successor=successor.member, restarted=restarted.member,
                     killed_before_due_ms=margin, observed_after_due_ms=observed,
@@ -258,6 +266,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--backend", choices=("node", "v8"))
+    parser.add_argument("--profile", choices=("s3", "quorum"),
+                        help="force extents/S3 or materialized/quorum for either JavaScript backend")
+    parser.add_argument("--trace-archive", action="store_true",
+                        help="write archive stages and store operation timings to stderr")
     parser.add_argument("--parent", choices=CASES)
     parser.add_argument("--operation-ms", type=int, default=5000,
                         help="per-operation budget in ms (5000–20000, default 5000)")
@@ -277,7 +289,7 @@ def main():
             print(f"Starting {backend} with {parent} parent", flush=True)
             with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as root:
                 result = exercise(binary, Path(root), backend, parent, args.rounds, args.parallel,
-                                  args.operation_ms)
+                                  args.operation_ms, args.profile, args.trace_archive)
                 print(json.dumps(result), flush=True)
 
 

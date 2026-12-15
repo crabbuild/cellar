@@ -23,6 +23,13 @@ pub(super) enum Backend {
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
+pub(super) enum Profile {
+    S3,
+    Quorum,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Parent {
     Rust,
     Python,
@@ -33,6 +40,7 @@ pub(super) enum Parent {
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub backend: Backend,
+    pub profile: Option<Profile>,
     pub parent: Parent,
     slot: usize,
     ports: [[u16; 3]; 3],
@@ -46,6 +54,15 @@ pub(super) async fn serve(
     deployment: Deployment,
     config: &Config,
 ) -> Result<()> {
+    if std::env::var_os("CELLAR_FACET_TRACE").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter("cellar::raft::archive_store=trace,cellar::raft::group_archive=debug")
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let voter = Voter {
         slot: config.slot,
         ports: config.ports,
@@ -83,7 +100,18 @@ async fn control(cluster: &Cluster) -> Result<()> {
                 .filter(|counter| counter.name.ends_with("_refusals") && counter.value > 0)
                 .map(|counter| (counter.name, counter.value))
                 .collect();
-            reply(json!({"available": snapshot.available, "counts": counts}))?;
+            let phases: std::collections::BTreeMap<_, _> = snapshot
+                .operations
+                .iter()
+                .filter(|phase| phase.count > 0 && phase.name.starts_with("cell_command_"))
+                .map(|phase| {
+                    (
+                        phase.name,
+                        json!({"count": phase.count, "sum_us": phase.sum_us}),
+                    )
+                })
+                .collect();
+            reply(json!({"available": snapshot.available, "counts": counts, "phases": phases}))?;
             continue;
         }
         ensure!(action == "status", "unexpected voter command");

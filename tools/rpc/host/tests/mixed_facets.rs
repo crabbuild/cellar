@@ -9,7 +9,7 @@
 
 #[path = "support/facet_voter.rs"]
 mod facet_voter;
-use facet_voter::{Backend, Config, Parent};
+use facet_voter::{Backend, Config, Parent, Profile};
 
 #[path = "../../../../crates/cellar/tests/support/cell_group_rustfs.rs"]
 #[allow(dead_code)]
@@ -330,6 +330,11 @@ fn matrix(
         .build()?
         .block_on(async {
             if let Some(config) = voter {
+                let profile = match config.profile {
+                    Some(Profile::S3) => (RaftImageStorage::Extents, Durability::S3),
+                    Some(Profile::Quorum) => (RaftImageStorage::Materialized, Durability::Quorum),
+                    None => profile,
+                };
                 let (app, first): (Arc<dyn Application>, _) = match config.parent {
                     Parent::Rust => (native, "python"),
                     Parent::Python => (py_parent, "javascript"),

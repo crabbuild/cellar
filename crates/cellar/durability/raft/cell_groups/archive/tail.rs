@@ -642,18 +642,28 @@ impl CellGroupArchiveUpload {
         if total_entries > limits.max_entries || total_bytes > limits.max_tail_bytes as u64 {
             return Err(CellGroupArchiveError::Limit);
         }
-        for (index, term, entry) in captured.entries {
+        // The complete encoded suffix is already charged to the four-copy
+        // tail workspace. Upload pairs under that admission. Join both PUTs
+        // and their confirmations even on failure, then append in log order.
+        // A failed pair must not start another pair or publish a partial index.
+        let upload = async |(index, term, entry)| {
             let object = self.put("entries", entry, limits.max_tail_bytes).await?;
-            tail.bytes = tail
-                .bytes
-                .checked_add(object.length)
-                .ok_or(CellGroupArchiveError::Limit)?;
-            tail.entries.push(EntryObject {
+            Ok::<_, CellGroupArchiveError>(EntryObject {
                 index,
                 term,
                 object,
-            });
+            })
+        };
+        let mut entries = captured.entries.into_iter();
+        while let Some(first) = entries.next() {
+            let Some(second) = entries.next() else {
+                tail.entries.push(upload(first).await?);
+                break;
+            };
+            let (a, b) = futures_util::future::join(upload(first), upload(second)).await;
+            tail.entries.extend([a?, b?]);
         }
+        tail.bytes = total_bytes;
         tail.validate(self, limits)?;
         let archive = self.clone();
         let retained = retention.clone();

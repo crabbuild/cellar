@@ -22,6 +22,7 @@ pub(crate) async fn s3_evicted_receipt_ignores_unarchived_sibling(
     )
     .await?;
     let work = async {
+        let before = h.remote.immutable_creates.load(Ordering::Acquire);
         let written = h
             .command(1, b"archived-cell", Durability::S3, Duration::from_secs(5))
             .await
@@ -37,6 +38,11 @@ pub(crate) async fn s3_evicted_receipt_ignores_unarchived_sibling(
             .index;
         drop(written);
         controller::wait_for(async || Ok(h.controllers[0].usage().retained_s3 == 0)).await?;
+        // Background work is deferred, so this measures only the foreground
+        // successor. One entry, its tail index and the root suffice even
+        // when the checkpoint contains sibling images.
+        let created = h.remote.immutable_creates.load(Ordering::Acquire) - before;
+        anyhow::ensure!(created == 3, "single S3 successor created {created} objects");
 
         // Use the actual shared bank to evict idle custody. No cached physical
         // proof or output hold may make the subsequent lookup pass.
