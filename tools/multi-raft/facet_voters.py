@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 from facet_process import ROOT, SLOTS, until
-from primitive_lab import Development, free_ports, require
+from primitive_lab import Development, free_ports, probe_bucket, require
 
 CASES = {"rust": ("python", "javascript"), "python": ("javascript", "rust"),
          "javascript": ("rust", "python")}
@@ -183,13 +183,46 @@ def load(voter, pair, rounds, parallel):
         return delays
 
 
+@contextlib.contextmanager
+def docker_rustfs(credentials):
+    """Keep the S3 disk off the voters' filesystem on a local Docker VM."""
+    from primitive_docker import RUSTFS_IMAGE
+
+    port, = free_ports(1)
+    endpoint = f"http://127.0.0.1:{port}"
+    env = dict(os.environ, RUSTFS_ACCESS_KEY=credentials["access"],
+               RUSTFS_SECRET_KEY=credentials["secret"])
+    container = subprocess.check_output([
+        "docker", "run", "--detach", "--rm", "--publish", f"127.0.0.1:{port}:9000",
+        "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY",
+        "--env", "RUSTFS_CONSOLE_ENABLE=false", "--env", "RUSTFS_OBS_LOGGER_LEVEL=error",
+        "--mount", "type=volume,destination=/data", RUSTFS_IMAGE, "/data",
+    ], env=env, text=True).strip()
+    try:
+        yield dict(endpoint=endpoint, bucket=probe_bucket(endpoint, credentials), prefix="run")
+        running = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.State.Running}}", container], text=True)
+        require(running.strip() == "true", "RustFS exited")
+    except BaseException as failure:
+        # An exited --rm container can already be gone. Preserve the original
+        # command outcome even if the cleanup request fails.
+        try:
+            subprocess.run(["docker", "stop", container], check=True, stdout=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as error:
+            failure.add_note(f"RustFS cleanup failed: {error}")
+        raise
+    else:
+        subprocess.run(["docker", "stop", container], check=True, stdout=subprocess.DEVNULL)
+
+
 def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, profile=None,
-             trace_archive=False):
+             trace_archive=False, docker_store=False):
     pair = CASES[parent]
     lab = Development(root / "store", {}, "rustfs", "development", {})
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(lab.stop)
-        store = lab.start_rustfs()
+        store = (cleanup.enter_context(docker_rustfs(lab.secrets))
+                 if docker_store else lab.start_rustfs())
         env = {key: os.environ[key] for key in ("PATH", "HOME", "CELLAR_TEST_NODE_EXECUTABLE")
                if key in os.environ}
         if trace_archive:
@@ -251,9 +284,11 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
             voter.send("stop")
         for voter in voters:
             require(voter.process.wait(timeout=60) == 0, "incomplete voter shutdown")
-        require(lab.store.poll() is None, "RustFS exited")
+        if not docker_store:
+            require(lab.store.poll() is None, "RustFS exited")
         times = original.request_times + successor.request_times + restarted.request_times
-        return dict(profile=profile or ("s3" if backend == "node" else "quorum"),
+        return dict(store="docker" if docker_store else "native",
+                    profile=profile or ("s3" if backend == "node" else "quorum"),
                     operation_ms=operation_ms, max_request_ms=max(times), requests=len(times),
                     over_5s=sum(t > 5000 for t in times), backend=backend, parent=parent, first=pair[0], replacement=pair[1],
                     killed=original.member, successor=successor.member, restarted=restarted.member,
@@ -270,6 +305,8 @@ def main():
                         help="force extents/S3 or materialized/quorum for either JavaScript backend")
     parser.add_argument("--trace-archive", action="store_true",
                         help="write archive stages and store operation timings to stderr")
+    parser.add_argument("--docker-store", action="store_true",
+                        help="run RustFS on a dedicated volume in a local Docker VM")
     parser.add_argument("--parent", choices=CASES)
     parser.add_argument("--operation-ms", type=int, default=5000,
                         help="per-operation budget in ms (5000–20000, default 5000)")
@@ -289,7 +326,7 @@ def main():
             print(f"Starting {backend} with {parent} parent", flush=True)
             with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as root:
                 result = exercise(binary, Path(root), backend, parent, args.rounds, args.parallel,
-                                  args.operation_ms, args.profile, args.trace_archive)
+                                  args.operation_ms, args.profile, args.trace_archive, args.docker_store)
                 print(json.dumps(result), flush=True)
 
 

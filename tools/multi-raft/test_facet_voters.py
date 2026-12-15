@@ -9,6 +9,24 @@ from primitive_lab import RunnerError
 
 
 class FacetVoters(unittest.TestCase):
+    @patch("facet_voters.subprocess.run")
+    @patch("facet_voters.subprocess.check_output", return_value="test-container\n")
+    @patch("facet_voters.probe_bucket", side_effect=RunnerError("probe failed"))
+    @patch("facet_voters.free_ports", return_value=[12345])
+    def test_docker_store_released_after_failed_probe(self, ports, probe, start, stop):
+        credentials = {"access": "test-access", "secret": "test-secret"}
+        with self.assertRaisesRegex(RunnerError, "probe failed"):
+            with drill.docker_rustfs(credentials):
+                self.fail("voters cannot start before the storage probe")
+        ports.assert_called_once_with(1)
+        probe.assert_called_once_with("http://127.0.0.1:12345", credentials)
+        args = start.call_args.args[0]
+        self.assertIn("127.0.0.1:12345:9000", args)
+        self.assertIn("--rm", args)
+        self.assertIn("type=volume,destination=/data", args)
+        self.assertNotIn(credentials["secret"], " ".join(args))
+        self.assertEqual(stop.call_args.args[0], ["docker", "stop", "test-container"])
+
     @patch("facet_process.time.sleep")
     def test_follower_must_apply_committed_position(self, sleep):
         primary, other = Mock(), Mock()

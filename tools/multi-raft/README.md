@@ -1302,6 +1302,14 @@ on the elected member. A store span's idle time includes waiting for I/O.
 Command phase counts and cumulative microseconds include concurrent work
 on that voter, so their sum can exceed elapsed time.
 
+For a storage contention comparison, select a local Docker VM and add
+`--docker-store`. This uses the primitive lab's pinned RustFS image, a
+fresh anonymous volume and a loopback port. The three voters keep their
+original scratch disks. The supervisor checks conditional writes before
+launch and stops the container after the voters. Docker removes its
+anonymous volume on exit. The default uses the native RustFS executable
+on the same volume as the voters.
+
 Every case includes a crash, a restart and a reverse upgrade. Set
 `--rounds 0` to stop there. Additional rounds each issue `--parallel`
 concurrent cycles against different named roots in the same group. The
