@@ -616,6 +616,260 @@ three voters and compare identical offered loads with and without separate
 storage for background writes. For foreground S3, investigate the remaining
 physical receive and upload time while retaining fresh remote readback.
 
+## Overlapping checkpoint confirmations
+
+The next [checkpoint implementation](../../../../crates/cellar/durability/raft/cell_groups/README.md#complete-group-checkpoint-storage)
+overlaps confirmation of the checkpoint index and empty tail after confirming
+the chunks. Both exact readbacks must succeed. An additional registry read
+after the pair rejects a ticket aborted during I/O. The receiver restores
+wire order locally, leaving the download window for payloads, and reuses its
+admitted scratch buffer across extent seals. No change to storage format,
+thread count, archive pool limits or durability policy was needed.
+
+Compared `1cbf0d8d2` with `dd37b0059` in the same five-node environment and
+opposite orders described above. Diagnostic runs used the archive debug
+events separately from scored timings. The initial control diagnostic stopped
+during warmup with two ambiguous commands and two explicit rejections. Its
+replacement used fresh data. Among 553 control and 551 candidate foreground
+publications that started during measurement and reached settlement, mean
+upload time fell from 12.57 to 11.19 ms and mean upload-complete to verified
+time fell from 23.50 to 21.94 ms. Medians fell from 12.21 to 10.97 ms and
+from 21.64 to 20.38 ms respectively. These are single-run stage observations.
+
+### Matched short runs
+
+The two 120-second pairs per mode used the same 1,200 offered IDs, cells,
+operations and schedule in each ledger. All eight histories reconciled.
+Every submitted operation completed. Each run verified 450 replicas and
+final archive coverage and passed memory checks. Compiler counts at the
+boundaries were zero. Other host I/O was uncontrolled.
+
+| Mode and pair | Build | Completed | Ops/s | Overall p99 ms | Command p99 ms | Mean S3 coverage ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| S3 1 | Control | 1,184 | 9.867 | 162.9 | 262.8 | 60.01 |
+| S3 1 | Candidate | 1,184 | 9.867 | 173.9 | 219.9 | 58.47 |
+| S3 2 | Control | 1,193 | 9.942 | 112.7 | 141.1 | 57.56 |
+| S3 2 | Candidate | 1,193 | 9.942 | 111.5 | 119.6 | 56.06 |
+| Quorum 1 | Control | 1,200 | 10 | 38.6 | 39.9 | — |
+| Quorum 1 | Candidate | 1,200 | 10 | 37.4 | 38.9 | — |
+| Quorum 2 | Control | 1,199 | 9.992 | 37.7 | 38.8 | — |
+| Quorum 2 | Candidate | 1,200 | 10 | 38.2 | 40.5 | — |
+
+S3 weighted mean coverage wait fell 2.6% from 58.78 to 57.26 ms. Each build
+had 16 busy-cell rejections in the first pair and seven in the second.
+Both missed the traffic objectives in the first pair and passed in the
+second. The observed stage gains did not increase throughput. Modeled
+request cost per million completed commands rose 0.9% from $97.49 to
+$98.37. The new ticket check contributes to the extra reads. Quorum passed
+both pairs and its modeled cost fell 0.4% from $36.04 to $35.89. Overall
+p99 changes stayed below the proposed 10% regression limit in both modes.
+
+### Sustained local load
+
+Use the same healthy profiles and fresh storage. Change only
+`timing.measurement_seconds` to 1,800 in a private copy of
+`tools/perf/raft_profiles.json`. Keep the 30-second warmup, 10 arrivals/s,
+five-second request deadline, original skew, one outstanding operation per
+cell and all SLOs. The local runner supports this bounded measurement. It
+refuses the separate fault-scheduled soak. This test does not qualify a
+24-hour soak, cloud S3 or independent failure domains.
+
+**Quorum candidate passed.** Of 18,000 arrivals, 17,992 completed including
+9,076 commands. Eight arrived at busy cells. No submitted operation failed.
+Overall throughput was 9.996 ops/s, overall p99 was 60.75 ms and command
+p99 was 78.48 ms. All replicas, archive coverage, history and memory checks
+passed. Overall p99 across successive five-minute intervals was 39.65,
+42.39, 44.74, 55.69, 94.48 and 71.62 ms. No host compiler activity was
+observed in the 20-second samples during measurement.
+
+**S3 failed on both builds.** Each fresh 30-minute trial retained all 18,000
+offered arrivals. The table counts the first ambiguous command by its
+scheduled second. The client blocked future arrivals on an uncertain cell.
+No trial established a reconciled history or a qualified request cost.
+
+| Build | Completed | Explicit refusals | Ambiguous | Unsent | Of which blocked | First ambiguity (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 13,222 | 3 | 20 | 4,755 | 3,719 | 1,370.7 |
+| Candidate 1 | 8,134 | 10 | 13 | 9,843 | 9,141 | 740.5 |
+| Candidate 2 | 8,019 | 10 | 26 | 9,945 | 9,475 | 712.5 |
+
+The control also missed deadlines, although both candidates stalled earlier.
+Compiler activity on the shared host overlapped all three runs. During the
+control's fifth five-minute interval the guest's full I/O pressure peaked
+at 66.55% over ten seconds. A one-minute engine file-sync mean reached
+175 ms. Around the second candidate's first ambiguity, per-node mean sync
+times reached 313–478 ms. Confirmed PUT bytes per local command grew from
+about 191 to 383 KiB between the first and tenth minutes of that trial.
+These observations warrant separate storage and growing-state experiments.
+They cannot identify the cause of each timeout or determine whether the
+unconfirmed mutations committed.
+
+### Distributed throughput objective
+
+The [distributed runner](../../../../tools/perf/raft-performance.md#distributed-traffic-across-1000-active-cells)
+targets **1,000 completed fleet operations/s** on 1,000 active cells, RF3,
+with three, four or five nodes. Score Quorum and S3 independently. Offer
+1,020 operations/s, half leader mutations and half at-least follower reads.
+All 1,000 cells must receive a successful response during measurement. Keep
+overall p99 at or below 200 ms and errors including generator rejections
+at or below 1%. Require reconciliation, all 3,000 replicas, archive and
+memory checks. The original skewed 10 ops/s test remains a latency and
+durability regression check. Its 9.9 ops/s gate measures delivery against
+that offered load.
+
+**Uniform pilot on `dd37b0059`.** Both modes used a 15-second measurement
+without warmup, 4 KiB seed inputs, 64 or 1,024 byte updates, 50 groups of
+20 cells and a 256-request limit. Each container had one vCPU and 3 GiB.
+RustFS shared the VM and underlying disk. Other host builds overlapped.
+The initial scan verified the expected leader for every logical cell in both runs.
+
+* Quorum offered 15,300 arrivals across every cell, 3,010–3,121 per planned
+  ingress. Only 307 reached dispatch across 285 cells. The generator skipped
+  14,973 late arrivals, 19 busy cells and one quarantined cell. It recorded
+  163 successful reads, 95 successful mutations, 15 overload refusals and
+  34 ambiguous mutation deadlines. Only 195 successes arrived inside the
+  window (13/s). Median invocation sync among successes was 26.09 ms.
+  Local preparation averaged 3,401 ms, SQL staging 1,658 ms and engine file
+  sync 94.5 ms. These are overlapping operations with different counts.
+* S3 stopped during initialization on the 214th cell. A five-second deadline
+  left that seed command ambiguous. No traffic window started.
+
+Neither trial qualifies capacity. Preserve the original identities and
+ledgers for diagnosis. A new trial always starts with a separate namespace.
+
+**Generator calibration.** The original controller syncs a record at a time.
+During stalls, recording each unsent arrival synchronously can keep the
+scheduler behind even after the server recovers. The balanced schedule uses
+a bounded journal batch, separate waiters for sync progress, a completion
+queue and a phase barrier for unsent records. It preserves sync before
+dispatch and before cell reuse.
+
+To isolate controller cost, use the balanced schedule with a real journal
+on the workspace volume and an in-process reference model. Sleep 10 ms for
+reads and 30 ms for commands, return the expected state and group witness,
+and check all 10,200 arrivals over ten seconds. Exclude replies after the
+window. Two one-record journal trials achieved 25.6 and 28.8 ops/s. A
+prototype with an 8 ms gather interval and a 128-record ceiling reached
+1,016.0 and 1,014.2 ops/s. Two repeats with the integrated journal achieved
+955.9 and 962.4 ops/s. All four batched trials reached every cell. These
+measurements include journal I/O and omit HTTP, Raft, SQLite and object
+storage. The generator itself still needs repeatable headroom.
+
+**Balanced pilots on `f43a3c3ba`.** Use the distributed runner with
+`--seconds 15 --warmup 0`, the same RF3 workload and fresh volumes per trial.
+Every 50 arrivals visit all groups. All five-node runs verified leadership
+before seeding. None of the three completed seeding. Compiler samples were
+quiet during these trials. The serial seed latencies below include the
+controller's invocation sync. Engine sync means use periodic node samples
+between the first and last observations.
+
+| Nodes | Mode | Seeds acknowledged | First ambiguous seed (one-based) | Seed p50 ms | Seed p99 ms | Mean engine sync ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | Quorum | 803 | 804 | 35.17 | 1,108.51 | 28.61 |
+| 5 | S3 | 907 | 908 | 178.19 | 1,476.04 | 19.92 |
+| 5 | Quorum repeat | 998 | 999 | 100.88 | 1,850.00 | 59.41 |
+| 3 | S3 | 811 | 812 | 113.01 | 2,914.42 | 17.20 |
+
+Each listed failure returned a five-second deadline with an ambiguous
+outcome. The five-node S3 group's voters all reported committed and applied index 42
+and archive index 41. The Quorum repeat showed 42 and 39 respectively.
+A group index cannot identify the exact command receipt. Keep these trials
+unqualified and exclude them from throughput and cost comparisons.
+
+**Three-node Quorum reached measurement.** The same balanced workload
+completed initialization. The 15-second ledger contained all 15,300
+arrivals across 1,000 cells, split evenly between reads and writes. Request
+dispatch reached 957 cells. The generator recorded zero late arrivals but
+skipped 8,329 for the in-flight limit, 3,270 for busy cells and 1,299 for
+uncertain cells. In-window success reached 801 cells. These raw ledger
+counts describe a failed trial. They do not certify a reconciled history.
+
+| Planned ingress | Offered | Submitted | In-window reads | In-window mutations |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 5,049 | 791 | 361 | 238 |
+| 2 | 5,202 | 818 | 389 | 234 |
+| 3 | 5,049 | 793 | 394 | 229 |
+| Total | 15,300 | 2,402 | 1,144 | 701 |
+
+The observed rate was **123.0 ops/s**. Another 165 mutations succeeded
+during drain. Of 1,258 submitted mutations, 81 were explicitly refused
+and 311 returned ambiguous deadlines. Successful read and mutation p99
+including drain were 90.4 ms and 4,932.1 ms. All submitted reads succeeded.
+Mean command preparation was 3,250 ms and mean settle time was 90 ms.
+The latter covers only commands that reached settlement.
+
+**Admission pressure.** The same trial recorded 39,357 internal node SQL
+reservation refusals, all at the stage boundary. A single request can
+encounter many refusals while waiting for capacity. The [stage reservation](../../../../crates/cellar/durability/raft/host_sql/cell_groups/mod.rs)
+charges four maximum encoded payloads, input, maximum result and 4 KiB.
+The default 16 MiB envelope and 64 KiB result require more than 64 MiB
+per stage. The 512 MiB node budget can therefore fund at most seven such
+simultaneous full reservations. The sampled retained-byte peak was
+470,397,433 bytes. This peak includes other retained owners and some
+reservations can shrink. It does not count active staging operations.
+
+The opt-in `--small-delta` experiment enforces a 1 MiB encoded delta across
+execution, entry validation and archive readers. This cuts the fixed stage
+charge from 64 MiB plus 68 KiB to 4 MiB plus 68 KiB without increasing
+the byte budget. It changes the admitted workload contract. A small
+request that causes a large SQL change can still exceed the new limit.
+Production defaults remain unchanged.
+
+**Smaller delta pilot on `e014b85b2`.** The balanced Quorum profiles
+differed from the preceding ones only by the enforced ceiling. Every
+sampled voter reported 1,048,576 bytes. The three-node trial acknowledged
+692 seeds, then received a definite `NotLeader` refusal. All three replicas
+reported voter roles in the immediate diagnostic. Five nodes acknowledged
+702 seeds, then reported an ambiguous deadline. A fresh three-node retry
+acknowledged 206 seeds before another ambiguous deadline. Host compiler
+activity overlapped these experiments. None reached measurement, so the
+effect on admission and throughput remains unknown. Isolate the disks and
+repeat both limits on the same build before drawing conclusions.
+
+### Priorities after sustained load
+
+1. **Measure SQL admission and avoid repeated contention.** Record outstanding
+   byte and item credits separately, per-stage wait time, grants, wakeups
+   and remaining deadline at application entry. Test fair queued admission
+   under the original deadline and repeat authority checks after waiting.
+   Preserve independent apply capacity and exact cancellation. Compare
+   1, 4 and 16 MiB encoded limits on separate fresh data with the same
+   node budgets. Keep the general default until applications can bound
+   their largest encoded changes. Monitor whether pressure moves to
+   workspace admission, sync, publication or reads.
+2. **Recover uncertain commands and isolate storage stalls.** Retain command
+   IDs, request bytes and original deadlines. Reconcile outcomes through
+   durable receipt evidence within the supported retry window. Never infer
+   non-commit from a timeout or issue a new ID to clear a blocked cell.
+   Correlate per-voter Raft syncs with archive journal syncs, verifier writes,
+   collection, object reads and VM I/O pressure. Compare a common disk with
+   separately provisioned verifier and RustFS storage under the same limits.
+   Require complete history reconciliation, all replicas and final archive
+   coverage and no unresolved commands. Apply the distributed objectives
+   above in repeated short runs, then in a continuous 30-minute measurement.
+   At 1,020 arrivals/s the measurement alone needs 1,836,000 ledger entries
+   for arrivals. Implement bounded streaming reconciliation first. The
+   current local cap is one million arrivals. Inspect five-minute intervals
+   to catch degradation hidden by an aggregate pass.
+3. **Reduce foreground work as state grows.** Measure changed SQLite bytes,
+   serialized checkpoint bytes and verified bytes per command. Compare
+   bounded contiguous tails for small changes against the current full
+   foreground checkpoint, including replay cost. A tail must independently
+   reconstruct the same cut and preserve every payload dependency, receipt,
+   authority and retention check. Avoid adding a batching delay for sparse
+   writes. Require lower total request spend and bounded recovery debt.
+4. **Protect Quorum latency.** Measure the complete voter path during sync
+   stalls, follower adoption, checkpoint publication and collection. Bound
+   background work without starving replication or accumulating archive lag.
+   Keep matched overall p99 regression within 10% and the existing memory,
+   archive-lag and recovery gates. Repeat across longer steady windows.
+5. **Qualify large states and the cost model.** Complete paged indexes,
+   bounded dependency marking and independent restore. Verify the O4 gates
+   below with representative images before increasing group occupancy.
+   Reconcile O1 counters with provider attempts, retained storage and billing.
+   Exercise failover, fresh-disk recovery, scale-out and scale-in under load,
+   then the separate long soak on isolated infrastructure.
+
 ## Rollout and stop conditions
 
 O1 and O2 are independent of any cold service tier. Run O3 and O4 first in

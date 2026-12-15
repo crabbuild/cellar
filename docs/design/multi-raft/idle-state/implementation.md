@@ -130,6 +130,7 @@ by this plan.
 | Stage | Population and topology | Question answered |
 | --- | --- | --- |
 | Local | Mock clocks, tiny bounded stores, RF3 native fixtures | Can the implementation reconcile faults and enforce every bound? |
+| Distributed traffic | [1,000 active cells](object-store.md#distributed-throughput-objective), 50 groups, RF3, 3–5 nodes | Do Quorum and S3 each sustain 1,000 successful mixed operations/s across all cells within the latency and error budgets? |
 | Control | Existing 50,000 tiny counters, 50 groups, five hosts | Did checkpoint progress, activation cost and idle resource use improve at the recorded density? |
 | Archive rehearsal | One group, increasing from a small admissible control to 200 independent 100 MB images | Verify checkpoint, transfer to a learner, publication, GC and independent empty-disk restore. Record the first refusal at each unchanged legacy bound. |
 | Representative | 2,000 × 100 MB, 10 groups of 200, 200 GB logical, RF3 | Do real multi-extent images recover, compact and fit? Repeat at 100 and 250 cells per group with size skew. |
