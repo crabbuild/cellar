@@ -466,8 +466,10 @@ were submitted across 1,000 cells.
 | Mutation | 6,000 | 1,408 | 11.73 | 3,323 | 4,575 | 0 |
 
 Another 17 writes succeeded during drain. Ledger replay verified the
-recorded history of all 1,000 cells. The final archive missed its
-60-second deadline, so the run failed before replica verification.
+recorded history of all 1,000 cells. All 3,000 replica reads matched the
+recorded state, scope, member and minimum index. The final archive missed
+its 60-second deadline after that verification. Only 1,158 of 1,408
+in-window commands changed application state (9.65/s).
 The three planned ingress shares were 2,408, 2,493 and 2,507 successful
 operations in the measurement window. No voter showed CPU throttling.
 All 4,575 refusals were counted at private opening. Mean private opening
@@ -483,6 +485,115 @@ initialization and steady load. Compare matched runs with independent
 physical I/O before tuning the lane count or starting Raft batching.
 The startup pacing was a local diagnostic only. The subsequent archive
 deadline fix changes the image source manifest, so rebuild for new runs.
+
+### P1.1–P1.5 workspace experiment
+
+Use the same balanced RF3 schedule with a 300 ms delay before each seed
+write. No delay is added to warmup, measured arrivals or receipt recovery.
+Keep the foreground durability contract, SQLite capture ceilings and
+60-second archive deadline fixed. A full slot reserves 64 MiB of image,
+512 MiB of WAL, 48 MiB of capture and 16 MiB of housekeeping. The original
+inventory budget of 1,408 MiB could fit at most two such workspaces before
+other bytes consumed the remainder. The local experiment budgets eight
+slots plus 768 MiB of image allowance, or 5,888 MiB per voter. The runner
+checks the available SQL disk before enrollment and verifies each node's
+configuration again at sample boundaries.
+
+Use the rate catalogs above with `--isolated-storage`,
+`--observe-log-reclamation`, `--reconcile-ambiguous` and
+`--seed-delay-ms 300`. Leave the original budget at `--workspace-slots 1`.
+Compare `--workspace-slots 8` with and without `--reuse-cell-writers` on
+the same image. The diagnostic recovery flag is only for short runs.
+
+| Step | Change | Interpretation |
+| --- | --- | --- |
+| P1.1 | Measure workspace lane wait, capacity backoff, allocation, executor opening, warm checkout and settlement cleanup separately. Count queue saturation and expiry separately. | Allocation counts physical attempts. A single command can retry. The lane timer includes uncontended acquisition. |
+| P1.2 | Keep one fully charged settled writer per SQL worker when explicitly enabled. | A cold start, leader change or different committed image cannot use a stale handle. Compare actual reuse counts before attributing gains. |
+| P1.3 | Reserve disposable directory identity and bytes under the extent inventory mutex, then allocate outside the shared image I/O queue. | Durable creation and image publication retain their barriers. Failed creation still quarantines the inventory. |
+| P1.4 | Keep the warm SQLite connection, capture handle and working lock on the owning SQL worker. Release the retired preview and log reservation on the joined cleanup task. | A candidate becomes reusable only after exact settlement and successful cleanup. Shutdown closes retained connections. |
+| P1.5 | Check a live, already unretained preview under the metadata mutex. Serialize real retention changes as before. | This avoids a redundant wait behind other image work. Archive and publication I/O can still share the physical disk. |
+
+Writer reuse defaults to off. For eligible public commands, the cache
+retains a weak activation fence, never execution authority. Admission
+checks the exact group, owner, term, route, cell version, schema, local
+inventory and frozen image. It checks WAL size, quiescence and fresh
+authority before continuing capture. A reconciled receipt must match the
+exact prepared final version under the original, still-current leader
+fence. RPCs and binding maintenance keep their existing paths. The cache
+holds one candidate or idle writer per worker with a 30-second idle limit.
+Uniform traffic across 1,000 cells offers little locality for such a small
+cache. The restart test exercises repeated writes to hot cells separately.
+
+#### Matched local measurements on 2026-12-15
+
+Source `ac800c164ae3c5a315ef3a28ad486f19c473aef8` used image
+`sha256:063d2527e8e90758ba4d50e6795594d8bf7b1bb4f9647acd5d44e67d80f23cc9`.
+Three 2-vCPU, 4-GiB voters used two SQL workers each and separate
+guest disks for Raft, SQLite and RustFS on one physical drive. Each
+trial started from fresh data. The first control at 125 ms seed spacing
+missed initial archive coverage after all 1,000 seeds and has no traffic
+result. At 300 ms spacing the eight-slot trials cleared initial coverage
+in 37.67 s and 38.32 s. The original budget cleared it in 34.46 s.
+All three used the same 30 s warmup and 120 s window
+at 100 offers/s, with 6,000 reads and 6,000 commands. Other work shared
+the Mac. Sampled host swap-out counts stayed flat near the end of these
+runs. These are single diagnostics on a shared machine.
+
+| Budget and reuse | Goodput/s | Reads/s | Commands/s | Changes/s | Read p99 ms | Command p50 / p95 / p99 ms | Command refusals | Ambiguous | Generator skips |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 1,408 MiB, off | 64.43 | 49.99 | 14.43 | 11.63 | 375 | 1,048 / 2,139 / 2,624 | 4,251 | 0 | 0 |
+| 5,888 MiB, off | 73.88 | 49.80 | 24.08 | 18.06 | 471 | 1,231 / 2,790 / 3,555 | 3,052 | 8 | 43 |
+| 5,888 MiB, on | 72.06 | 49.98 | 22.08 | 16.52 | 412 | 1,230 / 2,500 / 3,350 | 3,321 | 2 | 3 |
+
+All three read all 1,000 cells. In table order, in-window commands
+succeeded on 795, 977 and 947 distinct cells. Of the 1,732, 2,889 and
+2,649 successful commands, 1,395, 2,167 and 1,982 changed state. Late
+completions and diagnostic retries contribute zero to goodput. Latency
+percentiles describe in-window successes only. Rejections and timeouts
+must be read alongside them.
+
+| Measurement | Original budget | Larger budget, off | Larger budget, on |
+| --- | ---: | ---: | ---: |
+| Warm checkouts in the window | 0 | 0 | 8 |
+| Private opening mean, ms | 706.9 | 303.4 | 371.5 |
+| Lane acquisition mean, ms | 309.0 | 127.4 | 157.8 |
+| Capacity backoffs | 103,028 | 71,868 | 79,563 |
+| Total backoff time divided by private openings, ms | 387.5 | 162.2 | 198.4 |
+| Executor open mean, ms | 2.5 | 3.0 | 3.8 |
+| Cleanup mean, ms | 130.2 | 244.1 | 245.8 |
+| Settlement mean, ms | 304.6 | 819.1 | 675.1 |
+| Full opening queue events | 4,251 | 3,005 | 3,318 |
+| Voter samples at maximum observed workspace count | 113/114 (two) | 93/114 (nine) | 101/114 (nine) |
+
+Timers overlap and have different denominators. The eight-slot setting
+adds bytes to a shared inventory. Its 768 MiB allowance can also fund
+a ninth 640 MiB workspace when image usage is small. Idle writers retain
+their full reservation. Only eight warm checkouts occurred alongside
+2,671 private opens. With reuse, command throughput fell 8.3% and
+successful command p99 fell 5.8%. The lower p99 coincided with more
+refusals. These samples cannot establish a general tail improvement.
+Keep reuse off by default. Mean voter CPU usage stayed near 0.14 cores.
+
+At the original budget, private opening averaged 707 ms against 900 ms
+previously. Successful command throughput rose 23% and p99 fell 21%.
+The seed spacing and host conditions changed, so this comparison cannot
+isolate the code changes. On the same new image with reuse disabled, the
+larger budget increased command throughput by 67% and raised p99 by 36%.
+
+**Qualification failed.** The original budget passed history replay and
+all 3,000 replica checks, then missed the 60 s final archive deadline.
+Both larger-budget trials stopped after measurement. All ten
+ambiguous identities passed the subsequent exact-ID receipt and follower
+read audit. The audit cannot determine whether the initial attempt
+committed before its deadline. Neither larger-budget trial reached final full replica
+verification or the final archive gate. The 250, 500, 750 and 1,020
+offers/s steps and 30-minute test remain blocked.
+
+Next, wake capacity waiters when bytes are released, evict idle writers
+under pressure and separate the time that cleanup spends queued from
+the time spent retiring previews. Preserve the single-writer fence and
+the charge through physical release. Require a passing low-rate run
+including final replica and archive checks before increasing load.
 
 ### P0 deliverables before independent-host qualification
 
