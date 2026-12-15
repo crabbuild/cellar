@@ -152,9 +152,9 @@ impl SqlOpening {
             .sleep_until(deadline)
             .map_err(|_| unavailable())?;
         self.capacity_retry = Some(Box::pin(async move {
-            tokio::select! {
-                _ = releases.changed() => (),
+            crate::asyncrt::select_biased! { "an expired opening cannot claim newly released capacity";
                 _ = limit => (),
+                _ = releases.changed() => (),
             }
         }));
         Ok(true)

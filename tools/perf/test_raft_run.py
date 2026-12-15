@@ -33,6 +33,17 @@ class Profiles(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'workspace'):
                 verify_workspace_settings(rows, {**config, key: value})
 
+    def test_workspace_limit_uses_live_serving_inventory(self):
+        config = {'workspace_slots': 1, 'reuse_cell_writers': False, 'workspace_limit': 4}
+        resources = dict(config)
+        rows = [{'sample': {'resources': resources}}]
+        for actual in (None, True, 256, 4.0, '4'):
+            resources['serving_images'] = {'extents': {'max_workspaces': actual}}
+            with self.subTest(actual=actual), self.assertRaisesRegex(ValueError, 'workspace concurrency'):
+                verify_workspace_settings(rows, config)
+        resources['serving_images']['extents']['max_workspaces'] = 4
+        verify_workspace_settings(rows, config)
+
     def test_only_at_least_reads_send_a_minimum_version(self):
         for consistency in ('linearizable', 'stale', 'owner'):
             self.assertEqual(reference_read_headers(consistency, 'prior-version'),

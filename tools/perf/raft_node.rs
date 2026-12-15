@@ -390,6 +390,17 @@ async fn main() -> Result<()> {
     let workspace_slots: usize = std::env::var("RAFT_WORKSPACE_SLOTS")
         .unwrap_or_else(|_| "1".into())
         .parse()?;
+    if let Some(limit) = std::env::var_os("RAFT_WORKSPACE_LIMIT") {
+        let limit = limit
+            .to_str()
+            .context("invalid workspace limit")?
+            .parse::<usize>()?;
+        ensure!(
+            workload && fleet.is_none() && (1..=extents.inventory.max_workspaces).contains(&limit),
+            "unsupported local workspace limit"
+        );
+        extents.inventory.max_workspaces = limit;
+    }
     let reuse = match std::env::var("RAFT_REUSE_CELL_WRITERS").as_deref() {
         Ok("1") => true,
         Err(std::env::VarError::NotPresent) => false,

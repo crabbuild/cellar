@@ -60,12 +60,17 @@ def read_json(path):
 
 
 def verify_workspace_settings(rows, report):
-    if 'workspace_slots' not in report and 'reuse_cell_writers' not in report:
+    if not any(key in report for key in ('workspace_slots', 'reuse_cell_writers', 'workspace_limit')):
         return
     slots, reuse = report.get('workspace_slots'), report.get('reuse_cell_writers')
     require(type(slots) is int and 1 <= slots <= 16 and type(reuse) is bool, 'invalid workspace settings')
     for row in rows:
         resource = row['sample']['resources']
+        if 'workspace_limit' in report:
+            actual = (resource.get('serving_images', {}).get('extents') or {}).get('max_workspaces')
+            limit = report['workspace_limit']
+            require(type(limit) is int and 1 <= limit <= 256 and type(actual) is int and actual == limit,
+                    'workspace concurrency differs from serving inventory')
         require(type(resource.get('workspace_slots')) is int and resource['workspace_slots'] == slots
                 and resource.get('reuse_cell_writers') is reuse, 'workspace settings differ from node')
 
@@ -401,6 +406,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
+    parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
     parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
     parser.add_argument('--reuse-cell-writers', action='store_true')
     parser.add_argument('--seed-delay-ms', type=int, default=0)
@@ -423,7 +429,11 @@ def main():
     check_capacity(profile)
     check_arrivals(profile)
     require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
-    if args.workspace_slots != 1 or args.reuse_cell_writers:
+    if args.workspace_limit is not None:
+        require(1 <= args.workspace_limit <= 256 and not profile.get('sustained')
+                and (not args.reuse_cell_writers or args.workspace_limit >= 2*profile.get('sql_workers', 1)),
+                'invalid diagnostic workspace limit')
+    if args.workspace_slots != 1 or args.reuse_cell_writers or args.workspace_limit is not None:
         require(args.isolated_storage and profile.get('image_mode','extents') == 'extents'
                 and 'sql_workers' in profile and (not args.reuse_cell_writers or args.workspace_slots >= 2*profile['sql_workers']),
                 'workspace experiment requires isolated storage, explicit workers and sufficient slots')
@@ -575,6 +585,9 @@ def run(args, profile, build, docker, cpus, memory):
                           '--entrypoint', 'df', args.image, '-Pk', '/sql')
             require(int(free.splitlines()[-1].split()[3]) >= node_count * (640 * slots + 768) * 1024,
                     'SQL device cannot cover requested workspace reservations')
+        if getattr(args, 'workspace_limit', None) is not None:
+            report['workspace_limit'] = args.workspace_limit
+            execution_env.extend(['-e', f'RAFT_WORKSPACE_LIMIT={args.workspace_limit}'])
         if slots != 1:
             execution_env.extend(['-e', f'RAFT_WORKSPACE_SLOTS={slots}'])
         if reuse:
