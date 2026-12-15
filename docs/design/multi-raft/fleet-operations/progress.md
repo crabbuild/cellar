@@ -22,6 +22,7 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Modelled leader balancing benefit](#modelled-leader-balancing-benefit)
 - [Committed retirement inventory state](#committed-retirement-inventory-state)
 - [Scale-in failure headroom contract](#scale-in-failure-headroom-contract)
 - [Intact resize profile state](#intact-resize-profile-state)
@@ -32,6 +33,58 @@ Start with these sections; subsequent entries retain their original source and e
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Modelled leader balancing benefit
+
+- [`tools/multi-raft/leader_load_model.py`](../../../../tools/multi-raft/leader_load_model.py)
+  ports the FO-05 decision rules to Python and runs them on the five-node,
+  500-cell reference fleet with one vCPU per node, 60% mean utilization and
+  5% per-window noise. Every node has exactly 300 copies and 100 leaders, so a
+  count-only balancer makes no move. Cell popularity follows a shuffled Zipf
+  law; a leader costs twice the follower apply work unless stated.
+- **This is a model, not a measurement.** No Rust, fleet or workload ran. The
+  pause gate is not modelled, and role costs are synthetic.
+- Results are medians, with ranges, over 20 seeds and 60 simulated minutes.
+  Peak is the busiest node's CPU pressure, averaged over the first three
+  windows and the last five minutes. "Offline" is noiseless `(P, E)` descent
+  without hysteresis, margins or rate limits:
+
+| Workload | Peak before | Peak after | Offline | Peak reduction | Share of offline gain | Transfers | Offline transfers |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zipf 0.8 | 68.5% | 62.5% | 60.0% | 9.0% (2.7–18.8) | 66% | 4 | 15 |
+| Zipf 1.0 | 75.7% | 66.5% | 60.0% | 13.1% (−0.1–27.2) | 63% | 6 | 47.5 |
+| Zipf 1.2 | 85.4% | 74.5% | 68.0% | 13.8% (−1.3–26.5) | 63% | 8 | 113.5 |
+| Zipf 1.0, leader 1× | 73.0% | 65.8% | 60.0% | 9.0% (−0.6–20.7) | 62% | 6 | 76.5 |
+| Zipf 1.0, leader 4× | 79.0% | 67.2% | 60.0% | 16.7% (0.1–31.3) | 70% | 8 | 30.5 |
+
+- With Zipf 1.0, the initial policy removes about 9 points of peak pressure
+  with six transfers, against 47.5 for the offline descent. In the median run
+  no group moved twice and at most one transfer was unsupported; the worst
+  seed had five unsupported transfers. The few negative reductions are seeds with too little skew to
+  trigger, where the result is window noise.
+- The one-point uncertainty margin limits the result, not the trigger gap or
+  the noise. At Zipf 1.0 only about the hottest 16 cells carry more than 1% of
+  a vCPU of leader work:
+
+| Zipf 1.0 variant | Peak after | Share of offline gain | Transfers | Unsupported |
+| --- | --- | --- | --- | --- |
+| Initial policy | 66.5% | 63% | 6 | 0.5 |
+| No noise | 67.0% | 61% | 6 | 0 |
+| 10% noise | 66.3% | 59% | 7.5 | 1.5 |
+| Two-point trigger gap | 66.5% | 60% | 11.5 | 1.5 |
+| Half-point margin | 64.5% | 73% | 10 | 3 |
+| Quarter-point margin | 63.1% | 84% | 17.5 | 5.5 |
+| No margin | 61.9% | 88% | 25.5 | 9 |
+
+- A smaller margin trades more transfers and unsupported moves for a lower
+  peak. The margin must cover measured role-cost uncertainty, so this record
+  changes no policy. Choose it from deployed FO-10 measurements.
+- One planning call evaluates each offered group's two other voters: 1,000
+  projections over five nodes for this fleet. Every call is bounded by
+  `MAX_CANDIDATES` groups and `MAX_NODES` nodes.
+- Reproduce with `python3 tools/multi-raft/leader_load_model.py --seeds 20`
+  (about 30 seconds). `test_leader_load_model.py` checks the fixture, the
+  projection rule and determinism.
 
 ## Committed retirement inventory state
 
