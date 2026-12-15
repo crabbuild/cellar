@@ -50,12 +50,67 @@ impl WorkspaceBounds {
     }
 }
 
+/// Last-pin events for the blocking owner. A shared sync still covers the
+/// caller's own deletion. No event grants admission or durability authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceCleanup {
+    Removing,
+    WaitingForSync,
+    Syncing,
+    Complete,
+    Failed,
+}
+
+pub(super) struct Deletions {
+    removed: AtomicU64,
+    // Independent of inventory and publication. A failed or panicking sync
+    // must not let another waiter refund an uncertain batch.
+    synced: Mutex<Option<u64>>,
+}
+
+impl Default for Deletions {
+    fn default() -> Self {
+        Self {
+            removed: AtomicU64::new(0),
+            synced: Mutex::new(Some(0)),
+        }
+    }
+}
+
+impl Deletions {
+    fn settle(
+        &self,
+        mut observe: impl FnMut(WorkspaceCleanup),
+        sync: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), StoreError> {
+        let ticket = self
+            .removed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map_err(|_| StoreError::Limit)?
+            + 1;
+        observe(WorkspaceCleanup::WaitingForSync);
+        let mut synced = self.synced.lock().map_err(|_| StoreError::Quarantined)?;
+        if ticket <= synced.ok_or(StoreError::Quarantined)? {
+            return Ok(());
+        }
+        // Snapshot BEFORE starting the barrier. A later removal needs a
+        // subsequent sync, even if it finishes before this call returns.
+        let through = self.removed.load(Ordering::Acquire);
+        observe(WorkspaceCleanup::Syncing);
+        *synced = None;
+        sync()?;
+        *synced = Some(through);
+        Ok(())
+    }
+}
+
 struct Directory {
     inner: Arc<Inner>,
     id: [u8; 32],
     path: PathBuf,
     bounds: WorkspaceBounds,
     charge: AtomicU64,
+    observe: Option<Box<dyn FnMut(WorkspaceCleanup) + Send + Sync>>,
 }
 
 struct Cleanup<'a> {
@@ -78,10 +133,27 @@ impl Drop for Directory {
             complete: false,
         };
         // This is the last physical pin. SQLite/VFS and capture users must
-        // retain one until their handles close; no mutex spans filesystem I/O.
+        // retain one until their handles close. No inventory lock spans I/O.
         let result = (|| {
-            discard(self.inner.filesystem.as_ref(), &self.path)?;
-            self.inner.filesystem.sync_all(&self.inner.directory)?;
+            let mut observe = |event| {
+                if let Some(callback) = &mut self.observe {
+                    callback(event);
+                }
+            };
+            observe(WorkspaceCleanup::Removing);
+            if let Err(error) = discard(self.inner.filesystem.as_ref(), &self.path) {
+                observe(WorkspaceCleanup::Failed);
+                return Err(error);
+            }
+            let result = self.inner.deletions.settle(&mut observe, || {
+                self.inner.filesystem.sync_all(&self.inner.directory)
+            });
+            observe(if result.is_ok() {
+                WorkspaceCleanup::Complete
+            } else {
+                WorkspaceCleanup::Failed
+            });
+            result?;
             let mut state = self.inner.state()?;
             let charge = self.charge.load(Ordering::Relaxed);
             if state.workspaces.get(&self.id) != Some(&charge) || state.bytes < charge {
@@ -113,6 +185,15 @@ impl Drop for Directory {
 pub struct NodeWorkspace(Arc<Directory>);
 
 impl NodeWorkspace {
+    /// Install before sharing the first pin. Observers must not reenter the store.
+    pub fn observe_cleanup(
+        &mut self,
+        callback: impl FnMut(WorkspaceCleanup) + Send + Sync + 'static,
+    ) -> Result<(), StoreError> {
+        Arc::get_mut(&mut self.0).ok_or(StoreError::Busy)?.observe = Some(Box::new(callback));
+        Ok(())
+    }
+
     // High-water accounting survives truncation, failed writes and handle
     // recycling. Only final physical deletion refunds the accumulated charge.
     pub(crate) fn reserve_wal(&self, end: u64) -> Result<(), StoreError> {
@@ -319,6 +400,7 @@ impl NodeExtentStore {
                 path: path.clone(),
                 bounds,
                 charge: AtomicU64::new(charge),
+                observe: None,
             }));
             guard.complete = true;
             if self.inner.state()?.quarantined {

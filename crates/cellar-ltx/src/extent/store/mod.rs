@@ -14,7 +14,7 @@ mod workspace;
 
 pub use image::{ImageRootUpdate, PreparedImageRoot, RootApplyWork, SealedImageRoot};
 pub use owed::ExtentBarrier;
-pub use workspace::{NodeWorkspace, WorkspaceBounds};
+pub use workspace::{NodeWorkspace, WorkspaceBounds, WorkspaceCleanup};
 
 use super::{
     file::{ExtentDownload, VerifiedBlocks},
@@ -220,6 +220,7 @@ struct Inner {
     limits: NodeExtentLimits,
     state: Mutex<State>,
     idle: Condvar,
+    deletions: workspace::Deletions,
     workspace_released: tokio::sync::watch::Sender<()>,
     serialized: bool,
     // The newest owed generation whose syncs and directory barrier completed.

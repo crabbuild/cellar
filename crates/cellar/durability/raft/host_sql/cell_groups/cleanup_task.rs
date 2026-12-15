@@ -10,10 +10,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
 
-pub(super) trait CleanupWork: Send + 'static {
+pub(super) trait CleanupWork: Sized + Send + 'static {
     type Output: Send + 'static;
 
     fn finish(self) -> Result<Self::Output, ExecutionError>;
+
+    fn finish_observed(
+        self,
+        _performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<Self::Output, ExecutionError> {
+        self.finish()
+    }
 }
 
 impl CleanupWork for CellPrivateCleanup {
@@ -85,7 +92,7 @@ impl<T: CleanupWork> CleanupTask<T> {
                 let physical = performance
                     .as_ref()
                     .map(|p| p.timer(Operation::SqlCleanupPhysical));
-                let result = input.finish();
+                let result = input.finish_observed(performance.as_ref());
                 if let Some(timer) = physical {
                     timer.finish(result.is_ok());
                 }

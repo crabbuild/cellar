@@ -526,20 +526,54 @@ impl NodeExtentStore {
         Ok(SealedRoot(view))
     }
 
-    /// Every closure object is verified: durable, file-synced, or written and
-    /// owed by this publication or an earlier deferred one. Their remaining
-    /// syncs and the directory barrier join the owed set under one generation.
-    fn seal_deferred_image_root(
+    /// Pin a transient manifest before importing its objects. A receive
+    /// owner must recheck the complete image and settle the inventory barrier
+    /// before publishing any proof. Existing retention is unchanged.
+    pub fn stage_deferred_transient_root(
         &self,
         manifest: ExtentManifest,
-        transient: bool,
+    ) -> Result<RootView, StoreError> {
+        let operation = self.begin()?;
+        let result = (|| {
+            let (view, created) = self.stage_with_sync(manifest, DirectorySync::Deferred, false)?;
+            self.register_received(
+                &BTreeSet::new(),
+                &mut DeferredSyncs::new(self),
+                Some((&view, created)),
+            )?;
+            Ok(view)
+        })();
+        operation.finish()?;
+        result
+    }
+
+    /// Verify one incoming extent and transfer its original descriptor into
+    /// bounded barrier custody before releasing the mutation lane.
+    pub fn put_deferred_extent_bytes(&self, id: ExtentId, bytes: &[u8]) -> Result<(), StoreError> {
+        let operation = self.begin()?;
+        let result = (|| {
+            let mut deferred = DeferredSyncs::new(self);
+            self.put_extent_bytes_with_sync(
+                id,
+                bytes,
+                DirectorySync::Deferred,
+                Some(&mut deferred),
+            )?;
+            self.register_received(&BTreeSet::from([id]), &mut deferred, None)
+        })();
+        operation.finish()?;
+        result
+    }
+
+    fn register_received(
+        &self,
+        objects: &BTreeSet<ExtentId>,
         deferred: &mut DeferredSyncs,
-    ) -> Result<SealedRoot, StoreError> {
-        let (view, created) =
-            self.stage_with_sync(manifest, DirectorySync::Deferred, !transient)?;
+        staged: Option<(&RootView, Option<HostFile>)>,
+    ) -> Result<(), StoreError> {
         let mut state = self.inner.state()?;
         let mut owed = Vec::new();
-        for id in &view.data.objects {
+        for id in objects {
             let entry = state.objects.get(id).ok_or(StoreError::Missing)?;
             if entry.bytes != u64::from(id.length()) {
                 return Err(StoreError::Unverified);
@@ -555,21 +589,38 @@ impl NodeExtentStore {
                 _ => return Err(StoreError::Unverified),
             }
         }
-        for (id, file) in deferred.take(&view.data.objects, &state) {
+        for (id, file) in deferred.take(objects, &state) {
             owed.push(owed::OwedFile::Object(id, Some(file)));
         }
-        let root = state
-            .roots
-            .get(&view.reference.root)
-            .ok_or(StoreError::Missing)?;
-        if !root.persisted && !state.owed.owes_root(&view.reference.root) {
-            owed.push(owed::OwedFile::Root(view.reference.root, created));
+        if let Some((view, created)) = staged {
+            let root = state
+                .roots
+                .get(&view.reference.root)
+                .ok_or(StoreError::Missing)?;
+            if !root.persisted && !state.owed.owes_root(&view.reference.root) {
+                owed.push(owed::OwedFile::Root(view.reference.root, created));
+            }
         }
         let full = !owed.is_empty() && state.owed.register(owed);
         drop(state);
         if full {
             self.settle_owed()?;
         }
+        Ok(())
+    }
+
+    /// Every closure object is verified: durable, file-synced, or written and
+    /// owed by this publication or an earlier deferred one. Their remaining
+    /// syncs and the directory barrier join the owed set under one generation.
+    fn seal_deferred_image_root(
+        &self,
+        manifest: ExtentManifest,
+        transient: bool,
+        deferred: &mut DeferredSyncs,
+    ) -> Result<SealedRoot, StoreError> {
+        let (view, created) =
+            self.stage_with_sync(manifest, DirectorySync::Deferred, !transient)?;
+        self.register_received(&view.data.objects, deferred, Some((&view, created)))?;
         Ok(SealedRoot(view))
     }
 

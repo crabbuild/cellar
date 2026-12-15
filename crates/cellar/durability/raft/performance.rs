@@ -118,9 +118,14 @@ pub(crate) enum Operation {
     SqlWriterCleanup,
     SqlCleanupQueue,
     SqlCleanupPhysical,
+    SqlCleanupPreviewRetire,
+    SqlCleanupLogRelease,
+    SqlCleanupRemove,
+    SqlCleanupSyncWait,
+    SqlCleanupSync,
 }
 
-const OPERATIONS: [Operation; 81] = [
+const OPERATIONS: [Operation; 86] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -202,6 +207,11 @@ const OPERATIONS: [Operation; 81] = [
     Operation::SqlWriterCleanup,
     Operation::SqlCleanupQueue,
     Operation::SqlCleanupPhysical,
+    Operation::SqlCleanupPreviewRetire,
+    Operation::SqlCleanupLogRelease,
+    Operation::SqlCleanupRemove,
+    Operation::SqlCleanupSyncWait,
+    Operation::SqlCleanupSync,
 ];
 
 impl Operation {
@@ -287,6 +297,11 @@ impl Operation {
             Self::SqlWriterCleanup => "sql_writer_cleanup",
             Self::SqlCleanupQueue => "sql_cleanup_queue",
             Self::SqlCleanupPhysical => "sql_cleanup_physical",
+            Self::SqlCleanupPreviewRetire => "sql_cleanup_preview_retire",
+            Self::SqlCleanupLogRelease => "sql_cleanup_log_release",
+            Self::SqlCleanupRemove => "sql_cleanup_remove",
+            Self::SqlCleanupSyncWait => "sql_cleanup_sync_wait",
+            Self::SqlCleanupSync => "sql_cleanup_sync",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

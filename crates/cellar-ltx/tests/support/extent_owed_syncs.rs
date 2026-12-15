@@ -158,3 +158,45 @@ fn a_failed_owed_sync_quarantines_the_inventory() {
         Err(StoreError::Quarantined)
     ));
 }
+
+#[test]
+fn received_images_share_a_barrier_and_refuse_a_failed_sync() {
+    for fail in [false, true] {
+        let (fixture, before) = Fixture::new(4096, 4096);
+        let after = fixture.mutate("UPDATE counter SET value=8");
+        let metrics = &fixture.files.metrics;
+        metrics.writeback_mode.store(1, Ordering::Release);
+        let calls = metrics.dir_sync_calls.load(Ordering::Acquire);
+        let store = &fixture.store;
+        let mut buffer = vec![0; EXTENT_BYTES as usize];
+        let mut pins = Vec::new();
+        for (txid, bytes) in [(1, &before), (2, &after), (1, &before)] {
+            let manifest = manifest(bytes, 4096, txid, true);
+            let view = store
+                .stage_deferred_transient_root(manifest.clone())
+                .unwrap();
+            assert_eq!(view.manifest().root(), manifest.root());
+            for chunk in bytes.chunks(EXTENT_BYTES as usize) {
+                store
+                    .put_deferred_extent_bytes(ExtentId::of(chunk).unwrap(), chunk)
+                    .unwrap();
+            }
+            pins.push(store.recheck_image_root(manifest, &mut buffer).unwrap());
+        }
+        let barrier = store.barrier().unwrap();
+        assert!(!barrier.settled());
+        assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), calls);
+        metrics.fail_dir_sync.store(fail, Ordering::Release);
+        if fail {
+            assert!(barrier.settle().is_err());
+            assert!(!barrier.settled());
+            assert!(store.usage().unwrap().quarantined);
+        } else {
+            barrier.settle().unwrap();
+            assert!(barrier.settled());
+            assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), calls + 1);
+            fixture.query(&pins[0], 7);
+            fixture.query(&pins[1], 8);
+        }
+    }
+}

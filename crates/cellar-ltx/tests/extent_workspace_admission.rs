@@ -139,6 +139,69 @@ fn workspace_creation_reuses_only_the_open_inventory_ancestor_barriers() {
 }
 
 #[test]
+fn deletion_sync_covers_only_removals_registered_before_it_started() {
+    use cellar_ltx::internal::WorkspaceCleanup;
+    let directory = retained_directory();
+    let files = files(directory.path());
+    let store = NodeExtentStore::open(
+        directory.path().join("store"),
+        files.clone(),
+        NodeExtentLimits {
+            max_workspaces: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = files.metrics.dir_sync_calls.load(Ordering::Acquire);
+    let mut first = store
+        .create_disposable_workspace([1; 32], bounds())
+        .unwrap();
+    let mut second = store
+        .create_disposable_workspace([2; 32], bounds())
+        .unwrap();
+    let mut third = store
+        .create_disposable_workspace([3; 32], bounds())
+        .unwrap();
+    let ready = Arc::new(std::sync::Barrier::new(3));
+    for workspace in [&mut second, &mut third] {
+        let ready = ready.clone();
+        workspace
+            .observe_cleanup(move |event| {
+                if event == WorkspaceCleanup::WaitingForSync {
+                    ready.wait();
+                }
+            })
+            .unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let held = store.clone();
+    first
+        .observe_cleanup(move |event| {
+            if event == WorkspaceCleanup::Syncing {
+                tx.send(()).unwrap();
+                ready.wait();
+                assert_eq!(
+                    held.usage().unwrap().workspace_bytes,
+                    bounds().reservation().unwrap() * 3
+                );
+            }
+        })
+        .unwrap();
+    std::thread::scope(|threads| {
+        threads.spawn(move || drop(first));
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        threads.spawn(move || drop(second));
+        threads.spawn(move || drop(third));
+    });
+    assert_eq!(
+        files.metrics.dir_sync_calls.load(Ordering::Acquire) - before,
+        2
+    );
+    assert_eq!(store.usage().unwrap().workspace_bytes, 0);
+    assert!(!store.usage().unwrap().quarantined);
+}
+
+#[test]
 fn disposable_creation_keeps_full_admission_and_synced_physical_release() {
     let directory = retained_directory();
     let files = files(directory.path());

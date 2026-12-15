@@ -91,6 +91,16 @@ impl Storage {
         result
     }
 
+    /// Replay owns private roots until the exact cut has been checked. As
+    /// on live apply, bind every outstanding image and page sync to the result.
+    pub(super) fn replay_entry(
+        &mut self,
+        prepare: impl FnOnce(&mut Self) -> Result<PreparedGroupManifest, ExecutionError>,
+    ) -> Result<PreparedGroupManifest, ExecutionError> {
+        let root = self.live(prepare)?;
+        self.owing(root)
+    }
+
     /// Bind the syncs deferred so far, which include every file `root`
     /// references, to the root's engine publication.
     fn owing(

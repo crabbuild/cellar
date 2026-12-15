@@ -191,9 +191,16 @@ impl super::super::cleanup_task::CleanupWork for Release {
     type Output = ();
 
     fn finish(self) -> Result<(), ExecutionError> {
+        self.finish_observed(None)
+    }
+
+    fn finish_observed(
+        self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<(), ExecutionError> {
         match self {
-            Self::Close(work) => work.finish(),
-            Self::Retire(work) => work.finish(),
+            Self::Close(work) => work.finish_observed(performance),
+            Self::Retire(work) => work.finish_observed(performance),
         }
     }
 }

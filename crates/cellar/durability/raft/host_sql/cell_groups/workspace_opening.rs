@@ -313,7 +313,25 @@ impl SqlOpening {
                     if let Some(timer) = timer {
                         timer.finish(root.is_ok());
                     }
-                    let root = root?;
+                    let mut root = root?;
+                    if let Some(performance) = performance {
+                        let mut active: Option<Timer> = None;
+                        root.workspace
+                            .observe_cleanup(move |event| {
+                                use cellar_ltx::internal::WorkspaceCleanup::*;
+                                if let Some(timer) = active.take() {
+                                    timer.finish(event != Failed);
+                                }
+                                let operation = match event {
+                                    Removing => Operation::SqlCleanupRemove,
+                                    WaitingForSync => Operation::SqlCleanupSyncWait,
+                                    Syncing => Operation::SqlCleanupSync,
+                                    Complete | Failed => return,
+                                };
+                                active = Some(performance.timer(operation));
+                            })
+                            .map_err(crate::raft::execution::storage)?;
+                    }
                     *returned.lock().unwrap() = Some(root);
                     Ok(())
                 }) {

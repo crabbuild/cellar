@@ -75,6 +75,45 @@ def verify_workspace_settings(rows, report):
                 and resource.get('reuse_cell_writers') is reuse, 'workspace settings differ from node')
 
 
+def drain_archive(profile, phase, layout, state, probe, progress):
+    """Poll the largest acknowledgement in each group, then audit every cell."""
+    began = time.monotonic()
+    require(len(state) == layout.total, 'incomplete archive targets')
+    targets = {}
+    for cell in range(layout.total):
+        ordinal = layout.group(cell)['ordinal']
+        targets[ordinal] = max(targets.get(ordinal, (-1, -1)), (state[cell]['index'], cell))
+
+    def covered(cell, response):
+        code, item = response
+        expected = layout.group(cell)
+        return (code == 200 and item.get('cell') == cell and item.get('group') == expected['group']
+                and item.get('group_incarnation') == expected['incarnation']
+                and type(item.get('archived')) is int and item['archived'] >= state[cell]['index'])
+
+    while True:
+        groups = []
+        for ordinal, (target, cell) in sorted(targets.items()):
+            code, item = response = probe(cell)
+            row = {'ordinal': ordinal, 'cell': cell, 'target': target, 'code': code, 'covered': covered(cell, response)}
+            if code == 200:
+                row.update({key: item.get(key) for key in ('committed', 'applied', 'archived', 'role')})
+                archive = item.get('archive') or {}
+                row.update(attempts=archive.get('attempts'), stopped=archive.get('stopped'),
+                           failed=archive.get('error') is not None)
+            groups.append(row)
+        elapsed = time.monotonic() - began
+        print(json.dumps({'phase': phase, 'seconds': elapsed, 'groups': groups}), file=progress, flush=True)
+        check_archive_elapsed(profile, elapsed)
+        if all(row['covered'] for row in groups):
+            observations = [probe(cell) for cell in range(layout.total)]
+            elapsed = time.monotonic() - began
+            check_archive_elapsed(profile, elapsed)
+            if all(covered(cell, response) for cell, response in enumerate(observations)):
+                return observations, elapsed
+        time.sleep(.5)
+
+
 def check_archive_elapsed(profile, elapsed):
     require(type(elapsed) in (int, float) and 0 <= elapsed <= profile['slo']['max_archive_lag_seconds'],
             'archive drain exceeded declared SLO or lacks timing evidence')
@@ -759,19 +798,13 @@ def run(args, profile, build, docker, cpus, memory):
                 report['seed_failure_observations'] = observe_failed_seed(cell, bases, token, docker, nodes + [prefix + '-store'], run_id, layout)
             require(valid, 'seed failed; retain original command identity and ledger')
             state[cell] = {'state': expected, 'next_sequence': 2, 'version_token': reply['version_token'], 'index': reply['index']}
-        def wait_archive():
-            began = time.monotonic()
-            while True:
-                observations = [request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token) for cell in state]
-                # Scanning every cell can itself consume the remaining budget.
-                # Check the successful scan as well as incomplete scans.
-                elapsed = time.monotonic() - began
-                check_archive_elapsed(profile, elapsed)
-                if all(code == 200 and item['archived'] is not None and item['archived'] >= state[cell]['index'] for cell, (code, item) in enumerate(observations)):
-                    return observations, elapsed
-                time.sleep(.5)
+        def wait_archive(phase):
+            def probe(cell):
+                return request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token)
+            with (root / 'archive-progress.jsonl').open('a') as progress:
+                return drain_archive(profile, phase, layout, state, probe, progress)
         report['seeding_finished_monotonic_seconds'] = time.monotonic()
-        report['initial_archive'], report['initial_archive_seconds'] = wait_archive()
+        report['initial_archive'], report['initial_archive_seconds'] = wait_archive('initial')
         if args.fault_config is not None:
             if is_store_fault(args.fault_config):
                 control = BoundContainer(**args.fault_engine, node=prefix + '-store', owner=run_id)
@@ -837,7 +870,7 @@ def run(args, profile, build, docker, cpus, memory):
                 replicas.append({'cell': cell, 'node': member+1, 'response': reply})
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()
-        report['final_archive'], report['final_archive_seconds'] = wait_archive()
+        report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
         if getattr(args, 'archive_observer', None) is not None:
             args.archive_observer.capture(lambda cell: request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token))
         report['store_recovery_verified_monotonic_seconds'] = time.monotonic()

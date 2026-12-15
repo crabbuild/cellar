@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -24,6 +24,27 @@ from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest
 class Profiles(unittest.TestCase):
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
+
+    def test_archive_poll_uses_highest_index_and_audits_every_cell(self):
+        layout = Layout(6, 3, 'Workload')
+        state = {i: {'index': 12 - i} for i in range(6)}
+        probes, log = [], io.StringIO()
+
+        def probe(cell):
+            probes.append(cell)
+            group = layout.group(cell)
+            return 200, {'cell': cell, 'group': group['group'], 'group_incarnation': group['incarnation'],
+                         'archived': 0 if len(probes) == 1 else 12}
+
+        with patch('raft_run.time.sleep'):
+            rows, _ = drain_archive(self.profile(), 'final', layout, state, probe, log)
+        expected = [layout.assignment.index(i) for i in range(2)]
+        self.assertEqual(probes, expected * 2 + list(range(6)))
+        self.assertEqual([item['cell'] for _, item in rows], list(range(6)))
+        self.assertFalse(json.loads(log.getvalue().splitlines()[0])['groups'][0]['covered'])
+        with patch('raft_run.time.monotonic', side_effect=[0, 1, 9999]):
+            with self.assertRaisesRegex(ValueError, 'archive drain'):
+                drain_archive(self.profile(), 'final', layout, state, probe, log)
 
     def test_live_sql_workspace_policy_must_match_the_declared_budget(self):
         config = {'workspace_slots': 8, 'reuse_cell_writers': True}
