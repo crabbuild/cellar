@@ -291,38 +291,36 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
             return voters
 
         voters = launch(False)
-        original = leader(voters)
         try:
+            original = leader(voters)
             due = seed(original, "crash", pair)
-        except Exception:
-            diagnose(voters)
-            raise
-        original.crash()
-        margin = due - int(time.time() * 1000)
-        require(margin > 0, "leader survived until the alarm was due")
-        voters.remove(original)
-        successor = leader(voters)
-        observed = delivered(successor, "crash", pair, due)
-        committed = caught_up(voters, successor)
-        for voter in voters:
-            voter.crash()
+            original.crash()
+            margin = due - int(time.time() * 1000)
+            require(margin > 0, "leader survived until the alarm was due")
+            voters.remove(original)
+            successor = leader(voters)
+            observed = delivered(successor, "crash", pair, due)
+            committed = caught_up(voters, successor)
+            for voter in voters:
+                voter.crash()
 
-        voters = launch(True)
-        restarted = leader(voters)
-        require(caught_up(voters, restarted) >= committed, "committed index regressed")
-        require(restarted.call("crash", "GET") == [pair[1], 41, pair[1], False],
-                "restarted group lost the replacement's alarm result")
-        reverse(restarted, "crash", pair)
-        started = time.monotonic()
-        try:
+            voters = launch(True)
+            restarted = leader(voters)
+            require(caught_up(voters, restarted) >= committed, "committed index regressed")
+            require(restarted.call("crash", "GET") == [pair[1], 41, pair[1], False],
+                    "restarted group lost the replacement's alarm result")
+            reverse(restarted, "crash", pair)
+            started = time.monotonic()
             delays = load(restarted, pair, rounds, parallel)
+            load_ms = round((time.monotonic() - started) * 1000)
+            final = caught_up(voters, restarted)
+            archive_drained(voters, final)
+            reports = [voter.diagnostic() for voter in voters]
         except Exception:
+            # Include the successor and restart checks, where an HTTP error
+            # can precede load. Never reissue a command for diagnostics.
             diagnose(voters)
             raise
-        load_ms = round((time.monotonic() - started) * 1000)
-        final = caught_up(voters, restarted)
-        archive_drained(voters, final)
-        reports = [voter.diagnostic() for voter in voters]
         for voter in voters:
             voter.send("stop")
         for voter in voters:
@@ -342,12 +340,24 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
                     post_restart_refusals=[report["refusals"] for report in reports])
 
 
+def require_clean(result):
+    """Qualify the observed latency and admission counters, even on HTTP 200."""
+    require(result["over_5s"] == 0, "one or more requests exceeded five seconds")
+    snapshots = result["post_restart_refusals"]
+    require(len(snapshots) == len(SLOTS), "missing voter diagnostics")
+    for member, snapshot in enumerate(snapshots, 1):
+        require(snapshot["available"], f"voter {member} performance counters unavailable")
+        require(not snapshot["counts"], f"voter {member} reported post-restart refusals")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--backend", choices=("node", "v8"))
     parser.add_argument("--profile", choices=("s3", "quorum"),
                         help="force extents/S3 or materialized/quorum for either JavaScript backend")
+    parser.add_argument("--require-clean", action="store_true",
+                        help="fail on HTTP times over 5 s or missing/nonzero post-restart refusal counters")
     parser.add_argument("--trace-archive", action="store_true",
                         help="write archive stages and store operation timings to stderr")
     parser.add_argument("--docker-store", action="store_true",
@@ -381,6 +391,8 @@ def main():
                                   args.operation_ms, args.profile, args.trace_archive, args.docker_store,
                                   image, args.background_ms)
                 print(json.dumps(result), flush=True)
+                if args.require_clean:
+                    require_clean(result)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,21 @@ from primitive_lab import RunnerError
 
 
 class FacetVoters(unittest.TestCase):
+    def test_clean_run_requires_all_counters_and_the_latency_bound(self):
+        snapshots = [dict(available=True, counts={}) for _ in drill.SLOTS]
+        result = dict(over_5s=0, post_restart_refusals=snapshots)
+        drill.require_clean(result)
+        with self.assertRaisesRegex(RunnerError, "five seconds"):
+            drill.require_clean(dict(result, over_5s=1))
+        with self.assertRaisesRegex(RunnerError, "missing voter"):
+            drill.require_clean(dict(result, post_restart_refusals=snapshots[:-1]))
+        snapshots[2]["available"] = False
+        with self.assertRaisesRegex(RunnerError, "voter 3 .*unavailable"):
+            drill.require_clean(result)
+        snapshots[2].update(available=True, counts={"cell_command_deadline_refusals": 1})
+        with self.assertRaisesRegex(RunnerError, "voter 3 .*refusals"):
+            drill.require_clean(result)
+
     @patch("facet_process.time.sleep")
     def test_end_of_load_waits_for_each_archive(self, sleep):
         leader, follower = Mock(), Mock()

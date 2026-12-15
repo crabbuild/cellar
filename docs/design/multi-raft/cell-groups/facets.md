@@ -285,7 +285,9 @@ their child bytes after a later deletion.
 The [supervisor](../../../../tools/multi-raft/facet_voters.py) runs each
 parent from the mixed-runtime matrix in a group of three separate voter
 processes, each with CPython and either V8 or a supervised Node child.
-The processes use separate disks and a fresh loopback RustFS instance.
+The processes use separate data directories and a fresh loopback RustFS
+instance. In Docker the voters and RustFS use separate volumes on the same
+VM disk and share a private loopback network.
 The parent and its children always run together on the leader. See the
 [commands](../../../../tools/multi-raft/README.md#independent-mixed-language-voters).
 
@@ -303,7 +305,8 @@ The parent and its children always run together on the leader. See the
    verify the child and its alarm marker again, then reverse the upgrade.
 5. Run concurrent cycles on fresh parents. Each must independently preserve
    its child, retire stale handles and deliver its alarm. Check replica
-   catch-up and joined shutdown. The supervisor reports HTTP durations and
+   catch-up, archive coverage through the final sampled commit on each
+   voter and joined shutdown. The supervisor reports HTTP durations and
    alarm observation delay. Polling and request time contribute to that
    delay, so it cannot measure exact callback execution time.
 
@@ -325,8 +328,37 @@ single-group process fixture now uses the full 512 MiB SQL node budget,
 matching the native managed fixture. Production defaults and the original
 in-process test are unchanged. The driver reports the post-restart refusal
 counters for each voter. These counters cover the whole voter and cannot
-identify an individual command's outcome. Five-second S3 operation latency
-and reliable concurrency remain open.
+identify an individual command's outcome.
+
+### Shared-disk contention and admission
+
+The Colima workload runs all six combinations of parent language and
+JavaScript engine with extent images, the S3 minimum, a 5 s command budget
+and ten batches of two concurrent roots. The 2 s background interval
+coalesces archive checks on followers. A new foreground proof request
+can wake publication immediately. The last unpaired log entry and its
+tail index can upload together. Both confirmations must complete before
+verification. The deadline estimate and proof requirements are unchanged.
+
+On revision `210f1c885`, five cases completed. The Rust parent on V8
+received a definite refusal after 312 ms in batch five. The leader
+reported one `sql_stage_execution_refusals` and no deadline refusal.
+All voters had applied index 66 and the leader had published it. This
+counter identifies the phase but cannot attribute the failure to a
+particular resource.
+
+At this point the workload exceeds the eight-instance activation cache.
+Inspection exposed a race when replacing idle instances. Returning an
+evicted instance's slot to the semaphore before reacquiring it let another
+worker take it. The evicting worker now retains the slot through successful
+retirement and transfers it directly when exclusively owned. The native
+cache test fills the cache and admits cold instances on two SQL workers,
+then checks the original capacity and leadership fences.
+
+Use `--require-clean` to reject missing or nonzero post-restart refusal
+counters and client times above five seconds, including Docker client
+startup. See the [campaign results](https://github.com/crabbuild/cellar/pull/408)
+for the measurements and controls.
 
 These are single-machine recovery and bounded concurrency checks. The
 processes retain their disks. They do not establish multi-host recovery,

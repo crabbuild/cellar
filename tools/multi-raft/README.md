@@ -1318,7 +1318,8 @@ running local Colima profile with its data disk on the workspace volume.
 export DOCKER_CONTEXT=colima-cellar-multi-raft
 docker build -f tools/multi-raft/facets.Dockerfile -t cellar-facets:local .
 python3 tools/multi-raft/facet_voters.py --scratch "$HOME/Workspace/CrabBuild" \
-  --voter-image cellar-facets:local --profile s3 --parallel 2 --rounds 10
+  --voter-image cellar-facets:local --profile s3 --parallel 2 --rounds 10 \
+  --background-ms 2000 --require-clean
 ```
 
 The driver resolves the local image ID once. It starts a separate Linux
@@ -1329,13 +1330,19 @@ stay on loopback. Each HTTP client runs through `docker exec`, so reported
 request time includes client startup. This exercises one VM and one backing
 disk. Independent host and network failures require a separate campaign.
 
-Use `--background-ms 2000` to compare a longer quiet archive interval
-with the host default. Foreground S3 waiters still wake immediately.
+Omit `--background-ms 2000` to compare with the host default of 100 ms.
+Foreground S3 waiters still wake immediately.
 Compare post-restart `archive_attempts` in member order, command settlement
 time, and refusal counts. The driver waits for all three archive controllers
 to report coverage of the final sampled commit before shutdown. This
 observation supplements the command proofs. `load_ms` excludes that drain
 and the initial crash sequence.
+
+`--require-clean` prints the result and fails the run if any request took
+over five seconds or any voter returned missing or nonzero post-restart
+refusal counters. This check includes client startup and applies even with
+a longer diagnostic operation budget. Refusal counters cover the entire
+voter and cannot establish the outcome of an individual command.
 
 Every case includes a crash, a restart and a reverse upgrade. Set
 `--rounds 0` to stop there. Additional rounds each issue `--parallel`
