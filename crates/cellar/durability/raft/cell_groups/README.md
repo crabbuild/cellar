@@ -1068,7 +1068,12 @@ authority, writer ownership, retirement and group limits. Cancellation or a
 failed recheck releases the credit. No SQL worker, writer or group is held
 while waiting for node capacity. Group, system and RPC waits remain advisory.
 
-Prepared commands retain that lease through submission and shrink it to actual
+For a successful, fully settled command, the controller releases its
+invocation and transfers admission to the response before waking the caller.
+A pending reply remains charged until it is consumed or dropped. Unresolved
+commands retain controller ownership for quarantine and physical shutdown.
+
+Prepared commands retain the SQL lease through submission and shrink it to actual
 encoded bytes. Raft owners reserve inbound appends and local proposals before
 mutation, including prospective election and automatic configuration entries.
 Existing completion and read-index work does not consume ordinary entry admission.

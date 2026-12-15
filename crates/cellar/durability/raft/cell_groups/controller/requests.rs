@@ -22,7 +22,7 @@ pub(super) enum Completed {
     Command(Box<commands::Completed>),
     ReceiptSettlement(Box<binding_settlement::Unresolved>),
     Enrollment(Box<enrollments::Completed>),
-    Query,
+    Settled,
 }
 
 impl Completed {
@@ -31,7 +31,7 @@ impl Completed {
             Self::Command(done) => done.invocation.as_ref().and_then(|i| i.unresolved_group()),
             Self::ReceiptSettlement(done) => Some(done.group),
             Self::Enrollment(done) => done.invocation.unresolved_group(),
-            Self::Query => None,
+            Self::Settled => None,
         }
     }
 
@@ -84,16 +84,19 @@ pub(super) async fn drive(
         | Request::S3(_) => {
             unreachable!("registration has its own physical join owner")
         }
-        Request::Command(request) => Completed::Command(Box::new(
-            commands::drive(*request, runtime, sql, shared, progress, transport).await,
-        )),
+        Request::Command(request) => {
+            match commands::drive(*request, runtime, sql, shared, progress, transport).await {
+                Some(done) => Completed::Command(Box::new(done)),
+                None => Completed::Settled,
+            }
+        }
         Request::ReceiptSettlement(request) => request.drive(runtime, sql, &shared, progress).await,
         Request::Enrollment(request) => Completed::Enrollment(Box::new(
             enrollments::drive(*request, runtime, sql, shared, progress, transport).await,
         )),
         Request::Query(request) => {
             queries::drive(*request, runtime, sql, shared, transport).await;
-            Completed::Query
+            Completed::Settled
         }
     }
 }
