@@ -208,11 +208,13 @@ pub(crate) fn prunable(
     Ok(true)
 }
 
+/// Returns the number of dependency rows before any caller-side deduplication.
+/// Only a successful zero count proves this image has no payload dependencies.
 pub(crate) fn visit(
     connection: &Connection,
     history: &CellHistory,
     visitor: &mut impl FnMut(Dependency) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     let mut count = 0;
     // A live value remains a dependency after the command's receipt expires.
     // Inspect this independently of the journal; never infer it from a list of
@@ -242,7 +244,7 @@ pub(crate) fn visit(
     }
     let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_payload_dependencies')", [], |row| row.get(0))?;
     if !exists {
-        return Ok(());
+        return Ok(count);
     }
     let mut statement = connection.prepare("SELECT digest,CASE WHEN typeof(body)='blob' AND length(body)<=2048 THEN body ELSE NULL END,confirmed FROM __sys_raft_payload_dependencies ORDER BY digest")?;
     let mut rows = statement.query([])?;
@@ -267,7 +269,7 @@ pub(crate) fn visit(
         dependency.confirmed = confirmed == 1;
         visitor(dependency)?;
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Receipt-floor advancement retires this command's input/reply dependencies.

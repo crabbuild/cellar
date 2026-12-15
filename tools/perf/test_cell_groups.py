@@ -423,6 +423,13 @@ class Evidence(existing.IndependentReport, existing.Freshness):
 
 
 class Profiles(unittest.TestCase):
+    def test_object_requests_count_each_logical_start_once(self):
+        from raft_metrics import ROOT_SETTLE_OPERATIONS
+        operations = {name: {'started': 1} for name in ROOT_SETTLE_OPERATIONS}
+        self.assertEqual(campaign.object_requests(operations), 4)
+        operations.update(object_list={'started': 2, 'count': 1}, object_delete={'started': 5})
+        self.assertEqual(campaign.object_requests(operations), 11)
+
     def frozen(self, identifier='mixed_quorum'):
         path = Path(__file__).resolve().parents[2] / 'docs/design/multi-raft/cell-groups/profiles.json'
         return copy.deepcopy(next(row for row in read_json(path)['profiles'] if row['id'] == identifier))

@@ -4,9 +4,10 @@
 //! These are real files and quorum RPCs; fencing is a contract fixture.
 use super::*;
 use cellar::raft::hosting::{
-    CellGroupNodeArchiveOptions, DisasterFenceAuthority, NodeRaft, NodeRaftConfig,
-    NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
-    RaftGroupPlacement, RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
+    CellGroupNodeArchiveOptions, DisasterFenceAuthority, NamespaceCommandOrigin,
+    NamespaceQueryOrigin, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
+    RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement,
+    RaftNamespaceConfig, RaftPeerNode, RaftReplicaRole, RaftTls,
 };
 use cellar::sdk::{
     consensus::{CommandOptions, QueryConsistency, QueryOptions, RaftCells},
@@ -320,6 +321,21 @@ async fn serving(
     assert_eq!(duplicate.result, w.results[&("alpha".into(), 2)]);
     assert_eq!(duplicate.durability, Durability::S3);
     assert_eq!(duplicate.version.history, cell);
+    // Exercise a second ingress even when the election stays stable.
+    let other = hosts[(leader + 1) % hosts.len()].cell(cell.clone())?;
+    let forwarded = other
+        .command(
+            &other.contract("Add")?,
+            vec![2],
+            CommandOptions::new(
+                CommandId::new(ClientId::new([188; 16])?, 2)?,
+                w.now + 300_000,
+            ),
+        )
+        .await?;
+    assert_eq!(forwarded.result, duplicate.result);
+    assert_eq!(forwarded.version, duplicate.version);
+    assert_eq!(forwarded.durability, Durability::S3);
     assert_eq!(w.calls.load(Ordering::Acquire), before);
     let expired = handle
         .command(
@@ -699,7 +715,29 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
             }
         })
         .await??;
+        // A leader observation does not pin the leader across the drill.
+        // Grant only this generation's other replacement processes, after
+        // activation. Replica membership alone cannot authorize forwarding.
+        let history = s.request.replacement().route().history;
         for host in &hosts {
+            let operator = RaftCellsOperator::new(host);
+            for peer in peers
+                .iter()
+                .filter(|peer| peer.node != operator.identity().node)
+            {
+                operator.grant_query_origin(NamespaceQueryOrigin {
+                    cluster: history.cluster,
+                    namespace: history.namespace,
+                    revision: generation,
+                    peer: peer.clone(),
+                })?;
+                operator.grant_command_origin(NamespaceCommandOrigin {
+                    cluster: history.cluster,
+                    namespace: history.namespace,
+                    revision: generation,
+                    peer: peer.clone(),
+                })?;
+            }
             let group = RaftCellsOperator::new(host)
                 .group(s.request.replacement().route().history)?
                 .observe(Duration::from_secs(5))

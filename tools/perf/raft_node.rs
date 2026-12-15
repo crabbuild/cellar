@@ -379,6 +379,13 @@ async fn main() -> Result<()> {
         worker_queue: sql_worker_queue,
         ..Default::default()
     };
+    if let Some(value) = std::env::var_os("RAFT_SMALL_DELTA") {
+        ensure!(
+            value == "1" && workload && fleet.is_none(),
+            "small delta requires the local reference workload"
+        );
+        raft_limits::small_delta(&mut host)?;
+    }
     host.extents = Some(raft_limits::extents(&host)?);
     host.close_report.max_groups = host.max_groups;
     host.archive.max_producers = archive_producers;
@@ -612,6 +619,7 @@ async fn main() -> Result<()> {
     raft_config.infrastructure.log.max_groups = raft_config.host.max_groups;
     raft_config.infrastructure.consensus.max_groups = raft_config.host.max_groups;
     raft_limits::retention(&mut raft_config.infrastructure.log, archive_max_unarchived_bytes)?;
+    let max_payload_bytes = raft_config.host.execution.envelope.max_payload_bytes;
     let effective_log_bytes = raft_config.infrastructure.log.cell_group_retention.node.bytes;
     let service = NodeRaft::new(&node)
         .start_raft_cells(
@@ -667,7 +675,10 @@ async fn main() -> Result<()> {
                 return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error":"unauthorized"})));
             }
             match resource_snapshot(&metrics).await {
-                Ok(resources) => (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()}))),
+                Ok(mut resources) => {
+                    resources["execution_max_payload_bytes"] = max_payload_bytes.into();
+                    (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()})))
+                }
                 Err(error) => (axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:?}")}))),
             }
         }

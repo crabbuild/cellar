@@ -272,6 +272,17 @@ impl CellGroupController {
     }
 }
 
+// A scheduling hint scoped to one registered history. It grants no proof.
+fn coalesces_persistence(
+    applied: Option<LogIndex>,
+    published: Option<LogIndex>,
+    persisted: LogIndex,
+) -> bool {
+    applied
+        .zip(published)
+        .is_some_and(|(seen, covered)| persisted <= seen && seen <= covered)
+}
+
 struct Entry {
     execution: ControllerExecution,
     registration: CellGroupArchiveRegistration,
@@ -282,6 +293,8 @@ struct Entry {
     latest_applied: Option<LogIndex>,
     published_index: Option<LogIndex>,
     maintenance_pending: bool,
+    // Only independent work (open, apply, maintenance or reconciliation).
+    // A proof waiter can leave for the proof lane without creating new debt.
     dirty: bool,
     fatal: bool,
     stopping: bool,
@@ -295,6 +308,24 @@ struct Entry {
     proof_retry_at: u64,
     // Weak identity is only a progress notification, never a retained proof.
     proof_progress: Option<CoverageIdentity>,
+}
+
+impl Entry {
+    fn needs_turn(&self) -> bool {
+        self.dirty || !self.waiters.is_empty()
+    }
+
+    // Both selectors share one queue. Prune before classifying, including
+    // when every waiter was taken by a separately joined proof attempt.
+    fn keep_queued(&mut self, now: u64) -> bool {
+        settlement::prune(&mut self.waiters, now);
+        if self.fatal || self.stopping || !self.needs_turn() {
+            self.queued = false;
+            self.foreground_wake = false;
+            return false;
+        }
+        true
+    }
 }
 
 pub(super) struct PublicationCompleted {
@@ -483,6 +514,18 @@ impl Manager {
         Ok(())
     }
 
+    pub fn root_persisted(&mut self, group: GroupHistory, index: LogIndex) {
+        // An archive drive can itself flush a lazy root. Its notification
+        // can arrive after publication has already observed that application.
+        // Leave existing work, including proofs and retirement, untouched.
+        let Some(entry) = self.entries.get(&group) else {
+            return;
+        };
+        if !coalesces_persistence(entry.latest_applied, entry.published_index, index) {
+            self.applied(group, index);
+        }
+    }
+
     pub fn applied(&mut self, group: GroupHistory, index: LogIndex) {
         if let Some(entry) = self.entries.get_mut(&group) {
             entry.latest_applied = Some(
@@ -532,7 +575,6 @@ impl Manager {
             entry.proof_queued = true;
             self.proof_queue.push_back(group);
         }
-        entry.dirty = true;
         if !entry.queued {
             entry.queued = true;
             self.queue.enqueue(group);
@@ -578,7 +620,6 @@ impl Manager {
             // Advisory progress only. Launch still acquires real credit and
             // checks current authority, closure, receipt and original deadline.
             entry.retry_at = 0;
-            entry.dirty = true;
             if !entry.queued {
                 entry.queued = true;
                 self.queue.enqueue(group);
@@ -777,7 +818,6 @@ impl Manager {
         entry.waiters.extend(completed.waiters);
         settlement::prune(&mut entry.waiters, now);
         if !entry.waiters.is_empty() {
-            entry.dirty = true;
             if !entry.queued {
                 entry.queued = true;
                 self.queue.enqueue(completed.group);
@@ -830,11 +870,9 @@ impl Manager {
             let Some(entry) = entries.get_mut(&group) else {
                 return Eligibility::Remove;
             };
-            if !entry.dirty || entry.fatal || entry.stopping {
-                entry.queued = false;
+            if !entry.keep_queued(now) {
                 return Eligibility::Remove;
             }
-            settlement::prune(&mut entry.waiters, now);
             if entry.retry_at > now
                 || maintenance_group == Some(group)
                 || active_group == Some(group)
@@ -898,7 +936,7 @@ impl Manager {
         tracing::debug!(target: "cellar::raft::group_archive", node = ?runtime.log().limits().node,
                 group = ?group.group, stage = "launch", waiters = count);
         settlement::prune(&mut waiters, now);
-        let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(async move {
+        let work = async move {
             // Jobs cover only persisted roots. A refused request leaves the
             // lazily applied root to the owner's idle tick flush; failures
             // surface through the job's own runtime reads.
@@ -971,7 +1009,10 @@ impl Manager {
                         // verification. Only real output owners may continue
                         // occupying the original pool admission.
                     }
-                    let driven = job::drive(
+                    // Keep the cut producer out of the enclosing controller's
+                    // poll frame. It includes checkpoint decoding and several
+                    // independently bounded upload and verification futures.
+                    let driven = Box::pin(job::drive(
                         context.as_ref().expect("opened archive context"),
                         &registration,
                         &runtime,
@@ -983,7 +1024,7 @@ impl Manager {
                         },
                         handoff,
                         admitted_through,
-                    )
+                    ))
                     .await?;
                     let driven = match driven {
                         job::Outcome::Verified(driven) => driven,
@@ -1031,7 +1072,10 @@ impl Manager {
                 coverage: completed_coverage,
                 capacity_wait: capacity.take(),
             }
-        });
+        };
+        let publication: BoxFuture<'static, PublicationCompleted> = Box::pin(
+            crate::raft::object_attribution::publication(background, work),
+        );
         if lane == PublicationLane::Foreground {
             self.foreground_group = Some(group);
             self.foreground_job = Some(publication);
@@ -1186,8 +1230,6 @@ impl Manager {
             for request in entry.waiters.drain(..) {
                 request.fail(error.clone());
             }
-        } else if !entry.waiters.is_empty() {
-            entry.dirty = true;
         }
         if !closing && !entry.fatal && !entry.stopping {
             self.handoff = completed.coverage.map(|coverage| {
@@ -1214,7 +1256,7 @@ impl Manager {
             // uses the shared timer, never a task/timer per group.
             entry.retry_at = entry.retry_at.max(now.saturating_add(retry_interval));
         }
-        if entry.dirty && !entry.fatal && !entry.queued {
+        if entry.needs_turn() && !entry.fatal && !entry.queued {
             entry.queued = true;
             self.queue.enqueue(completed.group);
         }

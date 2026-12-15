@@ -448,6 +448,66 @@ pub(crate) async fn s3_idle_observation_reuses_verification(
         anyhow::ensure!(h.remote.denied_chunk_reads.load(Ordering::Acquire) == 0);
         anyhow::ensure!(h.calls.load(Ordering::Acquire) == 1);
         drop((response, lookup));
+        // Wait for the actual predecessor release before counting clean
+        // lookups. A proof-only request must not start another publication.
+        let registry = h
+            .remote
+            .inner
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .find(|object| object.location.as_ref().ends_with("/ownership/registry"))
+            .context("idle registry")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = h
+                    .remote
+                    .inner
+                    .get(&registry.location)
+                    .await?
+                    .bytes()
+                    .await?;
+                let state: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if state["holds"].as_array().context("idle holds")?.len() == 1
+                    && state["pending"]
+                        .as_array()
+                        .context("idle pending")?
+                        .is_empty()
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        let attempts = || -> Result<u64> {
+            Ok(h.controllers[0]
+                .archive_status(h.route.history)?
+                .context("idle status")?
+                .attempts)
+        };
+        let before = attempts()?;
+        for _ in 0..3 {
+            let mut next = h
+                .lookup(
+                    h.receipt_request(2, b"not-submitted", Durability::S3)?,
+                    Duration::from_secs(5),
+                )
+                .await?;
+            let observed = next
+                .execute(
+                    &h.fixture.runtimes[0],
+                    &h.fixture.appliers[&(0, h.route.history)].0,
+                    h.fixture.cell_options(&h.cell).await?,
+                )
+                .await?;
+            assert_eq!(observed.durability(), Durability::S3);
+            assert!(observed.receipt().is_none());
+            assert_eq!(observed.observation().version, expected);
+        }
+        assert_eq!(before, attempts()?, "proof-only demand started publication");
+        assert_eq!(h.remote.denied_chunk_reads.load(Ordering::Acquire), 0);
         h.remote.deny_chunk_reads.store(false, Ordering::Release);
         // A new cut must evict the cached physical admission before recovery.
         let response = h

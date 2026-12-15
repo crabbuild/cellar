@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 from raft import captured_node_limits, port_base, wait_for_placement
-from raft_workload import Ledger, input_digest, model, run_load, reconcile, raft_position
+from raft_workload import DistributedLedger, Ledger, input_digest, model, run_load, reconcile, raft_position
 from raft_metrics import phases, samples
 from raft_faults import SlowFollower, fault_evidence, preflight_pause, validate_scenario
 from store_faults import StorePause, is_store_fault
@@ -60,7 +60,7 @@ def read_json(path):
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -87,6 +87,14 @@ def validate_profile(profile):
     fields(profile['skew'], 'hot_fraction hot_probability', 'skew')
     for value in profile['skew'].values():
         number(value, 0, 1, 'skew')
+    if 'cell_schedule' in profile:
+        require(profile['cell_schedule'] == 'balanced' and not any(profile['skew'].values())
+                and profile['cells']['active'] == profile['cells']['total']
+                and profile['cells']['total'] % profile['cells']['per_group'] == 0
+                and profile['read_fraction'] == .5, 'balanced traffic requires full groups, all cells active, no skew and half reads')
+    if 'max_payload_bytes' in profile:
+        require(profile.get('cell_schedule') == 'balanced' and type(profile['max_payload_bytes']) is int
+                and profile['max_payload_bytes'] == 1024 * 1024, 'unsupported local delta limit')
     fields(profile['arrival'], 'rate_per_second max_inflight max_lateness_ms', 'arrival')
     number(profile['arrival']['rate_per_second'], 0, 100000, 'offered rate')
     integer(profile['arrival']['max_inflight'], 1, 256, 'inflight limit')
@@ -107,6 +115,25 @@ def validate_profile(profile):
     return profile
 
 
+def checkpoint_capacity(layout, sizes):
+    """Necessary bounds only. SQLite pages, metadata and extent splits add work."""
+    # Match raft_limits.rs and the default CellGroupArchiveLimits. The reference
+    # workload keeps the seeded padding BLOB in every cell, even after mutation.
+    chunk = 64 * 1024
+    max_bytes, max_fragments = 256 * 1024**2, 4096
+    # Each group has one header and each cell a separate manifest page.
+    byte_counts = [1 + group['cells'] for group in layout.groups]
+    fragments = byte_counts.copy()
+    for cell, group in enumerate(layout.assignment):
+        size = sizes[cell % len(sizes)]
+        byte_counts[group] += size
+        fragments[group] += (size + chunk - 1) // chunk
+    rejected = sum(n > max_bytes or f > max_fragments for n, f in zip(byte_counts, fragments))
+    return {'max_bytes': max_bytes, 'max_fragments': max_fragments, 'fragment_bytes': chunk,
+            'peak_minimum_bytes': max(byte_counts), 'peak_minimum_fragments': max(fragments),
+            'groups_known_too_large': rejected}
+
+
 def capacity(profile):
     require(profile['topology']['voters'] == 3, 'shared-group planner requires RF3')
     layout = profile_layout(profile)
@@ -114,11 +141,20 @@ def capacity(profile):
     per_node = math.ceil(total / profile['topology']['nodes'])
     planned_peak = max(node['replica_groups'] for node in layout.placement(profile['topology']['nodes']))
     return {'logical_cells': layout.total, 'physical_groups': len(layout.groups), 'cells_per_group': layout.occupancy,
+            'checkpoint': checkpoint_capacity(layout, profile['database_bytes']),
             'total_cell_replicas': layout.total * profile['topology']['voters'],
             'total_voter_replicas': total, 'average_replicas_per_node': total / profile['topology']['nodes'],
             'minimum_peak_replicas_per_node': per_node, 'planned_peak_replicas_per_node': planned_peak,
             'host_group_limit': 4096, 'minimum_peak_with_20_percent_repair_reserve': math.ceil(per_node * 1.2),
             'host_bound_admits_balanced_placement': planned_peak <= 4096, 'density_qualified': False}
+
+
+def check_capacity(profile):
+    plan = capacity(profile)
+    require(plan['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
+    require(not plan['checkpoint']['groups_known_too_large'],
+            'seed exceeds group checkpoint bounds; inspect --capacity-only')
+    return plan
 
 
 def source_manifest(root=ROOT):
@@ -277,6 +313,18 @@ def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, sche
     return summary
 
 
+def traffic_objectives(summary, profile, distribution):
+    slo = profile['slo']
+    if profile.get('cell_schedule') == 'balanced':
+        require(distribution is not None, 'missing balanced traffic evidence')
+        if (distribution['completed_cells'] != profile['cells']['active']
+                or distribution['in_window_per_second'] < slo['min_completed_per_second']):
+            return False
+    return (summary['latency_ms']['p99'] is not None and summary['latency_ms']['p99'] <= slo['p99_ms']
+            and summary['error_fraction'] <= slo['max_error_fraction']
+            and summary['completed_per_second'] >= slo['min_completed_per_second'])
+
+
 def observe_failed_seed(cell, bases, token, docker, nodes, run_id, layout):
     """Read-only diagnostics; never retry or change the failed command outcome."""
     replicas, kernel = [], []
@@ -329,7 +377,7 @@ def main():
     validate_scenario(args.scenario, args.fault_config, profile)
     local_placement(profile)
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
-    require(capacity(profile)['host_bound_admits_balanced_placement'], 'profile exceeds current host group bound')
+    check_capacity(profile)
     require(sum(profile['timing'][key] for key in ('warmup_seconds', 'measurement_seconds')) * profile['arrival']['rate_per_second'] <= 1000000, 'local ledger analysis bound is one million arrivals')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
@@ -355,6 +403,7 @@ def main():
 
 
 def run(args, profile, build, docker, cpus, memory):
+    plan = check_capacity(profile)
     node_count = profile['topology']['nodes']
     planned = local_placement(profile)
     layout = profile_layout(profile)
@@ -382,7 +431,7 @@ def run(args, profile, build, docker, cpus, memory):
               'fault_capability': args.fault_capability,
               'fault_engine': args.fault_engine,
               'runner_sha256': {name: hashlib.sha256((ROOT / 'tools/perf' / name).read_bytes()).hexdigest() for name in ('raft_run.py', 'raft_workload.py', 'raft_analyze.py', 'raft_metrics.py', 'raft_topology.py', 'raft_groups.py', 'raft_faults.py', 'raft_probe_http.py', 'store_faults.py', 'workload_recovery.py', 'raft_docker.py', 'raft_kernel.py', 'raft_log_files.py', 'raft.py', 'run.py')},
-              'capacity': capacity(profile), 'placement': planned, 'vm': {'cpus': cpus, 'memory_bytes': memory},
+              'capacity': plan, 'placement': planned, 'vm': {'cpus': cpus, 'memory_bytes': memory},
               'completed': False, 'reconciled': False, 'log_reclamation_observed': args.observe_log_reclamation,
               'limitations': ['One local VM and RustFS; no independent failure domains or Amazon S3 qualification.',
                               'Only the recorded scenario is covered; no disk-stall, partition, crash, all-disk-loss restore or soak qualification.',
@@ -391,7 +440,11 @@ def run(args, profile, build, docker, cpus, memory):
     def save():
         (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     save()
-    ledger = Ledger(root / 'operations.jsonl')
+    ledger_class = DistributedLedger if profile.get('cell_schedule') == 'balanced' else Ledger
+    report['ledger_sync'] = {'max_records': getattr(ledger_class, 'MAX_BATCH', 1),
+                             'gather_seconds': getattr(ledger_class, 'GATHER_SECONDS', 0),
+                             'gather_records': getattr(ledger_class, 'GATHER_RECORDS', 1)}
+    ledger = ledger_class(root / 'operations.jsonl')
     stop = threading.Event()
     sampler = None
     fault = None
@@ -443,12 +496,13 @@ def run(args, profile, build, docker, cpus, memory):
                 disks.create(node)
             else:
                 docker('volume', 'create', '--label', owner, node)
+        delta_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             '--cpus', '1', '--cpuset-cpus', '0', '--memory', '3g', '--memory-swap', '3g',
             '-v', nodes[0] + ':/data', '-v', config_volume + ':/config:ro',
             '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', '-e', f'RAFT_NODES={node_count}',
             '-e', f"RAFT_CELLS={layout.total}", '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
-            '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
+            *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
             '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
             '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image))
         require(report['initialization'] == {'initialized_groups':len(layout.groups), 'cells':layout.total,
@@ -463,7 +517,7 @@ def run(args, profile, build, docker, cpus, memory):
                    '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
                    '-e', f"RAFT_STARTUP_TIMEOUT_MS={profile['timing']['startup_seconds']*1000}",
                    '-e', f"RAFT_TICK_MS={profile['tick_ms']}", '-e', 'RAFT_QUEUE_ITEMS=4096',
-                   '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
+                   *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
                    '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
                    '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
                    '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image)
@@ -541,7 +595,7 @@ def run(args, profile, build, docker, cpus, memory):
             measurements.setdefault(phase, {})[edge] = capture()
             (root / 'measurements.json').write_text(json.dumps(measurements) + '\n')
             samples(measurements[phase][edge], node_count)
-            verify_populations(measurements[phase][edge], planned)
+            verify_populations(measurements[phase][edge], planned, profile)
 
         def sample():
             try:
@@ -564,7 +618,7 @@ def run(args, profile, build, docker, cpus, memory):
                         internal.write(json.dumps(observations) + '\n')
                         internal.flush()
                         samples(observations, node_count)
-                        verify_populations(observations, planned)
+                        verify_populations(observations, planned, profile)
                         # Diagnostic-only: incomplete/failed reads remain explicit
                         # and cannot establish a fault witness or qualify a run.
                         for node, base in enumerate(bases, 1):
@@ -666,7 +720,9 @@ def run(args, profile, build, docker, cpus, memory):
         require(report['summary']['counts']['offered'] == report['measurement']['offered'], 'offered ledger mismatch')
         report['history'] = reconcile(root / 'operations.jsonl', resolutions=resolutions)
         with (root / 'operations.jsonl').open() as stream:
-            verify_traffic((decode_json(line) for line in stream), profile)
+            distribution = verify_traffic((decode_json(line) for line in stream), profile)
+        if distribution is not None:
+            report['distribution'] = distribution
         report['fault_result'] = fault_evidence(root, report, summarize_ledger, decode_json)
         report['cgroups'] = [{'node': node, 'cpu_max': docker('exec', node, 'cat', '/sys/fs/cgroup/cpu.max'),
             'memory_max': int(docker('exec', node, 'cat', '/sys/fs/cgroup/memory.max')),
@@ -676,8 +732,7 @@ def run(args, profile, build, docker, cpus, memory):
             'memory_events': docker('exec', node, 'cat', '/sys/fs/cgroup/memory.events')} for node in nodes]
         require(all(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0 for row in report['cgroups']), 'actual cgroup mismatch')
         report['reconciled'] = True
-        summary, slo = report['summary'], profile['slo']
-        report['traffic_objectives_met'] = bool(summary['latency_ms']['p99'] is not None and summary['latency_ms']['p99'] <= slo['p99_ms'] and summary['error_fraction'] <= slo['max_error_fraction'] and summary['completed_per_second'] >= slo['min_completed_per_second'])
+        report['traffic_objectives_met'] = traffic_objectives(report['summary'], profile, distribution)
         report['completed'] = True
     except Exception as error:
         report['failure'] = str(error)

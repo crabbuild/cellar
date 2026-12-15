@@ -145,8 +145,9 @@ impl CellGroupArchiveRegistry {
         {
             return Err(CellGroupArchiveError::Limit);
         }
+        let purpose = crate::raft::object_attribution::ReadPurpose::Collection;
         domain
-            .run(async {
+            .run(purpose.during(async {
                 let retained = owners.admit()?;
                 // Hashing entry objects needs the same bounded byte windows as tail
                 // verification. This lease does not construct a physical replay.
@@ -169,7 +170,24 @@ impl CellGroupArchiveRegistry {
                         marked.insert(key.kind, key.object, u64::MAX - 1)?;
                     }
                 }
-                marked.verify(&self.archive, tails.limits).await?;
+                // Every key in this mark came from Graph::load in this turn.
+                // It fetched, hashed and decoded each root and both indexes
+                // with reuse disabled. Only the referenced leaves still need
+                // a verified GET. Shared leaves occur once in the union.
+                for key in &marked.objects {
+                    match key.kind {
+                        Kind::Roots | Kind::Tails | Kind::Indexes => continue,
+                        Kind::Chunks | Kind::Entries => {
+                            self.archive
+                                .get(
+                                    key.kind.name(),
+                                    &key.object,
+                                    key.kind.limit(&self.archive, tails.limits),
+                                )
+                                .await?;
+                        }
+                    }
+                }
                 let report = CellGroupArchiveCollectionReport {
                     revision: protection.revision,
                     protected_objects: marked.objects.len(),
@@ -193,7 +211,7 @@ impl CellGroupArchiveRegistry {
                     report,
                     _retained: retained,
                 }))
-            })
+            }))
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }

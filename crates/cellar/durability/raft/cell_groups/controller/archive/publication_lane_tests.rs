@@ -1,6 +1,23 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::{Manager, PublicationLane};
+use super::{coalesces_persistence, LogIndex, Manager, PublicationLane};
+
+#[test]
+fn only_observed_and_published_applications_coalesce_persistence() {
+    let earlier = LogIndex::new(7);
+    let current = LogIndex::new(8);
+    let later = LogIndex::new(9);
+    assert!(coalesces_persistence(Some(current), Some(current), current));
+    assert!(coalesces_persistence(Some(current), Some(current), earlier));
+    assert!(!coalesces_persistence(Some(current), Some(later), later));
+    assert!(!coalesces_persistence(
+        Some(current),
+        Some(earlier),
+        current
+    ));
+    assert!(!coalesces_persistence(None, Some(current), current));
+    assert!(!coalesces_persistence(Some(current), None, current));
+}
 
 #[test]
 fn a_waiting_output_can_run_while_another_publication_is_entered() {

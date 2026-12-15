@@ -310,7 +310,6 @@ pub(super) async fn maintain(
     execution: &ControllerExecution,
     runtime: &CellGroupRuntime,
 ) -> Result<Maintenance> {
-    context.authority.require_current().await?;
     let mut record = load(context, execution).await?;
     if !matches!(record.pending, Pending::None) {
         return Ok(Maintenance::PublicationRequired);
@@ -318,6 +317,19 @@ pub(super) async fn maintain(
     let Some(published) = record.head.as_ref().map(|head| head.marker().clone()) else {
         return Ok(Maintenance::PublicationRequired);
     };
+    // A retained predecessor cannot be released on this turn. Keep the
+    // journal and retry schedule intact. This local deferral grants no
+    // authority, returns no proof and performs no remote operation.
+    if let Some(previous) = &record.retire {
+        if context.uses.retains(previous)? {
+            return Ok(Maintenance::Quiet {
+                published: Box::new(published),
+                retained: true,
+            });
+        }
+    }
+    // Every release still needs a fresh observation and a second use check.
+    context.authority.require_current().await?;
     let retirement = retire(context, execution, &mut record).await?;
     let current = persisted_root(runtime, context.registry.route().history).await?;
     if current.position().index <= published.position().index {
