@@ -223,12 +223,17 @@ preview, committed immutable image and Raft log keep their persistence barriers.
 `NodeWorkspace` is created under an exclusively locked extent inventory whose
 open already completed the ancestor barriers. `NodeExtentStore::create_workspace`
 syncs the new child directory and its parent before returning its owner.
-`create_disposable_workspace` reserves the same complete working image/WAL/capture
-bound but omits creation syncs: the path and its contents may disappear after a
-crash. Rooted private SQL uses this separate API and retains its exact owner;
-captured bytes still require independently persisted images and Raft proof before
-acknowledgement. Arbitrary materialized paths establish their own barriers.
-Both APIs retain the node lock and reservation until every physical user closes.
+`create_disposable_workspace` reserves the complete working image, WAL and
+capture bound. Disposable creation omits creation syncs. Its contents may
+disappear after a crash. The Raft host can also use `create_growing_workspace`
+with `ExtentWorkspace::admitted` for eligible single-stage commands. This
+reserves the main image, capture files and housekeeping up front. The VFS
+reserves WAL capacity in 1 MiB windows before writes and extensions up to
+the original ceiling. Truncation keeps the high-water charge. A refused
+extension returns `SQLITE_FULL` before writing. Captured bytes still require
+independently persisted images and Raft proof before acknowledgement.
+Arbitrary materialized paths establish their own barriers.
+All three APIs retain the node lock and reservation until every physical user closes.
 Last-pin cleanup removes files and syncs deletion before refunding capacity.
 Failed creation or cleanup quarantines the inventory and keeps the complete
 reservation. Reopen discards leftover private directories before new admission.

@@ -595,6 +595,117 @@ the time spent retiring previews. Preserve the single-writer fence and
 the charge through physical release. Require a passing low-rate run
 including final replica and archive checks before increasing load.
 
+### P1 release notifications and WAL growth
+
+The next experiment keeps the same SQL worker count, 16 MiB payload
+ceiling, Raft persistence and receipt checks. It changes workspace
+admission and archive scheduling without changing Raft batching.
+
+- Subscribe to inventory releases before starting disposable allocation.
+  A refund or quarantine wakes waiting openings. A wake reserves no
+  capacity. Each attempt still checks admission and the original deadline.
+  Cancellation joins entered allocation and cleanup. A release between a
+  failed allocation and its join remains observable.
+- For public single-stage commands with deferred capture credit, reserve
+  64 MiB for the image, 48 MiB for capture, 16 MiB for housekeeping and
+  the first 1 MiB of WAL. Before a WAL write or extension, charge the new
+  high-water mark in 1 MiB steps under the same inventory lock. Deny
+  growth beyond available credit or the 512 MiB WAL ceiling before file
+  I/O. Shrinking the file does not refund credit. The last physical pin
+  releases the accumulated charge after deletion and the parent sync.
+  Failed deletion or sync quarantines the store. Other command paths,
+  enrollment and maintenance retain full admission.
+- Keep writer reuse opt-in. Avoid parking, or retire an idle writer, when
+  the inventory lacks another workspace ID or a full writer's byte budget.
+  Close SQLite on its owner and join the directory cleanup separately.
+  Count queue time and physical cleanup time independently. The latter
+  includes retirement, deletion and sync.
+- Share the host's archive blocking-job limit across group bindings.
+  Acquire the slot before scheduling checkpoint, tail or dependency work
+  on the execution domain. The job retains its slot until physical exit,
+  even if the waiter disappears. This bounds archive concurrency on the
+  shared executor. It provides no physical bandwidth guarantee.
+
+#### Three-voter contention diagnostics on 2026-12-15
+
+The corrected source `bc7de69b54e1b7d37a077fe206d39613ee3f00d1` used image
+`sha256:996502dfacf1c835b5a366118d22c7692a3cc43e0b75c90f150ccc4b63714366`.
+Use the three-voter, two-worker profile above at 100 offers/s. Each
+2-vCPU, 4-GiB voter has a 1,408 MiB shared inventory. RustFS uses separate
+guest CPUs. Keep `--isolated-storage --observe-log-reclamation`,
+`--reconcile-ambiguous --workspace-slots 1` and leave reuse off. Compare
+the default workspace count against `--workspace-limit 4`, a short-run
+diagnostic that checks each serving inventory at the phase boundaries.
+The limit caps the number of physical directories independently of the
+byte budget. It does not change the number of SQL workers.
+
+The first image at `3a8cefabc` stopped during warmup with two ambiguous
+commands, both subsequently confirmed. The corrected image gives the
+deadline priority on a simultaneous wake. At 300 ms seed spacing with
+the four-directory limit, seed 300 returned an ambiguous deadline. All
+three voters reported committed index 33 and applied index 32. The ledger
+was retained without replay, and the outcome remains unresolved. A fresh
+retry completed seeding but missed initial archive coverage. At 500 ms
+spacing another four-directory attempt missed initial coverage. These
+failures precede warmup and supply no traffic latency or throughput.
+
+The two runs below used 500 ms between initialization writes, with fresh
+catalogs, 1,000 active cells, 50 RF3 groups and a 50/50 split. No delay
+applied to traffic. Only 30 s warmup windows can be compared on this
+image. The default run stopped when six mutations returned ambiguous
+outcomes. Exact-ID retries and follower reads later confirmed all six.
+They add no goodput and cannot establish the original commit time.
+
+| Workspace limit | Initial archive s | Warmup commands/s | Command p99 ms | Refused / 1,500 | Ambiguous | Mean Raft file sync ms | Mean settlement ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default, 256 subject to inventory bytes | 49.15 | 20.70 | 3,520 | 832 | 6 | 43.1 | 1,013 |
+| Four per voter | 21.83 | 22.33 | 2,012 | 810 | 0 | 26.3 | 382 |
+
+Only the four-workspace run completed 120 s at 100 offers/s. Compare
+against the earlier 1,408 MiB result with reuse off, also over 120 s.
+Both runs used two SQL workers per voter. Seed spacing, concurrency,
+implementation and shared-host load differed. The observations cannot
+establish each change's causal effect. The two warmups also saw different
+file sync latencies. Do not select a production limit from these runs.
+
+| Measurement | Earlier full reservation | Incremental WAL, four workspaces |
+| --- | ---: | ---: |
+| Successful operations/s | 64.43 | 70.72 |
+| Reads/s | 49.99 | 49.99 |
+| Commands/s | 14.43 | 20.73 |
+| State changes/s | 11.63 | 15.96 |
+| Read p99 ms | 375 | 377 |
+| Successful command p50 / p95 / p99 ms | 1,048 / 2,139 / 2,624 | 932 / 2,009 / 2,539 |
+| Refused commands / 6,000 | 4,251 | 3,490 |
+| Ambiguous commands | 0 | 0 |
+| Timed capacity waits | 103,028 | 2,249 |
+| Mean private opening ms | 707 | 430 |
+| Mean writer cleanup ms | 130 | 181 |
+| Mean command settlement ms | 305 | 414 |
+
+The generator skipped no offers. In-window successes include 5,999 reads
+across 1,000 cells and 2,487 commands across 932 cells, with 1,915 state
+changes. Another 23 commands and one read completed during drain. The
+full opening queue accounted for all 3,490 refusals. The successful
+command rate increased 43.6%, while p99 decreased 3.2%. Fewer timed waits
+reflect release notifications replacing repeated polls. Aggregate capacity
+wait per private opening fell from 388 to 237 ms. Lane acquisition averaged
+183 ms and SQLite executor open averaged 4.2 ms. Timers overlap.
+
+In 105 of 114 voter samples the inventory held four workspaces with a
+combined 516 MiB charge. Cleanup spent 0.13 ms queued and 180.43 ms
+on physical work on average. Voters averaged 0.116–0.121 CPU cores.
+Separate guest disks still shared one external drive. Competing builds
+affected several startup attempts. The host sampler saw no Rust compiler
+activity in the final measurement window.
+
+**Qualification failed.** Offline ledger replay and all 3,000 replica
+reads passed in the four-workspace run. The final archive missed the
+60-second deadline. No higher rates or 30-minute run followed. Keep Raft
+batching on hold. Next isolate preview retirement, log reservation release,
+directory removal and parent sync within cleanup. Capture per-group
+archive progress through the final drain and repeat on isolated storage.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
