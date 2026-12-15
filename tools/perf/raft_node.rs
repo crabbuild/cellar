@@ -677,6 +677,7 @@ async fn main() -> Result<()> {
             match resource_snapshot(&metrics).await {
                 Ok(mut resources) => {
                     resources["execution_max_payload_bytes"] = max_payload_bytes.into();
+                    resources["sql_workers"] = sql_workers.into();
                     (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()})))
                 }
                 Err(error) => (axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(serde_json::json!({"error":format!("{error:?}")}))),

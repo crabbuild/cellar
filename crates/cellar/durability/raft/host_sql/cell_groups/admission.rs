@@ -16,7 +16,7 @@ type LogicalCell = (ClusterId, NamespaceId, CellId);
 pub(crate) struct SqlCapacityWait {
     bank: Weak<Budget>,
     bytes: usize,
-    node: bool,
+    node_turn: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// Only the node bank can be claimed before renewing authority. Never
@@ -28,13 +28,15 @@ pub(crate) struct SqlStageCredit {
 }
 
 impl SqlCapacityWait {
-    /// Race for the actual returned credit before repeating route and SQL
-    /// admission. An advisory wake can otherwise fan out into many retries.
+    /// Only the first equal-size node claimant observes budget releases. A
+    /// cancelled turn wakes the next claimant, which checks the bank before
+    /// sleeping. Different sizes must still make independent progress.
     pub(crate) async fn retry(&self, claim_node: bool) -> Option<SqlStageCredit> {
-        if !claim_node || !self.node {
+        let Some(turn) = self.node_turn.as_ref().filter(|_| claim_node) else {
             self.released().await;
             return None;
-        }
+        };
+        let _turn = turn.lock().await;
         let bank = self.bank.upgrade()?;
         loop {
             let mut changed = std::pin::pin!(bank.wake.notified());
@@ -86,7 +88,11 @@ impl Failure {
         Self { error, wait: None }
     }
 
-    fn capacity(bank: &Arc<Budget>, bytes: usize, node: bool) -> Self {
+    fn capacity(
+        bank: &Arc<Budget>,
+        bytes: usize,
+        node_turn: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> Self {
         let (max_bytes, max_items) = bank.capacity();
         Self {
             error: overloaded(),
@@ -94,7 +100,7 @@ impl Failure {
             wait: (bytes <= max_bytes && max_items != 0).then(|| SqlCapacityWait {
                 bank: Arc::downgrade(bank),
                 bytes,
-                node,
+                node_turn,
             }),
         }
     }
@@ -113,6 +119,7 @@ pub(super) struct Admission {
 #[derive(Default)]
 struct State {
     closed: bool,
+    retry_turns: BTreeMap<usize, Weak<tokio::sync::Mutex<()>>>,
     cells: BTreeSet<LogicalCell>,
     writers: BTreeMap<LogicalCell, Weak<WriterGate>>,
     groups: BTreeMap<GroupHistory, Weak<Budget>>,
@@ -450,6 +457,22 @@ impl Admission {
             })
     }
 
+    // Bound metadata even when every caller asks for a different size.
+    // Overflow still competes directly for credit under the existing limits.
+    fn retry_turn(&self, state: &mut State, bytes: usize) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(turn) = state.retry_turns.get(&bytes).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        if state.retry_turns.len() >= self.limits.max_pending_cells {
+            state.retry_turns.retain(|_, weak| weak.strong_count() != 0);
+        }
+        if state.retry_turns.len() < self.limits.max_pending_cells {
+            state.retry_turns.insert(bytes, Arc::downgrade(&turn));
+        }
+        turn
+    }
+
     fn reserve_bytes(
         &self,
         state: &mut State,
@@ -483,7 +506,7 @@ impl Admission {
                     capacity = ?self.node.capacity(),
                     "SQL reservation refused"
                 );
-                Failure::capacity(&self.node, bytes, true)
+                Failure::capacity(&self.node, bytes, Some(self.retry_turn(state, bytes)))
             })?
         };
         // Reclaim metadata only, never authority or pending physical ownership.
@@ -508,7 +531,7 @@ impl Admission {
                 capacity = ?group_budget.capacity(),
                 "SQL reservation refused"
             );
-            Failure::capacity(&group_budget, bytes, false)
+            Failure::capacity(&group_budget, bytes, None)
         })?;
         state.groups.insert(group, Arc::downgrade(&group_budget));
         Ok(Arc::new(Bytes {

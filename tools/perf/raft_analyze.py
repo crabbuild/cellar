@@ -11,7 +11,7 @@ from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
 from workload_recovery import recovery_evidence
 from raft_kernel import analyze as analyze_kernel
-from raft_topology import local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, verify_reply
+from raft_topology import local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, verify_reply, cgroup_matches
 from raft_groups import profile_layout
 
 
@@ -76,7 +76,7 @@ def analyze(root):
         require(code == 200 and archive['cell'] == cell and archive['archived'] >= history['final'][cell]['index'], 'archive does not cover last acknowledgement')
     require(len(report['cgroups']) == node_count and {row['node'] for row in report['cgroups']} == {f"{report['prefix']}-node{n}" for n in range(1, node_count + 1)}, 'missing physical resource evidence')
     for row in report['cgroups']:
-        require(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0, 'physical cgroup differs')
+        require(cgroup_matches(row, profile['resources']), 'physical cgroup differs')
     fault = fault_evidence(root, report, summarize_ledger, decode_json)
     require(fault == report['fault_result'], 'fault result differs from raw observations')
     if report.get('log_reclamation_observed'):

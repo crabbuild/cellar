@@ -605,7 +605,7 @@ impl CellCommandInvocation {
                     let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
                         credit = self
-                            .wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
+                            .wait_for_capacity(wait, attempt, roster, progress, wake)
                             .await?;
                     } else {
                         let timer = self
@@ -684,7 +684,6 @@ impl CellCommandInvocation {
         attempt: &CellRouteAttempt,
         roster: &crate::raft::cell_groups::controller::GroupRoster,
         progress: &mut watch::Receiver<()>,
-        writers: &mut watch::Receiver<()>,
         wake: u64,
     ) -> Result<Option<SqlStageCredit>, CellDispatchError> {
         // RPC and binding paths can wait on dependent work. They must not
@@ -714,7 +713,6 @@ impl CellCommandInvocation {
             crate::asyncrt::select! {
                 credit = &mut released => return Ok(credit),
                 result = progress.changed() => result.map_err(|_| closed())?,
-                result = writers.changed() => result.map_err(|_| closed())?,
                 _ = &mut timer => return Ok(None),
             }
         }

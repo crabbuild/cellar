@@ -101,7 +101,8 @@ def capture(docker, nodes, owner):
 
 def snapshots(rows, report):
     nodes = report['profile']['topology']['nodes']
-    expected = {f"{report['prefix']}-node{n}": (1, 3 * 1024**3) for n in range(1, nodes + 1)}
+    limits = report['profile']['resources']
+    expected = {f"{report['prefix']}-node{n}": (limits['node_cpus'], limits['node_memory_bytes']) for n in range(1, nodes + 1)}
     expected[report['prefix'] + '-store'] = (2, 4 * 1024**3)
     require(isinstance(rows, list) and len(rows) == len(expected), 'missing kernel node/store snapshot')
     result = {}

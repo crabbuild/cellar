@@ -30,7 +30,7 @@ from raft_probe_http import ProbeHTTP
 import raft_log_files
 import raft_storage
 from raft_history import indexes, record_offer
-from raft_topology import check_arrivals, local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements
+from raft_topology import check_arrivals, local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements, node_flags, cgroup_matches
 from run import create_bucket
 from raft_groups import profile_layout, MAX_OCCUPANCY
 
@@ -62,7 +62,7 @@ def read_json(path):
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes', 'sustained'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes', 'sustained', 'sql_workers'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -107,8 +107,13 @@ def validate_profile(profile):
     require(profile['timing']['request_timeout_ms'] == 5000, 'native workload timeout is 5000ms')
     require(profile['timing']['retry_window_ms'] > profile['timing']['request_timeout_ms'], 'retry deadline must cover request timeout')
     fields(profile['resources'], 'node_cpus node_memory_bytes node_swap_bytes store_cpus store_memory_bytes', 'resources')
-    require(profile['resources'] == {'node_cpus': 1, 'node_memory_bytes': 3 * 1024**3, 'node_swap_bytes': 0,
-                                    'store_cpus': 2, 'store_memory_bytes': 4 * 1024**3}, 'unsupported local resource profile')
+    resources = profile['resources']
+    require(all(type(v) is int for v in resources.values())
+            and (resources['node_cpus'], resources['node_memory_bytes']) in ((1, 3 * 1024**3), (2, 4 * 1024**3))
+            and resources['store_cpus'] == 2 and resources['store_memory_bytes'] == 4 * 1024**3
+            and resources['node_swap_bytes'] == 0, 'unsupported local resource profile')
+    if 'sql_workers' in profile:
+        integer(profile['sql_workers'], 1, 16, 'SQL workers')
     integer(profile['tick_ms'], 1, 60000, 'tick interval')
     integer(profile['seed'], 0, 2**32-1, 'seed')
     fields(profile['slo'], 'p99_ms max_error_fraction min_completed_per_second max_archive_lag_seconds max_recovery_seconds memory_headroom_fraction', 'SLO')
@@ -322,8 +327,17 @@ def traffic_objectives(summary, profile, distribution):
         if profile.get('sustained'):
             minutes = distribution['completions_per_minute']
             if (len(minutes) != 30 or min(minutes) < 60 * slo['min_completed_per_second']
-                    or summary['counts'].get('ambiguous', 0)):
+                    or any(summary['counts'].get(key, 0) for key in ('ambiguous', 'rejected', 'failed', 'timed_out'))):
                 return False
+            for op, p50, p99 in [('query', 10, 50), ('command', 30, 150)]:
+                stats = distribution['by_operation'][op]
+                buckets = stats['per_minute_by_planned_node']
+                if (len(buckets) != 30 or any(len(row) != profile['topology']['nodes'] or sum(row) < 30000 for row in buckets)
+                        or sum(map(sum, buckets)) != stats['in_window']
+                        or stats['completed_cells'] != profile['cells']['active']
+                        or stats['in_window'] * 100 < stats['offered'] * 99
+                        or stats['latency_ms']['p50'] > p50 or stats['latency_ms']['p99'] > p99):
+                    return False
         if (distribution['completed_cells'] != profile['cells']['active']
                 or distribution['in_window_per_second'] < slo['min_completed_per_second']):
             return False
@@ -403,7 +417,7 @@ def main():
     build['working_tree_dirty'] = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
     cpus = int(docker('info', '--format', '{{.NCPU}}'))
     memory = int(docker('info', '--format', '{{.MemTotal}}'))
-    minimum = vm_requirements(profile['topology']['nodes'])
+    minimum = vm_requirements(profile['topology']['nodes'], profile['resources'])
     require(cpus >= minimum['cpus'] and memory >= minimum['memory_bytes'], 'insufficient dedicated VM resources')
     require(not docker('ps', '-q', '--filter', f'label={LABEL}'), 'stop the previous owned experiment before starting another')
     args.fault_engine = discover_fault_engine(docker, args.context) if args.fault_config is not None else None
@@ -493,8 +507,10 @@ def run(args, profile, build, docker, cpus, memory):
         else:
             docker('volume', 'create', '--label', owner, prefix + '-store')
         docker('run', '--rm', '--network', 'none', '--label', owner, *storage(prefix + '-store'), '--entrypoint', 'chown', args.image, '10001:10001', '/data')
+        resources = profile['resources']
+        store_cpu = node_count * resources['node_cpus']
         docker('run', '-d', *getattr(args, 'store_runtime_bounds', runtime_bounds), '--name', prefix + '-store', '--label', owner, '--network', prefix, '--network-alias', 'rustfs',
-               '--cpus', '2', '--cpuset-cpus', f'{node_count},{node_count+1}', '--memory', '4g', '--memory-swap', '4g',
+               '--cpus', '2', '--cpuset-cpus', f'{store_cpu},{store_cpu+1}', '--memory', '4g', '--memory-swap', '4g',
                '-p', f'127.0.0.1:{args.port_base}:9000', *storage(prefix + '-store'),
                '-e', 'RUSTFS_ACCESS_KEY=' + access, '-e', 'RUSTFS_SECRET_KEY=' + secret,
                '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
@@ -512,13 +528,15 @@ def run(args, profile, build, docker, cpus, memory):
                 disks.create(node)
             elif not isolated:
                 docker('volume', 'create', '--label', owner, node)
-        delta_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
+        execution_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
+        if 'sql_workers' in profile:
+            execution_env.extend(['-e', f"RAFT_SQL_WORKERS={profile['sql_workers']}"])
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
-            '--cpus', '1', '--cpuset-cpus', '0', '--memory', '3g', '--memory-swap', '3g',
+            *node_flags(0, resources),
             *storage(nodes[0]), '-v', config_volume + ':/config:ro',
             '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', '-e', f'RAFT_NODES={node_count}',
             '-e', f"RAFT_CELLS={layout.total}", '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
-            *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
+            *execution_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
             '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
             '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image))
         require(report['initialization'] == {'initialized_groups':len(layout.groups), 'cells':layout.total,
@@ -526,14 +544,14 @@ def run(args, profile, build, docker, cpus, memory):
         save()
         for index, node in enumerate(nodes, 1):
             docker('run', '-d', *runtime_bounds, '--name', node, '--label', owner, '--network', prefix, '--ip', f'{network_prefix}.{10+index}',
-                   '--cpus', '1', '--cpuset-cpus', str(index-1), '--memory', '3g', '--memory-swap', '3g',
+                   *node_flags(index-1, resources),
                    '--ulimit', 'nofile=65536:65536', '-p', f'127.0.0.1:{args.port_base+index}:8082',
                    *storage(node), '-v', config_volume + ':/config:ro',
                    '-e', f'RAFT_NODE={index}', '-e', f'RAFT_NODES={node_count}', '-e', f"RAFT_CELLS={profile['cells']['total']}",
                    '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
                    '-e', f"RAFT_STARTUP_TIMEOUT_MS={profile['timing']['startup_seconds']*1000}",
                    '-e', f"RAFT_TICK_MS={profile['tick_ms']}", '-e', 'RAFT_QUEUE_ITEMS=4096',
-                   *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
+                   *execution_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
                    '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
                    '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
                    '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image)
@@ -750,7 +768,7 @@ def run(args, profile, build, docker, cpus, memory):
             'memory_peak': int(docker('exec', node, 'cat', '/sys/fs/cgroup/memory.peak')),
             'cpu_stat': docker('exec', node, 'cat', '/sys/fs/cgroup/cpu.stat'),
             'memory_events': docker('exec', node, 'cat', '/sys/fs/cgroup/memory.events')} for node in nodes]
-        require(all(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0 for row in report['cgroups']), 'actual cgroup mismatch')
+        require(all(cgroup_matches(row, profile['resources']) for row in report['cgroups']), 'actual cgroup mismatch')
         report['reconciled'] = True
         report['traffic_objectives_met'] = traffic_objectives(report['summary'], profile, distribution)
         report['completed'] = True

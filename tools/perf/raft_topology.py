@@ -33,11 +33,30 @@ def local_placement(profile):
     return result
 
 
-def vm_requirements(nodes):
+def node_cpuset(index, width):
+    return ','.join(str(cpu) for cpu in range(index * width, (index + 1) * width))
+
+
+def node_flags(index, resources):
+    width = resources['node_cpus']
+    memory = str(resources['node_memory_bytes'])
+    return ['--cpus', str(width), '--cpuset-cpus', node_cpuset(index, width),
+            '--memory', memory, '--memory-swap', memory]
+
+
+def cgroup_matches(row, resources):
+    return (row['cpu_max'] == f"{resources['node_cpus'] * 100000} 100000"
+            and row['memory_max'] == resources['node_memory_bytes'] and row['swap_max'] == 0)
+
+
+def vm_requirements(nodes, resources=None):
     require(type(nodes) is int and 3 <= nodes <= 5, 'local topology requires three to five nodes')
     # Distinct CPU sets for every node and RustFS, plus one spare CPU and
     # one GiB beyond the sum of all container memory limits.
-    return {'cpus': nodes + 3, 'memory_bytes': (nodes * 3 + 5) * 1024**3}
+    if resources is None:
+        resources = dict(node_cpus=1, node_memory_bytes=3 * 1024**3)
+    return {'cpus': nodes * resources['node_cpus'] + 3,
+            'memory_bytes': nodes * resources['node_memory_bytes'] + 5 * 1024**3}
 
 
 def verify_topology(rows, total, nodes, occupancy):
@@ -83,7 +102,9 @@ def verify_topology(rows, total, nodes, occupancy):
 
 def verify_resources(report, nodes):
     raft_storage.verify(report, nodes)
-    minimum = vm_requirements(nodes)
+    resources = report['profile']['resources']
+    width, memory = resources['node_cpus'], resources['node_memory_bytes']
+    minimum = vm_requirements(nodes, resources)
     require(report['vm']['cpus'] >= minimum['cpus'] and report['vm']['memory_bytes'] >= minimum['memory_bytes'],
             'insufficient recorded VM resources')
     require(len(report['limits']) == nodes, 'missing container resource limits')
@@ -98,10 +119,10 @@ def verify_resources(report, nodes):
                     and raw['LogConfig'] == {'Type': 'json-file', 'Config': {'max-size': '5m', 'max-file': '2'}},
                     'readonly root, scratch or log bounds differ')
     for index, limits in enumerate(report['limits']):
-        require(limits == {'NanoCpus': 10**9, 'CpusetCpus': str(index), 'Memory': 3 * 1024**3,
-                           'MemorySwap': 3 * 1024**3, 'Tmpfs': tmpfs}, 'node resource limits differ')
+        require(limits == {'NanoCpus': width * 10**9, 'CpusetCpus': node_cpuset(index, width), 'Memory': memory,
+                           'MemorySwap': memory, 'Tmpfs': tmpfs}, 'node resource limits differ')
     store_tmpfs = {**tmpfs, '/logs': 'rw,nosuid,nodev,size=33554432,uid=10001,gid=10001'} if tmpfs else {}
-    require(report['store_limits'] == {'NanoCpus': 2 * 10**9, 'CpusetCpus': f'{nodes},{nodes+1}',
+    require(report['store_limits'] == {'NanoCpus': 2 * 10**9, 'CpusetCpus': f'{nodes*width},{nodes*width+1}',
                                       'Memory': 4 * 1024**3, 'MemorySwap': 4 * 1024**3, 'Tmpfs': store_tmpfs},
             'object-store resource limits differ')
 
@@ -118,6 +139,8 @@ def verify_populations(rows, planned, profile):
         if profile.get('cell_schedule') == 'balanced':
             require(resources.get('execution_max_payload_bytes') == profile.get('max_payload_bytes', 16 * 1024**2),
                     'execution payload limit differs from profile')
+        if 'sql_workers' in profile:
+            require(resources.get('sql_workers') == profile['sql_workers'], 'SQL worker count differs from profile')
         groups = resources['physical_counts']
         for key, value in [('durable_groups', expected[node]), ('attached_groups', expected[node]), ('unattached_groups', 0), ('dormant_groups', 0), ('pending_groups', 0)]:
             require(type(groups.get(key)) is int and groups[key] == value, 'physical group population differs from placement')
@@ -155,6 +178,11 @@ class BalancedTraffic:
         self.ingress = [{'node': node, 'offered': 0, 'submitted': 0, 'in_window': 0,
                          'queries': 0, 'commands': 0} for node in range(1, self.nodes + 1)]
         self.completed = set()
+        self.classes = {op: dict(offered=0, cells=set(), latency=[], minutes=[])
+                        for op in ('query', 'command')}
+        if profile.get('sustained'):
+            for stats in self.classes.values():
+                stats['minutes'] = [[0] * self.nodes for _ in range(30)]
         self.minutes = [0] * 30 if profile.get('sustained') else []
 
     def observe(self, event):
@@ -175,23 +203,38 @@ class BalancedTraffic:
         query = event['operation'] == 'query'
         target = self.layout.members(event['cell'], self.nodes)[int(query)]
         row = self.ingress[target-1]
+        stats = self.classes[event['operation']]
         if kind != 'complete':
+            stats['offered'] += 1
             row['offered'] += 1
             row['submitted'] += int(kind == 'invoke')
-        elif event['status'] == 200:
+        elif event['status'] == 200 and event.get('outcome', 'completed') == 'completed':
             end = event['complete_seconds']
             require(type(end) in (float, int) and math.isfinite(end) and end >= event['scheduled_seconds'],
                     'invalid completion time')
             if end <= self.seconds:
                 if self.minutes:
-                    self.minutes[min(int(end // 60), 29)] += 1
+                    minute = min(int(end // 60), 29)
+                    self.minutes[minute] += 1
+                    stats['minutes'][minute][target-1] += 1
+                stats['cells'].add(event['cell'])
+                stats['latency'].append(1000 * (end - event['scheduled_seconds']))
                 self.completed.add(event['cell'])
                 row['in_window'] += 1
                 row['queries' if query else 'commands'] += 1
 
     def summary(self):
         require(all(all(rows) for rows in self.seen.values()), 'incomplete balanced schedule')
-        return {'planned_ingress': self.ingress, 'completed_cells': len(self.completed),
+        classes = {}
+        for op, stats in self.classes.items():
+            latencies = stats['latency']
+            latencies.sort()
+            n = len(latencies)
+            classes[op] = dict(offered=stats['offered'], in_window=n, completed_cells=len(stats['cells']),
+                               per_minute_by_planned_node=stats['minutes'],
+                               latency_ms={q: latencies[math.ceil(n * f) - 1] if n else None
+                                           for q, f in [('p50', .5), ('p95', .95), ('p99', .99), ('p99_9', .999)]})
+        return {'by_operation': classes, 'planned_ingress': self.ingress, 'completed_cells': len(self.completed),
                 **({'completions_per_minute': self.minutes} if self.minutes else {}),
                 'in_window_per_second': sum(row['in_window'] for row in self.ingress) / self.seconds}
 
