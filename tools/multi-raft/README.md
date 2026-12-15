@@ -1299,7 +1299,10 @@ Every case includes a crash, a restart and a reverse upgrade. Set
 concurrent cycles against different named roots in the same group. The
 driver allows 1–4 clients and at most 63 additional roots. It fails on the
 first unsuccessful batch, never retries a failed mutation, and discards
-the temporary store and disks. See the [coverage and limits](../../docs/design/multi-raft/cell-groups/facets.md#independent-mixed-language-voters).
+the temporary store and disks. Each process runs one group with a 512 MiB
+SQL admission budget shared by commands and callbacks. The report includes
+post-restart refusal counters for each voter in member order. See the
+[coverage and limits](../../docs/design/multi-raft/cell-groups/facets.md#independent-mixed-language-voters).
 
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a

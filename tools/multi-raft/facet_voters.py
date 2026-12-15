@@ -239,6 +239,7 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
             diagnose(voters)
             raise
         caught_up(voters, restarted)
+        refusals = [voter.diagnostic()["refusals"] for voter in voters]
         for voter in voters:
             voter.send("stop")
         for voter in voters:
@@ -249,7 +250,8 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms):
                     over_5s=sum(t > 5000 for t in times), backend=backend, parent=parent, first=pair[0], replacement=pair[1],
                     killed=original.member, successor=successor.member, restarted=restarted.member,
                     killed_before_due_ms=margin, observed_after_due_ms=observed,
-                    parallel=parallel, load_cycles=len(delays), max_load_observed_ms=max(delays, default=None))
+                    parallel=parallel, load_cycles=len(delays), max_load_observed_ms=max(delays, default=None),
+                    post_restart_refusals=refusals)
 
 
 def main():

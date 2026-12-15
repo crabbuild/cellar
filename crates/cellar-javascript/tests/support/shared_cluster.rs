@@ -407,7 +407,14 @@ async fn start_selected(
         .chain(binding_classes.iter().copied())
         .collect();
     let groups = classes.len();
-    let shared = limits(groups, classes.contains(&cellar::deploy::KV_CLASS));
+    let mut shared = limits(groups, classes.contains(&cellar::deploy::KV_CLASS));
+    if voter.is_some() {
+        // This process serves exactly one group. As in the native managed
+        // fixture, it may reserve the full node budget. Two foreground RPCs
+        // and two callbacks can each charge four 16 MiB buffers plus metadata.
+        ensure!(groups == 1);
+        shared.sql.group_bytes = shared.sql.node_bytes;
+    }
     let temporary = voter.is_none().then(tempfile::tempdir).transpose()?;
     let root = voter
         .as_ref()

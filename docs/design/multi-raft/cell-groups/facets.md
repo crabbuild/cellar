@@ -315,8 +315,18 @@ five seconds, one initial write timed out after all three voters applied
 index 4 while archive publication still showed index 3. Another run refused
 a concurrent write with `Overloaded`. A longer-budget run also saw an
 unknown outcome under load. The supervisor reports failures without
-reissuing those writes. Five-second S3 operation latency and reliable
-concurrency remain open.
+reissuing those writes.
+
+On the initial 256 MiB group budget, one failed concurrent run recorded
+SQL group and stage admission refusals on the leader. The SQL owner
+reserves four 16 MiB payload buffers plus input, result and metadata per
+staged RPC. Two requests plus two callbacks can exceed 256 MiB. The
+single-group process fixture now uses the full 512 MiB SQL node budget,
+matching the native managed fixture. Production defaults and the original
+in-process test are unchanged. The driver reports the post-restart refusal
+counters for each voter. These counters cover the whole voter and cannot
+identify an individual command's outcome. Five-second S3 operation latency
+and reliable concurrency remain open.
 
 These are single-machine recovery and bounded concurrency checks. The
 processes retain their disks. They do not establish multi-host recovery,
