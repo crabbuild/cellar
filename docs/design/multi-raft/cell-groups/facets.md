@@ -133,7 +133,8 @@ handlers and dynamic policy enter the parent's deployment contract.
 - With an alarm handler, JavaScript can use
   `await ctx.storage.apply({alarm_at_ms: (await ctx.now()) + 1000})` and Python
   can use `await ctx.storage.set_alarm(await ctx.now_ms() + 1000)`.
-  Declare `alarm(event, ctx)` on the child. The adapter enables durable callbacks
+  Declare `alarm(event, ctx)` in JavaScript or `alarm(self, scheduled_ms, ctx)`
+  in Python. The adapter enables durable callbacks
   on the parent even when only a child has alarms.
 - `await ctx.facets.upgrade(name, expected, replacement)` takes two declarations
   containing class and optional props. Omit id. A class supporting alarms
@@ -143,6 +144,91 @@ handlers and dynamic policy enter the parent's deployment contract.
   and fence. A child receives no dispatch permit. Fleet language cells refuse
   facet operations with `UnsupportedCapability`. Child checkpoints and response
   streams remain native-only.
+
+### Mixing Rust, Python and JavaScript
+
+The Rust host can put several runtimes in one deployment. Start the
+providing adapters, connect their static constructors, and then start the
+voters. Every voter needs the same parent backend and child registrations.
+A child always runs on the current leader under its parent's deadline and
+transaction, even when its handler uses another interpreter.
+
+For example, to use a Python ledger from a JavaScript parent, register
+the child on the Python source before starting CPython.
+
+```rust
+let python_source = python_source
+    .cell_events("PyLedger", [Py::Fetch, Py::FacetRpc, Py::Alarm])
+    .export_facet("PyLedger", LEDGER_SCHEMA)?;
+```
+
+Here `Py` aliases `cellar_python::EventKind`. Inside the host callbacks with
+both runtimes running, bind that constructor on the shared JavaScript class.
+
+```rust
+let ledger = python.facet_provider("PyLedger")?;
+let application = javascript.with_facet("Parent", ledger)?;
+```
+
+Pass the returned application to the voters. The JavaScript parent can now
+call `await ctx.facets.get("ledger", {class: "PyLedger"}).rpc("inspect")`.
+For the reverse direction, export the JavaScript class and call
+`python.with_facet`. Only explicitly exported static handlers can supply a
+provider. Keep their runtimes alive until every importing node has stopped.
+
+Both adapters re-export `FacetProvider` and `FacetHandlers`. For a native child,
+use `FacetProvider::native` with a class name, schema digest, declared handlers
+and a Rust cell factory. For a native parent, pass all its providers to
+`FacetProvider::install(parent_class, providers)` before `Registry::raft_cell`.
+Configure the parent's initializer, ingress and, for child alarms,
+`durable_callbacks()`. Native RPC implementations receive a JSON array as
+`RpcData::Json` and return one JSON value. Use mutually representable values
+and compatible storage schemas when switching languages.
+
+The provider digest binds the supplying backend, bridge format, class, schema
+and handlers. Static source content is the host's deployment responsibility.
+Clone the same provider when importing one class on several parents. The
+adapter refuses a second constructor under the same name and local class
+collisions. Nested children resolve through the importing root's factory set
+and inherit its alarm and dynamic source policy.
+
+The [mixed-runtime test](../../../../tools/rpc/host/tests/mixed_facets.rs)
+runs the following three cases with V8 on materialized images and quorum
+durability, then with Node on extent images and S3 durability.
+
+| Parent | First child | Nested Fetch target and replacement |
+| --- | --- | --- |
+| Rust | Python | JavaScript |
+| Python | JavaScript | Rust |
+| JavaScript | Rust | Python |
+
+Each case seeds 41 by RPC, fetches from the third runtime and rolls back a
+child write of 999 plus an alarm deletion. The parent verifies the alarm is
+still scheduled, changes the class and checks the stale handle. After a leadership transfer, both Fetch and RPC
+reach the replacement, which reads 41 and handles the previously scheduled
+alarm. The parent then switches back to the first class. It must read both
+the original value and the replacement's alarm result. This covers Fetch,
+JSON RPC and upgrades in all six directions.
+
+The two profiles ran on local RF3 groups with the development store and a
+private RustFS instance. The voters share one host process and Node runs as
+a supervised child. This checks successful execution through elected leaders.
+Earlier RustFS runs under load saw a command refusal, handler failures and
+one missing alarm result at the 20-second deadline. The fixture now targets
+the elected leader, schedules the alarm five seconds ahead and waits six
+seconds after transfer before issuing inspection commands. It checks that
+the pending alarm clears on delivery, fails on any unsuccessful response
+and never retries a failed mutation. Under-load reliability remains open. The separate crash results
+below cover native voters.
+
+```sh
+PYO3_PYTHON="$(command -v python3.14)" cargo test --locked \
+  -p cellar-rpc-qualification --features full --test mixed_facets -- --test-threads=1
+
+# Same cases with RustFS installed on PATH and a disposable storage prefix.
+PYO3_PYTHON="$(command -v python3.14)" python3 tools/multi-raft/facet_process.py \
+  --mixed --scratch "$HOME/Workspace/CrabBuild"
+```
 
 ### Runtime-loaded JavaScript
 

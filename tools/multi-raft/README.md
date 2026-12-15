@@ -1258,6 +1258,18 @@ and verifies the child rows and nested generations on each. The JSON output
 records the binary digest and observed profiles. Temporary state and credentials
 are removed on exit. Use the separate fenced disaster drill for disk loss.
 
+For the [mixed-language facet test](../../docs/design/multi-raft/cell-groups/facets.md#mixing-rust-python-and-javascript),
+use the adapter build prerequisites, including Python 3.14 and Node, and
+install RustFS on `PATH`. The driver starts a disposable loopback store and
+runs the Rust, Python and JavaScript matrix with three voters inside the test
+process. This mode exercises upgrades in both directions and leader transfer.
+It does not kill processes or require the native performance binary.
+
+```sh
+PYO3_PYTHON="$(command -v python3.14)" python3 tools/multi-raft/facet_process.py \
+  --mixed --scratch "$HOME/Workspace/CrabBuild"
+```
+
 For the shared facet database drill, run each image mode twice, with
 `--facets --facet-minimum quorum` and `--facets --facet-minimum s3`. Use a
 fresh output directory for each run. The workload uses public

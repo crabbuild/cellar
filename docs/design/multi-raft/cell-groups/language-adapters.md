@@ -135,9 +135,11 @@ sha256("cellar-language-shared-class-1"
        ‖ schema_digest)
 ```
 
-The backend term stops V8, Node and Python voters from serving one namespace
-together. Their runtime APIs differ, so a leader move between them could change
-which imports load. The event set needs no term of its own: each event maps to a
+The backend term requires the same parent runtime on every voter. A
+[mixed-language facet](facets.md#mixing-rust-python-and-javascript) can run in a
+different adapter on that voter. Its registered backend and handler contract
+also enter the parent manifest, so the same child providers must be available
+after a leader move. The event set needs no term of its own: each event maps to a
 command or system command that the manifest already binds.
 
 `Registry::raft_workflow` also binds compiled code. Its digest "must change

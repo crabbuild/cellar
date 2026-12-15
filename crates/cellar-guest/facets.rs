@@ -78,8 +78,7 @@ pub const HANDLES: usize = 64;
 #[derive(Default)]
 pub struct Session {
     handles: Mutex<Vec<Facet>>,
-    pub approved: Option<Approved>,
-    pub alarm_classes: Option<Arc<BTreeSet<String>>>,
+    pub policy: crate::facet_provider::Policy,
 }
 
 impl Session {
@@ -112,7 +111,7 @@ pub(crate) async fn execute(
     let declaration = |value: &Value| -> Result<Declared> {
         let spec = startup(value).context(crate::failure::Validation)?;
         if spec.class == DYNAMIC_CLASS {
-            if let Some(approved) = &session.approved {
+            if let Some(approved) = &session.policy.approved {
                 approved.check(&value["props"])?;
             }
         }
@@ -169,12 +168,11 @@ pub(crate) async fn execute(
             let replacement = declaration(&value["replacement"])?;
             // An installed alarm targets the generation. Do not strand it
             // by allowing a replacement without an alarm handler.
-            if let Some(classes) = &session.alarm_classes {
-                ensure!(
-                    !classes.contains(&expected.class) || classes.contains(&replacement.class),
-                    cellar::sdk::consensus::CommandFailure::UnsupportedCapability
-                );
-            }
+            let classes = &session.policy.alarm_classes;
+            ensure!(
+                !classes.contains(&expected.class) || classes.contains(&replacement.class),
+                cellar::sdk::consensus::CommandFailure::UnsupportedCapability
+            );
             let resolve = |spec: Declared| -> Result<_> {
                 ensure!(spec.id.is_none(), crate::failure::Validation);
                 let class = context.exported_cell_class(&spec.class)?;

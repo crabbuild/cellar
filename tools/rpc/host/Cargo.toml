@@ -37,3 +37,14 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+cellar-axum.workspace = true
+rustls.workspace = true
+
+[[test]]
+name = "mixed_facets"
+path = "tests/mixed_facets.rs"
+harness = false
+required-features = ["full"]

@@ -420,6 +420,13 @@ Dispatch JSON calls in `async def facet_rpc(self, event, ctx)` using
 `async def alarm(self, scheduled_ms, ctx)` and call
 `await ctx.storage.set_alarm(await ctx.now_ms() + 1000)`.
 
+For a parent and child in different languages, register the child's events
+and call `Source::export_facet` on the providing source. In the Rust host,
+obtain `provider.facet_provider("Ledger")?` from the running application and
+pass it to `parent.with_facet("Counter", ledger)?`. Start the voters with the
+returned application and keep both runtimes alive. Use `FacetProvider::native`
+to supply a Rust child or `FacetProvider::install` on a Rust parent class.
+
 To switch implementations, declare both classes, then call
 `await ctx.facets.upgrade("ledger", {"class": "Ledger"}, {"class": "LedgerV2"})`
 on the existing child. Include any props on each class. Reopen with the new

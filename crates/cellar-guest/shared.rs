@@ -42,7 +42,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::JavaScriptV8 => "javascript-v8",
             Self::JavaScriptNode => "javascript-node",
@@ -85,18 +85,41 @@ pub struct FacetClass {
 }
 
 impl FacetClass {
-    /// Validate the final registration, including any changes after declaration.
-    pub fn matches(&self, events: impl Iterator<Item = &'static str>) -> bool {
+    /// Derive a static child's contract from the owning runtime's registrations.
+    pub fn registered(
+        class: &str,
+        schema_digest: [u8; 32],
+        events: impl Iterator<Item = &'static str>,
+    ) -> Result<Self> {
+        let (fetch, rpc, alarm) = Self::handlers(events)
+            .ok_or_else(|| anyhow::anyhow!("invalid registered facet handlers"))?;
+        ensure!(schema_digest != [0; 32], "invalid facet schema");
+        Ok(Self {
+            class: class.into(),
+            schema_digest,
+            fetch,
+            rpc,
+            alarm,
+            dynamic: false,
+        })
+    }
+
+    fn handlers(events: impl Iterator<Item = &'static str>) -> Option<(bool, bool, bool)> {
         let mut supplied = (false, false, false);
         for event in events {
             match event {
-                "fetch" => supplied.0 = true,
-                "facet_rpc" => supplied.1 = true,
-                "alarm" => supplied.2 = true,
-                _ => return false,
+                "fetch" if !supplied.0 => supplied.0 = true,
+                "facet_rpc" if !supplied.1 => supplied.1 = true,
+                "alarm" if !supplied.2 => supplied.2 = true,
+                _ => return None,
             }
         }
-        (self.fetch || self.rpc) && supplied == (self.fetch, self.rpc, self.alarm)
+        (supplied.0 || supplied.1).then_some(supplied)
+    }
+
+    /// Validate the final registration, including any changes after declaration.
+    pub fn matches(&self, events: impl Iterator<Item = &'static str>) -> bool {
+        Self::handlers(events) == Some((self.fetch, self.rpc, self.alarm))
     }
 }
 
@@ -132,9 +155,9 @@ const CONTRACT: &[u8] = b"cellar-language-shared-class-1";
 const INITIALIZER: &[u8] = b"cellar-language-initializer-1";
 const FETCH: &[u8] = b"cellar-language-cell-fetch-1";
 const FACET: &[u8] = b"cellar-language-facet-1";
-const BRIDGE_FORMAT: u32 = 1;
+pub(crate) const BRIDGE_FORMAT: u32 = 1;
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut digest = DigestStream::new(DigestAlgorithm::Hash(HashAlgorithm::Sha256));
     for part in parts {
         // Length prefixes keep adjacent fields from sharing a boundary.

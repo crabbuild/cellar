@@ -117,13 +117,7 @@ impl Source {
             dynamic: true,
         };
         ensure!(
-            declaration.matches(events.iter().map(|event| event.name()))
-                && events.len() <= 3
-                && events
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    == events.len(),
+            declaration.matches(events.iter().map(|event| event.name())),
             "invalid dynamic facet handlers"
         );
         self.dynamic_events = events;

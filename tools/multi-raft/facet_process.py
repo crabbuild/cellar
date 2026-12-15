@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from primitive_lab import free_ports, probe_bucket, request, require
+from primitive_lab import Development, free_ports, probe_bucket, request, require
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "target/debug/cellar-perf-cell-group"
@@ -177,11 +177,40 @@ def exercise(root, mode, minimum):
                     process.wait()
 
 
+def mixed(root):
+    """Run the adapter matrix with disposable storage and in-process voters."""
+    lab = Development(root / "mixed", {}, "rustfs", "development", {})
+    try:
+        store = lab.start_rustfs()
+        env = dict(os.environ, AWS_ACCESS_KEY_ID=lab.secrets["access"],
+                   AWS_SECRET_ACCESS_KEY=lab.secrets["secret"], AWS_EC2_METADATA_DISABLED="true",
+                   CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
+                   CELLAR_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
+                   CELLAR_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
+        case = "rustfs_mixed_facets_upgrade_across_all_three_runtimes"
+        command = ["cargo", "test", "--locked", "-p", "cellar-rpc-qualification",
+                   "--features", "full", "--test", "mixed_facets", "--", case,
+                   "--exact", "--ignored", "--test-threads=1"]
+        run = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+        print(run.stdout, end="", flush=True)
+        run.check_returncode()
+        require(f"test {case} ... ok" in run.stdout.splitlines(), "mixed facet case did not run")
+        require(lab.store.poll() is None, "RustFS exited")
+    finally:
+        lab.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--mixed", action="store_true",
+                        help="run mixed-language in-process groups instead of the native crash drill")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.mixed:
+        with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as root:
+            mixed(Path(root))
+        return
     with BINARY.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     print(json.dumps(dict(binary_sha256=digest, platform="single-host development")), flush=True)

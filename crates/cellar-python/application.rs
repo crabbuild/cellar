@@ -78,6 +78,7 @@ pub struct Source {
     shared_sse: std::collections::BTreeSet<String>,
     /// Facet classes each shared parent may open, in declaration order.
     shared_facets: std::collections::BTreeMap<String, Vec<shared::FacetClass>>,
+    providers: cellar_guest::facet_provider::Bindings,
     raft_primitives: bool,
 }
 
@@ -100,6 +101,7 @@ impl Source {
             shared: Default::default(),
             shared_sse: Default::default(),
             shared_facets: Default::default(),
+            providers: Default::default(),
             raft_primitives: false,
         }
     }
@@ -213,33 +215,41 @@ impl Source {
             self.shared.contains_key(parent),
             "shared facet parent must be registered first"
         );
-        ensure!(
-            self.classes.iter().any(|name| name == child),
-            "facet class must be registered first"
-        );
+        let declaration = self.registered_facet(child, schema_digest)?;
+        self.shared_facets
+            .entry(parent.into())
+            .or_default()
+            .push(declaration);
+        Ok(self)
+    }
+
+    /// Export a registered static child to the Rust host. The child has no
+    /// standalone namespace. Bind its provider explicitly on each importing parent.
+    pub fn export_facet(mut self, child: &str, schema_digest: [u8; 32]) -> Result<Self> {
+        let declaration = self.registered_facet(child, schema_digest)?;
+        self.providers.export(declaration)?;
+        Ok(self)
+    }
+
+    fn registered_facet(&self, child: &str, schema_digest: [u8; 32]) -> Result<shared::FacetClass> {
         let handlers = self
             .cell_events
             .get(child)
             .ok_or_else(|| anyhow::anyhow!("missing facet handlers"))?;
-        self.shared_facets
-            .entry(parent.into())
-            .or_default()
-            .push(shared::FacetClass {
-                class: child.into(),
-                fetch: handlers.contains(&EventKind::Fetch),
-                alarm: handlers.contains(&EventKind::Alarm),
-                rpc: handlers.contains(&EventKind::FacetRpc),
-                dynamic: false,
-                schema_digest,
-            });
-        Ok(self)
+        shared::FacetClass::registered(
+            child,
+            schema_digest,
+            handlers.iter().map(|event| event.name()),
+        )
     }
 
     fn is_facet(&self, class: &str) -> bool {
-        self.shared_facets
-            .values()
-            .flatten()
-            .any(|facet| facet.class == class)
+        self.providers.exports.contains_key(class)
+            || self
+                .shared_facets
+                .values()
+                .flatten()
+                .any(|facet| facet.class == class)
     }
 
     /// Enable ingress-owned SSE on a shared class with fetch and close handlers.
@@ -292,7 +302,7 @@ impl Source {
     }
 
     fn validate_shared(&self) -> Result<()> {
-        if self.shared.is_empty() && !self.raft_primitives {
+        if self.shared.is_empty() && self.providers.exports.is_empty() && !self.raft_primitives {
             return Ok(());
         }
         ensure!(
@@ -307,7 +317,15 @@ impl Source {
                 "a source in shared-group mode cannot declare Fleet class {class}"
             );
         }
-        for facet in self.shared_facets.values().flatten() {
+        for facet in self
+            .shared_facets
+            .values()
+            .flatten()
+            .chain(self.providers.exports.values())
+        {
+            if self.providers.imports.contains_key(&facet.class) {
+                continue;
+            }
             ensure!(
                 !self.shared.contains_key(&facet.class)
                     && !self.filesystems.contains_key(&facet.class)
@@ -488,7 +506,8 @@ impl Source {
 pub struct PythonApplication {
     runtime: Arc<Runtime>,
     source: Arc<Source>,
-    alarm_classes: Arc<std::collections::BTreeSet<String>>,
+    policy: cellar_guest::facet_provider::Policy,
+
     /// Shared-group classes and their configuration admission. Cells and the
     /// application handler that the Registry owns use a proxy without it, so
     /// the Registry never owns itself.
@@ -496,17 +515,54 @@ pub struct PythonApplication {
 }
 
 impl PythonApplication {
+    /// Return an explicitly exported constructor tied to this running adapter.
+    pub fn facet_provider(self: &Arc<Self>, class: &str) -> Result<crate::FacetProvider> {
+        let declaration = self
+            .source
+            .providers
+            .exports
+            .get(class)
+            .ok_or_else(|| anyhow::anyhow!("class is not exported as a facet"))?
+            .clone();
+        let app = self.clone();
+        crate::FacetProvider::guest(
+            declaration,
+            shared::Backend::Python,
+            move |_, identity, policy| {
+                let proxy = Arc::new(Self {
+                    runtime: app.runtime.clone(),
+                    source: app.source.clone(),
+                    policy,
+                    raft: None,
+                });
+                Self::cell(proxy, identity, true)
+            },
+        )
+    }
+
+    /// Compose an application for deployment before starting its voters.
+    /// The original application and the supplying runtime stay unchanged.
+    pub fn with_facet(&self, parent: &str, provider: crate::FacetProvider) -> Result<Arc<Self>> {
+        let mut source = (*self.source).clone();
+        ensure!(
+            source.shared.contains_key(parent),
+            "facet import requires a shared parent"
+        );
+        source.providers.import(
+            source.shared_facets.entry(parent.into()).or_default(),
+            &source.classes,
+            provider,
+        )?;
+        source.validate_shared()?;
+        Ok(Arc::new(Self::new(self.runtime.clone(), source)?))
+    }
+
     pub(crate) fn new(runtime: Arc<Runtime>, source: Source) -> Result<Self> {
         let proxy = Arc::new(Self {
             runtime,
-            alarm_classes: Arc::new(
-                source
-                    .shared_facets
-                    .values()
-                    .flatten()
-                    .filter(|facet| facet.alarm)
-                    .map(|facet| facet.class.clone())
-                    .collect(),
+            policy: cellar_guest::facet_provider::Policy::new(
+                source.shared_facets.values().flatten(),
+                None,
             ),
             source: Arc::new(source),
             raft: None,
@@ -515,8 +571,12 @@ impl PythonApplication {
             None
         } else {
             let cells = proxy.clone();
-            let factory: shared::Factory =
-                Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
+            let factory: shared::Factory = Arc::new(move |context, identity| {
+                if let Some(provider) = cells.source.providers.imports.get(&identity.class) {
+                    return provider.create(context, identity, cells.policy.clone());
+                }
+                Self::cell(cells.clone(), identity, true)
+            });
             let handler = proxy.clone();
             let registry = shared::registry_with_bindings(
                 shared::Backend::Python,
@@ -532,7 +592,7 @@ impl PythonApplication {
         Ok(Self {
             runtime: proxy.runtime.clone(),
             source: proxy.source.clone(),
-            alarm_classes: proxy.alarm_classes.clone(),
+            policy: proxy.policy.clone(),
             raft,
         })
     }
@@ -598,7 +658,7 @@ impl PythonApplication {
         state: State,
     ) -> Result<Output> {
         let mut state = state;
-        state.facets.alarm_classes = Some(self.alarm_classes.clone());
+        state.facets.policy = self.policy.clone();
         state.facet_alarms = context.facet().is_some()
             && self
                 .source
@@ -1073,7 +1133,7 @@ impl Application for PythonApplication {
             Arc::new(Self {
                 runtime: self.runtime.clone(),
                 source: self.source.clone(),
-                alarm_classes: self.alarm_classes.clone(),
+                policy: self.policy.clone(),
                 raft: None,
             }),
             identity,
