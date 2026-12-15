@@ -272,12 +272,56 @@ python3 -B tools/perf/raft_distributed.py --nodes 3 --sustained --seconds 1800 -
 python3 -B tools/perf/raft_run.py --profile "$lab/long.json" --profile-name local-3-1k --capacity-only
 ```
 
-The runner pins each voter to one vCPU and 3 GiB in a single VM. Its
+### Local two-vCPU sweep
+
+The default Colima profile pins one vCPU and 3 GiB per Cellar container.
+Use `--dual-cpu` for three 2-vCPU, 4-GiB voters with swap disabled. Assign
+CPUs 0–1, 2–3 and 4–5 respectively, then CPUs 6–7 and 4 GiB to RustFS.
+The guest must expose at least nine CPUs and 17 GiB. Keep the generator
+on the host and record host swap and competing work. This experiment
+measures contention on a shared machine. It cannot establish the capacity
+of independent four-vCPU hosts.
+
+Generate a separate catalog for each diagnostic rate. The example also
+generates the full-rate qualification catalog. The commands only prepare
+profiles. Run each with an immutable matching image and a fresh directory
+using the [MR-14 runner](../../../tools/perf/raft-performance.md). Stop
+and verify the containers for one run before starting the next.
+
+```sh
+for rate in 100 250 500 750 1020
+do
+  python3 -B tools/perf/raft_distributed.py --nodes 3 --dual-cpu --sql-workers 2 \
+    --rate "$rate" --warmup 30 --seconds 120 > "$lab/rate-$rate.json"
+done
+python3 -B tools/perf/raft_distributed.py --nodes 3 --dual-cpu --sql-workers 2 \
+  --rate 1020 --warmup 30 --seconds 1800 --sustained > "$lab/dual-long.json"
+```
+
+Keep the 1,000/s gate fixed even for the lower rates. For each step report
+the two operation rates, per-class latency, refusals, busy cells, ambiguous
+results, resource peaks and verification status. Compare `--sql-workers 4`
+at the same load. The worker count is recorded in the node samples.
+Stop escalation if a mutation becomes ambiguous or retention is unsafe.
+Retain the invocation ledger and report incomplete windows explicitly.
+
+The local sustained checker now reconstructs successes in each minute by
+operation and planned node, excludes drain, checks both operations for
+every cell and enforces separate success, latency and loss thresholds.
+The independent analyzer recomputes these values from the ledger. A traffic
+pass still needs the resource, archive, topology and history checks. The
 `--isolated-storage` option verifies guest filesystems. Trace the mounts to
-their backing devices before claiming physical isolation. The existing
-30-minute profile checks 60,000 **combined** successes per minute, aggregate
-p99 and errors, and coverage of every cell. It cannot certify the stricter
-per-operation targets above. A synthetic ledger pass only tests the verifier.
+their backing devices before claiming physical isolation.
+
+For P1, equal-size public SQL retries share a FIFO turn to claim returned
+node credit. Only the current claimant waits on the bank. Different sizes
+can make progress independently. The turn ends before revalidating routing,
+authority, writer ownership and group capacity. The registry of weak turns
+is bounded by the pending-cell limit. Overflow competes directly for the
+same credits. RPC and binding paths still wait without preclaiming bytes.
+This change leaves the original byte ceilings and full-size reservations
+intact. Measuring credit occupancy and testing smaller reservations with
+enforceable growth limits remain open.
 
 ### P0 deliverables before independent-host qualification
 
@@ -293,10 +337,10 @@ per-operation targets above. A synthetic ledger pass only tests the verifier.
    same-region test bucket with fresh prefixes. Use run-scoped ownership
    tags, a budget and an expiry. Retain redacted evidence, then verify
    teardown of owned compute, disks, network resources and test objects.
-2. **Scoring.** Extend [traffic accounting](../../../tools/perf/raft_topology.py)
-   and the [independent analyzer](../../../tools/perf/raft_analyze.py) with
-   per-minute counts by class and node, per-class error and latency gates,
-   per-cell operation coverage, resource gates and archive age. Require
+2. **Scoring.** Port the local [traffic accounting](../../../tools/perf/raft_topology.py)
+   and the [independent analyzer](../../../tools/perf/raft_analyze.py) to
+   independent hosts. Add actual serving-node counters, resource gates and
+   continuous archive age to the existing per-class checks. Require
    exact interval coverage and return failure on any unmet objective.
    Add negative cases for read-only success, late drain, a bad minute,
    dropped identities, wrong replicas, missing telemetry and unresolved writes.
