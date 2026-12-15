@@ -415,15 +415,25 @@ export interface Context {
    */
   readonly facets: {
     /**
-     * Address a named child. It opens on the first fetch, so `startup` runs
+     * Address a named child. It opens on the first fetch or RPC, so `startup` runs
      * at most once per handle. `class` names a declared facet class; `id`
      * defaults to the parent's identity. A handle belongs to this invocation
-     * and refuses with FacetAborted after abort() or delete().
+     * and refuses with FacetAborted after upgrade(), abort() or delete().
      */
     get(
       name: string,
       startup: FacetStartup | (() => FacetStartup | Promise<FacetStartup>),
-    ): { fetch(request: RequestData): Promise<Response> };
+    ): {
+      fetch(request: RequestData): Promise<Response>;
+      rpc(method: string, ...args: Json[]): Promise<Json>;
+    };
+
+    /** Replace a matching implementation, keeping its identity and database. */
+    upgrade(
+      name: string,
+      expected: Omit<FacetStartup, "id">,
+      replacement: Omit<FacetStartup, "id">,
+    ): Promise<null>;
 
     /** Retire the running child and keep its database. */
     abort(name: string, reason?: Json): Promise<null>;
@@ -495,6 +505,11 @@ export interface QueueBatch {
  * The host must explicitly register each implemented handler.
  */
 export interface Cell {
+  /** Local JSON calls from the parent. Register EventKind::FacetRpc. */
+  facet_rpc?(
+    event: { readonly method: string; readonly args: Json[] },
+    context: Context,
+  ): Json | Promise<Json>;
   /** Native value-only RPC; requires EventKind::CellRpc on the Rust host. */
   cell_rpc?(event: { readonly method: string; readonly args: unknown[] }, context: Context): unknown | Promise<unknown>;
   fetch?(

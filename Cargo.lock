@@ -838,7 +838,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "bytes",
+ "cellar-axum",
  "cellar-javascript",
  "cellar-main",
  "cellar-python",
@@ -848,6 +850,7 @@ dependencies = [
  "pyo3",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

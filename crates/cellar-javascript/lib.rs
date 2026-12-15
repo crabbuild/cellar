@@ -14,6 +14,8 @@
 mod application;
 #[cfg(any(feature = "embed", feature = "node"))]
 mod callbacks;
+#[cfg(feature = "embed")]
+mod dynamic;
 #[cfg(any(feature = "embed", feature = "node"))]
 mod lifetime;
 #[cfg(any(feature = "embed", feature = "node"))]
@@ -22,6 +24,8 @@ mod rpc_sessions;
 mod runtime;
 #[cfg(any(feature = "embed", feature = "node"))]
 pub use application::{EventKind, JavaScriptApplication, Source};
+#[cfg(any(feature = "embed", feature = "node"))]
+pub use cellar_guest::facet_provider::{FacetHandlers, FacetProvider};
 /// Declares a class served by a shared-group Raft namespace; see
 /// [`Source::shared_cell`].
 #[cfg(any(feature = "embed", feature = "node"))]

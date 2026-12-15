@@ -45,7 +45,14 @@ pub(super) fn application(facets: bool) -> Result<Application> {
                     let ledger: String = child.query_row(
                         "SELECT group_concat(item, '|') FROM (SELECT seq || ':' || marker AS item FROM entries ORDER BY seq)",
                         [], |row| row.get(0))?;
-                    Ok(json!({"generation": child.generation(), "ledger": ledger}))
+                    let mut observation = json!({"generation": child.generation(), "ledger": ledger});
+                    let large: bool = child.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='payload')", [], |row| row.get(0))?;
+                    if large {
+                        let count: u64 = child.query_row("SELECT count(*) FROM payload WHERE id BETWEEN 1 AND 288 AND length(data)=4096 AND data=CAST(printf('%04096d',id) AS BLOB)", [], |row| row.get(0))?;
+                        ensure!(count == 288, "facet payload changed");
+                        observation["payload_bytes"] = json!(count * 4096);
+                    }
+                    Ok(observation)
                 })?);
             }
             result["facets"] = json!(children);
@@ -241,7 +248,7 @@ pub(super) async fn run(
         .route("/control", post(control))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(node.clone());
-    let listener = TcpListener::bind(("0.0.0.0", 8080 + n)).await?;
+    let listener = TcpListener::bind((bind, 8080 + n)).await?;
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             #[cfg(unix)]

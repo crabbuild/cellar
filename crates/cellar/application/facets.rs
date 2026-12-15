@@ -464,6 +464,25 @@ impl Facets {
         }
     }
 
+    /// Atomically replace a shared facet's registered implementation and
+    /// properties if the current binding matches `expected`. Keeps its identity,
+    /// database, descendants and alarms. Reopen with the replacement after
+    /// success. Both classes must belong to this parent deployment.
+    pub fn upgrade(
+        &self,
+        context: &Context,
+        name: &str,
+        expected: Class,
+        replacement: Class,
+    ) -> Result<()> {
+        match &self.0 {
+            FacetManager::Shared(manager) => manager.upgrade(context, name, expected, replacement),
+            FacetManager::Fleet(_) => {
+                Err(crate::application::consensus::CommandFailure::UnsupportedCapability.into())
+            }
+        }
+    }
+
     /// Retire the live facet and keep its durable database.
     pub fn abort(
         &self,

@@ -203,11 +203,17 @@ async fn run_mode(
                 .activation_capacity;
             ensure!(capacity == 8);
             let mut cells = Vec::new();
-            for index in 0..if conflict_only { 1 } else { capacity + 1 } {
+            for index in 0..if conflict_only { 1 } else { capacity + 2 } {
+                // The last name hashes to the other worker from cached-0.
+                let name = if index == capacity + 1 {
+                    "Counter:cold".to_owned()
+                } else {
+                    format!("Counter:cached-{index}")
+                };
                 let cell = cluster.hosts[leader].cell(CellHistory {
                     cluster: group.cluster,
                     namespace: group.namespace,
-                    cell: CellId::new(format!("Counter:cached-{index}"))?,
+                    cell: CellId::new(name)?,
                     incarnation: IncarnationId::new([174; 16])?,
                 })?;
                 cell.enroll(
@@ -267,7 +273,7 @@ async fn run_mode(
                 eprintln!("cached conflict work: rooted={rooted} known_conflicts=2 known_conflict_private_opens=0 later_private_opens={}", observed.opens() - before);
                 return Ok(());
             }
-            for cell in cells.iter().skip(1) {
+            for cell in &cells[1..=capacity] {
                 tick(cell, 190, json!([1, 1, 1])).await?;
             }
             ensure!(constructors.load(Ordering::Acquire) == capacity + 1);
@@ -276,8 +282,18 @@ async fn run_mode(
                 "both SQL workers must own native instances"
             );
             usage(&cluster.hosts[leader], capacity, capacity)?;
-            tick(&cells[0], 192, json!([2, 3, 1])).await?;
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 2);
+            // The first cell was evicted. Race its cold admission with a new
+            // cell against a full cache. Both must replace idle activations
+            // without losing a slot or exceeding the node-wide bound.
+            workers.lock().unwrap().clear();
+            let (reopened, new) = tokio::join!(
+                tick(&cells[0], 192, json!([2, 3, 1])),
+                tick(&cells[capacity + 1], 190, json!([1, 1, 1])),
+            );
+            reopened?;
+            new?;
+            ensure!(workers.lock().unwrap().len() == 2, "expected distinct SQL workers");
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 1);
             usage(&cluster.hosts[leader], capacity, capacity)?;
 
             let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
@@ -324,11 +340,11 @@ async fn run_mode(
                 .command(&current.contract("Tick")?, b"{}".to_vec(), first_options)
                 .await?;
             ensure!(replay.result == first.result);
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 2);
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 1);
             usage(&cluster.hosts[target], 0, 0)?;
             tick(&current, 193, json!([3, 4, 1])).await?;
             usage(&cluster.hosts[target], 1, 1)?;
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 3);
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 2);
 
             // Real idle expiry on the worker's existing clock, without a client
             // request or changing any RPC/lease deadline.
@@ -348,7 +364,7 @@ async fn run_mode(
             .await??;
             usage(&cluster.hosts[target], 0, 0)?;
             let retained_options = tick(&current, 194, json!([4, 5, 1])).await?;
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 4);
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 3);
             usage(&cluster.hosts[target], 1, 1)?;
 
             let old_hosts = std::mem::take(&mut cluster.hosts);
@@ -398,10 +414,10 @@ async fn run_mode(
             ensure!(
                 serde_json::from_slice::<serde_json::Value>(&replay.result)? == json!([4, 5, 1])
             );
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 4);
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 3);
             usage(&cluster.hosts[restarted], 0, 0)?;
             tick(&current, 195, json!([5, 6, 1])).await?;
-            ensure!(constructors.load(Ordering::Acquire) == capacity + 5);
+            ensure!(constructors.load(Ordering::Acquire) == cells.len() + 4);
             usage(&cluster.hosts[restarted], 1, 1)?;
             Ok::<_, anyhow::Error>(())
         })

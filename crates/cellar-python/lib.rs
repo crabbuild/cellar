@@ -19,6 +19,8 @@ mod values;
 
 #[cfg(feature = "embed")]
 pub use application::{EventKind, PythonApplication, Source};
+#[cfg(feature = "embed")]
+pub use cellar_guest::facet_provider::{FacetHandlers, FacetProvider};
 /// Declares a class served by a shared-group Raft namespace; see
 /// [`Source::shared_cell`].
 #[cfg(feature = "embed")]
